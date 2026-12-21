@@ -322,7 +322,7 @@ pub(crate) fn run_root_stage(
                             } else if let Some(bas) = warm_basis {
                                 let _ = lp.load_basis_or_adapt(bas);
                             }
-                            (lp, t, None)
+                            (Box::new(lp), t, None)
                         }
                     };
                     let root_node = match resumed_cut_state.as_ref() {

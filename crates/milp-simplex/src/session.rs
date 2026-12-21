@@ -88,7 +88,7 @@ pub struct Session {
     proofs: Proofs,
     history: History,
     stats: Stats,
-    tableau_workspace: Option<workspace::Workspace>,
+    tableau_workspace: Option<Box<workspace::Workspace>>,
 }
 
 /// Failure while rebuilding an engine without deactivated or dropped rows via [`Session::rebuild`].
@@ -210,7 +210,7 @@ impl Session {
 
     /// Returns a snapshot of the engine's non-steering [`counter_diag::Diagnostics`].
     pub fn diagnostics(&self) -> counter_diag::Diagnostics {
-        let mut diagnostics = self.stats.diagnostics;
+        let mut diagnostics = *self.stats.diagnostics;
         diagnostics.absorb(&self.proofs.proof.tallied());
         diagnostics.trace.path = self.stats.diagnostics.trace.path;
         diagnostics
@@ -360,13 +360,13 @@ impl Session {
         match self.tableau_workspace.as_mut() {
             Some(ws) => ws.prepare_tableau(scaling),
             None => {
-                self.tableau_workspace = Some(workspace::Workspace::tableau_for(scaling));
+                self.tableau_workspace = Some(Box::new(workspace::Workspace::tableau_for(scaling)));
             }
         }
     }
 
     pub(crate) fn tableau_workspace(&self) -> Option<&workspace::Workspace> {
-        self.tableau_workspace.as_ref()
+        self.tableau_workspace.as_deref()
     }
 
     // Initial basis on creation, chosen from settings.
@@ -421,16 +421,16 @@ impl Session {
         problem: Problem,
         state: state::State,
         basis: shared_basis::Basis,
-        (dual, primal): (dual::Dual, Option<primal::Primal>),
+        (dual, primal): (dual::Dual, Option<Box<primal::Primal>>),
         (settings, last_engine): (policy::SimplexPolicy, ActiveEngine),
     ) -> Session {
         let model = problem.model();
         let identity = slot::Identity::fresh();
-        let engines = engine::EngineBank::from_parts(dual, primal);
+        let engines = engine::EngineBank::from_parts(Box::new(dual), primal);
 
         Session {
             proofs: Proofs {
-                proof: proof::Proof::new(model.rows(), model.columns()),
+                proof: Box::new(proof::Proof::new(model.rows(), model.columns())),
                 root: root::Root::default(),
             },
             spec: Spec { problem, settings },
@@ -476,7 +476,7 @@ struct Spec {
 // Exact safe-bound/certificate state and cached interior dual point for root shifts.
 #[derive(Debug)]
 struct Proofs {
-    proof: proof::Proof,
+    proof: Box<proof::Proof>,
     // The interior dual point the root request shifts toward, kept for its objective.
     root: root::Root,
 }
@@ -496,7 +496,7 @@ struct History {
 #[derive(Debug, Default)]
 struct Stats {
     counters: counter::Counters,
-    diagnostics: counter_diag::Diagnostics,
+    diagnostics: Box<counter_diag::Diagnostics>,
 }
 
 // The model as this engine solves it, with the scaled copies of its matrix, which change

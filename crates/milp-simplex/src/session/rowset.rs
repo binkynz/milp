@@ -63,7 +63,7 @@ impl super::Session {
             .collect();
         self.state.extend(&logicals, scaling, charge)?;
         self.proofs.proof.forget(&mut self.stats.counters);
-        self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        *self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
         self.history.hot.forget();
         self.history.version = match charge {
             Charge::Batch => self.history.version.following(),
@@ -146,7 +146,7 @@ impl super::Session {
             scaling,
         )?;
         self.proofs.proof.forget(&mut self.stats.counters);
-        self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        *self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
         self.history.hot.forget();
         self.history.version = self.history.version.following();
         self.engines.dual_mut().append(

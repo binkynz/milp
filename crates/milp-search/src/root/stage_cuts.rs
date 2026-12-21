@@ -321,7 +321,7 @@ pub(super) fn run_stage_cuts(
             zero_root_flags,
             suite_driver,
             warm_heur_basis,
-            primary_lp_opt: Some(Box::new(primary_lp)),
+            primary_lp_opt: Some(primary_lp),
             resume: Stage4ResumeState {
                 root_heur_spent,
                 completed_mask: 0,

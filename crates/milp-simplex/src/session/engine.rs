@@ -95,23 +95,23 @@ pub(in crate::session) trait SimplexEngine {
 /// Sifting engines only on first dispatch.
 #[derive(Debug)]
 pub(crate) struct EngineBank {
-    dual: dual::Dual,
-    pub(super) primal: Option<primal::Primal>,
-    sifting: Option<sifting::Sifting>,
+    dual: Box<dual::Dual>,
+    pub(super) primal: Option<Box<primal::Primal>>,
+    sifting: Option<Box<sifting::Sifting>>,
 }
 
 impl EngineBank {
     pub(crate) fn new(scaling: &scale::Scaling, settings: policy::SimplexPolicy) -> EngineBank {
         EngineBank {
-            dual: dual::Dual::new(scaling, settings),
+            dual: Box::new(dual::Dual::new(scaling, settings)),
             primal: None,
             sifting: None,
         }
     }
 
     pub(in crate::session) fn from_parts(
-        dual: dual::Dual,
-        primal: Option<primal::Primal>,
+        dual: Box<dual::Dual>,
+        primal: Option<Box<primal::Primal>>,
     ) -> EngineBank {
         EngineBank {
             dual,
@@ -134,7 +134,7 @@ impl EngineBank {
         settings: policy::SimplexPolicy,
     ) -> &mut primal::Primal {
         self.primal
-            .get_or_insert_with(|| primal::Primal::new(scaling, settings))
+            .get_or_insert_with(|| Box::new(primal::Primal::new(scaling, settings)))
     }
 
     pub(in crate::session) fn sifting_driver(
@@ -144,10 +144,10 @@ impl EngineBank {
     ) -> SiftingDriver<'_> {
         let primal = self
             .primal
-            .get_or_insert_with(|| primal::Primal::new(scaling, settings));
+            .get_or_insert_with(|| Box::new(primal::Primal::new(scaling, settings)));
         let sifting = self
             .sifting
-            .get_or_insert_with(|| sifting::Sifting::new(scaling, settings));
+            .get_or_insert_with(|| Box::new(sifting::Sifting::new(scaling, settings)));
         SiftingDriver::new(sifting, &mut self.dual, primal)
     }
 
@@ -219,7 +219,7 @@ impl EngineBank {
         match engine {
             session::ActiveEngine::Dual => session::ActiveEngine::Dual,
             session::ActiveEngine::Primal => session::ActiveEngine::Primal,
-            session::ActiveEngine::Sifting => self.sifting.as_ref().map_or(
+            session::ActiveEngine::Sifting => self.sifting.as_deref().map_or(
                 session::ActiveEngine::Primal,
                 sifting::Sifting::terminal_family,
             ),
@@ -232,7 +232,7 @@ impl EngineBank {
     ) -> f64 {
         if last_engine == session::ActiveEngine::Sifting {
             self.sifting
-                .as_ref()
+                .as_deref()
                 .map_or(1.0, sifting::Sifting::baseline_scale)
         } else {
             1.0
@@ -246,7 +246,7 @@ impl EngineBank {
         match effective {
             session::ActiveEngine::Dual => self.dual.vertex_confirmation(),
             session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                self.primal.as_ref().map_or(
+                self.primal.as_deref().map_or(
                     solve::solution::VertexConfirmation::Confirmed,
                     primal::Primal::vertex_confirmation,
                 )
@@ -307,11 +307,11 @@ impl EngineBank {
     }
 
     pub(crate) fn primal_footprint(&self) -> u64 {
-        self.primal.as_ref().map_or(0, primal::Primal::footprint)
+        self.primal.as_deref().map_or(0, primal::Primal::footprint)
     }
 
     pub(in crate::session) fn capture_primal_hold(&self) -> Option<primal::HeldPrimal> {
-        self.primal.as_ref().map(primal::Primal::capture_hold)
+        self.primal.as_deref().map(primal::Primal::capture_hold)
     }
 
     pub(in crate::session) fn overwrite_primal_hold(&self, slot: &mut Option<primal::HeldPrimal>) {
@@ -344,7 +344,7 @@ impl EngineBank {
         }
     }
 
-    pub(in crate::session) fn clone_primal(&self) -> Option<primal::Primal> {
+    pub(in crate::session) fn clone_primal(&self) -> Option<Box<primal::Primal>> {
         self.primal.clone()
     }
 
@@ -368,11 +368,11 @@ mod tests {
 
     impl EngineBank {
         pub(crate) fn primal(&self) -> Option<&primal::Primal> {
-            self.primal.as_ref()
+            self.primal.as_deref()
         }
 
         pub(crate) fn sifting(&self) -> Option<&sifting::Sifting> {
-            self.sifting.as_ref()
+            self.sifting.as_deref()
         }
     }
 }

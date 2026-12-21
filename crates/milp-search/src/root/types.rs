@@ -57,7 +57,7 @@ pub(crate) struct RootStageSchedule {
 
 /// Persistent LP session, trail, and cut-loop state across `RootCuts` quantum slices.
 pub(crate) struct ResumableRootCutSession {
-    pub(crate) primary_lp: session::LpSession,
+    pub(crate) primary_lp: Box<session::LpSession>,
     pub(crate) root_trail: trail::BranchTrail,
     pub(crate) cut_loop_state: Option<Box<root_cuts::ResumableRootCutLoopState>>,
 }

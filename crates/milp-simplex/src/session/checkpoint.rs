@@ -99,7 +99,7 @@ impl session::Session {
         self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
         self.engines = engine::EngineBank::new(scaling, self.spec.settings);
         self.last_engine = super::ActiveEngine::default();
-        self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        *self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
         self.history.hot.forget();
         self.history.continuation = driver::Continuation::Fresh;
         self.history.optimum = shared_basis::Optimum::Lost;

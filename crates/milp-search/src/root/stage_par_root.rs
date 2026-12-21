@@ -40,7 +40,7 @@ pub(super) struct ParRootEntry<'a> {
 pub(super) struct Stage3Entry {
     pub(super) before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
     pub(super) lowered: Arc<direct::LoweredModel>,
-    pub(super) primary_lp: session::LpSession,
+    pub(super) primary_lp: Box<session::LpSession>,
     pub(super) root_trail: trail::BranchTrail,
     pub(super) lp_primals: Option<Vec<f64>>,
     pub(super) steering_primals: Option<Vec<f64>>,
@@ -599,7 +599,7 @@ pub(super) fn run_stage_par_root(
                 root_rc_raw,
                 root_heur_spent,
                 cut_session: Some(Box::new(ResumableRootCutSession {
-                    primary_lp,
+                    primary_lp: Box::new(primary_lp),
                     root_trail,
                     cut_loop_state: None,
                 })),
@@ -623,7 +623,7 @@ pub(super) fn run_stage_par_root(
     Ok(ParRootStageOutcome::ContinueToCuts(Box::new(Stage3Entry {
         before_lp_fixings,
         lowered,
-        primary_lp,
+        primary_lp: Box::new(primary_lp),
         root_trail,
         lp_primals,
         steering_primals,

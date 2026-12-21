@@ -133,7 +133,7 @@ impl Sequence {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Slot {
     sequence: Sequence,
-    saved: Option<Saved>,
+    saved: Option<Box<Saved>>,
 }
 
 impl Slot {
@@ -156,12 +156,12 @@ impl Slot {
         match &mut self.saved {
             Some(saved) => saved.overwrite_from(state, basis, engines, (last_engine, optimum)),
             slot @ None => {
-                *slot = Some(Saved::capture(
+                *slot = Some(Box::new(Saved::capture(
                     state,
                     basis,
                     engines,
                     (last_engine, optimum),
-                ));
+                )));
             }
         }
 
@@ -180,7 +180,7 @@ impl Slot {
         }
 
         self.saved
-            .as_ref()
+            .as_deref()
             .filter(|_| hold.sequence() == self.sequence && trail.at(hold.mark()))
             .ok_or(Error::Stale)
     }

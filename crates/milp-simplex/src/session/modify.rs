@@ -522,7 +522,7 @@ impl session::Session {
             self.basis.mark_crashed();
         }
         self.last_engine = super::ActiveEngine::default();
-        self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        *self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
         self.history.hot.forget();
         self.history.continuation = driver::Continuation::Fresh;
         self.history.warm_loaded = false;

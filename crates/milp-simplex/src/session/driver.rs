@@ -313,7 +313,7 @@ impl SolveDriver {
         session.state = renewed;
         session.basis = shared_basis::Basis::new(scaling, session.spec.settings);
         session.engines = engine::EngineBank::new(scaling, session.spec.settings);
-        session.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        *session.proofs.proof = proof::Proof::new(model.rows(), model.columns());
         session.history.hot.forget();
         session.history.continuation = Continuation::Fresh;
         Self::run_once(session, active, request, cancel, clock)
@@ -444,7 +444,7 @@ impl SolveDriver {
             cancel,
             clock,
         };
-        let proof_pair = (&mut session.proofs.proof, binding);
+        let proof_pair = (&mut *session.proofs.proof, binding);
         match active {
             session::ActiveEngine::Dual => execute_engine(
                 session.engines.dual_mut(),
