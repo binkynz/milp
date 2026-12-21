@@ -10,16 +10,15 @@ mod fold;
 
 use std::collections::BTreeMap;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, domain, problem};
 
-pub(crate) use self::fold::{fold_direction, row_blocks_fold};
+pub(crate) use self::fold::{fold_continuous_inequalities, fold_direction, row_blocks_fold};
+use super as reduce;
 use super::super::{math, record, working};
-use super::{self as reduce, witness};
 
 pub(crate) const MAX_SUBSTITUTE_FILL: i128 = 12;
 pub(crate) const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
 pub(crate) const MAX_PIVOT_DENOM: i64 = 64;
-const MAX_FOLD_DEGREE: usize = 2;
 
 #[derive(Clone, Copy)]
 pub(crate) enum SubstitutionRecordKind {
@@ -34,22 +33,11 @@ pub(crate) enum FoldDirection {
     Decrease,
 }
 
-#[derive(Clone, Copy)]
-struct RowIncident {
-    row_idx: usize,
-    coeff: i64,
-}
-
-#[derive(Clone, Copy)]
-struct FoldCandidate {
-    col_slot: u32,
-    bounds: domain::Bounds,
-    open: math::Open,
-    all_nonneg: bool,
-    all_nonpos: bool,
-}
-
-fn substitution_preserves_sparsity(row_len: usize, deg: usize, max_net_fill: i128) -> bool {
+pub(super) fn substitution_preserves_sparsity(
+    row_len: usize,
+    deg: usize,
+    max_net_fill: i128,
+) -> bool {
     let added = i128::try_from(
         row_len
             .saturating_sub(1)
@@ -559,179 +547,6 @@ pub(crate) fn apply_formula_substitution_tracking(
     ws.xform.push_substitute(formula);
 
     Ok(true)
-}
-
-pub(crate) fn fold_continuous_inequalities(
-    ws: &mut working::Working,
-    acceptance: space::Acceptance,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
-    if matches!(acceptance, space::Acceptance::Refusing) {
-        return Ok(false);
-    }
-
-    let mut progress = false;
-    for idx in 0..ws.cols.boxes.len() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
-        }
-        let Ok(slot) = u32::try_from(idx) else {
-            break;
-        };
-        if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
-            || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
-            || reduce::has_live_indicator_or_card(ws, idx)
-        {
-            continue;
-        }
-        let (Some(&bounds), Some(&open), Some(&kind)) = (
-            ws.cols.boxes.get(idx),
-            ws.cols.opens.get(idx),
-            ws.cols.kinds.get(idx),
-        ) else {
-            continue;
-        };
-        if !matches!(kind, problem::column::Integrality::Continuous)
-            || (open.both_bounded() && bounds.is_fixed())
-        {
-            continue;
-        }
-
-        let Some(incidents) = collect_open_fold_incidents(ws, idx, slot, clock) else {
-            continue;
-        };
-        let (_, all_nonneg, all_nonpos) = ws.column_cost_sign(slot);
-        let cand = FoldCandidate {
-            col_slot: slot,
-            bounds,
-            open,
-            all_nonneg,
-            all_nonpos,
-        };
-        let pairs = match *incidents.as_slice() {
-            [a] => [(a, None), (a, None)],
-            [a, b] => [(a, Some(b)), (b, Some(a))],
-            _ => continue,
-        };
-        let try_count = if incidents.len() == 1 { 1 } else { 2 };
-        for &(def_inc, other_inc) in pairs.iter().take(try_count) {
-            if try_fold_continuous_slack(ws, cand, def_inc, other_inc, clock)? {
-                progress = true;
-                break;
-            }
-        }
-    }
-
-    Ok(progress)
-}
-
-fn collect_open_fold_incidents(
-    ws: &working::Working,
-    col_idx: usize,
-    col_slot: u32,
-    clock: &mut clock::DetClock,
-) -> Option<Vec<RowIncident>> {
-    let inc = ws.inc.row_inc.get(col_idx)?;
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(inc.len().max(1)).unwrap_or(u64::MAX),
-    );
-    let mut live = Vec::with_capacity(MAX_FOLD_DEGREE);
-    for &r_idx in inc {
-        let row = ws.form.rows.get(r_idx)?;
-        if !row.live {
-            continue;
-        }
-        let coeff = reduce::row_coeff(&row.terms, col_slot);
-        if coeff == 0 {
-            continue;
-        }
-        if row.guard != working::Guard::Open
-            || row.shadow_of_indicator.is_some()
-            || live.iter().any(|prev: &RowIncident| prev.row_idx == r_idx)
-            || live.len() >= MAX_FOLD_DEGREE
-        {
-            return None;
-        }
-        live.push(RowIncident {
-            row_idx: r_idx,
-            coeff,
-        });
-    }
-    if live.is_empty() { None } else { Some(live) }
-}
-
-fn try_fold_continuous_slack(
-    ws: &mut working::Working,
-    cand: FoldCandidate,
-    def_inc: RowIncident,
-    other_inc: Option<RowIncident>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
-    let Some(def_row) = ws.form.rows.get(def_inc.row_idx).cloned() else {
-        return Ok(false);
-    };
-    if def_row.terms.len() < 2 {
-        return Ok(false);
-    }
-    let Some((rhs, dir)) = fold_direction(def_inc.coeff, def_row.lower, def_row.upper) else {
-        return Ok(false);
-    };
-    let cost_ok = match dir {
-        FoldDirection::Increase => cand.all_nonpos,
-        FoldDirection::Decrease => cand.all_nonneg,
-    };
-    if !cost_ok {
-        return Ok(false);
-    }
-
-    let other_row = match other_inc {
-        Some(other) => {
-            let Some(row) = ws.form.rows.get(other.row_idx) else {
-                return Ok(false);
-            };
-            if row_blocks_fold(row, other.coeff, dir) {
-                return Ok(false);
-            }
-            Some(row)
-        }
-        None => None,
-    };
-
-    let Some(formula) = build_formula(
-        ws,
-        cand.col_slot,
-        def_inc.coeff,
-        rhs,
-        &def_row.terms,
-        problem::column::Integrality::Continuous,
-    ) else {
-        return Ok(false);
-    };
-    if other_inc.is_some() {
-        let max_fill = if formula.denom == 1 {
-            MAX_SUBSTITUTE_FILL
-        } else {
-            MAX_SCALED_SUBSTITUTE_FILL
-        };
-        if !substitution_preserves_sparsity(def_row.terms.len(), MAX_FOLD_DEGREE, max_fill) {
-            return Ok(false);
-        }
-    }
-    if !witness::is_implied_free_with_witness(ws, &formula, cand.bounds, cand.open, other_row) {
-        return Ok(false);
-    }
-
-    apply_formula_substitution(
-        ws,
-        def_inc.row_idx,
-        def_row.orig_id,
-        formula,
-        SubstitutionRecordKind::SlackFold,
-        clock,
-    )
 }
 
 #[cfg(test)]

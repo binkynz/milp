@@ -7,41 +7,7 @@ cfg_test_prod_hooks = 0
 
 # Production files exceeding 700 lines (excluding `#[cfg(test)] mod ...` and `*_tests.rs`).
 [max_prod_lines]
-"crates/milp-cert/src/dag.rs" = 838
-"crates/milp-core/src/clock.rs" = 847
-"crates/milp-core/src/problem/builder.rs" = 918
-"crates/milp-core/src/problem/constraint.rs" = 704
-"crates/milp-core/src/proof.rs" = 766
-"crates/milp-core/src/proof/vipr.rs" = 764
-"crates/milp-cuts/src/control/tree_policy.rs" = 843
-"crates/milp-cuts/src/families/strong_cg.rs" = 815
-"crates/milp-exact/src/dixon/digits.rs" = 708
-"crates/milp-format/src/mps/lexer.rs" = 702
-"crates/milp-heur/src/adapter.rs" = 825
-"crates/milp-heur/src/rapid_clique.rs" = 813
-"crates/milp-model/src/kernel/conflict_watch.rs" = 796
-"crates/milp-model/src/kernel/model.rs" = 779
-"crates/milp-model/src/kernel/trail.rs" = 829
-"crates/milp-model/src/lp_bridge/completion.rs" = 844
-"crates/milp-model/src/lp_bridge/completion_working.rs" = 705
-"crates/milp-model/src/lp_bridge/direct.rs" = 749
-"crates/milp-model/src/lp_bridge/session.rs" = 801
-"crates/milp-model/src/lp_bridge/session/cuts.rs" = 736
-"crates/milp-model/src/lp_bridge/session/warm.rs" = 908
-"crates/milp-presolve/src/disjunctive.rs" = 722
-"crates/milp-presolve/src/emit.rs" = 702
-"crates/milp-presolve/src/indicator_shadow.rs" = 705
-"crates/milp-presolve/src/probing.rs" = 743
-"crates/milp-presolve/src/reduce/dual.rs" = 739
-"crates/milp-presolve/src/reduce/subst.rs" = 736
-"crates/milp-presolve/src/working.rs" = 720
-"crates/milp-search/src/before_lp.rs" = 840
-"crates/milp-search/src/branch/eval.rs" = 726
-"crates/milp-search/src/branch/eval/integral.rs" = 725
-"crates/milp-search/src/branch/spawn.rs" = 742
-"crates/milp-search/src/branch/tree_cuts.rs" = 729
 "crates/milp-search/src/levels.rs" = 1064
-"crates/milp-search/src/lib.rs" = 816
 "crates/milp-search/src/root.rs" = 2072
 "crates/milp-search/src/root_cuts.rs" = 1122
 "crates/milp-simplex/src/basis/recompute.rs" = 838
@@ -68,7 +34,6 @@ cfg_test_prod_hooks = 0
 "crates/milp-simplex/src/state.rs" = 755
 "crates/milp-simplex/src/state/partition.rs" = 884
 "crates/milp-simplex/src/state/price.rs" = 959
-"crates/milp/src/model.rs" = 756
 
 # Production named structs exceeding 12 fields.
 [max_struct_fields]

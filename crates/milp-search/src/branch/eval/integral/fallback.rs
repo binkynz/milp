@@ -1,0 +1,158 @@
+//! Fallback branching for LP-integral relaxation points rejected by exact checks.
+
+use milp_core::clock;
+use milp_core::problem::{column, constraint};
+use milp_model::kernel::model;
+use milp_model::lp_bridge::{basis, session};
+
+use super::IntegralNodeRequest;
+use crate::branch::{self, spawn, store, trail};
+
+/// Spawns midpoint branching children when an LP-integral relaxation point failed feasibility or
+/// indicator checks while unfixed discrete variables remain open in `trail`.
+pub fn fallback_branch_rejected_integral(
+    req: IntegralNodeRequest<'_>,
+    primals: &[f64],
+    trail: &trail::BranchTrail,
+    lp: &mut session::LpSession,
+    node_allocator: &mut store::NodeAllocator,
+    clock: &mut clock::DetClock,
+) -> Option<(Box<branch::BranchStep>, Vec<store::StoredNode>)> {
+    let prob = &req.ctx.problems.problem;
+    let km = &req.ctx.problems.kernel_model;
+    let vals: Vec<i128> = prob
+        .columns()
+        .iter()
+        .map(|(col_id, _)| {
+            primals
+                .get(col_id.slot())
+                .copied()
+                .filter(|v| v.is_finite())
+                .map_or(0, |v| i128::from(v.round() as i64))
+        })
+        .collect();
+
+    let fb_req = spawn::FallbackBranchRequest {
+        prob,
+        trail,
+        parent_lower: req.node_lower,
+        primals_approx: None,
+    };
+    let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
+
+    // Prefer branching directly on unfixed indicator literals (or payload integers) for violated indicators.
+    for (slot, ind) in km.indicators().iter().enumerate() {
+        let lit_val = vals.get(ind.literal.slot()).copied().unwrap_or(0);
+        let lit_active = lit_val == i128::from(ind.active_on.value());
+        let has_continuous_payload = km.indicator_terms(slot).iter().any(|t| {
+            prob.columns()
+                .get(t.column)
+                .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
+        });
+        let violated = if has_continuous_payload {
+            true
+        } else {
+            model::Model::evaluate_terms_exact(km.indicator_terms(slot), &vals).is_none_or(|act| {
+                let payload_ok = ind.range.contains(act);
+                match ind.mode {
+                    constraint::IndicatorMode::If => lit_active && !payload_ok,
+                    constraint::IndicatorMode::OnlyIf => payload_ok && !lit_active,
+                    constraint::IndicatorMode::Iff => lit_active != payload_ok,
+                    _ => true,
+                }
+            })
+        };
+        if !violated {
+            continue;
+        }
+        if let Some(children) = spawn::split_column_children(
+            ind.literal,
+            fb_req,
+            req.node,
+            Some(&parent_basis),
+            node_allocator,
+            clock,
+        ) {
+            let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
+            return Some((Box::new(step), children));
+        }
+        for term in km.indicator_terms(slot) {
+            if let Some(children) = spawn::split_column_children(
+                term.column,
+                fb_req,
+                req.node,
+                Some(&parent_basis),
+                node_allocator,
+                clock,
+            ) {
+                let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
+                return Some((Box::new(step), children));
+            }
+        }
+    }
+
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(prob.columns().len().max(1)).unwrap_or(u64::MAX),
+    );
+    let mut best_frac: Option<(f64, column::Id)> = None;
+    for (col_id, col_def) in prob.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let Some(cbox) = trail.box_of(col_id) else {
+            continue;
+        };
+        let is_unfixed = match (cbox.lower.finite(), cbox.upper.finite()) {
+            (Some(l), Some(h)) => l < h,
+            _ => true,
+        };
+        if !is_unfixed {
+            continue;
+        }
+        let Some(&val) = primals.get(col_id.slot()) else {
+            continue;
+        };
+        if !val.is_finite() {
+            continue;
+        }
+        let frac = (val - val.round()).abs();
+        if frac > 0.0
+            && best_frac.is_none_or(|(best_f, best_id)| match frac.total_cmp(&best_f) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => col_id < best_id,
+                std::cmp::Ordering::Less => false,
+            })
+        {
+            best_frac = Some((frac, col_id));
+        }
+    }
+    if let Some((_, best_col)) = best_frac {
+        let frac_req = spawn::FallbackBranchRequest {
+            primals_approx: Some(primals),
+            ..fb_req
+        };
+        if let Some(children) = spawn::split_column_children(
+            best_col,
+            frac_req,
+            req.node,
+            Some(&parent_basis),
+            node_allocator,
+            clock,
+        ) {
+            let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
+            return Some((Box::new(step), children));
+        }
+    }
+
+    let children = spawn::fallback_branch_children(
+        fb_req,
+        req.node,
+        Some(&parent_basis),
+        node_allocator,
+        clock,
+    )?;
+    let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
+
+    Some((Box::new(step), children))
+}
