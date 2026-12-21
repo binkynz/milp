@@ -27,17 +27,27 @@ struct RescaledSnapshot {
     col_scales: Vec<number::Rational>,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct TrailState<'a> {
+    pub(super) model: &'a mut SessionModel,
+    pub(super) session: &'a mut simplex_session::Session,
+    pub(super) policy: simplex_policy::SimplexPolicy,
+    pub(super) trail: &'a mut Vec<TrailEntry>,
+    pub(super) pivots_offset: &'a mut u64,
+}
+
 pub(super) fn tighten_bound(
-    model: &mut SessionModel,
-    session: &mut simplex_session::Session,
-    policy: simplex_policy::SimplexPolicy,
-    trail: &mut Vec<TrailEntry>,
-    pivots_offset: &mut u64,
+    state: TrailState<'_>,
     var: Var,
     side: Side,
     value: &number::Rational,
 ) -> Result<Tightened, LpError> {
+    let TrailState {
+        model,
+        session,
+        policy,
+        trail,
+        pivots_offset,
+    } = state;
     let idx = var.index();
     let cur_pair = model
         .prime_bounds()

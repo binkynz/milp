@@ -131,6 +131,8 @@ pub(super) fn propagate_orbital_group_masked(
         // generator `g` remains in the setwise stabilizer of stabilized assignments iff
         // for every moved pair `(c, img)`, any stabilized column `c` only maps into a column
         // fixed to the same stabilized value (and non-branch-path columns preserve bounds).
+        // Out-of-range branch columns are ignored safely rather than indexing past `bounds`
+        // or `stabilized_set`.
         if let Some(slot) = stabilized_set.get_mut(step.column as usize) {
             if let Some(prev) = *slot
                 && prev != step.branched_val
@@ -286,5 +288,85 @@ fn update_stabilizer_mask(
         if !preserves && let Some(flag) = gen_active.get_mut(gid) {
             *flag = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, problem};
+
+    use super::{BranchDecision, FixingOrigin, propagate_orbital_group};
+    use crate::{factors, verify};
+
+    #[test]
+    fn orbital_fixing_propagates_in_orbit_order_and_updates_stabilizer() {
+        let mut builder = problem::builder::Builder::new();
+        for _ in 0..4 {
+            builder.add_binary().unwrap();
+        }
+        let prob = builder.build().unwrap();
+        let gens = vec![
+            verify::Permutation {
+                support: vec![(0, 1), (1, 0)],
+            },
+            verify::Permutation {
+                support: vec![(1, 2), (2, 1)],
+            },
+            verify::Permutation {
+                support: vec![(2, 3), (3, 2)],
+            },
+        ];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let structure = factors::compile_structure(&prob, &gens, &mut clk);
+        let group = structure.orbital_group.as_ref().unwrap();
+
+        // Branch on column 0 with sibling explored: fixes the full orbit {0, 1, 2, 3} to 0.
+        let mut bounds = vec![(0_i64, 1_i64); 4];
+        let mut fixings = Vec::new();
+        let path = [BranchDecision {
+            column: 0,
+            branched_val: 0,
+            sibling_explored: true,
+        }];
+        assert!(propagate_orbital_group(
+            group,
+            &mut bounds,
+            &path,
+            &mut fixings,
+            &mut clk,
+        ));
+        assert_eq!(bounds, vec![(0, 0); 4]);
+        assert!(fixings.iter().all(|f| {
+            f.origin == FixingOrigin::DynamicOrbital && f.new_lower == 0 && f.new_upper == 0
+        }));
+        let fixed_cols: Vec<u32> = fixings.iter().map(|f| f.column).collect();
+        assert_eq!(fixed_cols, vec![0, 1, 2, 3]);
+
+        // Without sibling explored, branching on 0 stabilizes 0 without fixing others;
+        // then branching on 1 with sibling explored fixes only the stabilized orbit {1, 2, 3}.
+        let mut bounds2 = vec![(0_i64, 1_i64); 4];
+        let mut fixings2 = Vec::new();
+        let path2 = [
+            BranchDecision {
+                column: 0,
+                branched_val: 1,
+                sibling_explored: false,
+            },
+            BranchDecision {
+                column: 1,
+                branched_val: 0,
+                sibling_explored: true,
+            },
+        ];
+        assert!(propagate_orbital_group(
+            group,
+            &mut bounds2,
+            &path2,
+            &mut fixings2,
+            &mut clk,
+        ));
+        assert_eq!(bounds2, vec![(0, 1), (0, 0), (0, 0), (0, 0)]);
+        let fixed_cols2: Vec<u32> = fixings2.iter().map(|f| f.column).collect();
+        assert_eq!(fixed_cols2, vec![1, 2, 3]);
     }
 }

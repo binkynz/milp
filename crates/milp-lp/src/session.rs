@@ -340,11 +340,13 @@ impl ExactLpRelaxation for ExactLpSession {
     ) -> Result<Tightened, LpError> {
         self.phase = SessionPhase::Modified;
         trail::tighten_bound(
-            &mut self.model,
-            &mut self.session,
-            self.policy,
-            &mut self.trail,
-            &mut self.pivots_offset,
+            trail::TrailState {
+                model: &mut self.model,
+                session: &mut self.session,
+                policy: self.policy,
+                trail: &mut self.trail,
+                pivots_offset: &mut self.pivots_offset,
+            },
             var,
             side,
             value,

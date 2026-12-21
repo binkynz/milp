@@ -56,6 +56,21 @@ impl CachedLeafModel {
     }
 }
 
+/// Shared inputs for cached exact leaf dual-bound or Farkas derivation.
+#[derive(Clone, Copy, Debug)]
+pub struct LeafDerivRequest<'a> {
+    /// Original MIP problem whose relaxation is being certified.
+    pub problem: &'a problem::Problem,
+    /// Active objective level for the leaf LP solve.
+    pub active_level: objective::LevelId,
+    /// LP bridge policy controlling fallback exact solves.
+    pub lp_policy: &'a policy::LpBridgePolicy,
+    /// Optional pre-solved basis, dual, or Farkas hint.
+    pub hint: Option<basis::LeafHint<'a>>,
+    /// Optional pre-lowered kernel and direct LP models.
+    pub cached_model: Option<&'a CachedLeafModel>,
+}
+
 /// Generic outcome produced by exact leaf derivation before lifting to DAG or fragment claims.
 enum LeafOutcome<R> {
     Absurd(R),
@@ -108,16 +123,14 @@ pub fn derive_exact_root_claim_cached_into_dag(
 ) -> Result<basis::ProvedClaim, cert::ViprError> {
     let active = basis::NodeActiveBounds::from_dag(dag);
     if let Some(partition) = cached_basis {
-        let claim = derive_exact_leaf_with_hint_cached_into_dag(
-            dag,
+        let req = LeafDerivRequest {
             problem,
-            &active,
             active_level,
             lp_policy,
-            Some(basis::LeafHint::Basis(partition)),
+            hint: Some(basis::LeafHint::Basis(partition)),
             cached_model,
-            clock,
-        )?;
+        };
+        let claim = derive_exact_leaf_with_hint_cached_into_dag(dag, &active, &req, clock)?;
         return Ok(claim);
     }
 
@@ -186,16 +199,14 @@ pub fn derive_exact_leaf_with_hint_into_dag(
     hint: Option<basis::LeafHint<'_>>,
     clock: &mut clock::DetClock,
 ) -> Result<basis::ProvedClaim, cert::ViprError> {
-    derive_exact_leaf_with_hint_cached_into_dag(
-        dag,
+    let req = LeafDerivRequest {
         problem,
-        active,
         active_level,
         lp_policy,
         hint,
-        None,
-        clock,
-    )
+        cached_model: None,
+    };
+    derive_exact_leaf_with_hint_cached_into_dag(dag, active, &req, clock)
 }
 
 /// Cached variant of [`derive_exact_leaf_with_hint_into_dag`] reusing a pre-lowered
@@ -203,15 +214,10 @@ pub fn derive_exact_leaf_with_hint_into_dag(
 ///
 /// Steps are tagged [`dag::StepScope::Cutoff`] when `dag` has an active gridded cutoff premise,
 /// and [`dag::StepScope::Global`] otherwise.
-#[allow(clippy::too_many_arguments)]
 pub fn derive_exact_leaf_with_hint_cached_into_dag(
     dag: &mut dag::ProofDag,
-    problem: &problem::Problem,
     active: &basis::NodeActiveBounds,
-    active_level: objective::LevelId,
-    lp_policy: &policy::LpBridgePolicy,
-    hint: Option<basis::LeafHint<'_>>,
-    cached_model: Option<&CachedLeafModel>,
+    req: &LeafDerivRequest<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<basis::ProvedClaim, cert::ViprError> {
     let warm_snap = dag.cached_basis().map(|c| c.snapshot.clone());
@@ -225,13 +231,13 @@ pub fn derive_exact_leaf_with_hint_cached_into_dag(
         let mut sink = dag.scoped_sink(scope);
         let input = LeafCoreInput {
             basis_ref: &basis_arc,
-            problem,
+            problem: req.problem,
             active,
-            active_level,
-            lp_policy,
-            hint,
+            active_level: req.active_level,
+            lp_policy: req.lp_policy,
+            hint: req.hint,
             warm_state: warm_snap.as_ref(),
-            cached_model,
+            cached_model: req.cached_model,
         };
         derive_leaf_core(&input, &mut sink, clock)?
     };
@@ -255,29 +261,22 @@ pub fn derive_exact_leaf_with_hint_into_fragment(
     hint: Option<basis::LeafHint<'_>>,
     clock: &mut clock::DetClock,
 ) -> Result<stitch::FragProvedClaim, cert::ViprError> {
-    derive_exact_leaf_with_hint_cached_into_fragment(
-        frag,
+    let req = LeafDerivRequest {
         problem,
-        node_id,
         active_level,
         lp_policy,
         hint,
-        None,
-        clock,
-    )
+        cached_model: None,
+    };
+    derive_exact_leaf_with_hint_cached_into_fragment(frag, node_id, &req, clock)
 }
 
 /// Cached variant of [`derive_exact_leaf_with_hint_into_fragment`] reusing a pre-lowered
 /// [`CachedLeafModel`] across repeated worker-local leaf derivations.
-#[allow(clippy::too_many_arguments)]
 pub fn derive_exact_leaf_with_hint_cached_into_fragment(
     frag: &mut stitch::FragmentBuilder,
-    problem: &problem::Problem,
     node_id: space_node::NodeId,
-    active_level: objective::LevelId,
-    lp_policy: &policy::LpBridgePolicy,
-    hint: Option<basis::LeafHint<'_>>,
-    cached_model: Option<&CachedLeafModel>,
+    req: &LeafDerivRequest<'_>,
     clock: &mut clock::DetClock,
 ) -> Result<stitch::FragProvedClaim, cert::ViprError> {
     let basis_arc = Arc::clone(frag.basis());
@@ -288,13 +287,13 @@ pub fn derive_exact_leaf_with_hint_cached_into_fragment(
     frag.set_scope(dag::StepScope::Node(node_id));
     let input = LeafCoreInput {
         basis_ref: &basis_arc,
-        problem,
+        problem: req.problem,
         active: &active,
-        active_level,
-        lp_policy,
-        hint,
+        active_level: req.active_level,
+        lp_policy: req.lp_policy,
+        hint: req.hint,
         warm_state: None,
-        cached_model,
+        cached_model: req.cached_model,
     };
     // Worker fragments do not share mutable DAG basis caches across threads.
     let (outcome, _worker_basis) = derive_leaf_core(&input, frag, clock)?;

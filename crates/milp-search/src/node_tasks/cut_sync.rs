@@ -268,16 +268,15 @@ pub(super) fn record_node_step_vipr(
     }
 
     if spawned.is_empty() {
-        let claim = cert_leaf::derive_exact_leaf_with_hint_cached_into_fragment(
-            frag,
-            &ctx.problems.problem,
-            node.id,
-            ctx.objective.active_level,
-            &mip_policy.lp_bridge,
-            None,
-            cached_leaf_model,
-            clk,
-        )?;
+        let req = cert_leaf::LeafDerivRequest {
+            problem: &ctx.problems.problem,
+            active_level: ctx.objective.active_level,
+            lp_policy: &mip_policy.lp_bridge,
+            hint: None,
+            cached_model: cached_leaf_model,
+        };
+        let claim =
+            cert_leaf::derive_exact_leaf_with_hint_cached_into_fragment(frag, node.id, &req, clk)?;
         frag.set_leaf_claim(node.id, claim)?;
     }
 

@@ -14,7 +14,7 @@ use crate::{disjunctive, record, working};
 
 /// Probe branch state inspected against conditional cardinality covering groups.
 #[derive(Clone, Copy, Debug)]
-pub struct ProbeRefutationContext<'a> {
+pub(crate) struct ProbeRefutationContext<'a> {
     /// Probed binary column slot.
     pub probe_col: u32,
     /// Fixed binary value tested in the probe branch (`0` or `1`).
@@ -27,7 +27,7 @@ pub struct ProbeRefutationContext<'a> {
 /// conditional covering group (`sum y_s <= K`, `K >= 1`) revealed by tightened bounds in `changes`.
 ///
 /// Returns `Ok(Some(witness))` if refuted (never mutating `ws`), or `Ok(None)` otherwise.
-pub fn check_conditional_covering_refutation(
+pub(crate) fn check_conditional_covering_refutation(
     ws: &working::Working,
     engine: &mut disjunctive::SparseBranchEngine,
     implications: &kernel::structure::ImplicationTable,

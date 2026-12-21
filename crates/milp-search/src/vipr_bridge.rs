@@ -286,14 +286,17 @@ pub(crate) fn finalize_tree_vipr(
             }
             let mut leaf_clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+            let req = cert::leaf::LeafDerivRequest {
+                problem: prob,
+                active_level,
+                lp_policy: &mip_policy.lp_bridge,
+                hint: None,
+                cached_model: cached_model.as_ref(),
+            };
             let claim_res = cert::leaf::derive_exact_leaf_with_hint_cached_into_dag(
                 rec.dag_mut(),
-                prob,
                 &active_bounds,
-                active_level,
-                &mip_policy.lp_bridge,
-                None,
-                cached_model.as_ref(),
+                &req,
                 &mut leaf_clk,
             );
             global_clock.merge_deltas([leaf_clk.take_delta()]);

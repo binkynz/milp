@@ -235,37 +235,42 @@ pub struct LpSolution {
     work_units: u64,
 }
 
+/// Optional payloads and counters bundled when constructing an [`LpSolution`].
+#[derive(Default)]
+pub(crate) struct LpSolutionParts {
+    pub(crate) objective: Option<number::Rational>,
+    pub(crate) safe_dual_bound: Option<number::Rational>,
+    pub(crate) primals: Vec<number::Rational>,
+    pub(crate) duals: Vec<number::Rational>,
+    pub(crate) reduced_costs: Vec<number::Rational>,
+    pub(crate) basis: Vec<BasisStatus>,
+    pub(crate) farkas: Option<FarkasProof>,
+    pub(crate) ray: Option<LpRay>,
+    pub(crate) pivots: u64,
+    pub(crate) work_units: u64,
+}
+
 impl LpSolution {
     /// Constructs a full [`LpSolution`] bundle.
-    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub(crate) fn new(
         status: Status,
         stop_reason: Option<StopReason>,
-        objective: Option<number::Rational>,
-        safe_dual_bound: Option<number::Rational>,
-        primals: Vec<number::Rational>,
-        duals: Vec<number::Rational>,
-        reduced_costs: Vec<number::Rational>,
-        basis: Vec<BasisStatus>,
-        farkas: Option<FarkasProof>,
-        ray: Option<LpRay>,
-        pivots: u64,
-        work_units: u64,
+        parts: LpSolutionParts,
     ) -> Self {
         Self {
             status,
             stop_reason,
-            objective,
-            safe_dual_bound,
-            primals,
-            duals,
-            reduced_costs,
-            basis,
-            farkas,
-            ray,
-            pivots,
-            work_units,
+            objective: parts.objective,
+            safe_dual_bound: parts.safe_dual_bound,
+            primals: parts.primals,
+            duals: parts.duals,
+            reduced_costs: parts.reduced_costs,
+            basis: parts.basis,
+            farkas: parts.farkas,
+            ray: parts.ray,
+            pivots: parts.pivots,
+            work_units: parts.work_units,
         }
     }
 
@@ -280,16 +285,14 @@ impl LpSolution {
         Self::new(
             Status::Optimal,
             Some(StopReason::Completed),
-            Some(objective.clone()),
-            Some(objective),
-            primals,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            pivots,
-            work_units,
+            LpSolutionParts {
+                objective: Some(objective.clone()),
+                safe_dual_bound: Some(objective),
+                primals,
+                pivots,
+                work_units,
+                ..Default::default()
+            },
         )
     }
 
@@ -299,16 +302,11 @@ impl LpSolution {
         Self::new(
             Status::Infeasible,
             Some(StopReason::Completed),
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            pivots,
-            work_units,
+            LpSolutionParts {
+                pivots,
+                work_units,
+                ..Default::default()
+            },
         )
     }
 
@@ -323,16 +321,12 @@ impl LpSolution {
         Self::new(
             Status::Unsolved,
             Some(stop_reason),
-            None,
-            safe_dual_bound,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            pivots,
-            work_units,
+            LpSolutionParts {
+                safe_dual_bound,
+                pivots,
+                work_units,
+                ..Default::default()
+            },
         )
     }
 

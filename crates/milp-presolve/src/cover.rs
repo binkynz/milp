@@ -27,13 +27,13 @@ mod refute;
 #[cfg(test)]
 mod tests;
 
-pub use self::conditional::{ProbeRefutationContext, check_conditional_covering_refutation};
-pub use self::extract::extract_covering_groups;
+pub(crate) use self::conditional::{ProbeRefutationContext, check_conditional_covering_refutation};
+pub(crate) use self::extract::extract_covering_groups;
 pub(crate) use self::refute::run_cardinality_covering_refutations;
 
 /// Cardinality sense of a [`CoveringGroup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum GroupSense {
+pub(crate) enum GroupSense {
     /// At most `budget_k` switches can be active (`sum y_s <= K`).
     AtMost,
     /// Exactly one switch must be active (`sum y_s == 1`, `budget_k == 1`).
@@ -42,7 +42,7 @@ pub enum GroupSense {
 
 /// Cardinality covering group `sum_{i=0..k} literal_i <= budget_k` (`budget_k >= 1`).
 #[derive(Clone, Debug)]
-pub struct CoveringGroup {
+pub(crate) struct CoveringGroup {
     /// Pairs `(col_slot, trigger_value)` where `y_i = 1` iff `x[col] == trigger_value`.
     pub literals: Vec<(u32, i64)>,
     /// Maximum number of active switches allowed simultaneously (`K >= 1`).

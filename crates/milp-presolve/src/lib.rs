@@ -19,9 +19,9 @@
 
 pub mod aggregate;
 pub mod clean;
-pub mod clique;
+pub(crate) mod clique;
 pub mod component;
-pub mod cover;
+pub(crate) mod cover;
 pub(crate) mod disjunctive;
 pub(crate) mod disjunctive_eval;
 pub mod emit;
@@ -29,20 +29,21 @@ mod emit_structure;
 pub mod indicator;
 mod indicator_shadow;
 pub(crate) mod math;
-pub mod pacer;
+pub(crate) mod pacer;
 pub mod postsolve;
 pub mod probing;
 mod probing_rank;
 pub mod record;
 pub mod reduce;
 pub mod replay;
-pub mod rule;
-pub mod trivial;
+pub(crate) mod rule;
+pub(crate) mod trivial;
 pub mod working;
 
 use milp_core::{clock, problem, space};
 use milp_model::{ablation, kernel, policy};
 
+pub use clique::CliqueAnalysis;
 pub use rule::{
     CostClass, PresolveRule, PresolveRuleRegistry, ReductionYield, RuleContext, RuleStatus,
 };
@@ -169,13 +170,16 @@ impl Presolve {
 
             // 2. Native six-phase indicator pass (gated by yield/triggers after round 0).
             if let Some(c) = run_gated_rule(
-                &registry,
+                RulePassArgs {
+                    registry: &registry,
+                    ablation,
+                    round_idx,
+                    cap: presolve_pass_sub_ticks(cur_nnz, 6, effort),
+                },
                 ablation::PresolveRuleId::Indicator,
                 &mut ws,
                 &mut ctx,
-                ablation,
                 &mut gates.indicator,
-                (round_idx, presolve_pass_sub_ticks(cur_nnz, 6, effort)),
                 frame.clock_mut(),
             )? {
                 return Ok(infeasible_outcome(
@@ -193,13 +197,16 @@ impl Presolve {
             // 3. Linear matrix reductions: coefficient tightening, parallel rows, and fast columns.
             if policy.strengthen.is_on()
                 && let Some(c) = run_gated_rule(
-                    &registry,
+                    RulePassArgs {
+                        registry: &registry,
+                        ablation,
+                        round_idx,
+                        cap: presolve_pass_sub_ticks(cur_nnz, 5, effort),
+                    },
                     ablation::PresolveRuleId::TightenCoeff,
                     &mut ws,
                     &mut ctx,
-                    ablation,
                     &mut gates.tighten_coeff,
-                    (round_idx, presolve_pass_sub_ticks(cur_nnz, 5, effort)),
                     frame.clock_mut(),
                 )?
             {
@@ -210,13 +217,16 @@ impl Presolve {
                 ));
             }
             if let Some(c) = run_gated_rule(
-                &registry,
+                RulePassArgs {
+                    registry: &registry,
+                    ablation,
+                    round_idx,
+                    cap: presolve_pass_sub_ticks(cur_nnz, 5, effort),
+                },
                 ablation::PresolveRuleId::ParallelRows,
                 &mut ws,
                 &mut ctx,
-                ablation,
                 &mut gates.parallel_rows,
-                (round_idx, presolve_pass_sub_ticks(cur_nnz, 5, effort)),
                 frame.clock_mut(),
             )? {
                 return Ok(infeasible_outcome(
@@ -227,11 +237,14 @@ impl Presolve {
             }
             let fast_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
             if let Some(c) = run_fast_column_reductions(
-                &registry,
+                RulePassArgs {
+                    registry: &registry,
+                    ablation,
+                    round_idx,
+                    cap: fast_cap,
+                },
                 &mut ws,
                 &mut ctx,
-                ablation,
-                (round_idx, fast_cap),
                 &mut gates,
                 frame.clock_mut(),
             )? {
@@ -282,11 +295,14 @@ impl Presolve {
             if rerun_fast {
                 let post_cap = presolve_pass_sub_ticks(ws.total_live_nnz().max(1), 5, effort);
                 if let Some(c) = run_fast_column_reductions(
-                    &registry,
+                    RulePassArgs {
+                        registry: &registry,
+                        ablation,
+                        round_idx,
+                        cap: post_cap,
+                    },
                     &mut ws,
                     &mut ctx,
-                    ablation,
-                    (round_idx, post_cap),
                     &mut gates,
                     frame.clock_mut(),
                 )? {
@@ -492,22 +508,29 @@ fn ws_revision(ws: &working::Working) -> usize {
         .saturating_add(ws.cliques.weakened_rows.len())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct RulePassArgs<'a> {
+    registry: &'a PresolveRuleRegistry,
+    ablation: &'a ablation::AblationOverrides,
+    round_idx: usize,
+    cap: u64,
+}
+
 fn run_gated_rule(
-    registry: &PresolveRuleRegistry,
+    args: RulePassArgs<'_>,
     id: ablation::PresolveRuleId,
     ws: &mut working::Working,
     ctx: &mut RuleContext<'_>,
-    ablation: &ablation::AblationOverrides,
     gate: &mut PassGate,
-    round_and_cap: (usize, u64),
     clock: &mut clock::DetClock,
 ) -> Result<Option<record::Contradiction>, record::PresolveError> {
-    let (round_idx, cap) = round_and_cap;
-    if !gate.should_run(round_idx, ws_revision(ws)) {
+    if !gate.should_run(args.round_idx, ws_revision(ws)) {
         return Ok(None);
     }
-    let Some(yld) = registry.run_rule(id, ws, ctx, ablation, cap, clock)? else {
+    let Some(yld) = args
+        .registry
+        .run_rule(id, ws, ctx, args.ablation, args.cap, clock)?
+    else {
         return Ok(None);
     };
     match yld.status {
@@ -521,22 +544,18 @@ fn run_gated_rule(
 }
 
 fn run_fast_column_reductions(
-    registry: &PresolveRuleRegistry,
+    args: RulePassArgs<'_>,
     ws: &mut working::Working,
     ctx: &mut RuleContext<'_>,
-    ablation: &ablation::AblationOverrides,
-    round_and_cap: (usize, u64),
     gates: &mut RoundPassGates,
     clock: &mut clock::DetClock,
 ) -> Result<Option<record::Contradiction>, record::PresolveError> {
     if let Some(c) = run_gated_rule(
-        registry,
+        args,
         ablation::PresolveRuleId::SubstEq,
         ws,
         ctx,
-        ablation,
         &mut gates.subst_eq,
-        round_and_cap,
         clock,
     )? {
         return Ok(Some(c));
@@ -545,13 +564,11 @@ fn run_fast_column_reductions(
         return Ok(None);
     }
     if let Some(c) = run_gated_rule(
-        registry,
+        args,
         ablation::PresolveRuleId::ParallelCols,
         ws,
         ctx,
-        ablation,
         &mut gates.parallel_cols,
-        round_and_cap,
         clock,
     )? {
         return Ok(Some(c));
@@ -560,13 +577,11 @@ fn run_fast_column_reductions(
         return Ok(None);
     }
     run_gated_rule(
-        registry,
+        args,
         ablation::PresolveRuleId::DualFix,
         ws,
         ctx,
-        ablation,
         &mut gates.dual_fix,
-        round_and_cap,
         clock,
     )
 }

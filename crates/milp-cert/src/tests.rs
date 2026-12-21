@@ -302,17 +302,15 @@ fn leaf_helpers_cache_basis_reuse_model_and_tag_scope_accurately() {
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
 
     // Without active cutoff premise, steps must be tagged Global and basis must be cached.
-    let claim = leaf::derive_exact_leaf_with_hint_cached_into_dag(
-        &mut d,
-        &prob,
-        &active,
-        lvl,
-        &pol.lp_bridge,
-        None,
-        Some(&cached_model),
-        &mut clk,
-    )
-    .expect("leaf");
+    let req = leaf::LeafDerivRequest {
+        problem: &prob,
+        active_level: lvl,
+        lp_policy: &pol.lp_bridge,
+        hint: None,
+        cached_model: Some(&cached_model),
+    };
+    let claim = leaf::derive_exact_leaf_with_hint_cached_into_dag(&mut d, &active, &req, &mut clk)
+        .expect("leaf");
     assert_eq!(d.step_scope(claim.step()), Some(dag::StepScope::Global));
     assert!(d.cached_basis().is_some());
 

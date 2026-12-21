@@ -418,9 +418,11 @@ fn cone(
                 .map_err(|err| map_builder_error(err, "cone::linear_row"))?;
         } else if let problem::constraint::ConstraintKind::Indicator(ind) = constraint.kind() {
             if let Some(pt) = base_point {
-                let lit_val = pt
+                let lit_rat = pt
                     .get(ind.literal().slot())
-                    .and_then(number::Rational::as_i128)
+                    .ok_or(RecessionBuildError::Invariant("cone::short_base_point"))?;
+                let lit_val = lit_rat
+                    .as_i128()
                     .ok_or(RecessionBuildError::UnsupportedShape)?;
                 if lit_val == i128::from(ind.active_on().value()) {
                     if ind.mode().includes_if() {
@@ -522,7 +524,7 @@ fn outside_recession_at(
     for &(col, coeff) in ind.terms() {
         let v = pt
             .get(col.slot())
-            .ok_or(RecessionBuildError::UnsupportedShape)?;
+            .ok_or(RecessionBuildError::Invariant("cone::short_base_point"))?;
         if coeff != 0 {
             act += number::Rational::from(i128::from(coeff)) * v;
         }

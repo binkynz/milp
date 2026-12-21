@@ -13,40 +13,40 @@ use super::{
 };
 
 /// Bound-propagation, activity, GCD scaling, and cardinality fixpoint cleanup rule.
-pub struct CleanRule;
+pub(super) struct CleanRule;
 
 /// Multi-phase native indicator normalization and tightening rule.
-pub struct IndicatorRule;
+pub(super) struct IndicatorRule;
 
 /// Linear coefficient tightening rule.
-pub struct TightenCoeffRule;
+pub(super) struct TightenCoeffRule;
 
 /// Parallel linear row merging rule.
-pub struct ParallelRowsRule;
+pub(super) struct ParallelRowsRule;
 
 /// Net-fill equality substitution and Markowitz aggregation rule.
-pub struct SubstEqRule;
+pub(super) struct SubstEqRule;
 
 /// Parallel column detection and merging rule.
-pub struct ParallelColsRule;
+pub(super) struct ParallelColsRule;
 
 /// Dual lock fixing and dominance reduction rule.
-pub struct DualFixRule;
+pub(super) struct DualFixRule;
 
 /// Clique and implication graph extraction rule.
-pub struct CliqueRule;
+pub(super) struct CliqueRule;
 
 /// Generalized upper-bound linking rule over extracted cliques.
-pub struct LinkGubsRule;
+pub(super) struct LinkGubsRule;
 
 /// Ranked binary/switch probing and covering refutation rule.
-pub struct ProbingRule;
+pub(super) struct ProbingRule;
 
 /// Strongly connected component equivalence harvesting rule over binary implications.
-pub struct ImplicationSccRule;
+pub(super) struct ImplicationSccRule;
 
 /// LP-free exact solver for trivial disconnected components.
-pub struct TrivialComponentsRule;
+pub(super) struct TrivialComponentsRule;
 
 pub(super) static CLEAN_RULE: CleanRule = CleanRule;
 pub(super) static INDICATOR_RULE: IndicatorRule = IndicatorRule;

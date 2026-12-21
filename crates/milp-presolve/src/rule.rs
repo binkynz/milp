@@ -11,12 +11,6 @@ use milp_model::ablation::{AblationOverrides, ComponentId, PresolveRuleId};
 use milp_model::kernel::enum_table::EnumTable;
 use milp_model::policy;
 
-pub use builtins::{
-    CleanRule, CliqueRule, DualFixRule, ImplicationSccRule, IndicatorRule, LinkGubsRule,
-    ParallelColsRule, ParallelRowsRule, ProbingRule, SubstEqRule, TightenCoeffRule,
-    TrivialComponentsRule,
-};
-
 use super::{PassGate, clique, component, record, working};
 
 /// Relative computational cost tier of a [`PresolveRule`].

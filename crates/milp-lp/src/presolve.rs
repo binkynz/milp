@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Outcome of attempting an exact presolved solve before direct unpresolved fallback.
-pub enum PresolvedRun {
+pub(crate) enum PresolvedRun {
     /// Presolved solve produced a certified terminal [`LpSolution`].
     Done {
         /// Certified solution bundle.
@@ -51,7 +51,7 @@ fn done_run(solution: LpSolution, extra_pivots: u64) -> PresolvedRun {
 }
 
 /// Immutable original scaled model inputs needed to verify postsolved original coordinates.
-pub struct PresolveInput<'a> {
+pub(crate) struct PresolveInput<'a> {
     /// Original scaled simplex model.
     pub model: &'a simplex_model::Model,
     /// Simplex policy applied to the reduced session.

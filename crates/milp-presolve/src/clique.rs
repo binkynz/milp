@@ -187,7 +187,7 @@ fn extract_dedup_cliques(
 
 /// Runs clique/GUB detection, binary implication closure, Tarjan SCC equivalence
 /// extraction, and clique-partitioned activity tightening without losing partial progress.
-pub fn run(
+pub(super) fn run(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
     cancel: Option<&clock::CancelToken>,
@@ -467,7 +467,7 @@ pub fn run(
 ///
 /// It runs in its own frame after [`run`]: one link costs a single row scan plus one covering
 /// clique, whereas the full clique partition can exhaust its frame on a few hub rows.
-pub fn link_gubs(
+pub(super) fn link_gubs(
     ws: &mut working::Working,
     analysis: &mut CliqueAnalysis,
     cancel: Option<&clock::CancelToken>,

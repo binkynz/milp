@@ -10,7 +10,7 @@ use crate::working;
 /// Collects all cardinality switch budgets `sum_{i} y_i <= K` (`K >= 1`) from BOTH
 /// native cardinalities (`AtMost`, `AtLeast`, `Equal`) and normalized linear binary rows.
 #[must_use]
-pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
+pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
     let mut groups = Vec::new();
 
     for card in &ws.form.cardinalities {

@@ -19,7 +19,7 @@ const TINY_BLOCK_MAX_ENUM_POINTS: usize = 256;
 
 /// Attempts to solve all eligible trivial disconnected components in `ws` directly
 /// without calling any simplex LP solver.
-pub fn solve_trivial_components(
+pub(super) fn solve_trivial_components(
     ws: &mut working::Working,
     problem: &problem::Problem,
     decomp: &component::Decomposition,

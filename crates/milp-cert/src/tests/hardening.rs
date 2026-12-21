@@ -1094,14 +1094,17 @@ fn cached_leaf_model_reuses_identical_problem_and_rebuilds_on_switch() {
 
         for nid in [n_lo, n_hi] {
             let bounds = rec.node_bounds(nid).cloned().expect("bounds");
+            let req = leaf::LeafDerivRequest {
+                problem: &prob_a,
+                active_level: lvl_a,
+                lp_policy: &pol.lp_bridge,
+                hint: None,
+                cached_model: cache,
+            };
             let claim = leaf::derive_exact_leaf_with_hint_cached_into_dag(
                 rec.dag_mut(),
-                &prob_a,
                 &bounds,
-                lvl_a,
-                &pol.lp_bridge,
-                None,
-                cache,
+                &req,
                 &mut clk,
             )
             .expect("leaf");

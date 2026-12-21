@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Default per-rung simplex pivot ceiling for tight-tolerance polishing.
-pub const POLISH_PIVOTS: u32 = 20_000;
+const POLISH_PIVOTS: u32 = 20_000;
 
 /// Exhausted budget passed when a caller's finite pivot or work budget is spent so polishing
 /// refuses to run instead of interpreting `None` as unlimited.
@@ -26,7 +26,7 @@ pub(crate) const ZERO_BUDGET: simplex_solve::Budget =
     simplex_solve::Budget::new(simplex_solve::Pivots::new(0)).with_work(clock::QuantizedCap::ZERO);
 
 /// Inputs bundled for basis verification and tight-tolerance polishing fallback.
-pub struct PolishContext<'a> {
+pub(crate) struct PolishContext<'a> {
     /// Scaled-space verification target.
     pub target: VerifyTarget<'a>,
     /// Optional mirror view used to check unbounded recession rays on open sides.
@@ -36,7 +36,7 @@ pub struct PolishContext<'a> {
 }
 
 /// Exact verified result of reconstructing or polishing an optimal simplex basis.
-pub enum VerifiedBasis {
+pub(crate) enum VerifiedBasis {
     /// Certified improving recession ray proving primal unboundedness.
     Unbounded {
         /// Original-space exact integer ray.
@@ -59,7 +59,7 @@ pub enum VerifiedBasis {
 }
 
 /// Result of in-session polishing for a zero-cost feasibility surrogate session.
-pub enum FeasPolishOutcome {
+pub(crate) enum FeasPolishOutcome {
     /// Exact primal feasible basis verified.
     Optimal {
         /// Extra simplex pivots spent during polishing.

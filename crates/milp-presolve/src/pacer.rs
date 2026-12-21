@@ -16,7 +16,7 @@ const DEFAULT_MAX_IMPLICATION_ONLY_ROUNDS: usize = 2;
 
 /// Configuration governing [`PresolvePacer`] stopping thresholds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PacerConfig {
+pub(super) struct PacerConfig {
     /// Minimum completed rounds before tail-yield stopping activates.
     pub min_rounds_before_least: usize,
     /// Per-mille removal floor for tail-yield termination.
@@ -28,7 +28,7 @@ pub struct PacerConfig {
 impl PacerConfig {
     /// Builds conservative defaults matching [`policy::PresolvePolicy`].
     #[must_use]
-    pub fn from_policy(policy: policy::PresolvePolicy) -> Self {
+    pub(super) fn from_policy(policy: policy::PresolvePolicy) -> Self {
         Self {
             min_rounds_before_least: policy.budget.min_rounds_before_least.as_usize(),
             least_removed_per_mille: policy.budget.least_removed_per_mille.get() as usize,
@@ -39,7 +39,7 @@ impl PacerConfig {
 
 /// Cumulative counters captured at a round boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RoundSnapshot {
+pub(super) struct RoundSnapshot {
     /// Live nonzeros across linear, indicator, and cardinality rows.
     pub live_nnz: usize,
     /// Count of uneliminated columns.
@@ -65,7 +65,7 @@ pub struct RoundSnapshot {
 impl RoundSnapshot {
     /// Captures a deterministic snapshot from `ws`, optional `cliques`, and `view`.
     #[must_use]
-    pub fn capture(
+    pub(super) fn capture(
         ws: &working::Working,
         cliques: Option<&clique::CliqueAnalysis>,
         view: clock::ClockView<'_>,
@@ -90,7 +90,7 @@ impl RoundSnapshot {
 
 /// Reason the pacer recommended terminating the presolve round loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaceStopReason {
+pub(super) enum PaceStopReason {
     /// Round produced zero structural removals, records, tightenings, or implication credits.
     NoProgress,
     /// Removal tail stayed below the configured per-mille floor after minimum rounds.
@@ -99,7 +99,7 @@ pub enum PaceStopReason {
 
 /// Decision returned after evaluating one completed presolve round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaceDecision {
+pub(super) enum PaceDecision {
     /// Continue executing subsequent presolve rounds.
     Continue,
     /// Stop the round loop cleanly with the given reason.
@@ -108,7 +108,7 @@ pub enum PaceDecision {
 
 /// Per-round progress summary computed by [`PresolvePacer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RoundProgress {
+pub(super) struct RoundProgress {
     /// Net removed live nonzeros.
     pub removed_nnz: usize,
     /// Net removed live columns.
@@ -132,7 +132,7 @@ pub struct RoundProgress {
 impl RoundProgress {
     /// Returns `true` when the round modified the working model.
     #[must_use]
-    pub const fn modified_model(self) -> bool {
+    pub(super) const fn modified_model(self) -> bool {
         self.records_added > 0
             || self.removed_nnz > 0
             || self.removed_cols > 0
@@ -142,7 +142,7 @@ impl RoundProgress {
 
 /// Tracks multi-round presolve yield using [`clock::ClockView`] exclusively.
 #[derive(Clone, Debug)]
-pub struct PresolvePacer {
+pub(super) struct PresolvePacer {
     config: PacerConfig,
     implication_streak: usize,
 }
@@ -150,7 +150,7 @@ pub struct PresolvePacer {
 impl PresolvePacer {
     /// Creates a new pacer configured from `config`.
     #[must_use]
-    pub const fn new(config: PacerConfig) -> Self {
+    pub(super) const fn new(config: PacerConfig) -> Self {
         Self {
             config,
             implication_streak: 0,
@@ -158,7 +158,7 @@ impl PresolvePacer {
     }
 
     /// Evaluates one completed round from `before` to `after` after `completed_rounds` rounds.
-    pub fn finish_round(
+    pub(super) fn finish_round(
         &mut self,
         completed_rounds: usize,
         before: RoundSnapshot,

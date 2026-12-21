@@ -12,6 +12,7 @@ use milp_simplex::{
 };
 
 use super::{ExactLpSession, SessionPhase};
+use crate::outcome::LpSolutionParts;
 use crate::polish::{self, PolishContext, VerifiedBasis};
 use crate::presolve::{self, PresolveInput, PresolvedRun};
 use crate::reconstruct::{self, VerifyTarget};
@@ -244,16 +245,12 @@ impl ExactLpSession {
                 return Ok(LpSolution::new(
                     Status::Cutoff,
                     Some(StopReason::Completed),
-                    None,
-                    Some(bound),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    None,
-                    self.pivots(),
-                    self.work_units(),
+                    LpSolutionParts {
+                        safe_dual_bound: Some(bound),
+                        pivots: self.pivots(),
+                        work_units: self.work_units(),
+                        ..Default::default()
+                    },
                 ));
             }
             simplex_solve::Outcome::Unsolved(unsolved) => {
@@ -470,16 +467,17 @@ impl ExactLpSession {
         Ok(LpSolution::new(
             Status::Optimal,
             Some(StopReason::Completed),
-            Some(orig_obj),
-            safe_dual,
-            unscaled_primals,
-            duals,
-            reduced_costs,
-            basis,
-            None,
-            None,
-            self.pivots(),
-            self.work_units(),
+            LpSolutionParts {
+                objective: Some(orig_obj),
+                safe_dual_bound: safe_dual,
+                primals: unscaled_primals,
+                duals,
+                reduced_costs,
+                basis,
+                pivots: self.pivots(),
+                work_units: self.work_units(),
+                ..Default::default()
+            },
         ))
     }
 
@@ -487,16 +485,12 @@ impl ExactLpSession {
         LpSolution::new(
             Status::Unbounded,
             Some(StopReason::Completed),
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some(ray),
-            self.pivots(),
-            self.work_units(),
+            LpSolutionParts {
+                ray: Some(ray),
+                pivots: self.pivots(),
+                work_units: self.work_units(),
+                ..Default::default()
+            },
         )
     }
 
@@ -531,16 +525,12 @@ impl ExactLpSession {
         LpSolution::new(
             Status::Infeasible,
             Some(StopReason::Completed),
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Some(FarkasProof::new(unscaled_mults, margin)),
-            None,
-            self.pivots(),
-            work_units,
+            LpSolutionParts {
+                farkas: Some(FarkasProof::new(unscaled_mults, margin)),
+                pivots: self.pivots(),
+                work_units,
+                ..Default::default()
+            },
         )
     }
 }
