@@ -28,7 +28,7 @@ pub(crate) fn dual_fix_with_policy(
         ws,
         acceptance,
         probing_roi,
-        super::dominance::DominanceScope::OpenOnly,
+        true,
         cancel,
         clock,
     )?;

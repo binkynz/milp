@@ -6,8 +6,6 @@
 //! diverting cleanly to in-place primal sifting whenever flips, infeasibility, or integer range limits
 //! trigger.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 
 mod submodel;
@@ -394,7 +392,7 @@ impl DualSub {
         &mut self,
         (parent_model, parent_scaling): (&model::Model, &scale::Scaling),
         parent_state: &mut state::State,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         counters: &mut counter::Counters,
         pivots: solve::Pivots,
         clock: &mut clock::DetClock,

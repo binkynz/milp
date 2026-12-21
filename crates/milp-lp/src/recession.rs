@@ -9,7 +9,6 @@
 //! Dantzig (1963). Linear Programming and Extensions. Princeton University Press.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
 
 use num_traits::{Signed as _, Zero as _};
 
@@ -78,7 +77,7 @@ pub(crate) fn ray(
     mirror: &crate::MirrorView<'_>,
     policy: simplex_policy::SimplexPolicy,
     budget: simplex_solve::Budget,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> Option<crate::LpRay> {
     match settle(mirror, policy, budget, cancel, work_clock) {
@@ -94,10 +93,10 @@ pub fn settle(
     mirror: &crate::MirrorView<'_>,
     policy: simplex_policy::SimplexPolicy,
     budget: simplex_solve::Budget,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> RecessionVerdict {
-    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+    if clock::CancelToken::any_cancelled(cancel) {
         return RecessionVerdict::Undecided {
             reason: crate::StopReason::Cancelled,
         };

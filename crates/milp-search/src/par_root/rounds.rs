@@ -35,7 +35,6 @@ pub(super) fn run_parallel_rounds(
     let observer = &mut *targets.observer;
 
     let par_pol = &mip_policy.search.par_root;
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let prob = &ctx.problems.problem;
     let mut cut_loop_advanced = false;
     let mut cut_loop_lp: Option<Box<session::LpSession>> = None;
@@ -392,7 +391,7 @@ pub(super) fn run_parallel_rounds(
                     settle_cap,
                     Some(settlement),
                     mip_policy.lp_bridge.aux_settle_adopt_settled,
-                    cancel_atomic,
+                    cancel,
                     active_clk,
                 )
             })?;

@@ -58,7 +58,7 @@ pub struct ReplayReport {
     pub contradiction_confirmed: bool,
 }
 
-/// Independently verifies every record in `records` against a fresh [`working::Working`]
+/// Independently verifies every record in `records` against a fresh working
 /// copy of `orig_problem`, and confirms `contradiction` when supplied.
 pub fn verify_replay(
     orig_problem: &problem::Problem,

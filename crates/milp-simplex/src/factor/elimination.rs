@@ -9,7 +9,7 @@
 //! - Zahari Zlatev (1980). On some pivotal strategies in Gaussian elimination by sparse technique. SIAM Journal on Numerical Analysis 17(1):18-30.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use milp_core::clock;
 
 use crate::factor::{active, elimination_dense, eta, submatrix, upper};
 use crate::index::{self, Key as _};
@@ -17,12 +17,12 @@ use crate::{policy, session};
 use crate::{slot, sparse};
 
 #[inline]
-fn cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
+    clock::CancelToken::any_cancelled(cancel)
 }
 
 pub(super) struct Cancel<'a> {
-    flag: Option<&'a AtomicBool>,
+    flag: Option<&'a clock::CancelToken>,
 }
 
 impl Cancel<'_> {
@@ -118,7 +118,7 @@ impl Elimination {
         matrix: &sparse::Lines<slot::Row, f64>,
         threshold: f64,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Completion, session::InvariantError> {
         if cancelled(cancel) {
             return Ok(Completion::Cancelled);

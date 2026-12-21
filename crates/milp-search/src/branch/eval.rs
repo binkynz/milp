@@ -1,8 +1,6 @@
 //! Search-node evaluation utilities handling exact dual-bound domination, fractional candidate
 //! extraction, dual-bound polish triggers, and relaxation solving with optional tree cuts.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::problem::{self, objective};
 use milp_core::space::validity;
 use milp_core::{clock, domain, row_origin};
@@ -84,7 +82,7 @@ pub struct RelaxSolveRequest<'a> {
     /// Safe scaled integer LP objective cutoff.
     pub lp_cutoff: Option<i64>,
     /// Cooperative cancellation flag.
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel: Option<&'a clock::CancelToken>,
 }
 
 pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(

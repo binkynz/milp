@@ -256,7 +256,7 @@ pub(crate) fn incumbent_from_heur_candidate(
     let res = candidate::CandidateEvaluator::evaluate(
         eval_req,
         candidate::CandidatePoint::OriginalRational(orig_rats),
-        input.cancel.map(clock::CancelToken::as_atomic),
+        input.cancel,
         clk,
     );
     let inc_state = res.incumbent?;

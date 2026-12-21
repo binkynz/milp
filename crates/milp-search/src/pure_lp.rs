@@ -246,7 +246,7 @@ fn run_lp(
 ) -> Result<session::LpOutcome, search::SearchError> {
     let weights = dispatch.mip_policy.execution.family_weights();
     let mut work_clock = clock::DetClock::new(clock::WorkerId::MAIN, weights);
-    let cancel = dispatch.cancel.map(clock::CancelToken::as_atomic);
+    let cancel = dispatch.cancel;
     let outcome = lp.solve(req, cancel, &mut work_clock)?;
     let delta = work_clock.take_delta();
     let spent = delta.sub_ticks();
@@ -274,7 +274,6 @@ fn settle(
         cancel,
         allowance,
     } = *dispatch;
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let mut work_clock =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let saved_basis = Some(lp.capture_basis(basis::CaptureWeights::from(
@@ -325,7 +324,7 @@ fn settle(
                             lp,
                             &bundle.kernel_model,
                             allowance.left(global_clock),
-                            cancel_atomic,
+                            cancel,
                             &mut work_clock,
                         )
                     {
@@ -342,7 +341,7 @@ fn settle(
                         let check_res = candidate::CandidateEvaluator::evaluate(
                             eval_req,
                             candidate::CandidatePoint::ReducedRational(values),
-                            cancel_atomic,
+                            cancel,
                             &mut work_clock,
                         );
                         if let Some(ref inc) = check_res.incumbent {
@@ -408,7 +407,7 @@ fn settle(
                 lp,
                 &bundle.kernel_model,
                 allowance.left(global_clock),
-                cancel_atomic,
+                cancel,
                 &mut work_clock,
             ) {
                 completion::CompletionStatus::OptimalExact { values } => {
@@ -431,12 +430,8 @@ fn settle(
                 cutoff_rule: candidate::CutoffRule::AtMost,
                 source: space::lazy::Source::Node,
             };
-            let check_res = candidate::CandidateEvaluator::evaluate(
-                eval_req,
-                point,
-                cancel_atomic,
-                &mut work_clock,
-            );
+            let check_res =
+                candidate::CandidateEvaluator::evaluate(eval_req, point, cancel, &mut work_clock);
             let eval_delta = work_clock.take_delta();
             global_clock.merge_deltas([eval_delta]);
 
@@ -451,7 +446,7 @@ fn settle(
                     &ctx.problems.kernel_model,
                     polish_work,
                     &mut work_clock,
-                    cancel_atomic,
+                    cancel,
                 )
                 .map(|raw| ctx.objective.snap_rational_to_lattice(&raw))
             };

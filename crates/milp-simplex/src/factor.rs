@@ -20,7 +20,7 @@ pub(in crate::factor) mod submatrix;
 mod upper;
 pub(in crate::factor) mod upper_table;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use milp_core::clock;
 
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::route as reach;
@@ -30,8 +30,8 @@ use crate::sparse::{self, scattered};
 use crate::{index, slot};
 
 #[inline]
-fn cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
+    clock::CancelToken::any_cancelled(cancel)
 }
 
 // B = L·U with Forrest-Tomlin row etas R carried between factorisations, and the work its
@@ -142,7 +142,7 @@ impl Factor {
         &mut self,
         basic: &mut index::Vec<slot::Position, slot::Var>,
         matrix: &sparse::Lines<slot::Row, f64>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Factorised, session::InvariantError> {
         if !self.workspace.elimination.fits(basic, matrix) {
             return Err(session::InvariantError {
@@ -550,7 +550,7 @@ impl Factor {
         &mut self,
         basic: &index::Vec<slot::Position, slot::Var>,
         matrix: &sparse::Lines<slot::Row, f64>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<elimination::Completion, session::InvariantError> {
         self.factors.update.clear();
         self.workspace.scratch.discard_spike();

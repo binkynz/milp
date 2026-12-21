@@ -1,14 +1,14 @@
 //! Exact primal-dual basis reconstruction over `milp-exact` (`dixon` + `linear`).
 //!
 //! Solves `B x_B = b - A_N x_N` and `B^T y_N = c_B` via p-adic lifting with sparse Markowitz
-//! fallback, threading cooperative atomic cancellation (`abort: Option<&AtomicBool>`) through
+//! fallback, threading cooperative cancellation (`abort: Option<&clock::CancelToken>`) through
 //! both solvers.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
 
 use num_traits::{One as _, Zero as _};
 
+use milp_core::clock;
 use milp_exact::{dixon, linear, number};
 use milp_simplex::{bound as simplex_bound, model as simplex_model, session as simplex_session};
 
@@ -152,19 +152,20 @@ impl DirectLinearSystem {
         unknowns: usize,
         dixon: linear::DixonPolicy,
         limit: linear::Limit,
-        abort: Option<&AtomicBool>,
+        abort: Option<&clock::CancelToken>,
     ) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
+        let abort_flag = abort.map(clock::CancelToken::as_atomic);
         match &self.wide_rows {
-            Some(wide) => {
-                linear::solve_bigint_scaled_with(unknowns, wide, &self.rhs, dixon, limit, abort)
-            }
+            Some(wide) => linear::solve_bigint_scaled_with(
+                unknowns, wide, &self.rhs, dixon, limit, abort_flag,
+            ),
             None => linear::solve_i64_scaled_with(
                 unknowns,
                 &self.i64_rows,
                 &self.rhs,
                 dixon,
                 limit,
-                abort,
+                abort_flag,
             ),
         }
     }
@@ -237,9 +238,10 @@ pub fn solve_primal_basis_system(
     rows: &[Vec<(u32, i64)>],
     rhs: &[num_bigint::BigInt],
     limit: linear::Limit,
-    abort: Option<&AtomicBool>,
+    abort: Option<&clock::CancelToken>,
 ) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
-    linear::solve_i64_scaled_with(k, rows, rhs, linear::DixonPolicy::AlwaysFirst, limit, abort)
+    let flag = abort.map(clock::CancelToken::as_atomic);
+    linear::solve_i64_scaled_with(k, rows, rhs, linear::DixonPolicy::AlwaysFirst, limit, flag)
 }
 
 /// Solves a square `i64`-coefficient dual basis system `B^T y = c_B` via p-adic Dixon lifting
@@ -250,15 +252,16 @@ pub fn solve_dual_basis_system(
     bt_rows: &[Vec<(u32, i64)>],
     c_b_rhs: &[num_bigint::BigInt],
     limit: linear::Limit,
-    abort: Option<&AtomicBool>,
+    abort: Option<&clock::CancelToken>,
 ) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
+    let flag = abort.map(clock::CancelToken::as_atomic);
     linear::solve_i64_scaled_with(
         k,
         bt_rows,
         c_b_rhs,
         linear::DixonPolicy::AlwaysFirst,
         limit,
-        abort,
+        flag,
     )
 }
 
@@ -269,7 +272,7 @@ pub(crate) fn reconstruct_basis_exact(
     target: &VerifyTarget<'_>,
     sess: &simplex_session::Session,
     basis_snap: &simplex_session::snapshot::Snapshot,
-    abort: Option<&AtomicBool>,
+    abort: Option<&clock::CancelToken>,
 ) -> Option<ReconstructedBasis> {
     reconstruct_basis_exact_with_limit(target, sess, basis_snap, linear::Limit::Unlimited, abort)
 }
@@ -282,7 +285,7 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
     sess: &simplex_session::Session,
     basis_snap: &simplex_session::snapshot::Snapshot,
     limit: linear::Limit,
-    abort: Option<&AtomicBool>,
+    abort: Option<&clock::CancelToken>,
 ) -> Option<ReconstructedBasis> {
     if target.col_ids.len() != target.prime_bounds.len()
         || target.costs_min.len() != target.prime_bounds.len()
@@ -447,7 +450,7 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
         &dual_rhs,
         linear::DixonPolicy::AlwaysFirst,
         limit,
-        abort,
+        abort.map(clock::CancelToken::as_atomic),
     )?;
     let ((mut x_b_nums, mut x_den), (mut y_n_nums, mut y_den)) = pair.solution;
     verify::normalize_positive_den(&mut x_b_nums, &mut x_den);
@@ -570,7 +573,7 @@ fn reconstruct_rational_fallback(
     ctx: &verify::EvalContext<'_>,
     nonbasic_vals: &[i64],
     limit: linear::Limit,
-    abort: Option<&AtomicBool>,
+    abort: Option<&clock::CancelToken>,
 ) -> Option<ReconstructedBasis> {
     let basic_count = ctx.col_to_basic.iter().filter(|&&b| b != u32::MAX).count();
     if basic_count == 0 && ctx.nonbasic_rows.is_empty() {
@@ -617,8 +620,9 @@ fn reconstruct_rational_fallback(
         eqs.push((map, rhs));
     }
 
+    let flag = abort.map(clock::CancelToken::as_atomic);
     let solved =
-        linear::solve_rational_scaled_with(eqs, linear::DixonPolicy::AlwaysFirst, limit, abort)?;
+        linear::solve_rational_scaled_with(eqs, linear::DixonPolicy::AlwaysFirst, limit, flag)?;
     let (numer_map, mut common_den) = solved.solution;
     if common_den.is_zero() {
         return None;

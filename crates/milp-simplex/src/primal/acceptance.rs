@@ -9,8 +9,6 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 
 use crate::basis::{self, inverse, unscaled, verification};
@@ -93,7 +91,7 @@ pub(crate) struct VerifyContext<'a> {
     pub(crate) allowance: domain::Allowance,
     pub(crate) scope: partition::scope::ColumnScope<'a>,
     pub(crate) dual_scope: DualCheckScope,
-    pub(crate) cancel: Option<&'a AtomicBool>,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
 /// Unperturbs, verifies residuals via [`basis::Basis::rebuild`], checks Phase I feasibility and

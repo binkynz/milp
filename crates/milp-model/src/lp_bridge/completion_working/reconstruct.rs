@@ -1,7 +1,5 @@
 //! Exact rational basis vertex reconstruction for continuous LP completion.
 
-use std::sync::atomic::AtomicBool;
-
 use num_traits::Zero as _;
 
 use milp_core::{clock, domain};
@@ -17,7 +15,7 @@ pub(crate) fn reconstruct_basis_rationals(
     ctx: &completion::CompletionAttemptCtx<'_>,
     basis_snap: &simplex_session::snapshot::Snapshot,
     dixon_limit: linear::Limit,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<number::Rational>> {
     let (km, cont_cols, reduced_rows, s_cols) =
@@ -171,7 +169,7 @@ pub(crate) fn reconstruct_basis_rationals(
             eqs,
             linear::DixonPolicy::AlwaysFirst,
             dixon_limit,
-            cancel,
+            cancel.map(clock::CancelToken::as_atomic),
         ) else {
             record_failure(clock);
             return None;

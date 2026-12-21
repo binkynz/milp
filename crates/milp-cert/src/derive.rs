@@ -2,10 +2,10 @@
 //! unreachable rows, and separated cutting planes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
 
 use num_traits::{Signed as _, Zero as _};
 
+use milp_core::clock;
 use milp_core::problem::{self, constraint};
 use milp_exact::linear;
 use milp_exact::number;
@@ -200,7 +200,7 @@ pub fn try_derive_dual_bound_from_basis_bounded_with<
     active: &B,
     partition: &basis::BasisPartition,
     step_limit: u64,
-    abort: Option<&AtomicBool>,
+    abort: Option<&clock::CancelToken>,
     sink: &mut S,
 ) -> Result<Option<(S::Ref, num_rational::BigRational)>, cert::ViprError> {
     let mut nonbasic_rows = Vec::new();
@@ -270,8 +270,11 @@ pub fn try_derive_dual_bound_from_basis_bounded_with<
         equations.push((lhs, rhs));
     }
 
-    let Some(solved) = linear::solve_rational(equations, linear::Limit::Steps(step_limit), abort)
-    else {
+    let Some(solved) = linear::solve_rational(
+        equations,
+        linear::Limit::Steps(step_limit),
+        abort.map(clock::CancelToken::as_atomic),
+    ) else {
         return Ok(None);
     };
 

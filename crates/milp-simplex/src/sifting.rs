@@ -17,8 +17,6 @@ pub(crate) mod pricing;
 mod runner;
 pub(crate) mod working_set;
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 
 use crate::dual::{self, iteration as dual_iter};
@@ -103,7 +101,7 @@ pub(crate) struct SiftEnv<'a> {
     pub(crate) scaling: &'a scale::Scaling,
     pub(crate) counters: &'a mut counter::Counters,
     pub(crate) cutoff: Option<f64>,
-    pub(crate) cancel: Option<&'a AtomicBool>,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
 impl SiftEnv<'_> {
@@ -283,7 +281,7 @@ impl Sifting {
         state: &mut state::State,
         basis: &mut basis::Basis,
         (_dual, primal): (&mut dual::Dual, &mut primal::Primal),
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> dual::StartOutcome {
         basis.settle_copied(clock);

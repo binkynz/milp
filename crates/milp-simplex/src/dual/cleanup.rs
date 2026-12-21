@@ -3,8 +3,6 @@
 //! When unperturbed dual-cleanup rounds exhaust, stepping dual-infeasible nonbasics while
 //! preserving primal feasibility avoids repeated dual-cleanup flips.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use milp_core::clock;
 
 use crate::basis::{self, inverse, maintenance};
@@ -69,8 +67,8 @@ enum StepChoice {
 }
 
 #[inline]
-fn cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
+    clock::CancelToken::any_cancelled(cancel)
 }
 
 pub(crate) fn solve(
@@ -79,7 +77,7 @@ pub(crate) fn solve(
     (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
     progress: &mut Progress,
     allowance: domain::Allowance,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Outcome, session::InvariantError> {
     if !progress.active {
@@ -196,7 +194,7 @@ fn finish_verified(
     (step, allowance, cancel): (
         &mut iteration::StepState,
         domain::Allowance,
-        Option<&AtomicBool>,
+        Option<&clock::CancelToken>,
     ),
 ) -> Result<Outcome, session::InvariantError> {
     if !basis.feasible(state, allowance)? {
@@ -231,7 +229,7 @@ fn apply_pivot(
     (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
     entering: Entering,
     leaving: Leaving,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
 ) -> Result<PivotOutcome, session::InvariantError> {
     basis
         .pivoting()

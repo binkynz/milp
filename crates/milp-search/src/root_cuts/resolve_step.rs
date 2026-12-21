@@ -44,7 +44,7 @@ pub(super) fn resolve_after_cuts_step(
     let rem_reopt =
         search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock).map(|r| r.max(1));
     let lp_req = purge::root_lp_request(lctx.mip_policy, prob.constraints().len(), rem_reopt);
-    let lp_res = muts.lp.solve(lp_req, lctx.cancel_atomic, muts.det_clock)?;
+    let lp_res = muts.lp.solve(lp_req, lctx.cancel, muts.det_clock)?;
     muts.delta.lp_solves = muts.delta.lp_solves.saturating_add(1);
     muts.delta.simplex_pivots = muts
         .delta
@@ -109,7 +109,7 @@ pub(super) fn resolve_after_cuts_step(
                         lctx.initial_incumbent.map(|i| &i.point.objective),
                         &mut state.root_node.bound.lower,
                         (muts.det_clock, muts.global_clock, muts.delta),
-                        lctx.cancel_atomic,
+                        lctx.cancel,
                     );
                 }
                 if !lctx.has_frac_lazy
@@ -294,7 +294,7 @@ pub(super) fn resolve_after_cuts_step(
                     node_lower: state.root_node.bound.lower.as_ref(),
                     own_lower_proven,
                     objective_approx,
-                    cancel: lctx.cancel_atomic,
+                    cancel: lctx.cancel,
                 };
                 if let eval::IntegralNodeDisposition::Accepted {
                     incumbent,
@@ -399,7 +399,6 @@ pub(super) fn resolve_after_cuts_step(
                                 mip_policy: lctx.mip_policy,
                                 initial_incumbent: lctx.initial_incumbent,
                                 has_frac_lazy: lctx.has_frac_lazy,
-                                cancel_atomic: lctx.cancel_atomic,
                             },
                             muts.lp,
                             &mut state.root_node,

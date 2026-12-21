@@ -689,7 +689,7 @@ mod tests {
     use milp_core::{clock, domain, problem, space};
     use milp_model::kernel::structure;
 
-    use crate::{emit, probing, record, replay, working};
+    use crate::{emit, record, replay, working};
 
     #[test]
     fn replace_row_terms_keeps_row_inc_sorted() {
@@ -779,7 +779,7 @@ mod tests {
         );
 
         let mut imps1 = structure::ImplicationTable::new();
-        let _ = probing::run(
+        let _ = crate::tests::run_probing(
             &mut ws1,
             &mut imps1,
             space::Acceptance::Every,
@@ -845,7 +845,7 @@ mod tests {
             &mut clk2,
         ));
         let mut imps2 = structure::ImplicationTable::new();
-        let _ = probing::run(
+        let _ = crate::tests::run_probing(
             &mut ws2,
             &mut imps2,
             space::Acceptance::Every,

@@ -16,7 +16,6 @@
 //! Dantzig (1963). Linear Programming and Extensions. Princeton University Press.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use num_traits::{Signed as _, Zero as _};
 
@@ -184,7 +183,7 @@ struct Cone<'a> {
     costs: Vec<(problem::column::Id, i64)>,
     safe_bound: Option<number::Rational>,
     request: session::LpRequest,
-    cancel: Option<&'a AtomicBool>,
+    cancel: Option<&'a clock::CancelToken>,
 }
 
 impl<'a> Cone<'a> {
@@ -230,8 +229,7 @@ impl<'a> Cone<'a> {
             Arc::new(lowered),
             mip_policy.lp_bridge,
         ));
-        let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
-        let safe_bound = match lp.solve(request, cancel_atomic, clock) {
+        let safe_bound = match lp.solve(request, cancel, clock) {
             Ok(session::LpOutcome::Optimal { safe_bound, .. }) => safe_bound,
             Ok(session::LpOutcome::Unsolved {
                 cause: simplex_solve::Cause::Cancelled,
@@ -250,7 +248,7 @@ impl<'a> Cone<'a> {
             costs,
             safe_bound: safe_bound.map(|bound| number::Rational::from_value(bound.value())),
             request,
-            cancel: cancel_atomic,
+            cancel,
         }))
     }
 
@@ -626,12 +624,11 @@ fn pure_linear_recession_settle(
         mip_policy.lp_bridge.max_node_pivots.get(),
     ))
     .with_work(mip_policy.lp_bridge.node_work_cap.as_cap());
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let verdict = lp_recession::settle(
         &mirror,
         mip_policy.lp_bridge.to_simplex_policy(),
         budget,
-        cancel_atomic,
+        cancel,
         clock,
     );
     Some(match verdict {

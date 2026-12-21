@@ -63,8 +63,7 @@ pub(super) fn detect_unbounded_ray_with_confirmation(
         .with_work(mip_policy.lp_bridge.node_work_cap.as_cap()),
     )
     .with_bound(direct::map_bound_eval_mode(policy::BoundEvalMode::Direct));
-    let cancel_atom = cancel.map(clock::CancelToken::as_atomic);
-    let Ok(out) = sess.solve_with_clock(req, cancel_atom, clock) else {
+    let Ok(out) = sess.solve_with_clock(req, cancel, clock) else {
         return Ok(None);
     };
     let simplex_solve::Outcome::Optimal(view) = out else {

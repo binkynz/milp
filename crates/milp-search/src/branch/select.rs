@@ -517,7 +517,7 @@ mod tests {
             lp_ctx: select::LpSelectContext,
             lp: &mut milp_model::lp_bridge::session::LpSession,
             trail: &mut crate::branch::trail::BranchTrail,
-            cancel: Option<&std::sync::atomic::AtomicBool>,
+            cancel: Option<&milp_core::clock::CancelToken>,
             clock: &mut clock::DetClock,
         ) -> Result<select::LpSelectOutcome, branch::BranchError> {
             let mut rt = super::LpSelectRuntime {

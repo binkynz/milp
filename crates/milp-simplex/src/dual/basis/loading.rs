@@ -1,6 +1,6 @@
 //! Initial, loaded, and cut basis weight synchronization for [`DualBasis`].
 
-use std::sync::atomic::AtomicBool;
+use milp_core::clock;
 
 use crate::basis::{self, inverse};
 use crate::dual::{devex_weight as pricing_weight, pricing};
@@ -51,7 +51,7 @@ impl<'b> super::DualBasis<'b> {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Option<crate::basis::work::Work>, session::InvariantError> {
         let coverage = self.pricing.load(None);
         let Some(refactored) = self.refactor(state, scaling, counters, None, cancel)? else {

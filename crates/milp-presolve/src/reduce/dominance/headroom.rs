@@ -11,7 +11,7 @@ pub(super) fn dominator_headroom_ok(
     ws: &working::Working,
     shift: super::DominanceShift,
     (col_i, col_j): (u32, u32),
-    scope: super::DominanceScope,
+    open_only: bool,
     row_span_cache: &mut BTreeMap<usize, Option<math::Span>>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -32,7 +32,7 @@ pub(super) fn dominator_headroom_ok(
             if o_j.upper_open {
                 return Some(true);
             }
-            if matches!(scope, super::DominanceScope::OpenOnly) {
+            if open_only {
                 return Some(false);
             }
             i128::from(b_j.upper()).checked_add(i128::from(b_i.lower()))
@@ -41,7 +41,7 @@ pub(super) fn dominator_headroom_ok(
             if o_j.lower_open {
                 return Some(true);
             }
-            if matches!(scope, super::DominanceScope::OpenOnly) {
+            if open_only {
                 return Some(false);
             }
             i128::from(b_j.lower()).checked_add(i128::from(b_i.upper()))

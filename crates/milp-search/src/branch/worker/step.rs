@@ -1,7 +1,5 @@
 //! Single branch-and-bound node step execution, propagation, LP solve, and outcome types.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::problem::column;
 use milp_core::space::{self, validity};
 use milp_core::{clock, domain, row_origin};
@@ -44,7 +42,7 @@ pub struct NodeStepTables<'a> {
     /// Local or synchronized cut pool.
     pub cut_pool: Option<&'a mut pool::CutPool>,
     /// Cooperative cancellation flag.
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel: Option<&'a clock::CancelToken>,
 }
 
 /// Terminal or continuing state transition returned by [`run_node_step`].
@@ -480,7 +478,7 @@ pub(super) fn run_node_step_inner(
                         .spent_sub_ticks()
                         .saturating_sub(resolve_start_sub);
                     let can_resolve_more = !worker.runtime.clock.is_frame_expired()
-                        && !clock::CancelToken::flag_cancelled(tables.cancel)
+                        && !clock::CancelToken::any_cancelled(tables.cancel)
                         && resolve_elapsed < resolve_budget_sub;
                     if worker.pending.metrics.tightenings > tight_before && can_resolve_more {
                         let trail_len_before = worker.relaxation.trail.kernel().len();

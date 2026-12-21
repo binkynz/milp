@@ -76,7 +76,6 @@ pub(crate) fn run_root_worker_task(
 ) -> Result<RootTaskOutput, search::SearchError> {
     let mut clk = clock::DetClock::new(worker_id, env.mip_policy.execution.family_weights());
     let mut delta = metrics::MetricsDelta::new();
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let prob = &env.ctx.problems.problem;
     let active_level = env.ctx.objective.active_level;
 
@@ -101,7 +100,7 @@ pub(crate) fn run_root_worker_task(
                 prob.constraints().len(),
                 Some(frame_cap),
             );
-            let out = lp.solve(req, cancel_atomic, frame.clock_mut())?;
+            let out = lp.solve(req, cancel, frame.clock_mut())?;
             let _ = frame.finish();
             delta.lp_solves = delta.lp_solves.saturating_add(1);
             delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
@@ -162,7 +161,7 @@ pub(crate) fn run_root_worker_task(
                 .with_reduced_costs(policy::Switch::On);
             let cap = clock::QuantizedCap::from_sub_ticks(aux_cap);
             req.work = policy::DetBudget::from_sub_ticks(cap.sub_ticks().max(1));
-            let out = aux.solve(req, cancel_atomic, frame.clock_mut())?;
+            let out = aux.solve(req, cancel, frame.clock_mut())?;
             let _ = frame.finish();
             delta.lp_solves = delta.lp_solves.saturating_add(1);
             delta.simplex_pivots = delta.simplex_pivots.saturating_add(aux.last_solve_pivots());

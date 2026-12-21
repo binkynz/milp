@@ -1,8 +1,6 @@
 //! Surrogate zero-cost feasibility settlement and ray-shifted feasibility proofs for
 //! [`super::ExactLpSession`].
 
-use std::sync::atomic::AtomicBool;
-
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::{clock, domain, scale as core_scale};
@@ -24,7 +22,7 @@ impl super::ExactLpSession {
         &mut self,
         ray: crate::LpRay,
         mut call_budget: solve::CallBudget,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clk: &mut clock::DetClock,
     ) -> Result<crate::LpSolution, crate::LpError> {
         let Some(budget) = call_budget.remaining_budget() else {
@@ -171,7 +169,7 @@ impl super::ExactLpSession {
         &mut self,
         ray: &crate::LpRay,
         call_budget: &mut solve::CallBudget,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clk: &mut clock::DetClock,
     ) -> Result<Option<crate::LpSolution>, crate::LpError> {
         let Some(budget) = call_budget.remaining_budget() else {

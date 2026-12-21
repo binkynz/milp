@@ -230,7 +230,6 @@ pub(super) struct PurgeResolveEnv<'a> {
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) initial_incumbent: Option<&'a search::IncumbentRecord>,
     pub(super) has_frac_lazy: bool,
-    pub(super) cancel_atomic: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 /// Never drops an LP outcome after purging cuts (`resolve_after_purge`); preserves infeasibility,
@@ -251,7 +250,6 @@ pub(super) fn resolve_after_purge(
         mip_policy,
         initial_incumbent,
         has_frac_lazy,
-        cancel_atomic,
     } = env;
     let (det_clock, global_clock, delta, cancel) = clock_ctx;
     if let clock::CheckOutcome::Stop(reason) =
@@ -271,7 +269,7 @@ pub(super) fn resolve_after_purge(
         ctx.problems.problem.constraints().len(),
         search::remaining_work_sub_ticks(mip_policy, global_clock),
     );
-    let outcome = lp.solve(req, cancel_atomic, det_clock)?;
+    let outcome = lp.solve(req, cancel, det_clock)?;
     delta.lp_solves = delta.lp_solves.saturating_add(1);
     delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
     let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_before);
@@ -312,7 +310,7 @@ pub(super) fn resolve_after_purge(
                     initial_incumbent.map(|i| &i.point.objective),
                     &mut node.bound.lower,
                     (det_clock, global_clock, delta),
-                    cancel_atomic,
+                    cancel,
                 );
             }
             if !has_frac_lazy
@@ -360,7 +358,7 @@ pub(crate) fn polish_root_lp_dual_bound(
         &mut clock::GlobalClock,
         &mut metrics::MetricsDelta,
     ),
-    cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
 ) {
     if !eval::polish::should_polish_dual_bound(mip_policy.cert.mode, incumbent, root_lb.as_ref()) {
         return;
@@ -380,7 +378,7 @@ pub(crate) fn polish_root_lp_dual_bound(
             certified: mip_policy.cert.mode,
             incumbent,
             current_lb: root_lb.as_ref(),
-            cancel: cancel_atomic,
+            cancel,
         },
         frame.clock_mut(),
     );

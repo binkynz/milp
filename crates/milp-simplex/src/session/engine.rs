@@ -8,8 +8,6 @@
 
 pub(in crate::session) mod impls;
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 use milp_exact::value;
 
@@ -34,7 +32,7 @@ pub(in crate::session) struct EngineCtx<'a> {
     pub(in crate::session) state: &'a mut state::State,
     pub(in crate::session) basis: &'a mut shared_basis::Basis,
     pub(in crate::session) counters: &'a mut counter::Counters,
-    pub(in crate::session) cancel: Option<&'a AtomicBool>,
+    pub(in crate::session) cancel: Option<&'a clock::CancelToken>,
     pub(in crate::session) clock: &'a mut clock::DetClock,
 }
 

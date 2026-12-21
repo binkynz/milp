@@ -198,7 +198,7 @@ pub(super) fn handle_optimal_node(
             eval::IntegralNodeDisposition::Rejected => {
                 if resolve_pass == 0
                     && spec.ctx.problems.kernel_model.indicators().is_empty()
-                    && !clock::CancelToken::flag_cancelled(tables.cancel)
+                    && !clock::CancelToken::any_cancelled(tables.cancel)
                     && !worker.runtime.clock.is_frame_expired()
                 {
                     let strict_t0 = worker.runtime.clock.spent_sub_ticks();

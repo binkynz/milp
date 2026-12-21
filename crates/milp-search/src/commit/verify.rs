@@ -31,7 +31,7 @@ pub(crate) fn verify_carried_or_warm_incumbent(
     clk: &mut clock::DetClock,
 ) -> Option<search::IncumbentRecord> {
     let mut best: Option<search::IncumbentRecord> = None;
-    let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
+    let cancel_flag = cancel;
     let mut offer_rat = |pts: &[number::Rational],
                          src_tag: space::lazy::Source,
                          prior: Option<&search::IncumbentRecord>| {

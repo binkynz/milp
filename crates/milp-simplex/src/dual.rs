@@ -28,8 +28,6 @@ pub(crate) mod session;
 pub(crate) mod tally;
 pub(crate) mod trace;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use milp_core::clock;
 
 use crate::basis::{self as shared_basis, inverse, maintenance, unscaled, verification};
@@ -38,8 +36,8 @@ use crate::session::rowset;
 use crate::{policy, scale, solve, state};
 
 #[inline]
-fn cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
+    clock::CancelToken::any_cancelled(cancel)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +244,7 @@ impl Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<StartOutcome, crate::session::InvariantError> {
         self.start_inner(
@@ -266,7 +264,7 @@ impl Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<StartOutcome, crate::session::InvariantError> {
         self.start_inner(
@@ -282,7 +280,7 @@ impl Dual {
         &mut self,
         (basis, state): (&mut shared_basis::Basis, &mut state::State),
         (scaling, counters): (&scale::Scaling, &mut counter::Counters),
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
         budget_trust: BudgetTrust,
     ) -> Result<StartOutcome, crate::session::InvariantError> {
@@ -572,7 +570,7 @@ impl Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<iteration::Exit, crate::session::InvariantError> {
         let before = counters.pivots;
@@ -597,7 +595,7 @@ impl Dual {
         basis: &mut shared_basis::Basis,
         (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
         before: u64,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<iteration::Exit, crate::session::InvariantError> {
         let allowance = self

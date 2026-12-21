@@ -1,7 +1,5 @@
 //! Adaptive per-worker tree cutting-plane controller and node cut-round execution.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::problem::objective;
 use milp_core::{clock, row_origin};
 use milp_cuts::control::{self as scheduler, tree_policy};
@@ -234,7 +232,7 @@ impl TreeCutController {
         self.last_added_rows = round_stats.added_rows;
         self.last_added_nnz = round_stats.added_nnz;
 
-        let cancelled = clock::CancelToken::flag_cancelled(req.cancel);
+        let cancelled = clock::CancelToken::any_cancelled(req.cancel);
         let domination_mode = incumbent_domination_mode(req.ctx);
         let (round_val, post_lb) = evaluate_tree_cut_round_value(
             req.ctx,
@@ -385,7 +383,7 @@ pub struct NodeCutRoundRequest<'a> {
     /// Conservative integer LP cutoff applied on resolve.
     pub lp_cutoff: Option<i64>,
     /// Optional cooperative cancellation flag.
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel: Option<&'a clock::CancelToken>,
 }
 
 /// Output produced by node separation and lazy-cut passes.

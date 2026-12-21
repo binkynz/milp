@@ -154,7 +154,7 @@ pub(crate) fn execute_worker_assignment(
                     let mut tables = worker::NodeStepTables {
                         clauses: Some(&mut slot.local_clauses),
                         cut_pool: tree_cuts_switch.is_on().then_some(&mut slot.local_pool),
-                        cancel: cancel.map(clock::CancelToken::as_atomic),
+                        cancel,
                     };
 
                     let node_lp_before = slot.state.pending.metrics.node_lp_sub_ticks;

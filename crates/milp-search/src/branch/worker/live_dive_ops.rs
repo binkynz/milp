@@ -1,7 +1,5 @@
 //! Propagation and branching-candidate selection helpers for live node diving.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::problem::{column, objective};
 use milp_core::space::{self, lazy};
 use milp_core::{clock, domain};
@@ -201,7 +199,7 @@ pub(super) fn verify_live_dive_integral(
     lp_policy: &policy::LpBridgePolicy,
     branch_trail: &trail::BranchTrail,
     primal: &[f64],
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<state::IncumbentState> {
     let km = &spec.ctx.problems.kernel_model;

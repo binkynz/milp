@@ -277,7 +277,7 @@ pub(super) fn run_stage_cuts(
                 rmut.best_incumbent.as_ref().map(|i| &i.point.objective),
                 &mut root_lb,
                 (rmut.main_clk, rmut.global_clock, &mut polish_delta3),
-                rctx.cancel.map(clock::CancelToken::as_atomic),
+                rctx.cancel,
             );
             rmut.global_metrics.merge_delta(&polish_delta3);
             if matches!(

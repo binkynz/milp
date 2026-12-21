@@ -105,7 +105,7 @@ pub(super) fn maybe_run_live_node_dive(
         arm: grant.arm,
         budget_sub_ticks: grant.budget_sub_ticks,
         stop_sub_ticks,
-        cancel: cancel.map(clock::CancelToken::as_atomic),
+        cancel,
     })?;
 
     slot.heur_runtime.live_dive_spent_sub_ticks = slot

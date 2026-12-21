@@ -6,7 +6,7 @@ use milp_core::{clock, domain, exec, problem};
 use milp_exact::number;
 use milp_model::policy;
 use milp_search::{self as search, SolveDriver as _};
-use milp_sym::{self as symmetry, factors, graph};
+use milp_sym::{self as symmetry, graph};
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -77,11 +77,11 @@ fn extracts_static_pairwise_binary_lex_cuts_for_parallel_arc_components_across_s
         )
         .unwrap();
         assert!(det.propagator.orbitopes.is_empty());
-        let expected_pairs: Vec<factors::BinaryLexPair> = ys
+        let expected_pairs: Vec<symmetry::BinaryLexPair> = ys
             .windows(2)
             .filter_map(|w| {
                 let (&leader, &follower) = (w.first()?, w.get(1)?);
-                Some(factors::BinaryLexPair { leader, follower })
+                Some(symmetry::BinaryLexPair { leader, follower })
             })
             .collect();
         assert_eq!(det.propagator.static_lex_pairs(), expected_pairs.as_slice());
@@ -229,11 +229,11 @@ fn composes_with_orbitopes_and_skips_symmetry_cuts_under_vipr() {
     assert_eq!(
         det.propagator.static_lex_pairs(),
         &[
-            factors::BinaryLexPair {
+            symmetry::BinaryLexPair {
                 leader: y0,
                 follower: y1,
             },
-            factors::BinaryLexPair {
+            symmetry::BinaryLexPair {
                 leader: y1,
                 follower: y2,
             },

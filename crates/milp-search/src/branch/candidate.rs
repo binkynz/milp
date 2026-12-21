@@ -2,8 +2,6 @@
 //! continuous completion via [`milp_model::lp_bridge::completion`], lexicographic hold enforcement,
 //! and lazy integral separation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::problem::{self, column, constraint, objective, value};
@@ -114,10 +112,10 @@ impl CandidateEvaluator {
     pub fn evaluate(
         req: EvalRequest<'_>,
         cand: CandidatePoint,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> CandidateCheckResult {
-        if is_atomic_cancelled(cancel) {
+        if clock::CancelToken::any_cancelled(cancel) {
             return rejected(RejectionReason::Cancelled, Vec::new(), false, 0);
         }
 
@@ -348,10 +346,6 @@ impl CandidateEvaluator {
             lazy_spent_units: lazy_verdict.spent_units,
         }
     }
-}
-
-fn is_atomic_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|c| c.load(Ordering::Acquire))
 }
 
 fn rejected(

@@ -14,8 +14,6 @@
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
 //!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 
 use crate::model::{self, column, row, term};
@@ -231,8 +229,8 @@ pub fn presolve(model: &model::Model) -> Outcome {
 ///
 /// Multi-objective models preserve constraint reductions valid across all lexicographic
 /// objectives while guarding single-objective dual reductions. When `cancel` is observed as
-/// `true` (relaxed ordering), stops promptly with [`Outcome::Cancelled`].
-pub fn presolve_with_cancel(model: &model::Model, cancel: Option<&AtomicBool>) -> Outcome {
+/// cancelled, stops promptly with [`Outcome::Cancelled`].
+pub fn presolve_with_cancel(model: &model::Model, cancel: Option<&clock::CancelToken>) -> Outcome {
     presolve_with_config(model, PresolveConfig::default(), cancel)
 }
 
@@ -240,7 +238,7 @@ pub fn presolve_with_cancel(model: &model::Model, cancel: Option<&AtomicBool>) -
 pub fn presolve_with_config(
     model: &model::Model,
     config: PresolveConfig,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
 ) -> Outcome {
     let mut clock = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
 
@@ -252,7 +250,7 @@ pub fn presolve_with_config(
 pub fn presolve_with_clock(
     model: &model::Model,
     config: PresolveConfig,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Outcome {
     if working::cancel_state(cancel) == working::CancelState::Cancelled {

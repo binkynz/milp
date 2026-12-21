@@ -1,7 +1,5 @@
 //! Threaded-`DetClock` solve driver for [`super::ExactLpSession`].
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use num_traits::ToPrimitive as _;
 
 use milp_core::clock;
@@ -25,7 +23,7 @@ impl super::ExactLpSession {
         opts: &crate::LpOptions,
         work_clock: &mut clock::DetClock,
     ) -> Result<crate::LpSolution, crate::LpError> {
-        let cancel_atomic = opts.cancel.as_ref().map(clock::CancelToken::as_atomic);
+        let cancel = opts.cancel.as_ref();
         let call_start_sub = work_clock.spent_sub_ticks();
         let solve_cap = opts
             .work_limit
@@ -48,7 +46,7 @@ impl super::ExactLpSession {
         self.session
             .set_perturbation_seed(self.policy.perturbation.seed);
 
-        if cancel_atomic.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if clock::CancelToken::any_cancelled(cancel) {
             self.record_elapsed(clk, call_start_sub);
             return Ok(crate::LpSolution::unsolved_with_stop(
                 crate::StopReason::Cancelled,
@@ -88,7 +86,7 @@ impl super::ExactLpSession {
                 objective: self.model.objective(),
                 col_scales: self.model.col_scales(),
             };
-            match presolve::try_solve_presolved(&input, opts, cancel_atomic, clk, self.pivots())? {
+            match presolve::try_solve_presolved(&input, opts, cancel, clk, self.pivots())? {
                 presolve::PresolvedRun::Done {
                     solution,
                     extra_pivots,
@@ -131,7 +129,7 @@ impl super::ExactLpSession {
         let step_start = clk.spent_sub_ticks();
         let outcome_raw = self
             .session
-            .solve_with_clock(req, cancel_atomic, clk)
+            .solve_with_clock(req, cancel, clk)
             .map_err(crate::map_simplex_solve_err)?;
         call_budget.record_work(clk.spent_sub_ticks().saturating_sub(step_start));
 
@@ -163,25 +161,22 @@ impl super::ExactLpSession {
                             .remaining_budget()
                             .filter(|_| recession::rests_outward(&view))
                         {
-                            Some(ray_b) => match recession::settle(
-                                &mirror,
-                                self.policy,
-                                ray_b,
-                                cancel_atomic,
-                                clk,
-                            ) {
-                                recession::RecessionVerdict::Ray(ray) => Some(ray),
-                                recession::RecessionVerdict::Bounded => None,
-                                recession::RecessionVerdict::Undecided { reason } => {
-                                    if matches!(
-                                        reason,
-                                        crate::StopReason::Cancelled | crate::StopReason::WorkLimit
-                                    ) {
-                                        recession_stop = Some(reason);
+                            Some(ray_b) => {
+                                match recession::settle(&mirror, self.policy, ray_b, cancel, clk) {
+                                    recession::RecessionVerdict::Ray(ray) => Some(ray),
+                                    recession::RecessionVerdict::Bounded => None,
+                                    recession::RecessionVerdict::Undecided { reason } => {
+                                        if matches!(
+                                            reason,
+                                            crate::StopReason::Cancelled
+                                                | crate::StopReason::WorkLimit
+                                        ) {
+                                            recession_stop = Some(reason);
+                                        }
+                                        None
                                     }
-                                    None
                                 }
-                            },
+                            }
                             None => None,
                         },
                     };
@@ -218,7 +213,7 @@ impl super::ExactLpSession {
                             &target,
                             &self.session,
                             &init_snap,
-                            cancel_atomic,
+                            cancel,
                         )
                         .is_some();
                     if confirmed_primal {
@@ -268,11 +263,10 @@ impl super::ExactLpSession {
                 {
                     let mirror = self.model.as_view();
                     let ray_start = clk.spent_sub_ticks();
-                    let ray = recession::ray(&mirror, self.policy, ray_b, cancel_atomic, clk);
+                    let ray = recession::ray(&mirror, self.policy, ray_b, cancel, clk);
                     call_budget.record_work(clk.spent_sub_ticks().saturating_sub(ray_start));
                     if let Some(ray) = ray {
-                        let sol =
-                            self.settle_surrogate_ray(ray, call_budget, cancel_atomic, clk)?;
+                        let sol = self.settle_surrogate_ray(ray, call_budget, cancel, clk)?;
                         self.record_elapsed(clk, call_start_sub);
                         let mut out = sol;
                         out.set_work_units(self.work_units());
@@ -307,10 +301,10 @@ impl super::ExactLpSession {
         let mut sol = match post {
             PostOptimal::Unbounded(ray) => self.unbounded_solution(ray),
             PostOptimal::Surrogate(ray) => {
-                self.settle_surrogate_ray(ray, call_budget, cancel_atomic, clk)?
+                self.settle_surrogate_ray(ray, call_budget, cancel, clk)?
             }
             PostOptimal::Finish(safe_dual_bound) => {
-                self.finish_optimal(call_budget, safe_dual_bound, cancel_atomic, clk)?
+                self.finish_optimal(call_budget, safe_dual_bound, cancel, clk)?
             }
         };
         self.record_elapsed(clk, call_start_sub);
@@ -327,7 +321,7 @@ impl super::ExactLpSession {
         &mut self,
         call_budget: CallBudget,
         fallback_safe_bound: Option<number::Rational>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clk: &mut clock::DetClock,
     ) -> Result<crate::LpSolution, crate::LpError> {
         let costs_min = self.model.costs_min_vec();

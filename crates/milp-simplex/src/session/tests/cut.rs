@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use milp_core::clock;
+
 use crate::basis::{self as shared_basis, inverse};
 use crate::dual;
 use crate::index::Key as _;
@@ -679,7 +681,8 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
     // 1. Pre-cancelled on a fresh unfactored engine.
     let mut engine = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
     let initial_basis = engine.basis(snapshot::Weights::Drop);
-    let flag = AtomicBool::new(true);
+    let flag = clock::CancelToken::new();
+    flag.cancel();
     let outcome = engine
         .solve_with_cancel(full_request(), Some(&flag))
         .unwrap();
@@ -697,7 +700,6 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
     assert!(engine.iterate().is_none());
     assert_eq!(engine.bound().unwrap(), None);
 
-    flag.store(false, Ordering::Relaxed);
     let recovered = match engine.solve(full_request()).unwrap() {
         solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal after clearing cancel, got {other:?}"),
@@ -720,7 +722,6 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
         })
     ));
     let stopped_basis = chunked.basis(snapshot::Weights::Drop);
-    flag.store(true, Ordering::Relaxed);
     let cancelled = chunked
         .solve_with_cancel(full_request(), Some(&flag))
         .unwrap();
@@ -735,7 +736,6 @@ fn pre_cancelled_solve_leaves_basis_intact_and_recovers_exact_optimum() {
     assert_eq!(chunked.continuation(), driver::Continuation::Fresh);
     assert_eq!(chunked.basis(snapshot::Weights::Drop), stopped_basis);
 
-    flag.store(false, Ordering::Relaxed);
     let recovered_chunked = match chunked.solve(full_request()).unwrap() {
         solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal after chunked cancel, got {other:?}"),
@@ -771,7 +771,8 @@ fn mid_factorisation_cancellation_invalidates_lu_and_recovers_on_next_solve() {
 
     // Simulate cancellation occurring inside refactorisation after pivots already moved the
     // basis away from slack, followed by `solve_with_cancel`'s state-reset contract.
-    let flag = AtomicBool::new(true);
+    let flag = clock::CancelToken::new();
+    flag.cancel();
     let scaling = engine.spec.problem.scaling().clone();
     let factorised = engine
         .basis
@@ -837,7 +838,7 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         })
         .expect("catalogue contains an instance requiring >= 80 dual pivots");
 
-    // 1. Mid-solve cancellation inside `Dual::iterate` via a real concurrent `AtomicBool`.
+    // 1. Mid-solve cancellation inside `Dual::iterate` via a real concurrent `CancelToken`.
     let large_job = generator::Job {
         items: 120,
         sources: 240,
@@ -860,18 +861,18 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
     );
     let mut engine =
         session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut cancel_flag = clock::CancelToken::new();
     let mut lo = std::time::Duration::ZERO;
     let mut hi = ref_elapsed.max(std::time::Duration::from_millis(1));
     let mut cancelled_mid_solve = false;
     let mut last_cancelled = false;
     for attempt in 0..64 {
         engine = session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
-        cancel_flag.store(false, Ordering::Relaxed);
+        cancel_flag = clock::CancelToken::new();
         let delay = lo + (hi.saturating_sub(lo) / 2);
         let ready = Arc::new(std::sync::Barrier::new(2));
         let done = Arc::new(AtomicBool::new(false));
-        let flag_tx = Arc::clone(&cancel_flag);
+        let flag_tx = cancel_flag.clone();
         let ready_tx = Arc::clone(&ready);
         let done_tx = Arc::clone(&done);
         let tripper = std::thread::spawn(move || {
@@ -885,14 +886,14 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
                 }
             }
             if !done_tx.load(Ordering::Relaxed) {
-                flag_tx.store(true, Ordering::Relaxed);
+                flag_tx.cancel();
             }
         });
         ready.wait();
         let solve_start = std::time::Instant::now();
         let cancelled = {
             let outcome = engine
-                .solve_with_cancel(full_request(), Some(cancel_flag.as_ref()))
+                .solve_with_cancel(full_request(), Some(&cancel_flag))
                 .unwrap();
             matches!(
                 outcome,
@@ -932,12 +933,11 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         "expected mid-solve cancel after >= 64 pivots, last cancelled={last_cancelled}, last pivots={}, ref_pivots={ref_pivots}, ref_elapsed={ref_elapsed:?}",
         engine.counters().pivots
     );
-    assert!(cancel_flag.load(Ordering::Relaxed));
+    assert!(cancel_flag.is_cancelled());
     assert!(engine.counters().pivots >= 64);
     assert_eq!(engine.last_optimum(), shared_basis::Optimum::Lost);
     assert_eq!(engine.continuation(), driver::Continuation::Fresh);
 
-    cancel_flag.store(false, Ordering::Relaxed);
     let recovered = match engine.solve(full_request()).unwrap() {
         solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal after mid-solve cancel, got {other:?}"),
@@ -946,7 +946,8 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
 
     // 2. Cancelling a `StartBasis::Crashed` engine at 0 pivots preserves the crashed flag
     // until the next uncancelled `solve()` clears it.
-    let flag = AtomicBool::new(true);
+    let flag = clock::CancelToken::new();
+    flag.cancel();
     let crashed_settings = policy::SimplexPolicy {
         crash: policy::Crash::Triangular,
         ..policy::SimplexPolicy::default()
@@ -968,7 +969,6 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         shared_basis::StartBasis::Crashed
     );
 
-    flag.store(false, Ordering::Relaxed);
     let recovered_crashed = match crashed.solve(full_request()).unwrap() {
         solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal after clearing cancel, got {other:?}"),

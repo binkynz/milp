@@ -1,12 +1,13 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Integration tests verifying presolve equality/probing substitutions preserve LP lowering.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use milp_core::{clock, domain, problem, space};
 use milp_model::kernel::structure;
 use milp_model::lp_bridge::direct;
 use milp_model::policy;
-use milp_presolve::{aggregate, emit, probing, record, replay, working};
+
+use crate::{aggregate, emit, record, replay, working};
 
 #[test]
 fn equality_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp() {
@@ -130,7 +131,7 @@ fn probing_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp() 
     let mut clk1 = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
     let mut ws1 = working::Working::from_problem(&prob1, None, &mut clk1).expect("ws1");
     let mut imps1 = structure::ImplicationTable::new();
-    let _ = probing::run(
+    let _ = super::run_probing(
         &mut ws1,
         &mut imps1,
         space::Acceptance::Every,
@@ -185,7 +186,7 @@ fn probing_substitution_declines_objective_above_coeff_limit_and_lowers_to_lp() 
     let mut clk2 = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
     let mut ws2 = working::Working::from_problem(&prob2, None, &mut clk2).expect("ws2");
     let mut imps2 = structure::ImplicationTable::new();
-    let _ = probing::run(
+    let _ = super::run_probing(
         &mut ws2,
         &mut imps2,
         space::Acceptance::Every,

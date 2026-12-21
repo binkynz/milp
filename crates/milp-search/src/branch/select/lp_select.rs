@@ -1,8 +1,5 @@
 //! LP-assisted strong-branching selection loop with probing, caching, dominance, and learning.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
-
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::column;
@@ -20,7 +17,7 @@ impl super::ReliabilitySelector {
         input: branch::BranchInput<'_>,
         lp_ctx: super::LpSelectContext,
         rt: &mut super::LpSelectRuntime<'_>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<super::LpSelectOutcome, branch::BranchError> {
         let lp = &mut *rt.lp;
@@ -173,7 +170,7 @@ impl super::ReliabilitySelector {
             let hard_cap = budget.work_cap.saturating_mul(super::SB_HARD_WORK_MULT);
             let mut sb_frame = clock.push_frame_sub_ticks(hard_cap);
             for cand in ranked_unreliable {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                if clock::CancelToken::any_cancelled(cancel) {
                     return Err(branch::BranchError::Stopped {
                         reason: clock::StopReason::Cancelled,
                     });

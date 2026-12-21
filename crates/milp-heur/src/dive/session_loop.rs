@@ -170,11 +170,7 @@ pub(super) fn run_dive_with_session(
         );
         (primal, obj)
     } else {
-        match lp.solve(
-            req_template,
-            cancel.map(clock::CancelToken::as_atomic),
-            clock,
-        )? {
+        match lp.solve(req_template, cancel, clock)? {
             session::LpOutcome::Optimal {
                 objective_approx,
                 primal,
@@ -355,11 +351,7 @@ pub(super) fn run_dive_with_session(
                     )
                     && branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
                 {
-                    match lp.solve(
-                        req_template,
-                        cancel.map(clock::CancelToken::as_atomic),
-                        s_clk,
-                    )? {
+                    match lp.solve(req_template, cancel, s_clk)? {
                         session::LpOutcome::Optimal {
                             objective_approx,
                             primal,
@@ -482,11 +474,7 @@ pub(super) fn run_dive_with_session(
                     )
                     && branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
                 {
-                    match lp.solve(
-                        req_template,
-                        cancel.map(clock::CancelToken::as_atomic),
-                        s_clk,
-                    )? {
+                    match lp.solve(req_template, cancel, s_clk)? {
                         session::LpOutcome::Optimal {
                             objective_approx,
                             primal,

@@ -7,7 +7,7 @@ mod state;
 mod types;
 mod warm;
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, row_origin};
 use milp_exact::number;
@@ -301,7 +301,7 @@ impl LpSession {
     pub fn solve(
         &mut self,
         request: LpRequest,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<LpOutcome, SessionError> {
         self.solve_with_rc_cutoff(request, None, cancel, clock)
@@ -335,7 +335,7 @@ impl LpSession {
         &mut self,
         request: LpRequest,
         rc_raw_cutoff: Option<&number::Rational>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<LpOutcome, SessionError> {
         self.diag.farkas_ray = None;

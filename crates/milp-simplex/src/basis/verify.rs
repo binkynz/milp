@@ -8,7 +8,7 @@
 //!
 //! - Robert E. Bixby (2002). Solving real-world linear programs: a decade and more of progress. Operations Research 50(1):3-15.
 
-use std::sync::atomic::AtomicBool;
+use milp_core::clock;
 
 use crate::basis::{maintenance, recovery, work};
 use crate::factor::{self, policy as factor_policy};
@@ -20,7 +20,7 @@ pub(crate) struct VerifyEnv<'e> {
     pub(crate) state: &'e mut state::State,
     pub(crate) scaling: &'e scale::Scaling,
     pub(crate) counters: &'e mut counter::Counters,
-    pub(crate) cancel: Option<&'e AtomicBool>,
+    pub(crate) cancel: Option<&'e clock::CancelToken>,
 }
 
 /// What a rebuild found: an iterate to carry on from, recomputed on a basis that may have moved or
@@ -497,7 +497,7 @@ impl super::Basis {
         counters: &mut counter::Counters,
         pricing: &mut impl super::BasisPricing,
         budget: &mut work::Budget,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Singular, session::InvariantError> {
         if self.inverse.halve_limit() == factor_policy::Limit::Minimum {
             return Ok(Singular::Exhausted);

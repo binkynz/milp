@@ -22,9 +22,8 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 use milp_exact::integer;
-use milp_model::policy;
 
-use super::{aggregate, math, record, replay, working};
+use super::{math, record, replay, working};
 
 /// Runs Savelsbergh unit-span coefficient tightening on open linear constraints
 /// to fixpoint per row under `DetClock` and cancellation.
@@ -383,27 +382,6 @@ pub(super) fn replay_merge_parallel_rows(
     )
 }
 
-/// Eliminates implied-free equality pivots (`denom == 1` integer/continuous or
-/// bounded scaled continuous pivots `denom <= 64`), zero-cost equality singletons via
-/// bound folding, and degree-`<= 2` continuous inequality slacks while protecting
-/// indicator/cardinality variables.
-pub fn substitute_equalities(
-    ws: &mut working::Working,
-    acceptance: space::Acceptance,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
-    let policy = policy::PresolvePolicy::default();
-    aggregate::substitute_equalities_with_policy(
-        ws,
-        acceptance,
-        policy.aggregate.fill_per_mille,
-        policy.aggregate.max_dynamism,
-        cancel,
-        clock,
-    )
-}
-
 /// Merges identical/parallel unfixed integer or continuous columns (same integrality)
 /// with compatible zero-based domains `[0, u]` and identical objective profiles across all levels.
 pub fn merge_parallel_cols(
@@ -604,34 +582,6 @@ fn live_row_coefficients_by_column(
     by_col
 }
 
-/// Eliminates dominated columns (honoring [`space::Acceptance`], protected columns/rows,
-/// indicator/cardinality incidence, open- and bounded-dominator proofs, and multi-objective cost dominance)
-/// by fixing dominated variables at their non-worsening extreme feasible bound under continuous ROI pacing.
-pub fn fix_dominated_cols(
-    ws: &mut working::Working,
-    acceptance: space::Acceptance,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
-    dominance::fix_dominated_cols_with_policy(
-        ws,
-        acceptance,
-        policy::Switch::On,
-        dominance::DominanceScope::OpenAndBounded,
-        cancel,
-        clock,
-    )
-}
-/// Applies global dual lock fixing across objective terms + linear + indicator + cardinality locks.
-pub fn dual_fix(
-    ws: &mut working::Working,
-    problem: &problem::Problem,
-    acceptance: space::Acceptance,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
-    dual::dual_fix_with_policy(ws, problem, acceptance, policy::Switch::On, cancel, clock)
-}
 fn normalized_row_signature(
     terms: &[(u32, i64)],
     row_idx: usize,
@@ -739,7 +689,7 @@ mod tests {
         let mut clk_ref = test_clock();
         let mut ws_ref = working::Working::from_problem(&prob, None, &mut clk_ref).unwrap();
         assert!(
-            !reduce::fix_dominated_cols(
+            !crate::tests::fix_dominated_cols(
                 &mut ws_ref,
                 space::Acceptance::Refusing,
                 None,
@@ -751,7 +701,8 @@ mod tests {
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
         assert!(
-            reduce::fix_dominated_cols(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap()
+            crate::tests::fix_dominated_cols(&mut ws, space::Acceptance::Every, None, &mut clk)
+                .unwrap()
         );
         assert_eq!(ws.fixed_value(0), Some(0));
         assert_eq!(ws.fixed_value(2), Some(5));
@@ -813,7 +764,8 @@ mod tests {
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
         assert!(
-            !reduce::fix_dominated_cols(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap()
+            !crate::tests::fix_dominated_cols(&mut ws, space::Acceptance::Every, None, &mut clk)
+                .unwrap()
         );
     }
 
@@ -857,7 +809,7 @@ mod tests {
         let mut clk_ref = test_clock();
         let mut ws_ref = working::Working::from_problem(&prob, None, &mut clk_ref).unwrap();
         assert!(
-            !reduce::substitute_equalities(
+            !crate::tests::substitute_equalities(
                 &mut ws_ref,
                 space::Acceptance::Refusing,
                 None,
@@ -869,7 +821,7 @@ mod tests {
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
         assert!(
-            reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
+            crate::tests::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
                 .unwrap()
         );
         assert!(ws.cols.eliminated.get(s0.slot()).copied().unwrap_or(false));
@@ -1106,7 +1058,7 @@ mod tests {
         let mut clk_ref = test_clock();
         let mut ws_ref = working::Working::from_problem(&prob, None, &mut clk_ref).unwrap();
         assert!(
-            !reduce::dual_fix(
+            !crate::tests::dual_fix(
                 &mut ws_ref,
                 &prob,
                 space::Acceptance::Refusing,
@@ -1119,7 +1071,8 @@ mod tests {
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
         assert!(
-            reduce::dual_fix(&mut ws, &prob, space::Acceptance::Every, None, &mut clk).unwrap()
+            crate::tests::dual_fix(&mut ws, &prob, space::Acceptance::Every, None, &mut clk)
+                .unwrap()
         );
         assert_eq!(ws.fixed_value(u32::try_from(c1.slot()).unwrap()), Some(2));
         assert_eq!(
@@ -1154,7 +1107,7 @@ mod tests {
         let mut clk_cnt = test_clock();
         let mut ws_cnt = working::Working::from_problem(&prob_cnt, None, &mut clk_cnt).unwrap();
         assert!(
-            !reduce::dual_fix(
+            !crate::tests::dual_fix(
                 &mut ws_cnt,
                 &prob_cnt,
                 space::Acceptance::Every,
@@ -1195,7 +1148,7 @@ mod tests {
         let mut clk_lo = test_clock();
         let mut ws_lo = working::Working::from_problem(&prob_lo, None, &mut clk_lo).unwrap();
         assert!(
-            reduce::dual_fix(
+            crate::tests::dual_fix(
                 &mut ws_lo,
                 &prob_lo,
                 space::Acceptance::Every,
@@ -1237,7 +1190,7 @@ mod tests {
         let mut clk_z = test_clock();
         let mut ws_z = working::Working::from_problem(&prob_z, None, &mut clk_z).unwrap();
         assert!(
-            reduce::dual_fix(
+            crate::tests::dual_fix(
                 &mut ws_z,
                 &prob_z,
                 space::Acceptance::Every,
@@ -1325,7 +1278,7 @@ mod tests {
         let mut clk_ex = test_clock();
         let mut ws_ex = working::Working::from_problem(&p_exact, None, &mut clk_ex).unwrap();
         assert!(
-            reduce::dual_fix(
+            crate::tests::dual_fix(
                 &mut ws_ex,
                 &p_exact,
                 space::Acceptance::Every,
@@ -1381,7 +1334,7 @@ mod tests {
         let mut clk_tol = test_clock();
         let mut ws_tol = working::Working::from_problem(&p_tol, None, &mut clk_tol).unwrap();
         assert!(
-            !reduce::dual_fix(
+            !crate::tests::dual_fix(
                 &mut ws_tol,
                 &p_tol,
                 space::Acceptance::Every,
@@ -1450,7 +1403,7 @@ mod tests {
         let mut clk_g = test_clock();
         let mut ws_g = working::Working::from_problem(&p_guard, None, &mut clk_g).unwrap();
         assert!(
-            !reduce::dual_fix(
+            !crate::tests::dual_fix(
                 &mut ws_g,
                 &p_guard,
                 space::Acceptance::Every,
@@ -1736,8 +1689,13 @@ mod tests {
             let mut clk = test_clock();
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
             assert!(
-                reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
-                    .unwrap(),
+                crate::tests::substitute_equalities(
+                    &mut ws,
+                    space::Acceptance::Every,
+                    None,
+                    &mut clk
+                )
+                .unwrap(),
                 "doubleton equality substitution must succeed at deg={deg}"
             );
             assert!(
@@ -1778,8 +1736,13 @@ mod tests {
             let mut clk = test_clock();
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
             assert!(
-                reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
-                    .unwrap(),
+                crate::tests::substitute_equalities(
+                    &mut ws,
+                    space::Acceptance::Every,
+                    None,
+                    &mut clk
+                )
+                .unwrap(),
                 "slack folding must succeed at def_len={def_len}"
             );
             assert!(
@@ -2046,7 +2009,7 @@ mod tests {
                 &mut ws,
                 space::Acceptance::Every,
                 policy::Switch::Off,
-                reduce::dominance::DominanceScope::OpenAndBounded,
+                false,
                 None,
                 &mut clk,
             )

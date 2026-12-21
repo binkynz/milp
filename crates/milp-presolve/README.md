@@ -14,11 +14,13 @@ and LP-free trivial block solving.
 - **Crate root:** `Presolve` (`run`, `run_with_ablation`), `PresolveRule`,
   `PresolveRuleRegistry`, `CostClass`, `ReductionYield`, `RuleContext`, `RuleStatus`,
   `CliqueAnalysis`.
-- **`working`:** mutable working representation used during presolve.
 - **`postsolve`:** `Postsolve`, `PostsolveMap`, `PostsolveError`, `Fate`, `RowFate`, `RunSplit`.
 - **`replay`:** `ReplayReport`, `ReplayError`, and exact presolve replay verification.
-- **`record`, `emit`:** reduction counts, contradictions, outcomes, and reduced-problem emission.
-- **`aggregate`, `clean`, `component`, `indicator`, `probing`, `reduce`:** core reduction passes.
+- **`record`:** reduction counts, contradictions, outcomes, and reduced-problem metadata.
+- **`component`:** connected-component decomposition over active columns and rows.
+
+Working state (`working`), emission (`emit`), and internal reduction passes (`aggregate`,
+`clean`, `indicator`, `probing`, `reduce`) are crate-internal and executed through `Presolve`.
 
 ## Features
 

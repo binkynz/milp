@@ -137,12 +137,11 @@ impl AuxLpModel {
             Arc::clone(&self.model),
             simplex_policy::SimplexPolicy::default(),
         );
-        let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
         let mut cancelled = false;
         let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(max_pivots.max(1))))
             .with_bound(solve::Bound::Asked);
 
-        let values = match sub_sess.solve_with_cancel(req, cancel_flag) {
+        let values = match sub_sess.solve_with_cancel(req, cancel) {
             Ok(solve::Outcome::Optimal(view)) => Some(
                 self.cols
                     .iter()

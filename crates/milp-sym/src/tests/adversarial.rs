@@ -4,12 +4,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 use milp_core::{clock, domain, problem};
 use milp_model::policy;
-use milp_sym::factors;
-use milp_sym::graph;
-use milp_sym::orbitope;
-use milp_sym::propagate;
-use milp_sym::search;
-use milp_sym::verify;
+
+use crate::{factors, graph, orbitope, propagate, search, verify};
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -173,7 +169,7 @@ fn ranged_rows_duplicate_canceling_terms_and_negative_coeffs() {
     let prob = b.build().unwrap();
 
     let mut clk = test_clock();
-    let det = milp_sym::detect_symmetries(
+    let det = crate::detect_symmetries(
         &prob,
         policy::SymmetryPolicy::default(),
         graph::DetectionContext::default(),
@@ -228,7 +224,7 @@ fn negated_unit_ranged_row_forms_packing_orbitope() {
     let prob = b.build().unwrap();
 
     let mut clk = test_clock();
-    let det = milp_sym::detect_symmetries(
+    let det = crate::detect_symmetries(
         &prob,
         policy::SymmetryPolicy::default(),
         graph::DetectionContext::default(),
@@ -293,7 +289,7 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
                 g.init_colors().get(ind_verts.get(1).copied().unwrap()),
                 "indicator modes must receive distinct constraint vertex colors"
             );
-            let det = milp_sym::detect_symmetries(
+            let det = crate::detect_symmetries(
                 &prob,
                 policy::SymmetryPolicy::default(),
                 ctx,
@@ -395,7 +391,7 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
         let mut clk = test_clock();
         let ctx = graph::DetectionContext::default();
         let v = verify::AutomorphismVerifier::from_problem(&prob, ctx, &mut clk).unwrap();
-        let det = milp_sym::detect_symmetries(
+        let det = crate::detect_symmetries(
             &prob,
             policy::SymmetryPolicy::default(),
             ctx,
@@ -433,7 +429,7 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
         .unwrap();
         let prob = b.build().unwrap();
         let mut clk = test_clock();
-        let det = milp_sym::detect_symmetries(
+        let det = crate::detect_symmetries(
             &prob,
             policy::SymmetryPolicy::default(),
             graph::DetectionContext::default(),
@@ -498,7 +494,7 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
         let prob = b.build().unwrap();
         let mut clk = test_clock();
         let ctx = graph::DetectionContext::default();
-        let det = milp_sym::detect_symmetries(
+        let det = crate::detect_symmetries(
             &prob,
             policy::SymmetryPolicy::default(),
             ctx,
@@ -534,7 +530,7 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
         .unwrap();
         let prob = b.build().unwrap();
         let mut clk = test_clock();
-        let det = milp_sym::detect_symmetries(
+        let det = crate::detect_symmetries(
             &prob,
             policy::SymmetryPolicy::default(),
             graph::DetectionContext::default(),
@@ -571,7 +567,7 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
         let ctx = graph::DetectionContext::default();
         let v_asym = verify::AutomorphismVerifier::from_problem(&asym_prob, ctx, &mut clk).unwrap();
         assert!(!v_asym.verify(&swap_perm(a, c), &mut clk));
-        let det_asym = milp_sym::detect_symmetries(
+        let det_asym = crate::detect_symmetries(
             &asym_prob,
             policy::SymmetryPolicy::default(),
             ctx,
@@ -598,7 +594,7 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
             problem::metadata::PriorityOrder::default(),
             problem::metadata::Annotations::default(),
         );
-        let det_sym = milp_sym::detect_symmetries(
+        let det_sym = crate::detect_symmetries(
             &sym_prob,
             policy::SymmetryPolicy::default(),
             ctx,
@@ -650,7 +646,7 @@ fn multi_objective_levels_preserve_every_level_not_just_level_zero() {
 
     let mut clk = test_clock();
     let ctx = graph::DetectionContext::default();
-    let det = milp_sym::detect_symmetries(
+    let det = crate::detect_symmetries(
         &prob,
         policy::SymmetryPolicy::default(),
         ctx,
@@ -727,7 +723,7 @@ fn nested_stabilizer_group_detection_and_orbital_edge_cases() {
     let prob = b.build().unwrap();
 
     let mut clk = test_clock();
-    let det = milp_sym::detect_symmetries(
+    let det = crate::detect_symmetries(
         &prob,
         policy::SymmetryPolicy::default(),
         graph::DetectionContext::default(),

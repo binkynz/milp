@@ -1,5 +1,8 @@
 //! Regression tests for symmetry detection, verification, propagation, and ablation.
 
+mod adversarial;
+mod detection;
+
 use std::collections::{BTreeSet, VecDeque};
 
 use milp_core::{clock, domain, problem};

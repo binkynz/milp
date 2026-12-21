@@ -1,6 +1,6 @@
 //! Bounded LP presolve warm-starting, resume, and basis uncrushing for [`session::LpSession`].
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use milp_core::clock;
 use milp_exact::value;
@@ -30,7 +30,7 @@ impl session::LpSession {
         &mut self,
         request: session::LpRequest,
         active_obj_slot: usize,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<session::PresolveWarmOutcome, session::SessionError> {
         if !matches!(
@@ -184,7 +184,7 @@ impl session::LpSession {
             });
         }
         if hit_budget {
-            if !clock::CancelToken::flag_cancelled(cancel) {
+            if !clock::CancelToken::any_cancelled(cancel) {
                 self.basis.presolve_warm_state =
                     session::PresolveWarmState::Pending(Box::new(session::PendingPresolveWarm {
                         presolved,
@@ -218,7 +218,7 @@ impl session::LpSession {
         &mut self,
         pivots: policy::PositiveCount,
         work: policy::DetBudget,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<session::PresolveWarmOutcome, session::SessionError> {
         let session::PresolveWarmState::Pending(mut pending) = std::mem::replace(
@@ -230,7 +230,7 @@ impl session::LpSession {
         if !self.cuts.cuts.is_empty()
             || self.row_origins.is_restricted()
             || self.simplex.is_optimal()
-            || clock::CancelToken::flag_cancelled(cancel)
+            || clock::CancelToken::any_cancelled(cancel)
             || clock.is_frame_expired()
         {
             return Ok(session::PresolveWarmOutcome::default());
@@ -300,10 +300,10 @@ impl session::LpSession {
     /// presolved LP iterate when Pass-1 full-model polish is skipped before steering heuristics.
     pub fn certify_pending_presolve_bound(
         &mut self,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Option<value::Value>, session::SessionError> {
-        if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(None);
         }
         let session::PresolveWarmState::Pending(ref mut pending) = self.basis.presolve_warm_state

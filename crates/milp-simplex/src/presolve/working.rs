@@ -6,7 +6,6 @@
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use milp_core::clock;
 use milp_exact::{value, wide};
@@ -22,8 +21,8 @@ pub(super) enum CancelState {
 }
 
 #[inline]
-pub(super) fn cancel_state(cancel: Option<&AtomicBool>) -> CancelState {
-    if cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+pub(super) fn cancel_state(cancel: Option<&clock::CancelToken>) -> CancelState {
+    if clock::CancelToken::any_cancelled(cancel) {
         CancelState::Cancelled
     } else {
         CancelState::Running
@@ -330,7 +329,7 @@ impl Working {
     pub(super) fn run(
         &mut self,
         config: presolve::PresolveConfig,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> WorkingStatus {
         let gcd_scan = self.reduce_row_gcds();

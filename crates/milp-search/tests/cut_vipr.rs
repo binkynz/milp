@@ -270,23 +270,26 @@ fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
             .iter()
             .find(|c| c.terms().len() == k && c.upper() == 0)
             .expect("expected complemented weighted packing cut");
-        let mut root_dag = dag::ProofDag::from_problem(&prob, lvl).unwrap();
-        let bounds = cert::basis::NodeActiveBounds::from_dag(&root_dag);
+        let mut rec =
+            cert::ViprRecorder::new(&prob, lvl, &policy::MipPolicy::default(), 1 << 20).unwrap();
+        let bounds = cert::basis::NodeActiveBounds::from_dag(rec.dag());
         for c in &res.cuts {
-            root_dag
+            rec.dag_mut()
                 .record_cut(c, &bounds, dag::StepScope::Global)
                 .unwrap();
         }
-        let wt_step = root_dag
+        let wt_step = rec
+            .dag_mut()
             .record_cut(wt_cut, &bounds, dag::StepScope::Global)
             .unwrap();
-        let lb_step = root_dag
+        let lb_step = rec
+            .dag()
             .basis()
             .pick_row_axiom_for_side(lb_row.slot(), domain::Side::Lower)
             .unwrap()
             .0;
         let absurd = cert::basis::ProofSink::push_linear(
-            &mut root_dag,
+            rec.dag_mut(),
             cert::basis::ViprConstraintSpec::absurd(),
             vec![
                 (wt_step, num_rational::BigRational::from_integer(1.into())),
@@ -297,13 +300,10 @@ fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
             ],
         )
         .unwrap();
-        let emitted = cert::emit::emit_vipr_bytes(
-            &root_dag,
-            Some(&cert::basis::ProvedClaim::Absurd(absurd)),
-            None,
-            1 << 20,
-        )
-        .unwrap();
+        let emitted = rec
+            .finish_and_emit(None, None, Some(&cert::basis::ProvedClaim::Absurd(absurd)))
+            .unwrap()
+            .bytes;
         let text = String::from_utf8(emitted).unwrap();
         assert_eq!(
             format_vipr::checker::Checker::new(&text).check(),
@@ -374,18 +374,21 @@ fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
         .expect("expected Pass 2 triangle cut from 2*x0+2*x1<=2 + unit edges");
     let _ = (r_ab, r_ac, r_bc);
 
-    let mut dag_check = dag::ProofDag::from_problem(&prob, lvl).unwrap();
-    let b_check = cert::basis::NodeActiveBounds::from_dag(&dag_check);
-    let c_step = dag_check
+    let mut rec_check =
+        cert::ViprRecorder::new(&prob, lvl, &policy::MipPolicy::default(), 1 << 20).unwrap();
+    let b_check = cert::basis::NodeActiveBounds::from_dag(rec_check.dag());
+    let c_step = rec_check
+        .dag_mut()
         .record_cut(tri_cut, &b_check, dag::StepScope::Global)
         .unwrap();
-    let obj_row_step = dag_check
+    let obj_row_step = rec_check
+        .dag()
         .basis()
         .pick_row_axiom_for_side(_r_obj_lb.slot(), domain::Side::Lower)
         .unwrap()
         .0;
     let absurd = cert::basis::ProofSink::push_linear(
-        &mut dag_check,
+        rec_check.dag_mut(),
         cert::basis::ViprConstraintSpec::absurd(),
         vec![
             (c_step, num_rational::BigRational::from_integer(1.into())),
@@ -396,13 +399,10 @@ fn vipr_weighted_packings_across_k_2_3_4_and_triangle_pass_checker() {
         ],
     )
     .unwrap();
-    let emitted = cert::emit::emit_vipr_bytes(
-        &dag_check,
-        Some(&cert::basis::ProvedClaim::Absurd(absurd)),
-        None,
-        1 << 20,
-    )
-    .unwrap();
+    let emitted = rec_check
+        .finish_and_emit(None, None, Some(&cert::basis::ProvedClaim::Absurd(absurd)))
+        .unwrap()
+        .bytes;
     let text = String::from_utf8(emitted).unwrap();
     assert_eq!(
         format_vipr::checker::Checker::new(&text).check(),
@@ -1349,10 +1349,12 @@ fn verify_cut_exact_and_vipr_checker(
         metadata::Annotations::default(),
     );
 
-    let mut proof_dag = dag::ProofDag::from_problem(&prob_with_neg, lvl)
-        .unwrap_or_else(|e| panic!("{context}: ProofDag::from_problem failed: {e:?}"));
-    let active = cert_basis::NodeActiveBounds::from_dag(&proof_dag);
-    let cut_step = proof_dag
+    let mut rec =
+        cert::ViprRecorder::new(&prob_with_neg, lvl, &policy::MipPolicy::default(), 4 << 20)
+            .unwrap_or_else(|e| panic!("{context}: ViprRecorder::new failed: {e:?}"));
+    let active = cert_basis::NodeActiveBounds::from_dag(rec.dag());
+    let cut_step = rec
+        .dag_mut()
         .record_cut(cut_obj, &active, dag::StepScope::Global)
         .unwrap_or_else(|e| {
             panic!(
@@ -1362,7 +1364,8 @@ fn verify_cut_exact_and_vipr_checker(
                 cut_obj.proof()
             )
         });
-    let neg_step = proof_dag
+    let neg_step = rec
+        .dag()
         .basis()
         .pick_row_axiom_for_side(neg_slot, domain::Side::Lower)
         .expect("neg_row lower axiom")
@@ -1378,7 +1381,8 @@ fn verify_cut_exact_and_vipr_checker(
         ),
     ];
     if let Some(zs) = z_row_slot {
-        let z_step = proof_dag
+        let z_step = rec
+            .dag()
             .basis()
             .pick_row_axiom_for_side(zs, domain::Side::Lower)
             .expect("z_row lower axiom")
@@ -1389,18 +1393,15 @@ fn verify_cut_exact_and_vipr_checker(
         ));
     }
     let absurd = cert_basis::ProofSink::push_linear(
-        &mut proof_dag,
+        rec.dag_mut(),
         cert_basis::ViprConstraintSpec::absurd(),
         combine,
     )
     .unwrap_or_else(|e| panic!("{context}: push_linear absurd failed: {e:?}"));
-    let emitted = cert::emit::emit_vipr_bytes(
-        &proof_dag,
-        Some(&cert_basis::ProvedClaim::Absurd(absurd)),
-        None,
-        4 << 20,
-    )
-    .unwrap_or_else(|e| panic!("{context}: emit_vipr_bytes failed: {e:?}"));
+    let emitted = rec
+        .finish_and_emit(None, None, Some(&cert_basis::ProvedClaim::Absurd(absurd)))
+        .unwrap_or_else(|e| panic!("{context}: finish_and_emit failed: {e:?}"))
+        .bytes;
     let text = String::from_utf8(emitted).expect("utf8 vipr");
     let verdict = format_vipr::checker::Checker::new(&text).check();
     assert_eq!(

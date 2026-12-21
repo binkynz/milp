@@ -7,7 +7,6 @@
 //! classification or multi-engine dispatch overhead.
 
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use milp_core::clock;
 
@@ -62,11 +61,11 @@ impl SolveDriver {
     pub(in crate::session) fn drive<'s>(
         session: &'s mut session::Session,
         request: solve::Request,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<solve::Outcome<'s>, solve::Error> {
         let mut frame = clock.push_frame(request.budget.work);
-        if cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+        if clock::CancelToken::any_cancelled(cancel) {
             let _ = frame.finish();
             session.history.continuation = Continuation::Fresh;
             session.conclude(shared_basis::Optimum::Lost);
@@ -151,7 +150,7 @@ impl SolveDriver {
     fn drive_warm_dual<'s>(
         session: &'s mut session::Session,
         request: solve::Request,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         mut frame: clock::ClockFrame<'_>,
     ) -> Result<solve::Outcome<'s>, solve::Error> {
         // Warm slack-originated dual solves with matching prior engine probe first with deferred
@@ -293,7 +292,7 @@ impl SolveDriver {
         session: &mut session::Session,
         active: session::ActiveEngine,
         request: solve::Request,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Ended, solve::Error> {
         session.flush_effective_touched(clock);
@@ -349,7 +348,7 @@ impl SolveDriver {
         active: session::ActiveEngine,
         first_bound: Option<bound::Safe>,
         request: solve::Request,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Ended, solve::Error> {
         // Under `Method::Auto`, retry once with the complementary engine if numerical trouble stopped
@@ -429,7 +428,7 @@ impl SolveDriver {
         session: &mut session::Session,
         active: session::ActiveEngine,
         request: solve::Request,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Ended, solve::Error> {
         let settings = session.spec.settings;

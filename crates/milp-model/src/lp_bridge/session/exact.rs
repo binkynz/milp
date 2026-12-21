@@ -1,8 +1,6 @@
 //! Exact rational basis vertex reconstruction, exact dual polishing, Farkas ray extraction,
 //! and direct sparse linear system helpers for [`session::LpSession`].
 
-use std::sync::atomic::AtomicBool;
-
 use num_traits::{One as _, Zero as _};
 
 use milp_core::{clock, domain, problem};
@@ -84,10 +82,10 @@ impl session::LpSession {
         &self,
         km: &model::Model,
         factor_limit: linear::Limit,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Option<Vec<number::Rational>> {
-        if clock::CancelToken::flag_cancelled(cancel) {
+        if clock::CancelToken::any_cancelled(cancel) {
             return None;
         }
         let iterate = self.simplex.iterate()?;
@@ -180,7 +178,7 @@ impl session::LpSession {
             system.push_row(&scratch_terms, rhs.into_bigint());
         }
         clock.record(clock::CounterFamily::Scan, pending_scan.max(1));
-        if system.row_count() != basic_count || clock::CancelToken::flag_cancelled(cancel) {
+        if system.row_count() != basic_count || clock::CancelToken::any_cancelled(cancel) {
             return None;
         }
 
@@ -275,9 +273,9 @@ impl session::LpSession {
         km: &model::Model,
         work: policy::DetBudget,
         clock: &mut clock::DetClock,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Option<number::Rational> {
-        if clock::CancelToken::flag_cancelled(cancel)
+        if clock::CancelToken::any_cancelled(cancel)
             || clock.is_frame_expired()
             || !self.simplex.is_optimal()
         {
@@ -438,7 +436,7 @@ impl session::LpSession {
         .max(1);
         clock.record(clock::CounterFamily::Scan, scan_ops);
 
-        if basic_cols.len() != nonbasic_rows.len() || clock::CancelToken::flag_cancelled(cancel) {
+        if basic_cols.len() != nonbasic_rows.len() || clock::CancelToken::any_cancelled(cancel) {
             return None;
         }
 
@@ -514,7 +512,7 @@ impl session::LpSession {
                 .max(1);
             clock.record(clock::CounterFamily::Factorisation, factor_ops);
 
-            if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return None;
             }
             let polish_spent = clock.spent_sub_ticks().saturating_sub(polish_start_sub);

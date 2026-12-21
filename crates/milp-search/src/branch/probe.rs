@@ -1,8 +1,6 @@
 //! Strong-branching LP probing engine operating strictly through [`milp_model::lp_bridge::session::LpSession`]
 //! and [`trail::BranchTrail`] with strict prefix determinism on [`clock::DetClock`].
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::column;
@@ -96,7 +94,7 @@ pub struct ProbeRequest<'a> {
     /// Scoring weight policy used to combine down and up probe gains.
     pub scoring_policy: &'a policy::BranchScoringPolicy,
     /// Optional cooperative atomic cancellation flag.
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel: Option<&'a clock::CancelToken>,
     /// Optional per-arm deterministic sub-tick ceiling derived from the remaining node budget.
     pub arm_work_cap_sub_ticks: Option<u64>,
     /// Optional hot-start hold captured at the parent LP optimum before probing.
@@ -253,7 +251,7 @@ fn run_arm_inner(
         .tighten_column(col, side, bound)
         .map_err(branch::BranchError::Session)?;
 
-    if clock::CancelToken::flag_cancelled(cancel)
+    if clock::CancelToken::any_cancelled(cancel)
         || clock.is_frame_expired()
         || probe_req.arm_work_cap_sub_ticks == Some(0)
     {
@@ -289,7 +287,7 @@ fn run_arm_inner(
             && pivots_rem > 0
             && within_arm_cap
             && !clock.is_frame_expired()
-            && !clock::CancelToken::flag_cancelled(cancel);
+            && !clock::CancelToken::any_cancelled(cancel);
         if !continue_chunking {
             break step_res;
         }

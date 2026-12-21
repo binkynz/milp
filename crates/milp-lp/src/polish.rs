@@ -3,8 +3,6 @@
 //! Escalates through [`simplex_policy::Polish::LADDER`] using in-session save/restore hooks,
 //! verifying each candidate optimum in exact arithmetic before accepting it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use milp_core::clock;
 use milp_simplex::{
     cert as simplex_cert, model as simplex_model, policy as simplex_policy,
@@ -142,7 +140,7 @@ pub(crate) fn estimated_kappa(
 pub(crate) fn verify_or_polish_optimal(
     ctx: &PolishContext<'_>,
     sess: &mut simplex_session::Session,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> Result<VerifiedBasis, crate::LpError> {
     let init_snap = sess.basis(simplex_session::snapshot::Weights::Drop);
@@ -156,7 +154,7 @@ pub(crate) fn verify_or_polish_optimal(
         });
     }
 
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    if clock::CancelToken::any_cancelled(cancel) {
         return Ok(VerifiedBasis::Unsolved {
             reason: crate::StopReason::Cancelled,
         });
@@ -197,7 +195,7 @@ fn run_polish_ladder(
     sess: &mut simplex_session::Session,
     backup: &mut simplex_session::PolishBackup,
     winning_snap: &mut Option<simplex_session::snapshot::Snapshot>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     start_sub: u64,
     work_clock: &mut clock::DetClock,
 ) -> Result<VerifiedBasis, crate::LpError> {
@@ -209,7 +207,7 @@ fn run_polish_ladder(
 
     let mut extra_pivots = 0_u64;
     for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if clock::CancelToken::any_cancelled(cancel) {
             return Ok(VerifiedBasis::Unsolved {
                 reason: crate::StopReason::Cancelled,
             });
@@ -290,11 +288,11 @@ fn run_polish_ladder(
 pub(crate) fn polish_feasibility_session(
     target: &reconstruct::VerifyTarget<'_>,
     sess: &mut simplex_session::Session,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     budget: Option<simplex_solve::Budget>,
     work_clock: &mut clock::DetClock,
 ) -> Result<FeasPolishOutcome, crate::LpError> {
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    if clock::CancelToken::any_cancelled(cancel) {
         return Ok(FeasPolishOutcome::Stopped {
             reason: crate::StopReason::Cancelled,
             pivots: 0,
@@ -318,7 +316,7 @@ pub(crate) fn polish_feasibility_session(
 
     if refine_res.is_ok() {
         for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if clock::CancelToken::any_cancelled(cancel) {
                 final_outcome = Some(FeasPolishOutcome::Stopped {
                     reason: crate::StopReason::Cancelled,
                     pivots: spent_pivots,

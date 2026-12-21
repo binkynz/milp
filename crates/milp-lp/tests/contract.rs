@@ -2,8 +2,6 @@
 
 //! Blackbox mathematical invariant and contract tests for `milp-lp`.
 
-use std::sync::atomic::AtomicBool;
-
 use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_core::{clock, domain};
@@ -575,7 +573,8 @@ fn scale_dyadic_and_reconstruct_helpers() {
         Some(rat(1, 1))
     );
 
-    let aborted = AtomicBool::new(true);
+    let aborted = clock::CancelToken::new();
+    aborted.cancel();
     assert!(
         reconstruct::solve_primal_basis_system(
             2,

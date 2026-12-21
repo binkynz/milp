@@ -11,7 +11,7 @@
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-use std::sync::atomic::AtomicBool;
+use milp_core::clock;
 
 mod loading;
 
@@ -154,7 +154,7 @@ impl<'b> DualBasis<'b> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         reason: Option<factor_policy::Reason>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Option<crate::basis::work::Work>, session::InvariantError> {
         self.shared
             .refactor(state, scaling, counters, self.pricing, reason, cancel)
@@ -165,7 +165,7 @@ impl<'b> DualBasis<'b> {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Option<crate::basis::work::Work>, session::InvariantError> {
         if self.pricing.weights().provenance() == pricing_weight::Provenance::Unweighed {
             self.shared.distrust();

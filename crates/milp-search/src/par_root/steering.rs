@@ -2,7 +2,6 @@
 //! parallel-root metrics accumulation helpers.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use milp_core::{clock, problem, space};
 use milp_exact::{number, value};
@@ -32,7 +31,7 @@ pub(super) fn solve_pass2_with_optional_presolve_resume(
     primary_lp: &mut session::LpSession,
     req2: session::LpRequest,
     rem_after: Option<u64>,
-    cancel_atomic: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     det_clock: &mut clock::DetClock,
     delta: &mut metrics::MetricsDelta,
 ) -> Result<Pass2Solve, search::SearchError> {
@@ -49,14 +48,10 @@ pub(super) fn solve_pass2_with_optional_presolve_resume(
                     (total_sub / 16).min(policy::DetBudget::from_ticks(2_048).sub_ticks());
                 let red_budget =
                     policy::DetBudget::from_sub_ticks(total_sub.saturating_sub(reserve).max(1));
-                let res_out = primary_lp.resume_presolve_warm(
-                    req2.pivots,
-                    red_budget,
-                    cancel_atomic,
-                    active_clk,
-                )?;
+                let res_out =
+                    primary_lp.resume_presolve_warm(req2.pivots, red_budget, cancel, active_clk)?;
                 delta.simplex_pivots = delta.simplex_pivots.saturating_add(res_out.red_pivots);
-                if clock::CancelToken::flag_cancelled(cancel_atomic) {
+                if clock::CancelToken::any_cancelled(cancel) {
                     primary_lp.discard_pending_presolve_warm();
                     mode = Pass2ResumeOutcome::ResumedExpired;
                     return Ok(session::LpOutcome::Unsolved {
@@ -77,7 +72,7 @@ pub(super) fn solve_pass2_with_optional_presolve_resume(
                 }
                 if res_out.status == session::PresolveWarmStatus::BudgetPaused {
                     let lifted_bound =
-                        primary_lp.certify_pending_presolve_bound(cancel_atomic, active_clk)?;
+                        primary_lp.certify_pending_presolve_bound(cancel, active_clk)?;
                     resumed_primals = primary_lp.primal_iterate();
                     primary_lp.discard_pending_presolve_warm();
                     mode = Pass2ResumeOutcome::ResumedBudget(lifted_bound);
@@ -93,14 +88,14 @@ pub(super) fn solve_pass2_with_optional_presolve_resume(
                     work: policy::DetBudget::from_sub_ticks(polish_sub),
                     ..req2
                 };
-                let out = primary_lp.solve(polish_req2, cancel_atomic, active_clk)?;
+                let out = primary_lp.solve(polish_req2, cancel, active_clk)?;
                 delta.lp_solves = delta.lp_solves.saturating_add(1);
                 delta.simplex_pivots = delta
                     .simplex_pivots
                     .saturating_add(primary_lp.last_solve_pivots());
                 Ok(out)
             } else {
-                let out = primary_lp.solve(req2, cancel_atomic, active_clk)?;
+                let out = primary_lp.solve(req2, cancel, active_clk)?;
                 delta.lp_solves = delta.lp_solves.saturating_add(1);
                 delta.simplex_pivots = delta
                     .simplex_pivots

@@ -1,8 +1,6 @@
 //! Working-LP vertex certification, warm fixed-integer completion, basis rational
 //! reconstruction, and non-dropping auxiliary settlement synchronization over [`session::LpSession`].
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::{clock, domain, problem};
 use milp_exact::{linear, number};
 use milp_simplex::{policy as simplex_policy, session as simplex_session, solve};
@@ -31,7 +29,7 @@ pub(super) mod reconstruct;
 pub fn certify_lp_vertex(
     lp: &session::LpSession,
     km: &model::Model,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> completion::CompletionStatus {
     certify_lp_vertex_within(lp, km, lp.policy().node_work_cap, cancel, clock)
@@ -43,7 +41,7 @@ pub fn certify_lp_vertex_within(
     lp: &session::LpSession,
     km: &model::Model,
     work: policy::DetBudget,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> completion::CompletionStatus {
     let factor_rate = u64::from(clock.weights().rate(clock::CounterFamily::Factorisation)).max(1);
@@ -134,7 +132,7 @@ pub fn complete_on_working_lp(
     fixed: &[(problem::column::Id, i64)],
     work: policy::DetBudget,
     warm: Option<&basis::BasisState>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<WorkingCompletion, session::SessionError> {
     complete_on_working_lp_with_cutoff(
@@ -159,10 +157,10 @@ pub fn complete_on_working_lp_with_cutoff(
     km: &model::Model,
     fixed: &[(problem::column::Id, i64)],
     options: WorkingCompletionOptions<'_>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<WorkingCompletion, session::SessionError> {
-    if clock::CancelToken::flag_cancelled(cancel) {
+    if clock::CancelToken::any_cancelled(cancel) {
         return Ok(WorkingCompletion::undecided());
     }
     let mut frame = clock.push_frame(options.work.as_cap());
@@ -204,7 +202,7 @@ fn fix_and_resolve(
     km: &model::Model,
     fixed: &[(problem::column::Id, i64)],
     options: FixResolveOptions<'_>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<WorkingCompletion, session::SessionError> {
     if let Some(state) = options.warm {
@@ -259,7 +257,7 @@ fn fix_and_resolve(
     };
     let (primary, try_strict) =
         evaluate_working_solve_outcome(lp, km, options.cutoff, &outcome, cancel, clock);
-    if !try_strict || clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
+    if !try_strict || clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return Ok(primary);
     }
 
@@ -311,7 +309,7 @@ fn evaluate_working_solve_outcome(
     km: &model::Model,
     cutoff: Option<&CompletionCutoff<'_>>,
     outcome: &session::LpOutcome,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> (WorkingCompletion, bool) {
     match outcome {
@@ -411,7 +409,7 @@ pub fn settle_primary_or_adopt_aux(
     settle_work: policy::DetBudget,
     aux: Option<basis::AuxSettlement>,
     adopt_policy: policy::Switch,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<SettleDecision, session::SessionError> {
     if let Some(ref settled) = aux {

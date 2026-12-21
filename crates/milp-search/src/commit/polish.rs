@@ -175,7 +175,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
         let eval_res = candidate::CandidateEvaluator::evaluate(
             eval_req,
             candidate::CandidatePoint::OriginalRational(orig_rats),
-            call.cancel.map(clock::CancelToken::as_atomic),
+            call.cancel,
             &mut clk,
         );
         if let Some(inc_state) = eval_res.incumbent

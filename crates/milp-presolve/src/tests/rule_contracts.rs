@@ -1,7 +1,7 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Exact-equivalence property-based contract tests for [`PresolveRule`],
 //! [`PresolveRuleRegistry`], and [`AblationOverrides`].
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use proptest::prelude::*;
 
@@ -9,11 +9,9 @@ use milp_core::{check, clock, domain, problem, space};
 use milp_exact::number;
 use milp_model::ablation;
 use milp_model::policy;
-use milp_presolve::emit;
-use milp_presolve::record;
-use milp_presolve::replay;
-use milp_presolve::working;
 use milp_testkit::oracle;
+
+use crate::{emit, record, replay, working};
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -131,7 +129,7 @@ fn assert_pure_int_contract(
     }
 
     let mut clk1 = test_clock();
-    let out1 = milp_presolve::Presolve::run_with_ablation(
+    let out1 = crate::Presolve::run_with_ablation(
         prob,
         policy::PresolvePolicy::default(),
         space::Acceptance::Every,
@@ -143,7 +141,7 @@ fn assert_pure_int_contract(
     .unwrap_or_else(|e| panic!("{label}: presolve failed: {e}"));
 
     let mut clk2 = test_clock();
-    let out2 = milp_presolve::Presolve::run_with_ablation(
+    let out2 = crate::Presolve::run_with_ablation(
         prob,
         policy::PresolvePolicy::default(),
         space::Acceptance::Every,
@@ -510,7 +508,7 @@ fn assert_mixed_replay_and_ablation(
     label: &str,
 ) {
     let mut clk = test_clock();
-    let out = milp_presolve::Presolve::run_with_ablation(
+    let out = crate::Presolve::run_with_ablation(
         prob,
         policy::PresolvePolicy::default(),
         space::Acceptance::Every,
@@ -576,7 +574,7 @@ fn registry_solo_rule_executes_every_rule_id_and_emits_replayable_output() {
         ],
         obj: min [(x0, 2), (x1, 3), (x2, 4), (y, 1)],
     };
-    let registry = milp_presolve::PresolveRuleRegistry::standard();
+    let registry = crate::PresolveRuleRegistry::standard();
     let policy = policy::PresolvePolicy::default();
     let ablation = ablation::AblationOverrides::default();
 
@@ -584,7 +582,7 @@ fn registry_solo_rule_executes_every_rule_id_and_emits_replayable_output() {
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("working init");
         let mut cliques = None;
-        let mut ctx = milp_presolve::RuleContext {
+        let mut ctx = crate::RuleContext {
             problem: &prob,
             policy,
             acceptance: space::Acceptance::Every,
@@ -612,7 +610,7 @@ fn registry_solo_rule_executes_every_rule_id_and_emits_replayable_output() {
             .expect("rule execution")
             .expect("rule enabled");
         assert!(
-            !matches!(yld.status, milp_presolve::RuleStatus::Infeasible(_)),
+            !matches!(yld.status, crate::RuleStatus::Infeasible(_)),
             "feasible model became infeasible under solo rule {id}"
         );
         let emitted = emit::emit_reduced(&ws, &prob, cliques.as_ref(), &mut clk)
@@ -648,7 +646,7 @@ fn disabling_all_rules_returns_unchanged_and_effort_zero_matches_disabled() {
     }
     for (label, ov) in [("all_off", &all_off), ("all_zero", &all_zero)] {
         let mut clk = test_clock();
-        let out = milp_presolve::Presolve::run_with_ablation(
+        let out = crate::Presolve::run_with_ablation(
             &prob,
             policy::PresolvePolicy::default(),
             space::Acceptance::Every,

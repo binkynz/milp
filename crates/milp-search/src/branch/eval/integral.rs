@@ -1,8 +1,6 @@
 //! Integral relaxation node verification, fast-path exactness certification,
 //! cutoff closure checking, and fallback integer branching.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::problem::{self, column, objective};
 use milp_core::space::{self, lazy};
 use milp_core::{clock, domain, row_origin};
@@ -63,7 +61,7 @@ pub struct IntegralNodeRequest<'a> {
     /// Parent LP approximate objective value.
     pub objective_approx: f64,
     /// Cooperative cancellation flag.
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel: Option<&'a clock::CancelToken>,
 }
 
 /// Outcome of verifying an integral relaxation point at a search node.
@@ -536,7 +534,7 @@ fn node_lp_candidate(
     Ok(match done.status {
         completion::CompletionStatus::OptimalExact { values } => NodeLpCandidate::Exact(values),
         completion::CompletionStatus::Undecided
-            if clock::CancelToken::flag_cancelled(req.cancel) =>
+            if clock::CancelToken::any_cancelled(req.cancel) =>
         {
             NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Paused {
                 cancelled: true,
@@ -570,7 +568,7 @@ fn node_lp_candidate(
                 }
                 completion::CompletionStatus::Undecided => {
                     NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Paused {
-                        cancelled: clock::CancelToken::flag_cancelled(req.cancel),
+                        cancelled: clock::CancelToken::any_cancelled(req.cancel),
                         resume_basis: None,
                     }))
                 }

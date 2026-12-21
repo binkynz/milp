@@ -17,9 +17,9 @@
 
 pub mod basis;
 pub mod dag;
-pub mod derive;
+pub(crate) mod derive;
 pub(crate) mod derive_cut;
-pub mod emit;
+pub(crate) mod emit;
 pub mod leaf;
 pub(crate) mod remap;
 pub mod stitch;

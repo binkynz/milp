@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use milp_core::problem::{builder, column, constraint, objective, scalar};
 use milp_core::space::node as space_node;
@@ -813,7 +812,8 @@ fn bounded_basis_dual_solve_respects_step_limit_and_abort() {
     assert_eq!(zero_res, None);
 
     // Pre-cancelled abort token stops immediately and returns Ok(None).
-    let abort = AtomicBool::new(true);
+    let abort = clock::CancelToken::new();
+    abort.cancel();
     let abort_res = derive::try_derive_dual_bound_from_basis_bounded_with(
         &basis_arc,
         &prob,

@@ -55,7 +55,6 @@ pub(super) fn prove_primal_feasibility(
         allowance,
         ..
     } = *dispatch;
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let mut builder = problem::builder::Builder::new();
     let map_build_err = |err: problem::builder::Error| {
         search::SearchError::from(presolve_record::PresolveError::ModelBuild(err))
@@ -97,7 +96,7 @@ pub(super) fn prove_primal_feasibility(
     req.pivots = policy::PositiveCount::const_new(u32::MAX);
     req.bound_mode = policy::BoundEvalMode::Direct;
 
-    let mut out = zero_lp.solve(req, cancel_atomic, work_clock)?;
+    let mut out = zero_lp.solve(req, cancel, work_clock)?;
     if matches!(out, session::LpOutcome::Optimal { .. })
         && (zero_lp.last_vertex_confirmation()
             != simplex_solve::solution::VertexConfirmation::Confirmed
@@ -108,7 +107,7 @@ pub(super) fn prove_primal_feasibility(
                         &zero_lp,
                         &bundle.kernel_model,
                         allowance.left(global_clock),
-                        cancel_atomic,
+                        cancel,
                         work_clock,
                     ),
                     completion::CompletionStatus::OptimalExact { .. }
@@ -130,7 +129,7 @@ pub(super) fn prove_primal_feasibility(
             }
             req.work =
                 policy::DetBudget::from_sub_ticks(allowance.left(global_clock).sub_ticks().max(1));
-            let next_out = zero_lp.solve(req, cancel_atomic, work_clock)?;
+            let next_out = zero_lp.solve(req, cancel, work_clock)?;
             out = next_out;
             if matches!(out, session::LpOutcome::Infeasible { verified: true, .. }) {
                 break;
@@ -171,7 +170,7 @@ pub(super) fn prove_primal_feasibility(
                     &zero_lp,
                     &bundle.kernel_model,
                     allowance.left(global_clock),
-                    cancel_atomic,
+                    cancel,
                     work_clock,
                 )
             {
@@ -188,7 +187,7 @@ pub(super) fn prove_primal_feasibility(
                 let check_res = candidate::CandidateEvaluator::evaluate(
                     eval_req,
                     candidate::CandidatePoint::ReducedRational(values),
-                    cancel_atomic,
+                    cancel,
                     work_clock,
                 );
                 if let Some(ref inc) = check_res.incumbent {
@@ -286,7 +285,6 @@ fn prove_feasibility_along_ray(
         allowance,
         ..
     } = *dispatch;
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let num_cols = problem.columns().len();
     let mut ray_steps = vec![0_i128; num_cols];
     for &(col, step) in ray.entries() {
@@ -370,7 +368,7 @@ fn prove_feasibility_along_ray(
     req.pivots = policy::PositiveCount::const_new(u32::MAX);
     req.bound_mode = policy::BoundEvalMode::Direct;
 
-    let out = rel_lp.solve(req, cancel_atomic, work_clock)?;
+    let out = rel_lp.solve(req, cancel, work_clock)?;
     match out {
         session::LpOutcome::Infeasible { verified: true, .. } => Ok(Some(super::PureLpResult {
             outcome: search::LevelOutcome {
@@ -399,7 +397,7 @@ fn prove_feasibility_along_ray(
                     &rel_lp,
                     &bundle.kernel_model,
                     allowance.left(global_clock),
-                    cancel_atomic,
+                    cancel,
                     work_clock,
                 )
                 && shifted_point_feasible(problem, &values, &ray_steps)

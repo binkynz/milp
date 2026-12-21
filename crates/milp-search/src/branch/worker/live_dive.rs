@@ -1,7 +1,5 @@
 //! Credit-gated warm-basis live-node diving request, result, and step execution.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::problem::column;
 use milp_core::{clock, domain};
 use milp_model::kernel::{dive, trail as kernel_trail};
@@ -35,7 +33,7 @@ pub struct LiveNodeDiveRequest<'a> {
     /// Optional remaining global work budget stop cap (`DetClock::push_bounded_frame_sub_ticks`).
     pub stop_sub_ticks: Option<u64>,
     /// Cooperative cancellation flag.
-    pub cancel: Option<&'a AtomicBool>,
+    pub cancel: Option<&'a clock::CancelToken>,
 }
 
 /// Outcome returned by [`super::dive_runner::NodeDiveRunner::run_live_node_dive`].
@@ -90,7 +88,7 @@ impl super::WorkerState {
         if req.budget_sub_ticks == 0
             || ncols == 0
             || req.initial_primals.len() != ncols
-            || clock::CancelToken::flag_cancelled(req.cancel)
+            || clock::CancelToken::any_cancelled(req.cancel)
         {
             return Ok(LiveNodeDiveResult {
                 candidate: None,
@@ -339,7 +337,7 @@ impl super::WorkerState {
         let mut found_candidate: Option<state::IncumbentState> = None;
 
         for _depth in 0_usize.. {
-            if frame.is_expired() || clock::CancelToken::flag_cancelled(req.cancel) {
+            if frame.is_expired() || clock::CancelToken::any_cancelled(req.cancel) {
                 break;
             }
 
@@ -387,7 +385,7 @@ impl super::WorkerState {
             loop {
                 if frame.is_expired()
                     || frame.elapsed_sub_ticks() >= search_cap_sub
-                    || clock::CancelToken::flag_cancelled(req.cancel)
+                    || clock::CancelToken::any_cancelled(req.cancel)
                 {
                     break;
                 }

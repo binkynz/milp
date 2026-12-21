@@ -1,7 +1,6 @@
 //! One-shot dual simplex model lowering and stateless relaxation solving.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use thiserror::Error;
 
@@ -304,7 +303,7 @@ pub fn solve_direct(
     lowered: &LoweredModel,
     lp_policy: &policy::LpBridgePolicy,
     request: DirectRequest,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<DirectOutcome, DirectError> {
     let mut sess = session::Session::new(
@@ -352,7 +351,7 @@ pub(crate) struct DetailedSessionOutcome {
 pub(crate) fn solve_session_with_request(
     sess: &mut session::Session,
     req: solve::Request,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     lowered: &LoweredModel,
     bound_mode: policy::BoundEvalMode,
     clock: &mut clock::DetClock,
@@ -376,7 +375,7 @@ pub(crate) fn solve_session_with_request(
 pub(crate) fn solve_session_detailed(
     sess: &mut session::Session,
     req: solve::Request,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     lowered: &LoweredModel,
     options: SessionSolveOptions<'_>,
     clock: &mut clock::DetClock,

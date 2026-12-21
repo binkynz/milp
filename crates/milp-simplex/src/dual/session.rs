@@ -6,8 +6,6 @@
 //!
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 use milp_exact::value;
 
@@ -75,7 +73,7 @@ impl dual::Dual {
         (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
         exponent: i32,
         cutoff: Option<i64>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<dual::StartOutcome, crate::session::InvariantError> {
         let factor = scale::Scaling::power(state.costs().exponent().saturating_sub(exponent));
         let round = if self.session.retry.exponent().is_none() {
@@ -169,7 +167,7 @@ impl dual::Dual {
         state: &mut state::State,
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<verification::Settlement, crate::session::InvariantError> {
         match self.session.strictness {
             verification::Strictness::Loose => {

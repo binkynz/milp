@@ -28,27 +28,6 @@ const MIN_WARMUP_PROBES: u64 = 24;
 const MIN_WARMUP_WORK_UNITS: u64 = 1_024;
 const MIN_REDUCTIONS_PER_K_WU: u64 = 2;
 
-/// Runs generalized ranked probing + cardinality covering refutations over `ws`.
-///
-/// Returns `Ok(true)` if any fixing, tightening, binary equivalence, or refutation occurred.
-pub fn run(
-    ws: &mut working::Working,
-    implications: &mut kernel::structure::ImplicationTable,
-    acceptance: space::Acceptance,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
-    run_with_policy(
-        ws,
-        implications,
-        acceptance,
-        16,
-        policy::Switch::On,
-        cancel,
-        clock,
-    )
-}
-
 /// Runs ranked probing and conditional covering refutations scaled by `effort_factor` and `probing_roi`.
 pub(crate) fn run_with_policy(
     ws: &mut working::Working,
@@ -742,8 +721,9 @@ mod tests {
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut imp = milp_model::kernel::structure::ImplicationTable::new();
         let before_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks());
-        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
-            .expect("probing ok");
+        let progressed =
+            crate::tests::run_probing(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+                .expect("probing ok");
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks())
             .saturating_sub(before_wu);
 
@@ -861,8 +841,9 @@ mod tests {
         assert_eq!(groups.len(), 12);
 
         let before_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks());
-        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
-            .expect("probing ok");
+        let progressed =
+            crate::tests::run_probing(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+                .expect("probing ok");
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks())
             .saturating_sub(before_wu);
 
@@ -905,8 +886,9 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut imp = milp_model::kernel::structure::ImplicationTable::new();
-        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
-            .expect("probing ok");
+        let progressed =
+            crate::tests::run_probing(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+                .expect("probing ok");
         assert!(!progressed);
         assert!(
             ws.log.counts.columns_probed >= 24,
@@ -957,8 +939,9 @@ mod tests {
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut imp = milp_model::kernel::structure::ImplicationTable::new();
         let before_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks());
-        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
-            .expect("probing ok");
+        let progressed =
+            crate::tests::run_probing(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+                .expect("probing ok");
         let spent_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks())
             .saturating_sub(before_wu);
 
@@ -1240,7 +1223,8 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut imp = milp_model::kernel::structure::ImplicationTable::new();
-        let res = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk);
+        let res =
+            crate::tests::run_probing(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk);
         assert!(
             res.is_err(),
             "expected covering refutation to prove infeasibility even after trigger slice exhaustion"
@@ -1619,8 +1603,9 @@ mod tests {
         }
 
         let mut imp = milp_model::kernel::structure::ImplicationTable::new();
-        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
-            .expect("probing ok");
+        let progressed =
+            crate::tests::run_probing(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+                .expect("probing ok");
         assert!(progressed);
 
         let equivs: Vec<_> = ws

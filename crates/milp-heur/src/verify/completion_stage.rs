@@ -430,7 +430,7 @@ pub(crate) fn complete_pending_skeleton(
 
     // The attempt frame holds the fixing scan too, so the grant bounds the whole attempt.
     let eff_work = ctx.work_cap;
-    let cancel_flag = ctx.cancel.map(clock::CancelToken::as_atomic);
+    let cancel_flag = ctx.cancel;
     let mut attempt = clock.push_frame(eff_work);
     let mut fixed = Vec::new();
     for (slot_idx, spec) in km.columns().iter().enumerate() {

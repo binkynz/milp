@@ -79,7 +79,6 @@ pub(super) fn deferred_purge_step(
                 mip_policy: lctx.mip_policy,
                 initial_incumbent: lctx.initial_incumbent,
                 has_frac_lazy: lctx.has_frac_lazy,
-                cancel_atomic: lctx.cancel_atomic,
             },
             muts.lp,
             &mut state.root_node,
@@ -137,7 +136,7 @@ pub(super) fn ensure_lp_primals_step(
     let rem_init =
         search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock).map(|r| r.max(1));
     let req = purge::root_lp_request(lctx.mip_policy, prob.constraints().len(), rem_init);
-    let out = muts.lp.solve(req, lctx.cancel_atomic, muts.det_clock)?;
+    let out = muts.lp.solve(req, lctx.cancel, muts.det_clock)?;
     muts.delta.lp_solves = muts.delta.lp_solves.saturating_add(1);
     muts.delta.simplex_pivots = muts
         .delta
@@ -214,7 +213,7 @@ pub(super) fn ensure_lp_primals_step(
                     lctx.initial_incumbent.map(|i| &i.point.objective),
                     &mut state.root_node.bound.lower,
                     (muts.det_clock, muts.global_clock, muts.delta),
-                    lctx.cancel_atomic,
+                    lctx.cancel,
                 );
             }
             if !lctx.has_frac_lazy

@@ -1,7 +1,5 @@
 //! LP solve entrypoints, certified bound/proof confirmation, chunked continuation control, and root interior shifts.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 
 use crate::basis as shared_basis;
@@ -105,7 +103,7 @@ impl super::Session {
 
     /// Solves the active LP under `request` while cooperatively polling `cancel`.
     ///
-    /// When `cancel` is observed as `true` (with relaxed ordering) before or during factorization
+    /// When `cancel` is observed as cancelled before or during factorization
     /// or pivoting, the solve stops promptly with [`solve::Outcome::Unsolved`] carrying
     /// [`solve::Cause::Cancelled`] and `bound: None`. Any partial LU factorization is marked
     /// unfactored and continuation is reset to fresh so a subsequent uncancelled
@@ -114,7 +112,7 @@ impl super::Session {
     pub fn solve_with_cancel(
         &mut self,
         request: solve::Request,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<solve::Outcome<'_>, solve::Error> {
         let mut clock =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
@@ -128,7 +126,7 @@ impl super::Session {
     pub fn solve_with_clock(
         &mut self,
         request: solve::Request,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<solve::Outcome<'_>, solve::Error> {
         driver::SolveDriver::drive(self, request, cancel, clock)

@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+//! Unit tests for LU factorization, updates, and numerical stability paths.
+
+use milp_core::clock;
 
 use crate::factor::{self, policy as factor_policy, route};
 use crate::index::{self, Key as _};
@@ -1728,7 +1730,8 @@ fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
     let mut factor = problem.factor();
     let original: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
     let mut basic = original.clone();
-    let flag = AtomicBool::new(true);
+    let flag = clock::CancelToken::new();
+    flag.cancel();
 
     assert_eq!(
         factor
@@ -1738,11 +1741,10 @@ fn cancelled_factorise_leaves_basic_intact_and_recovers_on_retry() {
     );
     assert_eq!(basic, original);
 
-    // Clearing the flag lets factorise run cleanly and repair the singular basis.
-    flag.store(false, Ordering::Relaxed);
+    // Passing no cancellation lets factorise run cleanly and repair the singular basis.
     assert!(matches!(
         factor
-            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .factorise_with_cancel(&mut basic, &problem.matrix, None)
             .unwrap(),
         factor::Factorised::Repaired { .. }
     ));
@@ -1765,25 +1767,24 @@ fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
     let mut factor = problem.factor();
     let original: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
     let mut basic = original.clone();
-    let flag = AtomicBool::new(false);
+    let flag = clock::CancelToken::new();
 
-    // Pre-set cancellation flag returns `Cancelled` cleanly without modifying `basic` or factors.
-    flag.store(true, Ordering::Relaxed);
+    // Pre-set cancellation token returns `Cancelled` cleanly without modifying `basic` or factors.
+    flag.cancel();
     assert_eq!(
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
             .unwrap(),
         factor::Factorised::Cancelled
     );
-    assert!(flag.load(Ordering::Relaxed));
+    assert!(flag.is_cancelled());
     assert_eq!(basic, original);
     assert_eq!(factor.factors.upper.nonzeros(), 0);
     assert_eq!(factor.factors.lower.nonzeros(), 0);
 
-    flag.store(false, Ordering::Relaxed);
     assert_eq!(
         factor
-            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .factorise_with_cancel(&mut basic, &problem.matrix, None)
             .unwrap(),
         factor::Factorised::Complete
     );
@@ -1815,17 +1816,17 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
     let mut factor = problem.factor();
     let original: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
     let mut basic = original.clone();
-    let flag = AtomicBool::new(false);
+    let flag = clock::CancelToken::new();
 
-    // Pre-set cancellation flag returns `Cancelled` cleanly without mutating `basic` or factors.
-    flag.store(true, Ordering::Relaxed);
+    // Pre-set cancellation token returns `Cancelled` cleanly without mutating `basic` or factors.
+    flag.cancel();
     assert_eq!(
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
             .unwrap(),
         factor::Factorised::Cancelled
     );
-    assert!(flag.load(Ordering::Relaxed));
+    assert!(flag.is_cancelled());
     assert_eq!(basic, original);
     assert_eq!(factor.factors.upper.nonzeros(), 0);
     assert_eq!(factor.factors.lower.nonzeros(), 0);
@@ -1839,10 +1840,9 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
     factor::Factor::rollback(&mut basic, &replacements).unwrap();
     assert_eq!(basic, original);
 
-    flag.store(false, Ordering::Relaxed);
     assert!(matches!(
         factor
-            .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
+            .factorise_with_cancel(&mut basic, &problem.matrix, None)
             .unwrap(),
         factor::Factorised::Repaired { .. }
     ));

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
-use milp_cert::{self as cert, dag, derive as cert_derive, leaf as cert_leaf};
+use milp_cert::{self as cert, dag, leaf as cert_leaf};
 use milp_core::problem::{self, builder, column, constraint, objective};
 #[cfg(feature = "vipr")]
 use milp_core::space::node as space_node;
@@ -1098,14 +1098,10 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
     )
     .unwrap();
     let c_row0 = cglp_prob.constraints().iter().next().unwrap().0;
-    let (_dstep, _dbound) = cert_derive::derive_dual_bound_with(
-        &cglp_rec.dag().basis().clone(),
-        &cglp_prob,
-        &c_active,
-        &[(c_row0, number::Rational::one())],
-        c_root_rec.dag_mut(),
-    )
-    .unwrap();
+    let _dual_claim = c_root_rec
+        .dag_mut()
+        .derive_dual_bound_leaf(&cglp_prob, &c_active, &[(c_row0, number::Rational::one())])
+        .unwrap();
 
     // Verify full CGLP DisjunctiveUnsplit derivation proves min x1 >= 2 cleanly under VIPR Checker!
     let cglp_neg_step = cglp_rec
@@ -1131,16 +1127,17 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
         vec![(cglp_neg_step, scale)],
     )
     .unwrap();
-    let cglp_bytes = cert::emit::emit_vipr_bytes(
-        cglp_rec.dag(),
-        Some(&cert::basis::ProvedClaim::Bound {
-            step: obj_from_cglp,
-            bound: num_rational::BigRational::from_integer(2.into()),
-        }),
-        None,
-        1 << 20,
-    )
-    .unwrap();
+    let cglp_bytes = cglp_rec
+        .finish_and_emit(
+            None,
+            None,
+            Some(&cert::basis::ProvedClaim::Bound {
+                step: obj_from_cglp,
+                bound: num_rational::BigRational::from_integer(2.into()),
+            }),
+        )
+        .unwrap()
+        .bytes;
     let cglp_text = String::from_utf8(cglp_bytes).unwrap();
     assert_eq!(
         format_vipr::checker::Checker::new(&cglp_text).check(),

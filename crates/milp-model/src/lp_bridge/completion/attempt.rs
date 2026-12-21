@@ -1,7 +1,7 @@
 //! Reduced-LP row reduction and single simplex/reconstruction attempt execution for exact
 //! continuous completion.
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use milp_core::{clock, domain};
 use milp_exact::{linear, number, value};
@@ -93,7 +93,7 @@ pub(super) fn run_completion_attempt(
     simplex_pol: simplex_policy::SimplexPolicy,
     warm: Option<&super::ColdCompletionBasis>,
     resume: &mut Option<super::ColdCompletionBasis>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> (super::CompletionStatus, RetryPolicy) {
     let mut sess = simplex_session::Session::new(Arc::clone(ctx.sm), simplex_pol);
@@ -143,7 +143,7 @@ pub(super) fn run_completion_attempt(
         cancel,
         clock,
     ) else {
-        let retry = if clock::CancelToken::flag_cancelled(cancel) {
+        let retry = if clock::CancelToken::any_cancelled(cancel) {
             RetryPolicy::Done
         } else {
             RetryPolicy::RetryStrict

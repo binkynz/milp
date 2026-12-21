@@ -6,7 +6,6 @@
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use std::cmp::Ordering;
-use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 
@@ -62,7 +61,7 @@ impl working::Working {
     pub(super) fn aggregate_equalities(
         &mut self,
         config: presolve::PresolveConfig,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> working::WorkingStatus {
         clock.record(

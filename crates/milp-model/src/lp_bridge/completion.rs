@@ -1,7 +1,7 @@
 //! Exact continuous LP completion via Dixon/Markowitz rational reconstruction
 //! and non-dropping auxiliary LP settlement synchronization.
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use milp_core::{clock, domain, problem};
 use milp_exact::{number, value};
@@ -75,7 +75,7 @@ pub enum CompletionStatus {
 #[must_use]
 pub fn solve_exact_completion(
     request: &CompletionRequest<'_>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
     solve_exact_completion_metered(
@@ -95,7 +95,7 @@ pub fn solve_exact_completion_metered(
     request: &CompletionRequest<'_>,
     work_cap: clock::QuantizedCap,
     pivot_cap: u32,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
     solve_exact_completion_resumable(
@@ -134,7 +134,7 @@ pub fn solve_exact_completion_resumable(
     request: &CompletionRequest<'_>,
     budget: CompletionBudget,
     warm: Option<&ColdCompletionBasis>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> ColdCompletion {
     let mut frame = clock.push_frame(budget.work_cap);
@@ -174,10 +174,10 @@ fn solve_completion_inner(
     budget: CompletionBudget,
     warm: Option<&ColdCompletionBasis>,
     resume: &mut Option<ColdCompletionBasis>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
-    if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return CompletionStatus::Undecided;
     }
 
@@ -488,7 +488,7 @@ fn solve_completion_inner(
     let (first_status, retry) =
         attempt::run_completion_attempt(&attempt_ctx, primary_pol, warm, resume, cancel, clock);
     if retry == attempt::RetryPolicy::RetryStrict
-        && !clock::CancelToken::flag_cancelled(cancel)
+        && !clock::CancelToken::any_cancelled(cancel)
         && !clock.is_frame_expired()
     {
         let mut strict_pol = primary_pol;

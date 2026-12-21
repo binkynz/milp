@@ -17,18 +17,23 @@
 //!   symmetry handling methods for mixed integer programs. Mathematical
 //!   Programming Computation 11:37-93.
 
-pub mod factors;
+pub(crate) mod factors;
 pub mod graph;
-pub mod orbitope;
+pub(crate) mod orbitope;
 pub(crate) mod orbitope_fix;
 pub mod propagate;
 pub(crate) mod refine;
-pub mod search;
+pub(crate) mod search;
 pub(crate) mod util;
-pub mod verify;
+pub(crate) mod verify;
 
 use milp_core::{clock, problem};
 use milp_model::{ablation, policy};
+
+pub use factors::{BinaryLexPair, LexFactor, OrbitalDirection, OrbitalGroup, SymmetryStructure};
+pub use orbitope::{OrbitopalSpec, OrbitopeKind};
+pub use search::SearchStopReason;
+pub use verify::Permutation;
 
 /// Complete symmetry analysis result produced from one problem and policy.
 #[non_exhaustive]

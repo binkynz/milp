@@ -1,7 +1,7 @@
 //! Stopped-bound certification, warm strict re-solves, and basis transfer
 //! for [`session::LpSession`].
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 use milp_core::clock;
 use milp_simplex::session::snapshot as simplex_snapshot;
@@ -18,7 +18,7 @@ impl session::LpSession {
     pub fn solve_warm_strict(
         &mut self,
         request: session::LpRequest,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<session::LpOutcome, session::SessionError> {
         self.discard_pending_presolve_warm();
@@ -128,10 +128,10 @@ impl session::LpSession {
     pub fn certify_stopped_bound(
         &mut self,
         remaining_sub_ticks: Option<u64>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Option<bound::Safe>, session::SessionError> {
-        if clock::CancelToken::flag_cancelled(cancel) || self.simplex.iterate().is_none() {
+        if clock::CancelToken::any_cancelled(cancel) || self.simplex.iterate().is_none() {
             return Ok(None);
         }
 
@@ -158,7 +158,7 @@ impl session::LpSession {
             return Ok(Some(sb));
         }
 
-        if clock::CancelToken::flag_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
+        if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
             let _ = frame.finish();
             return Ok(None);
         }

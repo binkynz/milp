@@ -1,7 +1,5 @@
 //! Dual-bound polish eligibility and execution helpers separated from node relaxation solves.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 use milp_exact::number;
 use milp_model::kernel::cert_policy;
@@ -40,7 +38,7 @@ pub(crate) struct DualPolishRequest<'a> {
     pub(crate) certified: policy::CertifiedMode,
     pub(crate) incumbent: Option<&'a number::Rational>,
     pub(crate) current_lb: Option<&'a number::Rational>,
-    pub(crate) cancel: Option<&'a AtomicBool>,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
 /// Outcome of an exact dual basis polish attempt on an optimal LP relaxation.

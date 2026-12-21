@@ -26,8 +26,6 @@ mod startup;
 mod verify;
 pub(crate) mod weights;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use milp_core::clock;
 
 use crate::basis::{self, unscaled, verification};
@@ -45,8 +43,8 @@ pub(super) const UNPERTURBED_STALL_LIMIT: u32 = 2_048;
 pub(super) const SAFE_STEER_STEP_CAP: f64 = 1e8;
 
 #[inline]
-pub(super) fn cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+pub(super) fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
+    clock::CancelToken::any_cancelled(cancel)
 }
 
 /// Solve environment borrowed from [`session::Session`] when driving primal iterations.
@@ -54,7 +52,7 @@ pub(crate) struct RunEnv<'a> {
     pub(crate) model: &'a model::Model,
     pub(crate) scaling: &'a scale::Scaling,
     pub(crate) counters: &'a mut counter::Counters,
-    pub(crate) cancel: Option<&'a AtomicBool>,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
 /// Tracks whether column-level deferrals were already cleared once on the current vertex before

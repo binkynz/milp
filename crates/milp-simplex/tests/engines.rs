@@ -41,7 +41,6 @@ fn contradictory() -> session::Session {
 mod primal_continuity {
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     use milp_core::clock;
     use milp_simplex::model::{self, builder, column, row, term};
@@ -363,7 +362,8 @@ mod primal_continuity {
             Arc::clone(&model_res),
             primal_policy(policy::PrimalPricing::Auto, policy::Perturbation::Auto),
         );
-        let flag = AtomicBool::new(true);
+        let flag = clock::CancelToken::new();
+        flag.cancel();
         let canceled = sess_cancel
             .solve_with_cancel(super::request(None), Some(&flag))
             .unwrap();
@@ -1146,7 +1146,6 @@ mod sifting_continuity {
 
 mod adversarial_edge_cases {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     use milp_core::clock;
     use milp_simplex::model::{builder, column, row, term};
@@ -1427,7 +1426,8 @@ mod adversarial_edge_cases {
             policy::Method::Sifting,
         ] {
             let mut s = session::Session::new(Arc::clone(&model), policy_for(method));
-            let cancel = AtomicBool::new(true);
+            let cancel = clock::CancelToken::new();
+            cancel.cancel();
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
             let out = s
@@ -1444,9 +1444,8 @@ mod adversarial_edge_cases {
                 ),
                 "{method:?}: expected Cancelled"
             );
-            cancel.store(false, std::sync::atomic::Ordering::Relaxed);
             let resumed = s
-                .solve_with_clock(super::request(None), Some(&cancel), &mut clk)
+                .solve_with_clock(super::request(None), None, &mut clk)
                 .unwrap();
             assert!(
                 matches!(resumed, solve::Outcome::Optimal(_)),

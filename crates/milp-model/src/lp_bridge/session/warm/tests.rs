@@ -392,7 +392,8 @@ fn presolve_warm_start_skips_negligible_reduction_and_certifies_stopped_bound_la
         let lp_out = lp.solve(tight_req, None, &mut clk).unwrap();
         assert!(matches!(lp_out, session::LpOutcome::Unsolved { .. }));
 
-        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let cancelled = clock::CancelToken::new();
+        cancelled.cancel();
         let before_cancel = clk.spent_sub_ticks();
         assert!(
             lp.certify_stopped_bound(None, Some(&cancelled), &mut clk)

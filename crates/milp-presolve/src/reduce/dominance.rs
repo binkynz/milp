@@ -18,12 +18,6 @@ use super::super::{math, record, working};
 use super::{self as reduce};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DominanceScope {
-    OpenOnly,
-    OpenAndBounded,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DomStep {
     NoFix,
     Fixed,
@@ -40,7 +34,7 @@ struct DomPacing<'a> {
     last_yield_wu: u64,
     start_sub: u64,
     probing_roi: policy::Switch,
-    scope: DominanceScope,
+    open_only: bool,
 }
 
 impl DomPacing<'_> {
@@ -72,7 +66,7 @@ pub(crate) fn fix_dominated_cols_with_policy(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
     probing_roi: policy::Switch,
-    scope: DominanceScope,
+    open_only: bool,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
@@ -81,7 +75,7 @@ pub(crate) fn fix_dominated_cols_with_policy(
     }
     let num_cols = ws.cols.boxes.len();
     let mut eligible = vec![None; num_cols];
-    if matches!(scope, DominanceScope::OpenOnly) {
+    if open_only {
         let mut any_open_dom = false;
         let mut scan_work = 0_usize;
         for idx in 0..num_cols {
@@ -150,7 +144,7 @@ pub(crate) fn fix_dominated_cols_with_policy(
         last_yield_wu: 0,
         start_sub,
         probing_roi,
-        scope,
+        open_only,
     };
 
     for c_i in 0..num_cols {
@@ -316,7 +310,7 @@ fn try_dominate_direction(
             ws,
             shift,
             (col_i, col_j),
-            pacing.scope,
+            pacing.open_only,
             pacing.row_span_cache,
             cancel,
             clock,

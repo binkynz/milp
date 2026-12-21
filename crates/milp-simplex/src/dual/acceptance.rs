@@ -6,8 +6,6 @@
 //!
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 
 use crate::basis::{self, maintenance, recovery};
@@ -76,7 +74,7 @@ impl Acceptance {
         step: &mut iteration::StepState,
         (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
         allowance: domain::Allowance,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Verdict, session::InvariantError> {
         if self.cleanup.is_active() {

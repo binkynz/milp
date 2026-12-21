@@ -22,7 +22,10 @@ never pulled into the dependency graph.
   `FragStepRef`, `FragStep`, `FragStepKind`, `FragProvedClaim`, `FragmentActiveBounds`,
   `FragBranchRecord`.
 - **`leaf`:** `CachedLeafModel`, `LeafDerivRequest`.
-- **`derive`, `emit`:** exact leaf/cut derivation helpers and iterative VIPR 1.0 serialization.
+
+Exact leaf/cut derivation combinators (`derive`, `derive_cut`), fragment remapping (`remap`), and
+iterative VIPR 1.0 serialization (`emit`) are crate-internal and reached through `ViprRecorder`
+and `ProofDag`.
 
 ## Features
 

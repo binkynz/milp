@@ -10,8 +10,6 @@
 //! - John J. Forrest, Jonathan A. Tomlin (1972). Updated triangular factors of the basis to maintain sparsity in the product form simplex method. Mathematical Programming 2(1):263-278.
 //! - Robert E. Bixby (2002). Solving real-world linear programs: a decade and more of progress. Operations Research 50(1):3-15.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 
 use crate::counter::{self, diagnostics as counter_diag};
@@ -248,7 +246,7 @@ impl Basis {
         counters: &mut counter::Counters,
         pricing: &mut impl BasisPricing,
         reason: Option<factor_policy::Reason>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Option<work::Work>, session::InvariantError> {
         self.maintenance.trust.distrust();
         pricing.invalidate();
@@ -270,7 +268,7 @@ impl Basis {
         counters: &mut counter::Counters,
         pricing: &mut impl BasisPricing,
         reason: Option<factor_policy::Reason>,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<factor::Factorised, session::InvariantError> {
         let factorised = self.inverse.refactor(state, scaling, cancel)?;
         if factorised == factor::Factorised::Cancelled {

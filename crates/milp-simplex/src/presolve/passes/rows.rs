@@ -1,7 +1,5 @@
 //! Row pruning, exact integer singleton rows, and activity bound propagation.
 
-use std::sync::atomic::AtomicBool;
-
 use milp_core::clock;
 
 use crate::model::column;
@@ -210,7 +208,7 @@ impl working::Working {
     pub(in crate::presolve) fn propagate_activity_bounds(
         &mut self,
         max_passes: u32,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> working::WorkingStatus {
         let div_floor_i128 = |num: i128, den: i128| -> Option<i128> {

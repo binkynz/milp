@@ -34,7 +34,6 @@ pub(super) struct CutLoopCtx<'a> {
     pub(super) initial_nnz: usize,
     pub(super) max_lp_seed: u64,
     pub(super) cancel: Option<&'a clock::CancelToken>,
-    pub(super) cancel_atomic: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 pub(super) struct CutLoopMut<'a> {
@@ -205,7 +204,6 @@ pub(crate) fn run_root_cut_loop(
     };
 
     let round_driver = round::CutRound::new(mip_policy.cuts);
-    let cancel_atomic = req_in.cancel.map(clock::CancelToken::as_atomic);
     let has_frac_lazy = orig_prob
         .families()
         .iter()
@@ -221,7 +219,6 @@ pub(crate) fn run_root_cut_loop(
         initial_nnz,
         max_lp_seed,
         cancel: req_in.cancel,
-        cancel_atomic,
     };
     let mut muts = CutLoopMut {
         lp: targets.lp,
@@ -365,7 +362,6 @@ pub(crate) fn run_root_cut_loop(
             mip_policy: lctx.mip_policy,
             initial_incumbent: lctx.initial_incumbent,
             has_frac_lazy: lctx.has_frac_lazy,
-            cancel_atomic: lctx.cancel_atomic,
         },
         muts.lp,
         muts.root_trail,
@@ -948,7 +944,6 @@ mod tests {
                 mip_policy: &mip,
                 initial_incumbent: None,
                 has_frac_lazy: false,
-                cancel_atomic: None,
             },
             &mut lp,
             &root_trail,

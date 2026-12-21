@@ -11,14 +11,15 @@ pairs, and dynamic orbital domain propagators driven by `milp_model::policy::Sym
 ## Key Modules & Types
 
 - **Crate root:** `detect_symmetries`, `apply_ablation_policy`, `SymmetryDetection`,
-  `SymmetryError`.
+  `SymmetryError`, plus re-exported data types `Permutation`, `SearchStopReason`,
+  `OrbitopalSpec`, `OrbitopeKind`, `SymmetryStructure`, `LexFactor`, `OrbitalGroup`,
+  `OrbitalDirection`, and `BinaryLexPair`.
 - **`graph`:** `SymGraph`, `DetectionContext`, `GraphError`.
-- **`search`:** `SearchLimits`, `SearchStopReason`.
-- **`verify`:** `Permutation`, `AutomorphismVerifier`.
-- **`orbitope`:** `OrbitopeKind`, `OrbitopalSpec`.
 - **`propagate`:** `SymmetryPropagator`, `SymmetryFixing`, `FixingOrigin`, `BoxSearchContext`,
   `BranchDecision`, `OrbitalStatus`, `PropagationOutcome`, `SymmetryBackoff`.
-- **`factors`:** structural symmetry factor utilities.
+
+Factorization (`factors`), orbitope extraction (`orbitope`), backtracking search (`search`),
+and automorphism verification (`verify`) are crate-internal.
 
 ## Features
 

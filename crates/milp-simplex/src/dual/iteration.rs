@@ -8,7 +8,7 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 //! - John J. Forrest, Donald Goldfarb (1992). Steepest-edge simplex algorithms for linear programming. Mathematical Programming 57(1-3):341-374.
 
-use std::sync::atomic::AtomicBool;
+use milp_core::clock;
 
 use crate::basis::{self, inverse, recovery, unscaled};
 use crate::counter::{self, diagnostics as counter_diag};
@@ -71,7 +71,7 @@ impl<'d> Iteration<'d> {
         counters: &mut counter::Counters,
         leaving: pivot::Leaving,
         attempt: recovery::Attempt,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Option<Exit>, session::InvariantError> {
         let leaving = self.btran_with_repick(state, leaving, attempt)?;
         if !leaving.infeasibility.is_finite() {
@@ -158,7 +158,7 @@ impl<'d> Iteration<'d> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         pivot: pivot::Pivot,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Option<Exit>, session::InvariantError> {
         let position = pivot.position();
         let alpha = self
@@ -262,7 +262,7 @@ impl<'d> Iteration<'d> {
         scaling: &scale::Scaling,
         counters: &mut counter::Counters,
         position: slot::Position,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Option<Exit>, session::InvariantError> {
         if !self.basis.inverse().stale() {
             self.basis.recovery_mut().block(position);
@@ -296,7 +296,7 @@ impl<'d> Iteration<'d> {
         counters: &mut counter::Counters,
         position: slot::Position,
         entering: slot::Var,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<Option<Exit>, session::InvariantError> {
         let reason = factor_policy::Reason::PivotMismatch;
         counters.rejected();

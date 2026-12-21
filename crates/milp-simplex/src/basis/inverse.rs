@@ -11,7 +11,7 @@
 //! - John J. Forrest, Jonathan A. Tomlin (1972). Updated triangular factors of the basis to maintain sparsity in the product form simplex method. Mathematical Programming 2(1):263-278.
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-use std::sync::atomic::AtomicBool;
+use milp_core::clock;
 
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::{self, policy as factor_policy, route};
@@ -94,7 +94,7 @@ impl Inverse {
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
     ) -> Result<factor::Factorised, session::InvariantError> {
         let factorised = state.factorise(&mut self.factor, scaling.by_column(), cancel)?;
 

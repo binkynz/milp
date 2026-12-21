@@ -1,3 +1,5 @@
+//! Unit tests for the branch-and-bound worker execution loop and node diving.
+
 use std::sync::Arc;
 
 use milp_core::problem::{builder, constraint, objective};
@@ -118,8 +120,6 @@ fn worker_resolves_sb_forced_fixings_to_close_root_optimum() {
 
 #[test]
 fn worker_pauses_cleanly_when_cancelled_during_strong_branching() {
-    use std::sync::atomic::AtomicBool;
-
     let mut mb = builder::Builder::new();
     let x0 = mb.add_binary().unwrap();
     let x1 = mb.add_binary().unwrap();
@@ -148,7 +148,8 @@ fn worker_pauses_cleanly_when_cancelled_during_strong_branching() {
     let mut cpool = pool::CutPool::with_capacity(64);
     let root_id = space_node::NodeId::new(0, 0);
     let mut root = store::StoredNode::root(root_id, 0);
-    let cancelled = AtomicBool::new(true);
+    let cancelled = clock::CancelToken::new();
+    cancelled.cancel();
     let mut tables = worker::NodeStepTables {
         clauses: Some(&mut clauses),
         cut_pool: Some(&mut cpool),

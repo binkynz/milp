@@ -384,7 +384,7 @@ impl State {
         &mut self,
         factor: &mut factor::Factor,
         matrix: &sparse::Lines<slot::Row, f64>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&milp_core::clock::CancelToken>,
     ) -> Result<factor::Factorised, session::InvariantError> {
         let factorised = self.partition.factorise(factor, matrix, cancel)?;
 

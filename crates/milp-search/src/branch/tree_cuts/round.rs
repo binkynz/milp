@@ -49,7 +49,7 @@ pub(crate) fn run_node_cut_round_with_controller(
     let mut round_applied_any = false;
     let prob = &req.ctx.problems.problem;
 
-    if !budget.exhausted() && !clock::CancelToken::flag_cancelled(req.cancel) {
+    if !budget.exhausted() && !clock::CancelToken::any_cancelled(req.cancel) {
         let sep_before = clock.spent_sub_ticks();
         let col_sides = eval::build_column_sides(prob, trail);
         let row_sides = eval::build_linear_row_sides(prob);
@@ -166,7 +166,7 @@ pub(crate) fn run_node_cut_round_with_controller(
         );
 
         let mut newly_applied = 0_u64;
-        if !batch.is_empty() && !clock::CancelToken::flag_cancelled(req.cancel) {
+        if !batch.is_empty() && !clock::CancelToken::any_cancelled(req.cancel) {
             if pre_cut_basis.is_none() {
                 pre_cut_basis = Some(lp.capture_basis(basis::CaptureWeights::Include));
             }

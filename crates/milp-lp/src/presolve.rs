@@ -7,7 +7,6 @@
 mod tests;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use num_traits::{One as _, Signed as _, Zero as _};
 
@@ -67,7 +66,7 @@ pub(crate) struct PresolveInput<'a> {
 pub(crate) fn try_solve_presolved(
     input: &PresolveInput<'_>,
     opts: &crate::LpOptions,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
     prior_pivots: u64,
 ) -> Result<PresolvedRun, crate::LpError> {

@@ -278,7 +278,6 @@ pub(super) fn run_stage_par_root(
         ));
     let empty_f64: BTreeMap<problem::column::Id, f64> = BTreeMap::new();
     let empty_u64: BTreeMap<problem::column::Id, u64> = BTreeMap::new();
-    let cancel_atomic = rctx.cancel.map(clock::CancelToken::as_atomic);
     let mut polish_delta = metrics::MetricsDelta::new();
     root_cuts::purge::polish_root_lp_dual_bound(
         ctx,
@@ -287,7 +286,7 @@ pub(super) fn run_stage_par_root(
         rmut.best_incumbent.as_ref().map(|i| &i.point.objective),
         &mut root_lb,
         (rmut.main_clk, rmut.global_clock, &mut polish_delta),
-        cancel_atomic,
+        rctx.cancel,
     );
     rmut.global_metrics.merge_delta(&polish_delta);
     if matches!(
@@ -327,7 +326,7 @@ pub(super) fn run_stage_par_root(
                 node_lower: root_lb.as_ref(),
                 own_lower_proven,
                 objective_approx: 0.0,
-                cancel: cancel_atomic,
+                cancel: rctx.cancel,
             };
             let eval_rem = search::remaining_work_sub_ticks(mip_policy, rmut.global_clock);
             let eval_disp = if eval_rem == Some(0) {
@@ -412,7 +411,7 @@ pub(super) fn run_stage_par_root(
                         rmut.best_incumbent.as_ref().map(|i| &i.point.objective),
                         &mut root_lb,
                         (rmut.main_clk, rmut.global_clock, &mut polish_delta2),
-                        cancel_atomic,
+                        rctx.cancel,
                     );
                     rmut.global_metrics.merge_delta(&polish_delta2);
                     if closure_proof == eval::LeafClosureProof::Proven

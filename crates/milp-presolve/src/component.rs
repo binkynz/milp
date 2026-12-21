@@ -78,7 +78,7 @@ pub struct Component {
     pub cardinalities: Vec<usize>,
 }
 
-/// Complete connected-component decomposition of a [`working::Working`] matrix.
+/// Complete connected-component decomposition of a working matrix.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decomposition {
     /// Independent connected blocks sorted by their minimum column slot.

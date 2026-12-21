@@ -224,7 +224,6 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
         return;
     };
 
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let mut main_clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let mut frame = main_clk.push_stop_frame_sub_ticks(rem);
@@ -257,7 +256,7 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
         let req = session::LpRequest::from_policy(&mip_policy.lp_bridge)
             .with_capture_primal(policy::Switch::Off);
         if let Ok(session::LpOutcome::Optimal { safe_bound, .. }) =
-            lp.solve(req, cancel_atomic, frame.clock_mut())
+            lp.solve(req, cancel, frame.clock_mut())
         {
             let mut root_lb = safe_bound
                 .map(|sb| tree.ctx_arc.objective.bound_from_safe(sb.value()))
@@ -269,7 +268,7 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
                     certified: mip_policy.cert.mode,
                     incumbent: Some(&inc_obj),
                     current_lb: root_lb.as_ref(),
-                    cancel: cancel_atomic,
+                    cancel,
                 },
                 frame.clock_mut(),
             );

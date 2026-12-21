@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 use milp_exact::integer;
@@ -253,7 +252,7 @@ impl working::Working {
 
     pub(super) fn reduce_parallel_rows(
         &mut self,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> working::WorkingStatus {
         let mut buckets: BTreeMap<Vec<(u32, i64)>, Vec<ParallelRowEntry>> = BTreeMap::new();

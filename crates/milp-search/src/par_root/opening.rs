@@ -35,7 +35,6 @@ pub(super) fn run_opening_lp(
     let observer = &mut *targets.observer;
 
     let par_pol = &mip_policy.search.par_root;
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let prob = &ctx.problems.problem;
     let super::ParRootState {
         mut best_incumbent,
@@ -85,14 +84,14 @@ pub(super) fn run_opening_lp(
             primary_lp.presolve_warm_start(
                 warm_req,
                 ctx.objective.active_slot,
-                cancel_atomic,
+                cancel,
                 stop_guard.clock_mut(),
             )?
         } else {
             primary_lp.presolve_warm_start(
                 warm_req,
                 ctx.objective.active_slot,
-                cancel_atomic,
+                cancel,
                 det_clock,
             )?
         };
@@ -122,11 +121,11 @@ pub(super) fn run_opening_lp(
         if primary_lp.has_pending_presolve_warm() && single_thread_steering {
             let rem_after_warm = global_rem.map(|g| g.saturating_sub(warm_spent).max(1));
             let t_cert = det_clock.spent_sub_ticks();
-            let sb = if clock::CancelToken::flag_cancelled(cancel_atomic) {
+            let sb = if clock::CancelToken::any_cancelled(cancel) {
                 None
             } else {
                 search::with_optional_stop_frame(det_clock, rem_after_warm, |active_clk| {
-                    primary_lp.certify_pending_presolve_bound(cancel_atomic, active_clk)
+                    primary_lp.certify_pending_presolve_bound(cancel, active_clk)
                 })?
             };
             let cert_delta = det_clock.spent_sub_ticks().saturating_sub(t_cert);
@@ -189,9 +188,9 @@ pub(super) fn run_opening_lp(
             let t_polish = det_clock.spent_sub_ticks();
             let out = if let Some(rem) = global_rem.map(|g| g.saturating_sub(warm_spent).max(1)) {
                 let mut stop_guard = det_clock.push_stop_frame_sub_ticks(rem);
-                primary_lp.solve(polish_req, cancel_atomic, stop_guard.clock_mut())?
+                primary_lp.solve(polish_req, cancel, stop_guard.clock_mut())?
             } else {
-                primary_lp.solve(polish_req, cancel_atomic, det_clock)?
+                primary_lp.solve(polish_req, cancel, det_clock)?
             };
             delta.lp_solves = delta.lp_solves.saturating_add(1);
             delta.simplex_pivots = delta
@@ -332,8 +331,7 @@ pub(super) fn run_opening_lp(
                         && best_safe_bound.is_none()
                     {
                         let cert_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-                        let sb =
-                            primary_lp.certify_stopped_bound(cert_rem, cancel_atomic, det_clock)?;
+                        let sb = primary_lp.certify_stopped_bound(cert_rem, cancel, det_clock)?;
                         let cert_clk = det_clock.take_delta();
                         let cert_sub = cert_clk.sub_ticks();
                         if cert_sub > 0 {
@@ -469,12 +467,7 @@ pub(super) fn run_opening_lp(
             let req2 =
                 root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
             let pass2 = steering::solve_pass2_with_optional_presolve_resume(
-                primary_lp,
-                req2,
-                rem_after,
-                cancel_atomic,
-                det_clock,
-                delta,
+                primary_lp, req2, rem_after, cancel, det_clock, delta,
             )?;
             let out2 = pass2.outcome;
             let pass2_mode = pass2.mode;
@@ -610,8 +603,7 @@ pub(super) fn run_opening_lp(
                         && best_safe_bound.is_none()
                     {
                         let cert_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-                        let sb =
-                            primary_lp.certify_stopped_bound(cert_rem, cancel_atomic, det_clock)?;
+                        let sb = primary_lp.certify_stopped_bound(cert_rem, cancel, det_clock)?;
                         let cert_clk = det_clock.take_delta();
                         let cert_sub = cert_clk.sub_ticks();
                         if cert_sub > 0 {
