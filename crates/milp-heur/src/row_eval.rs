@@ -217,8 +217,7 @@ impl IncrementalRows {
             if widened::indicator_violated_at(
                 ind.mode,
                 lit_active,
-                sum,
-                ovf,
+                (!ovf).then_some(sum),
                 widened.can_range,
                 widened.must_range,
             ) {

@@ -335,24 +335,30 @@ pub(super) fn read_farkas_candidate_bound(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FarkasClauseStatus {
+    Excluded,
+    StrictlyInfeasible,
+}
+
 pub(super) fn finalize_farkas_analysis(
-    clause_ok: bool,
-    strictly_infeasible: bool,
+    clause_status: FarkasClauseStatus,
     max_clause_len: usize,
     lits: &[kernel_trail::Literal],
     support_columns: Vec<column::Id>,
     validity: validity::Validity,
 ) -> FarkasConflictAnalysis {
-    let initial_literals = if clause_ok && strictly_infeasible && !lits.is_empty() {
-        let norm = kernel_trail::normalize_disjunction(lits);
-        if !norm.is_empty() && norm.len() <= max_clause_len {
-            norm
+    let initial_literals =
+        if clause_status == FarkasClauseStatus::StrictlyInfeasible && !lits.is_empty() {
+            let norm = kernel_trail::normalize_disjunction(lits);
+            if !norm.is_empty() && norm.len() <= max_clause_len {
+                norm
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
+        };
     FarkasConflictAnalysis {
         support_columns,
         initial_literals,

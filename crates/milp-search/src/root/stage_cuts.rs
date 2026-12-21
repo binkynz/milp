@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, domain, problem};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::metrics;
@@ -23,7 +23,7 @@ pub(super) struct Stage4ResumeState {
 }
 
 pub(super) struct Stage4Entry {
-    pub(super) before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+    pub(super) before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     pub(super) lowered: Arc<direct::LoweredModel>,
     pub(super) final_root_node: store::StoredNode,
     pub(super) final_primals: Option<Vec<f64>>,
@@ -97,7 +97,7 @@ pub(super) fn run_stage_cuts(
             initial_primals: initial_cut_primals,
             initial_incumbent: rmut.best_incumbent.as_ref(),
             exact_held: rctx.exact_held,
-            root_lp_sub_ticks: total_root_lp_sub_ticks,
+            root_lp_sub_ticks: (total_root_lp_sub_ticks > 0).then_some(total_root_lp_sub_ticks),
             resumable: use_resumable_cuts,
             resume_state: resumed_cut_state,
             ablation: rmut.heur_scheduler.ablation_overrides(),
@@ -239,7 +239,7 @@ pub(super) fn run_stage_cuts(
                         rctx.held_levels,
                         (mip_policy, rctx.cancel),
                         (rmut.main_clk, rmut.global_clock),
-                    )
+                    )?
                 {
                     return Ok(CutsStageOutcome::EarlyReturn(Box::new(
                         super::RootStageOutcome::Unbounded {

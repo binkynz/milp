@@ -85,11 +85,12 @@ impl Value {
         }
     }
 
-    /// Returns the absolute value `|self|` (`checked_neg` safe unless `numerator == i128::MIN`).
-    pub const fn abs(&self) -> Value {
-        Value {
-            numerator: self.numerator.abs(),
-            denominator: self.denominator,
+    /// Returns the exact absolute value `|self|`, or `None` if `numerator == i128::MIN`.
+    pub const fn checked_abs(&self) -> Option<Value> {
+        if self.numerator < 0 {
+            self.checked_neg()
+        } else {
+            Some(*self)
         }
     }
 

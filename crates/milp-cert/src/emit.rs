@@ -180,20 +180,18 @@ fn emit_subdag(
     }
 
     // Compute exact last_use lifetimes over emitted DER steps.
-    let mut last_use: Vec<i64> = vec![-1; total_nodes];
+    let mut last_use: Vec<Option<u64>> = vec![None; total_nodes];
     for &parent_id in &postorder {
-        let Some(parent_line_u64) = line_of.get(parent_id.index()).and_then(|o| *o) else {
+        let Some(parent_line) = line_of.get(parent_id.index()).and_then(|o| *o) else {
             return Err(cert::ViprError::UnknownReference);
         };
-        let parent_line =
-            i64::try_from(parent_line_u64).map_err(|_| cert::ViprError::CapacityOverflow)?;
         let node = proof_dag
             .get(parent_id)
             .ok_or(cert::ViprError::UnknownReference)?;
         record_last_use(&node.kind, parent_line, &mut last_use);
     }
     if let Some(root_slot) = last_use.get_mut(root.index()) {
-        *root_slot = -1;
+        *root_slot = None;
     }
 
     // Pass 2: Format and emit every postorder DER step iteratively.
@@ -201,7 +199,7 @@ fn emit_subdag(
         let node = proof_dag
             .get(step_id)
             .ok_or(cert::ViprError::UnknownReference)?;
-        let lifetime = last_use.get(step_id.index()).copied().unwrap_or(-1);
+        let lifetime = last_use.get(step_id.index()).copied().flatten();
         let name = format!("D{der_offset}");
         let derivation = format_derivation(&name, &node.kind, &line_of, lifetime)?;
         let formatted = format!("{derivation}");
@@ -237,12 +235,12 @@ fn push_dependencies_reversed(kind: &basis::ProofNodeKind, stack: &mut Vec<DfsFr
     }
 }
 
-fn record_last_use(kind: &basis::ProofNodeKind, parent_line: i64, last_use: &mut [i64]) {
+fn record_last_use(kind: &basis::ProofNodeKind, parent_line: u64, last_use: &mut [Option<u64>]) {
     let mut touch = |dep: basis::ProofStepId| {
         if let Some(slot) = last_use.get_mut(dep.index())
-            && parent_line > *slot
+            && slot.is_none_or(|cur| parent_line > cur)
         {
-            *slot = parent_line;
+            *slot = Some(parent_line);
         }
     };
     match kind {
@@ -272,8 +270,12 @@ fn format_derivation(
     name: &str,
     kind: &basis::ProofNodeKind,
     line_of: &[Option<u64>],
-    lifetime: i64,
+    lifetime: Option<u64>,
 ) -> Result<format_vipr::writer::Derivation, cert::ViprError> {
+    let writer_lifetime = match lifetime {
+        Some(line) => i64::try_from(line).map_err(|_| cert::ViprError::CapacityOverflow)?,
+        None => -1,
+    };
     let resolve = |id: basis::ProofStepId| -> Result<u64, cert::ViprError> {
         line_of
             .get(id.index())
@@ -295,7 +297,7 @@ fn format_derivation(
             Ok(format_vipr::writer::Derivation::with_lifetime(
                 make_constraint(constraint),
                 format_vipr::writer::Reason::Asm,
-                lifetime,
+                writer_lifetime,
             ))
         }
         basis::ProofNodeKind::Linear { constraint, terms } => {
@@ -303,7 +305,7 @@ fn format_derivation(
             Ok(format_vipr::writer::Derivation::with_lifetime(
                 make_constraint(constraint),
                 format_vipr::writer::Reason::Lin(resolved),
-                lifetime,
+                writer_lifetime,
             ))
         }
         basis::ProofNodeKind::Rounded { constraint, terms } => {
@@ -311,7 +313,7 @@ fn format_derivation(
             Ok(format_vipr::writer::Derivation::with_lifetime(
                 make_constraint(constraint),
                 format_vipr::writer::Reason::Rnd(resolved),
-                lifetime,
+                writer_lifetime,
             ))
         }
         basis::ProofNodeKind::Unsplit {
@@ -326,7 +328,7 @@ fn format_derivation(
                 first: (resolve(*first_derived)?, resolve(*first_asm)?),
                 second: (resolve(*second_derived)?, resolve(*second_asm)?),
             },
-            lifetime,
+            writer_lifetime,
         )),
     }
 }

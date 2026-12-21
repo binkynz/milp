@@ -3,7 +3,6 @@
 
 use milp_core::domain;
 use milp_core::problem::column;
-use milp_core::space::validity;
 use milp_model::kernel::{model, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 
@@ -165,7 +164,7 @@ pub struct BranchTrail {
 impl BranchTrail {
     /// Initializes a root trail from a lowered canonical [`model::Model`].
     #[must_use]
-    pub fn from_model(km: &model::Model, _base_validity: validity::Validity) -> Self {
+    pub fn from_model(km: &model::Model) -> Self {
         let col_meta = km
             .columns()
             .iter()

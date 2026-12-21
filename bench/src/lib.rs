@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use num_traits::ToPrimitive as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -26,6 +27,25 @@ use milp::options;
 
 /// Deterministic work units per calibrated benchmark budget unit.
 pub const WORK_UNITS_PER_BUDGET_UNIT: u64 = 441_706;
+
+/// Formats an optional arbitrary-precision rational compactly, falling back to the exact
+/// string representation whenever the `f64` approximation is non-finite.
+pub(crate) fn fmt_big_rat(v: Option<&num_rational::BigRational>) -> String {
+    match v {
+        None => "-".to_owned(),
+        Some(r) if r.is_integer() => r.numer().to_string(),
+        Some(r) => {
+            let s = r.to_string();
+            if s.len() <= 32 {
+                s
+            } else {
+                r.to_f64()
+                    .filter(|f| f.is_finite())
+                    .map_or(s, |f| format!("{f:.12e}"))
+            }
+        }
+    }
+}
 
 /// Errors returned by `milp-bench` CLI commands and ledger/manifest helpers.
 #[non_exhaustive]

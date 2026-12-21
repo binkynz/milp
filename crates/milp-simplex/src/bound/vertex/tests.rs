@@ -190,7 +190,7 @@ fn a_narrow_vertex_is_checked_when_every_vertex_is() {
     assert_eq!(scaling.width(), crate::scale::Width::Narrow);
     // On the slack basis the row's activity is 0, outside [1, 2].
     let state = state::State::slack(&model, &scaling);
-    let mut proof = crate::bound::proof::Proof::new(scaling.rows(), scaling.structurals());
+    let mut proof = crate::bound::proof::Proof::new();
     let mut counters = crate::counter::Counters::default();
 
     let by_width = proof
@@ -270,7 +270,7 @@ fn steering_bounds_on_basic_and_free_interior_nonbasic_pass_vertex_check() {
 
     let one_var: crate::slot::Var = one_sided.into();
     let free_var: crate::slot::Var = free.into();
-    let pos0 = <crate::slot::Position as crate::index::Key>::from_slot(0);
+    let pos0 = <crate::slot::Position as milp_core::index::Key>::from_slot(0);
     basis.ftran_column(&scaling, one_var).unwrap();
     state
         .placement()
@@ -560,14 +560,14 @@ fn activity_handles_mixed_int_point_range_and_overflow_fallback() {
     let mut vars = Vec::with_capacity(n_large + 1);
     let mut coeffs = Vec::with_capacity(n_large + 1);
     for _ in 0..n_large {
-        vars.push(<crate::slot::Var as crate::index::Key>::from_slot(0));
+        vars.push(<crate::slot::Var as milp_core::index::Key>::from_slot(0));
         coeffs.push(1_i64 << 62);
     }
     for _ in 0..n_large {
-        vars.push(<crate::slot::Var as crate::index::Key>::from_slot(1));
+        vars.push(<crate::slot::Var as milp_core::index::Key>::from_slot(1));
         coeffs.push(1_i64 << 62);
     }
-    vars.push(<crate::slot::Var as crate::index::Key>::from_slot(2));
+    vars.push(<crate::slot::Var as milp_core::index::Key>::from_slot(2));
     coeffs.push(1);
     let act = v.activity((&vars, &coeffs)).unwrap().unwrap();
     let expected_point = wide::Wide::from_u64_shl_signed((1_u64 << 52) + 1, 76, false).unwrap();
@@ -613,7 +613,7 @@ fn exact_i64_and_split_accumulation_match_wide_reference() {
         }
     }
     let vars: Vec<_> = (0..5_u32)
-        .map(<crate::slot::Var as crate::index::Key>::from_slot)
+        .map(<crate::slot::Var as milp_core::index::Key>::from_slot)
         .collect();
     let coeffs = [2_i64, -3, -2, 5, -7];
     let act = v.activity((&vars, &coeffs)).unwrap().unwrap();
@@ -692,8 +692,8 @@ fn activity_dyadic_point_matches_wide_reference_across_scales_and_coeffs() {
                         }
                     }
                     let vars = [
-                        <crate::slot::Var as crate::index::Key>::from_slot(0),
-                        <crate::slot::Var as crate::index::Key>::from_slot(1),
+                        <crate::slot::Var as milp_core::index::Key>::from_slot(0),
+                        <crate::slot::Var as milp_core::index::Key>::from_slot(1),
                     ];
                     let row_coeffs = [ca, cb];
                     let got = v

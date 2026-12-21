@@ -520,11 +520,11 @@ impl Exit {
 #[cfg(test)]
 mod tests_cycle {
     use milp_core::clock;
+    use milp_core::index::Key as _;
 
     use crate::basis::{self, recovery};
     use crate::dual;
     use crate::dual::{iteration, pivot, ratio};
-    use crate::index::Key as _;
     use crate::model::{builder, fixture};
     use crate::policy;
     use crate::state::{self, partition};

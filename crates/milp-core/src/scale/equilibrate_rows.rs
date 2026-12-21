@@ -17,7 +17,7 @@ pub(super) fn finalize_spec(
 ) -> Result<scale::ScaledSpec, scale::ScaleError> {
     let mut columns = Vec::with_capacity(cols.entries.len());
     for (idx, col) in cols.entries.iter().enumerate() {
-        let name = col.name.clone();
+        let name = col.name.as_str();
         let kind = col.kind;
         let lo_big = col.lower.as_ref();
         let hi_big = col.upper.as_ref();
@@ -27,7 +27,7 @@ pub(super) fn finalize_spec(
                 let bound = exact::big_within_i64(v, domain::BOUND_LIMIT).ok_or_else(|| {
                     scale::ScaleError::Unrepresentable {
                         what: "column bound",
-                        name: name.clone(),
+                        name: name.to_owned(),
                         value: v.to_string(),
                     }
                 })?;
@@ -40,7 +40,7 @@ pub(super) fn finalize_spec(
                 let bound = exact::big_within_i64(v, domain::BOUND_LIMIT).ok_or_else(|| {
                     scale::ScaleError::Unrepresentable {
                         what: "column bound",
-                        name: name.clone(),
+                        name: name.to_owned(),
                         value: v.to_string(),
                     }
                 })?;
@@ -49,7 +49,7 @@ pub(super) fn finalize_spec(
         };
         let bounds = domain::Bounds::steered(lower_side, upper_side)?;
         columns.push(scale::ScaledColumn {
-            name,
+            name: name.to_owned(),
             kind,
             bounds,
             lower_side,
@@ -81,7 +81,7 @@ pub(super) fn finalize_spec(
     let mut objectives = Vec::with_capacity(matrix.objs.len());
     for (o_idx, obj) in matrix.objs.iter().enumerate() {
         let raw_obj = model.objectives.get(o_idx);
-        let obj_name = raw_obj.map_or_else(String::new, |o| o.name.clone());
+        let obj_name = raw_obj.map_or("", |o| o.name.as_str());
         let sense = raw_obj.map_or(raw::RawSense::Minimize, |o| o.sense);
         let mut converted = Vec::with_capacity(obj.terms.len());
         for (c, v) in &obj.terms {
@@ -91,14 +91,14 @@ pub(super) fn finalize_spec(
             let val = exact::big_within_i64(v, domain::COEFFICIENT_LIMIT).ok_or_else(|| {
                 scale::ScaleError::Unrepresentable {
                     what: "cost",
-                    name: obj_name.clone(),
+                    name: obj_name.to_owned(),
                     value: v.to_string(),
                 }
             })?;
             converted.push((*c, domain::Coefficient::new(val)?));
         }
         objectives.push(scale::ScaledObjective {
-            name: obj_name,
+            name: obj_name.to_owned(),
             original_sense: sense,
             terms: converted,
         });
@@ -109,22 +109,19 @@ pub(super) fn finalize_spec(
     for (r_idx, (mut terms, row_entry)) in scaled_row_terms.into_iter().zip(matrix.rows).enumerate()
     {
         let shape = row_entry.shape;
-        let row_name = model
-            .rows
-            .get(r_idx)
-            .map_or_else(String::new, |r| r.name.clone());
+        let row_name = model.rows.get(r_idx).map_or("", |r| r.name.as_str());
         let activity = compute_row_activity(&columns, &terms);
         let range = if row_needs_normalization(&shape, activity) {
             normalize_row(
                 r_idx,
-                &row_name,
+                row_name,
                 shape,
                 &mut terms,
                 &mut columns,
                 &mut const_col,
             )?
         } else {
-            shape_to_range(&row_name, shape)?
+            shape_to_range(row_name, shape)?
         };
 
         let checked_terms = terms
@@ -134,7 +131,7 @@ pub(super) fn finalize_spec(
             .collect::<Result<Vec<_>, scale::ScaleError>>()?;
 
         rows.push(scale::ScaledRow {
-            name: row_name,
+            name: row_name.to_owned(),
             terms: checked_terms,
             range,
         });

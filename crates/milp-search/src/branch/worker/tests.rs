@@ -1115,9 +1115,8 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
     };
-    let root_trail =
-        trail::BranchTrail::from_model(&ctx.problems.kernel_model, ctx.objective.base_validity);
-    let pc_table = branch::PseudocostTable::new(0);
+    let root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+    let pc_table = branch::PseudocostTable::new();
     let obj_coeffs = [1.0, 1.0];
     let mut open = vec![0, 1];
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
@@ -1405,4 +1404,100 @@ fn closed_node_immediately_prunes_below_clauses_and_keeps_global_clauses() {
     assert_eq!(clauses.local_multi_count(), 0);
     assert!(!clauses.has_local_clauses());
     assert_eq!(clauses.clause_validity(g_id), Some(global));
+}
+
+#[test]
+fn node_step_and_live_dive_cleanup_run_all_unwind_steps_and_preserve_primary_error() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_integer(0, 5).unwrap();
+    let _ = mb
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None);
+    let mip = policy::MipPolicy::default();
+
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 19, 0).unwrap();
+    let mut other_lp = milp_model::lp_bridge::session::LpSession::from_kernel_model(
+        &ctx.problems.kernel_model,
+        mip.lp_bridge,
+    )
+    .unwrap();
+    let _ = other_lp.tighten_column(x0, domain::Side::Lower, 2).unwrap();
+    let invalid_lp_mark = other_lp.mark();
+
+    // 1. node_step cleanup: corrupt root_lp_mark so restore_active_tip fails, append a node-local
+    //    dynamic cut after dyn_mark, and verify deactivation still runs AND primary error wins.
+    let dyn_mark = w.relaxation.lp.dynamic_cut_mark();
+    let _ = w
+        .relaxation
+        .lp
+        .append_integer_row(&[(x0, 1)], domain::Range::AtLeast(1))
+        .unwrap();
+    assert_eq!(w.relaxation.lp.active_dynamic_cut_rows().len(), 1);
+    let orig_root_mark = w.active_path.root_lp_mark;
+    w.active_path.root_lp_mark = invalid_lp_mark;
+    let err = worker::step::finish_node_step_cleanup(
+        &mut w,
+        dyn_mark,
+        Err(crate::branch::BranchError::EmptyCandidateSet),
+    )
+    .unwrap_err();
+    assert!(matches!(err, crate::branch::BranchError::EmptyCandidateSet));
+    assert!(
+        w.relaxation.lp.active_dynamic_cut_rows().is_empty(),
+        "deactivate_dynamic_cuts_since must run even when restore_active_tip fails"
+    );
+
+    // When primary result is Ok, cleanup error is still surfaced (never swallowed).
+    let ok_res = worker::step::NodeStepResult {
+        kind: worker::NodeStepKind::ClosedInfeasible,
+        emitted_cuts: Vec::new(),
+        last_primals: None,
+    };
+    let cleanup_err =
+        worker::step::finish_node_step_cleanup(&mut w, dyn_mark, Ok(ok_res)).unwrap_err();
+    assert!(matches!(
+        cleanup_err,
+        crate::branch::BranchError::Session(_)
+    ));
+
+    // 2. live_dive cleanup: fail lp.undo(invalid_lp_mark) and verify lp_trail_synced_len and
+    //    restore_active_tip still unwind AND primary error is preserved.
+    w.active_path.root_lp_mark = orig_root_mark;
+    let hold = w.relaxation.lp.hold();
+    let t_mark = w.relaxation.trail.mark();
+    let p_mark = w.relaxation.propagator.mark();
+    w.active_path.lp_trail_synced_len = 99;
+    let dive_err = w
+        .finish_live_dive_cleanup(
+            t_mark,
+            p_mark,
+            invalid_lp_mark,
+            &hold,
+            0,
+            Err(crate::branch::BranchError::EmptyCandidateSet),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        dive_err,
+        crate::branch::BranchError::EmptyCandidateSet
+    ));
+    assert_eq!(w.active_path.lp_trail_synced_len, 0);
+
+    w.active_path.lp_trail_synced_len = 77;
+    let dive_cleanup_err = w
+        .finish_live_dive_cleanup(t_mark, p_mark, invalid_lp_mark, &hold, 0, Ok(None))
+        .unwrap_err();
+    assert!(matches!(
+        dive_cleanup_err,
+        crate::branch::BranchError::Session(_)
+    ));
+    assert_eq!(w.active_path.lp_trail_synced_len, 0);
 }

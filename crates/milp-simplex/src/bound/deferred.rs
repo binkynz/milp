@@ -4,13 +4,14 @@
 
 use std::fmt;
 
+use milp_core::index;
 use milp_exact::value;
 
 use crate::bound::{effort, evaluation, proof};
 use crate::cert as certificate;
 use crate::model::{self, column, objective, row};
 use crate::session::{self, trail};
-use crate::{index, scale, slot, state};
+use crate::{scale, slot, state};
 
 /// Captures the inputs of an exact safe dual bound without running the exact pass immediately.
 ///

@@ -107,7 +107,7 @@ impl VarBoundsIndex {
                 separate::push_local_binary_premises(
                     env.model.problem,
                     trig_col,
-                    false,
+                    trigger_one,
                     1,
                     &mut cols,
                 );
@@ -301,7 +301,7 @@ impl VarBoundsIndex {
                     separate::push_local_binary_premises(
                         env.model.problem,
                         vlb.binary,
-                        vlb.factor < 0,
+                        vlb.factor > 0,
                         vlb.factor.abs(),
                         &mut cols,
                     );
@@ -934,5 +934,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flow_vub_local_binary_premises_record_correct_upper_bound_need() {
+        use milp_core::space::node as space_node;
+        use milp_core::space::validity;
+        use milp_model::kernel::cut_proof;
+
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        // Global domain [0, 5] so [0, 1] is strictly local.
+        let y_imp_one = b.add_integer(0, 5).unwrap();
+        let y_imp_zero = b.add_integer(0, 5).unwrap();
+        let y_vlb_pos = b.add_integer(0, 5).unwrap();
+        let y_vlb_neg = b.add_integer(0, 5).unwrap();
+        let x = b.add_continuous(0, 100).unwrap();
+        let r_pos = b
+            .add_linear_domain(
+                vec![(x, 1), (y_vlb_pos, -10)],
+                domain::Range::AtLeast(0),
+                tag(0),
+            )
+            .unwrap();
+        let r_neg = b
+            .add_linear_domain(
+                vec![(x, 1), (y_vlb_neg, 10)],
+                domain::Range::AtLeast(10),
+                tag(1),
+            )
+            .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let mut col_sides = exact::read_col_bound_sides(&prob);
+        for &bin in &[y_imp_one, y_imp_zero, y_vlb_pos, y_vlb_neg] {
+            if let Some(slot) = col_sides.get_mut(bin.slot()) {
+                *slot = exact::BoundSides::new(
+                    domain::Bounds::new(0, 1).unwrap(),
+                    exact::SideAuthority::Exact,
+                    exact::SideAuthority::Exact,
+                );
+            }
+        }
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let root_id = space_node::NodeId::new(0, 0);
+        let child_id = space_node::NodeId::new(0, 1);
+        let local_val = validity::Validity::below(child_id);
+        let mut st = structure::Structure::new();
+        st.implications.insert(structure::ImplicationEdge {
+            trigger: trail::Literal::new(y_imp_one, domain::Side::Lower, 1),
+            implied: trail::Literal::new(x, domain::Side::Upper, 10),
+            support: None,
+            validity: local_val,
+        });
+        st.implications.insert(structure::ImplicationEdge {
+            trigger: trail::Literal::new(y_imp_zero, domain::Side::Upper, 0),
+            implied: trail::Literal::new(x, domain::Side::Upper, 10),
+            support: None,
+            validity: local_val,
+        });
+        let _ = (r_pos, r_neg);
+        let point = vec![0.5_f64; prob.columns().len()];
+        let root_lin = space_node::Lineage::root(root_id);
+        let lineage = space_node::Lineage::below(&root_lin, child_id);
+        let scope = separate::SeparationScope::root(local_val, objective::LevelId::new(0))
+            .with_lineage(Some(&lineage));
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+        );
+        let mut work = 0_u64;
+        let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+        let links = idx.links(x);
+        let has_upper_one = |cols: &[(cut_proof::ColumnPremise, i128)], col| {
+            cols.iter()
+                .any(|(cp, _)| cp.column == col && cp.side == domain::Side::Upper && cp.value == 1)
+        };
+
+        let link_imp_one = links
+            .iter()
+            .find(|l| l.literal.column == y_imp_one)
+            .expect("imp_one link");
+        assert!(has_upper_one(&link_imp_one.vub_cols, y_imp_one));
+
+        let link_imp_zero = links
+            .iter()
+            .find(|l| l.literal.column == y_imp_zero)
+            .expect("imp_zero link");
+        assert!(!has_upper_one(&link_imp_zero.vub_cols, y_imp_zero));
+
+        let link_vlb_pos = links
+            .iter()
+            .find(|l| l.literal.column == y_vlb_pos)
+            .expect("vlb_pos link");
+        assert!(has_upper_one(&link_vlb_pos.vlb_cols, y_vlb_pos));
+
+        let link_vlb_neg = links
+            .iter()
+            .find(|l| l.literal.column == y_vlb_neg)
+            .expect("vlb_neg link");
+        assert!(!has_upper_one(&link_vlb_neg.vlb_cols, y_vlb_neg));
     }
 }

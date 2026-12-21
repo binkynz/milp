@@ -325,77 +325,115 @@ pub(super) fn check_activated_indicator_against_rows(
     true
 }
 
-/// Applies incremental bound changes `(old_box -> new_box)` on `coeff` to `span`.
+/// Outcome of applying an incremental bound delta to a cached [`math::Span`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeltaOutcome {
+    /// Neither endpoint changed (or `coeff == 0`).
+    Unchanged,
+    /// The span was updated without overflow.
+    Updated,
+    /// Checked `i128` arithmetic overflowed; the caller must recompute `Span::over` from scratch.
+    Overflow,
+}
+
+/// Applies incremental bound changes `(old_box -> new_box)` on `coeff` to `span` using checked
+/// `i128` arithmetic, leaving `span` untouched on [`DeltaOutcome::Unchanged`] or
+/// [`DeltaOutcome::Overflow`].
 pub(super) fn apply_coeff_delta(
     span: &mut math::Span,
     coeff: i64,
     (old_lo, old_hi, old_lo_o, old_hi_o): (i64, i64, bool, bool),
     (new_lo, new_hi, new_lo_o, new_hi_o): (i64, i64, bool, bool),
-) -> bool {
+) -> DeltaOutcome {
+    if coeff == 0 {
+        return DeltaOutcome::Unchanged;
+    }
+    let changed_lo = old_lo_o != new_lo_o || (!new_lo_o && old_lo != new_lo);
+    let changed_hi = old_hi_o != new_hi_o || (!new_hi_o && old_hi != new_hi);
+    if !changed_lo && !changed_hi {
+        return DeltaOutcome::Unchanged;
+    }
     let c = i128::from(coeff);
-    if coeff > 0 {
-        let changed_lo = old_lo_o != new_lo_o || (!new_lo_o && old_lo != new_lo);
-        let changed_hi = old_hi_o != new_hi_o || (!new_hi_o && old_hi != new_hi);
-        if !changed_lo && !changed_hi {
-            return false;
+    let (mut next_least, mut next_open_least) = (span.least, span.open_least);
+    let (mut next_most, mut next_open_most) = (span.most, span.open_most);
+
+    let step_endpoint = |acc: &mut i128,
+                         open_cnt: &mut usize,
+                         old_v: i64,
+                         old_open: bool,
+                         new_v: i64,
+                         new_open: bool|
+     -> Option<()> {
+        if old_open && !new_open {
+            *open_cnt = open_cnt.checked_sub(1)?;
+            let term = c.checked_mul(i128::from(new_v))?;
+            *acc = acc.checked_add(term)?;
+        } else if !old_open && new_open {
+            *open_cnt = open_cnt.checked_add(1)?;
+            let term = c.checked_mul(i128::from(old_v))?;
+            *acc = acc.checked_sub(term)?;
+        } else if !old_open {
+            let diff = i128::from(new_v).checked_sub(i128::from(old_v))?;
+            let term = c.checked_mul(diff)?;
+            *acc = acc.checked_add(term)?;
         }
-        if changed_lo {
-            if old_lo_o {
-                span.open_least = span.open_least.saturating_sub(1);
-                span.least = span
-                    .least
-                    .saturating_add(c.saturating_mul(i128::from(new_lo)));
-            } else {
-                span.least = span.least.saturating_add(
-                    c.saturating_mul(i128::from(new_lo).saturating_sub(i128::from(old_lo))),
-                );
-            }
-        }
-        if changed_hi {
-            if old_hi_o {
-                span.open_most = span.open_most.saturating_sub(1);
-                span.most = span
-                    .most
-                    .saturating_add(c.saturating_mul(i128::from(new_hi)));
-            } else {
-                span.most = span.most.saturating_add(
-                    c.saturating_mul(i128::from(new_hi).saturating_sub(i128::from(old_hi))),
-                );
-            }
-        }
-    } else if coeff < 0 {
-        let changed_lo = old_lo_o != new_lo_o || (!new_lo_o && old_lo != new_lo);
-        let changed_hi = old_hi_o != new_hi_o || (!new_hi_o && old_hi != new_hi);
-        if !changed_lo && !changed_hi {
-            return false;
-        }
-        if changed_hi {
-            if old_hi_o {
-                span.open_least = span.open_least.saturating_sub(1);
-                span.least = span
-                    .least
-                    .saturating_add(c.saturating_mul(i128::from(new_hi)));
-            } else {
-                span.least = span.least.saturating_add(
-                    c.saturating_mul(i128::from(new_hi).saturating_sub(i128::from(old_hi))),
-                );
-            }
-        }
-        if changed_lo {
-            if old_lo_o {
-                span.open_most = span.open_most.saturating_sub(1);
-                span.most = span
-                    .most
-                    .saturating_add(c.saturating_mul(i128::from(new_lo)));
-            } else {
-                span.most = span.most.saturating_add(
-                    c.saturating_mul(i128::from(new_lo).saturating_sub(i128::from(old_lo))),
-                );
-            }
-        }
+        Some(())
+    };
+
+    let updated = if coeff > 0 {
+        let lo_ok = !changed_lo
+            || step_endpoint(
+                &mut next_least,
+                &mut next_open_least,
+                old_lo,
+                old_lo_o,
+                new_lo,
+                new_lo_o,
+            )
+            .is_some();
+        let hi_ok = !changed_hi
+            || step_endpoint(
+                &mut next_most,
+                &mut next_open_most,
+                old_hi,
+                old_hi_o,
+                new_hi,
+                new_hi_o,
+            )
+            .is_some();
+        lo_ok && hi_ok
+    } else {
+        let hi_ok = !changed_hi
+            || step_endpoint(
+                &mut next_least,
+                &mut next_open_least,
+                old_hi,
+                old_hi_o,
+                new_hi,
+                new_hi_o,
+            )
+            .is_some();
+        let lo_ok = !changed_lo
+            || step_endpoint(
+                &mut next_most,
+                &mut next_open_most,
+                old_lo,
+                old_lo_o,
+                new_lo,
+                new_lo_o,
+            )
+            .is_some();
+        hi_ok && lo_ok
+    };
+    if !updated {
+        return DeltaOutcome::Overflow;
     }
 
-    true
+    span.least = next_least;
+    span.open_least = next_open_least;
+    span.most = next_most;
+    span.open_most = next_open_most;
+    DeltaOutcome::Updated
 }
 
 fn farkas_row_pair_feasible(
@@ -582,7 +620,7 @@ fn combined_span(
 mod tests {
     use milp_core::{clock, problem};
 
-    use crate::working;
+    use crate::{math, working};
 
     fn test_clock() -> clock::DetClock {
         clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -687,5 +725,113 @@ mod tests {
             None,
             &mut clk
         ));
+    }
+
+    #[test]
+    fn apply_coeff_delta_handles_zero_coeff_and_overflow_without_mutating_span() {
+        let mut span = math::Span {
+            least: 10,
+            most: 20,
+            open_least: 0,
+            open_most: 0,
+        };
+        assert_eq!(
+            super::apply_coeff_delta(&mut span, 0, (0, 1, false, false), (1, 1, false, false)),
+            super::DeltaOutcome::Unchanged
+        );
+        assert_eq!(span.least, 10);
+        assert_eq!(span.most, 20);
+
+        let mut extreme = math::Span {
+            least: i128::MAX - 5,
+            most: i128::MAX,
+            open_least: 0,
+            open_most: 0,
+        };
+        assert_eq!(
+            super::apply_coeff_delta(
+                &mut extreme,
+                100,
+                (0, 10, false, false),
+                (5, 10, false, false)
+            ),
+            super::DeltaOutcome::Overflow
+        );
+        assert_eq!(extreme.least, i128::MAX - 5);
+        assert_eq!(extreme.most, i128::MAX);
+    }
+
+    #[test]
+    fn apply_coeff_delta_handles_closed_to_open_transition_for_both_signs() {
+        // Positive coeff: term 3*x with [2, 5] contributes [6, 15] to base [10, 20] -> [16, 35].
+        let mut pos_span = math::Span {
+            least: 16,
+            most: 35,
+            open_least: 0,
+            open_most: 0,
+        };
+        assert_eq!(
+            super::apply_coeff_delta(&mut pos_span, 3, (2, 5, false, false), (0, 5, true, false)),
+            super::DeltaOutcome::Updated
+        );
+        assert_eq!(pos_span.least, 10);
+        assert_eq!(pos_span.open_least, 1);
+        assert_eq!(pos_span.most, 35);
+        assert_eq!(pos_span.open_most, 0);
+
+        assert_eq!(
+            super::apply_coeff_delta(&mut pos_span, 3, (0, 5, true, false), (0, 99, true, true)),
+            super::DeltaOutcome::Updated
+        );
+        assert_eq!(pos_span.least, 10);
+        assert_eq!(pos_span.open_least, 1);
+        assert_eq!(pos_span.most, 20);
+        assert_eq!(pos_span.open_most, 1);
+
+        // Negative coeff: term -3*x with [2, 5] contributes [-15, -6] to base [10, 20] -> [-5, 14].
+        let mut neg_span = math::Span {
+            least: -5,
+            most: 14,
+            open_least: 0,
+            open_most: 0,
+        };
+        assert_eq!(
+            super::apply_coeff_delta(&mut neg_span, -3, (2, 5, false, false), (2, 0, false, true)),
+            super::DeltaOutcome::Updated
+        );
+        assert_eq!(neg_span.least, 10);
+        assert_eq!(neg_span.open_least, 1);
+        assert_eq!(neg_span.most, 14);
+        assert_eq!(neg_span.open_most, 0);
+
+        assert_eq!(
+            super::apply_coeff_delta(&mut neg_span, -3, (2, 0, false, true), (99, 0, true, true)),
+            super::DeltaOutcome::Updated
+        );
+        assert_eq!(neg_span.least, 10);
+        assert_eq!(neg_span.open_least, 1);
+        assert_eq!(neg_span.most, 20);
+        assert_eq!(neg_span.open_most, 1);
+
+        // Overflow on closed-to-open transition leaves span untouched.
+        let mut ovf_span = math::Span {
+            least: i128::MAX - 1,
+            most: i128::MAX,
+            open_least: 0,
+            open_most: 0,
+        };
+        assert_eq!(
+            super::apply_coeff_delta(
+                &mut ovf_span,
+                10,
+                (-10, 5, false, false),
+                (0, 5, true, false)
+            ),
+            super::DeltaOutcome::Overflow
+        );
+        assert_eq!(ovf_span.least, i128::MAX - 1);
+        assert_eq!(ovf_span.open_least, 0);
+        assert_eq!(ovf_span.most, i128::MAX);
+        assert_eq!(ovf_span.open_most, 0);
     }
 }

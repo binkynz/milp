@@ -68,8 +68,14 @@ pub(crate) fn try_solve_presolved(
     opts: &crate::LpOptions,
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
+    call_start_sub: u64,
     prior_pivots: u64,
 ) -> Result<PresolvedRun, crate::LpError> {
+    let elapsed_work = |clk: &clock::DetClock| {
+        clock::DetClock::sub_ticks_to_work_units(
+            clk.spent_sub_ticks().saturating_sub(call_start_sub),
+        )
+    };
     let mut red_policy = input.policy;
     red_policy.scaling.mode = opts.scaling.to_simplex();
     red_policy.method = opts.method.to_simplex();
@@ -84,7 +90,7 @@ pub(crate) fn try_solve_presolved(
         work_clock,
     ) {
         simplex_presolve::Outcome::Cancelled => {
-            let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+            let work_units = elapsed_work(work_clock);
             return Ok(done_run(
                 crate::LpSolution::unsolved_with_stop(
                     crate::StopReason::Cancelled,
@@ -96,7 +102,7 @@ pub(crate) fn try_solve_presolved(
             ));
         }
         simplex_presolve::Outcome::Infeasible => {
-            let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+            let work_units = elapsed_work(work_clock);
             return Ok(done_run(
                 crate::LpSolution::infeasible_without_farkas(prior_pivots, work_units),
                 0,
@@ -120,7 +126,7 @@ pub(crate) fn try_solve_presolved(
         else {
             return Ok(PresolvedRun::Fallback { extra_pivots: 0 });
         };
-        let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+        let work_units = elapsed_work(work_clock);
         return Ok(done_run(
             build_presolved_optimal_solution(
                 input,
@@ -139,8 +145,8 @@ pub(crate) fn try_solve_presolved(
 
     let red_model = Arc::new(presolved.model().clone());
     let mut red_sess = simplex_session::Session::new(red_model, red_policy);
-    let Some(budget) = remaining_presolve_budget(opts, work_clock) else {
-        let used = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+    let Some(budget) = remaining_presolve_budget(opts, work_clock, call_start_sub) else {
+        let used = elapsed_work(work_clock);
         return Ok(done_run(
             crate::LpSolution::unsolved_with_stop(
                 crate::StopReason::WorkLimit,
@@ -161,7 +167,7 @@ pub(crate) fn try_solve_presolved(
     match outcome_raw {
         simplex_solve::Outcome::Infeasible(_) => {
             let red_pivots = red_sess.counters().pivots;
-            let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+            let work_units = elapsed_work(work_clock);
             Ok(done_run(
                 crate::LpSolution::infeasible_without_farkas(
                     prior_pivots.saturating_add(red_pivots),
@@ -174,8 +180,7 @@ pub(crate) fn try_solve_presolved(
             let red_pivots = red_sess.counters().pivots;
             match unsolved.cause {
                 simplex_solve::Cause::Cancelled => {
-                    let work_units =
-                        clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+                    let work_units = elapsed_work(work_clock);
                     Ok(done_run(
                         crate::LpSolution::unsolved_with_stop(
                             crate::StopReason::Cancelled,
@@ -192,8 +197,7 @@ pub(crate) fn try_solve_presolved(
                     } else {
                         crate::StopReason::Aborted
                     };
-                    let work_units =
-                        clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+                    let work_units = elapsed_work(work_clock);
                     Ok(done_run(
                         crate::LpSolution::unsolved_with_stop(
                             stop,
@@ -214,15 +218,19 @@ pub(crate) fn try_solve_presolved(
                 .bounds
                 .iter()
                 .any(|&(lo, hi)| lo.is_none() || hi.is_none());
-            if has_free_side && reduced_has_unbounded_indicator(&reduced, &view) {
+            if has_free_side && reduced_has_unbounded_indicator(&reduced, &view)? {
                 return Ok(PresolvedRun::Fallback {
                     extra_pivots: red_sess.counters().pivots,
                 });
             }
             let mut red_pivots = red_sess.counters().pivots;
-            let polish_budget =
-                remaining_presolve_budget_after_pivots(opts, red_pivots, work_clock)
-                    .unwrap_or(polish::ZERO_BUDGET);
+            let polish_budget = remaining_presolve_budget_after_pivots(
+                opts,
+                red_pivots,
+                work_clock,
+                call_start_sub,
+            )
+            .unwrap_or(polish::ZERO_BUDGET);
             let polish_ctx = polish::PolishContext {
                 target: reconstruct::VerifyTarget {
                     prime_bounds: &reduced.bounds,
@@ -262,8 +270,7 @@ pub(crate) fn try_solve_presolved(
                 Ok(polish::VerifiedBasis::Unsolved {
                     reason: reason @ (crate::StopReason::WorkLimit | crate::StopReason::Cancelled),
                 }) => {
-                    let work_units =
-                        clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+                    let work_units = elapsed_work(work_clock);
                     return Ok(done_run(
                         crate::LpSolution::unsolved_with_stop(
                             reason,
@@ -292,7 +299,7 @@ pub(crate) fn try_solve_presolved(
                     extra_pivots: red_pivots,
                 });
             };
-            let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
+            let work_units = elapsed_work(work_clock);
             Ok(done_run(
                 build_presolved_optimal_solution(
                     input,
@@ -360,14 +367,16 @@ fn extract_reduced_view(presolved: &simplex_presolve::Presolved) -> Option<Reduc
 fn remaining_presolve_budget(
     opts: &crate::LpOptions,
     work_clock: &clock::DetClock,
+    call_start_sub: u64,
 ) -> Option<simplex_solve::Budget> {
-    remaining_presolve_budget_after_pivots(opts, 0, work_clock)
+    remaining_presolve_budget_after_pivots(opts, 0, work_clock, call_start_sub)
 }
 
 fn remaining_presolve_budget_after_pivots(
     opts: &crate::LpOptions,
     spent_pivots: u64,
     work_clock: &clock::DetClock,
+    call_start_sub: u64,
 ) -> Option<simplex_solve::Budget> {
     let mut budget = match opts.pivot_limit {
         Some(p) => {
@@ -382,7 +391,8 @@ fn remaining_presolve_budget_after_pivots(
     };
     if let Some(work_units) = opts.work_limit {
         let cap = clock::DetClock::work_units_to_sub_ticks(work_units);
-        let remaining = cap.saturating_sub(work_clock.spent_sub_ticks());
+        let elapsed = work_clock.spent_sub_ticks().saturating_sub(call_start_sub);
+        let remaining = cap.saturating_sub(elapsed);
         if remaining == 0 {
             return None;
         }
@@ -394,7 +404,7 @@ fn remaining_presolve_budget_after_pivots(
 fn reduced_has_unbounded_indicator(
     reduced: &ReducedView,
     view: &simplex_solve::solution::View<'_>,
-) -> bool {
+) -> Result<bool, crate::LpError> {
     let red_col_scales = vec![number::Rational::one(); reduced.bounds.len()];
     let red_obj_terms: Vec<(usize, i64)> = reduced
         .costs
@@ -420,8 +430,12 @@ fn reduced_has_unbounded_indicator(
         col_ids: &reduced.col_ids,
     };
 
-    recession::extract_unbounded_ray_mirror(&red_mirror, view).is_some()
-        || recession::rests_outward(view)
+    Ok(recession::extract_unbounded_ray_mirror(&red_mirror, view)
+        .map_err(|err| crate::LpError::Simplex {
+            detail: err.to_string(),
+        })?
+        .is_some()
+        || recession::rests_outward(view))
 }
 
 fn build_presolved_optimal_solution(
@@ -440,7 +454,11 @@ fn build_presolved_optimal_solution(
         }
     }
 
-    let orig_obj = input.objective.rescale.unscale(scaled_obj);
+    let orig_obj = input
+        .objective
+        .rescale
+        .unscale(scaled_obj)
+        .map_err(|_| crate::LpError::Overflow)?;
     Ok(crate::LpSolution::optimal_primals_only(
         orig_obj,
         unscaled_primals,
@@ -617,13 +635,13 @@ pub(crate) fn postsolve_and_verify(
 
     let mut scratch = milp_exact::rational::GcdScratch::new();
     let scaled_obj =
-        verify::rational_from_owned_big_pair_with_scratch(orig_obj_num, &common_den, &mut scratch);
+        verify::rational_from_owned_big_pair_with_scratch(orig_obj_num, &common_den, &mut scratch)?;
     let scaled_primals = primals
         .into_iter()
         .map(|num| {
             verify::rational_from_owned_big_pair_with_scratch(num, &common_den, &mut scratch)
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
 
     Some((scaled_obj, scaled_primals))
 }

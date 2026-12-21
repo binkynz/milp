@@ -1,8 +1,9 @@
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::sparse::scattered;
 use crate::{policy, session, slot};
 
-impl<I: crate::index::Key + Ord> scattered::Scattered<I> {
+impl<I: milp_core::index::Key + Ord> scattered::Scattered<I> {
     pub(crate) fn add_marked(
         &mut self,
         key: I,

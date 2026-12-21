@@ -6,7 +6,6 @@ use std::sync::Arc;
 use milp_core::{clock, problem, proof};
 use milp_cuts::pool;
 use milp_exact::number;
-use milp_heur as heur;
 use milp_model::kernel::{cert_policy, metrics, model, structure, trail as kernel_trail};
 use milp_model::lp_bridge::basis;
 use milp_model::policy;
@@ -18,13 +17,17 @@ use crate as search;
 use crate::branch::{pseudocost, reduced_costs, state, store, trail};
 use crate::{barrier, commit, coordinator, root};
 
-/// Search-loop accounting the restarted root stage charges and reports into.
-pub(crate) struct RootRestartHooks<'a> {
-    pub(crate) global_clock: &'a mut clock::GlobalClock,
-    pub(crate) global_metrics: &'a mut metrics::Metrics,
-    pub(crate) heur_scheduler: &'a mut heur::scheduler::HeurScheduler,
-    pub(crate) heur_delta: &'a mut heur::scheduler::SchedulerDelta,
-    pub(crate) observer: &'a mut dyn search::SearchObserver,
+/// Outcome of [`apply_clean_frontier_restart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CleanFrontierOutcome {
+    /// Neither active global fixings nor learned restart state were present.
+    Skipped,
+    /// Open frontier was rebuilt around the accumulated global fixings.
+    Applied,
+    /// Conflicting cutoff-valid fixings closed the tree with an optimal incumbent.
+    Closed,
+    /// Conflicting fixings proved infeasibility with no incumbent.
+    Infeasible,
 }
 
 /// Outcome of [`apply_root_restart`].
@@ -113,7 +116,7 @@ pub(crate) fn apply_root_restart(
     barrier_runner: &mut barrier::BarrierRunner,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
-    hooks: RootRestartHooks<'_>,
+    hooks: coordinator::SearchAccounting<'_>,
     cut_schedule: root::RootCutSchedule,
 ) -> Result<RootRestartOutcome, search::SearchError> {
     let pre_restart_symmetry = if ctx_arc.symmetry.is_some() {
@@ -161,11 +164,14 @@ pub(crate) fn apply_root_restart(
 
     coord.fixings.table = reduced_costs::GlobalFixingTable::new();
     coord.fixings.rev = coord.fixings.rev.saturating_add(1);
+    coord.tables.pseudocosts.last_writer = None;
     coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
+    coord.tables.cuts.last_writer = None;
     coord.tables.clauses.table = Arc::new(
         milp_model::kernel::conflict::ConflictStore::from_policy(&mip_policy.kernel),
     );
     coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
+    coord.tables.clauses.last_writer = None;
     coord.tree.paused_tasks.clear();
     coord.snapshots.last_primals = None;
     coord.snapshots.last_frac_snapshot = None;
@@ -199,7 +205,7 @@ pub(crate) fn run_restarted_root(
     barrier_runner: &mut barrier::BarrierRunner,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
-    hooks: RootRestartHooks<'_>,
+    hooks: coordinator::SearchAccounting<'_>,
     resume: super::RestartRootResume,
 ) -> Result<RootRestartOutcome, search::SearchError> {
     let (stage, cut_schedule, prior_root_lp_sub_ticks, mut sym_status, pre_restart_symmetry) =
@@ -281,6 +287,9 @@ pub(crate) fn run_restarted_root(
     root_metrics.record_phase(metrics::Phase::RestartLexHandoff, unattributed);
     coordinator::metrics_merge::merge_into_metrics(hooks.global_metrics, &root_metrics);
     coord.tables.cuts.table = cut_pool;
+    coord.fixings.rev = coord.fixings.rev.saturating_add(1);
+    coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
+    coord.tables.cuts.last_writer = None;
 
     let (incumbents, root_dual, next) = match root_out {
         root::RootStageOutcome::Infeasible => {
@@ -452,7 +461,15 @@ fn close_under_cutoff(
     let Some(inc) = coord.primal_dual.incumbent.as_ref() else {
         return RootRestartOutcome::Infeasible;
     };
-    coord.primal_dual.best_dual_bound = Some(inc.point.objective.clone());
+    if !coord.has_unproved_leaf_closure()
+        && coord
+            .primal_dual
+            .best_dual_bound
+            .as_ref()
+            .is_none_or(|cur| inc.point.objective > *cur)
+    {
+        coord.primal_dual.best_dual_bound = Some(inc.point.objective.clone());
+    }
     coord.tree.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
     coord.tree.paused_tasks.clear();
     RootRestartOutcome::Closed
@@ -505,10 +522,10 @@ pub(crate) fn apply_clean_frontier_restart(
     root_basis: Option<&basis::BasisState>,
     mip_policy: &policy::MipPolicy,
     global_metrics: &mut metrics::Metrics,
-) -> Option<bool> {
+) -> CleanFrontierOutcome {
     let active_fixings = coord.active_global_fixings_slice(ctx.objective.active_level);
     if active_fixings.is_empty() && !super::has_learned_restart_state(coord) {
-        return None;
+        return CleanFrontierOutcome::Skipped;
     }
 
     let mut boxes: Vec<kernel_trail::ColBox> = ctx
@@ -526,7 +543,10 @@ pub(crate) fn apply_clean_frontier_restart(
                     *cbox = next;
                 }
                 kernel_trail::TightenBoxOutcome::Conflict => {
-                    return Some(false);
+                    return match close_under_cutoff(coord, mip_policy) {
+                        RootRestartOutcome::Closed => CleanFrontierOutcome::Closed,
+                        _ => CleanFrontierOutcome::Infeasible,
+                    };
                 }
                 kernel_trail::TightenBoxOutcome::Unchanged => {}
             }
@@ -567,8 +587,9 @@ pub(crate) fn apply_clean_frontier_restart(
     coord.tree.frontier = restarted_frontier;
     coord.tree.paused_tasks.clear();
     coord.snapshots.last_frac_snapshot = None;
+    coord.snapshots.last_rens_frac_snapshot_rev = coord.snapshots.last_frac_snapshot_rev;
 
-    Some(true)
+    CleanFrontierOutcome::Applied
 }
 
 /// Builds a [`state::LevelContext`] from reduced problem, postsolve, and structure tables.

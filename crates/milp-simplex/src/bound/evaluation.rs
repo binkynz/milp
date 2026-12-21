@@ -7,10 +7,10 @@
 //! - Arnold Neumaier, Oleg Shcherbina (2004). Safe bounds in linear and mixed-integer linear programming. Mathematical Programming 99(2):283-296.
 //! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
 
+use milp_core::index::{self, Key as _};
 use milp_exact::{value, wide};
 
 use crate::bound::{correction, effort, listing, multiplier};
-use crate::index::{self, Key as _};
 use crate::model::{self, column};
 use crate::{counter, slot, state};
 

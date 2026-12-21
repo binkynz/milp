@@ -65,65 +65,68 @@ pub fn tighten_lex_boxes(
                 if lo_a > hi_a || lo_b > hi_b {
                     return false;
                 }
-                if lex.tau_sign >= 0 {
-                    if hi_a < lo_b {
-                        return false;
+                match lex.tau_sign {
+                    factors::OrbitalDirection::Upper => {
+                        if hi_a < lo_b {
+                            return false;
+                        }
+                        if lo_b > lo_a
+                            && !super::fix_bound(
+                                col,
+                                lo_b,
+                                hi_a,
+                                super::FixingOrigin::StaticLex,
+                                bounds,
+                                fixings,
+                                &mut changed,
+                            )
+                        {
+                            return false;
+                        }
+                        if hi_a < hi_b
+                            && !super::fix_bound(
+                                img,
+                                lo_b,
+                                hi_a,
+                                super::FixingOrigin::StaticLex,
+                                bounds,
+                                fixings,
+                                &mut changed,
+                            )
+                        {
+                            return false;
+                        }
                     }
-                    if lo_b > lo_a
-                        && !super::fix_bound(
-                            col,
-                            lo_b,
-                            hi_a,
-                            super::FixingOrigin::StaticLex,
-                            bounds,
-                            fixings,
-                            &mut changed,
-                        )
-                    {
-                        return false;
-                    }
-                    if hi_a < hi_b
-                        && !super::fix_bound(
-                            img,
-                            lo_b,
-                            hi_a,
-                            super::FixingOrigin::StaticLex,
-                            bounds,
-                            fixings,
-                            &mut changed,
-                        )
-                    {
-                        return false;
-                    }
-                } else {
-                    if lo_a > hi_b {
-                        return false;
-                    }
-                    if hi_b < hi_a
-                        && !super::fix_bound(
-                            col,
-                            lo_a,
-                            hi_b,
-                            super::FixingOrigin::StaticLex,
-                            bounds,
-                            fixings,
-                            &mut changed,
-                        )
-                    {
-                        return false;
-                    }
-                    if lo_a > lo_b
-                        && !super::fix_bound(
-                            img,
-                            lo_a,
-                            hi_b,
-                            super::FixingOrigin::StaticLex,
-                            bounds,
-                            fixings,
-                            &mut changed,
-                        )
-                    {
-                        return false;
+                    factors::OrbitalDirection::Lower => {
+                        if lo_a > hi_b {
+                            return false;
+                        }
+                        if hi_b < hi_a
+                            && !super::fix_bound(
+                                col,
+                                lo_a,
+                                hi_b,
+                                super::FixingOrigin::StaticLex,
+                                bounds,
+                                fixings,
+                                &mut changed,
+                            )
+                        {
+                            return false;
+                        }
+                        if lo_a > lo_b
+                            && !super::fix_bound(
+                                img,
+                                lo_a,
+                                hi_b,
+                                super::FixingOrigin::StaticLex,
+                                bounds,
+                                fixings,
+                                &mut changed,
+                            )
+                        {
+                            return false;
+                        }
                     }
                 }
                 let (Some(&(na, nha)), Some(&(nb, nhb))) =

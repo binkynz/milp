@@ -10,7 +10,8 @@ use milp_core::clock;
 
 mod submodel;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{self, column};
 use crate::session::snapshot;
 use crate::sifting::working_set;

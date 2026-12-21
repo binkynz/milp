@@ -19,13 +19,15 @@ use std::sync::Arc;
 
 use num_traits::{Signed as _, Zero as _};
 
-use milp_core::{clock, domain, problem, proof, raw, scale as core_scale};
+use milp_core::{clock, domain, invariant, problem, proof, raw, scale as core_scale};
 use milp_exact::{number, rational};
 use milp_lp::recession as lp_recession;
 use milp_model::kernel::model;
 use milp_model::lp_bridge::{completion, direct, session};
 use milp_model::policy;
 use milp_simplex::solve as simplex_solve;
+
+use crate as search;
 
 /// What the recession LP of a level's relaxation proves.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,9 +53,9 @@ pub(crate) fn ray_with_held_levels(
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Option<proof::Ray> {
+) -> Result<Option<proof::Ray>, search::SearchError> {
     if has_unfixed_indicators_or_families(problem) {
-        return None;
+        return Ok(None);
     }
     if let Some(verdict) = pure_linear_recession_settle(
         problem,
@@ -62,22 +64,23 @@ pub(crate) fn ray_with_held_levels(
         mip_policy,
         cancel,
         clock,
-    ) {
-        return match verdict {
+    )? {
+        return Ok(match verdict {
             Recession::Ray(ray) => Some(ray),
             Recession::Bounded | Recession::Undecided { .. } => None,
-        };
+        });
     }
     let request = session::LpRequest::from_policy(&mip_policy.lp_bridge);
-    let Ok(cone) = Cone::solve(
+    let cone = match Cone::solve(
         problem,
         active_level,
         None,
         held_levels,
         (mip_policy, request, cancel),
         clock,
-    ) else {
-        return None;
+    )? {
+        Ok(cone) => cone,
+        Err(_) => return Ok(None),
     };
 
     cone.ray(problem, active_level, None, held_levels, clock)
@@ -96,7 +99,7 @@ pub(crate) fn settle_at_with_held_levels(
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Recession {
+) -> Result<Recession, search::SearchError> {
     if base_point.is_none()
         && let Some(verdict) = pure_linear_recession_settle(
             problem,
@@ -105,9 +108,9 @@ pub(crate) fn settle_at_with_held_levels(
             mip_policy,
             cancel,
             clock,
-        )
+        )?
     {
-        return verdict;
+        return Ok(verdict);
     }
     let request = session::LpRequest::from_policy(&mip_policy.lp_bridge)
         .with_bound_mode(policy::BoundEvalMode::Direct);
@@ -119,25 +122,25 @@ pub(crate) fn settle_at_with_held_levels(
         held_levels,
         (mip_policy, request, cancel),
         clock,
-    ) {
+    )? {
         Ok(cone) => cone,
-        Err(reason) => return Recession::Undecided { reason },
+        Err(reason) => return Ok(Recession::Undecided { reason }),
     };
     if cone
         .safe_bound
         .as_ref()
         .is_some_and(|bound| !bound.is_negative())
     {
-        return Recession::Bounded;
+        return Ok(Recession::Bounded);
     }
-    if let Some(ray) = cone.ray(problem, active_level, base_point, held_levels, clock) {
-        return Recession::Ray(ray);
+    if let Some(ray) = cone.ray(problem, active_level, base_point, held_levels, clock)? {
+        return Ok(Recession::Ray(ray));
     }
     let exact_dual = cone
         .lp
         .exact_dual_polish(&cone.km, request.work, clock, cone.cancel);
     if exact_dual.is_some_and(|bound| !bound.is_negative()) {
-        return Recession::Bounded;
+        return Ok(Recession::Bounded);
     }
     let reason = if clock::CancelToken::any_cancelled(cancel) {
         clock::StopReason::Cancelled
@@ -147,7 +150,7 @@ pub(crate) fn settle_at_with_held_levels(
         clock::StopReason::Fault
     };
 
-    Recession::Undecided { reason }
+    Ok(Recession::Undecided { reason })
 }
 
 /// Returns `true` when `problem` has lazy families, any indicator whose literal is not fixed in
@@ -199,57 +202,58 @@ impl<'a> Cone<'a> {
             Option<&'a clock::CancelToken>,
         ),
         clock: &mut clock::DetClock,
-    ) -> Result<Box<Self>, clock::StopReason> {
+    ) -> Result<Result<Box<Self>, clock::StopReason>, search::SearchError> {
         let (mip_policy, request, cancel) = opts;
-        let costs = problem
+        let Some(costs) = problem
             .objectives()
             .level(active_level)
             .and_then(|level| problem.objectives().objective(level.objective()))
             .map(|objective| objective.terms().to_vec())
-            .ok_or(clock::StopReason::Fault)?;
-        let cone_problem = cone(
+        else {
+            return Err(invariant::Error::new(&"recession::cone_missing_objective").into());
+        };
+        let cone_problem = match cone(
             problem,
             active_level,
             base_point,
             held_levels,
             costs.clone(),
-        )
-        .map_err(|err| {
-            if let RecessionBuildError::Invariant(site) = err {
-                debug_assert!(false, "recession cone build invariant failed: {site}");
+        ) {
+            Ok(prob) => prob,
+            Err(RecessionBuildError::UnsupportedShape) => {
+                return Ok(Err(clock::StopReason::Fault));
             }
-            clock::StopReason::Fault
-        })?;
-        let km = model::Model::from_problem(&cone_problem).map_err(|_| {
-            debug_assert!(false, "recession cone kernel lowering failed");
-            clock::StopReason::Fault
-        })?;
-        let lowered = direct::lower_kernel_model(&km).map_err(|_| clock::StopReason::Fault)?;
+            Err(RecessionBuildError::Invariant(_site)) => {
+                return Err(invariant::Error::new(&"recession::cone_build").into());
+            }
+        };
+        let km = model::Model::from_problem(&cone_problem)?;
+        let lowered = direct::lower_kernel_model(&km)?;
         let mut lp = Box::new(session::LpSession::from_lowered(
             Arc::new(lowered),
             mip_policy.lp_bridge,
         ));
-        let safe_bound = match lp.solve(request, cancel, clock) {
-            Ok(session::LpOutcome::Optimal { safe_bound, .. }) => safe_bound,
-            Ok(session::LpOutcome::Unsolved {
+        let safe_bound = match lp.solve(request, cancel, clock)? {
+            session::LpOutcome::Optimal { safe_bound, .. } => safe_bound,
+            session::LpOutcome::Unsolved {
                 cause: simplex_solve::Cause::Cancelled,
                 ..
-            }) => return Err(clock::StopReason::Cancelled),
-            Ok(session::LpOutcome::Unsolved {
+            } => return Ok(Err(clock::StopReason::Cancelled)),
+            session::LpOutcome::Unsolved {
                 cause: simplex_solve::Cause::Budget,
                 ..
-            }) => return Err(clock::StopReason::WorkLimit),
-            Ok(_) | Err(_) => return Err(clock::StopReason::Fault),
+            } => return Ok(Err(clock::StopReason::WorkLimit)),
+            _ => return Ok(Err(clock::StopReason::Fault)),
         };
 
-        Ok(Box::new(Self {
+        Ok(Ok(Box::new(Self {
             lp,
             km,
             costs,
             safe_bound: safe_bound.map(|bound| number::Rational::from_value(bound.value())),
             request,
             cancel,
-        }))
+        })))
     }
 
     // The exact optimal vertex as a verified improving ray of `problem`, if it is one.
@@ -260,7 +264,7 @@ impl<'a> Cone<'a> {
         base_point: Option<&[number::Rational]>,
         held_levels: proof::HeldLevels<'_>,
         clock: &mut clock::DetClock,
-    ) -> Option<proof::Ray> {
+    ) -> Result<Option<proof::Ray>, search::SearchError> {
         let completion::CompletionStatus::OptimalExact { values } =
             milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
                 &self.lp,
@@ -270,7 +274,7 @@ impl<'a> Cone<'a> {
                 clock,
             )
         else {
-            return None;
+            return Ok(None);
         };
 
         improving_ray(
@@ -293,7 +297,7 @@ fn improving_ray(
     held_levels: proof::HeldLevels<'_>,
     costs: &[(problem::column::Id, i64)],
     values: &[number::Rational],
-) -> Option<proof::Ray> {
+) -> Result<Option<proof::Ray>, search::SearchError> {
     let values: Vec<num_rational::BigRational> = values
         .iter()
         .map(number::Rational::to_big_rational)
@@ -306,20 +310,23 @@ fn improving_ray(
             })
         });
     if !gain.is_negative() {
-        return None;
+        return Ok(None);
     }
-    let entries = rational::Rational::scale_to_primitive_i128(&values)?
+    let Some(scaled) = rational::Rational::scale_to_primitive_i128(&values) else {
+        return Ok(None);
+    };
+    let entries = scaled
         .into_iter()
         .enumerate()
         .filter(|&(_, step)| step != 0)
-        .map(|(slot, step)| match u32::try_from(slot) {
-            Ok(idx) => Some((problem::column::Id::new(idx), step)),
-            Err(_) => {
-                debug_assert!(false, "recession ray slot exceeds u32");
-                None
-            }
+        .map(|(slot, step)| {
+            u32::try_from(slot)
+                .map(|idx| (problem::column::Id::new(idx), step))
+                .map_err(|_| {
+                    search::SearchError::from(invariant::Error::new(&"recession::ray_slot"))
+                })
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     let ray = proof::Ray::new(entries);
     let families = problem.families().listed();
     if let Some(pt) = base_point {
@@ -336,21 +343,21 @@ fn improving_ray(
             )
             .is_err()
         {
-            return None;
+            return Ok(None);
         }
     } else {
         if has_unfixed_indicators_or_families(problem) {
-            return None;
+            return Ok(None);
         }
         if ray
             .check_with_held_levels(problem, active_level, &[], &families, held_levels)
             .is_err()
         {
-            return None;
+            return Ok(None);
         }
     }
 
-    Some(ray)
+    Ok(Some(ray))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,6 +389,9 @@ fn cone(
         let mut lower = column.lower().finite().map_or(-1, |_| 0);
         let mut upper = column.upper().finite().map_or(1, |_| 0);
         for family in problem.families().listed() {
+            if !family.support().contains(&col_id) && !family.owned().contains(&col_id) {
+                continue;
+            }
             match family.locks(col_id) {
                 None => {
                     lower = 0;
@@ -558,7 +568,7 @@ fn pure_linear_recession_settle(
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Option<Recession> {
+) -> Result<Option<Recession>, search::SearchError> {
     if !problem.families().is_empty()
         || !problem
             .constraints()
@@ -569,9 +579,9 @@ fn pure_linear_recession_settle(
             .levels()
             .any(|(id, _)| id < active_level && held_levels_includes(held_levels, id))
     {
-        return None;
+        return Ok(None);
     }
-    let obj_terms: Vec<(usize, i64)> = problem
+    let Some(obj_terms): Option<Vec<(usize, i64)>> = problem
         .objectives()
         .level(active_level)
         .and_then(|level| problem.objectives().objective(level.objective()))
@@ -580,7 +590,10 @@ fn pure_linear_recession_settle(
                 .iter()
                 .map(|&(col, coeff)| (col.slot(), coeff))
                 .collect()
-        })?;
+        })
+    else {
+        return Err(invariant::Error::new(&"recession::pure_missing_objective").into());
+    };
     let one = number::Rational::one();
     let prime_bounds: Vec<(Option<i64>, Option<i64>)> = problem
         .columns()
@@ -631,24 +644,21 @@ fn pure_linear_recession_settle(
         cancel,
         clock,
     );
-    Some(match verdict {
+    Ok(Some(match verdict {
         lp_recession::RecessionVerdict::Ray(lp_ray) => {
-            let Some(entries) = lp_ray
+            let entries = lp_ray
                 .entries()
                 .iter()
-                .map(|&(var, step)| match u32::try_from(var.index()) {
-                    Ok(idx) => Some((problem::column::Id::new(idx), step)),
-                    Err(_) => {
-                        debug_assert!(false, "recession ray variable index exceeds u32");
-                        None
-                    }
+                .map(|&(var, step)| {
+                    u32::try_from(var.index())
+                        .map(|idx| (problem::column::Id::new(idx), step))
+                        .map_err(|_| {
+                            search::SearchError::from(invariant::Error::new(
+                                &"recession::lp_ray_slot",
+                            ))
+                        })
                 })
-                .collect::<Option<Vec<_>>>()
-            else {
-                return Some(Recession::Undecided {
-                    reason: clock::StopReason::Fault,
-                });
-            };
+                .collect::<Result<Vec<_>, _>>()?;
             let ray = proof::Ray::new(entries);
             let families = problem.families().listed();
             if ray
@@ -673,7 +683,7 @@ fn pure_linear_recession_settle(
             };
             Recession::Undecided { reason: mapped }
         }
-    })
+    }))
 }
 
 fn held_levels_includes(
@@ -689,7 +699,8 @@ fn held_levels_includes(
 #[cfg(test)]
 mod tests {
     use milp_core::problem::{builder, column, constraint, objective};
-    use milp_core::{clock, domain, exec, problem};
+    use milp_core::{clock, domain, exec, problem, proof};
+    use milp_exact::number;
     use milp_model::policy;
 
     use crate as search;
@@ -845,6 +856,7 @@ mod tests {
             None,
             &mut clk,
         )
+        .expect("recession settle")
     }
 
     fn solve(prob: &problem::Problem, pol: &policy::MipPolicy) -> search::SolveOutcome {
@@ -949,6 +961,105 @@ mod tests {
                     "k={k} {integrality:?}"
                 );
             }
+        }
+    }
+
+    struct UnrelatedNoLocksFamily {
+        support: [column::Id; 1],
+    }
+
+    impl milp_core::space::lazy::LazyFamily for UnrelatedNoLocksFamily {
+        fn id(&self) -> milp_core::space::lazy::Id {
+            milp_core::space::lazy::Id::new(0)
+        }
+
+        fn capabilities(&self) -> milp_core::space::lazy::Capabilities {
+            milp_core::space::lazy::Capabilities::IntegralOnly
+        }
+
+        fn support(&self) -> &[column::Id] {
+            &self.support
+        }
+
+        fn owned(&self) -> &[column::Id] {
+            &[]
+        }
+
+        fn check(
+            &self,
+            _point: &milp_core::space::Point,
+            _meter: &mut milp_core::space::lazy::Meter,
+        ) -> milp_core::space::lazy::Verdict {
+            milp_core::space::lazy::Verdict::Holds
+        }
+
+        fn complete(
+            &self,
+            point: &milp_core::space::Point,
+            _meter: &mut milp_core::space::lazy::Meter,
+        ) -> Option<milp_core::space::Point> {
+            Some(point.clone())
+        }
+
+        fn separate(
+            &self,
+            _point: &milp_core::space::Relaxed,
+            _out: &mut Vec<constraint::LinearConstraint>,
+            _meter: &mut milp_core::space::lazy::Meter,
+        ) {
+        }
+
+        fn locks(&self, _column: column::Id) -> Option<milp_core::space::lazy::Locks> {
+            None
+        }
+    }
+
+    #[test]
+    fn unrelated_lazy_family_without_locks_does_not_freeze_recession_ray() {
+        let mut mb = builder::Builder::new();
+        let x = mb
+            .sided(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .expect("col"),
+            )
+            .expect("x");
+        let y = mb.add_binary().expect("y");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, -1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let fam = std::sync::Arc::new(UnrelatedNoLocksFamily { support: [y] });
+        let prob = mb
+            .build()
+            .expect("prob")
+            .with_families(milp_core::space::lazy::Families::new(vec![fam]))
+            .expect("families");
+
+        let pol = policy::MipPolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+        let base_pt = [number::Rational::from(0_i64), number::Rational::from(0_i64)];
+        let verdict = super::settle_at_with_held_levels(
+            &prob,
+            level(&prob),
+            Some(&base_pt),
+            proof::HeldLevels::AllEarlier,
+            &pol,
+            None,
+            &mut clk,
+        )
+        .expect("settle");
+        match verdict {
+            super::Recession::Ray(ray) => {
+                assert_eq!(ray.entries(), &[(x, 1)]);
+            }
+            other => panic!("expected Ray([(x, 1)]), got {other:?}"),
         }
     }
 }

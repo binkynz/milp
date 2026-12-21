@@ -181,6 +181,38 @@ pub(crate) fn probe_candidate_with_learning(
     })
 }
 
+struct BranchTrailScope<'a> {
+    trail: &'a mut trail::BranchTrail,
+    mark: trail::BranchTrailMark,
+}
+
+impl<'a> BranchTrailScope<'a> {
+    fn new(trail: &'a mut trail::BranchTrail) -> Self {
+        let mark = trail.mark();
+        Self { trail, mark }
+    }
+}
+
+impl std::ops::Deref for BranchTrailScope<'_> {
+    type Target = trail::BranchTrail;
+
+    fn deref(&self) -> &Self::Target {
+        self.trail
+    }
+}
+
+impl std::ops::DerefMut for BranchTrailScope<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.trail
+    }
+}
+
+impl Drop for BranchTrailScope<'_> {
+    fn drop(&mut self) {
+        self.trail.rollback_to(self.mark);
+    }
+}
+
 fn probe_single_arm(
     lp: &mut session::LpSession,
     trail: &mut trail::BranchTrail,
@@ -191,12 +223,13 @@ fn probe_single_arm(
     clock: &mut clock::DetClock,
 ) -> Result<ProbeArmOutcome, branch::BranchError> {
     lp.resume(hold).map_err(branch::BranchError::Session)?;
-    let tr_mark = trail.mark();
     let lp_mark = lp.mark();
 
-    let outcome = run_arm_inner(lp, trail, target, req, learn_ctx, clock);
+    let outcome = {
+        let mut trail_scope = BranchTrailScope::new(trail);
+        run_arm_inner(lp, &mut trail_scope, target, req, learn_ctx, clock)
+    };
 
-    trail.rollback_to(tr_mark);
     if let Err(err) = lp.undo(lp_mark) {
         return Err(branch::BranchError::Session(err));
     }
@@ -678,9 +711,8 @@ mod tests {
             inference_gain_ppm: 0,
             priority_class: metadata::PriorityClass::new(0),
         };
-        let mut table = branch::PseudocostTable::new(1);
-        let scoring = policy::BranchScoringPolicy::default();
-        table.record_observation(col, branch::BranchDirection::Down, 4_000_000, 0, scoring);
+        let mut table = branch::PseudocostTable::new();
+        table.record_observation(col, branch::BranchDirection::Down, 4_000_000, 0);
         let steering = pseudocost::SteeringTable::new();
 
         let unsolved = probe::ProbeArmOutcome::Unsolved {

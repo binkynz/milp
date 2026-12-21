@@ -98,8 +98,6 @@ pub mod presolve;
 pub mod session;
 pub mod solve;
 
-pub(crate) use milp_core::index;
-
 pub(crate) mod basis;
 pub(crate) mod crossover;
 pub(crate) mod dual;

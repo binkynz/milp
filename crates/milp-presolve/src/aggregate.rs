@@ -631,18 +631,8 @@ pub(super) fn apply_doubleton_substitution(
         }
     };
 
-    // Substitute using the pre-tightening formula first so any companion fixing
-    // appears after `Substituted`/`ScaledSubstituted` in the replay log.
-    let applied = reduce::subst::apply_formula_substitution_tracking(
-        ws,
-        pivot_row_idx,
-        pivot_row_id,
-        formula.clone(),
-        reduce::subst::SubstitutionRecordKind::Equality,
-        rewritten_rows,
-        clock,
-    )?;
-
+    // Tighten companion bounds before substituting so `BoundTightened`/`ColumnFixed`
+    // records precede `Substituted`/`ScaledSubstituted` in the replay log.
     let mut bound_projection = BoundProjectionStatus::Unchanged;
     for (side, val_opt) in [(domain::Side::Lower, q_lo), (domain::Side::Upper, q_hi)] {
         let Some(val) = val_opt else {
@@ -661,6 +651,16 @@ pub(super) fn apply_doubleton_substitution(
             working::BoundUpdate::Unchanged => {}
         }
     }
+
+    let applied = reduce::subst::apply_formula_substitution_tracking(
+        ws,
+        pivot_row_idx,
+        pivot_row_id,
+        formula.clone(),
+        reduce::subst::SubstitutionRecordKind::Equality,
+        rewritten_rows,
+        clock,
+    )?;
 
     Ok(DoubletonOutcome {
         substitution: if applied {

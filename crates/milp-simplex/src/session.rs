@@ -6,11 +6,11 @@ pub(crate) mod auto;
 mod checkpoint;
 pub mod crossover;
 pub(crate) mod driver;
-pub(in crate::session) mod engine;
+mod engine;
 pub mod hold;
 mod modify;
 pub mod rebuilt;
-pub(in crate::session) mod root;
+mod root;
 pub mod rowset;
 pub mod snapshot;
 pub mod solve;
@@ -24,12 +24,12 @@ pub use modify::{PolishBackup, PolishBasisSource};
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use crate::basis::{self as shared_basis, workspace};
 use crate::bound::proof;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::index::Key as _;
 use crate::model::{self, column, row};
 use crate::{dual, policy, primal, scale, slot, state};
 
@@ -155,8 +155,10 @@ impl Session {
     /// When switching a fresh untouched session (zero solves, unfactored basis, fresh continuation)
     /// to [`policy::Method::Primal`], repositions non-steered finite nonbasic variables closer to
     /// `0` for an efficient Phase I start.
-    pub fn set_method(&mut self, method: policy::Method) {
-        self.spec.settings.method = method;
+    pub fn set_method(&mut self, method: policy::Method) -> Result<(), InvariantError> {
+        if let Some(err) = self.history.init_fault {
+            return Err(err);
+        }
         if matches!(method, policy::Method::Primal | policy::Method::Sifting)
             && self.stats.counters.solves == 0
             && self.history.continuation == driver::Continuation::Fresh
@@ -165,12 +167,11 @@ impl Session {
                 .state
                 .reposition_for_primal_cold(self.spec.problem.model())
         {
-            debug_assert!(
-                false,
-                "cold primal reposition invariant failed at {}",
-                err.at
-            );
+            self.history.init_fault = Some(err);
+            return Err(err);
         }
+        self.spec.settings.method = method;
+        Ok(())
     }
 
     /// Returns the deterministic pricing-baseline multiplier (`>= 1.0`) projecting a sifted
@@ -378,19 +379,30 @@ impl Session {
     // Initial basis on creation, chosen from settings.
     fn over(problem: Problem, settings: policy::SimplexPolicy) -> Session {
         let (model, scaling) = (problem.model(), problem.scaling());
+        let mut init_fault: Option<InvariantError> = None;
         let mut state = match settings.crash {
             policy::Crash::Off => state::State::slack(model, scaling),
-            policy::Crash::Triangular => state::State::crash(model, scaling),
-            policy::Crash::Auto => state::State::crash_auto(model, scaling),
+            policy::Crash::Triangular => match state::State::try_crash(model, scaling) {
+                Ok(st) => st,
+                Err(err) => {
+                    init_fault = Some(err);
+                    state::State::slack(model, scaling)
+                }
+            },
+            policy::Crash::Auto => match state::State::try_crash_auto(model, scaling) {
+                Ok(st) => st,
+                Err(err) => {
+                    init_fault = Some(err);
+                    state::State::slack(model, scaling)
+                }
+            },
         };
-        if settings.method == policy::Method::Primal
+        if init_fault.is_none()
+            && settings.method == policy::Method::Primal
             && let Err(err) = state.reposition_for_primal_cold(model)
         {
-            debug_assert!(
-                false,
-                "cold primal reposition invariant failed at {}",
-                err.at
-            );
+            init_fault = Some(err);
+            state = state::State::slack(model, scaling);
         }
         let mut basis = shared_basis::Basis::new(scaling, settings);
         let mut dual = Box::new(dual::Dual::new(scaling, settings));
@@ -399,56 +411,54 @@ impl Session {
             basis.mark_crashed();
         }
 
-        Session::assembled(
+        let mut session = Session::assembled(
             problem,
             state,
             basis,
             (dual, None),
             (settings, ActiveEngine::default()),
-        )
+        );
+        session.history.init_fault = init_fault;
+        session
     }
 
     // Fresh engine on the all-logical slack basis (for rebuild/repair paths).
-    fn from_slack(problem: Problem, settings: policy::SimplexPolicy) -> Session {
+    fn from_slack(
+        problem: Problem,
+        settings: policy::SimplexPolicy,
+    ) -> Result<Session, InvariantError> {
         let (model, scaling) = (problem.model(), problem.scaling());
         let mut state = state::State::slack(model, scaling);
-        if settings.method == policy::Method::Primal
-            && let Err(err) = state.reposition_for_primal_cold(model)
-        {
-            debug_assert!(
-                false,
-                "cold primal reposition invariant failed at {}",
-                err.at
-            );
+        if settings.method == policy::Method::Primal {
+            state.reposition_for_primal_cold(model)?;
         }
         let basis = shared_basis::Basis::new(scaling, settings);
         let dual = Box::new(dual::Dual::new(scaling, settings));
 
-        Session::assembled(
+        Ok(Session::assembled(
             problem,
             state,
             basis,
             (dual, None),
             (settings, ActiveEngine::default()),
-        )
+        ))
     }
 
     // An engine of its own around an iterate and engine bank: a new identity, an empty trail,
     // no proof, hot start, continuation or counters yet.
-    pub(in crate::session) fn assembled(
+    fn assembled(
         problem: Problem,
         state: state::State,
         basis: shared_basis::Basis,
         (dual, primal): (Box<dual::Dual>, Option<Box<primal::Primal>>),
         (settings, last_engine): (policy::SimplexPolicy, ActiveEngine),
     ) -> Session {
-        let model = problem.model();
         let identity = slot::Identity::fresh();
         let engines = engine::EngineBank::from_parts(dual, primal);
 
         Session {
             proofs: Proofs {
-                proof: Box::new(proof::Proof::new(model.rows(), model.columns())),
+                proof: Box::new(proof::Proof::new()),
                 root: root::Root::default(),
             },
             spec: Spec { problem, settings },
@@ -463,6 +473,7 @@ impl Session {
                 optimum: shared_basis::Optimum::Lost,
                 warm_loaded: false,
                 version: row::Version::new(identity),
+                init_fault: None,
             },
             stats: Stats::default(),
             tableau_workspace: None,
@@ -508,6 +519,7 @@ struct History {
     optimum: shared_basis::Optimum,
     warm_loaded: bool,
     version: row::Version,
+    init_fault: Option<InvariantError>,
 }
 
 // Deterministic work counters and floating-point diagnostic measurements.
@@ -639,7 +651,7 @@ pub(crate) mod tests {
             &mut self.basis
         }
 
-        pub(in crate::session) fn continuation(&self) -> super::driver::Continuation {
+        pub(super) fn continuation(&self) -> super::driver::Continuation {
             self.history.continuation
         }
     }
@@ -786,7 +798,7 @@ pub(crate) mod tests {
             let mut engine = choose_three();
 
             match engine.solve(request(Some(cutoff))).unwrap() {
-                solve::Outcome::Optimal(view) => assert_eq!(view.objective(), 6.0),
+                solve::Outcome::Optimal(view) => assert_eq!(view.objective().unwrap(), 6.0),
                 other => panic!("{cutoff}: {other:?}"),
             }
         }

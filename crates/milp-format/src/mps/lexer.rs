@@ -142,7 +142,7 @@ pub(super) fn fixed_entries<'a>(
     line: &'a str,
     rows: &name_map::NameMap<'a>,
     out: &mut Vec<mps::Entry>,
-) -> Result<(), mps::Error> {
+) -> Result<&'a str, mps::Error> {
     let malformed = || mps::Error::Malformed {
         line: number,
         reason: "a value is missing its row",
@@ -151,18 +151,20 @@ pub(super) fn fixed_entries<'a>(
         return Err(malformed());
     }
 
+    let name = fixed_field(line, 4, 12);
     let row1 = fixed_field(line, 14, 22);
     let val1 = fixed_field(line, 24, 36);
     let row2 = fixed_field(line, 39, 47);
     let val2 = fixed_field(line, 49, 61);
-    pairs(number, rows, (row1, val1), (row2, val2), out, malformed)
+    pairs(number, rows, (row1, val1), (row2, val2), out, malformed)?;
+    Ok(name)
 }
 
 pub(super) fn fixed_bound<'a>(
     number: usize,
     line: &'a str,
     columns: &name_map::NameMap<'a>,
-) -> Result<mps::Bound, mps::Error> {
+) -> Result<(Option<&'a str>, mps::Bound), mps::Error> {
     let malformed = |reason| mps::Error::Malformed {
         line: number,
         reason,
@@ -192,21 +194,23 @@ pub(super) fn fixed_bound<'a>(
     let col_field = fixed_field(line, 14, 22);
     let val_field = fixed_field(line, 24, 36);
 
-    let (column_name, value) = if col_field.is_empty() {
+    let (bound_set_name, column_name, value) = if col_field.is_empty() {
         if kind == mps::Limit::Binary && !set_name.is_empty() && val_field.is_empty() {
-            (set_name, None)
+            (None, set_name, None)
         } else {
             return Err(malformed("wrong number of fields in a bound"));
         }
     } else {
         match (kind.valued(), val_field.is_empty()) {
             (true, true) => return Err(malformed("wrong number of fields in a bound")),
-            (true, false) => (col_field, Some(val_field)),
-            (false, true) => (col_field, None),
-            (false, false) if kind == mps::Limit::Binary => (col_field, Some(val_field)),
+            (true, false) => (Some(set_name), col_field, Some(val_field)),
+            (false, true) => (Some(set_name), col_field, None),
+            (false, false) if kind == mps::Limit::Binary => {
+                (Some(set_name), col_field, Some(val_field))
+            }
             (false, false) => {
                 val_field.parse::<decimal::Decimal>()?;
-                (col_field, None)
+                (Some(set_name), col_field, None)
             }
         }
     };
@@ -218,11 +222,81 @@ pub(super) fn fixed_bound<'a>(
             name: column_name.to_owned(),
         })?;
 
-    Ok(mps::Bound {
-        column,
-        kind,
-        value: value.map(str::parse::<decimal::Decimal>).transpose()?,
-    })
+    Ok((
+        bound_set_name,
+        mps::Bound {
+            column,
+            kind,
+            value: value.map(str::parse::<decimal::Decimal>).transpose()?,
+        },
+    ))
+}
+
+pub(super) fn free_bound<'a>(
+    number: usize,
+    tokens: &[&'a str],
+    columns: &name_map::NameMap<'a>,
+) -> Result<(Option<&'a str>, mps::Bound), mps::Error> {
+    let [kind, rest @ ..] = tokens else {
+        return Err(mps::Error::Malformed {
+            line: number,
+            reason: "empty bound line",
+        });
+    };
+    if mps::Limit::refused(kind) {
+        return Err(mps::Error::Unsupported {
+            line: number,
+            section: format!("BOUNDS {kind}"),
+        });
+    }
+    let kind = mps::Limit::parse(kind).ok_or(mps::Error::Malformed {
+        line: number,
+        reason: "unknown bound type",
+    })?;
+    let (set_name, column, value) = match (kind.valued(), rest) {
+        (true, [set_name, column, value]) => (Some(*set_name), *column, Some(*value)),
+        (true, [column, value]) => (None, *column, Some(*value)),
+        (false, [set_name, column]) if kind != mps::Limit::Binary => {
+            (Some(*set_name), *column, None)
+        }
+        (false, [column]) if kind != mps::Limit::Binary => (None, *column, None),
+        // The format ignores a value field on FR, MI and PL. It must still be a number, and it
+        // is dropped, so the model keeps no value on those kinds and writes back without it.
+        (false, [set_name, column, value]) if kind != mps::Limit::Binary => {
+            value.parse::<decimal::Decimal>()?;
+            (Some(*set_name), *column, None)
+        }
+        (false, [set_name, column, value]) if kind == mps::Limit::Binary => {
+            (Some(*set_name), *column, Some(*value))
+        }
+        (false, [first, second]) if kind == mps::Limit::Binary => {
+            if columns.contains_key(first) && second.parse::<decimal::Decimal>().is_ok() {
+                (None, *first, Some(*second))
+            } else {
+                (Some(*first), *second, None)
+            }
+        }
+        (false, [column]) => (None, *column, None),
+        _ => {
+            return Err(mps::Error::Malformed {
+                line: number,
+                reason: "wrong number of fields in a bound",
+            });
+        }
+    };
+    let column = *columns.get(column).ok_or_else(|| mps::Error::UnknownName {
+        line: number,
+        name: column.to_owned(),
+    })?;
+
+    Ok((
+        set_name,
+        mps::Bound {
+            column,
+            kind,
+            value: value.map(str::parse::<decimal::Decimal>).transpose()?,
+        },
+    ))
 }
 
 pub(super) enum ResolvedSosCard<'a> {

@@ -66,7 +66,7 @@ pub(crate) enum RootResumePoint {
     /// Stopped after `BeforeLpGate` (or during `ParRoot`): skip `BeforeLpGate` and
     /// warm-start `ParRoot` from saved `lowered`, `root_basis`, and `root_lb`.
     ParRoot {
-        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+        before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
         lowered: Option<Arc<direct::LoweredModel>>,
         root_basis: Option<basis::BasisState>,
         root_lb: Option<number::Rational>,
@@ -75,7 +75,7 @@ pub(crate) enum RootResumePoint {
     /// Stopped during `RootCuts`: skip `BeforeLpGate`, `ParRoot`, and pre-cut check;
     /// warm-start `RootCuts` from saved LP and cut-loop controller state.
     RootCuts {
-        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+        before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
         lowered: Arc<direct::LoweredModel>,
         lp_primals: Option<Vec<f64>>,
         steering_primals: Option<Vec<f64>>,
@@ -87,7 +87,7 @@ pub(crate) enum RootResumePoint {
     },
     /// `RootCuts` completed; stopped entering or mid-way through Stage 4 heuristics.
     Stage4 {
-        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+        before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
         lowered: Arc<direct::LoweredModel>,
         final_root_node: Box<store::StoredNode>,
         final_primals: Option<Vec<f64>>,

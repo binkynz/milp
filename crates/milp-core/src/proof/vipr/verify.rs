@@ -146,9 +146,13 @@ pub(super) fn verify_unsplit(
         return Err(super::ViprError::UnknownStep(unsplit.right_assumption));
     };
 
-    if !matches!(left_assump.kind(), super::ProofStepKind::Assumption(_))
-        || !matches!(right_assump.kind(), super::ProofStepKind::Assumption(_))
-    {
+    if !matches!(
+        left_assump.kind(),
+        super::ProofStepKind::Assumption(super::AssumptionKind::Branch)
+    ) || !matches!(
+        right_assump.kind(),
+        super::ProofStepKind::Assumption(super::AssumptionKind::Branch)
+    ) {
         return Err(super::ViprError::InvalidSplit { step: step.id() });
     }
 
@@ -210,6 +214,60 @@ fn are_complementary_integer_splits(
         && le.rhs() + number::Rational::one() == *ge.rhs()
 }
 
+pub(super) fn verify_cutoff_assumption(
+    problem: &problem::Problem,
+    level: objective::LevelId,
+    constraint: &super::ProofConstraint,
+    expected_cutoff: &number::Rational,
+    step: super::ProofStepId,
+) -> Result<(), super::ViprError> {
+    let invalid = || super::ViprError::InvalidCutoff { step, level };
+    let lvl = problem.objectives().level(level).ok_or_else(invalid)?;
+    let obj = problem
+        .objectives()
+        .objective(lvl.objective())
+        .ok_or_else(invalid)?;
+    if constraint.sense() != super::ProofSense::LessEqual {
+        return Err(invalid());
+    }
+    if !matches_canonical_objective_terms(obj, constraint) {
+        return Err(invalid());
+    }
+    let cutoff_linear = expected_cutoff - number::Rational::from(lvl.offset());
+    if *constraint.rhs() < cutoff_linear {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(super) fn check_claim_under_cutoff(
+    claim: &super::ProofClaim,
+    cutoff_level: objective::LevelId,
+    expected_cutoff: &number::Rational,
+) -> Result<(), super::ViprError> {
+    match claim {
+        super::ProofClaim::Infeasible { .. } => Ok(()),
+        super::ProofClaim::DualBound { level, bound, .. } => {
+            if *level == cutoff_level && bound <= expected_cutoff {
+                Ok(())
+            } else {
+                Err(super::ViprError::ClaimNotEntailed)
+            }
+        }
+        super::ProofClaim::Optimality {
+            level, objective, ..
+        } => {
+            let rat_obj = number::Rational::new(objective.numerator(), objective.denominator())
+                .map_err(|_| super::ViprError::ClaimNotEntailed)?;
+            if *level == cutoff_level && &rat_obj <= expected_cutoff {
+                Ok(())
+            } else {
+                Err(super::ViprError::ClaimNotEntailed)
+            }
+        }
+    }
+}
+
 pub(super) fn verify_claim_entailment(
     problem: &problem::Problem,
     root: &super::ProofConstraint,
@@ -261,6 +319,22 @@ fn entails_level_lower_bound(
         return Err(super::ViprError::ClaimNotEntailed);
     }
 
+    if !matches_canonical_objective_terms(obj, root) {
+        return Err(super::ViprError::ClaimNotEntailed);
+    }
+
+    let min_linear = bound - number::Rational::from(lvl.offset());
+    if *root.rhs() >= min_linear {
+        Ok(())
+    } else {
+        Err(super::ViprError::ClaimNotEntailed)
+    }
+}
+
+fn matches_canonical_objective_terms(
+    obj: &objective::Objective,
+    constraint: &super::ProofConstraint,
+) -> bool {
     let raw_obj = obj.terms();
     let is_canonical = raw_obj.iter().all(|&(_, c)| c != 0)
         && raw_obj
@@ -269,9 +343,9 @@ fn entails_level_lower_bound(
                 (Some(&(a, _)), Some(&(b, _))) => a < b,
                 _ => false,
             });
-    let terms_match = if is_canonical {
-        root.terms().len() == raw_obj.len()
-            && root
+    if is_canonical {
+        constraint.terms().len() == raw_obj.len()
+            && constraint
                 .terms()
                 .iter()
                 .zip(raw_obj.iter())
@@ -284,21 +358,11 @@ fn entails_level_lower_bound(
             }
         }
         obj_terms.retain(|_, c| *c != 0);
-        root.terms().len() == obj_terms.len()
-            && root
+        constraint.terms().len() == obj_terms.len()
+            && constraint
                 .terms()
                 .iter()
                 .zip(obj_terms.iter())
                 .all(|((rc, rv), (oc, &ov))| rc == oc && *rv == number::Rational::from(ov))
-    };
-    if !terms_match {
-        return Err(super::ViprError::ClaimNotEntailed);
-    }
-
-    let min_linear = bound - number::Rational::from(lvl.offset());
-    if *root.rhs() >= min_linear {
-        Ok(())
-    } else {
-        Err(super::ViprError::ClaimNotEntailed)
     }
 }

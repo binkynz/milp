@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
-use crate::index::Key as _;
 use crate::model::{self, builder, column, row, term};
 use crate::session::{self, snapshot};
 use crate::sifting::working_set;
@@ -42,14 +42,10 @@ impl super::DualSub {
             };
             col_ids.push(cid);
 
-            let p_status = self
-                .parent_statuses
-                .get(var.slot())
-                .copied()
-                .unwrap_or(snapshot::Status::Lower);
+            let p_status = *self.parent_statuses.get(var.slot()).ok_or(missing)?;
             sub_statuses.push(p_status);
 
-            let cost = self.obj_int.get(var.slot()).copied().unwrap_or(0);
+            let cost = *self.obj_int.get(var.slot()).ok_or(missing)?;
             if cost != 0 {
                 let Ok(coeff) = term::Coefficient::new(cost) else {
                     return Ok(None);
@@ -74,7 +70,7 @@ impl super::DualSub {
         for (r_idx, entries) in row_entries.into_iter().enumerate() {
             let row_slot = slot::Row::from_slot(u32::try_from(r_idx).map_err(|_| missing)?);
             let range = *model.ranges().get(row_slot).ok_or(missing)?;
-            let fixed_act = self.fixed_activity.get(r_idx).copied().unwrap_or(0);
+            let fixed_act = *self.fixed_activity.get(r_idx).ok_or(missing)?;
             let Some(shifted_range) = shift_range(range, fixed_act) else {
                 return Ok(None);
             };
@@ -84,11 +80,10 @@ impl super::DualSub {
             if builder.row(terms, shifted_range).is_err() {
                 return Ok(None);
             }
-            let log_status = self
+            let log_status = *self
                 .parent_statuses
                 .get(parent_cols.saturating_add(r_idx))
-                .copied()
-                .unwrap_or(snapshot::Status::Basic);
+                .ok_or(missing)?;
             sub_statuses.push(log_status);
         }
 
@@ -154,8 +149,8 @@ impl super::DualSub {
         for (r, dst) in parent_y.iter_mut().enumerate() {
             let row = slot::Row::from_slot(u32::try_from(r).map_err(|_| missing)?);
             let y_sub_r = *sub_y.get(r).ok_or(missing)?;
-            let sub_row_exp = sub_scaling.exponent(row).unwrap_or(0);
-            let par_row_exp = parent_scaling.exponent(row).unwrap_or(0);
+            let sub_row_exp = sub_scaling.exponent(row).ok_or(missing)?;
+            let par_row_exp = parent_scaling.exponent(row).ok_or(missing)?;
             let exp_diff = (sub_cost_exp - sub_row_exp) - (par_cost_exp - par_row_exp);
             *dst = y_sub_r * scale::Scaling::power(exp_diff);
         }

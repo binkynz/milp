@@ -443,7 +443,7 @@ mod primal_continuity {
         sess.renew(mark, &snap).unwrap();
         let rebuilt = sess.rebuild(&[], session::snapshot::Weights::Drop).unwrap();
         let (mut rebuilt_sess, _) = rebuilt.into_parts();
-        rebuilt_sess.set_method(policy::Method::Primal);
+        rebuilt_sess.set_method(policy::Method::Primal).unwrap();
         let opt_rebuilt = match rebuilt_sess.solve(super::request(None)).unwrap() {
             solve::Outcome::Optimal(v) => v.safe().unwrap().unwrap().value().approximate(),
             other => panic!("primal rebuilt solve failed: {other:?}"),
@@ -681,14 +681,23 @@ mod sifting_continuity {
                     let (s_app, pd) = match s_sess.solve(super::request(None)).unwrap() {
                         solve::Outcome::Optimal(v) => {
                             let app = v.safe().unwrap().unwrap().value().approximate();
-                            let pd = v.primal_dual().unwrap().unwrap();
+                            let pd = v.primal_dual().unwrap();
+                            if pd.is_none() {
+                                assert!(
+                                    v.safe_correction().unwrap().is_some()
+                                        || v.safe_wide_correction().unwrap().is_some(),
+                                    "missing primal_dual without correction/wide witness ({rows}x{cols}, mix={unbounded_mix}, {strategy:?})"
+                                );
+                            }
                             (app, pd)
                         }
                         other => panic!(
                             "sifting ({rows}x{cols}, mix={unbounded_mix}, {strategy:?}) failed: {other:?}"
                         ),
                     };
-                    assert!(s_sess.verify_primal_dual(&pd).unwrap());
+                    if let Some(ref pd) = pd {
+                        assert!(s_sess.verify_primal_dual(pd).unwrap());
+                    }
                     assert!(s_sess.last_solve_baseline_scale() >= 1.0);
                     let ref_app = ref_val.approximate();
                     assert!(
@@ -765,7 +774,7 @@ mod sifting_continuity {
                 .with_bound(solve::Bound::Asked);
             let mut single = session::Session::new(Arc::clone(&model), sifting_policy(strategy));
             let single_val = match single.solve(single_req).unwrap() {
-                solve::Outcome::Optimal(v) => v.objective(),
+                solve::Outcome::Optimal(v) => v.objective().unwrap(),
                 other => panic!("single-shot sifting failed ({strategy:?}): {other:?}"),
             };
             let single_counters = single.counters();
@@ -785,7 +794,7 @@ mod sifting_continuity {
                 )
                 .with_bound(solve::Bound::Asked);
                 match chunked.solve(req).unwrap() {
-                    solve::Outcome::Optimal(v) => break v.objective(),
+                    solve::Outcome::Optimal(v) => break v.objective().unwrap(),
                     solve::Outcome::Unsolved(u) if u.cause == solve::Cause::Budget => continue,
                     other => panic!("1-tick chunk sifting exited unexpectedly: {other:?}"),
                 }
@@ -1068,7 +1077,7 @@ mod sifting_continuity {
         ));
         assert!(sess.iterate().unwrap().basis_weights().is_none());
 
-        sess.set_method(policy::Method::Auto);
+        sess.set_method(policy::Method::Auto).unwrap();
         if let Some(&c0) = cols.first() {
             let _ = sess.tighten(c0, bound::Side::Upper, 3).unwrap();
         }
@@ -1213,7 +1222,7 @@ mod adversarial_edge_cases {
             let solve::Outcome::Optimal(view) = fs.solve(super::request(None)).unwrap() else {
                 panic!("{method:?}: expected Optimal on zero-objective feasible LP");
             };
-            assert_eq!(view.objective(), 0.0);
+            assert_eq!(view.objective().unwrap(), 0.0);
             let safe = view.safe().unwrap().unwrap();
             assert_eq!(safe.value().approximate(), 0.0);
 
@@ -1373,7 +1382,7 @@ mod adversarial_edge_cases {
             };
             let rays: Vec<_> = view
                 .ray_candidates()
-                .filter_map(|(col, _)| view.ray(col))
+                .filter_map(|(col, _)| view.ray(col).unwrap())
                 .collect();
             assert!(
                 !rays.is_empty(),

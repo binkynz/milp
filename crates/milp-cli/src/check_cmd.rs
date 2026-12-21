@@ -190,6 +190,12 @@ fn verify_vipr_matches_mps(file: &mps::Mps, proof: &str) -> Option<String> {
         ));
     }
 
+    if !file.indicators().is_empty() {
+        return Some(
+            "MPS INDICATORS section is not supported for static VIPR verification".to_owned(),
+        );
+    }
+
     let expected_cols = file.columns().len();
     if header.variables.len() != expected_cols {
         return Some(format!(
@@ -299,6 +305,23 @@ fn verify_vipr_matches_mps(file: &mps::Mps, proof: &str) -> Option<String> {
     }
 
     let mut mps_counts: BTreeMap<CanonicalCon, usize> = BTreeMap::new();
+    let is_binary: Vec<bool> = boxes
+        .iter()
+        .enumerate()
+        .map(|(col_idx, (lo_opt, hi_opt))| {
+            if !expected_ints.contains(&col_idx) {
+                return false;
+            }
+            let (Some(lo), Some(hi)) = (lo_opt, hi_opt) else {
+                return false;
+            };
+            let lo_r = number::Rational::from_decimal(lo);
+            let hi_r = number::Rational::from_decimal(hi);
+            let zero = number::Rational::zero();
+            let one = number::Rational::from(1_i64);
+            lo_r.is_integer() && hi_r.is_integer() && lo_r >= zero && hi_r <= one && lo_r <= hi_r
+        })
+        .collect();
     for (col_idx, (lo_opt, hi_opt)) in boxes.into_iter().enumerate() {
         let mut unit = BTreeMap::new();
         unit.insert(col_idx, number::Rational::from(1_i64));
@@ -353,6 +376,36 @@ fn verify_vipr_matches_mps(file: &mps::Mps, proof: &str) -> Option<String> {
         }
     }
 
+    for sos in file.sos() {
+        if sos.kind != mps::SosKind::S1 {
+            return Some(format!(
+                "MPS SOS2 set '{}' is not supported for static VIPR verification",
+                sos.name
+            ));
+        }
+        let mut terms: BTreeMap<usize, number::Rational> = BTreeMap::new();
+        for entry in &sos.entries {
+            if is_binary.get(entry.column).copied() != Some(true) {
+                return Some(format!(
+                    "MPS SOS1 set '{}' references non-binary or out-of-range column {}; unsupported for static VIPR verification",
+                    sos.name, entry.column
+                ));
+            }
+            if terms
+                .insert(entry.column, number::Rational::from(1_i64))
+                .is_some()
+            {
+                return Some(format!(
+                    "MPS SOS1 set '{}' contains duplicate column {}; unsupported for static VIPR verification",
+                    sos.name, entry.column
+                ));
+            }
+        }
+        *mps_counts
+            .entry((-1, number::Rational::from(1_i64), terms))
+            .or_insert(0) += 1;
+    }
+
     if vipr_counts != mps_counts {
         return Some(
             "VIPR CON constraints and variable bounds do not match the MPS formulation".to_owned(),
@@ -402,5 +455,169 @@ ENDATA
         let bad_vipr = "VER 1.0\nVAR 2 x0 x1\nINT 0\nOBJ min\n1 0 1\nCON 0 0\n";
         let err = check_cmd::verify_vipr_matches_mps(&parsed, bad_vipr);
         assert!(err.is_some());
+    }
+
+    #[test]
+    fn verify_vipr_matches_mps_rejects_indicators_and_checks_sos() {
+        let ind_mps = "\
+NAME          IND_TEST
+ROWS
+ N  OBJ
+ G  R_IND
+COLUMNS
+    Z         OBJ       1
+    X         R_IND     1
+RHS
+    RHS1      R_IND     2
+BOUNDS
+ BV BND       Z
+ UP BND       X         4
+INDICATORS
+ IF R_IND     Z         1
+ENDATA
+";
+        let ind_parsed = mps::Mps::parse(ind_mps).expect("parses indicators");
+        let unconditional_vipr = "\
+VER 1.0
+VAR 2
+Z
+X
+INT 1
+0
+OBJ min
+1 0 1
+CON 4 0
+B_Z_LO G 0 1 0 1
+B_Z_HI L 1 1 0 1
+B_X_LO G 0 1 1 1
+B_X_HI L 4 1 1 1
+R_IND G 2 1 1 1
+RTP ineq
+SOL 0
+DER 0
+";
+        let err = check_cmd::verify_vipr_matches_mps(&ind_parsed, unconditional_vipr);
+        assert!(
+            err.is_some_and(|msg| msg.contains("INDICATORS")),
+            "expected INDICATORS rejection"
+        );
+
+        let sos1_mps = "\
+NAME          SOS1_TEST
+OBJSENSE
+ MAX
+ROWS
+ N  OBJ
+COLUMNS
+    X         OBJ       1
+    Y         OBJ       1
+BOUNDS
+ BV BND       X
+ BV BND       Y
+SOS
+ S1 S_ONE
+    X         1
+    Y         2
+ENDATA
+";
+        let sos1_parsed = mps::Mps::parse(sos1_mps).expect("parses sos1");
+        let sos_dropped_vipr = "\
+VER 1.0
+VAR 2
+X
+Y
+INT 2
+0 1
+OBJ max
+2 0 1 1 1
+CON 4 0
+B_X_LO G 0 1 0 1
+B_X_HI L 1 1 0 1
+B_Y_LO G 0 1 1 1
+B_Y_HI L 1 1 1 1
+RTP range 2 2
+SOL 0
+DER 0
+";
+        assert!(
+            check_cmd::verify_vipr_matches_mps(&sos1_parsed, sos_dropped_vipr).is_some(),
+            "SOS-dropped VIPR must be rejected"
+        );
+
+        let sos_card_vipr = "\
+VER 1.0
+VAR 2
+X
+Y
+INT 2
+0 1
+OBJ max
+2 0 1 1 1
+CON 5 0
+B_X_LO G 0 1 0 1
+B_X_HI L 1 1 0 1
+B_Y_LO G 0 1 1 1
+B_Y_HI L 1 1 1 1
+S_ONE L 1 2 0 1 1 1
+RTP range 1 1
+SOL 0
+DER 0
+";
+        assert_eq!(
+            check_cmd::verify_vipr_matches_mps(&sos1_parsed, sos_card_vipr),
+            None,
+            "matching binary SOS1 cardinality VIPR must be accepted"
+        );
+
+        let sos2_mps = sos1_mps.replace(" S1 S_ONE", " S2 S_TWO");
+        let sos2_parsed = mps::Mps::parse(&sos2_mps).expect("parses sos2");
+        let sos2_err = check_cmd::verify_vipr_matches_mps(&sos2_parsed, sos_card_vipr);
+        assert!(
+            sos2_err.is_some_and(|msg| msg.contains("SOS2")),
+            "expected SOS2 rejection"
+        );
+
+        let nonbin_sos1_mps = "\
+NAME          SOS1_CONT
+ROWS
+ N  OBJ
+COLUMNS
+    X         OBJ       1
+    Y         OBJ       1
+BOUNDS
+ UP BND       X         2
+ UP BND       Y         2
+SOS
+ S1 S_ONE
+    X         1
+    Y         2
+ENDATA
+";
+        let nonbin_parsed = mps::Mps::parse(nonbin_sos1_mps).expect("parses non-binary sos1");
+        let nonbin_vipr = "\
+VER 1.0
+VAR 2
+X
+Y
+INT 0
+OBJ min
+2 0 1 1 1
+CON 5 0
+B_X_LO G 0 1 0 1
+B_X_HI L 2 1 0 1
+B_Y_LO G 0 1 1 1
+B_Y_HI L 2 1 1 1
+S_ONE L 1 2 0 1 1 1
+RTP ineq
+SOL 0
+DER 0
+";
+        let nonbin_err = check_cmd::verify_vipr_matches_mps(&nonbin_parsed, nonbin_vipr);
+        assert!(
+            nonbin_err
+                .as_deref()
+                .is_some_and(|msg| msg.contains("non-binary")),
+            "expected non-binary SOS1 rejection, got {nonbin_err:?}"
+        );
     }
 }

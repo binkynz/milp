@@ -23,15 +23,8 @@ pub(super) fn run_root_restart(
     tree: &mut super::ResumableTreeState,
     resume: Option<restart::root_restart::SuspendedRestartRoot>,
     env: &tree_loop::TreeResumeEnv<'_>,
-    accounting: (
-        &mut clock::GlobalClock,
-        &mut metrics::Metrics,
-        &mut heur::scheduler::HeurScheduler,
-        &mut heur::scheduler::SchedulerDelta,
-    ),
-    observer: &mut dyn search::SearchObserver,
+    accounting: super::SearchAccounting<'_>,
 ) -> Result<slice_policy::RestartStep, search::SearchError> {
-    let (global_clock, global_metrics, heur_scheduler, heur_delta) = accounting;
     let cut_schedule = if env.mode == super::SolvePhaseMode::TreeQuantum {
         root::RootCutSchedule::RunInStage3Resumable
     } else {
@@ -39,13 +32,6 @@ pub(super) fn run_root_restart(
     };
     let fresh = resume.is_none();
     let formulation = slice_policy::Formulation::of(&tree.ctx_arc, &tree.root.initial_postsolve);
-    let hooks = restart::root_restart::RootRestartHooks {
-        global_clock: &mut *global_clock,
-        global_metrics: &mut *global_metrics,
-        heur_scheduler,
-        heur_delta,
-        observer: &mut *observer,
-    };
     let outcome = match resume {
         None => restart::root_restart::apply_root_restart(
             &mut tree.coord,
@@ -53,7 +39,13 @@ pub(super) fn run_root_restart(
             &mut tree.barrier_runner,
             env.mip_policy,
             env.cancel,
-            hooks,
+            super::SearchAccounting {
+                global_clock: accounting.global_clock,
+                global_metrics: accounting.global_metrics,
+                heur_scheduler: accounting.heur_scheduler,
+                heur_delta: accounting.heur_delta,
+                observer: accounting.observer,
+            },
             cut_schedule,
         )?,
         Some(pending) => restart::root_restart::run_restarted_root(
@@ -62,13 +54,22 @@ pub(super) fn run_root_restart(
             &mut tree.barrier_runner,
             env.mip_policy,
             env.cancel,
-            hooks,
+            super::SearchAccounting {
+                global_clock: accounting.global_clock,
+                global_metrics: accounting.global_metrics,
+                heur_scheduler: accounting.heur_scheduler,
+                heur_delta: accounting.heur_delta,
+                observer: accounting.observer,
+            },
             restart::RestartRootResume::Suspended {
                 pending,
                 cut_schedule,
             },
         )?,
     };
+    let global_clock = &mut *accounting.global_clock;
+    let global_metrics = &mut *accounting.global_metrics;
+    let observer = &mut *accounting.observer;
     search::report_dual_bound(
         observer,
         env.active_level,
@@ -387,7 +388,11 @@ pub(super) fn finalize_root_stop_result(
     } else {
         crate::ViprStatus::NotRequested
     };
-    let keep_reduced = slice_policy::retain_tables(payload.carryover.table_retention, &ctx_arc);
+    let keep_reduced = slice_policy::retain_tables(
+        payload.carryover.table_retention,
+        &ctx_arc,
+        &payload.carryover.carried_orig_fixings,
+    );
     let surviving = records::select_surviving_tables(
         keep_reduced,
         clone_state,

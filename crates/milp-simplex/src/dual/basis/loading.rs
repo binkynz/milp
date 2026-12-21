@@ -1,11 +1,11 @@
 //! Initial, loaded, and cut basis weight synchronization for [`super::DualBasis`].
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use crate::basis::{self, inverse};
 use crate::dual::{devex_weight as pricing_weight, pricing};
 use crate::factor::{self, policy as factor_policy, route};
-use crate::index::Key as _;
 use crate::policy;
 use crate::session::{self, rowset, snapshot};
 use crate::{counter, scale, slot, state};

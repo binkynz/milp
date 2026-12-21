@@ -178,6 +178,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         let Some(rounding) = exact::MirRounding::new(k_upper, divisor) else {
             continue;
         };
+        let rem_comp = rounding.rem_comp();
         let Some(mut rhs) = rounding.rhs() else {
             continue;
         };
@@ -227,7 +228,12 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                         exact::Shift::Upper(hi) => (domain::Side::Upper, hi),
                     };
                     if !separate::column_bound_is_global(ctx.env.model.problem, col, side, val) {
-                        col_premises.push((shift.premise(col), scaled.abs()));
+                        let Some(cw) = scaled.checked_abs().and_then(|a| a.checked_mul(rem_comp))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        col_premises.push((shift.premise(col), cw));
                     }
                 }
                 continue;
@@ -334,7 +340,10 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                     break;
                 }
                 for &(cp, w) in &vs.col_premises {
-                    let Some(cw) = vub_weight.checked_mul(w) else {
+                    let Some(cw) = vub_weight
+                        .checked_mul(w)
+                        .and_then(|v| v.checked_mul(rem_comp))
+                    else {
                         ok = false;
                         break;
                     };
@@ -371,7 +380,6 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         if !ok {
             continue;
         }
-        let rem_comp = rounding.rem_comp();
         if rem_comp > 1 {
             let mut scaled_ok = true;
             for (_, w) in &mut local_row_premises {
@@ -636,5 +644,110 @@ mod tests {
                 &wrong_div,
             ));
         }
+    }
+
+    #[test]
+    fn rounded_to_zero_col_premise_scales_by_rem_comp_and_cancels() {
+        use milp_core::space::{node as space_node, validity};
+
+        // 3*x0 + 1*x1 <= 5, x0 in [0, 10] int, x1 in [0, 10] int globally, locally x1 >= 1.
+        // Shifting x1 = 1 + s1 gives 3*x0 + s1 <= 4.
+        // With divisor = 3, k = 1: q0 = 1, r0 = 1, rem_comp = 2.
+        // x0: s=3 -> rounded = 2. s1: s=1 -> rounded = 0 (non-global lower bound x1 >= 1).
+        // With rem_comp scaling on col_premises: rows=[(r0, 2)], cols=[(x1>=1, 2), (x0>=0, 2)],
+        // terms=[(x0, 2)], rhs=2 -> unscale_rem_comp divides all four by 2 to x0 <= 1!
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 3), (x1, 1)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let mut col_sides = exact::read_col_bound_sides(&prob);
+        if let Some(slot) = col_sides.get_mut(x1.slot()) {
+            *slot = exact::BoundSides::new(
+                domain::Bounds::new(1, 10).expect("x1 bounds"),
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            );
+        }
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [1.3_f64, 1.0_f64];
+        let root_id = space_node::NodeId::new(0, 0);
+        let child_id = space_node::NodeId::new(0, 1);
+        let local_val = validity::Validity::below(child_id);
+        let root_lin = space_node::Lineage::root(root_id);
+        let lineage = space_node::Lineage::below(&root_lin, child_id);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(local_val, objective::LevelId::new(0))
+                .with_lineage(Some(&lineage)),
+        );
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let row_statuses = [Some(basis::BasisStatus::Upper)];
+        let active_cuts = BTreeMap::new();
+        let ctx = gomory_tableau::GomoryContext {
+            env: &env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 0.01,
+                min_eff: 0.0,
+                max_support: 10,
+                max_range: 100,
+            },
+        };
+        let cand = gomory::CandidateRow {
+            position_slot: 0,
+            var: gomory_tableau::TableauVar::Column(x0),
+            score: 0.3,
+        };
+        let mut work = 0_u64;
+        let cut = super::derive_gmi_cut_from_multipliers(
+            &ctx,
+            cand,
+            vec![(gomory_tableau::TableauRowOrigin::Problem(r0), 1)],
+            &col_sides,
+            &mut work,
+        )
+        .expect("GMI cut must be derived");
+        // unscale_rem_comp must have cancelled rem_comp = 2 cleanly.
+        assert_eq!(cut.terms(), &[(x0, 1)]);
+        assert_eq!(cut.upper(), 1);
+        let cut_proof::ProofEvidence::Combined(comb) = &cut.proof().evidence else {
+            panic!("expected combined proof");
+        };
+        assert_eq!(
+            comb.rows,
+            vec![(
+                cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 5),
+                1
+            )]
+        );
+        assert!(
+            comb.columns
+                .contains(&(cut_proof::ColumnPremise::new(x1, domain::Side::Lower, 1), 1))
+        );
     }
 }

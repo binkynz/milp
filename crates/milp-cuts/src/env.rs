@@ -519,12 +519,15 @@ pub(crate) fn lookup_remainder_sub(
             let Some(val) = join_validity(vub.validity, row_val, env.scope.lineage) else {
                 continue;
             };
+            let Some(vub_mag) = vub.factor.checked_abs() else {
+                continue;
+            };
             let mut col_premises = Vec::new();
             push_local_binary_premises(
                 env.model.problem,
                 vub.binary,
                 vub.factor < 0,
-                vub.factor.abs(),
+                vub_mag,
                 &mut col_premises,
             );
             return Some(exact::RemainderSub {
@@ -551,12 +554,15 @@ pub(crate) fn lookup_remainder_sub(
             let Some(val) = join_validity(vlb.validity, row_val, env.scope.lineage) else {
                 continue;
             };
+            let Some(vlb_mag) = vlb.factor.checked_abs() else {
+                continue;
+            };
             let mut col_premises = Vec::new();
             push_local_binary_premises(
                 env.model.problem,
                 vlb.binary,
                 vlb.factor < 0,
-                vlb.factor.abs(),
+                vlb_mag,
                 &mut col_premises,
             );
             return Some(exact::RemainderSub {
@@ -591,11 +597,12 @@ pub(crate) fn lookup_remainder_sub(
             (domain::Side::Upper, 1) => {
                 // `col + a_bin * bin <= upper` => `col <= (-a_bin) * bin + upper`.
                 let factor = a_bin.checked_neg()?;
+                let mag = factor.checked_abs()?;
                 push_local_binary_premises(
                     env.model.problem,
                     bin,
                     factor < 0,
-                    factor.abs(),
+                    mag,
                     &mut col_premises,
                 );
                 return Some(exact::RemainderSub {
@@ -611,11 +618,12 @@ pub(crate) fn lookup_remainder_sub(
             (domain::Side::Lower, -1) => {
                 // `-col + a_bin * bin <= upper` => `col >= a_bin * bin - upper`.
                 let offset = base.derivation.upper().checked_neg()?;
+                let mag = a_bin.checked_abs()?;
                 push_local_binary_premises(
                     env.model.problem,
                     bin,
                     a_bin < 0,
-                    a_bin.abs(),
+                    mag,
                     &mut col_premises,
                 );
                 return Some(exact::RemainderSub {

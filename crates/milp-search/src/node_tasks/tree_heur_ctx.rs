@@ -162,6 +162,7 @@ pub(super) fn evaluate_tree_candidates(
             lp_policy: &view.mip_policy.lp_bridge,
             incumbent_bound: view.bounds.incumbent_bound.as_ref(),
             incumbent_rank: view.bounds.incumbent_rank.as_ref(),
+            incumbent_exact_rank: None,
             held_limits: view.bounds.held_limits.as_slice(),
             cutoff_rule: super::cutoff_rule_for_ctx(&view.ctx),
             source: space::lazy::Source::Heuristic,

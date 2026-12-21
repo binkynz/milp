@@ -63,6 +63,7 @@ pub(crate) fn translate_event(
     event: &mip_search::SearchEvent,
     rescale: Option<&scale::Rescale>,
     senses: &[model::Sense],
+    level_to_objective: &[usize],
 ) -> Option<outcome::ProgressEvent> {
     match event {
         mip_search::SearchEvent::StageEntered { stage, level } => {
@@ -80,7 +81,7 @@ pub(crate) fn translate_event(
             let slot = level.slot();
             Some(outcome::ProgressEvent::IncumbentAccepted {
                 level: model::LevelId::from_slot(level.get()),
-                objective: unscale_objective(objective, slot, senses, rescale),
+                objective: unscale_objective(objective, slot, senses, rescale, level_to_objective),
                 work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
             })
         }
@@ -90,7 +91,7 @@ pub(crate) fn translate_event(
             cumulative_sub_ticks,
         } => Some(outcome::ProgressEvent::DualBoundImproved {
             level: model::LevelId::from_slot(level.get()),
-            dual_bound: unscale_objective(bound, level.slot(), senses, rescale),
+            dual_bound: unscale_objective(bound, level.slot(), senses, rescale, level_to_objective),
             work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
         }),
         mip_search::SearchEvent::EpochCommitted {
@@ -106,7 +107,7 @@ pub(crate) fn translate_event(
             nodes_explored: *nodes_explored,
             dual_bound: best_dual_bound
                 .as_ref()
-                .map(|b| unscale_objective(b, level.slot(), senses, rescale)),
+                .map(|b| unscale_objective(b, level.slot(), senses, rescale, level_to_objective)),
             work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
             tree_progress_ppm: tree_progress.ppm(),
             tree_remaining_work_units: tree_progress
@@ -115,7 +116,7 @@ pub(crate) fn translate_event(
         }),
         mip_search::SearchEvent::LexLevelSettled { outcome: lvl } => {
             Some(outcome::ProgressEvent::LevelSettled {
-                outcome: translate_level_outcome(lvl, senses, rescale),
+                outcome: translate_level_outcome(lvl, senses, rescale, level_to_objective),
             })
         }
         _ => None,
@@ -131,13 +132,18 @@ pub(crate) fn translate_outcome(
     let prob = built.core_problem();
     let rescale = prob.rescale();
     let senses = built.senses();
+    let level_to_objective: Vec<usize> = prob
+        .objectives()
+        .levels()
+        .map(|(_, lvl)| lvl.objective().slot())
+        .collect();
     let num_vars = built.num_vars();
 
     let stats = translate_stats(raw_outcome);
     let levels: Vec<outcome::LevelOutcome> = raw_outcome
         .levels
         .iter()
-        .map(|lvl| translate_level_outcome(lvl, senses, rescale))
+        .map(|lvl| translate_level_outcome(lvl, senses, rescale, &level_to_objective))
         .collect();
     let certificate = build_certificate(raw_outcome, built.num_levels(), cert_cap_bytes);
 
@@ -152,7 +158,7 @@ pub(crate) fn translate_outcome(
         inc.rank_objectives
             .iter()
             .enumerate()
-            .map(|(idx, val)| unscale_objective(val, idx, senses, rescale))
+            .map(|(idx, val)| unscale_objective(val, idx, senses, rescale, &level_to_objective))
             .collect::<Vec<_>>()
     });
 
@@ -286,6 +292,7 @@ fn translate_level_outcome(
     raw: &mip_search::LevelOutcome,
     senses: &[model::Sense],
     rescale: Option<&scale::Rescale>,
+    level_to_objective: &[usize],
 ) -> outcome::LevelOutcome {
     let slot = raw.level.slot();
     let status = match raw.status {
@@ -300,16 +307,16 @@ fn translate_level_outcome(
     let objective = raw
         .best_incumbent
         .as_ref()
-        .map(|val| unscale_objective(val, slot, senses, rescale));
+        .map(|val| unscale_objective(val, slot, senses, rescale, level_to_objective));
     let dual_bound = raw
         .best_dual_bound
         .as_ref()
-        .map(|val| unscale_objective(val, slot, senses, rescale));
+        .map(|val| unscale_objective(val, slot, senses, rescale, level_to_objective));
     let hold = match &raw.hold_state {
         mip_search::HoldState::None => outcome::LevelHold::None,
-        mip_search::HoldState::Enforced { bound, .. } => {
-            outcome::LevelHold::Enforced(unscale_objective(bound, slot, senses, rescale))
-        }
+        mip_search::HoldState::Enforced { bound, .. } => outcome::LevelHold::Enforced(
+            unscale_objective(bound, slot, senses, rescale, level_to_objective),
+        ),
         mip_search::HoldState::DroppedUnsettled { .. } | _ => outcome::LevelHold::DroppedUnsettled,
     };
 
@@ -338,9 +345,11 @@ fn unscale_objective(
     level_index: usize,
     senses: &[model::Sense],
     rescale: Option<&scale::Rescale>,
+    level_to_objective: &[usize],
 ) -> exact::Rational {
     if let Some(rs) = rescale
-        && let Ok(unscaled) = rs.unscale_objective(level_index, val)
+        && let Some(&obj_index) = level_to_objective.get(level_index)
+        && let Ok(unscaled) = rs.unscale_objective(obj_index, val)
     {
         return exact::Rational::from_number(unscaled);
     }
@@ -683,6 +692,78 @@ mod tests {
         assert_eq!(
             cert.level_status(crate::model::LevelId::from_slot(2)),
             crate::certificate::LevelCertification::Certified
+        );
+    }
+}
+
+#[cfg(test)]
+mod objective_rescale_tests {
+    use milp_core::problem::objective;
+    use milp_core::{raw, scale};
+    use milp_exact::number;
+    use milp_search as mip_search;
+
+    use crate::{exact, model, outcome};
+
+    #[test]
+    fn unscales_events_and_level_outcomes_by_objective_id_slot() {
+        // Unused ObjectiveId(0): Minimize, sigma = 2, const = 10.
+        // Active level 0 -> ObjectiveId(1): Maximize, sigma = 5, const = 100.
+        let rescale = scale::Rescale::new(
+            vec![number::Rational::one()],
+            vec![
+                scale::ObjectiveRescale::new(
+                    raw::RawSense::Minimize,
+                    number::Rational::from(2),
+                    number::Rational::from(10),
+                ),
+                scale::ObjectiveRescale::new(
+                    raw::RawSense::Maximize,
+                    number::Rational::from(5),
+                    number::Rational::from(100),
+                ),
+            ],
+        );
+        let senses = [model::Sense::Maximize, model::Sense::Minimize];
+        let level_to_objective = [1_usize, 0_usize];
+        let expected_o1 = exact::Rational::from_number(number::Rational::from(102));
+        let expected_o0 = exact::Rational::from_number(number::Rational::from(15));
+
+        let ev = mip_search::SearchEvent::DualBoundImproved {
+            level: objective::LevelId::new(0),
+            bound: number::Rational::from(-10),
+            cumulative_sub_ticks: 0,
+        };
+        let translated =
+            super::translate_event(&ev, Some(&rescale), &senses, &level_to_objective).unwrap();
+        assert!(matches!(
+            translated,
+            outcome::ProgressEvent::DualBoundImproved { dual_bound, .. } if dual_bound == expected_o1
+        ));
+
+        let ev_second = mip_search::SearchEvent::DualBoundImproved {
+            level: objective::LevelId::new(1),
+            bound: number::Rational::from(10),
+            cumulative_sub_ticks: 0,
+        };
+        let translated_second =
+            super::translate_event(&ev_second, Some(&rescale), &senses, &level_to_objective)
+                .unwrap();
+        assert!(matches!(
+            translated_second,
+            outcome::ProgressEvent::DualBoundImproved { dual_bound, .. } if dual_bound == expected_o0
+        ));
+
+        // Direct check with unused ObjectiveId(0) (only level 0 -> ObjectiveId(1)).
+        assert_eq!(
+            super::unscale_objective(
+                &number::Rational::from(-10),
+                0,
+                &[model::Sense::Maximize],
+                Some(&rescale),
+                &[1_usize],
+            ),
+            expected_o1
         );
     }
 }

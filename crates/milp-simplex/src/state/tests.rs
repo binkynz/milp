@@ -1,6 +1,7 @@
 //! Unit tests for simplex state consistency and pricing updates.
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{
     self, {builder, fixture},
 };
@@ -15,6 +16,10 @@ impl state::State {
         value: f64,
     ) -> Result<(), session::InvariantError> {
         self.price.set_dual(row, value)
+    }
+
+    pub(crate) fn drop_primal_for_fault_test(&mut self) {
+        self.primal = primal::Primal::new(0);
     }
 }
 
@@ -793,4 +798,30 @@ fn load_all_plain_working_matches_general_mask_path_bit_for_bit() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn nonbasic_structurals_stay_exact_across_slack_crash_and_restored() {
+    let slack = partition::Partition::slack(5, 2);
+    assert_eq!(
+        slack.nonbasic_structurals_slice(),
+        &[var(0), var(1), var(2), var(3), var(4)]
+    );
+
+    let crash = partition::Partition::crash(5, 2, &[Some(var(3)), Some(var(1))]);
+    assert_eq!(
+        crash.nonbasic_structurals_slice(),
+        &[var(0), var(2), var(4)]
+    );
+
+    let packed = session::snapshot::Packed::new(
+        crash
+            .statuses()
+            .map(|(_, status)| session::snapshot::Status::from(status)),
+    );
+    let restored = partition::Partition::restored(&packed, 7, 2).unwrap();
+    assert_eq!(
+        restored.nonbasic_structurals_slice(),
+        &[var(0), var(2), var(4)]
+    );
 }

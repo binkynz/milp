@@ -6,12 +6,12 @@
 
 use std::cmp::Ordering;
 
+use milp_core::index::Key as _;
 use milp_exact::value;
 
 use super::verification;
 use crate::cert as certificate;
 use crate::counter::diagnostics as counter_diag;
-use crate::index::Key as _;
 use crate::state::partition;
 use crate::{scale, session, slot, state};
 
@@ -402,12 +402,12 @@ impl Finding {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index::Key as _;
     use milp_exact::{value, wide};
 
     use super as verification;
     use super::super::verification as outer_verification;
     use crate::counter::diagnostics as counter_diag;
-    use crate::index::Key as _;
     use crate::model::{
         row, {builder, column, fixture},
     };

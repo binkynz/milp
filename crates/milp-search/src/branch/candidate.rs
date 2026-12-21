@@ -76,6 +76,9 @@ pub struct EvalRequest<'a> {
     pub incumbent_bound: Option<&'a number::Rational>,
     /// Active full rank (including tie coordinates) when already established.
     pub incumbent_rank: Option<&'a space::Rank>,
+    /// Active exact rational rank (levels + tie coordinates) when available; takes precedence
+    /// over `incumbent_rank` to avoid bounded projection loss and overflow.
+    pub incumbent_exact_rank: Option<&'a state::ExactRank>,
     /// Held exact upper limits `(level_slot, limit)` enforced by finished earlier levels.
     pub held_limits: &'a [number::Rational],
     /// Objective acceptance discipline.
@@ -282,9 +285,16 @@ impl CandidateEvaluator {
 
         let cand_tie = build_exact_tie_sums(orig_prob, &orig_rationals);
         let cand_rank = build_original_rank(&orig_levels, &cand_tie);
+        let cand_exact_rank = state::ExactRank::new(orig_levels, cand_tie);
 
-        let dominated = if let Some(inc_rank) = req.incumbent_rank {
-            let ord = compare_exact_rank(&orig_levels, &cand_tie, inc_rank);
+        let dominated = if let Some(inc_exact) = req.incumbent_exact_rank {
+            let ord = cand_exact_rank.cmp_rank(inc_exact);
+            match req.cutoff_rule {
+                CutoffRule::AtMost => ord == std::cmp::Ordering::Greater,
+                CutoffRule::StrictlyLess => ord != std::cmp::Ordering::Less,
+            }
+        } else if let Some(inc_rank) = req.incumbent_rank {
+            let ord = compare_exact_rank(&cand_exact_rank, inc_rank);
             match req.cutoff_rule {
                 CutoffRule::AtMost => ord == std::cmp::Ordering::Greater,
                 CutoffRule::StrictlyLess => ord != std::cmp::Ordering::Less,
@@ -332,6 +342,7 @@ impl CandidateEvaluator {
             original_rational_values: orig_rationals,
             active_value: active_red_val,
             rank: cand_rank,
+            exact_rank: cand_exact_rank,
             source: req.source,
         };
 
@@ -422,7 +433,7 @@ fn rationals_to_point(
 fn build_exact_tie_sums(
     prob: &problem::Problem,
     orig_rationals: &[number::Rational],
-) -> Vec<num_rational::BigRational> {
+) -> Vec<number::Rational> {
     let max_coord = prob
         .tie()
         .entries()
@@ -445,17 +456,16 @@ fn build_exact_tie_sums(
     }
 
     tie_sums
+        .into_iter()
+        .map(number::Rational::from_big)
+        .collect()
 }
 
-fn compare_exact_rank(
-    cand_levels: &[number::Rational],
-    cand_tie: &[num_rational::BigRational],
-    inc_rank: &space::Rank,
-) -> std::cmp::Ordering {
+fn compare_exact_rank(cand_exact: &state::ExactRank, inc_rank: &space::Rank) -> std::cmp::Ordering {
     let inc_levels = inc_rank.levels();
-    let common_lvls = cand_levels.len().min(inc_levels.len());
+    let common_lvls = cand_exact.levels.len().min(inc_levels.len());
     for idx in 0..common_lvls {
-        if let (Some(cl), Some(il)) = (cand_levels.get(idx), inc_levels.get(idx)) {
+        if let (Some(cl), Some(il)) = (cand_exact.levels.get(idx), inc_levels.get(idx)) {
             let il_rat = number::Rational::new(il.numerator(), il.denominator())
                 .unwrap_or_else(|_| number::Rational::zero());
             let ord = cl.cmp(&il_rat);
@@ -464,25 +474,23 @@ fn compare_exact_rank(
             }
         }
     }
-    let len_ord = cand_levels.len().cmp(&inc_levels.len());
+    let len_ord = cand_exact.levels.len().cmp(&inc_levels.len());
     if len_ord != std::cmp::Ordering::Equal {
         return len_ord;
     }
 
-    let max_tie = cand_tie.len().max(inc_rank.tie().len());
+    let max_tie = cand_exact.tie.len().max(inc_rank.tie().len());
+    let zero = number::Rational::zero();
     for idx in 0..max_tie {
-        let c_val = cand_tie
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(num_rational::BigRational::zero);
+        let c_val = cand_exact.tie.get(idx).unwrap_or(&zero);
         let i_val = inc_rank
             .tie()
             .get(idx)
-            .map_or_else(num_rational::BigRational::zero, |&v| {
-                num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
+            .map_or_else(number::Rational::zero, |&v| {
+                number::Rational::from(i128::from(v))
             });
         // Higher tie coordinates are better (`Rank::cmp` orders `other.tie.cmp(&self.tie)`).
-        let ord = i_val.cmp(&c_val);
+        let ord = i_val.cmp(c_val);
         if ord != std::cmp::Ordering::Equal {
             return ord;
         }
@@ -493,20 +501,30 @@ fn compare_exact_rank(
 
 fn build_original_rank(
     orig_levels: &[number::Rational],
-    tie_sums: &[num_rational::BigRational],
-) -> space::Rank {
-    let level_vals: Vec<value::Value> = orig_levels.iter().map(rational_to_value_lossy).collect();
-    let tie: Vec<i64> = tie_sums
-        .iter()
-        .map(|v| {
-            v.round()
-                .to_integer()
-                .to_i64()
-                .unwrap_or_else(|| if v.is_negative() { i64::MIN } else { i64::MAX })
-        })
-        .collect();
+    tie_sums: &[number::Rational],
+) -> Option<space::Rank> {
+    // Round incumbent ranks pessimistically when projecting onto the bounded `space::Rank`
+    // representation (levels up for minimization, ties down for maximization). Return `None`
+    // whenever a positive level exceeds `i128::MAX` (or `Value::ratio` fails) or a negative tie
+    // falls below `i64::MIN`, so callers never store an optimistically clamped rank.
+    let mut level_vals = Vec::with_capacity(orig_levels.len());
+    for lvl in orig_levels {
+        level_vals.push(rational_to_value_ceil(lvl)?);
+    }
 
-    space::Rank::new(level_vals, tie)
+    let mut tie = Vec::with_capacity(tie_sums.len());
+    for v in tie_sums {
+        let floored = v.to_big_rational().floor().to_integer();
+        if let Some(t) = floored.to_i64() {
+            tie.push(t);
+        } else if floored.is_negative() {
+            return None;
+        } else {
+            tie.push(i64::MAX);
+        }
+    }
+
+    Some(space::Rank::new(level_vals, tie))
 }
 
 fn rational_to_value(q: &number::Rational) -> Option<value::Value> {
@@ -515,39 +533,38 @@ fn rational_to_value(q: &number::Rational) -> Option<value::Value> {
     value::Value::ratio(n, d)
 }
 
-fn rational_to_value_lossy(q: &number::Rational) -> value::Value {
+fn rational_to_value_ceil(q: &number::Rational) -> Option<value::Value> {
     if let Some(v) = rational_to_value(q) {
-        return v;
+        return Some(v);
     }
     let br = q.to_big_rational();
     let numer = br.numer();
     let denom = br.denom();
     let max_bits = numer.bits().max(denom.bits());
     let shift = max_bits.saturating_sub(126);
-    let shifted_n = (numer >> shift).to_i128().unwrap_or_else(|| {
-        if numer.is_negative() {
-            i128::MIN + 1
-        } else {
-            i128::MAX
-        }
-    });
     let shifted_d = (denom >> shift).to_i128().unwrap_or(1).max(1);
+    let scaled =
+        num_rational::BigRational::new(numer * num_bigint::BigInt::from(shifted_d), denom.clone());
+    let ceil_n = scaled.ceil().to_integer();
+    if let Some(n_i128) = ceil_n.to_i128()
+        && let Some(val) = value::Value::ratio(n_i128, shifted_d)
+    {
+        return Some(val);
+    }
 
-    value::Value::ratio(shifted_n, shifted_d).unwrap_or_else(|| {
-        let fallback = if numer.is_negative() {
-            i128::MIN + 1
-        } else {
-            i128::MAX
-        };
-        value::Value::ratio(fallback, 1).unwrap_or(value::Value::ZERO)
-    })
+    let min_safe = num_rational::BigRational::from_integer(num_bigint::BigInt::from(i128::MIN + 1));
+    if numer.is_negative() && br <= min_safe {
+        return value::Value::ratio(i128::MIN + 1, 1);
+    }
+
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::problem::{builder, column, constraint, metadata, objective};
     use milp_core::space::{self, lazy};
     use milp_core::{clock, domain};
     use milp_model::policy;
@@ -646,6 +663,7 @@ mod tests {
                     lp_policy: &lp_pol,
                     incumbent_bound: None,
                     incumbent_rank: None,
+                    incumbent_exact_rank: None,
                     held_limits: &[],
                     cutoff_rule: candidate::CutoffRule::AtMost,
                     source: lazy::Source::Node,
@@ -720,6 +738,7 @@ mod tests {
                 lp_policy: &lp_pol,
                 incumbent_bound: Some(&inc_bound),
                 incumbent_rank: Some(&inc_rank),
+                incumbent_exact_rank: None,
                 held_limits: &[],
                 cutoff_rule: candidate::CutoffRule::StrictlyLess,
                 source: lazy::Source::Node,
@@ -734,5 +753,267 @@ mod tests {
             .expect("verified rational candidate with >i128 denominator must be accepted");
         assert_eq!(inc.candidate.active_value, x_val);
         assert_eq!(res.rejection, None);
+    }
+
+    #[test]
+    fn pessimistic_rank_rounding_never_rejects_strictly_better_candidate() {
+        use milp_exact::number;
+
+        // 1. Tie sum 2/3 floors to 0 (never rounds up to 1), so strictly better 5/6 wins.
+        let lvl_zero = vec![number::Rational::from(0_i128)];
+        let tie_two_thirds = vec![number::Rational::new(2, 3).unwrap()];
+        let inc_rank_tie = super::build_original_rank(&lvl_zero, &tie_two_thirds).unwrap();
+        assert_eq!(inc_rank_tie.tie(), &[0]);
+        let tie_five_sixths = vec![number::Rational::new(5, 6).unwrap()];
+        let cand_five_sixths = state::ExactRank::new(lvl_zero.clone(), tie_five_sixths);
+        assert_eq!(
+            super::compare_exact_rank(&cand_five_sixths, &inc_rank_tie),
+            std::cmp::Ordering::Less
+        );
+
+        // Negative tie sum -1/3 floors to -1 (<= -1/3).
+        let tie_neg = vec![number::Rational::new(-1, 3).unwrap()];
+        let inc_rank_neg_tie = super::build_original_rank(&lvl_zero, &tie_neg).unwrap();
+        assert_eq!(inc_rank_neg_tie.tie(), &[-1]);
+
+        // Positive tie overflow (2^63) clamps down to i64::MAX (< 2^63, pessimistic).
+        let two_63: num_bigint::BigInt = num_bigint::BigInt::from(1_u8) << 63;
+        let tie_pos_ovf = vec![number::Rational::from_big(
+            num_rational::BigRational::from_integer(two_63.clone()),
+        )];
+        let inc_rank_pos_ovf = super::build_original_rank(&lvl_zero, &tie_pos_ovf).unwrap();
+        assert_eq!(inc_rank_pos_ovf.tie(), &[i64::MAX]);
+
+        // Negative tie overflow -(2^63 + 1) and -(2^63) - 1/2 cannot be floored into i64
+        // pessimistically, so `build_original_rank` returns `None` instead of clamping up to i64::MIN.
+        let tie_neg_ovf = vec![number::Rational::from_big(
+            num_rational::BigRational::from_integer(-(two_63.clone() + 1_u8)),
+        )];
+        assert_eq!(super::build_original_rank(&lvl_zero, &tie_neg_ovf), None);
+        let tie_neg_ovf_half = vec![number::Rational::from_big(num_rational::BigRational::new(
+            -(two_63.clone() * 2_u8 + 1_u8),
+            2.into(),
+        ))];
+        assert_eq!(
+            super::build_original_rank(&lvl_zero, &tie_neg_ovf_half),
+            None
+        );
+        // Exact i64::MIN still fits losslessly.
+        let tie_i64_min = vec![number::Rational::from(i128::from(i64::MIN))];
+        let inc_rank_i64_min = super::build_original_rank(&lvl_zero, &tie_i64_min).unwrap();
+        assert_eq!(inc_rank_i64_min.tie(), &[i64::MIN]);
+
+        // 2. >126-bit level (2^127 + 1)/2^127 rounds UP, so strictly better 1 + 2^-128 wins.
+        let two_127: num_bigint::BigInt = num_bigint::BigInt::from(1_u8) << 127;
+        let two_128: num_bigint::BigInt = num_bigint::BigInt::from(1_u8) << 128;
+        let inc_lvl = number::Rational::from_big(num_rational::BigRational::new(
+            two_127.clone() + num_bigint::BigInt::from(1_u8),
+            two_127.clone(),
+        ));
+        let better_lvl = number::Rational::from_big(num_rational::BigRational::new(
+            two_128.clone() + num_bigint::BigInt::from(1_u8),
+            two_128.clone(),
+        ));
+        let inc_rank_lvl = super::build_original_rank(std::slice::from_ref(&inc_lvl), &[]).unwrap();
+        let cand_better_lvl = state::ExactRank::new(vec![better_lvl], vec![]);
+        assert_eq!(
+            super::compare_exact_rank(&cand_better_lvl, &inc_rank_lvl),
+            std::cmp::Ordering::Less
+        );
+
+        // Negative >126-bit level -(2^127 + 1)/2^127 rounds UP to -1 >= exact value.
+        let neg_lvl = number::Rational::from_big(num_rational::BigRational::new(
+            -(two_127.clone() + num_bigint::BigInt::from(1_u8)),
+            two_127.clone(),
+        ));
+        let inc_rank_neg = super::build_original_rank(std::slice::from_ref(&neg_lvl), &[]).unwrap();
+        let cand_neg_lvl = state::ExactRank::new(vec![neg_lvl], vec![]);
+        assert_eq!(
+            super::compare_exact_rank(&cand_neg_lvl, &inc_rank_neg),
+            std::cmp::Ordering::Less
+        );
+
+        // Negative magnitude overflow (-2^128) clamps UP to i128::MIN + 1 (pessimistic).
+        let neg_ovf_lvl =
+            number::Rational::from_big(num_rational::BigRational::from_integer(-two_128.clone()));
+        let inc_rank_neg_ovf =
+            super::build_original_rank(std::slice::from_ref(&neg_ovf_lvl), &[]).unwrap();
+        let cand_neg_ovf = state::ExactRank::new(vec![neg_ovf_lvl], vec![]);
+        assert_eq!(
+            super::compare_exact_rank(&cand_neg_ovf, &inc_rank_neg_ovf),
+            std::cmp::Ordering::Less
+        );
+
+        // Positive level overflow (2^127 and 2^127 + 1/2) must return `None` instead of
+        // clamping down to `i128::MAX`.
+        let pos_ovf_lvl =
+            number::Rational::from_big(num_rational::BigRational::from_integer(two_127.clone()));
+        assert_eq!(super::build_original_rank(&[pos_ovf_lvl], &[]), None);
+        let pos_ovf_half = number::Rational::from_big(num_rational::BigRational::new(
+            two_128 + num_bigint::BigInt::from(1_u8),
+            2.into(),
+        ));
+        assert_eq!(super::build_original_rank(&[pos_ovf_half], &[]), None);
+        // Exact i128::MAX still fits losslessly.
+        let i128_max_lvl = number::Rational::from(i128::MAX);
+        let inc_rank_max =
+            super::build_original_rank(std::slice::from_ref(&i128_max_lvl), &[]).unwrap();
+        assert_eq!(
+            inc_rank_max.levels().first().map(|v| v.numerator()),
+            Some(i128::MAX)
+        );
+    }
+
+    #[test]
+    fn exact_rank_comparison_handles_overflows_and_rejects_non_improving_fractional_ties() {
+        use milp_exact::number;
+
+        // End-to-end `CandidateEvaluator::evaluate` test for negative tie overflow (< i64::MIN):
+        // bounded integer x in [-2^53, 0] with tie scale 2048 produces tie sum -2^64 at x = -2^53.
+        let lo = -(1_i64 << 53);
+        let mut mb = builder::Builder::new();
+        let x = mb.add_integer(lo, 0).unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 0)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        mb.tie(metadata::TieEntry::new(
+            metadata::TieCoordinate::new(0),
+            x,
+            2048,
+        ))
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        let init_res = candidate::CandidateEvaluator::evaluate(
+            candidate::EvalRequest {
+                ctx: &ctx,
+                lp_policy: &lp_pol,
+                incumbent_bound: None,
+                incumbent_rank: None,
+                incumbent_exact_rank: None,
+                held_limits: &[],
+                cutoff_rule: candidate::CutoffRule::AtMost,
+                source: lazy::Source::Node,
+            },
+            candidate::CandidatePoint::OriginalRational(vec![number::Rational::from(i128::from(
+                lo,
+            ))]),
+            None,
+            &mut clk,
+        );
+        let inc = init_res.incumbent.unwrap();
+        // Negative tie overflow must NOT clamp optimistically to i64::MIN.
+        assert_eq!(inc.candidate.rank, None);
+        assert_eq!(
+            inc.candidate.exact_rank.tie,
+            vec![number::Rational::from(i128::from(lo) * 2048_i128)]
+        );
+
+        // Re-evaluating the identical point under StrictlyLess must be Cutoff via exact_rank.
+        let same_res = candidate::CandidateEvaluator::evaluate(
+            candidate::EvalRequest {
+                ctx: &ctx,
+                lp_policy: &lp_pol,
+                incumbent_bound: None,
+                incumbent_rank: inc.candidate.rank.as_ref(),
+                incumbent_exact_rank: Some(&inc.candidate.exact_rank),
+                held_limits: &[],
+                cutoff_rule: candidate::CutoffRule::StrictlyLess,
+                source: lazy::Source::Node,
+            },
+            candidate::CandidatePoint::OriginalRational(vec![number::Rational::from(i128::from(
+                lo,
+            ))]),
+            None,
+            &mut clk,
+        );
+        assert_eq!(same_res.rejection, Some(candidate::RejectionReason::Cutoff));
+
+        // Strictly better point x = lo + 1 (tie sum -2^64 + 2048 > -2^64) must be accepted.
+        let better_res = candidate::CandidateEvaluator::evaluate(
+            candidate::EvalRequest {
+                ctx: &ctx,
+                lp_policy: &lp_pol,
+                incumbent_bound: None,
+                incumbent_rank: inc.candidate.rank.as_ref(),
+                incumbent_exact_rank: Some(&inc.candidate.exact_rank),
+                held_limits: &[],
+                cutoff_rule: candidate::CutoffRule::StrictlyLess,
+                source: lazy::Source::Node,
+            },
+            candidate::CandidatePoint::OriginalRational(vec![number::Rational::from(
+                i128::from(lo) + 1,
+            )]),
+            None,
+            &mut clk,
+        );
+        assert!(better_res.incumbent.is_some());
+
+        // Direct ExactRank comparison for fractional ties avoids false-improvement re-acceptance.
+        let inc_frac = state::ExactRank::new(
+            vec![number::Rational::zero()],
+            vec![number::Rational::new(2, 3).unwrap()],
+        );
+        let same_frac = inc_frac.clone();
+        let worse_frac = state::ExactRank::new(
+            vec![number::Rational::zero()],
+            vec![number::Rational::new(1, 3).unwrap()],
+        );
+        let better_frac = state::ExactRank::new(
+            vec![number::Rational::zero()],
+            vec![number::Rational::new(5, 6).unwrap()],
+        );
+        assert_eq!(same_frac.cmp_rank(&inc_frac), std::cmp::Ordering::Equal);
+        assert_eq!(worse_frac.cmp_rank(&inc_frac), std::cmp::Ordering::Greater);
+        assert_eq!(better_frac.cmp_rank(&inc_frac), std::cmp::Ordering::Less);
+
+        // Direct ExactRank ordering on positive level overflow (2^127 + 1/2) and negative tie
+        // overflow (-(2^63 + 1)) has no rounding or clamping error.
+        let two_127: num_bigint::BigInt = num_bigint::BigInt::from(1_u8) << 127;
+        let two_128: num_bigint::BigInt = num_bigint::BigInt::from(1_u8) << 128;
+        let inc_pos_ovf = state::ExactRank::new(
+            vec![number::Rational::from_big(num_rational::BigRational::new(
+                two_128 + 1_u8,
+                2.into(),
+            ))],
+            vec![],
+        );
+        let cand_two_127 = state::ExactRank::new(
+            vec![number::Rational::from_big(
+                num_rational::BigRational::from_integer(two_127),
+            )],
+            vec![],
+        );
+        assert_eq!(
+            cand_two_127.cmp_rank(&inc_pos_ovf),
+            std::cmp::Ordering::Less
+        );
+
+        let two_63: num_bigint::BigInt = num_bigint::BigInt::from(1_u8) << 63;
+        let inc_neg_tie_ovf = state::ExactRank::new(
+            vec![number::Rational::zero()],
+            vec![number::Rational::from_big(
+                num_rational::BigRational::from_integer(-(two_63.clone() + 1_u8)),
+            )],
+        );
+        let cand_better_neg_tie = state::ExactRank::new(
+            vec![number::Rational::zero()],
+            vec![number::Rational::from_big(num_rational::BigRational::new(
+                -(two_63 * 2_u8 + 1_u8),
+                2.into(),
+            ))],
+        );
+        assert_eq!(
+            cand_better_neg_tie.cmp_rank(&inc_neg_tie_ovf),
+            std::cmp::Ordering::Less
+        );
     }
 }

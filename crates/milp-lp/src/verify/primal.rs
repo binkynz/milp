@@ -28,9 +28,12 @@ pub fn verify_primals(
             .iter()
             .map(num_bigint::BigInt::to_i128)
             .collect::<Option<Vec<_>>>()
-        && let Some(res) = verify_primals_i128(ctx, nonbasic_vals, &x_i128, den_i128)
     {
-        return res;
+        match verify_primals_i128(ctx, nonbasic_vals, &x_i128, den_i128) {
+            super::FastCheck::Verified(res) => return Some(res),
+            super::FastCheck::Rejected => return None,
+            super::FastCheck::Overflow => {}
+        }
     }
 
     verify_primals_big(ctx, nonbasic_vals, x_b_nums, x_den)
@@ -41,22 +44,37 @@ fn verify_primals_i128(
     nonbasic_vals: &[i64],
     x_b_nums: &[i128],
     x_den: i128,
-) -> Option<Option<super::PrimalCheck>> {
+) -> super::FastCheck<super::PrimalCheck> {
     for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             if (!col.free_lower.is_free() && nb_val < col.lower)
                 || (!col.free_upper.is_free() && nb_val > col.upper)
             {
-                return Some(None);
+                return super::FastCheck::Rejected;
             }
             continue;
         }
-        let x_num = *x_b_nums.get(usize::try_from(b_slot).ok()?)?;
-        if !col.free_lower.is_free() && x_num < i128::from(col.lower).checked_mul(x_den)? {
-            return Some(None);
+        let Ok(b_idx) = usize::try_from(b_slot) else {
+            return super::FastCheck::Overflow;
+        };
+        let Some(&x_num) = x_b_nums.get(b_idx) else {
+            return super::FastCheck::Overflow;
+        };
+        if !col.free_lower.is_free() {
+            let Some(lo_scaled) = i128::from(col.lower).checked_mul(x_den) else {
+                return super::FastCheck::Overflow;
+            };
+            if x_num < lo_scaled {
+                return super::FastCheck::Rejected;
+            }
         }
-        if !col.free_upper.is_free() && x_num > i128::from(col.upper).checked_mul(x_den)? {
-            return Some(None);
+        if !col.free_upper.is_free() {
+            let Some(hi_scaled) = i128::from(col.upper).checked_mul(x_den) else {
+                return super::FastCheck::Overflow;
+            };
+            if x_num > hi_scaled {
+                return super::FastCheck::Rejected;
+            }
         }
     }
 
@@ -67,23 +85,50 @@ fn verify_primals_i128(
         let mut basic_acc = 0_i128;
         let mut nonbasic_acc = 0_i128;
         for &(c_idx, coeff) in row.terms {
-            let &b_slot = ctx.col_to_basic.get(c_idx)?;
+            let Some(&b_slot) = ctx.col_to_basic.get(c_idx) else {
+                return super::FastCheck::Overflow;
+            };
             if b_slot == u32::MAX {
-                let &nb_val = nonbasic_vals.get(c_idx)?;
+                let Some(&nb_val) = nonbasic_vals.get(c_idx) else {
+                    return super::FastCheck::Overflow;
+                };
                 if nb_val != 0 {
-                    nonbasic_acc = nonbasic_acc
-                        .checked_add(i128::from(coeff).checked_mul(i128::from(nb_val))?)?;
+                    let Some(prod) = i128::from(coeff).checked_mul(i128::from(nb_val)) else {
+                        return super::FastCheck::Overflow;
+                    };
+                    let Some(next) = nonbasic_acc.checked_add(prod) else {
+                        return super::FastCheck::Overflow;
+                    };
+                    nonbasic_acc = next;
                 }
             } else {
-                let x_num = *x_b_nums.get(usize::try_from(b_slot).ok()?)?;
+                let Ok(b_idx) = usize::try_from(b_slot) else {
+                    return super::FastCheck::Overflow;
+                };
+                let Some(&x_num) = x_b_nums.get(b_idx) else {
+                    return super::FastCheck::Overflow;
+                };
                 if x_num != 0 {
-                    basic_acc = basic_acc.checked_add(i128::from(coeff).checked_mul(x_num)?)?;
+                    let Some(prod) = i128::from(coeff).checked_mul(x_num) else {
+                        return super::FastCheck::Overflow;
+                    };
+                    let Some(next) = basic_acc.checked_add(prod) else {
+                        return super::FastCheck::Overflow;
+                    };
+                    basic_acc = next;
                 }
             }
         }
-        let act_scaled = basic_acc.checked_add(nonbasic_acc.checked_mul(x_den)?)?;
-        if !range_admits_i128(range, act_scaled, x_den)? {
-            return Some(None);
+        let Some(nb_scaled) = nonbasic_acc.checked_mul(x_den) else {
+            return super::FastCheck::Overflow;
+        };
+        let Some(act_scaled) = basic_acc.checked_add(nb_scaled) else {
+            return super::FastCheck::Overflow;
+        };
+        match range_admits_i128(range, act_scaled, x_den) {
+            Some(true) => {}
+            Some(false) => return super::FastCheck::Rejected,
+            None => return super::FastCheck::Overflow,
         }
     }
 
@@ -100,36 +145,63 @@ fn verify_primals_i128(
         }
         if b_slot == u32::MAX {
             if nb_val != 0 {
-                obj_nonbasic =
-                    obj_nonbasic.checked_add(i128::from(c).checked_mul(i128::from(nb_val))?)?;
+                let Some(prod) = i128::from(c).checked_mul(i128::from(nb_val)) else {
+                    return super::FastCheck::Overflow;
+                };
+                let Some(next) = obj_nonbasic.checked_add(prod) else {
+                    return super::FastCheck::Overflow;
+                };
+                obj_nonbasic = next;
             }
         } else {
-            let x_num = *x_b_nums.get(usize::try_from(b_slot).ok()?)?;
+            let Ok(b_idx) = usize::try_from(b_slot) else {
+                return super::FastCheck::Overflow;
+            };
+            let Some(&x_num) = x_b_nums.get(b_idx) else {
+                return super::FastCheck::Overflow;
+            };
             if x_num != 0 {
-                obj_basic = obj_basic.checked_add(i128::from(c).checked_mul(x_num)?)?;
+                let Some(prod) = i128::from(c).checked_mul(x_num) else {
+                    return super::FastCheck::Overflow;
+                };
+                let Some(next) = obj_basic.checked_add(prod) else {
+                    return super::FastCheck::Overflow;
+                };
+                obj_basic = next;
             }
         }
     }
-    let obj_num = obj_nonbasic.checked_mul(x_den)?.checked_add(obj_basic)?;
+    let Some(obj_nb_scaled) = obj_nonbasic.checked_mul(x_den) else {
+        return super::FastCheck::Overflow;
+    };
+    let Some(obj_num) = obj_nb_scaled.checked_add(obj_basic) else {
+        return super::FastCheck::Overflow;
+    };
 
     if ctx.need_duals == super::NeedDuals::ScaledOnly {
         let mut primal_nums = Vec::with_capacity(ctx.cols.len());
         for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
             if b_slot == u32::MAX {
-                primal_nums.push(num_bigint::BigInt::from(
-                    i128::from(nb_val).checked_mul(x_den)?,
-                ));
+                let Some(scaled) = i128::from(nb_val).checked_mul(x_den) else {
+                    return super::FastCheck::Overflow;
+                };
+                primal_nums.push(num_bigint::BigInt::from(scaled));
             } else {
-                let x_num = *x_b_nums.get(usize::try_from(b_slot).ok()?)?;
+                let Ok(b_idx) = usize::try_from(b_slot) else {
+                    return super::FastCheck::Overflow;
+                };
+                let Some(&x_num) = x_b_nums.get(b_idx) else {
+                    return super::FastCheck::Overflow;
+                };
                 primal_nums.push(num_bigint::BigInt::from(x_num));
             }
         }
 
-        return Some(Some(super::PrimalCheck::Scaled {
+        return super::FastCheck::Verified(super::PrimalCheck::Scaled {
             primal_nums,
             objective_min_num: num_bigint::BigInt::from(obj_num),
             common_den: num_bigint::BigInt::from(x_den),
-        }));
+        });
     }
 
     let mut scaled_primals = Vec::with_capacity(ctx.cols.len());
@@ -137,15 +209,26 @@ fn verify_primals_i128(
         if b_slot == u32::MAX {
             scaled_primals.push(number::Rational::from(i128::from(nb_val)));
         } else {
-            let x_num = *x_b_nums.get(usize::try_from(b_slot).ok()?)?;
-            scaled_primals.push(super::rational_from_i128_pair(x_num, x_den));
+            let Ok(b_idx) = usize::try_from(b_slot) else {
+                return super::FastCheck::Overflow;
+            };
+            let Some(&x_num) = x_b_nums.get(b_idx) else {
+                return super::FastCheck::Overflow;
+            };
+            let Some(val) = super::rational_from_i128_pair(x_num, x_den) else {
+                return super::FastCheck::Overflow;
+            };
+            scaled_primals.push(val);
         }
     }
 
-    Some(Some(super::PrimalCheck::Exact {
-        scaled_primals,
-        objective_min: super::rational_from_i128_pair(obj_num, x_den),
-    }))
+    match super::rational_from_i128_pair(obj_num, x_den) {
+        Some(objective_min) => super::FastCheck::Verified(super::PrimalCheck::Exact {
+            scaled_primals,
+            objective_min,
+        }),
+        None => super::FastCheck::Overflow,
+    }
 }
 
 fn verify_primals_big(
@@ -243,7 +326,7 @@ fn verify_primals_big(
 
     let mut gcd_scratch = rational::GcdScratch::new();
     let objective_min =
-        super::rational_from_owned_big_pair_with_scratch(obj_num, x_den, &mut gcd_scratch);
+        super::rational_from_owned_big_pair_with_scratch(obj_num, x_den, &mut gcd_scratch)?;
     let mut scaled_primals = Vec::with_capacity(ctx.cols.len());
     for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
         if b_slot == u32::MAX {
@@ -254,7 +337,7 @@ fn verify_primals_big(
                 x_num,
                 x_den,
                 &mut gcd_scratch,
-            ));
+            )?);
         }
     }
 

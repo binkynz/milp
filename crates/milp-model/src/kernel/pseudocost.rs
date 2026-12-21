@@ -5,6 +5,7 @@
 //! floor/ceil clamping.
 
 use milp_core::problem::column;
+use milp_core::util;
 
 /// Read-only snapshot of a column's directional pseudocost statistics (PPM).
 #[non_exhaustive]
@@ -52,19 +53,7 @@ pub fn split_bounds_around_lp(lp_value: f64, lo: i64, hi: i64) -> (i64, i64) {
         return (mid, mid + 1);
     }
     let floor_f = lp_value.floor();
-    let two_pow_63 = 2.0 * f64::from(1_u32 << 31) * f64::from(1_u32 << 31);
-    let floor_val = if floor_f <= (lo as f64) {
-        lo
-    } else if floor_f >= two_pow_63 {
-        hi_minus_one
-    } else {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "floor_f is finite and strictly inside (i64::MIN as f64, 2^63)"
-        )]
-        let raw = floor_f as i64;
-        raw.clamp(lo, hi_minus_one)
-    };
+    let floor_val = util::f64_to_i64_clamped(floor_f).clamp(lo, hi_minus_one);
     let ceil_val = floor_val + 1;
 
     (floor_val, ceil_val)

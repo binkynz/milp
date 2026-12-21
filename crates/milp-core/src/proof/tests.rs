@@ -740,7 +740,7 @@ fn vipr_cutoff_assumption_cannot_widen_to_all_levels_or_after() {
     let sid = vipr::ProofStepId::new;
     let one = number::Rational::one();
 
-    // Derive contradiction from axiom x >= 5 and cutoff assumption x <= 4 at level 1.
+    // Derive contradiction from axiom x >= 5 and cutoff assumption 2x <= 8 at level 1.
     let dag = vipr::ProofDag::new(vec![
         vipr::ProofStep::new(
             sid(0),
@@ -754,17 +754,24 @@ fn vipr_cutoff_assumption_cannot_widen_to_all_levels_or_after() {
         vipr::ProofStep::new(
             sid(1),
             vipr::ProofConstraint::new(
-                vec![(x, one.clone())],
+                vec![(x, number::Rational::from(2))],
                 vipr::ProofSense::LessEqual,
-                number::Rational::from(4),
+                number::Rational::from(8),
             ),
             vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Cutoff(lvl1)),
         ),
         vipr::ProofStep::new(
             sid(2),
-            vipr::ProofConstraint::new(vec![], vipr::ProofSense::GreaterEqual, one.clone()),
+            vipr::ProofConstraint::new(
+                vec![],
+                vipr::ProofSense::GreaterEqual,
+                number::Rational::from(2),
+            ),
             vipr::ProofStepKind::Derived(vipr::Derivation::new(
-                vec![(sid(0), one.clone()), (sid(1), number::Rational::from(-1))],
+                vec![
+                    (sid(0), number::Rational::from(2)),
+                    (sid(1), number::Rational::from(-1)),
+                ],
                 false,
             )),
         ),
@@ -797,13 +804,139 @@ fn vipr_cutoff_assumption_cannot_widen_to_all_levels_or_after() {
         })
     );
 
-    // Accept strictly scoped Reach::Level(lvl1).
+    // Reject strictly scoped Reach::Level(lvl1) when no cutoff value is bound.
     let view1 = objective::View::new(lvl1, objective::Position::Last);
     let claim_lvl1 = vipr::ProofClaim::Infeasible {
         proof_step: sid(2),
         validity: view1.at_cutoff(),
     };
-    assert_eq!(dag.verify(&problem, &claim_lvl1), Ok(()));
+    assert_eq!(
+        dag.verify(&problem, &claim_lvl1),
+        Err(vipr::ViprError::InvalidCutoff {
+            step: sid(1),
+            level: lvl1,
+        })
+    );
+
+    // Accept strictly scoped Reach::Level(lvl1) when matching cutoff 2x <= 8 is bound.
+    let cutoff_8 = number::Rational::from(8);
+    assert_eq!(
+        dag.verify_with_cutoff(&problem, &claim_lvl1, Some((lvl1, &cutoff_8))),
+        Ok(())
+    );
+    // Reject looser claimed cutoff (10) than assumed (8) and mismatched level.
+    let cutoff_10 = number::Rational::from(10);
+    assert_eq!(
+        dag.verify_with_cutoff(&problem, &claim_lvl1, Some((lvl1, &cutoff_10))),
+        Err(vipr::ViprError::InvalidCutoff {
+            step: sid(1),
+            level: lvl1,
+        })
+    );
+    assert_eq!(
+        dag.verify_with_cutoff(&problem, &claim_lvl1, Some((lvl0, &cutoff_8))),
+        Err(vipr::ViprError::InvalidCutoff {
+            step: sid(1),
+            level: lvl1,
+        })
+    );
+    // Reject DualBound above claimed cutoff proved from a cutoff contradiction.
+    let over_bound = vipr::ProofClaim::DualBound {
+        level: lvl1,
+        bound: number::Rational::from(9),
+        proof_step: sid(2),
+        validity: view1.at_cutoff(),
+    };
+    assert_eq!(
+        dag.verify_with_cutoff(&problem, &over_bound, Some((lvl1, &cutoff_8))),
+        Err(vipr::ViprError::ClaimNotEntailed)
+    );
+    // One-step fake contradiction disguised as a cutoff assumption is rejected.
+    let fake = vipr::ProofDag::new(vec![vipr::ProofStep::new(
+        sid(0),
+        vipr::ProofConstraint::new(vec![], vipr::ProofSense::GreaterEqual, one.clone()),
+        vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Cutoff(lvl0)),
+    )]);
+    let fake_claim = vipr::ProofClaim::Infeasible {
+        proof_step: sid(0),
+        validity: view0.at_cutoff(),
+    };
+    assert_eq!(
+        fake.verify(&problem, &fake_claim),
+        Err(vipr::ViprError::InvalidCutoff {
+            step: sid(0),
+            level: lvl0,
+        })
+    );
+    assert_eq!(
+        fake.verify_with_cutoff(
+            &problem,
+            &fake_claim,
+            Some((lvl0, &number::Rational::from(5)))
+        ),
+        Err(vipr::ViprError::InvalidCutoff {
+            step: sid(0),
+            level: lvl0,
+        })
+    );
+    // Cutoff assumption cannot be discharged via Unsplit.
+    let unsplit_cutoff = vipr::ProofDag::new(vec![
+        vipr::ProofStep::new(
+            sid(0),
+            vipr::ProofConstraint::new(
+                vec![(x, one.clone())],
+                vipr::ProofSense::LessEqual,
+                number::Rational::from(4),
+            ),
+            vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Cutoff(lvl0)),
+        ),
+        vipr::ProofStep::new(
+            sid(1),
+            vipr::ProofConstraint::new(
+                vec![(x, one.clone())],
+                vipr::ProofSense::GreaterEqual,
+                number::Rational::from(5),
+            ),
+            vipr::ProofStepKind::Assumption(vipr::AssumptionKind::Branch),
+        ),
+        vipr::ProofStep::new(
+            sid(2),
+            vipr::ProofConstraint::new(
+                vec![(x, one.clone())],
+                vipr::ProofSense::GreaterEqual,
+                number::Rational::from(0),
+            ),
+            vipr::ProofStepKind::Axiom(vipr::AxiomSource::ColumnLower(x)),
+        ),
+        vipr::ProofStep::new(
+            sid(3),
+            vipr::ProofConstraint::new(
+                vec![(x, one.clone())],
+                vipr::ProofSense::GreaterEqual,
+                number::Rational::from(0),
+            ),
+            vipr::ProofStepKind::Unsplit(vipr::UnsplitRule {
+                left: sid(2),
+                left_assumption: sid(0),
+                right: sid(2),
+                right_assumption: sid(1),
+            }),
+        ),
+    ]);
+    let unsplit_claim = vipr::ProofClaim::DualBound {
+        level: lvl0,
+        bound: number::Rational::zero(),
+        proof_step: sid(3),
+        validity: view0.at_cutoff(),
+    };
+    assert_eq!(
+        unsplit_cutoff.verify_with_cutoff(
+            &problem,
+            &unsplit_claim,
+            Some((lvl0, &number::Rational::from(4))),
+        ),
+        Err(vipr::ViprError::InvalidSplit { step: sid(3) })
+    );
 }
 
 #[test]
@@ -910,5 +1043,119 @@ fn farkas_and_ray_reject_zero_duplicate_out_of_range_wrong_sign_and_overflow() {
     assert_eq!(
         proof::Ray::new(vec![(fx, i128::MIN)]).check(&prob_ovf, first_level(), &[], &[]),
         Err(proof::Refusal::Overflow)
+    );
+}
+
+#[test]
+fn farkas_and_dual_bound_enforce_held_cap_origin_and_reach() {
+    let mut b = builder::Builder::new();
+    let x = b.add_integer(0, 10).unwrap();
+    let model_row = b
+        .add_linear(
+            vec![(x, 1)],
+            scalar::LinearRange::le(10),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+    let lvl0 = b
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1)],
+            0,
+            objective::HoldRule::Exact,
+        )
+        .unwrap();
+    let lvl1 = b
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x, -1)],
+            0,
+            objective::HoldRule::Exact,
+        )
+        .unwrap();
+    let problem = b.build().unwrap();
+    let hold_row = problem.objectives().level(lvl0).unwrap().row().unwrap();
+    let one = number::Rational::one();
+    let view0 = objective::View::new(lvl0, objective::Position::Earlier);
+    let view1 = objective::View::new(lvl1, objective::Position::Last);
+
+    // Model constraint cannot be capped via held_caps.
+    assert_eq!(
+        farkas::FarkasCertificate::new(
+            vec![(model_row, one.clone())],
+            vec![(model_row, -100)],
+            problem.validity(),
+        )
+        .verify(&problem),
+        Err(farkas::FarkasError::InvalidHeldCap(model_row))
+    );
+    // Unknown constraint in held_caps is rejected.
+    assert_eq!(
+        farkas::FarkasCertificate::new(
+            vec![(model_row, one.clone())],
+            vec![(cid(99), -100)],
+            view0.after(),
+        )
+        .verify(&problem),
+        Err(farkas::FarkasError::UnknownConstraint(cid(99)))
+    );
+    // Level hold row cannot be used under AllLevels or Level(lvl0).
+    for validity in [problem.validity(), view0.at_cutoff()] {
+        assert_eq!(
+            farkas::FarkasCertificate::new(
+                vec![(hold_row, one.clone())],
+                vec![(hold_row, -1)],
+                validity,
+            )
+            .verify(&problem),
+            Err(farkas::FarkasError::InvalidHeldCap(hold_row))
+        );
+    }
+    // Level hold row IS accepted under After(lvl0) and Level(lvl1).
+    for validity in [view0.after(), view1.at_cutoff()] {
+        assert_eq!(
+            farkas::FarkasCertificate::new(
+                vec![(hold_row, one.clone())],
+                vec![(hold_row, -1)],
+                validity,
+            )
+            .verify(&problem),
+            Ok(())
+        );
+    }
+    // DualBoundCertificate rejects model row, invalid reach, and earlier >= self.level.
+    assert_eq!(
+        farkas::DualBoundCertificate::new(
+            lvl1,
+            number::Rational::from(100),
+            vec![(model_row, number::Rational::from(-1))],
+            vec![(model_row, -100)],
+            view0.after(),
+        )
+        .verify(&problem),
+        Err(farkas::FarkasError::InvalidHeldCap(model_row))
+    );
+    assert_eq!(
+        farkas::DualBoundCertificate::new(
+            lvl0,
+            number::Rational::from(100),
+            vec![(hold_row, number::Rational::from(-1))],
+            vec![(hold_row, -100)],
+            view0.after(),
+        )
+        .verify(&problem),
+        Err(farkas::FarkasError::InvalidHeldCap(hold_row))
+    );
+    // Valid DualBoundCertificate on lvl1 using hold_row cap x <= 2 => -x >= -2.
+    assert_eq!(
+        farkas::DualBoundCertificate::new(
+            lvl1,
+            number::Rational::from(-2),
+            vec![(hold_row, number::Rational::from(-1))],
+            vec![(hold_row, 2)],
+            view0.after(),
+        )
+        .verify(&problem),
+        Ok(number::Rational::from(-2))
     );
 }

@@ -107,12 +107,12 @@ impl SessionModel {
         }
     }
 
-    /// Returns the unscaled exact `(lower, upper)` bounds of `var`, or `None` if unknown.
+    /// Returns the unscaled exact bounds of `var`, or `None` if unknown.
     #[must_use]
     pub fn unscaled_bounds(
         &self,
         var: crate::Var,
-    ) -> Option<(Option<number::Rational>, Option<number::Rational>)> {
+    ) -> Option<scale::EndpointPair<number::Rational>> {
         let &(lo_opt, hi_opt) = self.prime_bounds.get(var.index())?;
         let cs = self.col_scales.get(var.index())?;
         let unscale_ep = |opt: Option<i64>| -> Option<Option<number::Rational>> {
@@ -124,7 +124,10 @@ impl SessionModel {
                 }
             }
         };
-        Some((unscale_ep(lo_opt)?, unscale_ep(hi_opt)?))
+        Some(scale::EndpointPair {
+            lower: unscale_ep(lo_opt)?,
+            upper: unscale_ep(hi_opt)?,
+        })
     }
 
     /// Builds a dense minimization cost vector indexed by column slot.
@@ -160,12 +163,6 @@ impl SessionModel {
         }
     }
 
-    pub(super) fn set_col_scale(&mut self, idx: usize, cs: number::Rational) {
-        if let Some(slot) = self.col_scales.get_mut(idx) {
-            *slot = cs;
-        }
-    }
-
     pub(super) fn bump_scale_gen(&mut self) {
         self.scale_gen = self.scale_gen.wrapping_add(1);
     }
@@ -186,10 +183,10 @@ impl SessionModel {
         next_obj: crate::MirrorObjective,
         next_scales: Vec<number::Rational>,
     ) -> RescaledParts {
+        self.rows = next_rows;
+        self.objective = next_obj;
         RescaledParts {
             full_bounds: std::mem::replace(&mut self.prime_bounds, next_bounds),
-            rows: std::mem::replace(&mut self.rows, next_rows),
-            obj: std::mem::replace(&mut self.objective, next_obj),
             col_scales: std::mem::replace(&mut self.col_scales, next_scales),
         }
     }
@@ -213,8 +210,6 @@ impl SessionModel {
 /// Previous mirror scaling state returned by `SessionModel::swap_rescaled`.
 pub(super) struct RescaledParts {
     pub(super) full_bounds: Vec<(Option<i64>, Option<i64>)>,
-    pub(super) rows: Vec<crate::MirrorRow>,
-    pub(super) obj: crate::MirrorObjective,
     pub(super) col_scales: Vec<number::Rational>,
 }
 

@@ -100,6 +100,7 @@ impl GlobalFixingTable {
                         updated = updated.saturating_add(1);
                     } else if cand.value == existing.value
                         && let Some(promoted) = promote_reach(existing.validity, cand.validity)
+                        && promoted != existing.validity
                     {
                         existing.validity = promoted;
                         updated = updated.saturating_add(1);
@@ -515,6 +516,82 @@ mod tests {
         }
 
         out
+    }
+
+    #[test]
+    fn merge_fixings_skips_spurious_updates_for_identical_or_weaker_reach() {
+        let x0 = column::Id::new(0);
+        let all_levels = structure::global_validity();
+        let after_0 =
+            objective::View::new(objective::LevelId::new(0), objective::Position::Earlier).after();
+        let after_1 =
+            objective::View::new(objective::LevelId::new(1), objective::Position::Earlier).after();
+
+        let mut table = reduced_costs::GlobalFixingTable::new();
+        assert_eq!(
+            table.merge_fixings(&[reduced_costs::GlobalFixing::new(
+                x0,
+                domain::Side::Upper,
+                0,
+                after_1,
+            )]),
+            1
+        );
+        // Identical reach must not report an update.
+        assert_eq!(
+            table.merge_fixings(&[reduced_costs::GlobalFixing::new(
+                x0,
+                domain::Side::Upper,
+                0,
+                after_1,
+            )]),
+            0
+        );
+        // Strictly earlier reach promotes and reports 1 update.
+        assert_eq!(
+            table.merge_fixings(&[reduced_costs::GlobalFixing::new(
+                x0,
+                domain::Side::Upper,
+                0,
+                after_0,
+            )]),
+            1
+        );
+        // Weaker reach must not report an update or downgrade reach.
+        assert_eq!(
+            table.merge_fixings(&[reduced_costs::GlobalFixing::new(
+                x0,
+                domain::Side::Upper,
+                0,
+                after_1,
+            )]),
+            0
+        );
+        assert!(
+            table
+                .active_slice(objective::LevelId::new(1), None)
+                .iter()
+                .any(|f| f.validity == after_0)
+        );
+        // Promoting to AllLevels reports 1 update, then repeating AllLevels reports 0.
+        assert_eq!(
+            table.merge_fixings(&[reduced_costs::GlobalFixing::new(
+                x0,
+                domain::Side::Upper,
+                0,
+                all_levels,
+            )]),
+            1
+        );
+        assert_eq!(
+            table.merge_fixings(&[reduced_costs::GlobalFixing::new(
+                x0,
+                domain::Side::Upper,
+                0,
+                all_levels,
+            )]),
+            0
+        );
     }
 
     #[test]

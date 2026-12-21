@@ -81,7 +81,7 @@ impl super::Session {
             return Ok(false);
         }
 
-        cert.verify_with_clock(clock, cert.binding()).map(|()| true)
+        cert.verify_with_clock(clock, cert.binding(), self.model(), &self.state)
     }
 
     /// Confirms `farkas`'s state binding and re-verifies its exact Farkas infeasibility proof under
@@ -129,6 +129,9 @@ impl super::Session {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<solve::Outcome<'_>, solve::Error> {
+        if let Some(err) = self.history.init_fault {
+            return Err(solve::Error::Invariant(err));
+        }
         driver::SolveDriver::drive(self, request, cancel, clock)
     }
 

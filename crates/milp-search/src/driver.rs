@@ -31,13 +31,15 @@ pub(crate) fn run_solve_driver(
         .collect();
 
     levels::solve_all_levels_with_ablation(
-        request.problem,
-        request.policy,
-        &request.level_overrides,
-        &request.ablation,
-        &request.execution,
-        &sanitized_starts,
-        request.cancel,
+        levels::LevelsSolveRequest {
+            problem: request.problem,
+            mip_policy: request.policy,
+            level_overrides: &request.level_overrides,
+            ablation: &request.ablation,
+            execution: &request.execution,
+            warm_starts: &sanitized_starts,
+            cancel: request.cancel,
+        },
         &mut MonotoneDualBounds::new(observer),
     )
 }

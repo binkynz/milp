@@ -132,8 +132,10 @@ impl Limits {
             let limit = hold.limit().ceil();
             if let Some(listed) = problem.objectives().level(hold.level())
                 && let Some(row) = listed.row()
-                && let Some(upper) = limit.checked_sub(listed.offset())
             {
+                let upper = limit
+                    .checked_sub(listed.offset())
+                    .ok_or_else(|| invariant::Error::new(&"space::hold::Limits::of"))?;
                 rows.push((row, upper));
             }
             let effect = lowering.hold(hold.level(), limit)?;
@@ -168,5 +170,63 @@ pub trait HoldLowering {
     /// support as singleton graph colors during symmetry detection.
     fn is_equivariant(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::invariant;
+    use crate::problem::{builder, column, constraint, objective, scalar, value};
+
+    struct NoopLowering;
+
+    impl super::HoldLowering for NoopLowering {
+        fn hold(
+            &self,
+            _level: objective::LevelId,
+            _value: i128,
+        ) -> Result<super::Effect, invariant::Error> {
+            Ok(super::Effect::default())
+        }
+
+        fn cap(
+            &self,
+            _level: objective::LevelId,
+            _value: i128,
+        ) -> Result<super::Effect, invariant::Error> {
+            Ok(super::Effect::default())
+        }
+
+        fn support(&self, _level: objective::LevelId) -> (Vec<column::Id>, Vec<constraint::Id>) {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    #[test]
+    fn limits_of_returns_error_on_offset_subtraction_overflow() {
+        let mut b = builder::Builder::new();
+        let x = b.add_binary().unwrap();
+        let row = b
+            .add_linear(
+                vec![(x, 1)],
+                scalar::LinearRange::le(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        let obj = b.objective(vec![(x, 1)]).unwrap();
+        let lvl = b
+            .level(objective::Level::new(
+                obj,
+                i128::MIN,
+                None,
+                objective::HoldRule::Exact,
+                Some(row),
+                objective::Position::Last,
+            ))
+            .unwrap();
+        let prob = b.build().unwrap();
+
+        let hold = super::Hold::new(lvl, value::Value::from(1));
+        assert!(super::Limits::of(&prob, &NoopLowering, &[hold]).is_err());
     }
 }

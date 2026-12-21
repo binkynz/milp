@@ -1,9 +1,9 @@
 //! Store the free-column correction system A_Fᵀ δ = R_F in flat compressed rows and column-appearance lists with exact substitution and verification, because singleton peeling needs O(1) slice lookups and exact arithmetic without pointer-chasing.
 
+use milp_core::index::{self, Key as _};
 use milp_exact::integer;
 
 use crate::bound::effort;
-use crate::index::{self, Key as _};
 use crate::{counter, slot};
 
 // Typed index of an unknown row delta inside a peeling system.

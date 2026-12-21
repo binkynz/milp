@@ -17,7 +17,8 @@ pub mod term;
 mod tests {
     use std::sync;
 
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::model::{
         self, column, objective, row, {builder, fixture},
     };
@@ -507,7 +508,8 @@ mod tests {
 
 use std::{fmt, sync};
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::session::rowset;
 use crate::{bound, counter, slot, sparse};
 

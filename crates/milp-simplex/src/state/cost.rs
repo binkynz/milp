@@ -7,7 +7,8 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - Philip E. Gill, Walter Murray, Michael A. Saunders, Margaret H. Wright (1989). A practical anti-cycling procedure for linearly constrained optimization. Mathematical Programming 45(1-3):437-474.
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::model::{self, objective};
 use crate::{counter, scale, session, slot};
 

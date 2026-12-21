@@ -151,8 +151,7 @@ impl WorkerState {
         let mut branch_selector = select::ReliabilitySelector::new(seed);
         branch_selector.set_total_integer_cols(total_integer_cols);
 
-        let trail =
-            trail::BranchTrail::from_model(&ctx.problems.kernel_model, ctx.objective.base_validity);
+        let trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
         let root_trail_mark = trail.mark();
         let root_lp_mark = lp.mark();
         let num_cols = ctx.problems.problem.columns().len();

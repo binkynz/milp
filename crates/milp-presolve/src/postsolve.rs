@@ -112,6 +112,20 @@ pub enum PostsolveError {
         /// Target original column slot.
         column: usize,
     },
+    /// Objective rank level count disagreed with the supplied objective mapping.
+    #[error("rank level count {got} does not match expected {expected}")]
+    RankWidthMismatch {
+        /// Supplied rank level count.
+        got: usize,
+        /// Expected objective mapping length.
+        expected: usize,
+    },
+    /// Adjusting a rank level by its objective offset overflowed exact arithmetic.
+    #[error("rank offset adjustment failed at level {level}")]
+    RankAdjustmentFailed {
+        /// Zero-based rank level index.
+        level: usize,
+    },
 }
 
 /// Internal bidirectional reconstruction map.
@@ -276,17 +290,31 @@ impl Postsolve {
             match step {
                 working::Transform::Merge(m) => {
                     let rem = out.get(m.rep as usize).copied().unwrap_or(0);
-                    let take = rem
-                        .saturating_sub(i128::from(m.rep_lower))
-                        .clamp(i128::from(m.absorbed_lower), i128::from(m.absorbed_upper));
+                    let shifted = rem.checked_sub(i128::from(m.rep_lower)).ok_or(
+                        PostsolveError::SubstitutionFailed {
+                            column: m.rep as usize,
+                        },
+                    )?;
+                    let take =
+                        shifted.clamp(i128::from(m.absorbed_lower), i128::from(m.absorbed_upper));
+                    let leftover =
+                        rem.checked_sub(take)
+                            .ok_or(PostsolveError::SubstitutionFailed {
+                                column: m.rep as usize,
+                            })?;
                     if let Some(o) = out.get_mut(m.absorbed as usize) {
                         *o = take;
                     }
                     if let Some(o) = out.get_mut(m.rep as usize) {
-                        *o = rem.saturating_sub(take);
+                        *o = leftover;
                     }
                 }
                 working::Transform::Substitute(formula) => {
+                    if formula.denom <= 0 {
+                        return Err(PostsolveError::SubstitutionFailed {
+                            column: formula.column as usize,
+                        });
+                    }
                     let denom = i128::from(formula.denom);
                     let mut num = formula.rhs;
                     for &(slot, coeff) in &formula.terms {
@@ -392,6 +420,11 @@ impl Postsolve {
                     }
                 }
                 working::Transform::Substitute(formula) => {
+                    if formula.denom <= 0 {
+                        return Err(PostsolveError::SubstitutionFailed {
+                            column: formula.column as usize,
+                        });
+                    }
                     let denom = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
                         formula.denom,
                     ));
@@ -467,6 +500,11 @@ impl Postsolve {
                     }
                 }
                 working::Transform::Substitute(formula) => {
+                    if formula.denom <= 0 {
+                        return Err(PostsolveError::SubstitutionFailed {
+                            column: formula.column as usize,
+                        });
+                    }
                     let denom = (i128::from(formula.denom)).to_f64().unwrap_or(1.0);
                     let mut num = formula.rhs.to_f64().unwrap_or(0.0);
                     for &(slot, coeff) in &formula.terms {
@@ -559,15 +597,41 @@ impl Postsolve {
     }
 
     /// Adjusts an original lexicographic objective rank for reduced-space objective comparisons.
-    pub fn crush_rank(&self, rank: &space::Rank) -> Result<space::Rank, PostsolveError> {
+    ///
+    /// `level_objectives` maps each position in `rank.levels()` to its owning
+    /// [`problem::objective::ObjectiveId`] so offsets follow objective identity even when
+    /// levels are reordered or omit an objective.
+    pub fn crush_rank(
+        &self,
+        rank: &space::Rank,
+        level_objectives: &[problem::objective::ObjectiveId],
+    ) -> Result<space::Rank, PostsolveError> {
         let Some(map) = &self.map else {
             return Ok(rank.clone());
         };
+        if rank.levels().len() != level_objectives.len() {
+            return Err(PostsolveError::RankWidthMismatch {
+                got: rank.levels().len(),
+                expected: level_objectives.len(),
+            });
+        }
         let mut adjusted = Vec::with_capacity(rank.levels().len());
-        for (idx, &lvl_val) in rank.levels().iter().enumerate() {
-            let shift = map.obj_offsets.get(idx).copied().unwrap_or(0);
-            let shifted = problem::value::Value::ratio(shift, 1)
-                .map_or(lvl_val, |s| lvl_val.saturating_sub(s));
+        for (level, (&lvl_val, &obj_id)) in rank
+            .levels()
+            .iter()
+            .zip(level_objectives.iter())
+            .enumerate()
+        {
+            let shift = map.obj_offsets.get(obj_id.slot()).copied().unwrap_or(0);
+            let shifted = if shift == 0 {
+                lvl_val
+            } else {
+                let offset = problem::value::Value::ratio(shift, 1)
+                    .ok_or(PostsolveError::RankAdjustmentFailed { level })?;
+                lvl_val
+                    .checked_sub(offset)
+                    .ok_or(PostsolveError::RankAdjustmentFailed { level })?
+            };
             adjusted.push(shifted);
         }
 
@@ -627,6 +691,131 @@ mod tests {
         assert_eq!(
             post.crush(&orig),
             Err(super::PostsolveError::SubstitutionFailed { column: c0.slot() })
+        );
+    }
+
+    #[test]
+    fn uncrush_methods_reject_non_positive_formula_denom() {
+        let c0 = problem::column::Id::new(0);
+        for bad_denom in [0_i64, -1_i64] {
+            let formula = working::Formula {
+                column: 1,
+                denom: bad_denom,
+                rhs: 0,
+                terms: vec![(0, 1)],
+            };
+            let map = super::PostsolveMap {
+                orig_cols: 2,
+                reduced_cols: 1,
+                col_fates: vec![super::Fate::Kept(c0), super::Fate::Substituted(0)],
+                row_fates: Vec::new(),
+                reduced_to_orig: vec![c0],
+                substitutions: vec![formula.clone()],
+                transforms: vec![working::Transform::Substitute(formula)],
+                obj_offsets: Vec::new(),
+                runs: Vec::new(),
+            };
+            let post = super::Postsolve::from_map(map, Vec::new());
+            let expected_err = super::PostsolveError::SubstitutionFailed { column: 1 };
+
+            assert_eq!(
+                post.try_uncrush(&space::Point::new(vec![1])),
+                Err(expected_err.clone())
+            );
+            assert_eq!(
+                post.uncrush_rational(&[milp_exact::number::Rational::one()]),
+                Err(expected_err.clone())
+            );
+            assert_eq!(
+                post.uncrush_relaxed(&space::Relaxed::new(vec![1.0])),
+                Err(expected_err)
+            );
+        }
+    }
+
+    #[test]
+    fn try_uncrush_merge_uses_checked_sub_on_overflow() {
+        let c0 = problem::column::Id::new(0);
+        let c1 = problem::column::Id::new(1);
+        let c2 = problem::column::Id::new(2);
+        let map = super::PostsolveMap {
+            orig_cols: 3,
+            reduced_cols: 1,
+            col_fates: vec![
+                super::Fate::Kept(c0),
+                super::Fate::Substituted(0),
+                super::Fate::Merged {
+                    into: c1,
+                    upper: 10,
+                },
+            ],
+            row_fates: Vec::new(),
+            reduced_to_orig: vec![c0],
+            substitutions: Vec::new(),
+            transforms: vec![
+                working::Transform::Merge(working::ParallelMerge {
+                    absorbed: 2,
+                    rep: 1,
+                    absorbed_lower: 0,
+                    absorbed_upper: 10,
+                    rep_lower: 1,
+                }),
+                working::Transform::Substitute(working::Formula {
+                    column: 1,
+                    denom: 1,
+                    rhs: i128::MIN,
+                    terms: Vec::new(),
+                }),
+            ],
+            obj_offsets: Vec::new(),
+            runs: Vec::new(),
+        };
+        let post = super::Postsolve::from_map(map, Vec::new());
+        assert_eq!(
+            post.try_uncrush(&space::Point::new(vec![0])),
+            Err(super::PostsolveError::SubstitutionFailed { column: c1.slot() })
+        );
+        let _ = c2;
+    }
+
+    #[test]
+    fn crush_rank_maps_objective_ids_and_checks_overflow() {
+        let c0 = problem::column::Id::new(0);
+        let map = super::PostsolveMap {
+            orig_cols: 1,
+            reduced_cols: 1,
+            col_fates: vec![super::Fate::Kept(c0)],
+            row_fates: Vec::new(),
+            reduced_to_orig: vec![c0],
+            substitutions: Vec::new(),
+            transforms: Vec::new(),
+            obj_offsets: vec![10, 200, i128::MIN],
+            runs: Vec::new(),
+        };
+        let post = super::Postsolve::from_map(map, Vec::new());
+        let o0 = problem::objective::ObjectiveId::new(0);
+        let o1 = problem::objective::ObjectiveId::new(1);
+        let o2 = problem::objective::ObjectiveId::new(2);
+
+        // Reordered levels omitting o0: level 0 -> o1 (offset 200).
+        let rank = space::Rank::new(vec![problem::value::Value::from(500_i128)], Vec::new());
+        let crushed = post.crush_rank(&rank, &[o1]).expect("crush_rank");
+        assert_eq!(crushed.levels(), &[problem::value::Value::from(300_i128)]);
+
+        // Width mismatch fails loudly.
+        assert_eq!(
+            post.crush_rank(&rank, &[o0, o1]),
+            Err(super::PostsolveError::RankWidthMismatch {
+                got: 1,
+                expected: 2,
+            })
+        );
+
+        // i128::MIN offset fails loudly instead of silently leaving level unshifted.
+        let zero_rank = space::Rank::new(vec![problem::value::Value::from(0_i128)], Vec::new());
+        assert_eq!(
+            post.crush_rank(&zero_rank, &[o2]),
+            Err(super::PostsolveError::RankAdjustmentFailed { level: 0 })
         );
     }
 }

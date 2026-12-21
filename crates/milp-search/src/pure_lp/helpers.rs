@@ -145,7 +145,6 @@ pub(super) fn build_optimality_witness(
     problem: &problem::Problem,
     cand: &state::IncumbentCandidate,
     active_level: problem::objective::LevelId,
-    _exact_obj: &number::Rational,
 ) -> Option<proof::Optimality> {
     let rats: Vec<number::Rational> = cand
         .original_point
@@ -159,7 +158,7 @@ pub(super) fn build_optimality_witness(
 
     Some(proof::Optimality::new(
         cand.original_point.clone(),
-        cand.rank.clone(),
+        cand.rank.clone()?,
         active_level,
     ))
 }

@@ -210,7 +210,7 @@ fn fix_counter_counts_each_newly_fixed_ranked_column_once() {
     let mut tr = trail::Trail::from_model(&km);
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     // `y` is not ranked, so fixing it is not progress.
-    let pos_of_col = vec![0, usize::MAX, 1];
+    let pos_of_col = vec![Some(0), None, Some(1)];
     let mut counter = super::ranking::FixCounter {
         stamp: vec![0; 3],
         generation: 0,
@@ -1156,4 +1156,45 @@ impl super::LockFixingObserver for TestObserver {
             .map_or(0, |s| s.iter().filter(|&&seen| !seen).count());
         self.holes_in_eval_prefix = self.holes_in_eval_prefix.saturating_add(holes);
     }
+}
+
+#[test]
+fn pick_best_guard_skips_unranked_hub_columns() {
+    let mut b = problem::builder::Builder::new();
+    let u = b.add_binary().expect("u");
+    let x = b.add_binary().expect("x");
+    b.add_linear_domain(
+        vec![(u, -1), (x, 1)],
+        milp_core::domain::Range::AtLeast(1),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("row");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        vec![(x, 1)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let tr = trail::Trail::from_model(&km);
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let tracker = super::guard_cover::GuardCoverTracker {
+        hub_cols: vec![u.slot(), x.slot()],
+        hub_enable_val: vec![Some(1), Some(1)],
+        hub_rows: vec![vec![0], vec![]],
+        row_covered: vec![0],
+        hub_active: vec![false, false],
+        uncovered_rows: 1,
+        undo_log: Vec::new(),
+        hub_undo: Vec::new(),
+        base_entries_len: 0,
+        synced_entries: 0,
+    };
+    // `u` is unranked (`None`), so `pick_best_guard` must skip it instead of returning `usize::MAX`.
+    let pos_of_col = vec![None, Some(0)];
+    assert_eq!(
+        tracker.pick_best_guard(&pos_of_col, 0, &tr, &km, &mut clk),
+        None
+    );
 }

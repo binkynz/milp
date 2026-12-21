@@ -8,7 +8,8 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::sifting::working_set;
 use crate::state;
 use crate::{scale, session, slot};
@@ -27,8 +28,15 @@ const MAX_ADMIT_BATCH: usize = 1_024;
 pub(crate) enum OuterPriceMode {
     /// Phase II pricing using `d_j = c_j - y^T a_j`.
     PhaseII,
-    /// Phase I pricing using `d_j^I = - (y^I)^T a_j`.
-    PhaseI,
+    /// Phase I pricing using `d_j^I = - (y^I)^T a_j` carrying the Farkas ray row position.
+    PhaseI { farkas_pos: slot::Position },
+}
+
+impl OuterPriceMode {
+    #[inline]
+    pub(crate) const fn is_phase_i(self) -> bool {
+        matches!(self, Self::PhaseI { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -152,7 +160,7 @@ impl OuterPriceCursor {
                 if !self.heap.is_empty() {
                     return Ok(OuterPriceOutcome::Admit(self.drain_admitted(working_set)));
                 }
-                if self.mode == OuterPriceMode::PhaseI && self.phase1_tol_scale > 1e-5 {
+                if self.mode.is_phase_i() && self.phase1_tol_scale > 1e-5 {
                     self.phase1_tol_scale = (self.phase1_tol_scale * 0.01).max(1e-5);
                     self.scanned_unbroken = 0;
                     continue;
@@ -162,7 +170,7 @@ impl OuterPriceCursor {
 
             let tol = match self.mode {
                 OuterPriceMode::PhaseII => dual_tol,
-                OuterPriceMode::PhaseI => (dual_tol * self.phase1_tol_scale).max(1e-13),
+                OuterPriceMode::PhaseI { .. } => (dual_tol * self.phase1_tol_scale).max(1e-13),
             };
             let batch = remaining_circle.min(PRICE_BATCH);
             let mut ops = 0_u64;
@@ -190,7 +198,7 @@ impl OuterPriceCursor {
                 let dot = dot_column(col_rows, col_vals, y_values, acc_mode, missing)?;
                 let cost = match self.mode {
                     OuterPriceMode::PhaseII => *working_costs.get(slot as usize).ok_or(missing)?,
-                    OuterPriceMode::PhaseI => 0.0,
+                    OuterPriceMode::PhaseI { .. } => 0.0,
                 };
                 let d = cost - dot;
                 let x = *primals.get(slot as usize).ok_or(missing)?;
@@ -231,7 +239,7 @@ impl OuterPriceCursor {
                 if !self.heap.is_empty() {
                     return Ok(OuterPriceOutcome::Admit(self.drain_admitted(working_set)));
                 }
-                if self.mode == OuterPriceMode::PhaseI && self.phase1_tol_scale > 1e-5 {
+                if self.mode.is_phase_i() && self.phase1_tol_scale > 1e-5 {
                     self.phase1_tol_scale = (self.phase1_tol_scale * 0.01).max(1e-5);
                     self.scanned_unbroken = 0;
                     continue;

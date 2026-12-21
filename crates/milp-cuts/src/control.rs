@@ -69,6 +69,7 @@ pub(crate) enum ConservationPresence {
 #[derive(Clone, Debug)]
 pub(crate) struct CachedDerivedVubs {
     pub(crate) sig: (usize, u64),
+    pub(crate) certified: policy::CertifiedMode,
     pub(crate) index: vub::DerivedVubIndex,
 }
 

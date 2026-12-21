@@ -74,8 +74,8 @@ pub(super) fn run_stage(
     } else {
         None
     };
-    let job_spec_for = move |job_index: usize| {
-        let job_budget = stage_plan.job_budget_for_index(job_index);
+    let job_spec_for = move |_job_index: usize| {
+        let job_budget = stage_plan.job_budget_for_index();
         let completion_headroom =
             sibling_cap.map_or(0, |cap| cap.min(job_budget.max(sibling_floor)));
         job::JobSpec {
@@ -110,8 +110,8 @@ pub(super) fn run_stage(
             .max(1)
         }
     });
-    let frame_cap_for = move |job_spec: job::JobSpec, job_index: usize| {
-        let (num, den) = stage_plan.job_weight_fraction(job_index);
+    let frame_cap_for = move |job_spec: job::JobSpec, _job_index: usize| {
+        let (num, den) = stage_plan.job_weight_fraction();
         let share = stage_outer_rem.map(|rem| (rem.saturating_mul(num) / den).max(1));
         clip_to_budget(job_spec.frame_sub_ticks, share)
     };

@@ -11,7 +11,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{self, objective};
 use crate::{policy, scale, slot};
 

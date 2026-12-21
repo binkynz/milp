@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
+use milp_core::index::Key as _;
+
 use crate::dual::devex_weight as weight;
-use crate::index::Key as _;
 use crate::model::{
     self, column, row, {builder, fixture, generator},
 };
@@ -136,14 +137,14 @@ fn owed(works: impl IntoIterator<Item = crate::basis::work::Work>) -> crate::bas
 
 fn objective(engine: &mut session::Session) -> f64 {
     match engine.solve(request()).unwrap() {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     }
 }
 
 fn solve_pivots(engine: &mut session::Session) -> (f64, u64) {
     match engine.solve(request()).unwrap() {
-        solve::Outcome::Optimal(view) => (view.objective(), engine.counters().pivots),
+        solve::Outcome::Optimal(view) => (view.objective().unwrap(), engine.counters().pivots),
         other => panic!("{other:?}"),
     }
 }
@@ -1052,14 +1053,14 @@ fn replace_objective_preserves_primal_weights_and_factored_basis() {
         ));
         // For Method::Auto on this cold LP, force Primal to own the warm basis first when Dual ran cold.
         if sess.last_engine() != session::ActiveEngine::Primal {
-            sess.set_method(policy::Method::Primal);
+            sess.set_method(policy::Method::Primal).unwrap();
             let same_obj = fixture::terms([(x0, -5), (x1, -4), (x2, -2), (x3, -1)]);
             sess.replace_objective(same_obj).unwrap();
             assert!(matches!(
                 sess.solve(req).unwrap(),
                 solve::Outcome::Optimal(_)
             ));
-            sess.set_method(method);
+            sess.set_method(method).unwrap();
         }
 
         let weights_before = sess
@@ -1169,7 +1170,7 @@ fn replace_objective_after_bound_or_dual_switch_stays_sound() {
     );
 
     // Switching to Dual and altering bounds/basis before returning to Primal must reseed weights.
-    sess.set_method(policy::Method::Dual);
+    sess.set_method(policy::Method::Dual).unwrap();
     assert_eq!(
         sess.tighten(x0, crate::bound::Side::Lower, 3).unwrap(),
         crate::bound::Tightened::Applied
@@ -1178,7 +1179,7 @@ fn replace_objective_after_bound_or_dual_switch_stays_sound() {
         sess.solve(req).unwrap(),
         solve::Outcome::Optimal(_)
     ));
-    sess.set_method(policy::Method::Primal);
+    sess.set_method(policy::Method::Primal).unwrap();
     sess.replace_objective(fixture::terms([(x0, 2), (x1, 3)]))
         .unwrap();
     let opt_after_dual = match sess.solve(req).unwrap() {
@@ -1189,4 +1190,22 @@ fn replace_objective_after_bound_or_dual_switch_stays_sound() {
         (opt_after_dual - 7.5).abs() <= 1e-8,
         "expected optimal value 7.5 at x0=3,x1=0.5; got {opt_after_dual}"
     );
+}
+
+#[test]
+fn set_perturbation_seed_updates_basis_tolerances_on_dual_session() {
+    let mut b = builder::Builder::new();
+    let x = b.column(fixture::bounds(0, 5)).unwrap();
+    let (b, _) = b.objective(fixture::terms([(x, 1)])).unwrap();
+    let model = Arc::new(b.build());
+    let mut policy = policy::SimplexPolicy::default();
+    policy.method = policy::Method::Dual;
+    let initial_seed = policy.perturbation.seed;
+    let new_seed = initial_seed.wrapping_add(12345);
+    let mut sess = session::Session::new(model, policy);
+
+    assert_eq!(sess.basis.tolerances().perturbation.seed, initial_seed);
+    sess.set_perturbation_seed(new_seed);
+    assert_eq!(sess.basis.tolerances().perturbation.seed, new_seed);
+    assert_eq!(sess.spec.settings.perturbation.seed, new_seed);
 }

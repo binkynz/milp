@@ -139,7 +139,7 @@ fn worker_cut_sync_detects_pool_eviction_and_generation_reuse_cleanly() {
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -234,7 +234,7 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -408,7 +408,7 @@ fn single_worker_execute_preserves_plunge_child_order() {
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(2))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -568,7 +568,7 @@ fn worker_cut_sync_retains_root_cuts_in_generation_order_before_tree_cuts() {
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -687,7 +687,7 @@ fn worker_cut_sync_scales_past_256_active_root_cuts_without_thrashing() {
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -775,7 +775,7 @@ fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -931,7 +931,7 @@ fn node_batch_executes_credit_gated_live_node_dive_without_tree_heur_slot() {
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -1094,7 +1094,7 @@ fn live_node_dive_not_suppressed_by_tie_bound_on_earlier_lex_level() {
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -1210,7 +1210,7 @@ fn worker_tree_heur_candidate_sets_found_candidate_and_skips_redundant_live_dive
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -1334,7 +1334,7 @@ fn live_dive_does_not_refill_after_restart_slot_rebuild_and_scales_across_worker
                     last_writer: None,
                 },
                 pseudocosts: super::snapshot::SharedTableSnapshot {
-                    table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                    table: Some(Arc::new(super::branch::PseudocostTable::new())),
                     rev: 1,
                     last_writer: None,
                 },
@@ -1456,7 +1456,7 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
                 last_writer: None,
             },
             pseudocosts: super::snapshot::SharedTableSnapshot {
-                table: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+                table: Some(Arc::new(super::branch::PseudocostTable::new())),
                 rev: 1,
                 last_writer: None,
             },
@@ -1703,4 +1703,106 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
     assert!(slot.local_clauses.clause_validity(stale_id).is_none());
     assert!(slot.local_clauses.clause_validity(node_local_id).is_none());
     assert_eq!(slot.local_clauses.clause_validity(g_id), Some(global));
+}
+
+#[test]
+fn cut_sync_skips_diverged_local_pool_when_table_is_none_and_syncs_coord_pool() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    b.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtLeast(1),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("row");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        vec![(x0, 1), (x1, 1)],
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .expect("obj");
+    let prob = Arc::new(b.build().expect("prob"));
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let mip = policy::MipPolicy::default();
+    let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 1).expect("slot");
+
+    let proof = cut_proof::CutProof::combined(
+        ctx.objective.base_validity,
+        cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
+    );
+    let local_cut =
+        cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x0, 1)], 1, proof.clone()).expect("local cut");
+    let coord_cut =
+        cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x1, 1)], 1, proof).expect("coord cut");
+    let _local_ref = slot.local_pool.insert(local_cut).expect("ins local");
+    let mut coord_pool = pool::CutPool::with_capacity(16);
+    let coord_ref = coord_pool.insert(coord_cut).expect("ins coord");
+
+    let make_view = |table: Option<Arc<pool::CutPool>>| super::EpochSharedView {
+        ctx: Arc::clone(&ctx),
+        mip_policy: mip,
+        tables: super::snapshot::EpochSharedTables {
+            pool: super::snapshot::SharedTableSnapshot {
+                table,
+                rev: 1,
+                last_writer: Some((clock::WorkerId::MAIN, 0)),
+            },
+            clauses: super::snapshot::SharedTableSnapshot {
+                table: None,
+                rev: 0,
+                last_writer: None,
+            },
+            pseudocosts: super::snapshot::SharedTableSnapshot {
+                table: None,
+                rev: 0,
+                last_writer: None,
+            },
+        },
+        bounds: super::snapshot::EpochBoundsSnapshot {
+            global_fixings: Arc::new(Vec::new()),
+            best_dual_bound: None,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            nodes_explored: 0,
+        },
+        primals: super::snapshot::EpochPrimalSnapshots {
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            root_primals: None,
+            frac_snapshot: None,
+        },
+        clock_ctx: super::snapshot::EpochClockContext {
+            remaining_work_sub_ticks: None,
+            epoch_index: 0,
+            metrics: metrics::Metrics::new(),
+            level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
+        },
+        runtime: super::snapshot::EpochRuntimeMeta {
+            heur_scheduler: Arc::new(scheduler::HeurScheduler::default()),
+            search_regime: milp_model::kernel::regime::SearchRegime::default(),
+            topology: worker::ExecutionTopology::SingleWorker,
+            num_workers: 1,
+        },
+        #[cfg(feature = "vipr")]
+        vipr: super::snapshot::EpochViprContext {
+            snapshot: None,
+            leaf_model: None,
+        },
+    };
+
+    // With `table: None`, cut_sync must NOT read `slot.local_pool` or advance `cuts_rev`.
+    sync_worker_pool_cuts(&mut slot, &make_view(None)).expect("skip none");
+    assert!(slot.worker_cuts.is_empty());
+    assert_eq!(slot.cursors.cuts_rev, 0);
+
+    // With authoritative coordinator pool, cut_sync adopts coord_pool's StampedRowRef.
+    sync_worker_pool_cuts(&mut slot, &make_view(Some(Arc::new(coord_pool)))).expect("sync coord");
+    assert_eq!(slot.cursors.cuts_rev, 1);
+    assert_eq!(slot.worker_cuts.len(), 1);
+    assert_eq!(slot.worker_cuts.first().map(|r| r.stamped), Some(coord_ref));
 }

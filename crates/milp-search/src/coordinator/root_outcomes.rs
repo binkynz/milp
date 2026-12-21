@@ -155,6 +155,7 @@ pub(super) fn handle_root_unbounded(
         &mut ray_clock,
     );
     global_clock.merge_deltas([ray_clock.take_delta()]);
+    let ray = ray?;
     let valid_at_orig =
         base_pt.is_some() || !search::recession::has_unfixed_indicators_or_families(orig_prob);
     let (status, verified_ray) = match ray {
@@ -293,7 +294,8 @@ pub(super) fn handle_root_optimal(
         crate::ViprStatus::NotRequested
     };
     let inc_obj = final_inc.as_ref().map(|i| i.point.objective.clone());
-    let keep_reduced = slice_policy::retain_tables(table_retention, &ctx_arc);
+    let keep_reduced =
+        slice_policy::retain_tables(table_retention, &ctx_arc, &carried_orig_fixings);
     let surviving = records::select_surviving_tables(
         keep_reduced,
         input.clone_state,
@@ -472,10 +474,9 @@ pub(super) fn handle_root_stopped(
             None,
             (mip_policy, cancel),
             &mut ray_clock,
-        )
-        .ok();
+        );
         global_clock.merge_deltas([ray_clock.take_delta()]);
-        orig
+        orig?.ok()
     } else {
         None
     };

@@ -469,6 +469,67 @@ ENDATA
 }
 
 #[test]
+fn mps_checker_rejects_indicators_and_sos_sections() {
+    let rat = |n: i64| num_rational::BigRational::from_integer(num_bigint::BigInt::from(n));
+    let ind_text = "\
+NAME          IND_CHECK
+ROWS
+ N  OBJ
+ G  R_IND
+COLUMNS
+    Z         OBJ                  1
+    X         R_IND                1
+RHS
+    RHS1      R_IND                2
+BOUNDS
+ BV BND       Z
+ UP BND       X                    4
+INDICATORS
+ IF R_IND     Z                    1
+ENDATA
+";
+    let ind_mps = milp_format::mps::Mps::parse(ind_text).unwrap();
+    let ind_checker = milp_bench::checker::mps::MpsChecker::new(&ind_mps);
+    assert!(matches!(
+        ind_checker.check_feasible(&[rat(0), rat(0)]),
+        Err(milp_bench::checker::Rejection::Certificate { .. })
+    ));
+    assert!(matches!(
+        ind_checker.check_ray(&[(0, rat(1))], milp_bench::checker::Integrality::Relaxed),
+        Err(milp_bench::checker::Rejection::Certificate { .. })
+    ));
+
+    let sos_text = "\
+NAME          SOS_CHECK
+OBJSENSE
+    MAX
+ROWS
+ N  OBJ
+COLUMNS
+    X         OBJ                  1
+    Y         OBJ                  1
+BOUNDS
+ BV BND       X
+ BV BND       Y
+SOS
+ S1 S_ONE
+    X         1
+    Y         2
+ENDATA
+";
+    let sos_mps = milp_format::mps::Mps::parse(sos_text).unwrap();
+    let sos_checker = milp_bench::checker::mps::MpsChecker::new(&sos_mps);
+    assert!(matches!(
+        sos_checker.check_feasible(&[rat(1), rat(1)]),
+        Err(milp_bench::checker::Rejection::Certificate { .. })
+    ));
+    assert!(matches!(
+        sos_checker.check_ray(&[(0, rat(1))], milp_bench::checker::Integrality::Relaxed),
+        Err(milp_bench::checker::Rejection::Certificate { .. })
+    ));
+}
+
+#[test]
 fn milp_checker_rejects_out_of_range_indicator_literal_and_checks_all_levels() {
     use milp_core::domain;
     use milp_core::problem::{self, column, constraint, metadata, objective};
@@ -985,7 +1046,12 @@ fn settings_json_ablation_overrides_run_multilevel_exact() {
     assert_eq!(row.id.instance, "cond_card_cover_30x15");
     assert_eq!(row.outcome.check, "met");
     assert!(row.anytime.has_incumbent);
-    assert_eq!(row.outcome.objective, "1");
+    assert!(row.anytime.levels_done >= 1);
+    if row.anytime.rel_gap.is_some_and(|g| g > 0.0) {
+        assert_ne!(row.outcome.objective, row.outcome.bound);
+    } else {
+        assert_eq!(row.outcome.objective, "1");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

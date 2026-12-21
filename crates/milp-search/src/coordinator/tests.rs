@@ -179,3 +179,114 @@ fn deferred_root_polish_lifts_near_integer_bound_once_incumbent_enters_window() 
         Some(number::Rational::from(1_i128))
     );
 }
+
+#[test]
+fn restore_carried_pseudocosts_flushes_pending_alongside_cached_table() {
+    let mut mip = policy::MipPolicy::default();
+    mip.branch.sb_backoff.enabled = policy::Switch::On;
+    mip.branch.sb_backoff.zero_gain_trigger_rounds =
+        policy::PositiveCount::new(1, "zero_gain_trigger_rounds").expect("nz");
+    mip.branch.sb_backoff.base_cooldown_nodes =
+        policy::PositiveCount::new(4, "base_cooldown_nodes").expect("nz");
+
+    let mut coord = crate::commit::CoordinatorState::new(crate::commit::CoordinatorInit {
+        mip_policy: mip,
+        frontier: branch::store::FrontierQueue::new(mip.branch.node_selection),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(4),
+        fixings: branch::reduced_costs::GlobalFixingTable::new(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    let rev_before = coord.tables.pseudocosts.rev;
+
+    // 1. Cached table holds col 0 observation and active cooldown = 4; pending holds col 1
+    // observation and cooldown_steps = 1 (consuming 1 step down to 3 remaining).
+    let mut cached = branch::PseudocostTable::new();
+    cached.record_observation(
+        problem::column::Id::new(0),
+        branch::BranchDirection::Down,
+        2_000_000,
+        10,
+    );
+    let mut cached_cooling = cached.clone();
+    cached_cooling.note_sb_round_outcome(branch::SbRoundOutcome::ZeroGain, mip.branch.sb_backoff);
+    let mut pending_obs_and_step = branch::pseudocost::PendingPseudocostUpdates::default();
+    pending_obs_and_step
+        .observations
+        .push(branch::pseudocost::PseudocostObservation {
+            col: problem::column::Id::new(1),
+            dir: branch::BranchDirection::Up,
+            unit_gain_ppm: 5_000_000,
+            probe_work_sub_ticks: 20,
+        });
+    pending_obs_and_step.cooldown_steps = 1;
+
+    super::restore_carried_pseudocosts(
+        &mut coord,
+        Some(Arc::new(cached_cooling)),
+        Some(&pending_obs_and_step),
+        &mip,
+    );
+
+    assert!(coord.tables.pseudocosts.rev > rev_before);
+    let table = &coord.tables.pseudocosts.table;
+    assert!(table.entry(problem::column::Id::new(0)).is_some());
+    assert!(table.entry(problem::column::Id::new(1)).is_some());
+    let mut stepped = table.as_ref().clone();
+    stepped.step_node();
+    stepped.step_node();
+    assert!(stepped.in_cooldown());
+    stepped.step_node();
+    assert!(!stepped.in_cooldown());
+
+    // 2. Cached table has no cooldown; pending holds a ZeroGain SB round alongside it.
+    let rev_before_sb = coord.tables.pseudocosts.rev;
+    let mut pending_sb = branch::pseudocost::PendingPseudocostUpdates::default();
+    pending_sb.sb_rounds.push(branch::SbRoundOutcome::ZeroGain);
+    super::restore_carried_pseudocosts(&mut coord, Some(Arc::new(cached)), Some(&pending_sb), &mip);
+    assert!(coord.tables.pseudocosts.rev > rev_before_sb);
+    assert!(coord.tables.pseudocosts.table.in_cooldown());
+}
+
+#[test]
+fn retain_tables_requires_empty_orig_fixings_under_only_when_identity() {
+    let mut mb = problem::builder::Builder::new();
+    let x = mb.add_binary().expect("x");
+    mb.add_level(
+        problem::objective::Sense::Minimize,
+        vec![(x, 1)],
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .expect("lvl");
+    let prob = Arc::new(mb.build().expect("prob"));
+    let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+    let ctx = branch::state::LevelContext::new(bundle, 0, None);
+    assert!(ctx.problems.postsolve.is_identity());
+
+    let baked = branch::reduced_costs::GlobalFixing::new(
+        x,
+        domain::Side::Upper,
+        0,
+        ctx.objective.cutoff_validity(),
+    );
+
+    assert!(slice_policy::retain_tables(
+        super::restart::finalize::TableRetention::OnlyWhenIdentity,
+        &ctx,
+        &[],
+    ));
+    assert!(!slice_policy::retain_tables(
+        super::restart::finalize::TableRetention::OnlyWhenIdentity,
+        &ctx,
+        &[baked],
+    ));
+    assert!(slice_policy::retain_tables(
+        super::restart::finalize::TableRetention::PreserveWorkingSpace,
+        &ctx,
+        &[baked],
+    ));
+}

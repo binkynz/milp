@@ -150,6 +150,7 @@ pub(super) fn merge_preserved_structure(
 
     let root_val = kernel::structure::global_validity();
     let cols = km.columns();
+    let merged_reps: BTreeSet<u32> = ws.xform.merges().map(|m| m.rep).collect();
 
     let mut seen_cliques: BTreeMap<
         (
@@ -211,7 +212,11 @@ pub(super) fn merge_preserved_structure(
             let mut mapped_members = Vec::with_capacity(rec.members.len());
             let mut all_dropped_falsified = true;
             for m in &rec.members {
-                if let Some(red_c) = orig_to_red.get(m.column.slot()).copied().flatten()
+                let is_merged_rep = u32::try_from(m.column.slot())
+                    .ok()
+                    .is_some_and(|s| merged_reps.contains(&s));
+                if !is_merged_rep
+                    && let Some(red_c) = orig_to_red.get(m.column.slot()).copied().flatten()
                     && cols.get(red_c.slot()).is_some_and(|c| c.binary)
                 {
                     mapped_members.push(kernel::structure::BinaryLiteral {
@@ -219,9 +224,13 @@ pub(super) fn merge_preserved_structure(
                         polarity: m.polarity,
                     });
                 } else {
-                    let fixed = u32::try_from(m.column.slot())
-                        .ok()
-                        .and_then(|s| ws.fixed_value(s));
+                    let fixed = if is_merged_rep {
+                        None
+                    } else {
+                        u32::try_from(m.column.slot())
+                            .ok()
+                            .and_then(|s| ws.fixed_value(s))
+                    };
                     let is_falsified = fixed.is_some_and(|v| match m.polarity {
                         kernel::structure::BinaryPolarity::One => v == 0,
                         kernel::structure::BinaryPolarity::Zero => v == 1,
@@ -270,6 +279,12 @@ pub(super) fn merge_preserved_structure(
                     return;
                 }
             }
+            if u32::try_from(link.target.slot())
+                .ok()
+                .is_some_and(|s| merged_reps.contains(&s))
+            {
+                continue;
+            }
             if let Some(red_target) = orig_to_red.get(link.target.slot()).copied().flatten()
                 && let Some(red_clique_idx) =
                     ca_clique_to_red.get(link.clique_index).copied().flatten()
@@ -314,6 +329,15 @@ pub(super) fn merge_preserved_structure(
                 if clock.is_frame_expired() {
                     return;
                 }
+            }
+            if u32::try_from(edge.trigger.column.slot())
+                .ok()
+                .is_some_and(|s| merged_reps.contains(&s))
+                || u32::try_from(edge.implied.column.slot())
+                    .ok()
+                    .is_some_and(|s| merged_reps.contains(&s))
+            {
+                continue;
             }
             let Some(red_trig) = orig_to_red
                 .get(edge.trigger.column.slot())
@@ -382,7 +406,9 @@ pub(super) fn merge_preserved_structure(
         if clock.is_frame_expired() {
             return;
         }
-        if !matches!(obs.verdict, record::ProbeVerdict::Feasible) {
+        if !matches!(obs.verdict, record::ProbeVerdict::Feasible)
+            || merged_reps.contains(&obs.column)
+        {
             continue;
         }
         let Some(red_trig) = orig_to_red.get(obs.column as usize).copied().flatten() else {
@@ -405,6 +431,9 @@ pub(super) fn merge_preserved_structure(
                 if clock.is_frame_expired() {
                     return;
                 }
+            }
+            if merged_reps.contains(&imp_col) {
+                continue;
             }
             let Some(red_imp) = orig_to_red.get(imp_col as usize).copied().flatten() else {
                 continue;
@@ -439,5 +468,102 @@ fn is_non_trivial_literal(
     match side {
         domain::Side::Lower => spec.lower.finite().is_none_or(|lo| value > lo),
         domain::Side::Upper => spec.upper.finite().is_none_or(|hi| value < hi),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem, space};
+    use milp_model::kernel::{structure, trail};
+
+    use crate::{clique, emit, record, reduce, working};
+
+    #[test]
+    fn merged_representative_drops_stale_gubs_implications_and_probe_observations() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(1, 5).expect("x0");
+        let x1 = b.add_integer(1, 5).expect("x1");
+        let y = b.add_binary().expect("y");
+        let z = b.add_binary().expect("z");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (y, 3)],
+            domain::Range::AtMost(6),
+            tag(0),
+        )
+        .expect("r0");
+        b.add_linear_domain(vec![(y, 1), (z, 1)], domain::Range::Equal(1), tag(1))
+            .expect("r1");
+        b.objective(vec![(x0, 1), (x1, 1), (y, 2), (z, 1)])
+            .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let root_val = structure::global_validity();
+        let mut ca = clique::CliqueAnalysis {
+            cliques: structure::CliqueTable::new(),
+            gubs: structure::GubTable::new(),
+            implications: structure::ImplicationTable::new(),
+            modified: false,
+            cover: clique::cover_index::CoverIndex::default(),
+        };
+        let c_idx = ca.cliques.insert(structure::CliqueRecord {
+            members: vec![
+                structure::BinaryLiteral::new(y, structure::BinaryPolarity::One),
+                structure::BinaryLiteral::new(z, structure::BinaryPolarity::One),
+            ],
+            sense: structure::CliqueSense::ExactlyOne,
+            support: None,
+            validity: root_val,
+        });
+        ca.gubs.insert(structure::GubLink {
+            target: x0,
+            clique_index: c_idx,
+            support: None,
+            validity: root_val,
+        });
+        let _ = ca.implications.insert(structure::ImplicationEdge {
+            trigger: trail::Literal::lower(y, 1),
+            implied: trail::Literal::upper(x0, 2),
+            support: None,
+            validity: root_val,
+        });
+        ws.log.probe_observations.push(record::ProbeObservation {
+            column: u32::try_from(y.slot()).expect("y"),
+            value: 1,
+            verdict: record::ProbeVerdict::Feasible,
+            implied: vec![(
+                u32::try_from(x0.slot()).expect("x0"),
+                domain::Side::Upper,
+                2,
+            )],
+        });
+
+        assert!(
+            reduce::merge_parallel_cols(&mut ws, space::Acceptance::Every, None, &mut clk)
+                .expect("merge")
+        );
+        assert!(ws.log.probe_observations.is_empty());
+
+        let emitted = emit::emit_reduced(&ws, &prob, Some(&ca), &mut clk).expect("emit");
+        // The stale `support: None` GUB link from `ca` must be dropped; any GUB on the reduced
+        // model must come strictly from re-extracting the reduced problem (`support: Some(_)`).
+        assert!(
+            emitted
+                .structure
+                .gubs
+                .links()
+                .iter()
+                .all(|g| g.support.is_some())
+        );
+        assert!(
+            emitted
+                .structure
+                .implications
+                .edges()
+                .iter()
+                .all(|e| e.implied.side != domain::Side::Upper || e.implied.value != 2)
+        );
     }
 }

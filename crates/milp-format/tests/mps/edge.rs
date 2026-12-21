@@ -102,7 +102,18 @@ ENDATA
 
 #[test]
 fn round_trips_a_binary_bound_with_no_value_beside_a_column_named_bnd() {
-    let text = "\
+    let cases = [
+        (" BV SET       1\n", vec![(1, None)]),
+        (" BV BND       1\n", vec![(1, None)]),
+        (
+            " BV BND       BND       1\n",
+            vec![(0, Some(decimal::Decimal::integer(1)))],
+        ),
+        (" BV 1\n", vec![(1, None)]),
+    ];
+    for (line, expected) in cases {
+        let text = format!(
+            "\
 NAME          BINARY
 ROWS
  N  COST
@@ -110,27 +121,19 @@ COLUMNS
     BND       COST      1
     1         COST      1
 BOUNDS
- BV SET       1
- BV BND       BND       1
- BV 1
-ENDATA
-";
-    let (parsed, again) = read_back(text);
-    let bounds: Vec<(usize, Option<decimal::Decimal>)> = parsed
-        .bounds()
-        .iter()
-        .map(|bound| (bound.column, bound.value.clone()))
-        .collect();
+{line}ENDATA
+"
+        );
+        let (parsed, again) = read_back(&text);
+        let bounds: Vec<(usize, Option<decimal::Decimal>)> = parsed
+            .bounds()
+            .iter()
+            .map(|bound| (bound.column, bound.value.clone()))
+            .collect();
 
-    assert_eq!(
-        bounds,
-        vec![
-            (1, None),
-            (0, Some(decimal::Decimal::integer(1))),
-            (1, None)
-        ]
-    );
-    assert_eq!(again, parsed);
+        assert_eq!(bounds, expected, "{line}");
+        assert_eq!(again, parsed, "{line}");
+    }
 }
 
 #[test]
@@ -289,4 +292,73 @@ ENDATA
         let written = parsed.text().unwrap();
         assert_eq!(mps::Mps::parse(&written).unwrap(), parsed);
     }
+}
+
+#[test]
+fn round_trips_fixed_marker_row_with_embedded_spaces_and_scientific_values() {
+    let text = "\
+NAME          FIXEDSC
+ROWS
+ N  'MARKER'
+ L  R   1
+COLUMNS
+    A   1     'MARKER'  2              R   1     1e-11
+RHS
+    RHS       R   1     1e15
+ENDATA
+";
+    let parsed = mps::Mps::parse(text).unwrap();
+    let written = parsed.text().unwrap();
+
+    let marker_line = written
+        .lines()
+        .find(|line| line.starts_with("    A   1     'MARKER'"))
+        .expect("marker entry line");
+    assert_eq!(
+        marker_line.get(39..47),
+        Some("'MARKER'"),
+        "second 'MARKER' row must align at column 39: {marker_line:?}"
+    );
+    assert!(
+        written.contains("1e-11"),
+        "coefficient 1e-11 must stay compact in fixed-format output:\n{written}"
+    );
+    assert!(
+        written.contains("1e15"),
+        "RHS 1e15 must stay compact in fixed-format output:\n{written}"
+    );
+
+    let reparsed = mps::Mps::parse(&written).unwrap();
+    assert_eq!(reparsed, parsed);
+}
+
+#[test]
+fn round_trips_fixed_dot_leading_decimals_with_embedded_spaces() {
+    let text = "\
+NAME          DOTLEAD
+ROWS
+ N  OBJ
+ L  R   1
+ L  R   2
+COLUMNS
+    A   1     R   1     .12345678901
+    A   1     R   2     -.1234567891
+ENDATA
+";
+    let parsed = mps::Mps::parse(text).unwrap();
+    let written = parsed.text().unwrap();
+
+    let pos_line = written
+        .lines()
+        .find(|line| line.starts_with("    A   1") && line.contains("R   1"))
+        .expect("positive decimal line");
+    assert_eq!(pos_line.get(24..36), Some(".12345678901"));
+    let neg_line = written
+        .lines()
+        .find(|line| line.starts_with("    A   1") && line.contains("R   2"))
+        .expect("negative decimal line");
+    assert_eq!(neg_line.get(24..36), Some("-.1234567891"));
+
+    let reparsed = mps::Mps::parse(&written).unwrap();
+    assert_eq!(reparsed, parsed);
 }

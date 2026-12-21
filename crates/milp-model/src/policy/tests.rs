@@ -203,3 +203,98 @@ fn mip_policy_serde_roundtrip_and_default_fill() {
         serde_json::from_str("{}").expect("empty JSON deserializes with defaults");
     assert_eq!(partial, policy::BranchPolicy::default());
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn bounded_newtypes_reject_out_of_range_deserialize() {
+    assert_eq!(
+        serde_json::from_str::<policy::PerMille>("0").expect("min PerMille"),
+        policy::PerMille::ZERO
+    );
+    assert_eq!(
+        serde_json::from_str::<policy::PerMille>("1000").expect("max PerMille"),
+        policy::PerMille::ONE_THOUSAND
+    );
+    assert!(serde_json::from_str::<policy::PerMille>("1001").is_err());
+
+    assert_eq!(
+        serde_json::from_str::<policy::RatioPpm>("0").expect("min RatioPpm"),
+        policy::RatioPpm::ZERO
+    );
+    assert_eq!(
+        serde_json::from_str::<policy::RatioPpm>("1000000").expect("max RatioPpm"),
+        policy::RatioPpm::ONE
+    );
+    assert!(serde_json::from_str::<policy::RatioPpm>("1000001").is_err());
+
+    assert_eq!(
+        serde_json::from_str::<policy::BoundCount>("0").expect("min BoundCount"),
+        policy::BoundCount::ZERO
+    );
+    assert_eq!(
+        serde_json::from_str::<policy::BoundCount>("1000000000").expect("max BoundCount"),
+        policy::BoundCount::const_new(policy::BoundCount::MAX)
+    );
+    assert!(serde_json::from_str::<policy::BoundCount>("1000000001").is_err());
+
+    assert_eq!(
+        serde_json::from_str::<policy::ShiftCap>("0").expect("min ShiftCap"),
+        policy::ShiftCap::ZERO
+    );
+    assert_eq!(
+        serde_json::from_str::<policy::ShiftCap>("30").expect("max ShiftCap"),
+        policy::ShiftCap::const_clamped(policy::ShiftCap::MAX)
+    );
+    assert!(serde_json::from_str::<policy::ShiftCap>("31").is_err());
+    assert!(serde_json::from_str::<policy::ShiftCap>("99").is_err());
+
+    assert_eq!(
+        serde_json::from_str::<policy::WorkerCount>("1").expect("min WorkerCount"),
+        policy::WorkerCount::ONE
+    );
+    assert_eq!(
+        serde_json::from_str::<policy::WorkerCount>("1024").expect("max WorkerCount"),
+        policy::WorkerCount::const_clamped(policy::WorkerCount::MAX)
+    );
+    assert!(serde_json::from_str::<policy::WorkerCount>("0").is_err());
+    assert!(serde_json::from_str::<policy::WorkerCount>("1025").is_err());
+
+    let min_mem = policy::TreeMemoryBytes::MIN;
+    let max_mem = policy::TreeMemoryBytes::MAX;
+    assert_eq!(
+        serde_json::from_str::<policy::TreeMemoryBytes>(&min_mem.to_string())
+            .expect("min TreeMemoryBytes")
+            .get(),
+        min_mem
+    );
+    assert_eq!(
+        serde_json::from_str::<policy::TreeMemoryBytes>(&max_mem.to_string())
+            .expect("max TreeMemoryBytes")
+            .get(),
+        max_mem
+    );
+    assert!(serde_json::from_str::<policy::TreeMemoryBytes>(&(min_mem - 1).to_string()).is_err());
+    assert!(serde_json::from_str::<policy::TreeMemoryBytes>(&(max_mem + 1).to_string()).is_err());
+
+    // Ensure embedded fields inside MipPolicy also fail closed at deserialization.
+    let mut json_val =
+        serde_json::to_value(policy::MipPolicy::default()).expect("MipPolicy to JSON Value");
+    *json_val
+        .pointer_mut("/execution/workers")
+        .expect("execution.workers path") = serde_json::json!(0);
+    assert!(serde_json::from_value::<policy::MipPolicy>(json_val).is_err());
+
+    let mut json_val =
+        serde_json::to_value(policy::MipPolicy::default()).expect("MipPolicy to JSON Value");
+    *json_val
+        .pointer_mut("/cuts/min_ortho_per_mille")
+        .expect("cuts.min_ortho_per_mille path") = serde_json::json!(5_000);
+    assert!(serde_json::from_value::<policy::MipPolicy>(json_val).is_err());
+
+    let mut json_val =
+        serde_json::to_value(policy::MipPolicy::default()).expect("MipPolicy to JSON Value");
+    *json_val
+        .pointer_mut("/lp_bridge/row_scale_max_shift")
+        .expect("lp_bridge.row_scale_max_shift path") = serde_json::json!(99);
+    assert!(serde_json::from_value::<policy::MipPolicy>(json_val).is_err());
+}

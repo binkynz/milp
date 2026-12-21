@@ -71,7 +71,8 @@ pub(crate) fn build_recession_model(
 }
 
 /// Solves the normalized recession LP of `mirror` and returns its optimum as an exact improving
-/// ray in original variable coordinates, or `None` when bounded or undecided.
+/// ray in original variable coordinates (or `None` when bounded or undecided) alongside the
+/// simplex pivots executed on the temporary session.
 #[must_use]
 pub(crate) fn ray(
     mirror: &crate::MirrorView<'_>,
@@ -79,11 +80,13 @@ pub(crate) fn ray(
     budget: simplex_solve::Budget,
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
-) -> Option<crate::LpRay> {
-    match settle(mirror, policy, budget, cancel, work_clock) {
+) -> (Option<crate::LpRay>, u64) {
+    let (verdict, pivots) = settle_with_pivots(mirror, policy, budget, cancel, work_clock);
+    let ray = match verdict {
         RecessionVerdict::Ray(ray) => Some(ray),
         RecessionVerdict::Bounded | RecessionVerdict::Undecided { .. } => None,
-    }
+    };
+    (ray, pivots)
 }
 
 /// Solves the normalized pure-linear recession LP of `mirror` and returns whether an exact
@@ -96,19 +99,38 @@ pub fn settle(
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> RecessionVerdict {
+    settle_with_pivots(mirror, policy, budget, cancel, work_clock).0
+}
+
+/// Solves the normalized pure-linear recession LP of `mirror`, returning both its verdict and the
+/// simplex pivots executed on the temporary session.
+#[must_use]
+pub(crate) fn settle_with_pivots(
+    mirror: &crate::MirrorView<'_>,
+    policy: simplex_policy::SimplexPolicy,
+    budget: simplex_solve::Budget,
+    cancel: Option<&clock::CancelToken>,
+    work_clock: &mut clock::DetClock,
+) -> (RecessionVerdict, u64) {
     if clock::CancelToken::any_cancelled(cancel) {
-        return RecessionVerdict::Undecided {
-            reason: crate::StopReason::Cancelled,
-        };
+        return (
+            RecessionVerdict::Undecided {
+                reason: crate::StopReason::Cancelled,
+            },
+            0,
+        );
     }
 
     let (bounds, rows) = build_recession_model(mirror.prime_bounds, mirror.rows);
     let Ok((mut sess, col_ids, row_ids)) =
         session::model::rebuild_simplex_session(&bounds, &rows, mirror.objective, policy)
     else {
-        return RecessionVerdict::Undecided {
-            reason: crate::StopReason::Aborted,
-        };
+        return (
+            RecessionVerdict::Undecided {
+                reason: crate::StopReason::Aborted,
+            },
+            0,
+        );
     };
 
     let req = simplex_solve::Request::new(budget)
@@ -116,9 +138,12 @@ pub fn settle(
     let solved = match sess.solve_with_clock(req, cancel, work_clock) {
         Ok(out) => out,
         Err(_) => {
-            return RecessionVerdict::Undecided {
-                reason: crate::StopReason::Aborted,
-            };
+            return (
+                RecessionVerdict::Undecided {
+                    reason: crate::StopReason::Aborted,
+                },
+                sess.counters().pivots,
+            );
         }
     };
 
@@ -126,9 +151,12 @@ pub fn settle(
         simplex_solve::Outcome::Optimal(view) => match view.safe() {
             Ok(opt) => opt.map(|s| number::Rational::from_value(s.value())),
             Err(_) => {
-                return RecessionVerdict::Undecided {
-                    reason: crate::StopReason::Aborted,
-                };
+                return (
+                    RecessionVerdict::Undecided {
+                        reason: crate::StopReason::Aborted,
+                    },
+                    sess.counters().pivots,
+                );
             }
         },
         simplex_solve::Outcome::Unsolved(unsolved) => {
@@ -137,17 +165,23 @@ pub fn settle(
                 simplex_solve::Cause::Budget => crate::StopReason::WorkLimit,
                 _ => crate::StopReason::Aborted,
             };
-            return RecessionVerdict::Undecided { reason };
+            return (
+                RecessionVerdict::Undecided { reason },
+                sess.counters().pivots,
+            );
         }
         _ => {
-            return RecessionVerdict::Undecided {
-                reason: crate::StopReason::Aborted,
-            };
+            return (
+                RecessionVerdict::Undecided {
+                    reason: crate::StopReason::Aborted,
+                },
+                sess.counters().pivots,
+            );
         }
     };
 
     if safe_bound.as_ref().is_some_and(|b| !b.is_negative()) {
-        return RecessionVerdict::Bounded;
+        return (RecessionVerdict::Bounded, sess.counters().pivots);
     }
 
     let mut costs_min = vec![0_i64; bounds.len()];
@@ -172,17 +206,24 @@ pub fn settle(
         (match polish::verify_or_polish_optimal(&ctx, &mut sess, cancel, work_clock) {
             Ok(v) => v,
             Err(_) => {
-                return RecessionVerdict::Undecided {
-                    reason: crate::StopReason::Aborted,
-                };
+                return (
+                    RecessionVerdict::Undecided {
+                        reason: crate::StopReason::Aborted,
+                    },
+                    sess.counters().pivots,
+                );
             }
         })
     else {
-        return RecessionVerdict::Undecided {
-            reason: crate::StopReason::Aborted,
-        };
+        return (
+            RecessionVerdict::Undecided {
+                reason: crate::StopReason::Aborted,
+            },
+            sess.counters().pivots,
+        );
     };
 
+    let pivots = sess.counters().pivots;
     let (values, objective) = match reconstructed.primal {
         verify::PrimalCheck::Exact {
             scaled_primals,
@@ -207,45 +248,48 @@ pub fn settle(
         ),
     };
     if !objective.is_negative() {
-        return RecessionVerdict::Bounded;
+        return (RecessionVerdict::Bounded, pivots);
     }
 
     let Some(scaled_steps) = rational::Rational::scale_to_primitive_i128(&values) else {
-        return RecessionVerdict::Undecided {
-            reason: crate::StopReason::Aborted,
-        };
+        return (
+            RecessionVerdict::Undecided {
+                reason: crate::StopReason::Aborted,
+            },
+            pivots,
+        );
     };
-    match validate_steps_mirror(mirror, scaled_steps) {
+    let verdict = match validate_steps_mirror(mirror, scaled_steps) {
         Some(ray) => RecessionVerdict::Ray(ray),
         None => RecessionVerdict::Undecided {
             reason: crate::StopReason::Aborted,
         },
-    }
+    };
+    (verdict, pivots)
 }
 
 /// Scans candidate column and row rays from `view` and returns the first verified unscaled
 /// [`crate::LpRay`].
-#[must_use]
 pub(crate) fn extract_unbounded_ray_mirror(
     mirror: &crate::MirrorView<'_>,
     view: &simplex_solve::solution::View<'_>,
-) -> Option<crate::LpRay> {
+) -> Result<Option<crate::LpRay>, milp_simplex::session::InvariantError> {
     for (scol, _) in view.ray_candidates() {
-        if let Some(cand) = view.ray(scol)
+        if let Some(cand) = view.ray(scol)?
             && let Some(ray) = validate_and_unscale_ray(mirror, &cand)
         {
-            return Some(ray);
+            return Ok(Some(ray));
         }
     }
     for (srow, _) in view.row_ray_candidates() {
-        if let Some(cand) = view.row_ray(srow)
+        if let Some(cand) = view.row_ray(srow)?
             && let Some(ray) = validate_and_unscale_ray(mirror, &cand)
         {
-            return Some(ray);
+            return Ok(Some(ray));
         }
     }
 
-    None
+    Ok(None)
 }
 
 /// Maps a simplex [`simplex_cert::Ray`] onto `mirror`'s columns and verifies/unscales it.

@@ -1,6 +1,7 @@
 //! Incremental dual and reduced-cost step updates across pivot rows.
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::sparse::scattered;
 use crate::state::partition;
 use crate::{session, slot};
@@ -21,10 +22,7 @@ impl super::Price {
         partition: &partition::Partition,
         tolerance: f64,
     ) -> Result<(), session::InvariantError> {
-        let len_before = self.crossed.len();
-        self.step_inner(theta, (rho, row), leaving, partition, tolerance)?;
-        let _ = len_before;
-        Ok(())
+        self.step_inner(theta, (rho, row), Some(leaving), partition, tolerance)
     }
 
     pub(crate) fn step_primal(
@@ -38,7 +36,7 @@ impl super::Price {
         partition: &partition::Partition,
     ) -> Result<(), session::InvariantError> {
         let saved = self.crossed.len();
-        self.step_inner(theta, (rho, row), leaving, partition, 0.0)?;
+        self.step_inner(theta, (rho, row), Some(leaving), partition, 0.0)?;
         self.crossed.truncate(saved);
         self.set_reduced(entering, 0.0)
     }
@@ -56,7 +54,7 @@ impl super::Price {
         partition: &partition::Partition,
     ) -> Result<(), session::InvariantError> {
         let saved = self.crossed.len();
-        self.step_inner(theta, (rho, row), leaving, partition, 0.0)?;
+        self.step_inner(theta, (rho, row), Some(leaving), partition, 0.0)?;
         self.crossed.truncate(saved);
         self.set_reduced(leaving, -leaving_weight - theta)?;
         self.set_reduced(entering, 0.0)
@@ -74,20 +72,9 @@ impl super::Price {
             return Ok(());
         }
         let saved = self.crossed.len();
-        // Reuse `step_inner` with `theta = 1.0`, restoring `d` at slot `leaving`? No: pick slot 0
-        // and restore it immediately after so `step_inner` never loses any nonbasic reduced cost.
-        let dummy = slot::Var::from_slot(0);
-        let prev_d0 = self.d.get(dummy).copied().unwrap_or(0.0);
-        let prev_side0 = partition.side_slice().first().copied().unwrap_or(0);
-        let alpha0 = row.value(dummy).unwrap_or(0.0);
-        self.step_inner(1.0, (rho, row), dummy, partition, 0.0)?;
+        self.step_inner(1.0, (rho, row), None, partition, 0.0)?;
         self.crossed.truncate(saved);
-        let restored = if prev_side0 != 0 {
-            prev_d0 - alpha0
-        } else {
-            0.0
-        };
-        self.set_reduced(dummy, restored)
+        Ok(())
     }
 
     fn step_inner(
@@ -97,13 +84,16 @@ impl super::Price {
             &scattered::Scattered<slot::Row>,
             &scattered::Scattered<slot::Var>,
         ),
-        leaving: slot::Var,
+        leaving: Option<slot::Var>,
         partition: &partition::Partition,
         tolerance: f64,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "price::step" };
         if theta == 0.0 {
-            return self.set_reduced(leaving, -theta);
+            return match leaving {
+                Some(var) => self.set_reduced(var, -theta),
+                None => Ok(()),
+            };
         }
 
         let y = self.y.values_mut();
@@ -228,7 +218,10 @@ impl super::Price {
                 }
             }
         }
-        self.set_reduced(leaving, -theta)
+        match leaving {
+            Some(var) => self.set_reduced(var, -theta),
+            None => Ok(()),
+        }
     }
 
     #[inline]

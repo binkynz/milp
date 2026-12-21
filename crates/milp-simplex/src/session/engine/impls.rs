@@ -177,8 +177,8 @@ impl super::SimplexEngine for primal::Primal {
         )
     }
 
-    fn leave(&mut self, ctx: &mut super::EngineCtx<'_>, ending: Option<counter_diag::Ending>) {
-        primal::Primal::leave(self, ctx.basis, ctx.state, ctx.counters, ending, ctx.clock);
+    fn leave(&mut self, ctx: &mut super::EngineCtx<'_>, _ending: Option<counter_diag::Ending>) {
+        primal::Primal::leave(self, ctx.basis, ctx.state, ctx.counters, ctx.clock);
     }
 
     fn scope(&self) -> vertex::Scope {
@@ -293,14 +293,14 @@ impl super::SimplexEngine for SiftingDriver<'_> {
         &mut self,
         ctx: &mut super::EngineCtx<'_>,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
-        Ok(self.sifting.start(
+        self.sifting.start(
             ctx.model,
             ctx.state,
             ctx.basis,
             (&mut *self.dual, &mut *self.primal),
             ctx.cancel,
             ctx.clock,
-        ))
+        )
     }
 
     fn proceed(&mut self, ctx: &mut super::EngineCtx<'_>, request: super::EngineRequest) {

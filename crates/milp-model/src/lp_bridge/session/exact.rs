@@ -63,6 +63,55 @@ pub struct FarkasRay {
     pub entries: Vec<FarkasRayEntry>,
 }
 
+/// Computes deterministic work operations charged for a scaled exact linear solve.
+pub(crate) fn scaled_solve_ops(
+    markowitz_ops: u64,
+    common_den: &num_bigint::BigInt,
+    base_ops: u64,
+) -> u64 {
+    let lift_steps = (common_den.bits() / 60).max(1);
+    markowitz_ops.max(lift_steps.saturating_mul(base_ops))
+}
+
+/// Charges a failed or aborted exact basis linear solve to [`clock::CounterFamily::Factorisation`].
+pub(crate) fn record_factorisation_failure(
+    clock: &mut clock::DetClock,
+    limit: linear::Limit,
+    base_ops: u64,
+) {
+    let failed_ops = match limit {
+        linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
+        linear::Limit::Unlimited | _ => base_ops,
+    };
+    clock.record(clock::CounterFamily::Factorisation, failed_ops);
+}
+
+/// Solves a square [`lp_reconstruct::DirectLinearSystem`] and charges its outcome to `clock`.
+pub(crate) fn solve_square_linear_metered(
+    system: &lp_reconstruct::DirectLinearSystem,
+    unknowns: usize,
+    base_ops: u64,
+    limit: linear::Limit,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<(Vec<num_bigint::BigInt>, num_bigint::BigInt)> {
+    let Some(solved) = system.solve(unknowns, linear::DixonPolicy::AlwaysFirst, limit, cancel)
+    else {
+        record_factorisation_failure(clock, limit, base_ops);
+        return None;
+    };
+    let (nums, den) = solved.solution;
+    clock.record(
+        clock::CounterFamily::Factorisation,
+        scaled_solve_ops(solved.markowitz_ops, &den, base_ops),
+    );
+    if den.is_zero() || nums.len() != unknowns {
+        return None;
+    }
+
+    Some((nums, den))
+}
+
 impl session::LpSession {
     /// Reconstructs the exact rational primal vertex of the current simplex basis in canonical
     /// model column order.
@@ -188,32 +237,15 @@ impl session::LpSession {
         let (numerators, common_den) = if basic_count == 0 {
             (Vec::new(), num_bigint::BigInt::one())
         } else {
-            let Some(solved) = system.solve(
+            solve_square_linear_metered(
+                &system,
                 basic_count,
-                linear::DixonPolicy::AlwaysFirst,
+                base_ops,
                 factor_limit,
                 cancel,
-            ) else {
-                let failed_ops = match factor_limit {
-                    linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
-                    linear::Limit::Unlimited | _ => base_ops,
-                };
-                clock.record(clock::CounterFamily::Factorisation, failed_ops);
-                return None;
-            };
-            let (nums, den) = solved.solution;
-            let lift_steps = (den.bits() / 60).max(1);
-            clock.record(
-                clock::CounterFamily::Factorisation,
-                solved
-                    .markowitz_ops
-                    .max(lift_steps.saturating_mul(base_ops)),
-            );
-            (nums, den)
+                clock,
+            )?
         };
-        if common_den.is_zero() || numerators.len() != basic_count {
-            return None;
-        }
 
         let mut values = Vec::with_capacity(num_cols);
         let mut numer_iter = numerators.into_iter().enumerate();
@@ -524,11 +556,7 @@ impl session::LpSession {
                 return None;
             };
             let (mut nums, mut den) = res.solution;
-            let lift_steps = (den.bits() / 60).max(1);
-            let work_ops = res
-                .markowitz_ops
-                .max(lift_steps.saturating_mul(factor_ops))
-                .max(1);
+            let work_ops = scaled_solve_ops(res.markowitz_ops, &den, factor_ops).max(1);
             clock.record(clock::CounterFamily::CorrectionWide, work_ops);
             lp_verify::normalize_positive_den(&mut nums, &mut den);
             (nums, den, nb_nnz)

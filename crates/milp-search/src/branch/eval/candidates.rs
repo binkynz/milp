@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::domain;
 use milp_core::problem::{self, column};
+use milp_core::{domain, util};
 
 use crate::branch::{self, trail};
+
+const DEFAULT_PRIORITY_CLASS: problem::metadata::PriorityClass =
+    problem::metadata::PriorityClass::new(u32::MAX / 2);
 
 /// Borrowed dense slot-indexed conflict and inference scores for fractional candidate scoring.
 pub(crate) struct DenseCandidateScores<'a> {
@@ -182,9 +185,7 @@ where
     G: Fn(column::Id) -> u64,
 {
     let (bounds, lp_val) = is_column_fractional(col_id, col_def, branch_trail, primals)?;
-    let p_class = priorities
-        .class(col_id)
-        .unwrap_or_else(|| problem::metadata::PriorityClass::new(u32::MAX / 2));
+    let p_class = priorities.class(col_id).unwrap_or(DEFAULT_PRIORITY_CLASS);
 
     Some(branch::BranchCandidate {
         col: col_id,
@@ -231,11 +232,5 @@ fn float_score_to_ppm(s: f64) -> u64 {
     }
     let scaled = (s * 1_000_000.0).min((u64::MAX / 4) as f64);
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "scaled >= 0.0 is clamped strictly below u64::MAX / 4"
-    )]
-    {
-        scaled.round() as u64
-    }
+    util::f64_to_u64_clamped(scaled.round()).min(u64::MAX / 4)
 }

@@ -627,8 +627,9 @@ pub(crate) fn opposite_side(
 mod tests {
     use std::sync::Arc;
 
+    use milp_core::index::Key as _;
+
     use crate::basis::recovery;
-    use crate::index::Key as _;
     use crate::model::{builder, column, fixture, row};
     use crate::primal::{acceptance, pricing, ratio};
     use crate::state::partition;

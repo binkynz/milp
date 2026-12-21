@@ -193,14 +193,9 @@ pub(super) fn parallel_stage4_per_role_comp(
 
 pub(super) fn apply_before_lp_fixings_to_trail(
     root_trail: &mut trail::BranchTrail,
-    before_lp_fixings: &[(problem::column::Id, bool, i64)],
+    before_lp_fixings: &[(problem::column::Id, domain::Side, i64)],
 ) {
-    for &(column, is_lower, value) in before_lp_fixings {
-        let side = if is_lower {
-            domain::Side::Lower
-        } else {
-            domain::Side::Upper
-        };
+    for &(column, side, value) in before_lp_fixings {
         let _ = root_trail
             .kernel_mut()
             .push_decision(milp_model::kernel::trail::Literal {

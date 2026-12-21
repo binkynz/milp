@@ -18,7 +18,7 @@ pub(crate) fn trail_from_problem(
 ) -> Result<trail::BranchTrail, model::ModelError> {
     let km = model::Model::from_problem(prob)?;
 
-    Ok(trail::BranchTrail::from_model(&km, prob.validity()))
+    Ok(trail::BranchTrail::from_model(&km))
 }
 
 /// Initializes a [`worker::WorkerState`] by lowering `ctx`'s kernel model on demand.

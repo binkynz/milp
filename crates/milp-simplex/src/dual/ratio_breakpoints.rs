@@ -10,7 +10,8 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::policy;
 use crate::{scale, slot};
 
@@ -430,10 +431,11 @@ pub(crate) mod tests {
 
     use proptest::prelude::*;
 
+    use milp_core::index::Key as _;
+
     use crate::basis::recovery;
     use crate::dual::ratio;
     use crate::dual::ratio_breakpoints as breakpoint;
-    use crate::index::Key as _;
     use crate::model::{builder, fixture};
     use crate::policy;
     use crate::sparse::scattered;

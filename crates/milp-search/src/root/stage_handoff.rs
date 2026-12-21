@@ -43,7 +43,7 @@ pub(super) fn run_stage_handoff(
             rctx.held_levels,
             (mip_policy, rctx.cancel),
             (rmut.main_clk, rmut.global_clock),
-        )
+        )?
     {
         return Ok(super::RootStageOutcome::Unbounded {
             ray: Some(orig_ray),
@@ -77,21 +77,11 @@ pub(super) fn run_stage_handoff(
 
     final_root_node.bound.lower = root_lb.clone();
     final_root_node.payload.basis = root_basis.clone();
-    for &(column, is_lower, value) in &before_lp_fixings {
-        let side = if is_lower {
-            domain::Side::Lower
-        } else {
-            domain::Side::Upper
-        };
-        final_root_node
-            .payload
-            .deltas
-            .push(trail::PendingBoundDelta::new(
-                column,
-                side,
-                value,
-                trail::BoxOrigin::Exact,
-            ));
+    for &(column, side, value) in &before_lp_fixings {
+        final_root_node.payload.deltas.push(
+            trail::PendingBoundDelta::new(column, side, value, trail::BoxOrigin::Exact)
+                .with_depth(0),
+        );
     }
     let root_deltas: Vec<(problem::column::Id, domain::Side, i64)> = final_root_node
         .payload
@@ -102,12 +92,7 @@ pub(super) fn run_stage_handoff(
     if rmut.cut_pool.is_empty() && !before_lp_fixings.is_empty() {
         let promoted: Vec<reduced_costs::GlobalFixing> = before_lp_fixings
             .into_iter()
-            .map(|(column, is_lower, value)| {
-                let side = if is_lower {
-                    domain::Side::Lower
-                } else {
-                    domain::Side::Upper
-                };
+            .map(|(column, side, value)| {
                 reduced_costs::GlobalFixing::new(column, side, value, ctx.objective.base_validity)
             })
             .collect();

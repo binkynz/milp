@@ -467,6 +467,7 @@ impl MirTransformed {
     ) -> Option<cut::Cut> {
         let mut shifted_terms = Vec::with_capacity(self.integers.len());
         let mut upper = self.upper;
+        let mut row_premises = self.row_premises.clone();
         let mut col_premises = self.col_premises.clone();
         for v in &self.integers {
             let (s_coeff, constant) = v.shift.apply(v.coeff)?;
@@ -480,6 +481,15 @@ impl MirTransformed {
             return None;
         }
         let cg_unscaled = pure_vipr_cg && rounding.rem_comp() > 1;
+        let scale_rem = if cg_unscaled { 1 } else { rounding.rem_comp() };
+        if scale_rem > 1 {
+            for (_, w) in &mut row_premises {
+                *w = w.checked_mul(scale_rem)?;
+            }
+            for (_, w) in &mut col_premises {
+                *w = w.checked_mul(scale_rem)?;
+            }
+        }
         let mut restored_terms = Vec::new();
         let mut final_upper = if cg_unscaled {
             upper.div_euclid(divisor)
@@ -514,7 +524,8 @@ impl MirTransformed {
                     shift_val,
                 )
             {
-                col_premises.push((v.shift.premise(v.col), s_coeff.abs()));
+                let cw = s_coeff.checked_abs()?.checked_mul(scale_rem)?;
+                col_premises.push((v.shift.premise(v.col), cw));
             }
         }
         for &(s_coeff, origin) in &self.slacks {
@@ -531,7 +542,7 @@ impl MirTransformed {
         *work = work
             .saturating_add(exact::merge_ops(restored_terms.len()))
             .saturating_add(
-                u64::try_from(self.row_premises.len().saturating_add(col_premises.len()))
+                u64::try_from(row_premises.len().saturating_add(col_premises.len()))
                     .unwrap_or(u64::MAX),
             );
         let deriv = exact::Derivation::raw_exact(restored_terms, final_upper)?;
@@ -545,7 +556,7 @@ impl MirTransformed {
         let proof = cut_proof::CutProof::combined(
             self.validity,
             cut_proof::CombinedProof::new(
-                self.row_premises.clone(),
+                row_premises.clone(),
                 col_premises.clone(),
                 divisor,
                 round_mode,
@@ -572,7 +583,7 @@ impl MirTransformed {
                 bases,
                 max_dynamism: super::MAX_DYNAMISM,
                 validity: self.validity,
-                row_premises: self.row_premises.clone(),
+                row_premises,
                 col_premises,
                 divisor,
                 round_mode,
@@ -598,5 +609,103 @@ impl MirTransformed {
         let eff = cut.efficacy(env.relaxation.point);
 
         (eff.is_finite() && eff >= super::MIN_EFFICACY).then_some(cut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::space::{node as space_node, validity};
+    use milp_model::kernel::{cut_proof, structure};
+
+    use crate::env as separate;
+    use crate::exact;
+
+    #[test]
+    fn non_vipr_pure_integer_mir_scales_row_and_dropped_col_premises_by_rem_comp() {
+        // 2*x + 1*y <= 5, x in [0, 10] int, y in [0, 10] int globally, locally y >= 1.
+        // Shifting y = 1 + s_y gives 2*x + s_y <= 4.
+        // divisor = 3 => q0 = 1, r0 = 1, rem_comp = 2.
+        // x: rounded = 1. s_y: rounded = 0 (non-global lower bound y >= 1).
+        // Cut: x <= 2 with divisor = 3, rows = [(r0, 2)], cols including (y >= 1, 2).
+        let mut b = builder::Builder::new();
+        let x = b.add_integer(0, 10).expect("x");
+        let y = b.add_integer(0, 10).expect("y");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x, 2), (y, 1)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let mut col_sides = exact::read_col_bound_sides(&prob);
+        if let Some(slot) = col_sides.get_mut(y.slot()) {
+            *slot = exact::BoundSides::new(
+                domain::Bounds::new(1, 10).expect("y bounds"),
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            );
+        }
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let root_id = space_node::NodeId::new(0, 0);
+        let child_id = space_node::NodeId::new(0, 1);
+        let local_val = validity::Validity::below(child_id);
+        let root_lin = space_node::Lineage::root(root_id);
+        let lineage = space_node::Lineage::below(&root_lin, child_id);
+        let point = [2.5_f64, 1.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(local_val, objective::LevelId::new(0))
+                .with_lineage(Some(&lineage)),
+        );
+        let base = bases.first().expect("r0 base");
+        let transformed = super::MirTransformed::from_base_outcome(&env, &bases, base);
+        let super::BaseTransformOutcome::Transformed(tr) = transformed else {
+            panic!("expected transformed base");
+        };
+        let mut work = 0_u64;
+        let cut = tr.round(&env, &bases, 3, &mut work).expect("MIR cut");
+        assert_eq!(cut.terms(), &[(x, 1)]);
+        assert_eq!(cut.upper(), 2);
+        let cut_proof::ProofEvidence::Combined(comb) = &cut.proof().evidence else {
+            panic!("expected combined proof");
+        };
+        assert_eq!(comb.divisor, 3);
+        assert_eq!(
+            comb.rows,
+            vec![(
+                cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 5),
+                2
+            )]
+        );
+        assert!(
+            comb.columns
+                .contains(&(cut_proof::ColumnPremise::new(y, domain::Side::Lower, 1), 2))
+        );
+        let terms_i128: Vec<(column::Id, i128)> = cut
+            .terms()
+            .iter()
+            .map(|&(c, v)| (c, i128::from(v)))
+            .collect();
+        assert!(exact::coarsen::is_combined_proof_certifiable(
+            &prob,
+            &col_sides,
+            cut.proof().validity,
+            &terms_i128,
+            i128::from(cut.upper()),
+            comb,
+        ));
     }
 }

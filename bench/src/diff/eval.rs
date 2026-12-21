@@ -346,7 +346,7 @@ pub(super) fn evaluate_diff_impl(
 pub(super) fn compute_relative_gap_str(obj_str: &str, bnd_str: &str) -> Option<f64> {
     let obj = parse_row_number(obj_str)?;
     let bnd = parse_row_number(bnd_str)?;
-    Some((obj - bnd).abs() / obj.abs().max(1.0))
+    Some((obj - bnd).abs() / obj.abs().max(1.0)).filter(|v| v.is_finite())
 }
 
 impl<'a> PairAccumulator<'a> {
@@ -585,20 +585,6 @@ fn parse_published_optimal(raw: &str) -> Option<f64> {
     raw.trim().strip_prefix("opt:").and_then(parse_row_number)
 }
 
-fn parse_published_number(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("opt:") {
-        return parse_row_number(rest);
-    }
-    if let Some(rest) = trimmed.strip_prefix("best:") {
-        return parse_row_number(rest);
-    }
-    if matches!(trimmed, "" | "-" | "inf" | "unbd" | "unkn") {
-        return None;
-    }
-    parse_row_number(trimmed)
-}
-
 fn infer_sense(base: &crate::BenchRow, cand: &crate::BenchRow) -> ObjectiveSense {
     let pair_sense = |row: &crate::BenchRow| -> Option<ObjectiveSense> {
         if row.is_wrong() {
@@ -619,8 +605,8 @@ fn infer_sense(base: &crate::BenchRow, cand: &crate::BenchRow) -> ObjectiveSense
         return s;
     }
 
-    let pub_val = parse_published_number(&base.outcome.published)
-        .or_else(|| parse_published_number(&cand.outcome.published));
+    let pub_val = parse_published_optimal(&base.outcome.published)
+        .or_else(|| parse_published_optimal(&cand.outcome.published));
     if let Some(pv) = pub_val {
         let tol = 1e-6 * pv.abs().max(1.0);
         for row in [base, cand] {
@@ -650,8 +636,8 @@ fn infer_sense(base: &crate::BenchRow, cand: &crate::BenchRow) -> ObjectiveSense
 }
 
 fn row_relative_gap(row: &crate::BenchRow) -> Option<f64> {
-    if row.anytime.rel_gap.is_some() {
-        return row.anytime.rel_gap;
+    if let Some(gap) = row.anytime.rel_gap {
+        return gap.is_finite().then_some(gap);
     }
     if row.id.suite == "multilevel"
         || (row.anytime.levels_done > 0 && row.outcome.status != "optimal")

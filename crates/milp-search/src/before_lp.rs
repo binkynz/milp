@@ -130,15 +130,15 @@ pub(crate) struct PreLpStagePlan {
 }
 
 impl PreLpStagePlan {
-    /// Fractional `(numerator, denominator)` share of the stage budget for `job_index`.
-    pub(crate) fn job_weight_fraction(self, _job_index: usize) -> (u64, u64) {
+    /// Fractional `(numerator, denominator)` share of the stage budget per job.
+    pub(crate) fn job_weight_fraction(self) -> (u64, u64) {
         let jobs = self.stage.jobs().len();
         (1, u64::try_from(jobs).unwrap_or(1).max(1))
     }
 
     /// Job-specific share of the stage limit using [`Self::job_weight_fraction`].
-    pub(crate) fn job_budget_for_index(self, job_index: usize) -> u64 {
-        let (num, den) = self.job_weight_fraction(job_index);
+    pub(crate) fn job_budget_for_index(self) -> u64 {
+        let (num, den) = self.job_weight_fraction();
         (self.limit_sub_ticks.saturating_mul(num) / den).max(1)
     }
 }
@@ -166,7 +166,7 @@ pub(crate) struct BeforeLpOutcome {
     pub(crate) best_candidate: Option<search::IncumbentRecord>,
     pub(crate) heur_delta: scheduler::SchedulerDelta,
     pub(crate) delta: metrics::MetricsDelta,
-    pub(crate) implied_fixings: Vec<(problem::column::Id, bool, i64)>,
+    pub(crate) implied_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     pub(crate) proved_infeasible: bool,
     pub(crate) pre_lp_seed: Option<Vec<i64>>,
 }
@@ -175,7 +175,7 @@ impl BeforeLpOutcome {
     fn empty(
         heur_delta: scheduler::SchedulerDelta,
         delta: metrics::MetricsDelta,
-        implied_fixings: Vec<(problem::column::Id, bool, i64)>,
+        implied_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     ) -> Self {
         Self {
             best_candidate: None,
@@ -374,8 +374,7 @@ impl BeforeLpGate {
                     if let Some(col_spec) = km.columns().get(entry.column.slot())
                         && col_spec.integrality == problem::column::Integrality::Integer
                     {
-                        let is_lower = matches!(entry.side, domain::Side::Lower);
-                        fixings.push((entry.column, is_lower, entry.applied));
+                        fixings.push((entry.column, entry.side, entry.applied));
                     }
                 }
             }

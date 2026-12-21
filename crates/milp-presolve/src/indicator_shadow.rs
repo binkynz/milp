@@ -47,7 +47,7 @@ pub(super) fn synchronize_big_m_shadows(
         );
 
         if let Some(spec) = build_big_m_shadow(&ind, span, max_m) {
-            if can_linearize_single_var_if(&ind) {
+            if ind.guard != working::Guard::Protected && can_linearize_single_var_if(&ind) {
                 linearize_single_var_if_with_spec(ws, i_idx, &ind, spec, working::RecordLog::Emit);
                 progress = true;
                 continue;
@@ -129,7 +129,11 @@ pub(super) fn try_linearize_single_var_if(
     let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
         return false;
     };
-    if !ind.live || !ws.is_binary(ind.literal) || !can_linearize_single_var_if(&ind) {
+    if !ind.live
+        || ind.guard == working::Guard::Protected
+        || !ws.is_binary(ind.literal)
+        || !can_linearize_single_var_if(&ind)
+    {
         return false;
     }
     let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {

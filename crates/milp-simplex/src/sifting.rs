@@ -23,7 +23,7 @@ use crate::dual::{self, iteration as dual_iter};
 use crate::primal;
 use crate::sifting::{dual_sub as sub, pricing as outer_pricing, working_set as ws};
 use crate::state;
-use crate::{basis, counter, model, policy, scale, session, slot, solve};
+use crate::{basis, counter, model, policy, scale, session, solve};
 
 /// Consecutive stalled outer rounds before localized Phase II perturbation is applied inside `W_k`.
 const STALL_PERTURB_ROUNDS: u32 = 3;
@@ -80,13 +80,9 @@ enum SiftStage {
     DualSubRound,
     StartRefactor,
     StartPopulate,
-    PrimalSubproblem {
-        round_start_pivots: u64,
-        round_start_obj: Option<f64>,
-    },
+    PrimalSubproblem,
     OuterPrice {
         cursor: outer_pricing::OuterPriceCursor,
-        farkas_pos: Option<slot::Position>,
     },
     PurgeAndAdmit {
         mode: outer_pricing::OuterPriceMode,
@@ -283,18 +279,18 @@ impl Sifting {
         (_dual, primal): (&mut dual::Dual, &mut primal::Primal),
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> dual::StartOutcome {
+    ) -> Result<dual::StartOutcome, session::InvariantError> {
         basis.settle_copied(clock);
         primal.flush_touched_to_clock(basis, clock);
         if primal::cancelled(cancel) {
-            return dual::StartOutcome::Cancelled;
+            return Ok(dual::StartOutcome::Cancelled);
         }
         if clock.is_frame_expired() {
-            return dual::StartOutcome::Budget;
+            return Ok(dual::StartOutcome::Budget);
         }
 
-        self.prepare_initial_stage(model, basis, state, clock);
-        dual::StartOutcome::Started
+        self.prepare_initial_stage(model, basis, state, clock)?;
+        Ok(dual::StartOutcome::Started)
     }
 
     fn prepare_initial_stage(
@@ -303,14 +299,14 @@ impl Sifting {
         basis: &basis::Basis,
         state: &mut state::State,
         clock: &mut clock::DetClock,
-    ) {
+    ) -> Result<(), session::InvariantError> {
         let resize_ops = self
             .working_set
             .ensure_dimensions(model.columns(), model.rows());
         if resize_ops > 0 {
             clock.record(clock::CounterFamily::Scan, resize_ops);
         }
-        let mode = self.select_subproblem_mode(model, basis, state, clock);
+        let mode = self.select_subproblem_mode(model, basis, state, clock)?;
         let structurals = model.columns();
         let seed_target =
             ws::SeedBuilder::new(model.rows(), structurals, self.policy.seed_multiplier).target();
@@ -320,6 +316,7 @@ impl Sifting {
         } else {
             SiftStage::InitNorms { next_col: 0, mode }
         };
+        Ok(())
     }
 
     fn select_subproblem_mode(
@@ -328,7 +325,7 @@ impl Sifting {
         basis: &basis::Basis,
         state: &mut state::State,
         clock: &mut clock::DetClock,
-    ) -> SubproblemMode {
+    ) -> Result<SubproblemMode, session::InvariantError> {
         let dual_tol = basis.tolerances().numerical.feasibility.dual;
         let use_dual_sub = match self.policy.strategy {
             policy::SiftingStrategy::Primal => false,
@@ -348,29 +345,22 @@ impl Sifting {
             ),
         };
         if use_dual_sub {
-            return SubproblemMode::Dual;
+            return Ok(SubproblemMode::Dual);
         }
         if !state.partition().has_structurals(model.columns()) {
-            if let Err(err) = state.reposition_for_primal_cold(model) {
-                debug_assert!(
-                    false,
-                    "cold primal reposition invariant failed at {}",
-                    err.at
-                );
-            }
+            state.reposition_for_primal_cold(model)?;
             let ops = u64::from(model.columns()).saturating_add(u64::from(model.rows()));
             if ops > 0 {
                 clock.record(clock::CounterFamily::Scan, ops);
             }
         }
-        SubproblemMode::Primal
+        Ok(SubproblemMode::Primal)
     }
 
     fn outer_price_stage(
         &self,
         mode: outer_pricing::OuterPriceMode,
         model: &model::Model,
-        farkas_pos: Option<slot::Position>,
     ) -> SiftStage {
         let cursor = outer_pricing::OuterPriceCursor::new(
             mode,
@@ -378,7 +368,7 @@ impl Sifting {
             model.columns(),
             model.rows(),
         );
-        SiftStage::OuterPrice { cursor, farkas_pos }
+        SiftStage::OuterPrice { cursor }
     }
 
     fn remaining_pivots(
@@ -440,17 +430,19 @@ impl Sifting {
         }
     }
 
-    fn update_outer_progress(&mut self, state: &state::State, round_start_obj: Option<f64>) {
+    fn update_outer_progress(
+        &mut self,
+        state: &state::State,
+    ) -> Result<(), session::InvariantError> {
         let eps = 1e-10 * (1.0 + self.outer.best_obj.abs());
-        let cur = state.working_objective().ok().map(|(v, _)| v);
-        if let (Some(cur), Some(_)) = (cur, round_start_obj)
-            && (!self.outer.best_obj.is_finite() || cur < self.outer.best_obj - eps)
-        {
+        let (cur, _) = state.working_objective()?;
+        if !self.outer.best_obj.is_finite() || cur < self.outer.best_obj - eps {
             self.outer.best_obj = cur;
             self.outer.stalled = 0;
         } else {
             self.outer.stalled = self.outer.stalled.saturating_add(1);
         }
+        Ok(())
     }
 
     fn divert_to_direct(
@@ -474,16 +466,10 @@ impl Sifting {
         state: &mut state::State,
         primal: &mut primal::Primal,
         clock: &mut clock::DetClock,
-    ) {
+    ) -> Result<(), session::InvariantError> {
         self.divert_to_direct_dual(basis, primal, clock);
         if session::auto::should_fallback_to_primal_sifting(model, &self.policy) {
-            if let Err(err) = state.reposition_for_primal_cold(model) {
-                debug_assert!(
-                    false,
-                    "cold primal reposition invariant failed at {}",
-                    err.at
-                );
-            }
+            state.reposition_for_primal_cold(model)?;
             let ops = u64::from(model.columns()).saturating_add(u64::from(model.rows()));
             if ops > 0 {
                 clock.record(clock::CounterFamily::Scan, ops);
@@ -494,6 +480,7 @@ impl Sifting {
             self.outer.stalled = 0;
             self.stage = SiftStage::StartRefactor;
         }
+        Ok(())
     }
 
     fn divert_to_direct_dual(

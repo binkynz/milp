@@ -165,14 +165,14 @@ impl working::Working {
                 clock::CounterFamily::Detection,
                 u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
             );
+            let Some(&(_, a_piv)) = row.terms.iter().find(|&&(s, _)| s == target_col) else {
+                continue;
+            };
             if matches!(guard_policy, working::OpenGuardPolicy::EnforceOpen)
                 && (row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some())
             {
                 return false;
             }
-            let Some(&(_, a_piv)) = row.terms.iter().find(|&&(s, _)| s == target_col) else {
-                continue;
-            };
             let a_piv_i = i128::from(a_piv);
             let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
             for &(s, c) in &row.terms {
@@ -872,5 +872,39 @@ mod tests {
         let mut rclk2 =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
         replay::verify_replay(&prob2, &ws2.log.records, None, &mut rclk2).expect("replay 2");
+    }
+
+    #[test]
+    fn substitute_affine_column_skips_stale_protected_row_inc() {
+        let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 5).expect("x0");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let x2 = b.add_integer(0, 5).expect("x2");
+        b.add_linear_domain(vec![(x0, 1), (x2, 1)], domain::Range::AtMost(5), origin(0))
+            .expect("r0");
+        b.add_linear_domain(vec![(x1, 1)], domain::Range::AtMost(4), origin(1))
+            .expect("r1_protected");
+        b.objective(vec![(x0, 1), (x1, 1), (x2, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        if let Some(row1) = ws.form.rows.get_mut(1) {
+            row1.guard = working::Guard::Protected;
+        }
+        // Inject stale reference to protected row 1 into x0's incidence list.
+        if let Some(inc) = ws.inc.row_inc.get_mut(x0.slot()) {
+            inc.push(1);
+        }
+        assert!(ws.substitute_affine_column_in_rows(
+            u32::try_from(x0.slot()).expect("x0"),
+            u32::try_from(x2.slot()).expect("x2"),
+            0,
+            1,
+            working::OpenGuardPolicy::EnforceOpen,
+            &mut clk,
+        ));
     }
 }

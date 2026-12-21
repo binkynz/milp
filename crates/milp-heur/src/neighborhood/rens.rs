@@ -261,18 +261,18 @@ pub(crate) fn run_rens_with_context(
         if fl == ce && unfixed_tracker.free_ints() <= 1 {
             continue;
         }
-        let tighten_lo = cbox.lower.finite().is_none_or(|lo| fl > lo);
-        let tighten_hi = cbox.upper.finite().is_none_or(|hi| ce < hi);
-        if !tighten_lo && !tighten_hi {
+        let new_lower = cbox.lower.finite().is_none_or(|lo| fl > lo).then_some(fl);
+        let new_upper = cbox.upper.finite().is_none_or(|hi| ce < hi).then_some(ce);
+        if new_lower.is_none() && new_upper.is_none() {
             continue;
         }
         let prev_entries = prop_ctx.trial_trail.entries().len();
-        if prop::try_commit_interval(&mut prop_ctx, col_id, fl, ce, tighten_lo, tighten_hi) {
-            if tighten_lo {
-                tightened_bounds.push((col_id, domain::Side::Lower, fl));
+        if prop::try_commit_interval(&mut prop_ctx, col_id, new_lower, new_upper) {
+            if let Some(lo) = new_lower {
+                tightened_bounds.push((col_id, domain::Side::Lower, lo));
             }
-            if tighten_hi {
-                tightened_bounds.push((col_id, domain::Side::Upper, ce));
+            if let Some(hi) = new_upper {
+                tightened_bounds.push((col_id, domain::Side::Upper, hi));
             }
             unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
         }

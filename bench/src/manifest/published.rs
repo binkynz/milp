@@ -188,6 +188,14 @@ impl PublishedBound {
                     "claimed infeasible against feasible/unbounded instance".to_owned(),
                 ),
             },
+            "infeasible-or-unbounded" => match self {
+                PublishedBound::Infeasible
+                | PublishedBound::Unbounded
+                | PublishedBound::Unknown => MiplibVerdict::Open,
+                PublishedBound::Optimal(_) | PublishedBound::Best(_) => MiplibVerdict::Wrong(
+                    "claimed infeasible-or-unbounded against finite instance".to_owned(),
+                ),
+            },
             "optimal" | "feasible" | "unknown" | "unproven" => {
                 let is_opt = status == "optimal";
                 let (Some(pub_val), Some(tol)) = (self.value(), self.tolerance()) else {
@@ -215,15 +223,18 @@ impl PublishedBound {
                         target.to_f64().unwrap_or(f64::NAN)
                     ));
                 }
-                if is_opt
-                    && let Some(v) = &obj
-                    && (*v > above || *v < below)
-                {
-                    return MiplibVerdict::Wrong(format!(
-                        "claimed optimum {} disagrees with published {}",
-                        v.to_f64().unwrap_or(f64::NAN),
-                        target.to_f64().unwrap_or(f64::NAN)
-                    ));
+                if is_opt && let Some(v) = &obj {
+                    let disagrees = match self {
+                        PublishedBound::Best(_) => *v > above,
+                        _ => *v > above || *v < below,
+                    };
+                    if disagrees {
+                        return MiplibVerdict::Wrong(format!(
+                            "claimed optimum {} disagrees with published {}",
+                            v.to_f64().unwrap_or(f64::NAN),
+                            target.to_f64().unwrap_or(f64::NAN)
+                        ));
+                    }
                 }
                 if is_opt {
                     MiplibVerdict::Pass
@@ -386,5 +397,85 @@ ENDATA
             let checked = check::check_raw(&raw_model, &x_opt, check::CheckMode::Relaxed).unwrap();
             assert_eq!(checked.first().unwrap().to_big_rational(), expected);
         }
+    }
+
+    #[test]
+    fn published_bound_judge_handles_infeas_or_unbd_and_better_than_best() {
+        let rat = |n: i64| num_rational::BigRational::from_integer(num_bigint::BigInt::from(n));
+        let best_100 = super::PublishedBound::Best(rat(100));
+        let opt_100 = super::PublishedBound::Optimal(rat(100));
+        let inf = super::PublishedBound::Infeasible;
+        let unbd = super::PublishedBound::Unbounded;
+        let unkn = super::PublishedBound::Unknown;
+
+        assert_eq!(
+            inf.judge(mps::Sense::Minimise, "infeasible-or-unbounded", None, None),
+            super::MiplibVerdict::Open
+        );
+        assert_eq!(
+            unbd.judge(mps::Sense::Minimise, "infeasible-or-unbounded", None, None),
+            super::MiplibVerdict::Open
+        );
+        assert_eq!(
+            unkn.judge(mps::Sense::Minimise, "infeasible-or-unbounded", None, None),
+            super::MiplibVerdict::Open
+        );
+        assert!(matches!(
+            opt_100.judge(mps::Sense::Minimise, "infeasible-or-unbounded", None, None),
+            super::MiplibVerdict::Wrong(_)
+        ));
+        assert!(matches!(
+            best_100.judge(mps::Sense::Minimise, "infeasible-or-unbounded", None, None),
+            super::MiplibVerdict::Wrong(_)
+        ));
+
+        // Optimal beating best:<val> is valid in both senses; strictly worse is Wrong.
+        assert_eq!(
+            best_100.judge(
+                mps::Sense::Minimise,
+                "optimal",
+                Some(&rat(90)),
+                Some(&rat(90))
+            ),
+            super::MiplibVerdict::Pass
+        );
+        assert!(matches!(
+            best_100.judge(
+                mps::Sense::Minimise,
+                "optimal",
+                Some(&rat(110)),
+                Some(&rat(110))
+            ),
+            super::MiplibVerdict::Wrong(_)
+        ));
+        assert_eq!(
+            best_100.judge(
+                mps::Sense::Maximise,
+                "optimal",
+                Some(&rat(110)),
+                Some(&rat(110))
+            ),
+            super::MiplibVerdict::Pass
+        );
+        assert!(matches!(
+            best_100.judge(
+                mps::Sense::Maximise,
+                "optimal",
+                Some(&rat(90)),
+                Some(&rat(90))
+            ),
+            super::MiplibVerdict::Wrong(_)
+        ));
+
+        // Proven opt:<val> still rejects strictly better claims.
+        assert!(matches!(
+            opt_100.judge(
+                mps::Sense::Minimise,
+                "optimal",
+                Some(&rat(90)),
+                Some(&rat(90))
+            ),
+            super::MiplibVerdict::Wrong(_)
+        ));
     }
 }

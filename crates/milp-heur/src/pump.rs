@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, domain, problem, space};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
@@ -171,10 +171,22 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     }
     if opts.local_boxes.is_some() {
         for spec in km.columns() {
-            if let Some(cbox) = trial_trail.box_of(spec.id)
-                && let Some(fv) = cbox.fixed_value()
-            {
-                lp_engine.fix_column(spec.id, fv)?;
+            if let Some(cbox) = trial_trail.box_of(spec.id) {
+                let lo = cbox
+                    .lower
+                    .finite()
+                    .filter(|&v| spec.lower.finite().is_none_or(|s| v > s));
+                let hi = cbox
+                    .upper
+                    .finite()
+                    .filter(|&v| spec.upper.finite().is_none_or(|s| v < s));
+                if lo.is_some() || hi.is_some() {
+                    lp_engine.tighten_column_bounds(
+                        spec.id,
+                        lo.map_or(domain::Endpoint::Free, domain::Endpoint::Finite),
+                        hi.map_or(domain::Endpoint::Free, domain::Endpoint::Finite),
+                    )?;
+                }
             }
         }
         clock.record(

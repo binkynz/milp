@@ -14,9 +14,10 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 //! - Achim Koberstein (2008). Progress in the dual simplex algorithm for solving large scale LP problems. Computational Optimization and Applications 41(2):185-204.
 
+use milp_core::index::{self, Key as _};
+
 use crate::dual::devex_weight as weight;
 use crate::dual::pricing;
-use crate::index::{self, Key as _};
 use crate::sparse::scattered;
 use crate::state::partition;
 use crate::{session, slot};
@@ -375,8 +376,9 @@ enum State {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index::Key as _;
+
     use super as devex;
-    use crate::index::Key as _;
     use crate::slot;
     use crate::sparse::scattered;
     use crate::state::partition;

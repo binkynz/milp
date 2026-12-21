@@ -1,7 +1,7 @@
 //! Adaptive per-worker tree cutting-plane controller and node cut-round execution.
 
 use milp_core::problem::objective;
-use milp_core::{clock, row_origin};
+use milp_core::{clock, row_origin, util};
 use milp_cuts::control::{self as scheduler, tree_policy};
 use milp_cuts::pool;
 use milp_exact::number;
@@ -194,11 +194,7 @@ impl TreeCutController {
                 .max(1);
         }
         let scale_ppm_f = (decision.budget_scale.clamp(0.0, 1.0) * 1_000_000.0).round();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "scale_ppm_f is explicitly clamped to [0.0, 1_000_000.0]"
-        )]
-        let scale_ppm = (scale_ppm_f as u64).clamp(1, 1_000_000);
+        let scale_ppm = util::f64_to_u64_clamped(scale_ppm_f).clamp(1, 1_000_000);
         let scaled_work = u64::try_from(
             u128::from(budget.work_remaining).saturating_mul(u128::from(scale_ppm)) / 1_000_000,
         )

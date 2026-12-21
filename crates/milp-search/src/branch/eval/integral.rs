@@ -71,7 +71,7 @@ pub enum IntegralNodeDisposition {
     /// Integral candidate passed all checks, producing an incumbent and optional tie children.
     Accepted {
         /// Verified incumbent candidate.
-        incumbent: state::IncumbentState,
+        incumbent: Box<state::IncumbentState>,
         /// Optional tie-order branching children when ties are non-empty.
         children: Vec<store::StoredNode>,
         /// Whether closing this leaf without children is backed by a dual proof.
@@ -86,6 +86,8 @@ pub enum IntegralNodeDisposition {
         /// Globally valid cuts minted from separated lazy rows.
         emitted_cuts: Vec<cut::Cut>,
     },
+    /// At least one crushed lazy row proved the subproblem infeasible.
+    Infeasible,
     /// Candidate failed verification or completion without viable re-enqueue cuts.
     Rejected,
     /// Candidate failed cutoff dominance; `closure_proof` records whether the node's own
@@ -160,12 +162,19 @@ pub fn evaluate_integral_node(
     clock: &mut clock::DetClock,
 ) -> Result<IntegralNodeDisposition, branch::BranchError> {
     let prob = &req.ctx.problems.problem;
-    if eval::is_bound_dominated(
-        prob,
-        req.ctx.objective.position,
-        req.node_lower,
-        req.incumbent_bound,
-    ) {
+    let strictly_bound_dominated = matches!(
+        (req.node_lower, req.incumbent_bound),
+        (Some(lb), Some(inc)) if lb > inc
+    );
+    if strictly_bound_dominated
+        || (req.incumbent_rank.is_none()
+            && eval::is_bound_dominated(
+                prob,
+                req.ctx.objective.position,
+                req.node_lower,
+                req.incumbent_bound,
+            ))
+    {
         let closure_proof = confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
         return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
     }
@@ -271,6 +280,7 @@ pub fn evaluate_integral_node(
             lp_policy: &req.lp_policy,
             incumbent_bound: req.incumbent_bound,
             incumbent_rank: req.incumbent_rank,
+            incumbent_exact_rank: None,
             held_limits: req.held_limits,
             cutoff_rule: candidate::CutoffRule::AtMost,
             source: lazy::Source::Node,
@@ -300,7 +310,7 @@ pub fn evaluate_integral_node(
         .unwrap_or_default();
 
         return Ok(IntegralNodeDisposition::Accepted {
-            incumbent: inc,
+            incumbent: Box::new(inc),
             children: tie_children,
             closure_proof,
         });
@@ -308,34 +318,42 @@ pub fn evaluate_integral_node(
 
     if !eval_res.lazy_rows.is_empty()
         && let Some(pool) = cut_pool
-        && let candidate_lazy::LazyCutApplyOutcome::Applied {
-            applied_refs,
-            newly_minted_cuts,
-            ..
-        } = candidate_lazy::apply_lazy_rows_to_lp(
+    {
+        match candidate_lazy::apply_lazy_rows_to_lp(
             &eval_res.lazy_rows,
             req.ctx,
             pool,
             lp,
             req.node.tree.generation,
             clock,
-        )?
-        && !applied_refs.is_empty()
-    {
-        let child_id = node_allocator.next_id();
-        let child_basis = lp.capture_basis(basis::CaptureWeights::Include);
-        let child = store::StoredNode::lazy_child(
-            req.node,
-            child_id,
-            req.node_lower.cloned(),
-            req.objective_approx,
-            child_basis,
-        );
-        return Ok(IntegralNodeDisposition::LazyReenqueue {
-            child: Box::new(child),
-            applied_cut_refs: applied_refs,
-            emitted_cuts: newly_minted_cuts,
-        });
+        )? {
+            candidate_lazy::LazyCutApplyOutcome::ProvedInfeasible => {
+                return Ok(IntegralNodeDisposition::Infeasible);
+            }
+            candidate_lazy::LazyCutApplyOutcome::Applied {
+                applied_refs,
+                newly_minted_cuts,
+                appended_rows,
+                ..
+            } if appended_rows > 0 => {
+                let child_id = node_allocator.next_id();
+                let child_basis = lp.capture_basis(basis::CaptureWeights::Include);
+                let child = store::StoredNode::lazy_child(
+                    req.node,
+                    child_id,
+                    req.node_lower.cloned(),
+                    req.objective_approx,
+                    child_basis,
+                );
+                return Ok(IntegralNodeDisposition::LazyReenqueue {
+                    child: Box::new(child),
+                    applied_cut_refs: applied_refs,
+                    emitted_cuts: newly_minted_cuts,
+                });
+            }
+            candidate_lazy::LazyCutApplyOutcome::Applied { .. }
+            | candidate_lazy::LazyCutApplyOutcome::Unrepresentable => {}
+        }
     }
 
     match eval_res.rejection {
@@ -365,13 +383,19 @@ fn confirm_leaf_closure(
     lp: &mut session::LpSession,
     clock: &mut clock::DetClock,
 ) -> LeafClosureProof {
-    let dominates_target = |lb: &number::Rational| target_bound.is_none_or(|t| lb >= t);
+    let prob = &req.ctx.problems.problem;
+    // Downstream lex levels optimize in subsequent passes after installing the hold
+    // constraint, so `lb >= target_bound` proves active-level optimality on `Position::Earlier`
+    // as long as no in-pass tie order (`prob.tie()`) or multi-level `incumbent_rank` is active.
+    let ties_prune = prob.tie().entries().is_empty() && req.incumbent_rank.is_none();
+    let dominates_target = |lb: &number::Rational| {
+        target_bound.is_none_or(|t| if ties_prune { lb >= t } else { lb > t })
+    };
     if req.own_lower_proven == LeafClosureProof::Proven
         && req.node_lower.is_some_and(dominates_target)
     {
         return LeafClosureProof::Proven;
     }
-    let prob = &req.ctx.problems.problem;
     let num_cols = prob.columns().len();
     clock.record(
         clock::CounterFamily::Scan,

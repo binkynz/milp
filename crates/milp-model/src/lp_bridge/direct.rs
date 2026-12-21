@@ -398,7 +398,7 @@ pub(crate) fn solve_session_detailed(
         match outcome {
             solve::Outcome::Optimal(view) => {
                 let vertex_confirmation = view.vertex_confirmation();
-                let objective_approx = view.objective();
+                let objective_approx = view.objective().map_err(solve::Error::Invariant)?;
                 let verified = Box::new(verify::extract_safe_bounds(
                     &view,
                     options.bound_mode,

@@ -39,7 +39,11 @@ impl super::ExactLpSession {
         if opts.seed != 0 {
             self.policy.perturbation.seed = opts.seed;
         }
-        self.session.set_method(method);
+        self.session
+            .set_method(method)
+            .map_err(|err| crate::LpError::Simplex {
+                detail: err.to_string(),
+            })?;
         self.session
             .set_scaling(scaling)
             .map_err(crate::map_simplex_snapshot_err)?;
@@ -86,7 +90,14 @@ impl super::ExactLpSession {
                 objective: self.model.objective(),
                 col_scales: self.model.col_scales(),
             };
-            match presolve::try_solve_presolved(&input, opts, cancel, clk, self.pivots())? {
+            match presolve::try_solve_presolved(
+                &input,
+                opts,
+                cancel,
+                clk,
+                call_start_sub,
+                self.pivots(),
+            )? {
                 presolve::PresolvedRun::Done {
                     solution,
                     extra_pivots,
@@ -136,15 +147,17 @@ impl super::ExactLpSession {
         let post = match outcome_raw {
             simplex_solve::Outcome::Optimal(view) => {
                 let vertex_confirmation = view.vertex_confirmation();
-                let safe_dual_bound =
-                    view.safe()
-                        .map_err(crate::map_simplex_invariant_err)?
-                        .map(|s| {
-                            self.model
-                                .objective()
-                                .rescale
-                                .unscale(&number::Rational::from_value(s.value()))
-                        });
+                let safe_dual_bound = view
+                    .safe()
+                    .map_err(crate::map_simplex_invariant_err)?
+                    .map(|s| {
+                        self.model
+                            .objective()
+                            .rescale
+                            .unscale(&number::Rational::from_value(s.value()))
+                    })
+                    .transpose()
+                    .map_err(|_| crate::LpError::Overflow)?;
                 let has_steered_side = self
                     .model
                     .prime_bounds()
@@ -155,14 +168,27 @@ impl super::ExactLpSession {
                 let candidate_ray = if has_steered_side {
                     let mirror = self.model.as_view();
                     let ray_start = clk.spent_sub_ticks();
-                    let ray = match recession::extract_unbounded_ray_mirror(&mirror, &view) {
+                    let direct_ray = recession::extract_unbounded_ray_mirror(&mirror, &view)
+                        .map_err(|err| crate::LpError::Simplex {
+                            detail: err.to_string(),
+                        })?;
+                    let needs_recession = direct_ray.is_none() && recession::rests_outward(&view);
+                    let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
+                    call_budget.record_pivots(solve_pivots);
+                    let ray = match direct_ray {
                         Some(ray) => Some(ray),
-                        None => match call_budget
-                            .remaining_budget()
-                            .filter(|_| recession::rests_outward(&view))
-                        {
+                        None if needs_recession => match call_budget.remaining_budget() {
                             Some(ray_b) => {
-                                match recession::settle(&mirror, self.policy, ray_b, cancel, clk) {
+                                let (verdict, rec_pivots) = recession::settle_with_pivots(
+                                    &mirror,
+                                    self.policy,
+                                    ray_b,
+                                    cancel,
+                                    clk,
+                                );
+                                self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
+                                call_budget.record_pivots(rec_pivots);
+                                match verdict {
                                     recession::RecessionVerdict::Ray(ray) => Some(ray),
                                     recession::RecessionVerdict::Bounded => None,
                                     recession::RecessionVerdict::Undecided { reason } => {
@@ -179,10 +205,13 @@ impl super::ExactLpSession {
                             }
                             None => None,
                         },
+                        None => None,
                     };
                     call_budget.record_work(clk.spent_sub_ticks().saturating_sub(ray_start));
                     ray
                 } else {
+                    let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
+                    call_budget.record_pivots(solve_pivots);
                     None
                 };
                 if let Some(reason) = recession_stop {
@@ -194,8 +223,6 @@ impl super::ExactLpSession {
                         self.work_units(),
                     ));
                 }
-                let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
-                call_budget.record_pivots(solve_pivots);
                 if let Some(ray) = candidate_ray {
                     let costs_min = self.model.costs_min_vec();
                     let target = reconstruct::VerifyTarget {
@@ -235,7 +262,8 @@ impl super::ExactLpSession {
                     .model
                     .objective()
                     .rescale
-                    .unscale(&number::Rational::from_value(safe.value()));
+                    .unscale(&number::Rational::from_value(safe.value()))
+                    .map_err(|_| crate::LpError::Overflow)?;
                 return Ok(crate::LpSolution::new(
                     crate::Status::Cutoff,
                     Some(crate::StopReason::Completed),
@@ -248,6 +276,8 @@ impl super::ExactLpSession {
                 ));
             }
             simplex_solve::Outcome::Unsolved(unsolved) => {
+                let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
+                call_budget.record_pivots(solve_pivots);
                 let stop_reason = match unsolved.cause {
                     simplex_solve::Cause::Budget => crate::StopReason::WorkLimit,
                     simplex_solve::Cause::Cancelled => crate::StopReason::Cancelled,
@@ -263,7 +293,10 @@ impl super::ExactLpSession {
                 {
                     let mirror = self.model.as_view();
                     let ray_start = clk.spent_sub_ticks();
-                    let ray = recession::ray(&mirror, self.policy, ray_b, cancel, clk);
+                    let (ray, rec_pivots) =
+                        recession::ray(&mirror, self.policy, ray_b, cancel, clk);
+                    self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
+                    call_budget.record_pivots(rec_pivots);
                     call_budget.record_work(clk.spent_sub_ticks().saturating_sub(ray_start));
                     if let Some(ray) = ray {
                         let sol = self.settle_surrogate_ray(ray, call_budget, cancel, clk)?;
@@ -274,12 +307,16 @@ impl super::ExactLpSession {
                     }
                 }
                 self.record_elapsed(clk, call_start_sub);
-                let bound = unsolved.bound.map(|s| {
-                    self.model
-                        .objective()
-                        .rescale
-                        .unscale(&number::Rational::from_value(s.value()))
-                });
+                let bound = unsolved
+                    .bound
+                    .map(|s| {
+                        self.model
+                            .objective()
+                            .rescale
+                            .unscale(&number::Rational::from_value(s.value()))
+                    })
+                    .transpose()
+                    .map_err(|_| crate::LpError::Overflow)?;
                 return Ok(crate::LpSolution::unsolved_with_stop(
                     stop_reason,
                     bound,
@@ -376,7 +413,10 @@ impl super::ExactLpSession {
                     objective_min_num,
                     &common_den,
                     &mut scratch,
-                );
+                )
+                .ok_or_else(|| crate::LpError::Simplex {
+                    detail: "exact primal denominator was zero".to_owned(),
+                })?;
                 let primals = primal_nums
                     .into_iter()
                     .map(|n| {
@@ -386,7 +426,10 @@ impl super::ExactLpSession {
                             &mut scratch,
                         )
                     })
-                    .collect();
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| crate::LpError::Simplex {
+                        detail: "exact primal denominator was zero".to_owned(),
+                    })?;
                 (primals, obj)
             }
         };
@@ -443,7 +486,12 @@ impl super::ExactLpSession {
             })
             .collect::<Result<Vec<_>, crate::LpError>>()?;
 
-        let orig_obj = self.model.objective().rescale.unscale(&scaled_obj);
+        let orig_obj = self
+            .model
+            .objective()
+            .rescale
+            .unscale(&scaled_obj)
+            .map_err(|_| crate::LpError::Overflow)?;
         let safe_dual = Some(orig_obj.clone());
 
         let mut basis = Vec::with_capacity(self.model.num_vars());

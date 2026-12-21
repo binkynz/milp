@@ -8,7 +8,7 @@ use milp_lp::reconstruct;
 use milp_simplex::session as simplex_session;
 
 use crate::kernel::model;
-use crate::lp_bridge::completion;
+use crate::lp_bridge::{completion, session};
 
 /// Reconstructs exact continuous variable values from the tight basis rows of `basis_snap`.
 pub(crate) fn reconstruct_basis_rationals(
@@ -113,39 +113,17 @@ pub(crate) fn reconstruct_basis_rationals(
     let base_ops = u64::try_from(basic_cols.len().saturating_add(eq_nnz))
         .unwrap_or(u64::MAX)
         .max(1);
-    let record_failure = |clock: &mut clock::DetClock| {
-        let fallback_ops = match dixon_limit {
-            linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
-            linear::Limit::Unlimited | _ => base_ops,
-        };
-        clock.record(clock::CounterFamily::Factorisation, fallback_ops);
-    };
-    let record_success =
-        |clock: &mut clock::DetClock, markowitz_ops: u64, common_den: &num_bigint::BigInt| {
-            let lift_steps = (common_den.bits() / 60).max(1);
-            let dixon_ops = lift_steps.saturating_mul(base_ops);
-            clock.record(
-                clock::CounterFamily::Factorisation,
-                markowitz_ops.max(dixon_ops),
-            );
-        };
 
     let mut out = Vec::with_capacity(cont_cols.len());
     if system.row_count() == basic_cols.len() {
-        let Some(solved) = system.solve(
+        let (numerators, common_den) = session::exact::solve_square_linear_metered(
+            &system,
             basic_cols.len(),
-            linear::DixonPolicy::AlwaysFirst,
+            base_ops,
             dixon_limit,
             cancel,
-        ) else {
-            record_failure(clock);
-            return None;
-        };
-        let (numerators, common_den) = solved.solution;
-        record_success(clock, solved.markowitz_ops, &common_den);
-        if common_den.is_zero() || numerators.len() != basic_cols.len() {
-            return None;
-        }
+            clock,
+        )?;
         let mut numer_iter = numerators.into_iter().enumerate();
         for (c_idx, &mv) in fixed.iter().enumerate() {
             match mv {
@@ -171,11 +149,14 @@ pub(crate) fn reconstruct_basis_rationals(
             dixon_limit,
             cancel.map(clock::CancelToken::as_atomic),
         ) else {
-            record_failure(clock);
+            session::exact::record_factorisation_failure(clock, dixon_limit, base_ops);
             return None;
         };
         let (numer_map, common_den) = solved.solution;
-        record_success(clock, solved.markowitz_ops, &common_den);
+        clock.record(
+            clock::CounterFamily::Factorisation,
+            session::exact::scaled_solve_ops(solved.markowitz_ops, &common_den, base_ops),
+        );
         if common_den.is_zero() {
             return None;
         }

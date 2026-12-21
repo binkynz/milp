@@ -95,49 +95,54 @@ pub(crate) fn pair_complementary_branches(
             &mut zero_bounds,
         );
 
+        let one_infeasible = one_bounds
+            .values()
+            .any(|&(lo1, hi1)| matches!((lo1, hi1), (Some(a), Some(b)) if a > b));
+        let zero_infeasible = zero_bounds
+            .values()
+            .any(|&(lo0, hi0)| matches!((lo0, hi0), (Some(a), Some(b)) if a > b));
+        if one_infeasible && zero_infeasible {
+            let c = record::Contradiction::ProbeBothInfeasible {
+                column: problem::column::Id::new(lit),
+                low_witness: None,
+                high_witness: None,
+            };
+            ws.record_contradiction(c.clone());
+            return Err(c);
+        }
         let mut fixed_lit: Option<i64> = None;
-        for &(lo1, hi1) in one_bounds.values() {
-            if let (Some(a), Some(b)) = (lo1, hi1)
-                && a > b
-            {
-                match ws.fix_column(lit, 0, record::Fixing::IndicatorOrCardinality, None) {
-                    working::BoundUpdate::Infeasible => {
-                        return Err(ws.log.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(lit),
-                                row: None,
-                            },
-                        ));
-                    }
-                    working::BoundUpdate::Updated => {
-                        progress = true;
-                        fixed_lit = Some(0);
-                    }
-                    working::BoundUpdate::Unchanged => fixed_lit = Some(0),
+        if one_infeasible {
+            match ws.fix_column(lit, 0, record::Fixing::IndicatorOrCardinality, None) {
+                working::BoundUpdate::Infeasible => {
+                    return Err(ws.log.contradiction.clone().unwrap_or(
+                        record::Contradiction::Column {
+                            column: problem::column::Id::new(lit),
+                            row: None,
+                        },
+                    ));
                 }
-                break;
+                working::BoundUpdate::Updated => {
+                    progress = true;
+                    fixed_lit = Some(0);
+                }
+                working::BoundUpdate::Unchanged => fixed_lit = Some(0),
             }
         }
-        for &(lo0, hi0) in zero_bounds.values() {
-            if let (Some(a), Some(b)) = (lo0, hi0)
-                && a > b
-            {
-                match ws.fix_column(lit, 1, record::Fixing::IndicatorOrCardinality, None) {
-                    working::BoundUpdate::Infeasible => {
-                        return Err(ws.log.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(lit),
-                                row: None,
-                            },
-                        ));
-                    }
-                    working::BoundUpdate::Updated => {
-                        progress = true;
-                        fixed_lit = Some(1);
-                    }
-                    working::BoundUpdate::Unchanged => fixed_lit = Some(1),
+        if zero_infeasible {
+            match ws.fix_column(lit, 1, record::Fixing::IndicatorOrCardinality, None) {
+                working::BoundUpdate::Infeasible => {
+                    return Err(ws.log.contradiction.clone().unwrap_or(
+                        record::Contradiction::Column {
+                            column: problem::column::Id::new(lit),
+                            row: None,
+                        },
+                    ));
                 }
-                break;
+                working::BoundUpdate::Updated => {
+                    progress = true;
+                    fixed_lit = Some(1);
+                }
+                working::BoundUpdate::Unchanged => fixed_lit = Some(1),
             }
         }
         if fixed_lit.is_some() {

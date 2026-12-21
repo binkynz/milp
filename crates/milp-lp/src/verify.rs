@@ -18,6 +18,13 @@ use milp_simplex::session::snapshot as simplex_snapshot;
 pub use self::dual::{dual_row_sign_ok, rc_sign_ok, verify_duals, verify_duals_and_bound};
 pub use self::primal::{verify_linear_row_rational, verify_primals};
 
+/// Outcome of an `i128` fast-path feasibility check before falling back to `BigInt`.
+enum FastCheck<T> {
+    Verified(T),
+    Rejected,
+    Overflow,
+}
+
 /// Controls whether exact dual multiplier and reduced-cost rationals are materialized.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -324,45 +331,49 @@ pub fn normalize_positive_den(nums: &mut [num_bigint::BigInt], den: &mut num_big
     }
 }
 
-/// Converts a verified `(num, den)` `i128` pair (`den != 0`) to a canonical [`number::Rational`].
+/// Converts a verified `(num, den)` `i128` pair to a canonical [`number::Rational`], returning
+/// `None` when `den == 0`.
 #[must_use]
-pub fn rational_from_i128_pair(num: i128, den: i128) -> number::Rational {
+pub fn rational_from_i128_pair(num: i128, den: i128) -> Option<number::Rational> {
+    if den == 0 {
+        return None;
+    }
     if num == 0 {
-        return number::Rational::zero();
+        return Some(number::Rational::zero());
     }
     if num == den {
-        return number::Rational::one();
+        return Some(number::Rational::one());
     }
-    number::Rational::new(num, den).unwrap_or_else(|_| {
-        number::Rational::from_big(num_rational::BigRational::new(
-            num_bigint::BigInt::from(num),
-            num_bigint::BigInt::from(den),
-        ))
-    })
+    number::Rational::new(num, den).ok()
 }
 
-/// Converts a `(num, den)` [`num_bigint::BigInt`] pair (`den != 0`) to a canonical [`number::Rational`].
+/// Converts a `(num, den)` [`num_bigint::BigInt`] pair to a canonical [`number::Rational`],
+/// returning `None` when `den == 0`.
 #[must_use]
 pub fn rational_from_big_pair(
     num: &num_bigint::BigInt,
     den: &num_bigint::BigInt,
-) -> number::Rational {
+) -> Option<number::Rational> {
     let mut scratch = rational::GcdScratch::new();
     rational_from_big_pair_with_scratch(num, den, &mut scratch)
 }
 
-/// Converts a `(num, den)` [`num_bigint::BigInt`] pair (`den != 0`) using a reusable [`rational::GcdScratch`].
+/// Converts a `(num, den)` [`num_bigint::BigInt`] pair using a reusable [`rational::GcdScratch`],
+/// returning `None` when `den == 0`.
 #[must_use]
 pub(crate) fn rational_from_big_pair_with_scratch(
     num: &num_bigint::BigInt,
     den: &num_bigint::BigInt,
     scratch: &mut rational::GcdScratch,
-) -> number::Rational {
+) -> Option<number::Rational> {
+    if den.is_zero() {
+        return None;
+    }
     if num.is_zero() {
-        return number::Rational::zero();
+        return Some(number::Rational::zero());
     }
     if num == den {
-        return number::Rational::one();
+        return Some(number::Rational::one());
     }
     if let (Some(n), Some(d)) = (num.to_i128(), den.to_i128())
         && d != 0
@@ -370,25 +381,25 @@ pub(crate) fn rational_from_big_pair_with_scratch(
         return rational_from_i128_pair(n, d);
     }
 
-    number::Rational::from_bigint_parts_with_scratch(num.clone(), den.clone(), scratch)
-        .unwrap_or_else(|_| {
-            number::Rational::from_big(num_rational::BigRational::new(num.clone(), den.clone()))
-        })
+    number::Rational::from_bigint_parts_with_scratch(num.clone(), den.clone(), scratch).ok()
 }
 
-/// Converts an owned `num` and borrowed `den` (`den != 0`) using a reusable
-/// [`rational::GcdScratch`].
+/// Converts an owned `num` and borrowed `den` using a reusable [`rational::GcdScratch`],
+/// returning `None` when `den == 0`.
 #[must_use]
 pub(crate) fn rational_from_owned_big_pair_with_scratch(
     num: num_bigint::BigInt,
     den: &num_bigint::BigInt,
     scratch: &mut rational::GcdScratch,
-) -> number::Rational {
+) -> Option<number::Rational> {
+    if den.is_zero() {
+        return None;
+    }
     if num.is_zero() {
-        return number::Rational::zero();
+        return Some(number::Rational::zero());
     }
     if &num == den {
-        return number::Rational::one();
+        return Some(number::Rational::one());
     }
     if let (Some(n), Some(d)) = (num.to_i128(), den.to_i128())
         && d != 0
@@ -396,8 +407,5 @@ pub(crate) fn rational_from_owned_big_pair_with_scratch(
         return rational_from_i128_pair(n, d);
     }
 
-    let num_clone = num.clone();
-    number::Rational::from_bigint_parts_with_scratch(num, den.clone(), scratch).unwrap_or_else(
-        |_| number::Rational::from_big(num_rational::BigRational::new(num_clone, den.clone())),
-    )
+    number::Rational::from_bigint_parts_with_scratch(num, den.clone(), scratch).ok()
 }

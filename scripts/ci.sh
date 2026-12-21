@@ -61,6 +61,7 @@ check_hygiene() {
     exit 1
   fi
   diff -u README.md crates/milp/README.md
+  python3 -m py_compile scripts/check_arch.py scripts/check_imports.py scripts/check_clean_room.py
   python3 scripts/check_imports.py
   python3 scripts/check_arch.py
   python3 scripts/check_clean_room.py
@@ -94,7 +95,7 @@ check_hygiene() {
 
 run_docs() {
   step "Rustdoc (workspace all features)"
-  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --all-features
 
   step "Doctests (workspace all features)"
   cargo test --workspace --doc --all-features

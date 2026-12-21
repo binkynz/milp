@@ -168,6 +168,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
             lp_policy: &call.mip_policy.lp_bridge,
             incumbent_bound: Some(&inc_obj),
             incumbent_rank: None,
+            incumbent_exact_rank: None,
             held_limits: call.held_limits,
             cutoff_rule: node_tasks::cutoff_rule_for_ctx(call.ctx),
             source: space::lazy::Source::Heuristic,

@@ -10,9 +10,9 @@
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
 use milp_core::clock;
+use milp_core::index::{self, Key as _};
 
 use crate::factor::{active, elimination_dense, eta, submatrix, upper};
-use crate::index::{self, Key as _};
 use crate::{policy, session};
 use crate::{slot, sparse};
 
@@ -631,9 +631,10 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index::{self, Key as _};
+
     use crate::factor::{active, eta, upper};
-    use crate::index::Key as _;
-    use crate::{index, slot};
+    use crate::slot;
 
     #[test]
     fn column_singletons_rejects_non_finite_pivot_values() {

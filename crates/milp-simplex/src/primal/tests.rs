@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use milp_core::index::Key as _;
 use milp_core::{clock, domain};
 
 use super as primal;
 use crate::bound::proof;
-use crate::index::Key as _;
 use crate::model::{builder, column, fixture, row};
 use crate::primal::{acceptance, pricing, ratio, weights};
 use crate::state::{self, partition};
@@ -117,7 +117,7 @@ fn phase1_farkas_certifies_infeasible_system_cleanly() {
     let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
     let mut pr = primal::Primal::new(&scaling, policy::SimplexPolicy::default());
     let mut cnt = counter::Counters::default();
-    let mut pf = proof::Proof::new(model.rows(), model.columns());
+    let mut pf = proof::Proof::new();
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
 
     pr.begin(&mut bs, solve::Pivots::new(1_000));

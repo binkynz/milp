@@ -249,6 +249,7 @@ pub(crate) fn incumbent_from_heur_candidate(
         lp_policy: &input.mip_policy.lp_bridge,
         incumbent_bound: input.incumbent_bound,
         incumbent_rank: None,
+        incumbent_exact_rank: None,
         held_limits: input.held_limits,
         cutoff_rule: cutoff_rule_for_ctx(input.ctx),
         source: space::lazy::Source::Heuristic,

@@ -301,6 +301,7 @@ pub(super) fn tail_complete(
     let vals = if inp.sweep_cap != Some(0) {
         let mut frame = clock.push_frame_sub_ticks(inp.sweep_cap.unwrap_or(u64::MAX / 4));
         let mut work_trail = inp.cur_trail.clone();
+        let base_prop = inp.prop.mark();
         let mut prop_ctx = TailPropCtx {
             km: inp.km,
             st: inp.st,
@@ -318,6 +319,8 @@ pub(super) fn tail_complete(
             inp.cancel,
             &mut frame,
         );
+        inp.prop.rollback_to(base_prop);
+        inp.prop.record_pending_work(frame.clock_mut());
         let mut rounded =
             round_values_from_trail(inp.km, &work_trail, inp.primal, frame.clock_mut());
         if !frame.is_expired()
@@ -401,4 +404,85 @@ pub(super) fn try_unsolved_step_tail(
     inp.sweep_cap = Some(tail_cap);
 
     try_tail_on_unsolved(inp, clock)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, problem};
+    use milp_model::kernel::{model, propagation, structure, trail};
+    use milp_model::policy;
+
+    use crate::verify;
+
+    #[test]
+    fn tail_complete_records_pending_rollback_work() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        b.add_linear(
+            [(x0, 1_i64), (x1, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("r0");
+        b.add_linear(
+            [(x1, 1_i64), (x2, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("r1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 1_i64), (x2, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let cur_trail = trail::Trail::from_model(&km);
+        let level_id = km
+            .levels()
+            .first()
+            .map_or(problem::objective::LevelId::new(0), |l| l.id);
+        let mut prop = propagation::Propagation::new(std::sync::Arc::new(km.clone()));
+        let lp_policy = policy::LpBridgePolicy::default();
+        let obj_i64 = vec![1_i64, 1_i64, 1_i64];
+        let primal = vec![0.9_f64, 0.1_f64, 0.1_f64];
+        let mut inp = super::TailCompleteInput {
+            km: &km,
+            st: &st,
+            level_id,
+            cur_trail: &cur_trail,
+            prop: &mut prop,
+            primal: &primal,
+            obj_i64: &obj_i64,
+            lp_policy: &lp_policy,
+            target: verify::completion_stage::CompletionTarget {
+                source: crate::CandidateSource::Diving,
+                rule: Some(crate::RuleFamily::Dive(
+                    milp_model::kernel::dive::DiveArm::Fractional,
+                )),
+                active_slot: 0,
+                defer_completion: true,
+                work_cap_override_sub_ticks: None,
+            },
+            sweep_cap: Some(1_000_000),
+            cancel: None,
+        };
+
+        let mut frame = clk.push_frame_sub_ticks(1_000_000);
+        let _ = super::tail_complete(&mut inp, frame.clock_mut()).expect("tail ok");
+        let _ = frame.finish();
+
+        // Any rollback work left unrecorded in `prop` would be charged here.
+        let mut probe_clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        inp.prop.record_pending_work(&mut probe_clk);
+        assert_eq!(probe_clk.spent_sub_ticks(), 0);
+    }
 }

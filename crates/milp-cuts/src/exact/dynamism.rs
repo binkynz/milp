@@ -54,8 +54,18 @@ impl super::Derivation {
         let gcd_proof = coarsen::update_proof_for_coarsening(
             &proof,
             gcd_div,
-            gcd_mode == pf::RoundMode::IntegerRounded,
-            all_reduced_int,
+            coarsen::CoarsenSpec {
+                step: if gcd_mode == pf::RoundMode::IntegerRounded {
+                    coarsen::CoarsenStep::Rounded
+                } else {
+                    coarsen::CoarsenStep::Exact
+                },
+                target: if all_reduced_int {
+                    coarsen::TargetIntegrality::AllInteger
+                } else {
+                    coarsen::TargetIntegrality::Mixed
+                },
+            },
             &[],
             &[],
             ctx.certified,
@@ -121,12 +131,16 @@ impl super::Derivation {
                 };
                 let (q, rem, side, bound_val) = match (sides.exact_lower(), sides.exact_upper()) {
                     (Some(lo), Some(hi)) => {
-                        let lo_cost = r_lo.abs().saturating_mul(i128::from(lo).abs());
+                        let lo_cost = r_lo
+                            .unsigned_abs()
+                            .saturating_mul(i128::from(lo).unsigned_abs());
                         let Some(r_hi) = r_lo.checked_sub(div) else {
                             failed = true;
                             break;
                         };
-                        let hi_cost = r_hi.abs().saturating_mul(i128::from(hi).abs());
+                        let hi_cost = r_hi
+                            .unsigned_abs()
+                            .saturating_mul(i128::from(hi).unsigned_abs());
                         if lo_cost <= hi_cost {
                             (q_lo, r_lo, domain::Side::Lower, lo)
                         } else {
@@ -232,8 +246,18 @@ impl super::Derivation {
             let Some(updated_proof) = coarsen::update_proof_for_coarsening(
                 &step_proof,
                 div,
-                rhs_rem != 0 && all_scaled_int,
-                all_scaled_int,
+                coarsen::CoarsenSpec {
+                    step: if rhs_rem != 0 && all_scaled_int {
+                        coarsen::CoarsenStep::Rounded
+                    } else {
+                        coarsen::CoarsenStep::Exact
+                    },
+                    target: if all_scaled_int {
+                        coarsen::TargetIntegrality::AllInteger
+                    } else {
+                        coarsen::TargetIntegrality::Mixed
+                    },
+                },
                 &sub_res.extra_rows,
                 &extra_cols,
                 ctx.certified,

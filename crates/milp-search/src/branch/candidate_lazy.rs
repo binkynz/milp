@@ -25,6 +25,9 @@ pub struct LazyCutsBatch {
     pub cuts: Vec<cut::Cut>,
     /// `true` iff a lazy row reduced to an infeasible empty constant constraint.
     pub proved_infeasible: bool,
+    /// `true` iff at least one lazy row could not be represented as canonical `<=` `i64` cuts
+    /// (unmapped presolve elimination, `i64::MIN` negation overflow, or degenerate `Cut::new`).
+    pub unrepresentable: bool,
 }
 
 /// Effect of applying lazy rows into `CutPool` and `LpSession`.
@@ -37,9 +40,13 @@ pub enum LazyCutApplyOutcome {
         applied_refs: Vec<row_origin::RowRef>,
         /// Cuts newly emitted cleanly for epoch synchronization.
         newly_minted_cuts: Vec<cut::Cut>,
+        /// Number of lazy cut rows actually appended to the LP session.
+        appended_rows: usize,
     },
     /// At least one crushed lazy row proved the subproblem infeasible or was rejected.
     ProvedInfeasible,
+    /// Zero rows could be emitted because every non-tautological row was unrepresentable.
+    Unrepresentable,
 }
 
 /// Aggregated outcome of separating fractional lazy constraints at a relaxation iterate.
@@ -175,8 +182,19 @@ impl LazyEvaluator {
         postsolve_map: &postsolve::Postsolve,
     ) -> CrushLazyOutcome {
         let Some(fates) = postsolve_map.column_fates() else {
+            let terms = linear.terms();
+            if terms.iter().all(|&(_, coeff)| coeff == 0) {
+                let (lo_opt, hi_opt) = linear.range().bounds();
+                let holds_lo = lo_opt.is_none_or(|l| l <= 0);
+                let holds_hi = hi_opt.is_none_or(|h| 0 <= h);
+                return if holds_lo && holds_hi {
+                    CrushLazyOutcome::Tautological
+                } else {
+                    CrushLazyOutcome::Infeasible
+                };
+            }
             return CrushLazyOutcome::Crushed {
-                terms: linear.terms().to_vec(),
+                terms: terms.to_vec(),
                 range: linear.range(),
             };
         };
@@ -280,9 +298,14 @@ pub fn lazy_rows_to_cuts(
                 batch.proved_infeasible = true;
                 return batch;
             }
-            CrushLazyOutcome::Tautological | CrushLazyOutcome::Unmapped => {}
+            CrushLazyOutcome::Tautological => {}
+            CrushLazyOutcome::Unmapped => {
+                batch.unrepresentable = true;
+            }
             CrushLazyOutcome::Crushed { terms, range } => {
-                push_range_as_cuts(&terms, range, validity, &mut batch.cuts);
+                if !push_range_as_cuts(&terms, range, validity, &mut batch.cuts) {
+                    batch.unrepresentable = true;
+                }
             }
         }
     }
@@ -304,6 +327,9 @@ pub fn apply_lazy_rows_to_lp(
     if batch.proved_infeasible {
         return Ok(LazyCutApplyOutcome::ProvedInfeasible);
     }
+    if batch.cuts.is_empty() && batch.unrepresentable {
+        return Ok(LazyCutApplyOutcome::Unrepresentable);
+    }
 
     let generated_count = u64::try_from(batch.cuts.len()).unwrap_or(u64::MAX);
     if generated_count > 0 {
@@ -311,31 +337,49 @@ pub fn apply_lazy_rows_to_lp(
     }
     let mut applied_refs = Vec::with_capacity(batch.cuts.len());
     let mut newly_minted_cuts = Vec::with_capacity(batch.cuts.len());
+    let mut appended_rows = 0_usize;
 
     for c in batch.cuts {
         let terms = c.terms().to_vec();
         let upper = c.upper();
         let is_global = c.validity().region() == validity::Region::Global;
-        if let Some(inserted_ref) = pool.insert(c.clone()) {
-            pool.mark_active(inserted_ref.row_ref);
-            applied_refs.push(inserted_ref.row_ref);
-            if is_global {
-                newly_minted_cuts.push(c);
-            }
-        }
+        let Some(inserted_ref) = pool.insert(c.clone()) else {
+            // Keep CutPool and LpSession synchronized: never append untracked rows on pool-full.
+            continue;
+        };
         if is_global {
             lp.append_global_integer_row(&terms, domain::Range::AtMost(upper))
                 .map_err(branch::BranchError::Session)?;
+            newly_minted_cuts.push(c);
         } else {
             lp.append_integer_row(&terms, domain::Range::AtMost(upper))
                 .map_err(branch::BranchError::Session)?;
         }
+        pool.mark_active(inserted_ref.row_ref);
+        applied_refs.push(inserted_ref.row_ref);
+        appended_rows = appended_rows.saturating_add(1);
     }
 
     Ok(LazyCutApplyOutcome::Applied {
         applied_refs,
         newly_minted_cuts,
+        appended_rows,
     })
+}
+
+/// Returns `true` when `c` carries the exact empty-premise marker emitted for crushed lazy
+/// constraints so heuristic cut dynamism filters do not drop exact lazy rows.
+#[must_use]
+pub(crate) fn is_exact_lazy_cut(c: &cut::Cut) -> bool {
+    c.slot() == cut::SeparatorSlot::Cglp
+        && matches!(
+            c.proof().evidence,
+            cut_proof::ProofEvidence::Combined(ref comb)
+                if comb.rows.is_empty()
+                    && comb.columns.is_empty()
+                    && comb.divisor == 1
+                    && comb.round == cut_proof::RoundMode::Exact
+        )
 }
 
 fn push_range_as_cuts(
@@ -343,28 +387,42 @@ fn push_range_as_cuts(
     range: domain::Range,
     validity: validity::Validity,
     out: &mut Vec<cut::Cut>,
-) {
+) -> bool {
     let (lo, hi) = range.bounds();
-    if let Some(u) = hi
-        && let Some(cut_up) = build_single_upper_cut(terms, u, validity)
-    {
-        out.push(cut_up);
-    }
-    if let Some(l) = lo {
-        let Some(neg_l) = l.checked_neg() else {
-            return;
-        };
-        let mut neg_terms = Vec::with_capacity(terms.len());
-        for &(col, coeff) in terms {
-            let Some(neg_c) = coeff.checked_neg() else {
-                return;
+    let upper_cut = match hi {
+        Some(u) => match build_single_upper_cut(terms, u, validity) {
+            Some(c) => Some(c),
+            None => return false,
+        },
+        None => None,
+    };
+    let lower_cut = match lo {
+        Some(l) => {
+            let Some(neg_l) = l.checked_neg() else {
+                return false;
             };
-            neg_terms.push((col, neg_c));
+            let mut neg_terms = Vec::with_capacity(terms.len());
+            for &(col, coeff) in terms {
+                let Some(neg_c) = coeff.checked_neg() else {
+                    return false;
+                };
+                neg_terms.push((col, neg_c));
+            }
+            match build_single_upper_cut(&neg_terms, neg_l, validity) {
+                Some(c) => Some(c),
+                None => return false,
+            }
         }
-        if let Some(cut_lo) = build_single_upper_cut(&neg_terms, neg_l, validity) {
-            out.push(cut_lo);
-        }
+        None => None,
+    };
+    if let Some(c) = upper_cut {
+        out.push(c);
     }
+    if let Some(c) = lower_cut {
+        out.push(c);
+    }
+
+    true
 }
 
 fn build_single_upper_cut(
@@ -646,8 +704,126 @@ mod tests {
             objective::View::new(objective::LevelId::new(0), objective::Position::Last).at_cutoff(),
         );
         assert!(!batch.proved_infeasible);
+        assert!(!batch.unrepresentable);
         assert_eq!(batch.cuts.len(), 2);
         assert_eq!(batch.cuts.first().unwrap().upper(), 3);
         assert_eq!(batch.cuts.get(1).unwrap().upper(), -3);
+    }
+
+    #[test]
+    fn lazy_row_i64_min_range_and_cancel_cut_report_unrepresentable_without_half_emit() {
+        let x0 = column::Id::new(0);
+        let validity =
+            objective::View::new(objective::LevelId::new(0), objective::Position::Last).at_cutoff();
+
+        for range in [
+            domain::Range::Equal(i64::MIN),
+            domain::Range::between(i64::MIN, 5).unwrap(),
+        ] {
+            let row = constraint::LinearConstraint::new(vec![(x0, 1)], range);
+            let batch = candidate_lazy::lazy_rows_to_cuts(
+                &[(lazy::Id::new(0), row)],
+                &postsolve::Postsolve::identity(),
+                validity,
+            );
+            assert!(!batch.proved_infeasible);
+            assert!(batch.unrepresentable);
+            assert!(
+                batch.cuts.is_empty(),
+                "must not half-emit upper cut when lower half overflows i64::MIN"
+            );
+        }
+
+        // With identity postsolve (column_fates == None), duplicate cancelling terms hit Cut::new == None.
+        let cancelling =
+            constraint::LinearConstraint::new(vec![(x0, 1), (x0, -1)], domain::Range::AtMost(1));
+        let batch_cancel = candidate_lazy::lazy_rows_to_cuts(
+            &[(lazy::Id::new(0), cancelling)],
+            &postsolve::Postsolve::identity(),
+            validity,
+        );
+        assert!(batch_cancel.unrepresentable);
+        assert!(batch_cancel.cuts.is_empty());
+    }
+
+    #[test]
+    fn apply_lazy_rows_does_not_append_untracked_rows_when_cut_pool_is_full() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 3).unwrap();
+        let _ = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut w = crate::branch::test_helpers::worker_from_context(
+            &ctx,
+            mip,
+            clock::WorkerId::MAIN,
+            11,
+            0,
+        )
+        .unwrap();
+        let mut cpool = pool::CutPool::with_capacity(1);
+        let blocker_row =
+            constraint::LinearConstraint::new(vec![(x0, 1)], domain::Range::AtMost(2));
+        let blocker = candidate_lazy::lazy_rows_to_cuts(
+            &[(lazy::Id::new(0), blocker_row)],
+            &postsolve::Postsolve::identity(),
+            ctx.objective.base_validity,
+        )
+        .cuts
+        .pop()
+        .unwrap();
+        let blocker_ref = cpool.insert(blocker).unwrap();
+        cpool.mark_active(blocker_ref.row_ref);
+        cpool.mark_sticky(blocker_ref.row_ref);
+
+        let extra_row = constraint::LinearConstraint::new(vec![(x0, 1)], domain::Range::AtLeast(1));
+        let lp_mark_before = w.relaxation.lp.dynamic_cut_mark();
+        let out = candidate_lazy::apply_lazy_rows_to_lp(
+            &[(lazy::Id::new(1), extra_row)],
+            &ctx,
+            &mut cpool,
+            &mut w.relaxation.lp,
+            0,
+            &mut w.runtime.clock,
+        )
+        .unwrap();
+        assert_eq!(w.relaxation.lp.dynamic_cut_mark(), lp_mark_before);
+        match out {
+            candidate_lazy::LazyCutApplyOutcome::Applied {
+                applied_refs,
+                newly_minted_cuts,
+                appended_rows,
+            } => {
+                assert!(applied_refs.is_empty());
+                assert!(newly_minted_cuts.is_empty());
+                assert_eq!(appended_rows, 0);
+            }
+            other => panic!("expected Applied with 0 appended_rows, got {other:?}"),
+        }
+
+        let unrep_row =
+            constraint::LinearConstraint::new(vec![(x0, 1)], domain::Range::Equal(i64::MIN));
+        let unrep_out = candidate_lazy::apply_lazy_rows_to_lp(
+            &[(lazy::Id::new(2), unrep_row)],
+            &ctx,
+            &mut cpool,
+            &mut w.relaxation.lp,
+            0,
+            &mut w.runtime.clock,
+        )
+        .unwrap();
+        assert!(matches!(
+            unrep_out,
+            candidate_lazy::LazyCutApplyOutcome::Unrepresentable
+        ));
     }
 }

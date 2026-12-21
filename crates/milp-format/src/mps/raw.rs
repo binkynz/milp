@@ -254,7 +254,7 @@ pub(super) fn from_problem_with_labels(
         Some((
             obj,
             lvl.offset(),
-            rescale.and_then(|r| r.objectives().first()),
+            rescale.and_then(|r| r.objectives().get(lvl.objective().slot())),
         ))
     } else {
         problem
@@ -987,5 +987,78 @@ ENDATA
         for obj in &p1_a.objectives {
             assert!(obj.terms.is_sorted_by_key(|(col, _)| *col));
         }
+    }
+
+    #[test]
+    fn from_problem_indexes_rescale_objectives_by_objective_slot() {
+        use milp_core::problem;
+        use milp_exact::number;
+
+        // Case 1: unused ObjectiveId(0) + active Maximize ObjectiveId(1) with sigma != 1 and constant != 0.
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_continuous(0_i64, 4_i64).unwrap();
+        let _unused = b.objective(vec![(x, 1)]).unwrap();
+        let _lvl = b
+            .add_level(
+                problem::objective::Sense::Maximize,
+                vec![(x, number::Rational::new(1, 2).unwrap())],
+                number::Rational::new(7, 2).unwrap(),
+                problem::objective::HoldRule::Exact,
+            )
+            .unwrap();
+        let prob = b.build().unwrap();
+        let (_, lvl0) = prob.objectives().levels().next().unwrap();
+        assert_eq!(lvl0.objective().slot(), 1);
+        let exported = mps::from_problem(&prob).unwrap();
+        let raw_exported = mps::to_raw(&exported).unwrap();
+        assert_eq!(raw_exported.objectives.len(), 1);
+        let obj = raw_exported.objectives.first().unwrap();
+        assert_eq!(obj.sense, raw::RawSense::Maximize);
+        assert_eq!(obj.constant, dec("3.5"));
+        assert_eq!(obj.terms, vec![(0, dec("0.5"))]);
+
+        // Case 2: unused ObjectiveId(0) + rescaled PendingLevel::Raw on ObjectiveId(1) with non-zero offset.
+        let mut b_raw = problem::builder::Builder::new();
+        let y = b_raw
+            .add_continuous(
+                number::Rational::new(0, 1).unwrap(),
+                number::Rational::new(3, 2).unwrap(),
+            )
+            .unwrap();
+        let _unused_raw = b_raw.objective(vec![(y, 1)]).unwrap();
+        let obj1 = b_raw.objective(vec![(y, 2)]).unwrap();
+        assert_eq!(obj1.slot(), 1);
+        b_raw
+            .level(problem::objective::Level::new(
+                obj1,
+                11,
+                None,
+                problem::objective::HoldRule::Exact,
+                None,
+                problem::objective::Position::Last,
+            ))
+            .unwrap();
+        let prob_raw = b_raw.build().unwrap();
+        let (_, lvl0_raw) = prob_raw.objectives().levels().next().unwrap();
+        assert_eq!(lvl0_raw.offset(), 0);
+        let col_scale = prob_raw
+            .rescale()
+            .unwrap()
+            .column_scales()
+            .first()
+            .unwrap()
+            .clone();
+        let exported_raw = mps::from_problem(&prob_raw).unwrap();
+        let back_raw = mps::to_raw(&exported_raw).unwrap();
+        assert_eq!(back_raw.objectives.len(), 1);
+        let obj_raw = back_raw.objectives.first().unwrap();
+        assert_eq!(obj_raw.sense, raw::RawSense::Minimize);
+        assert_eq!(obj_raw.constant, dec("11"));
+        let expected_coeff = number::Rational::from(2_i128) * col_scale;
+        assert_eq!(obj_raw.terms.len(), 1);
+        assert_eq!(
+            obj_raw.terms.first().unwrap().1,
+            super::rational_to_decimal(&expected_coeff).unwrap()
+        );
     }
 }

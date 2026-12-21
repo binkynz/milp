@@ -2,7 +2,7 @@
 
 use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
 
 use crate::{submip, verify};
@@ -100,65 +100,59 @@ pub(super) fn try_commit_fixing(
         return Some(false);
     }
 
-    let trail_mark = ctx.trial_trail.mark();
-    let prop_mark = ctx.prop.mark();
-    if ctx
-        .trial_trail
+    let mut scope = trail_scope::PropagationScope::new(ctx.trial_trail, ctx.prop);
+    if scope
+        .trail_mut()
         .push_decision(trail::Literal::lower(col_id, val))
         == Ok(trail::TightenOutcome::Conflict)
-        || ctx.trial_trail.propagate(
+        || scope.trail_mut().propagate(
             trail::Literal::upper(col_id, val),
             trail::TrailReason::Decision,
         ) == Ok(trail::TightenOutcome::Conflict)
     {
-        ctx.trial_trail.rollback_to(trail_mark);
-        ctx.prop.rollback_to(prop_mark);
         return None;
     }
 
     if !*ctx.prop_active {
+        scope.commit();
         return Some(true);
     }
 
     let rem = ctx.prop_budget.saturating_sub(*ctx.prop_spent);
     if rem == 0 {
         *ctx.prop_active = false;
+        scope.commit();
         return Some(true);
     }
 
     let mut pframe = ctx.clock.push_frame_sub_ticks(rem);
-    let out = ctx.prop.propagate(
-        ctx.trial_trail,
-        ctx.st,
-        ctx.level_id,
-        None,
-        pframe.clock_mut(),
-    );
+    let (tr_ref, prop_ref) = scope.parts();
+    let out = prop_ref.propagate(tr_ref, ctx.st, ctx.level_id, None, pframe.clock_mut());
     *ctx.prop_spent = ctx.prop_spent.saturating_add(pframe.finish());
 
     match out {
-        propagation::PropagateOutcome::Consistent { .. } => Some(true),
+        propagation::PropagateOutcome::Consistent { .. } => {
+            scope.commit();
+            Some(true)
+        }
         propagation::PropagateOutcome::Conflict { .. } => {
-            ctx.trial_trail.rollback_to(trail_mark);
-            ctx.prop.rollback_to(prop_mark);
+            scope.rollback_and_record(ctx.clock);
             None
         }
         propagation::PropagateOutcome::BudgetExpired { .. } => {
             *ctx.prop_active = false;
-            ctx.trial_trail.rollback_to(trail_mark);
-            ctx.prop.rollback_to(prop_mark);
-            if ctx
-                .trial_trail
-                .push_decision(trail::Literal::lower(col_id, val))
+            scope.rollback_and_record(ctx.clock);
+            let mut fix_scope = trail_scope::TrailScope::new(ctx.trial_trail);
+            if fix_scope.push_decision(trail::Literal::lower(col_id, val))
                 == Ok(trail::TightenOutcome::Conflict)
-                || ctx.trial_trail.propagate(
+                || fix_scope.propagate(
                     trail::Literal::upper(col_id, val),
                     trail::TrailReason::Decision,
                 ) == Ok(trail::TightenOutcome::Conflict)
             {
-                ctx.trial_trail.rollback_to(trail_mark);
                 return None;
             }
+            fix_scope.commit();
             Some(true)
         }
     }
@@ -167,66 +161,57 @@ pub(super) fn try_commit_fixing(
 pub(super) fn try_commit_interval(
     ctx: &mut TrialPropCtx<'_>,
     col_id: problem::column::Id,
-    fl: i64,
-    ce: i64,
-    tighten_lo: bool,
-    tighten_hi: bool,
+    new_lower: Option<i64>,
+    new_upper: Option<i64>,
 ) -> bool {
-    let trail_mark = ctx.trial_trail.mark();
-    let prop_mark = ctx.prop.mark();
+    let mut scope = trail_scope::PropagationScope::new(ctx.trial_trail, ctx.prop);
 
-    if tighten_lo
-        && ctx
-            .trial_trail
+    if let Some(fl) = new_lower
+        && scope
+            .trail_mut()
             .push_decision(trail::Literal::lower(col_id, fl))
             == Ok(trail::TightenOutcome::Conflict)
     {
-        ctx.trial_trail.rollback_to(trail_mark);
-        ctx.prop.rollback_to(prop_mark);
         return false;
     }
-    if tighten_hi
-        && ctx.trial_trail.propagate(
+    if let Some(ce) = new_upper
+        && scope.trail_mut().propagate(
             trail::Literal::upper(col_id, ce),
             trail::TrailReason::Decision,
         ) == Ok(trail::TightenOutcome::Conflict)
     {
-        ctx.trial_trail.rollback_to(trail_mark);
-        ctx.prop.rollback_to(prop_mark);
         return false;
     }
 
     if !*ctx.prop_active {
+        scope.commit();
         return true;
     }
 
     let rem = ctx.prop_budget.saturating_sub(*ctx.prop_spent);
     if rem == 0 {
         *ctx.prop_active = false;
+        scope.commit();
         return true;
     }
 
     let mut pframe = ctx.clock.push_frame_sub_ticks(rem);
-    let out = ctx.prop.propagate(
-        ctx.trial_trail,
-        ctx.st,
-        ctx.level_id,
-        None,
-        pframe.clock_mut(),
-    );
+    let (tr_ref, prop_ref) = scope.parts();
+    let out = prop_ref.propagate(tr_ref, ctx.st, ctx.level_id, None, pframe.clock_mut());
     *ctx.prop_spent = ctx.prop_spent.saturating_add(pframe.finish());
 
     match out {
-        propagation::PropagateOutcome::Consistent { .. } => true,
+        propagation::PropagateOutcome::Consistent { .. } => {
+            scope.commit();
+            true
+        }
         propagation::PropagateOutcome::Conflict { .. } => {
-            ctx.trial_trail.rollback_to(trail_mark);
-            ctx.prop.rollback_to(prop_mark);
+            scope.rollback_and_record(ctx.clock);
             false
         }
         propagation::PropagateOutcome::BudgetExpired { .. } => {
             *ctx.prop_active = false;
-            ctx.trial_trail.rollback_to(trail_mark);
-            ctx.prop.rollback_to(prop_mark);
+            scope.rollback_and_record(ctx.clock);
             false
         }
     }

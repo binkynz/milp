@@ -2,7 +2,7 @@
 //! scaled cutting-plane appends, basis snapshots, and verification boundaries.
 
 mod cuts;
-mod exact;
+pub(crate) mod exact;
 mod state;
 mod types;
 mod warm;

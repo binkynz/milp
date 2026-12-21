@@ -3,6 +3,7 @@
 //! [`crate::branch::PseudocostTable`].
 
 use milp_core::problem::column;
+use milp_core::util;
 use milp_model::policy;
 
 pub(crate) mod scoring;
@@ -80,14 +81,7 @@ impl SideRecord {
             return 0;
         }
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "scaled is checked finite, non-negative, and strictly below u128::MAX / 2"
-        )]
-        {
-            scaled as u128
-        }
+        util::f64_to_u128_clamped(scaled)
     }
 
     /// Returns the empirical mean unit gain, or `None` when `count == 0`.
@@ -139,7 +133,7 @@ impl PendingPseudocostUpdates {
     pub fn flush_into(
         &mut self,
         table: &mut branch::PseudocostTable,
-        scoring: policy::BranchScoringPolicy,
+        _scoring: policy::BranchScoringPolicy,
         sb_backoff: policy::SbBackoffPolicy,
     ) {
         self.observations
@@ -150,7 +144,6 @@ impl PendingPseudocostUpdates {
                 obs.dir,
                 obs.unit_gain_ppm,
                 obs.probe_work_sub_ticks,
-                scoring,
             );
         }
         for _ in 0..self.cooldown_steps {
@@ -397,7 +390,7 @@ mod tests {
             branch::BranchDirection::Down
         );
 
-        let mut table = branch::PseudocostTable::new(11);
+        let mut table = branch::PseudocostTable::new();
         let mut pending = pseudocost::PendingPseudocostUpdates::new();
         pending
             .observations
@@ -570,9 +563,9 @@ mod tests {
         assert!(zero_hi > zero_lo);
 
         // SteeringTable running mean is used whenever `count > 0`, even if `count != entry_obs`.
-        let mut mismatch_table = branch::PseudocostTable::new(3);
-        mismatch_table.record_observation(c0, branch::BranchDirection::Down, 1_000_000, 0, scoring);
-        mismatch_table.record_observation(c0, branch::BranchDirection::Down, 1_000_000, 0, scoring);
+        let mut mismatch_table = branch::PseudocostTable::new();
+        mismatch_table.record_observation(c0, branch::BranchDirection::Down, 1_000_000, 0);
+        mismatch_table.record_observation(c0, branch::BranchDirection::Down, 1_000_000, 0);
         let mut mismatch_steer = pseudocost::SteeringTable::new();
         mismatch_steer.observe_per_unit(c0, branch::BranchDirection::Down, 3.25);
         let est_down = pseudocost::estimate(
@@ -623,14 +616,13 @@ mod tests {
 
     #[test]
     fn forgetting_ema_and_small_ppm_rounding_converge_across_cap_ladder() {
-        let scoring = policy::BranchScoringPolicy::default();
         let mut steering = pseudocost::SteeringTable::new();
-        let mut table = branch::PseudocostTable::new(7);
+        let mut table = branch::PseudocostTable::new();
         let col = column::Id::new(2);
 
         for _ in 0..96 {
             steering.observe_per_unit(col, branch::BranchDirection::Down, 10.0);
-            table.record_observation(col, branch::BranchDirection::Down, 10_000_000, 0, scoring);
+            table.record_observation(col, branch::BranchDirection::Down, 10_000_000, 0);
         }
         let (m1, c1) = steering
             .side_mean(col, branch::BranchDirection::Down)
@@ -644,7 +636,7 @@ mod tests {
 
         for _ in 0..160 {
             steering.observe_per_unit(col, branch::BranchDirection::Down, 1.0);
-            table.record_observation(col, branch::BranchDirection::Down, 1_000_000, 0, scoring);
+            table.record_observation(col, branch::BranchDirection::Down, 1_000_000, 0);
         }
         let (m2, c2) = steering
             .side_mean(col, branch::BranchDirection::Down)
@@ -654,17 +646,17 @@ mod tests {
         assert!(table.entry(col).unwrap().down_ema_ppm < 1_100_000);
 
         // Regression: 31 zeros + 1 PPM followed by repeated 1-PPM samples climbs cleanly to 1 PPM.
-        let mut stall_tbl = branch::PseudocostTable::new(11);
+        let mut stall_tbl = branch::PseudocostTable::new();
         let c_stall = column::Id::new(9);
         for _ in 0..31 {
-            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 0, 0, scoring);
+            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 0, 0);
         }
         for _ in 0..128 {
-            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 1, 0, scoring);
+            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 1, 0);
         }
         assert_eq!(stall_tbl.entry(c_stall).unwrap().down_ema_ppm, 1);
         for _ in 0..64 {
-            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 0, 0, scoring);
+            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 0, 0);
         }
         assert_eq!(stall_tbl.entry(c_stall).unwrap().down_ema_ppm, 0);
     }
@@ -691,23 +683,11 @@ mod tests {
 
         let scoring = policy::BranchScoringPolicy::default();
         let mut steering = pseudocost::SteeringTable::new();
-        let mut table = branch::PseudocostTable::new(9);
+        let mut table = branch::PseudocostTable::new();
         steering.observe_per_unit(column::Id::new(0), branch::BranchDirection::Down, 0.0);
         steering.observe_per_unit(column::Id::new(0), branch::BranchDirection::Up, 0.0);
-        table.record_observation(
-            column::Id::new(0),
-            branch::BranchDirection::Down,
-            0,
-            0,
-            scoring,
-        );
-        table.record_observation(
-            column::Id::new(0),
-            branch::BranchDirection::Up,
-            0,
-            0,
-            scoring,
-        );
+        table.record_observation(column::Id::new(0), branch::BranchDirection::Down, 0, 0);
+        table.record_observation(column::Id::new(0), branch::BranchDirection::Up, 0, 0);
 
         let est = pseudocost::estimate(
             &table,
@@ -764,11 +744,11 @@ mod tests {
         // Finding 1 regression: saturate 4 columns (128 obs total), then have Worker 0 record
         // (c1, Down, 8.0) and Worker 1 record (c0, Down, 1.0); `merge_delta(w0); merge_delta(w1)`
         // must match sorted `flush_into` on global directional means.
-        let mut table = branch::PseudocostTable::new(3);
+        let mut table = branch::PseudocostTable::new();
         let mut steering = pseudocost::SteeringTable::new();
         for col in [c0, c1, c2, c3] {
             for _ in 0..pseudocost::EFFECTIVE_SAMPLE_CAP {
-                table.record_observation(col, branch::BranchDirection::Down, 1_000_000, 0, scoring);
+                table.record_observation(col, branch::BranchDirection::Down, 1_000_000, 0);
                 steering.observe_per_unit(col, branch::BranchDirection::Down, 1.0);
             }
         }
@@ -810,7 +790,7 @@ mod tests {
 
         // L vs 2*L prefix determinism across multi-worker forgetting barriers.
         let run_epochs = |epochs: usize| {
-            let mut t = branch::PseudocostTable::new(3);
+            let mut t = branch::PseudocostTable::new();
             let mut s = pseudocost::SteeringTable::new();
             for ep in 0..epochs {
                 let gain_ppm = if ep < 20 { 8_000_000 } else { 1_000_000 };
@@ -863,7 +843,7 @@ mod tests {
 
     #[test]
     fn prefetched_column_scoring_and_estimate_match_full_lookups_bit_for_bit() {
-        let mut table = branch::PseudocostTable::new(11);
+        let mut table = branch::PseudocostTable::new();
         let mut steering = pseudocost::SteeringTable::new();
         let scoring = policy::BranchScoringPolicy::default();
         let backoff = policy::SbBackoffPolicy::default();

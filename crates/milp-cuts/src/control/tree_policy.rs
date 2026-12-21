@@ -8,6 +8,7 @@
 //! - Egon Balas, Sebastian Ceria, Gerard Cornuejols, Natraj R. Natraj (1996). Gomory cuts
 //!   revisited. Operations Research Letters, 19(1), 1-9.
 
+use milp_core::util;
 use milp_exact::number;
 use milp_model::kernel::{cut, regime};
 use milp_model::policy;
@@ -442,14 +443,11 @@ impl TreeCutPolicy {
     ) -> u64 {
         let share_ppm = search_regime.map_or(self.work_share_ppm, |reg| {
             let factor = regime_scale(Some(reg));
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "clamped within [1, 2 * PPM_SCALE]"
-            )]
-            let scaled = ((self.work_share_ppm as f64) * factor)
-                .round()
-                .clamp(1.0, (PPM_SCALE * 2) as f64) as u64;
-            scaled
+            util::f64_to_u64_clamped(
+                ((self.work_share_ppm as f64) * factor)
+                    .round()
+                    .clamp(1.0, (PPM_SCALE * 2) as f64),
+            )
         });
         let lp_share = u128::from(cum_node_lp_sub).saturating_mul(u128::from(share_ppm))
             / u128::from(PPM_SCALE);

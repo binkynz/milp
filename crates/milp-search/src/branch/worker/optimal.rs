@@ -130,7 +130,7 @@ pub(super) fn handle_optimal_node(
             } => {
                 return Ok(step::OptimalDisposition::Finished(Box::new(
                     super::NodeStepKind::IntegralAccepted {
-                        incumbent,
+                        incumbent: *incumbent,
                         children,
                         closure_proof,
                     },
@@ -189,6 +189,11 @@ pub(super) fn handle_optimal_node(
                     ),
                 };
                 return Ok(step::OptimalDisposition::Finished(Box::new(kind)));
+            }
+            eval::IntegralNodeDisposition::Infeasible => {
+                return Ok(step::OptimalDisposition::Finished(Box::new(
+                    super::NodeStepKind::ClosedInfeasible,
+                )));
             }
             eval::IntegralNodeDisposition::CutoffRejected { closure_proof } => {
                 return Ok(step::OptimalDisposition::Finished(Box::new(

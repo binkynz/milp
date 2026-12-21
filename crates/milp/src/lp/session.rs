@@ -93,10 +93,10 @@ impl LpSolver {
     /// Returns the active unscaled exact variable box of `var`, or `None` if unknown.
     #[must_use]
     pub fn bounds(&self, var: lp::Var) -> Option<model::Bounds<exact::Rational>> {
-        let (lo, hi) = self.session.bounds(var.to_lp())?;
+        let pair = self.session.bounds(var.to_lp())?;
         model::Bounds::new(
-            lo.map(exact::Rational::from_number),
-            hi.map(exact::Rational::from_number),
+            pair.lower.map(exact::Rational::from_number),
+            pair.upper.map(exact::Rational::from_number),
         )
         .ok()
     }

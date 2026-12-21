@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use milp_core::{clock, problem, proof};
+use milp_core::{clock, invariant, problem, proof};
 use milp_exact::number;
 use milp_model::lp_bridge::direct;
 use milp_model::policy;
@@ -83,7 +83,9 @@ pub(super) fn detect_unbounded_ray_with_confirmation(
     let mut steered = false;
     for (scol, _) in view.ray_candidates() {
         steered = true;
-        if let Some(s_ray) = view.ray(scol)
+        if let Some(s_ray) = view
+            .ray(scol)
+            .map_err(|_| search::SearchError::from(invariant::Error::engine(&"pure_lp::ray")))?
             && let Some(ray) =
                 map_and_check_ray(&s_ray, &s_to_p, problem, active_level, held_levels)
         {
@@ -92,7 +94,9 @@ pub(super) fn detect_unbounded_ray_with_confirmation(
     }
     for (srow, _) in view.row_ray_candidates() {
         steered = true;
-        if let Some(s_ray) = view.row_ray(srow)
+        if let Some(s_ray) = view
+            .row_ray(srow)
+            .map_err(|_| search::SearchError::from(invariant::Error::engine(&"pure_lp::row_ray")))?
             && let Some(ray) =
                 map_and_check_ray(&s_ray, &s_to_p, problem, active_level, held_levels)
         {
@@ -110,7 +114,7 @@ pub(super) fn detect_unbounded_ray_with_confirmation(
         mip_policy,
         cancel,
         clock,
-    )
+    )?
     .map(|r| (r, vc)))
 }
 
@@ -148,7 +152,7 @@ pub(crate) fn original_ray_at_with_held_levels(
     base_point: Option<&[number::Rational]>,
     opts: (&policy::MipPolicy, Option<&clock::CancelToken>),
     clock: &mut clock::DetClock,
-) -> Result<proof::Ray, clock::StopReason> {
+) -> Result<Result<proof::Ray, clock::StopReason>, search::SearchError> {
     let (mip_policy, cancel) = opts;
     let families = original.families().listed();
     if let Some(ray) = ray {
@@ -173,7 +177,7 @@ pub(crate) fn original_ray_at_with_held_levels(
             }
         };
         if verified {
-            return Ok(ray);
+            return Ok(Ok(ray));
         }
     }
     match search::recession::settle_at_with_held_levels(
@@ -184,10 +188,45 @@ pub(crate) fn original_ray_at_with_held_levels(
         mip_policy,
         cancel,
         clock,
-    ) {
-        search::recession::Recession::Ray(ray) => Ok(ray),
+    )? {
+        search::recession::Recession::Ray(ray) => Ok(Ok(ray)),
         // The presolved relaxation recedes where the original provably does not.
-        search::recession::Recession::Bounded => Err(clock::StopReason::Fault),
-        search::recession::Recession::Undecided { reason } => Err(reason),
+        search::recession::Recession::Bounded => Ok(Err(clock::StopReason::Fault)),
+        search::recession::Recession::Undecided { reason } => Ok(Err(reason)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, problem, proof};
+    use milp_model::policy;
+
+    use crate as search;
+
+    #[test]
+    fn original_ray_at_with_held_levels_propagates_invariant_error() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_continuous(0, 10).expect("x");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("level");
+        let prob = b.build().expect("problem");
+        let mip = policy::MipPolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+
+        let err = super::original_ray_at_with_held_levels(
+            None,
+            &prob,
+            problem::objective::LevelId::new(99),
+            proof::HeldLevels::Only(&[]),
+            None,
+            (&mip, None),
+            &mut clk,
+        );
+        assert!(matches!(err, Err(search::SearchError::Invariant { .. })));
     }
 }

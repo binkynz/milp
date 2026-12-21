@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let proven = view.safe()?.and_then(|safe| safe.value().ceil());
         println!(
             "root: {} (proven >= {proven:?}), y = {:?}",
-            view.objective(),
+            view.objective()?,
             view.value(y)
         );
     }
@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("pruned: the box is empty");
     } else {
         match session.solve(request)? {
-            solve::Outcome::Optimal(view) => println!("child: {}", view.objective()),
+            solve::Outcome::Optimal(view) => println!("child: {}", view.objective()?),
             solve::Outcome::Infeasible(_) | solve::Outcome::Cutoff(_) => println!("pruned"),
             solve::Outcome::Unsolved(unsolved) => println!("open: {:?}", unsolved.cause),
             other => println!("other: {other:?}"),

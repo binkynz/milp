@@ -1,7 +1,8 @@
 //! Forward triangular solves (`U x = y`) over the row-wise upper factor.
 
+use milp_core::index::Key as _;
+
 use crate::factor::route;
-use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::{policy, session, slot};
 
@@ -72,7 +73,7 @@ impl super::Upper {
                 return self.ftran_sweep_sparse(y, x);
             }
             route::Route::Walk => {
-                queue.open(self.order.ranks(), route::Direction::Backward);
+                queue.open(self.order.ranks());
                 let cols = self.entries.columns_view();
                 let seq = self.order.sequence_slice();
                 let order_ranks = self.order.rank_slice();

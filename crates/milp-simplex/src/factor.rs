@@ -8,7 +8,7 @@
 //! - Leena M. Suhl, Uwe H. Suhl (1993). A fast LU update for linear programming. Annals of Operations Research 43(1):33-47.
 
 mod active;
-pub(in crate::factor) mod arena;
+mod arena;
 mod elimination;
 mod elimination_dense;
 mod eta;
@@ -16,18 +16,19 @@ pub(crate) mod lower;
 pub(crate) mod policy;
 pub(crate) mod route;
 mod scratch;
-pub(in crate::factor) mod submatrix;
+mod submatrix;
 mod upper;
-pub(in crate::factor) mod upper_table;
+mod upper_table;
 
 use milp_core::clock;
+use milp_core::index;
 
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::route as reach;
 use crate::policy as simplex_policy;
 use crate::session;
+use crate::slot;
 use crate::sparse::{self, scattered};
-use crate::{index, slot};
 
 #[inline]
 fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {

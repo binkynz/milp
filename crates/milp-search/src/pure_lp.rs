@@ -334,6 +334,7 @@ fn settle(
                             lp_policy: &mip_policy.lp_bridge,
                             incumbent_bound: None,
                             incumbent_rank: None,
+                            incumbent_exact_rank: None,
                             held_limits: &[],
                             cutoff_rule: candidate::CutoffRule::AtMost,
                             source: space::lazy::Source::Node,
@@ -426,6 +427,7 @@ fn settle(
                 lp_policy: &mip_policy.lp_bridge,
                 incumbent_bound: None,
                 incumbent_rank: None,
+                incumbent_exact_rank: None,
                 held_limits: &[],
                 cutoff_rule: candidate::CutoffRule::AtMost,
                 source: space::lazy::Source::Node,
@@ -490,12 +492,8 @@ fn settle(
             );
 
             if verified_dual_gap {
-                let opt_witness = helpers::build_optimality_witness(
-                    problem,
-                    &inc_state.candidate,
-                    active_level,
-                    &exact_obj,
-                );
+                let opt_witness =
+                    helpers::build_optimality_witness(problem, &inc_state.candidate, active_level);
                 let rc_table = raw_rc.as_ref().and_then(|raw| {
                     reduced_costs::SafeReducedCostTable::from_root_outcome(
                         active_level,
@@ -547,29 +545,33 @@ fn settle(
         session::LpOutcome::Infeasible {
             verified: false, ..
         } => {
-            if !problem.boxed()
-                && let Some(ray) = search::recession::ray_with_held_levels(
+            if !problem.boxed() {
+                let ray_res = search::recession::ray_with_held_levels(
                     problem,
                     active_level,
                     held_levels,
                     mip_policy,
                     cancel,
                     &mut work_clock,
-                )
-            {
-                let feas = feasibility::prove_primal_feasibility(
-                    dispatch,
-                    saved_basis,
-                    ray,
-                    &mut work_clock,
-                    global_clock,
-                )?;
+                );
                 let rd = work_clock.take_delta();
                 global_clock.merge_deltas([rd]);
-                return Ok(feas);
+                if let Some(ray) = ray_res? {
+                    let feas = feasibility::prove_primal_feasibility(
+                        dispatch,
+                        saved_basis,
+                        ray,
+                        &mut work_clock,
+                        global_clock,
+                    );
+                    let rd = work_clock.take_delta();
+                    global_clock.merge_deltas([rd]);
+                    return feas;
+                }
+            } else {
+                let rd = work_clock.take_delta();
+                global_clock.merge_deltas([rd]);
             }
-            let rd = work_clock.take_delta();
-            global_clock.merge_deltas([rd]);
             Ok(helpers::stopped_result(
                 active_level,
                 clock::StopReason::Fault,

@@ -193,7 +193,12 @@ impl super::Primal {
                     solve::Cause::Numerical(trouble),
                 )));
             }
-            basis::verify::Verified::Trusted(_) | basis::verify::Verified::Carried => {}
+            basis::verify::Verified::Trusted(moved) => {
+                if moved != basis::verify::Moved::Kept {
+                    self.core.pricing.mark_weights_for_reset();
+                }
+            }
+            basis::verify::Verified::Carried => {}
         }
         basis.refine_primals(env.scaling, state)?;
         basis.recompute_duals(state, env.scaling)?;
@@ -236,7 +241,6 @@ impl super::Primal {
                 let counters = env.counters;
                 let cancel = env.cancel;
                 let vars = state.partition().vars();
-                let partition = state.partition().clone();
                 let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
                 let verify_env = basis::verify::VerifyEnv {
                     state,
@@ -246,11 +250,17 @@ impl super::Primal {
                 };
                 let verified =
                     basis.verify_primal(verify_env, &mut adapter, &mut self.run.budget, reason)?;
-                if let Some(stop) = basis.recovery_mut().rebuilt(verified, &partition) {
+                if let Some(stop) = basis.recovery_mut().rebuilt(verified, state.partition()) {
                     return Ok(Some(match stop {
                         recovery::RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
                         recovery::RebuildStop::Cancelled => solve::Cause::Cancelled,
                     }));
+                }
+                if matches!(
+                    verified,
+                    basis::verify::Verified::Trusted(moved) if moved != basis::verify::Moved::Kept
+                ) {
+                    self.core.pricing.mark_weights_for_reset();
                 }
                 basis.refine_primals(scaling, state)?;
                 let primal_tol = basis.tolerances().numerical.feasibility.primal;
@@ -298,5 +308,44 @@ impl super::Primal {
             self.verify.vertex_confirmation = solve::solution::VertexConfirmation::SteeredSurrogate;
         }
         Ok(settled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{builder, fixture, row};
+    use crate::primal;
+    use crate::state::{self, domain};
+    use crate::{basis, counter, policy, scale};
+
+    #[test]
+    fn refine_for_vertex_marks_weights_reset_when_basis_refactored() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x0, 1)]), row::Range::AtMost(5))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, -1)])).unwrap();
+        let mdl = b.build();
+        let scaling = scale::Scaling::new(&mdl);
+        let mut st = state::State::slack(&mdl, &scaling);
+        let pol = policy::SimplexPolicy::default();
+        let mut bs = basis::Basis::new(&scaling, pol);
+        let mut counters = counter::Counters::default();
+        let mut engine = primal::Primal::new(&scaling, pol);
+        engine.core.phase.set_phase_ii();
+        assert!(!engine.core.pricing.has_pending_weight_reset());
+
+        let mut env = primal::RunEnv {
+            model: &mdl,
+            scaling: &scaling,
+            counters: &mut counters,
+            cancel: None,
+        };
+        let allowance = domain::Allowance::Strict(pol.numerical.feasibility.primal);
+        let settled = engine
+            .refine_for_vertex(&mut bs, &mut st, &mut env, allowance)
+            .unwrap();
+        assert_eq!(settled, Some(basis::verification::Settlement::Continue));
+        assert!(engine.core.pricing.has_pending_weight_reset());
     }
 }

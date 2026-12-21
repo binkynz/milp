@@ -144,6 +144,10 @@ impl Trail {
         self.length(mark) == Ok(self.entries.len())
     }
 
+    pub(crate) fn validate(&self, mark: Mark) -> Result<(), Error> {
+        self.length(mark).map(|_| ())
+    }
+
     fn length(&self, mark: Mark) -> Result<usize, Error> {
         if !self.owns(mark) {
             return Err(Error::Foreign { mark });
@@ -216,7 +220,8 @@ impl Top {
 
 #[cfg(test)]
 mod tests {
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::model::column;
     use crate::session::{self, trail};
     use crate::slot;

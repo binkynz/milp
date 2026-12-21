@@ -1,8 +1,9 @@
 //! Basis snapshots, packed 2-bit variable statuses, and carried steepest-edge weights.
 
+use milp_core::index::Key as _;
+
 use crate::dual::devex_weight as weight;
 use crate::dual::pricing;
-use crate::index::Key as _;
 use crate::model::{self, column, row};
 use crate::session;
 use crate::state::partition;

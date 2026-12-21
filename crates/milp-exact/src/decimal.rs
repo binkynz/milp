@@ -354,7 +354,13 @@ impl FromStr for Decimal {
         };
         let (number, exponent) = match text.split_once(['e', 'E', 'd', 'D']) {
             Some((number, exponent)) => {
-                let exponent = exponent.strip_prefix('+').unwrap_or(exponent);
+                let digits = exponent
+                    .strip_prefix('-')
+                    .or_else(|| exponent.strip_prefix('+'))
+                    .unwrap_or(exponent);
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(invalid());
+                }
                 (number, exponent.parse::<i64>().map_err(|_| invalid())?)
             }
             None => (text, 0),
@@ -845,9 +851,19 @@ mod tests {
     fn rejects_garbage() {
         for text in [
             "", ".", "+.", "-.", "1.2.3", "abc", "1e", "1e+", "1e-", "--1", "+-1", " 1", "1 ",
+            "1e++2", "1e+-2", "1e-+2", "1e--2", "1E++2", "1E+-2", "1d++2", "1d+-2", "1D++2",
+            "1D+-2",
         ] {
             assert!(text.parse::<decimal::Decimal>().is_err(), "{text}");
         }
+        assert_eq!(
+            "1e+2".parse::<decimal::Decimal>().unwrap().to_string(),
+            "100"
+        );
+        assert_eq!(
+            "1e-2".parse::<decimal::Decimal>().unwrap().to_string(),
+            "0.01"
+        );
     }
 
     #[test]

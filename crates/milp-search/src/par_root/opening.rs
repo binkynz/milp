@@ -7,7 +7,7 @@ use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
 use super::steering;
-use crate::{self as search, pure_lp, root_cuts};
+use crate::{self as search, root_cuts};
 
 pub(super) enum OpeningOutcome {
     Done(super::ParRootOutcome),
@@ -255,34 +255,14 @@ pub(super) fn run_opening_lp(
                             );
                         }
                     } else if !prob.boxed()
-                        && let Some(ray) = {
-                            let ray_rem =
-                                search::remaining_work_sub_ticks(mip_policy, global_clock);
-                            if ray_rem == Some(0) {
-                                None
-                            } else {
-                                let res = search::with_optional_stop_frame(
-                                    det_clock,
-                                    ray_rem,
-                                    |active_clk| {
-                                        pure_lp::ray::detect_unbounded_ray_with_held_levels(
-                                            prob,
-                                            ctx.objective.active_level,
-                                            held_levels,
-                                            primary_lp.lowered(),
-                                            mip_policy,
-                                            cancel,
-                                            active_clk,
-                                        )
-                                    },
-                                );
-                                let ray_clk = det_clock.take_delta();
-                                if ray_clk.sub_ticks() > 0 {
-                                    global_clock.merge_deltas([ray_clk]);
-                                }
-                                res?
-                            }
-                        }
+                        && let Some(ray) = steering::detect_ray_budgeted(
+                            ctx,
+                            held_levels,
+                            primary_lp.lowered(),
+                            mip_policy,
+                            cancel,
+                            (global_clock, det_clock, delta),
+                        )?
                     {
                         if best_incumbent.is_some() {
                             if let Some(rc) = primary_lp.take_reduced_costs() {
@@ -529,34 +509,14 @@ pub(super) fn run_opening_lp(
                         }
                     } else if !prob.boxed()
                         && candidate_ray.is_none()
-                        && let Some(ray) = {
-                            let ray_rem =
-                                search::remaining_work_sub_ticks(mip_policy, global_clock);
-                            if ray_rem == Some(0) {
-                                None
-                            } else {
-                                let res = search::with_optional_stop_frame(
-                                    det_clock,
-                                    ray_rem,
-                                    |active_clk| {
-                                        pure_lp::ray::detect_unbounded_ray_with_held_levels(
-                                            prob,
-                                            ctx.objective.active_level,
-                                            held_levels,
-                                            primary_lp.lowered(),
-                                            mip_policy,
-                                            cancel,
-                                            active_clk,
-                                        )
-                                    },
-                                );
-                                let ray_clk = det_clock.take_delta();
-                                if ray_clk.sub_ticks() > 0 {
-                                    global_clock.merge_deltas([ray_clk]);
-                                }
-                                res?
-                            }
-                        }
+                        && let Some(ray) = steering::detect_ray_budgeted(
+                            ctx,
+                            held_levels,
+                            primary_lp.lowered(),
+                            mip_policy,
+                            cancel,
+                            (global_clock, det_clock, delta),
+                        )?
                     {
                         if best_incumbent.is_some() {
                             if let Some(rc) = primary_lp.take_reduced_costs() {

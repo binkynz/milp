@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::sparse::scattered;
 use crate::state::{cost, partition};
 use crate::{counter, session, slot};

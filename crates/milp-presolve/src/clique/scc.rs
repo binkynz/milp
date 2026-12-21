@@ -149,10 +149,10 @@ pub(super) fn harvest_tarjan_equivalences(
     }
     let total_nodes = lit_count.max(graph.node_bound());
 
-    let mut index = vec![u32::MAX; total_nodes];
-    let mut lowlink = vec![u32::MAX; total_nodes];
+    let mut index: Vec<Option<u32>> = vec![None; total_nodes];
+    let mut lowlink: Vec<Option<u32>> = vec![None; total_nodes];
     let mut on_stack = vec![false; total_nodes];
-    let mut comp_of = vec![u32::MAX; total_nodes];
+    let mut comp_of: Vec<Option<u32>> = vec![None; total_nodes];
     let mut stack = Vec::new();
     let mut cur_index = 0_u32;
     let mut num_comps = 0_u32;
@@ -172,14 +172,14 @@ pub(super) fn harvest_tarjan_equivalences(
         if dfs_aborted || clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
-        if index.get(start as usize).copied() != Some(u32::MAX) {
+        if index.get(start as usize).copied() != Some(None) {
             continue;
         }
         if let Some(slot) = index.get_mut(start as usize) {
-            *slot = cur_index;
+            *slot = Some(cur_index);
         }
         if let Some(slot) = lowlink.get_mut(start as usize) {
-            *slot = cur_index;
+            *slot = Some(cur_index);
         }
         cur_index = cur_index.saturating_add(1);
         if let Some(slot) = on_stack.get_mut(start as usize) {
@@ -205,46 +205,52 @@ pub(super) fn harvest_tarjan_equivalences(
             if let Some(&v) = nbrs.get(top.next_edge) {
                 top.next_edge = top.next_edge.saturating_add(1);
                 let v_idx = v as usize;
-                let v_discovery = index.get(v_idx).copied().unwrap_or(u32::MAX);
-                if v_discovery == u32::MAX {
-                    if let Some(slot) = index.get_mut(v_idx) {
-                        *slot = cur_index;
+                match index.get(v_idx).copied() {
+                    Some(None) => {
+                        if let Some(slot) = index.get_mut(v_idx) {
+                            *slot = Some(cur_index);
+                        }
+                        if let Some(slot) = lowlink.get_mut(v_idx) {
+                            *slot = Some(cur_index);
+                        }
+                        cur_index = cur_index.saturating_add(1);
+                        if let Some(slot) = on_stack.get_mut(v_idx) {
+                            *slot = true;
+                        }
+                        stack.push(v);
+                        dfs_stack.push(Frame {
+                            node: v,
+                            next_edge: 0,
+                        });
                     }
-                    if let Some(slot) = lowlink.get_mut(v_idx) {
-                        *slot = cur_index;
+                    Some(Some(v_discovery)) => {
+                        if on_stack.get(v_idx).copied().unwrap_or(false)
+                            && let Some(Some(lo_u)) = lowlink.get(u as usize).copied()
+                            && v_discovery < lo_u
+                            && let Some(slot) = lowlink.get_mut(u as usize)
+                        {
+                            *slot = Some(v_discovery);
+                        }
                     }
-                    cur_index = cur_index.saturating_add(1);
-                    if let Some(slot) = on_stack.get_mut(v_idx) {
-                        *slot = true;
-                    }
-                    stack.push(v);
-                    dfs_stack.push(Frame {
-                        node: v,
-                        next_edge: 0,
-                    });
-                } else if on_stack.get(v_idx).copied().unwrap_or(false) {
-                    let lo_u = lowlink.get(u as usize).copied().unwrap_or(u32::MAX);
-                    if v_discovery < lo_u
-                        && let Some(slot) = lowlink.get_mut(u as usize)
-                    {
-                        *slot = v_discovery;
-                    }
+                    None => {}
                 }
             } else {
                 let u_idx = u as usize;
                 let popped_node = u;
                 dfs_stack.pop();
-                let lo_u = lowlink.get(u_idx).copied().unwrap_or(u32::MAX);
-                if let Some(parent) = dfs_stack.last() {
+                let lo_u = lowlink.get(u_idx).copied().flatten();
+                if let Some(parent) = dfs_stack.last()
+                    && let Some(lo_u_val) = lo_u
+                {
                     let p_idx = parent.node as usize;
-                    let lo_p = lowlink.get(p_idx).copied().unwrap_or(u32::MAX);
-                    if lo_u < lo_p
+                    if let Some(Some(lo_p)) = lowlink.get(p_idx).copied()
+                        && lo_u_val < lo_p
                         && let Some(slot) = lowlink.get_mut(p_idx)
                     {
-                        *slot = lo_u;
+                        *slot = Some(lo_u_val);
                     }
                 }
-                if lo_u == index.get(u_idx).copied().unwrap_or(u32::MAX) {
+                if lo_u.is_some() && lo_u == index.get(u_idx).copied().flatten() {
                     let comp_id = num_comps;
                     num_comps = num_comps.saturating_add(1);
                     while let Some(w) = stack.pop() {
@@ -252,7 +258,7 @@ pub(super) fn harvest_tarjan_equivalences(
                             *slot = false;
                         }
                         if let Some(slot) = comp_of.get_mut(w as usize) {
-                            *slot = comp_id;
+                            *slot = Some(comp_id);
                         }
                         if w == popped_node {
                             break;
@@ -275,9 +281,11 @@ pub(super) fn harvest_tarjan_equivalences(
         }
         let pos = col.saturating_mul(2);
         let neg = pos | 1;
-        let cp = comp_of.get(pos).copied().unwrap_or(u32::MAX);
-        let cn = comp_of.get(neg).copied().unwrap_or(u32::MAX);
-        if cp != u32::MAX && cp == cn {
+        let cp = comp_of.get(pos).copied().flatten();
+        let cn = comp_of.get(neg).copied().flatten();
+        if let (Some(cp_id), Some(cn_id)) = (cp, cn)
+            && cp_id == cn_id
+        {
             let col_u32 = u32::try_from(col).unwrap_or(u32::MAX);
             let c = record::Contradiction::Column {
                 column: problem::column::Id::new(col_u32),
@@ -330,11 +338,11 @@ pub(super) fn harvest_tarjan_equivalences(
 
     // Group real binary literals sharing a finished SCC -> lowest un-substituted binary becomes representative.
     let mut scc_groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (lit_idx, &cid) in comp_of.iter().take(lit_count).enumerate() {
-        if cid != u32::MAX
+    for (lit_idx, cid_opt) in comp_of.iter().take(lit_count).enumerate() {
+        if let Some(cid) = cid_opt
             && let Ok(lit_u32) = u32::try_from(lit_idx)
         {
-            scc_groups.entry(cid).or_default().push(lit_u32);
+            scc_groups.entry(*cid).or_default().push(lit_u32);
         }
     }
     let mut substituted_cols = vec![false; num_cols];

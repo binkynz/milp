@@ -1,5 +1,6 @@
 //! Round outcome accounting, tail-off detection, cooldown stepping, and worker merging.
 
+use milp_core::util;
 use milp_exact::number;
 use milp_model::kernel::cut;
 use milp_model::policy;
@@ -247,7 +248,8 @@ impl super::CutLoopController {
         if total_applied == 0 {
             return;
         }
-        let total_score = (rel_gain * 100_000.0).round().clamp(0.0, 1_000_000.0) as u64;
+        let total_score =
+            util::f64_to_u64_clamped((rel_gain * 100_000.0).round().clamp(0.0, 1_000_000.0));
         if total_score == 0 {
             return;
         }
@@ -313,16 +315,10 @@ impl super::CutLoopController {
         };
         let roi_scale =
             f64::from(u32::try_from(self.shape.roi_factor_ppm).unwrap_or(500_000)) / 1_000_000.0;
-        let threshold = match self.cfg.policy.tail_off.mode {
-            policy::CutTailOffMode::FixedRelative => base_req,
-            policy::CutTailOffMode::ScaleAwareRelative => {
-                base_req * (roi_scale * work_ratio.sqrt()).clamp(0.25, 1.5)
-            }
-            // `CutTailOffMode` is `#[non_exhaustive]`; retain fixed relative floor in release.
-            other => {
-                debug_assert!(false, "unhandled CutTailOffMode variant: {other:?}");
-                base_req
-            }
+        let threshold = if self.cfg.policy.tail_off.mode.is_scale_aware() {
+            base_req * (roi_scale * work_ratio.sqrt()).clamp(0.25, 1.5)
+        } else {
+            base_req
         };
 
         TailOffEval {
@@ -403,12 +399,5 @@ pub fn smooth_row_roi_ppm(row_count: usize) -> u64 {
 }
 
 const fn escalate_strategy(current: policy::CutStrategy) -> policy::CutStrategy {
-    match current {
-        policy::CutStrategy::Conservative => policy::CutStrategy::Balanced,
-        policy::CutStrategy::Balanced | policy::CutStrategy::Aggressive => {
-            policy::CutStrategy::Aggressive
-        }
-        // `CutStrategy` is `#[non_exhaustive]`; preserve unknown variants unchanged in `const fn`.
-        _ => current,
-    }
+    current.escalated()
 }

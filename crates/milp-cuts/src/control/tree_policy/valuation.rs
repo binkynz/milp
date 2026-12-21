@@ -1,5 +1,6 @@
 //! Round valuation and LP-density headroom helpers for [`super::TreeCutPolicy`].
 
+use milp_core::util;
 use milp_exact::number;
 
 const MIN_HEADROOM_PPM: u64 = 250_000;
@@ -265,11 +266,7 @@ impl DensityHeadroom {
         let intrinsic = (excess / (excess + pivot)).clamp(0.0, 1.0);
         let pressure = (1.0 - (1.0 - bloat) * (1.0 - intrinsic)).clamp(0.0, 1.0);
         let scaled = (pressure * 1_000.0).round().clamp(0.0, 1_000.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "scaled clamped to [0, 1000]"
-        )]
-        let pressure_milli = scaled as u64;
+        let pressure_milli = util::f64_to_u64_clamped(scaled);
         let headroom_ppm = super::PPM_SCALE
             .saturating_sub(pressure_milli * 750)
             .clamp(MIN_HEADROOM_PPM, super::PPM_SCALE);

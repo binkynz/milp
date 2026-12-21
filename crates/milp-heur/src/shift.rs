@@ -289,6 +289,7 @@ pub(crate) fn run_shift_in_suite(
             verify::trail_setup_ops(km, opts.local_boxes),
         );
         prop.rollback_to(base_prop_mark);
+        prop.record_pending_work(frame.clock_mut());
         if initial_prop_ok && !frame.is_expired() && !clock::CancelToken::any_cancelled(cancel) {
             let mut prop_ctx = prop_pass::ShiftPropCtx {
                 km,

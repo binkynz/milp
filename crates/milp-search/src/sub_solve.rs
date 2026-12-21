@@ -21,12 +21,24 @@ mod tests;
 /// Top-level sequential inline runner shared across live search-to-heuristic call sites.
 pub(crate) const SUB_SOLVER: SearchSubSolveRunner = SearchSubSolveRunner::new();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InnerPresolve {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopPolicy {
+    Full,
+    StopOnFirstSafe,
+}
+
 enum ProjectedPresolve {
     Infeasible,
     Ready {
         problem: Box<problem::Problem>,
         postsolve: Option<Box<dyn sub_presolve::SubPostsolve>>,
-        disable_inner_presolve: bool,
+        inner_presolve: InnerPresolve,
     },
 }
 
@@ -62,8 +74,8 @@ impl SearchSubSolveRunner {
         heur_policy: &policy::HeurPolicy,
         lp_policy: &policy::LpBridgePolicy,
         remaining_sub_ticks: u64,
-        disable_inner_presolve: bool,
-        stop_on_first_safe: bool,
+        inner_presolve: InnerPresolve,
+        stop_policy: StopPolicy,
     ) -> policy::MipPolicy {
         let mut sub_pol = policy::MipPolicy::default();
         sub_pol.heur = *heur_policy;
@@ -77,7 +89,7 @@ impl SearchSubSolveRunner {
         sub_pol.presolve.budget.effort_factor = policy::PositiveCount::const_new(4);
         sub_pol.presolve.structure = policy::Switch::Off;
         sub_pol.presolve.trivial_block_solve = policy::Switch::On;
-        if disable_inner_presolve {
+        if inner_presolve == InnerPresolve::Disabled {
             sub_pol.presolve.enabled = policy::Switch::Off;
         }
         sub_pol.search.budgets.level_work_limit =
@@ -85,7 +97,9 @@ impl SearchSubSolveRunner {
         sub_pol.search.budgets.node_limit = Some(policy::PositiveU64::const_new(u64::from(
             heur_policy.submip.submip_node_limit.get(),
         )));
-        if spec.stop_mode == submip::SubMipStopMode::StopOnFirst && stop_on_first_safe {
+        if spec.stop_mode == submip::SubMipStopMode::StopOnFirst
+            && stop_policy == StopPolicy::StopOnFirstSafe
+        {
             sub_pol.search.budgets.solution_limit = Some(policy::PositiveCount::const_new(1));
         }
         if extras.search_mode == submip::SubMipSearchMode::FeasibilityFirst {
@@ -107,7 +121,7 @@ impl SearchSubSolveRunner {
             return Ok(ProjectedPresolve::Ready {
                 problem: Box::new(sub_prob.clone()),
                 postsolve: None,
-                disable_inner_presolve: false,
+                inner_presolve: InnerPresolve::Enabled,
             });
         };
         let mut ps_pol = policy::PresolvePolicy::default();
@@ -129,20 +143,20 @@ impl SearchSubSolveRunner {
             } => Ok(ProjectedPresolve::Ready {
                 problem: Box::new(problem),
                 postsolve: Some(postsolve),
-                disable_inner_presolve: true,
+                inner_presolve: InnerPresolve::Disabled,
             }),
             sub_presolve::SubPresolveOutcome::Stopped {
                 problem, postsolve, ..
             } => Ok(ProjectedPresolve::Ready {
                 problem: Box::new(problem),
                 postsolve: Some(postsolve),
-                disable_inner_presolve: true,
+                inner_presolve: InnerPresolve::Disabled,
             }),
             sub_presolve::SubPresolveOutcome::Unchanged { postsolve, .. } => {
                 Ok(ProjectedPresolve::Ready {
                     problem: Box::new(sub_prob.clone()),
                     postsolve: Some(postsolve),
-                    disable_inner_presolve: true,
+                    inner_presolve: InnerPresolve::Disabled,
                 })
             }
             // External presolve hit a non-invariant limitation; skip inner presolve too so
@@ -151,7 +165,7 @@ impl SearchSubSolveRunner {
             sub_presolve::SubPresolveOutcome::Skipped | _ => Ok(ProjectedPresolve::Ready {
                 problem: Box::new(sub_prob.clone()),
                 postsolve: None,
-                disable_inner_presolve: true,
+                inner_presolve: InnerPresolve::Disabled,
             }),
         }
     }
@@ -241,7 +255,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         }
 
         let ps_cap = proj.presolve_cap_sub_ticks(total_cap_sub_ticks);
-        let (solved_prob, postsolve_opt, disable_inner_presolve) = match Self::presolve_projected(
+        let (solved_prob, postsolve_opt, inner_presolve) = match Self::presolve_projected(
             proj.sub_prob(),
             extras.sub_presolver,
             ps_cap,
@@ -258,8 +272,8 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             ProjectedPresolve::Ready {
                 problem,
                 postsolve,
-                disable_inner_presolve,
-            } => (*problem, postsolve, disable_inner_presolve),
+                inner_presolve,
+            } => (*problem, postsolve, inner_presolve),
         };
 
         if frame.is_expired() {
@@ -307,17 +321,22 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             });
         }
 
-        let stop_on_first_safe = spec.override_objective.is_some()
+        let stop_policy = if spec.override_objective.is_some()
             || spec.cutoff_objective_upper.is_none()
-            || proj.is_cutoff_exact_strict(km, spec);
+            || proj.is_cutoff_exact_strict(km, spec)
+        {
+            StopPolicy::StopOnFirstSafe
+        } else {
+            StopPolicy::Full
+        };
         let sub_policy = Self::build_sub_policy(
             spec,
             &extras,
             heur_policy,
             lp_policy,
             remaining_sub_ticks,
-            disable_inner_presolve,
-            stop_on_first_safe,
+            inner_presolve,
+            stop_policy,
         );
         // `extras.warm_basis` lives in parent-model coordinates (and may reference `parent_lowered`),
         // whereas `solved_prob` is projected and optionally presolved. Leave `carried_basis` unset

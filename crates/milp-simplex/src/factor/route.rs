@@ -13,8 +13,9 @@
 mod queue;
 mod reach;
 
+use milp_core::index;
+
 use crate::crossover;
-use crate::index;
 use crate::sparse::{bitmap, scattered};
 use crate::{policy, slot};
 
@@ -542,7 +543,8 @@ pub(crate) enum Direction {
 
 #[cfg(test)]
 mod reach_tests {
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::{session, slot};
 
     // A chain of rows, each reaching the next, and every row placed at its slot reversed but
@@ -604,7 +606,7 @@ mod reach_tests {
 
         fn open(&mut self, slots: u32, direction: super::Direction) {
             self.direction = direction;
-            self.inner.open(slots, direction);
+            self.inner.open(slots);
         }
 
         fn insert(&mut self, slot: u32) -> Result<(), session::InvariantError> {

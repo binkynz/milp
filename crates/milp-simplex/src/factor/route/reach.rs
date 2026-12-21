@@ -1,7 +1,9 @@
 //! Reachable pivot discovery and ordering over a factor's dependency graph.
 
+use milp_core::index;
+
 use crate::sparse::bitmap;
-use crate::{index, session, slot};
+use crate::{session, slot};
 
 impl super::Reach {
     const MIN_HIER_PLACES: usize = 64;

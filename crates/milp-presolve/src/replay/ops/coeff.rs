@@ -2,6 +2,7 @@
 
 use milp_core::{clock, domain, problem};
 
+use super::super as replay;
 use super::super::super::{clique, indicator_shadow, math, working};
 
 struct TightenedRowPayload {
@@ -98,7 +99,7 @@ fn matches_box_span_tighten(
         .is_some_and(|step| step.new_coeff == new_coeff)
 }
 
-pub(in crate::replay) fn replay_coefficient_tightened(
+pub(super) fn replay_coefficient_tightened(
     ws: &mut working::Working,
     r_idx: usize,
     col_slot: u32,
@@ -145,7 +146,7 @@ pub(in crate::replay) fn replay_coefficient_tightened(
     false
 }
 
-pub(in crate::replay) fn replay_indicator_coefficient_tightened(
+pub(super) fn replay_indicator_coefficient_tightened(
     ws: &mut working::Working,
     i_idx: usize,
     col_slot: u32,
@@ -181,4 +182,99 @@ pub(in crate::replay) fn replay_indicator_coefficient_tightened(
     }
     ws.replace_indicator_terms(i_idx, next.terms);
     true
+}
+
+type ScaledPayload = (Vec<(u32, i64)>, Option<i128>, Option<i128>);
+
+fn match_scaled_payload(
+    terms: &[(u32, i64)],
+    lower: Option<i128>,
+    upper: Option<i128>,
+    gcd: u64,
+    ws: &working::Working,
+) -> Option<ScaledPayload> {
+    match math::RowMath::scale_row(
+        terms,
+        lower,
+        upper,
+        &ws.cols.boxes,
+        &ws.cols.opens,
+        &ws.cols.kinds,
+    ) {
+        math::ScaleResult::Scaled {
+            terms,
+            lower,
+            upper,
+            gcd: exact_g,
+        } if exact_g == gcd => Some((terms, lower, upper)),
+        _ => None,
+    }
+}
+
+pub(in super::super) fn replay_row_scaled_step(
+    ws: &mut working::Working,
+    row: problem::constraint::Id,
+    gcd: u64,
+    idx: usize,
+) -> Result<(), replay::ReplayError> {
+    if let Some(&r_idx) = ws
+        .form
+        .orig_row_map
+        .get(row.slot())
+        .and_then(|o| o.as_ref())
+    {
+        if !ws.form.rows.get(r_idx).is_some_and(|r| r.live) {
+            return Err(replay::ReplayError::InvalidRecord { index: idx });
+        }
+        let mut scaled = ws
+            .form
+            .rows
+            .get(r_idx)
+            .and_then(|r| match_scaled_payload(&r.terms, r.lower, r.upper, gcd, ws));
+        if scaled.is_none()
+            && matches!(
+                ws.fold_linear_row_in_place(r_idx),
+                Some(working::BoundUpdate::Updated)
+            )
+        {
+            scaled = ws
+                .form
+                .rows
+                .get(r_idx)
+                .and_then(|r| match_scaled_payload(&r.terms, r.lower, r.upper, gcd, ws));
+        }
+        let Some((terms, lower, upper)) = scaled else {
+            return Err(replay::ReplayError::InvalidRecord { index: idx });
+        };
+        if let Some(dst) = ws.form.rows.get_mut(r_idx) {
+            dst.lower = lower;
+            dst.upper = upper;
+        }
+        ws.replace_row_terms(r_idx, terms);
+        return Ok(());
+    }
+
+    if let Some(i_idx) = ws
+        .form
+        .indicators
+        .iter()
+        .position(|ind| ind.live && ind.orig_id == Some(row))
+    {
+        let Some((terms, lower, upper)) = ws
+            .form
+            .indicators
+            .get(i_idx)
+            .and_then(|ind| match_scaled_payload(&ind.terms, ind.lower, ind.upper, gcd, ws))
+        else {
+            return Err(replay::ReplayError::InvalidRecord { index: idx });
+        };
+        if let Some(dst) = ws.form.indicators.get_mut(i_idx) {
+            dst.lower = lower;
+            dst.upper = upper;
+        }
+        ws.replace_indicator_terms(i_idx, terms);
+        return Ok(());
+    }
+
+    Err(replay::ReplayError::InvalidRecord { index: idx })
 }

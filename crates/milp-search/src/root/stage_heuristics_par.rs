@@ -195,7 +195,7 @@ pub(super) fn maybe_dispatch_parallel_stage4(
             rctx.held_levels,
             (mip_policy, rctx.cancel),
             (rmut.main_clk, rmut.global_clock),
-        )
+        )?
     {
         return Ok(ParallelDispatchOutcome::EarlyReturn(Box::new(
             super::RootStageOutcome::Unbounded {

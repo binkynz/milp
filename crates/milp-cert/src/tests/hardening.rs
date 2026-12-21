@@ -226,10 +226,14 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
         derive_cut::derive_split_cut(
             &basis_arc,
             &active,
-            None,
-            &[(x0, 1)],
-            0,
-            &[arm_row_only.clone(), arm_with_asm],
+            &derive_cut::SplitCutSpec {
+                origin_id: None,
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[arm_row_only.clone(), arm_with_asm],
+            },
             &mut d,
         ),
         Err(cert::ViprError::UnsupportedCutProof(None))
@@ -241,10 +245,14 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
         derive_cut::derive_split_cut(
             &basis_arc,
             &active,
-            Some(c0),
-            &[(x0, 1)],
-            0,
-            &[arm_row_only.clone(), arm_row_double],
+            &derive_cut::SplitCutSpec {
+                origin_id: Some(c0),
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[arm_row_only.clone(), arm_row_double],
+            },
             &mut d,
         ),
         Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
@@ -255,10 +263,14 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
         derive_cut::derive_split_cut(
             &basis_arc,
             &active,
-            None,
-            &[],
-            0,
-            &[arm_row_only.clone(), arm_row_only.clone()],
+            &derive_cut::SplitCutSpec {
+                origin_id: None,
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[],
+                floor: 0,
+                arms: &[arm_row_only.clone(), arm_row_only.clone()],
+            },
             &mut d,
         ),
         Err(cert::ViprError::UnsupportedCutProof(None))
@@ -267,10 +279,14 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
         derive_cut::derive_split_cut(
             &basis_arc,
             &active,
-            None,
-            &[(x0, 0), (x1, 0)],
-            0,
-            &[arm_row_only.clone(), arm_row_only.clone()],
+            &derive_cut::SplitCutSpec {
+                origin_id: None,
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(x0, 0), (x1, 0)],
+                floor: 0,
+                arms: &[arm_row_only.clone(), arm_row_only.clone()],
+            },
             &mut d,
         ),
         Err(cert::ViprError::UnsupportedCutProof(None))
@@ -282,10 +298,14 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
         derive_cut::derive_split_cut(
             &basis_arc,
             &active,
-            None,
-            &[(x0, 1)],
-            0,
-            &[bad_div_arm, arm_row_only.clone()],
+            &derive_cut::SplitCutSpec {
+                origin_id: None,
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[bad_div_arm, arm_row_only.clone()],
+            },
             &mut d,
         ),
         Err(cert::ViprError::UnsupportedCutProof(None))
@@ -295,10 +315,14 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
         derive_cut::derive_split_cut(
             &basis_arc,
             &active,
-            None,
-            &[(x0, 1)],
-            0,
-            &[neg_div_arm, arm_row_only.clone()],
+            &derive_cut::SplitCutSpec {
+                origin_id: None,
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[neg_div_arm, arm_row_only.clone()],
+            },
             &mut d,
         ),
         Err(cert::ViprError::UnsupportedCutProof(None))
@@ -308,10 +332,14 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
         derive_cut::derive_split_cut(
             &basis_arc,
             &active,
-            None,
-            &[(x0, 1)],
-            0,
-            &[arm_row_only, neg_weight_arm],
+            &derive_cut::SplitCutSpec {
+                origin_id: None,
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[arm_row_only, neg_weight_arm],
+            },
             &mut d,
         ),
         Err(cert::ViprError::UnsupportedCutProof(None))
@@ -328,10 +356,14 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
         derive_cut::derive_split_cut(
             &mb,
             &ma,
-            None,
-            &[(mx1, 1)],
-            0,
-            &[marm.clone(), marm],
+            &derive_cut::SplitCutSpec {
+                origin_id: None,
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(mx1, 1)],
+                floor: 0,
+                arms: &[marm.clone(), marm],
+            },
             &mut md,
         ),
         Err(cert::ViprError::UnsupportedCutProof(None))
@@ -368,10 +400,14 @@ fn derive_cut_rejects_rank2_cut_premises_in_linear_and_split_rules() {
         derive_cut::derive_split_cut(
             &basis_arc,
             &active,
-            Some(c0),
-            &[(x0, 1)],
-            0,
-            &[rank2_arm.clone(), rank2_arm],
+            &derive_cut::SplitCutSpec {
+                origin_id: Some(c0),
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[rank2_arm.clone(), rank2_arm],
+            },
             &mut d,
         ),
         Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
@@ -650,10 +686,14 @@ fn derive_cut_rejects_wrong_side_row_premises_and_accepts_equality_both_sides() 
         derive_cut::derive_split_cut(
             &basis_ge,
             &active_ge,
-            Some(c_ge),
-            &[(x0, 1)],
-            0,
-            &[bad_arm_ge.clone(), bad_arm_ge],
+            &derive_cut::SplitCutSpec {
+                origin_id: Some(c_ge),
+                cut_terms: None,
+                cut_upper: None,
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[bad_arm_ge.clone(), bad_arm_ge],
+            },
             &mut d_ge,
         ),
         Err(cert::ViprError::UnknownReference)
@@ -1772,9 +1812,7 @@ fn discharge_cutoff_tags_intermediate_cutoff_and_final_global() {
         .derive_farkas_leaf(&prob, &active, &[])
         .unwrap_or(basis::ProvedClaim::Absurd(c2));
 
-    let discharged = d
-        .discharge_cutoff(claim, &super::core_rat(2, 1))
-        .expect("discharge");
+    let discharged = d.discharge_cutoff(claim).expect("discharge");
     let unsplit_steps: Vec<(basis::ProofStepId, Option<dag::StepScope>)> = d
         .nodes()
         .iter()
@@ -1937,4 +1975,210 @@ fn derive_cut_sums_duplicate_cut_terms_and_cancels_zero_sums() {
         }
         other => panic!("expected Rounded proof node, got {other:?}"),
     }
+}
+
+#[test]
+fn global_cut_uses_global_axioms_instead_of_local_branch_assumptions() {
+    let (prob, x0, x1, c0, lvl) = scaled_upper_problem(1, 2);
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let node_id = space_node::NodeId::new(0, 1);
+    let local_asm = d
+        .assume_bound_for(x0, domain::Side::Upper, 0, node_id)
+        .expect("local asm");
+    let mut active = basis::NodeActiveBounds::from_dag(&d);
+    active.tighten(x0.slot(), domain::Side::Upper, local_asm, 0);
+
+    // Derive a global cut `x1 <= 2` from `x0 + x1 <= 2` using `x0 >= 0` (global) and
+    // verify `x1 <= 2` does not pull in `local_asm` even if a global cut eliminates `x0`.
+    let rp = cut_proof::RowPremise::problem(c0, domain::Side::Upper, 1, 1);
+    let cut_obj = cut::Cut::new(
+        cut::SeparatorSlot::Mir,
+        vec![(x1, 1)],
+        2,
+        cut_proof::CutProof::combined(
+            prob.validity(),
+            cut_proof::CombinedProof::new(vec![(rp, 1)], vec![], 1, cut_proof::RoundMode::Exact),
+        ),
+    )
+    .expect("cut");
+    let basis_arc = Arc::clone(d.basis());
+    let step = super::derive::derive_cut_with(&basis_arc, &active, &cut_obj, &mut d)
+        .expect("global cut derives from global axioms");
+    let node = d.get(step).expect("step");
+    match &node.kind {
+        basis::ProofNodeKind::Linear { terms, .. } => {
+            assert!(
+                !terms.iter().any(|(dep, _)| *dep == local_asm),
+                "global cut must not reference node-local assumption {local_asm:?}"
+            );
+        }
+        other => panic!("expected Linear step, got {other:?}"),
+    }
+
+    // Even when a global cut *would* benefit from a tighter local upper bound (x0 <= 0 -> x1 <= 2
+    // via -x0 <= 0), global derivation must use global axiom x0 <= 1 (failing target RHS 2 -> no leak).
+    let tight_cut = cut::Cut::new(
+        cut::SeparatorSlot::Mir,
+        vec![(x0, 2), (x1, 1)],
+        2,
+        cut_proof::CutProof::combined(
+            prob.validity(),
+            cut_proof::CombinedProof::new(vec![(rp, 1)], vec![], 1, cut_proof::RoundMode::Exact),
+        ),
+    )
+    .expect("tight cut");
+    let err = super::derive::derive_cut_with(&basis_arc, &active, &tight_cut, &mut d);
+    assert_eq!(err, Err(cert::ViprError::UnsupportedCutProof(Some(c0))));
+}
+
+#[test]
+fn derive_split_cut_merges_duplicate_disjunction_cols_and_validates_target() {
+    let (prob, x0, x1, c0, lvl) = scaled_upper_problem(2, 3);
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let basis_arc = Arc::clone(d.basis());
+    let active = basis::NodeActiveBounds::from_dag(&d);
+    let rp = cut_proof::RowPremise::problem(c0, domain::Side::Upper, 1, 1);
+    let arm = cut_proof::SplitArm::new(2, vec![(cut_proof::SplitPremise::Row(rp), 1)]);
+
+    // Duplicate disjunction terms `(x0, 2), (x0, -1)` merge cleanly into a single `(x0, 1)`.
+    let step = derive_cut::derive_split_cut(
+        &basis_arc,
+        &active,
+        &derive_cut::SplitCutSpec {
+            origin_id: Some(c0),
+            cut_terms: Some(&[(x0, 1), (x1, 1)]),
+            cut_upper: Some(2),
+            disjunction: &[(x0, 2), (x0, -1)],
+            floor: 0,
+            arms: &[arm.clone(), arm.clone()],
+        },
+        &mut d,
+    )
+    .expect("merged disjunction and matching target succeed");
+    assert!(matches!(
+        d.get(step).map(|n| &n.kind),
+        Some(basis::ProofNodeKind::Unsplit { .. })
+    ));
+
+    // Empty target terms (after zero-filtering) must fail without mutating the sink.
+    let nodes_before = d.nodes().len();
+    let len_before = d.committed_len().expect("len");
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            &derive_cut::SplitCutSpec {
+                origin_id: Some(c0),
+                cut_terms: Some(&[(x0, 0)]),
+                cut_upper: Some(2),
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[arm.clone(), arm.clone()],
+            },
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+    );
+    assert_eq!(d.nodes().len(), nodes_before);
+    assert_eq!(d.committed_len().expect("len"), len_before);
+
+    // Mismatched target terms must fail with UnsupportedCutProof without mutating the sink.
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            &derive_cut::SplitCutSpec {
+                origin_id: Some(c0),
+                cut_terms: Some(&[(x0, 1)]),
+                cut_upper: Some(2),
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[arm.clone(), arm.clone()],
+            },
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+    );
+    assert_eq!(d.nodes().len(), nodes_before);
+    assert_eq!(d.committed_len().expect("len"), len_before);
+
+    // Target upper bound tighter than derived RHS (3/2 > 1) must fail without mutating the sink.
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            &derive_cut::SplitCutSpec {
+                origin_id: Some(c0),
+                cut_terms: Some(&[(x0, 1), (x1, 1)]),
+                cut_upper: Some(1),
+                disjunction: &[(x0, 1)],
+                floor: 0,
+                arms: &[arm.clone(), arm],
+            },
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+    );
+    assert_eq!(d.nodes().len(), nodes_before);
+    assert_eq!(d.committed_len().expect("len"), len_before);
+}
+
+#[test]
+fn fragment_builder_global_disjunctive_unsplit_uses_global_axiom_bounds() {
+    let (prob, x0, x1, c0, lvl) = scaled_upper_problem(2, 3);
+    let pol = super::vipr_policy();
+    let rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("recorder");
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let snap = rec
+        .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+        .expect("snap");
+    let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
+    // Branch on x0 so node n1 has a tighter local upper bound (x0 <= 0) than the global axiom (x0 <= 1).
+    frag.open_branch(r_id, x0.slot(), 0, n1, n2)
+        .expect("open_branch");
+
+    let rp = cut_proof::RowPremise::problem(c0, domain::Side::Upper, 1, 1);
+    let cp_global = cut_proof::ColumnPremise::new(x0, domain::Side::Upper, 1);
+    let arm0 = cut_proof::SplitArm::new(
+        2,
+        vec![
+            (cut_proof::SplitPremise::Row(rp), 1),
+            (cut_proof::SplitPremise::Column(cp_global), 2),
+        ],
+    );
+    let arm1 = arm0.clone();
+    // 0.5 * (2*x0 + 2*x1 <= 3) + 1.0 * (x0 <= 1) => 2*x0 + x1 <= 5/2 <= 3 (valid globally).
+    let global_split = cut::Cut::new(
+        cut::SeparatorSlot::Mir,
+        vec![(x0, 2), (x1, 1)],
+        3,
+        cut_proof::CutProof::split(
+            prob.validity(),
+            cut_proof::SplitProof::new(vec![(x0, 1)], 0, [arm0.clone(), arm1.clone()]),
+        ),
+    )
+    .expect("global split cut");
+
+    let step = frag
+        .record_cut(n1, &global_split)
+        .expect("global split cut uses GlobalAxiomBounds even under tighter local node bound");
+    assert!(matches!(step, stitch::FragStepRef::Local(_)));
+
+    // A tighter target upper bound (2 < 5/2) must be rejected even though n1 has x0 <= 0.
+    let tight_global_split = cut::Cut::new(
+        cut::SeparatorSlot::Mir,
+        vec![(x0, 2), (x1, 1)],
+        2,
+        cut_proof::CutProof::split(
+            prob.validity(),
+            cut_proof::SplitProof::new(vec![(x0, 1)], 0, [arm0, arm1]),
+        ),
+    )
+    .expect("tight global split cut");
+    assert_eq!(
+        frag.record_cut(n1, &tight_global_split),
+        Err(cert::ViprError::UnsupportedCutProof(None))
+    );
 }

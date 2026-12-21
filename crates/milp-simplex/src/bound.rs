@@ -13,7 +13,7 @@ pub(crate) mod evaluation;
 pub(crate) mod kernel;
 pub mod listing;
 pub(crate) mod multiplier;
-pub(in crate::bound) mod peeling;
+mod peeling;
 mod peeling_system;
 pub(crate) mod proof;
 pub(crate) mod screen;
@@ -31,7 +31,7 @@ use crate::model::{self, column, row};
 use crate::{cert as certificate, scale, session, slot, state};
 
 /// Returns the active objective terms for `state`, failing loudly if the objective id is missing.
-pub(in crate::bound) fn active_objective<'a>(
+fn active_objective<'a>(
     model: &'a model::Model,
     state: &state::State,
 ) -> Result<&'a [(slot::Var, i64)], session::InvariantError> {

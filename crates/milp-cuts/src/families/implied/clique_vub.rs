@@ -390,12 +390,24 @@ fn emit_upper_pair_split_cut(
         for &(rp, w) in &rel_b.rows {
             p_zero.push((pf::SplitPremise::Row(rp), w));
         }
+        p_zero.extend(
+            rel_b
+                .cols
+                .iter()
+                .map(|&(cp, w)| (pf::SplitPremise::Column(cp), w)),
+        );
         p_zero.push((pf::SplitPremise::Assumed, cap_a));
 
         let mut p_one = Vec::new();
         for &(rp, w) in &rel_a.rows {
             p_one.push((pf::SplitPremise::Row(rp), w));
         }
+        p_one.extend(
+            rel_a
+                .cols
+                .iter()
+                .map(|&(cp, w)| (pf::SplitPremise::Column(cp), w)),
+        );
         for &(rp, w) in target.clique_rows {
             let Some(scaled) = cap_b.checked_mul(w) else {
                 return;
@@ -427,5 +439,121 @@ fn emit_upper_pair_split_cut(
         if viol.is_finite() && viol >= ctx.min_viol && eff.is_finite() && eff >= ctx.min_eff {
             ctx.cuts.push(cut);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_model::kernel::{cut_proof as pf, structure};
+
+    use crate::env as separate;
+    use crate::exact;
+    use crate::families::implied;
+    use crate::families::implied::relations;
+
+    #[test]
+    fn upper_pair_split_cut_includes_relation_column_premises() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let x = b.add_continuous(0, 10).expect("x");
+        let y0 = b.add_binary().expect("y0");
+        let y1 = b.add_binary().expect("y1");
+        let rc = b
+            .add_linear_domain(vec![(y0, 1), (y1, 1)], domain::Range::AtMost(1), tag(0))
+            .expect("rc");
+        let r0 = b
+            .add_linear_domain(vec![(x, 1), (y0, 6)], domain::Range::AtMost(10), tag(1))
+            .expect("r0");
+        let r1 = b
+            .add_linear_domain(vec![(x, 1), (y1, 6)], domain::Range::AtMost(10), tag(2))
+            .expect("r1");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [6.0_f64, 0.5_f64, 0.5_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let lit_a = structure::BinaryLiteral::new(y0, structure::BinaryPolarity::One);
+        let lit_b = structure::BinaryLiteral::new(y1, structure::BinaryPolarity::One);
+        let rec = structure::CliqueRecord {
+            members: vec![lit_a, lit_b],
+            sense: structure::CliqueSense::AtMostOne,
+            support: Some(rc),
+            validity: prob.validity(),
+        };
+        let col_prem_a = pf::ColumnPremise::new(x, domain::Side::Upper, 10);
+        let col_prem_b = pf::ColumnPremise::new(y1, domain::Side::Lower, 0);
+        let rel_a = relations::VarBoundRelation {
+            lit: lit_a.negated(),
+            lo_off: 4,
+            hi_off: 10,
+            rows: vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, 10), 1)],
+            cols: vec![(col_prem_a, 1)],
+            validity: prob.validity(),
+        };
+        let rel_b = relations::VarBoundRelation {
+            lit: lit_b.negated(),
+            lo_off: 4,
+            hi_off: 10,
+            rows: vec![(pf::RowPremise::problem(r1, domain::Side::Upper, 1, 10), 1)],
+            cols: vec![(col_prem_b, 1)],
+            validity: prob.validity(),
+        };
+        let clique_rows = [(pf::RowPremise::problem(rc, domain::Side::Upper, 1, 1), 1)];
+        let target = super::CliqueAnchorTarget {
+            rec: &rec,
+            clique_rows: &clique_rows,
+            base_val: prob.validity(),
+            target_col: x,
+        };
+        let mut cuts = Vec::new();
+        let mut work = 0_u64;
+        let lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &[]);
+        let vubs = relations::RelationMap::new();
+        let mut ctx = implied::CliqueImpliedCtx {
+            lookup: &lookup,
+            vubs: &vubs,
+            cuts: &mut cuts,
+            min_viol: 0.0,
+            min_eff: 0.0,
+            work: &mut work,
+        };
+        super::emit_upper_pair_split_cut(
+            &env,
+            &target,
+            10,
+            (lit_a, &rel_a, 6),
+            (lit_b, &rel_b, 6),
+            &mut ctx,
+        );
+        assert_eq!(cuts.len(), 1);
+        let cut = cuts.first().expect("one cut");
+        let pf::ProofEvidence::Split(split) = &cut.proof().evidence else {
+            panic!("expected split proof");
+        };
+        let [arm_zero, arm_one] = &split.arms;
+        assert!(
+            arm_zero
+                .premises
+                .contains(&(pf::SplitPremise::Column(col_prem_b), 1))
+        );
+        assert!(
+            arm_one
+                .premises
+                .contains(&(pf::SplitPremise::Column(col_prem_a), 1))
+        );
     }
 }

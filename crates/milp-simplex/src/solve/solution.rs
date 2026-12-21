@@ -49,17 +49,25 @@ impl<'e> View<'e> {
     }
 
     /// Returns the active objective value at the primal iterate in floating point (steering only).
-    pub fn objective(&self) -> f64 {
+    ///
+    /// Fails with [`session::InvariantError`] if the active objective or any term's primal value is
+    /// missing from engine state.
+    pub fn objective(&self) -> Result<f64, session::InvariantError> {
         let state = self.engine.state();
-        let Some(terms) = self.engine.model().objective(state.costs().objective()) else {
-            debug_assert!(false, "active objective id missing from model");
-            return f64::NAN;
-        };
+        let terms = self
+            .engine
+            .model()
+            .objective(state.costs().objective())
+            .ok_or(session::InvariantError {
+                at: "solution::objective",
+            })?;
 
-        terms
-            .iter()
-            .map(|&(var, cost)| cost as f64 * self.unscaled(var).unwrap_or(0.0))
-            .sum()
+        let mut sum = 0.0_f64;
+        for &(var, cost) in terms {
+            let value = state.primal().value(var)?;
+            sum += cost as f64 * (value * self.engine.scaling().column_factor(var));
+        }
+        Ok(sum)
     }
 
     /// Evaluates (and caches for this optimum) the exact safe dual lower bound.
@@ -287,8 +295,9 @@ impl<'e> View<'e> {
     /// [`cert::Binding`].
     ///
     /// Returns `Ok(None)` if exact vertex confirmation failed (`SteeredSurrogate`), if no finite
-    /// safe dual bound exists, or if any nonbasic variable or row logical rests on an outward
-    /// steering stand-in.
+    /// safe dual bound exists, if the bound required a free-column correction or wide widening
+    /// (leaving no uncorrected dyadic multipliers or reduced costs), or if any nonbasic variable or
+    /// row logical rests on an outward steering stand-in.
     pub fn primal_dual(&self) -> Result<Option<cert::PrimalDual>, session::InvariantError> {
         if self.vertex_confirmation() != VertexConfirmation::Confirmed {
             return Ok(None);
@@ -301,16 +310,17 @@ impl<'e> View<'e> {
         }
         let model = self.engine.model();
         let binding = self.engine.binding();
-        let multipliers = self
-            .safe_multipliers()?
-            .map(|(_, slice)| slice.to_vec())
-            .unwrap_or_default();
-        let mut reduced_costs = Vec::new();
+        let Some((_, slice)) = self.safe_multipliers()? else {
+            return Ok(None);
+        };
+        let multipliers = slice.to_vec();
+        let mut reduced_costs = Vec::with_capacity(usize::try_from(model.columns()).unwrap_or(0));
         for slot in 0..model.columns() {
             let col = column::Id::new(slot);
-            if let Some(rc) = self.safe_reduced_cost(col)? {
-                reduced_costs.push((col, rc));
-            }
+            let Some(rc) = self.safe_reduced_cost(col)? else {
+                return Ok(None);
+            };
+            reduced_costs.push((col, rc));
         }
         let primal_values = self.values().collect();
         Ok(Some(cert::PrimalDual::new(
@@ -325,21 +335,16 @@ impl<'e> View<'e> {
     /// Computes the exact integral edge direction out of this basis along a nonbasic `column`,
     /// moving away from its current side.
     ///
-    /// Performs no pivots and adds no work to engine counters. Returns `None` if `column` is
+    /// Performs no pivots and adds no work to engine counters. Returns `Ok(None)` if `column` is
     /// unknown or basic, if the exact basis system exceeds kernel size or 384-bit limits, or if
-    /// any reduced integral entry does not fit in `i128`.
-    pub fn ray(&self, column: column::Id) -> Option<cert::Ray> {
+    /// any reduced integral entry does not fit in `i128`. Fails with [`session::InvariantError`]
+    /// only on an internal invariant fault.
+    pub fn ray(&self, column: column::Id) -> Result<Option<cert::Ray>, session::InvariantError> {
         if column.get() >= self.engine.model().columns() {
-            return None;
+            return Ok(None);
         }
 
-        match cert::Ray::edge(self.engine, column) {
-            Ok(ray) => ray,
-            Err(err) => {
-                debug_assert!(false, "ray invariant failure at {}", err.at);
-                None
-            }
-        }
+        cert::Ray::edge(self.engine, column)
     }
 
     /// Iterates over nonbasic row logicals resting at an active steering stand-in side whose
@@ -377,17 +382,12 @@ impl<'e> View<'e> {
     /// Computes the exact integral edge direction out of this basis when a nonbasic `row` logical
     /// leaves its active side while all other nonbasic variables stay fixed.
     ///
-    /// Performs no pivots and adds no work to engine counters. Returns `None` if `row` is unknown
-    /// or its logical is basic, if the exact basis system exceeds kernel size or 384-bit limits,
-    /// or if any reduced integral entry does not fit in `i128`.
-    pub fn row_ray(&self, row: row::Id) -> Option<cert::Ray> {
-        match cert::Ray::row_edge(self.engine, row) {
-            Ok(ray) => ray,
-            Err(err) => {
-                debug_assert!(false, "row ray invariant failure at {}", err.at);
-                None
-            }
-        }
+    /// Performs no pivots and adds no work to engine counters. Returns `Ok(None)` if `row` is
+    /// unknown or its logical is basic, if the exact basis system exceeds kernel size or 384-bit
+    /// limits, or if any reduced integral entry does not fit in `i128`. Fails with
+    /// [`session::InvariantError`] only on an internal invariant fault.
+    pub fn row_ray(&self, row: row::Id) -> Result<Option<cert::Ray>, session::InvariantError> {
+        cert::Ray::row_edge(self.engine, row)
     }
 
     /// Returns the floating-point dual multiplier of `row` in model units (steering only), or

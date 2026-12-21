@@ -146,7 +146,7 @@ impl GuardCoverTracker {
 
         let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
         let mut hub_rows: Vec<Vec<usize>> = vec![Vec::new(); ncols];
-        let mut row_to_tracked = vec![usize::MAX; km.num_linear()];
+        let mut row_to_tracked: Vec<Option<usize>> = vec![None; km.num_linear()];
         let mut num_tracked = 0_usize;
 
         for (x_col, guard_opt) in col_guard.iter().enumerate() {
@@ -183,11 +183,11 @@ impl GuardCoverTracker {
                     *slot = Some(u_en);
                 }
                 let tr = match row_to_tracked.get_mut(entry.row_slot) {
-                    Some(slot) if *slot != usize::MAX => *slot,
+                    Some(Some(id)) => *id,
                     Some(slot) => {
                         let id = num_tracked;
                         num_tracked = num_tracked.saturating_add(1);
-                        *slot = id;
+                        *slot = Some(id);
                         id
                     }
                     None => continue,
@@ -414,7 +414,7 @@ impl GuardCoverTracker {
 
     pub(super) fn pick_best_guard(
         &self,
-        pos_of_col: &[usize],
+        pos_of_col: &[Option<usize>],
         min_pos: usize,
         cur_trail: &trail::Trail,
         km: &model::Model,
@@ -427,7 +427,7 @@ impl GuardCoverTracker {
         let mut ops = 0_usize;
 
         for &u in &self.hub_cols {
-            let Some(&u_pos) = pos_of_col.get(u) else {
+            let Some(u_pos) = pos_of_col.get(u).copied().flatten() else {
                 continue;
             };
             if u_pos < min_pos {

@@ -864,6 +864,76 @@ fn mixed_slack_fold_after_clique_side_drop_replays_cleanly() {
 }
 
 #[test]
+fn mixed_pairing_both_branches_infeasible_confirms_replay() {
+    let o = |t| problem::constraint::Origin::Model(problem::constraint::Tag::new(t));
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
+
+    // Case 1: 3*x0 - 2*x1 == 2 refutes both x1 = 0 and x1 = 1 during pairing.
+    let mut b1 = problem::builder::Builder::new();
+    let x0 = b1.add_binary().unwrap();
+    let x1 = b1.add_binary().unwrap();
+    let x2 = b1.add_binary().unwrap();
+    let x3 = b1.add_continuous(0, 3).unwrap();
+    b1.add_linear_domain(vec![(x3, 1)], domain::Range::AtLeast(0), o(1))
+        .unwrap();
+    b1.add_linear_domain(vec![(x0, 3), (x1, -2)], domain::Range::Equal(2), o(2))
+        .unwrap();
+    b1.add_linear_domain(vec![(x0, 1)], domain::Range::AtMost(0), o(3))
+        .unwrap();
+    b1.add_indicator(
+        x1,
+        problem::constraint::ActiveOn::Zero,
+        problem::constraint::IndicatorMode::If,
+        vec![(x2, -2)],
+        problem::scalar::LinearRange::ge(0),
+        o(4),
+    )
+    .unwrap();
+    b1.add_cardinality(
+        vec![x0, x1, x2],
+        problem::constraint::CardinalitySense::AtMost,
+        1,
+        o(5),
+    )
+    .unwrap();
+    b1.objective(vec![]).unwrap();
+    let p1 = b1.build().unwrap();
+    assert_mixed_replay_and_ablation(&p1, &no_clean, "pairing_both_infeasible_x1");
+
+    // Case 2: x0 + x2 == 0 and 2*x0 + x2 >= 2 refute both x0 = 0 and x0 = 1 during pairing.
+    let mut b2 = problem::builder::Builder::new();
+    let y0 = b2.add_binary().unwrap();
+    let y1 = b2.add_binary().unwrap();
+    let y2 = b2.add_continuous(0, 3).unwrap();
+    b2.add_linear_domain(vec![(y0, 1), (y2, 1)], domain::Range::Equal(0), o(1))
+        .unwrap();
+    b2.add_linear_domain(vec![(y0, 2), (y2, 1)], domain::Range::AtLeast(2), o(2))
+        .unwrap();
+    b2.add_indicator(
+        y1,
+        problem::constraint::ActiveOn::Zero,
+        problem::constraint::IndicatorMode::If,
+        vec![(y0, 1)],
+        problem::scalar::LinearRange::le(0),
+        o(3),
+    )
+    .unwrap();
+    b2.add_cardinality(
+        vec![y0, y1],
+        problem::constraint::CardinalitySense::AtMost,
+        1,
+        o(4),
+    )
+    .unwrap();
+    b2.objective(vec![]).unwrap();
+    let p2 = b2.build().unwrap();
+    assert_mixed_replay_and_ablation(&p2, &no_clean, "pairing_both_infeasible_x0");
+}
+
+#[test]
 fn pure_int_clique_equal_cardinality_preserves_feasibility() {
     let spec = oracle::SmallMilp {
         name: "contract_pure_int_clique_card_eq".to_owned(),
@@ -1504,4 +1574,138 @@ fn pure_int_disable_clean_indicator_contradiction_replay_sound() {
         &ablation::AblationOverrides::default(),
         "full",
     );
+}
+
+#[test]
+fn mixed_indicator_cardinality_column_contradiction_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_mixed_col_replay".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![
+            oracle::RowSpec {
+                terms: vec![(0, -1)],
+                range: domain::Range::AtMost(0),
+            },
+            oracle::RowSpec {
+                terms: vec![(1, 3), (0, 1)],
+                range: domain::Range::Equal(2),
+            },
+        ],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 1,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(0, -1)],
+            range: domain::Range::AtMost(0),
+        }],
+        cardinalities: vec![oracle::CardinalitySpec {
+            vars: vec![0, 1, 2],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: milp_testkit::oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+    for id in ablation::PresolveRuleId::ALL {
+        let mut ov = ablation::AblationOverrides::default();
+        ov.disable(ablation::ComponentId::Presolve(id));
+        assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
+    }
+}
+
+#[test]
+fn mixed_indicator_row_contradiction_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_mixed_row_ind_replay".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![oracle::RowSpec {
+            terms: vec![(3, 1), (0, -1)],
+            range: domain::Range::AtLeast(1),
+        }],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 3,
+            active_on: problem::constraint::ActiveOn::One,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(0, -1), (4, 1)],
+            range: domain::Range::Equal(4),
+        }],
+        cardinalities: vec![oracle::CardinalitySpec {
+            vars: vec![0, 1, 2, 3],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: vec![(4, 1)],
+            offset: 0,
+            hold: milp_testkit::oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+    for id in ablation::PresolveRuleId::ALL {
+        let mut ov = ablation::AblationOverrides::default();
+        ov.disable(ablation::ComponentId::Presolve(id));
+        assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
+    }
 }

@@ -11,7 +11,8 @@
 pub(crate) mod placement;
 pub(crate) mod scope;
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::session::{self, snapshot};
 use crate::sparse;
 use crate::{counter, factor, slot};
@@ -76,6 +77,12 @@ impl PartialEq for Partition {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Fingerprint(u64);
 
+#[derive(Clone, Copy)]
+enum BasisChange {
+    EnterBasic,
+    LeaveBasic,
+}
+
 impl Partition {
     const ABSENT: u32 = u32::MAX;
 
@@ -95,19 +102,26 @@ impl Partition {
         structurals: u32,
         status: &index::Vec<slot::Var, Status>,
     ) -> (Vec<slot::Var>, index::Vec<slot::Var, u32>) {
+        // `slot` iterates `0..structurals` with `structurals: u32` and pushes at most once per
+        // slot, so `next_idx <= slot < structurals <= u32::MAX == Partition::ABSENT`.
+        const {
+            assert!(Partition::ABSENT == u32::MAX);
+        }
         let mut nonbasic_structurals = Vec::with_capacity(structurals as usize);
         let mut nonbasic_pos = index::Vec::new();
         nonbasic_pos.fill(structurals, Partition::ABSENT);
+        let mut next_idx = 0_u32;
         for slot in 0..structurals {
             let var = slot::Var::from_slot(slot);
             if !matches!(status.get(var), Some(Status::Basic(_))) {
-                let idx = u32::try_from(nonbasic_structurals.len()).unwrap_or(Partition::ABSENT);
                 nonbasic_structurals.push(var);
                 if let Some(pos) = nonbasic_pos.get_mut(var) {
-                    *pos = idx;
+                    *pos = next_idx;
                 }
+                next_idx = next_idx.saturating_add(1);
             }
         }
+        debug_assert_eq!(nonbasic_structurals.len(), next_idx as usize);
         (nonbasic_structurals, nonbasic_pos)
     }
 
@@ -338,8 +352,8 @@ impl Partition {
         *self.side.get_mut(entering).ok_or(missing)? = 0;
         self.adjust_upper(leaving, Status::Basic(position), side);
         self.adjust_upper(entering, entering_old, Status::Basic(position));
-        self.track_nonbasic(entering, false, true);
-        self.track_nonbasic(leaving, true, false);
+        self.update_nonbasic(entering, BasisChange::EnterBasic)?;
+        self.update_nonbasic(leaving, BasisChange::LeaveBasic)?;
         self.fingerprint = self.fingerprint.toggled(leaving).toggled(entering);
         Ok(leaving)
     }
@@ -374,50 +388,87 @@ impl Partition {
         *self.side.get_mut(displaced).ok_or(missing)? = side.side_tag();
         self.adjust_upper(logical, logical_old, Status::Basic(position));
         self.adjust_upper(displaced, displaced_old, side);
-        self.track_nonbasic(logical, matches!(logical_old, Status::Basic(_)), true);
-        self.track_nonbasic(displaced, matches!(displaced_old, Status::Basic(_)), false);
+        if !matches!(logical_old, Status::Basic(_)) {
+            self.update_nonbasic(logical, BasisChange::EnterBasic)?;
+        }
+        if matches!(displaced_old, Status::Basic(_)) {
+            self.update_nonbasic(displaced, BasisChange::LeaveBasic)?;
+        }
         self.fingerprint = self.fingerprint.toggled(displaced).toggled(logical);
         Ok(())
     }
 
-    fn track_nonbasic(&mut self, var: slot::Var, was_basic: bool, is_basic: bool) {
-        if var.slot() >= self.structurals as usize || was_basic == is_basic {
-            return;
+    fn update_nonbasic(
+        &mut self,
+        var: slot::Var,
+        change: BasisChange,
+    ) -> Result<(), session::InvariantError> {
+        if var.slot() >= self.structurals as usize {
+            return Ok(());
         }
-        if !is_basic {
-            if self.nonbasic_pos.get(var).copied() == Some(Partition::ABSENT) {
-                let idx =
-                    u32::try_from(self.nonbasic_structurals.len()).unwrap_or(Partition::ABSENT);
-                self.nonbasic_structurals.push(var);
-                if let Some(pos) = self.nonbasic_pos.get_mut(var) {
+        match change {
+            BasisChange::LeaveBasic => {
+                if self.nonbasic_pos.get(var).copied() == Some(Partition::ABSENT) {
+                    let idx = u32::try_from(self.nonbasic_structurals.len())
+                        .ok()
+                        .filter(|&i| i != Partition::ABSENT)
+                        .ok_or(session::InvariantError {
+                            at: "partition::nonbasic_overflow",
+                        })?;
+                    self.nonbasic_structurals.push(var);
+                    let pos = self
+                        .nonbasic_pos
+                        .get_mut(var)
+                        .ok_or(session::InvariantError {
+                            at: "partition::nonbasic_pos",
+                        })?;
                     *pos = idx;
                 }
+                Ok(())
             }
-            return;
-        }
-        let Some(&pos) = self.nonbasic_pos.get(var) else {
-            return;
-        };
-        if pos == Partition::ABSENT {
-            return;
-        }
-        let Some(last) = self.nonbasic_structurals.pop() else {
-            if let Some(slot) = self.nonbasic_pos.get_mut(var) {
+            BasisChange::EnterBasic => {
+                let pos = *self.nonbasic_pos.get(var).ok_or(session::InvariantError {
+                    at: "partition::nonbasic_pos",
+                })?;
+                if pos == Partition::ABSENT {
+                    return Ok(());
+                }
+                let pos_usize = pos as usize;
+                if pos_usize >= self.nonbasic_structurals.len() {
+                    return Err(session::InvariantError {
+                        at: "partition::nonbasic_pos",
+                    });
+                }
+                let last = self
+                    .nonbasic_structurals
+                    .pop()
+                    .ok_or(session::InvariantError {
+                        at: "partition::nonbasic_empty",
+                    })?;
+                if pos_usize < self.nonbasic_structurals.len() {
+                    let dst = self.nonbasic_structurals.get_mut(pos_usize).ok_or(
+                        session::InvariantError {
+                            at: "partition::nonbasic_swap",
+                        },
+                    )?;
+                    *dst = last;
+                    let last_pos =
+                        self.nonbasic_pos
+                            .get_mut(last)
+                            .ok_or(session::InvariantError {
+                                at: "partition::nonbasic_last_pos",
+                            })?;
+                    *last_pos = pos;
+                }
+                let slot = self
+                    .nonbasic_pos
+                    .get_mut(var)
+                    .ok_or(session::InvariantError {
+                        at: "partition::nonbasic_clear",
+                    })?;
                 *slot = Partition::ABSENT;
+                Ok(())
             }
-            return;
-        };
-        let pos_usize = pos as usize;
-        if pos_usize < self.nonbasic_structurals.len()
-            && let Some(dst) = self.nonbasic_structurals.get_mut(pos_usize)
-        {
-            *dst = last;
-            if let Some(last_pos) = self.nonbasic_pos.get_mut(last) {
-                *last_pos = pos;
-            }
-        }
-        if let Some(slot) = self.nonbasic_pos.get_mut(var) {
-            *slot = Partition::ABSENT;
         }
     }
 

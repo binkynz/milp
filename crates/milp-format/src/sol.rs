@@ -33,6 +33,7 @@ pub enum SolutionFormat {
 
 impl SolutionFormat {
     /// Infers the solution format from `path`, ignoring a trailing `.gz` compression suffix.
+    #[must_use]
     pub fn from_path(path: &Path) -> SolutionFormat {
         let effective = if is_gzip_path(path) {
             path.file_stem().map(Path::new)
@@ -58,6 +59,7 @@ impl SolutionFormat {
     }
 
     /// Formats `record` into text according to this format.
+    #[must_use]
     pub fn write(self, record: &SolutionRecord) -> String {
         match self {
             SolutionFormat::Sol => write_sol(record),

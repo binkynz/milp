@@ -35,7 +35,7 @@ fn cheapest_of_three() -> (session::Session, [column::Id; 3]) {
 
 fn objective(engine: &mut session::Session) -> f64 {
     match engine.solve(super::request(None)).unwrap() {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     }
 }
@@ -1245,7 +1245,7 @@ fn a_cutoff_is_judged_in_the_active_objective() {
     match levels.engine.solve(super::request(Some(-5))).unwrap() {
         solve::Outcome::Cutoff(bound) => assert!(bound.exceeds(-5) && !bound.exceeds(3)),
         solve::Outcome::Optimal(view) => {
-            assert_eq!(view.objective(), 3.0);
+            assert_eq!(view.objective().unwrap(), 3.0);
             assert!(view.safe().unwrap().unwrap().exceeds(-5));
         }
         other => panic!("{other:?}"),

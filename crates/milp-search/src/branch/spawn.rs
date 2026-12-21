@@ -1,9 +1,8 @@
 //! Child node construction from branching steps, tie-order integer splitting, and
 //! deterministic midpoint fallback branching when LP relaxations stop short of optimality.
 
-use milp_core::clock;
-use milp_core::domain;
 use milp_core::problem::{self, column, objective};
+use milp_core::{clock, domain, util};
 use milp_exact::number;
 use milp_model::lp_bridge::basis;
 
@@ -363,21 +362,13 @@ fn rational_from_approx(value: f64) -> Option<number::Rational> {
     const SCALE: f64 = 1_000_000.0;
     let scaled = (value * SCALE).round();
     if scaled.is_finite() && scaled.abs() < (i64::MAX as f64) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "scaled is finite and strictly within signed i64 range"
-        )]
-        let numer = i128::from(scaled as i64);
+        let numer = i128::from(util::f64_to_i64_clamped(scaled));
 
         return number::Rational::new(numer, 1_000_000).ok();
     }
     let whole = value.round();
     if whole.is_finite() && whole.abs() < (i64::MAX as f64) {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "whole is finite and strictly within signed i64 range"
-        )]
-        let numer = i128::from(whole as i64);
+        let numer = i128::from(util::f64_to_i64_clamped(whole));
 
         return Some(number::Rational::from(numer));
     }
@@ -494,12 +485,11 @@ mod tests {
             inference_gain_ppm: 0,
             priority_class: metadata::PriorityClass::new(0),
         };
-        let mut ptable = branch::PseudocostTable::new(7);
-        let scoring = milp_model::policy::BranchScoringPolicy::default();
+        let mut ptable = branch::PseudocostTable::new();
         // Down step = 0.25, unit gain 4.0 -> +1.0 (est = 13.0 > lower 12).
         // Up step = 0.75, unit gain 2.0 -> +1.5 (est = 13.5).
-        ptable.record_observation(col, branch::BranchDirection::Down, 4_000_000, 10, scoring);
-        ptable.record_observation(col, branch::BranchDirection::Up, 2_000_000, 10, scoring);
+        ptable.record_observation(col, branch::BranchDirection::Down, 4_000_000, 10);
+        ptable.record_observation(col, branch::BranchDirection::Up, 2_000_000, 10);
 
         let step = branch::BranchStep {
             selected_col: col,

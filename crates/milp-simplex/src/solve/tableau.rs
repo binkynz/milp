@@ -5,7 +5,8 @@
 
 use std::marker::PhantomData;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{column, row};
 use crate::session::{self, snapshot};
 use crate::solve::solution;
@@ -227,7 +228,8 @@ mod tests {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::sync::Arc;
 
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::model::{
         column, objective, row, {builder, fixture},
     };

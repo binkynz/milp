@@ -1,8 +1,9 @@
 //! Steepest-edge and Devex weight update and rectification kernels for [`super::EdgeWeights`].
 
+use milp_core::index::Key as _;
+
 use super::state;
 use crate::basis;
-use crate::index::Key as _;
 use crate::state::{self as solver_state, partition};
 use crate::{scale, session, slot};
 
@@ -99,7 +100,7 @@ impl super::EdgeWeights {
         basis: &basis::Basis,
         state: &solver_state::State,
         entering: slot::Var,
-        (leaving_var, alpha_p): (slot::Var, f64),
+        (leaving_pos, leaving_var, alpha_p): (slot::Position, slot::Var, f64),
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
@@ -117,7 +118,11 @@ impl super::EdgeWeights {
             0.0
         };
         for (pos, alpha) in col.entries() {
-            let basic = partition.basic_at(pos)?;
+            let basic = if pos == leaving_pos {
+                leaving_var
+            } else {
+                partition.basic_at(pos)?
+            };
             if self
                 .norms
                 .ref_set

@@ -232,6 +232,14 @@ pub(super) struct PurgeResolveEnv<'a> {
     pub(super) has_frac_lazy: bool,
 }
 
+pub(super) fn classify_purge_infeasible(verified: bool) -> PurgeResolveResult {
+    if verified {
+        PurgeResolveResult::StopOrClose(super::RootCutLoopOutcome::Infeasible)
+    } else {
+        PurgeResolveResult::StopCutting
+    }
+}
+
 /// Never drops an LP outcome after purging cuts (`resolve_after_purge`); preserves infeasibility,
 /// improved safe dual bounds, and deterministic stops cleanly.
 pub(super) fn resolve_after_purge(
@@ -278,9 +286,7 @@ pub(super) fn resolve_after_purge(
     let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
 
     match outcome {
-        session::LpOutcome::Infeasible { .. } => Ok(PurgeResolveResult::StopOrClose(
-            super::RootCutLoopOutcome::Infeasible,
-        )),
+        session::LpOutcome::Infeasible { verified, .. } => Ok(classify_purge_infeasible(verified)),
         session::LpOutcome::Cutoff { safe_bound } => {
             if let Some(res) =
                 handle_cutoff_outcome(ctx, node, initial_incumbent, has_frac_lazy, safe_bound)

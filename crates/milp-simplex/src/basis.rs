@@ -71,7 +71,7 @@ pub(crate) struct Basis {
     pub(crate) workspace: workspace::Workspace,
     pub(crate) maintenance: maintenance::Maintenance,
     pub(crate) recovery: recovery::Recovery,
-    pub(in crate::basis) tolerances: policy::SimplexPolicy,
+    tolerances: policy::SimplexPolicy,
     copied: u64,
     start_basis: StartBasis,
     #[cfg(any(test, debug_assertions))]

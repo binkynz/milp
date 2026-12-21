@@ -1,9 +1,9 @@
 //! Solve the correction's system A_Fᵀ δ = R_F by peeling singletons off both sides before a dense kernel, because the free columns' rows are sparse and most such systems are triangular once a spare row may absorb an equation.
 
+use milp_core::index::{self, Key as _};
 use milp_exact::{integer, wide};
 
 use crate::bound::{effort, kernel, peeling_system as system};
-use crate::index::{self, Key as _};
 use crate::{counter, model, slot};
 
 // One equation Σ_i a_ij δ_i = R_j per column j of the system, in the unknowns δ_i of the rows
@@ -276,7 +276,7 @@ impl<I: integer::Integer> Peeling<I> {
                 self.remove_unknown(unknown, &mut equations, effort)?;
                 self.remove_equation(equation, &mut unknowns, effort)?;
                 backward.push(system::Step { equation, unknown });
-            } else if let (Tearing::On, Some(unknown)) = (tearing, self.tear(effort)?) {
+            } else if let (Tearing::On, Some(unknown)) = (tearing, self.tear(effort)) {
                 if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
                     effort.refuse(effort::Refusal::Allowance);
                     return None;
@@ -291,7 +291,7 @@ impl<I: integer::Integer> Peeling<I> {
     // The unknown to fix at zero, if live unknowns outnumber live equations and one may go.
     // Called only once the singleton stacks are empty, so every live equation containing a live
     // unknown has `live >= 2` and every live unknown is spared.
-    fn tear(&self, effort: &mut effort::Effort) -> Option<Option<system::UnknownId>> {
+    fn tear(&self, effort: &mut effort::Effort) -> Option<system::UnknownId> {
         effort.scanned(self.lists());
         let live_equations = self
             .equation_states
@@ -320,10 +320,8 @@ impl<I: integer::Integer> Peeling<I> {
             }
         }
         effort.scanned(live_edges);
-        Some(
-            best.filter(|_| live_unknowns > live_equations)
-                .map(|(_, unknown)| unknown),
-        )
+        best.filter(|_| live_unknowns > live_equations)
+            .map(|(_, unknown)| unknown)
     }
 
     // The equations still live that peeling left, solved together over their live unknowns: an
@@ -494,11 +492,12 @@ enum Tearing {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index;
     use milp_exact::{vast, wide};
 
     use crate::bound::{effort, peeling};
     use crate::model::{self, builder, column, fixture};
-    use crate::{counter, index, slot};
+    use crate::{counter, slot};
 
     impl<I: milp_exact::integer::Integer> peeling::Peeling<I> {
         pub(crate) fn new(

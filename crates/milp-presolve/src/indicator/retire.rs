@@ -9,7 +9,8 @@ pub(crate) fn can_weaken_iff_to_if_preconditions(
     ind: &working::WorkingIndicator,
 ) -> bool {
     let lit_slot = ind.literal;
-    if !matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
+    if ind.guard == working::Guard::Protected
+        || !matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
         || !ws.is_binary(lit_slot)
         || ws.fixed_value(lit_slot).is_some()
         || ws.cols.col_guards.get(lit_slot as usize).copied() != Some(working::Guard::Open)
@@ -41,6 +42,7 @@ pub(crate) fn try_drop_non_binding_indicator_side(
         return false;
     };
     if !ind.live
+        || ind.guard == working::Guard::Protected
         || !matches!(ind.mode, problem::constraint::IndicatorMode::If)
         || ws.fixed_value(ind.literal).is_some()
         || ind.lower.is_none()

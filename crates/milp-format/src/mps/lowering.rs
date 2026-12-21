@@ -32,51 +32,71 @@ impl<'m> Boxing<'m> {
 
     pub(super) fn boxes(&self) -> Result<Vec<mps::DecimalBounds>, mps::Error> {
         let threshold = Threshold::new(self.mps.infinity());
-        // Each side's value, and the line whose infinite value on that side is still to refuse.
-        let mut boxes: Vec<[(Option<decimal::Decimal>, Option<mps::Limit>); 2]> = self
+        type SideSlot = (Option<decimal::Decimal>, Option<mps::Limit>);
+        // Each side's value, the line whose infinite value on that side is still to refuse,
+        // and whether a `0` lower bound is implicit (unset by any lower/fixed/binary/free card).
+        let mut boxes: Vec<(SideSlot, SideSlot, bool)> = self
             .mps
             .columns()
             .iter()
-            .map(|_| [(Some(decimal::Decimal::integer(0)), None), (None, None)])
+            .map(|_| {
+                (
+                    (Some(decimal::Decimal::integer(0)), None),
+                    (None, None),
+                    true,
+                )
+            })
             .collect();
 
         for bound in self.mps.bounds() {
-            let Some([lower, upper]) = boxes.get_mut(bound.column) else {
+            let Some((lower, upper, implicit_zero)) = boxes.get_mut(bound.column) else {
                 continue;
             };
             let kind = bound.kind;
-            let set = |side: Option<Option<decimal::Decimal>>| {
-                side.map_or((None, Some(kind)), |side| (side, None))
+            let set = |side: LoweredBound| match side {
+                LoweredBound::Finite(value) => (Some(value), None),
+                LoweredBound::Free => (None, None),
+                LoweredBound::Refused => (None, Some(kind)),
             };
             match (kind, &bound.value) {
                 (mps::Limit::Upper | mps::Limit::IntegerUpper, Some(value)) => {
                     if value.is_negative()
+                        && *implicit_zero
                         && lower.0.as_ref().is_some_and(decimal::Decimal::is_zero)
                     {
                         *lower = (None, None);
+                        *implicit_zero = false;
                     }
                     *upper = set(threshold.upper(value));
                 }
                 (mps::Limit::Lower | mps::Limit::IntegerLower, Some(value)) => {
                     *lower = set(threshold.lower(value));
+                    *implicit_zero = false;
                 }
                 (mps::Limit::Fixed, Some(value)) if threshold.reaches(value) => {
                     *lower = (None, Some(kind));
                     *upper = (None, Some(kind));
+                    *implicit_zero = false;
                 }
                 (mps::Limit::Fixed, Some(value)) => {
                     *lower = (Some(value.clone()), None);
                     *upper = (Some(value.clone()), None);
+                    *implicit_zero = false;
                 }
                 (mps::Limit::Free, _) => {
                     *lower = (None, None);
                     *upper = (None, None);
+                    *implicit_zero = false;
                 }
-                (mps::Limit::Minus, _) => *lower = (None, None),
+                (mps::Limit::Minus, _) => {
+                    *lower = (None, None);
+                    *implicit_zero = false;
+                }
                 (mps::Limit::Plus, _) => *upper = (None, None),
                 (mps::Limit::Binary, _) => {
                     *lower = (Some(decimal::Decimal::integer(0)), None);
                     *upper = (Some(decimal::Decimal::integer(1)), None);
+                    *implicit_zero = false;
                 }
                 (
                     mps::Limit::Upper
@@ -93,13 +113,15 @@ impl<'m> Boxing<'m> {
             .columns()
             .iter()
             .zip(boxes)
-            .map(|(column, [(lower, low), (upper, up)])| match low.or(up) {
-                Some(limit) => Err(mps::Error::InfiniteBound {
-                    column: column.name.clone(),
-                    limit,
-                }),
-                None => Ok((lower, upper)),
-            })
+            .map(
+                |(column, ((lower, low), (upper, up), _))| match low.or(up) {
+                    Some(limit) => Err(mps::Error::InfiniteBound {
+                        column: column.name.clone(),
+                        limit,
+                    }),
+                    None => Ok((lower, upper)),
+                },
+            )
             .collect()
     }
 
@@ -130,6 +152,17 @@ impl<'m> Boxing<'m> {
 enum ZeroThreshold {
     WithinLimit,
     ReachesLimit,
+}
+
+/// Outcome of classifying a decimal bound value against an MPS infinity threshold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LoweredBound {
+    /// Value lies strictly within the infinity threshold and sets a finite bound.
+    Finite(decimal::Decimal),
+    /// Value reaches the infinity threshold on the unbounded side and clears the bound.
+    Free,
+    /// Value reaches the infinity threshold on the infeasible side and must be refused.
+    Refused,
 }
 
 // A file's infinity, compared exactly: a lower side at or below its negation is free, and an
@@ -192,21 +225,21 @@ impl Threshold {
         value.rational().abs() >= self.infinity
     }
 
-    // The lower side a value gives: Some(None) where it is no limit, None where it is refused.
-    pub(super) fn lower(&self, value: &decimal::Decimal) -> Option<Option<decimal::Decimal>> {
+    /// Classifies a lower bound value against this infinity threshold.
+    pub(super) fn lower(&self, value: &decimal::Decimal) -> LoweredBound {
         match (self.reaches(value), value.is_negative()) {
-            (false, _) => Some(Some(value.clone())),
-            (true, true) => Some(None),
-            (true, false) => None,
+            (false, _) => LoweredBound::Finite(value.clone()),
+            (true, true) => LoweredBound::Free,
+            (true, false) => LoweredBound::Refused,
         }
     }
 
-    // The upper side a value gives: Some(None) where it is no limit, None where it is refused.
-    pub(super) fn upper(&self, value: &decimal::Decimal) -> Option<Option<decimal::Decimal>> {
+    /// Classifies an upper bound value against this infinity threshold.
+    pub(super) fn upper(&self, value: &decimal::Decimal) -> LoweredBound {
         match (self.reaches(value), value.is_negative()) {
-            (false, _) => Some(Some(value.clone())),
-            (true, false) => Some(None),
-            (true, true) => None,
+            (false, _) => LoweredBound::Finite(value.clone()),
+            (true, false) => LoweredBound::Free,
+            (true, true) => LoweredBound::Refused,
         }
     }
 }
@@ -214,6 +247,7 @@ impl Threshold {
 impl mps::Mps {
     /// Returns a continuous relaxation copy of this MPS problem with all integer markers and
     /// `LI`/`UI`/`BV` bounds converted to continuous `LO`/`UP` bounds.
+    #[must_use]
     pub fn relax_integrality(&self) -> mps::Mps {
         let columns: Vec<mps::Column> = self
             .columns()
@@ -274,6 +308,7 @@ impl mps::Mps {
 
     /// Returns the objective's constant offset in the file's sense (the negated last `RHS` entry
     /// on the primary objective row, unaffected by `infinity`).
+    #[must_use]
     pub fn constant(&self) -> decimal::Decimal {
         self.objective()
             .and_then(|objective| self.rhs().iter().rev().find(|entry| entry.row == objective))
@@ -327,16 +362,18 @@ impl mps::Mps {
                     }
                 };
 
-                Ok((
-                    lower
-                        .map(|lower| threshold.lower(&lower).ok_or_else(refused))
-                        .transpose()?
-                        .flatten(),
-                    upper
-                        .map(|upper| threshold.upper(&upper).ok_or_else(refused))
-                        .transpose()?
-                        .flatten(),
-                ))
+                let lower = match lower.map(|value| threshold.lower(&value)) {
+                    None | Some(LoweredBound::Free) => None,
+                    Some(LoweredBound::Finite(value)) => Some(value),
+                    Some(LoweredBound::Refused) => return Err(refused()),
+                };
+                let upper = match upper.map(|value| threshold.upper(&value)) {
+                    None | Some(LoweredBound::Free) => None,
+                    Some(LoweredBound::Finite(value)) => Some(value),
+                    Some(LoweredBound::Refused) => return Err(refused()),
+                };
+
+                Ok((lower, upper))
             })
             .collect()
     }
@@ -358,6 +395,7 @@ impl mps::Mps {
 
     /// Returns a copy with constraint rows and variable columns deterministically permuted via
     /// Fisher-Yates using `seed`, preserving primary objective row identity and exact semantics.
+    #[must_use]
     pub fn permute(&self, seed: mps::PermuteSeed) -> mps::Mps {
         permute::apply(self, seed)
     }
@@ -427,44 +465,7 @@ impl mps::Mps {
 }
 
 pub(super) fn resolve_boxes(model: &mps::Mps) -> Result<Vec<mps::DecimalBounds>, mps::Error> {
-    let mut boxes = model.boxes()?;
-    let mut has_explicit_zero_lo = vec![false; model.columns().len()];
-    let mut has_neg_up_after_explicit_zero = vec![false; model.columns().len()];
-
-    // Detect columns where an explicit `LO 0` / `LI 0` was cleared by a subsequent negative
-    // `UP` / `UI` in `Mps::boxes()`, and restore `Some(0)` unless overridden by `FR`/`MI`/`FX`/etc.
-    for bound in model.bounds() {
-        let Some(exp_zero) = has_explicit_zero_lo.get_mut(bound.column) else {
-            continue;
-        };
-        let Some(cleared) = has_neg_up_after_explicit_zero.get_mut(bound.column) else {
-            continue;
-        };
-        match (bound.kind, &bound.value) {
-            (mps::Limit::Lower | mps::Limit::IntegerLower, Some(val)) => {
-                *exp_zero = val.is_zero() && val.rational() < model.infinity().rational();
-                *cleared = false;
-            }
-            (mps::Limit::Upper | mps::Limit::IntegerUpper, Some(val)) => {
-                if val.is_negative() && *exp_zero {
-                    *cleared = true;
-                }
-            }
-            (mps::Limit::Fixed | mps::Limit::Free | mps::Limit::Minus | mps::Limit::Binary, _) => {
-                *exp_zero = false;
-                *cleared = false;
-            }
-            (mps::Limit::Plus, _) | (_, None) => {}
-        }
-    }
-
-    for (slot, restored) in boxes.iter_mut().zip(has_neg_up_after_explicit_zero) {
-        if restored && slot.0.is_none() {
-            slot.0 = Some(decimal::Decimal::integer(0));
-        }
-    }
-
-    Ok(boxes)
+    model.boxes()
 }
 
 pub(super) fn validate_column_entries(model: &mps::Mps) -> Result<(), (String, usize, bool)> {
@@ -526,24 +527,62 @@ mod tests {
                 assert_eq!(
                     threshold.lower(&val),
                     if !expected {
-                        Some(Some(val.clone()))
+                        lowering::LoweredBound::Finite(val.clone())
                     } else if val.is_negative() {
-                        Some(None)
+                        lowering::LoweredBound::Free
                     } else {
-                        None
+                        lowering::LoweredBound::Refused
                     }
                 );
                 assert_eq!(
                     threshold.upper(&val),
                     if !expected {
-                        Some(Some(val.clone()))
+                        lowering::LoweredBound::Finite(val.clone())
                     } else if !val.is_negative() {
-                        Some(None)
+                        lowering::LoweredBound::Free
                     } else {
-                        None
+                        lowering::LoweredBound::Refused
                     }
                 );
             }
         }
+    }
+
+    #[test]
+    fn explicit_zero_lower_preserved_against_negative_upper_across_kinds() {
+        let cases = [
+            " LO BND X 0\n UP BND X -5\n",
+            " LI BND X 0\n UI BND X -5\n",
+            " FX BND X 0\n UP BND X -5\n",
+            " BV BND X\n UP BND X -5\n",
+        ];
+        for bounds in cases {
+            let text = format!("NAME T\nROWS\n N OBJ\nCOLUMNS\n X OBJ 1\nBOUNDS\n{bounds}ENDATA\n");
+            let model = crate::mps::Mps::parse(&text).unwrap();
+            let expected = vec![(
+                Some(decimal::Decimal::integer(0)),
+                Some(decimal::Decimal::integer(-5)),
+            )];
+            assert_eq!(model.boxes().unwrap(), expected, "{bounds}");
+            assert_eq!(
+                lowering::resolve_boxes(&model).unwrap(),
+                expected,
+                "{bounds}"
+            );
+            assert_eq!(
+                model.relax_integrality().boxes().unwrap(),
+                expected,
+                "relaxed {bounds}"
+            );
+        }
+        // Implicit default lower bound still clears to -inf on negative UP.
+        let implicit = crate::mps::Mps::parse(
+            "NAME T\nROWS\n N OBJ\nCOLUMNS\n X OBJ 1\nBOUNDS\n UP BND X -5\nENDATA\n",
+        )
+        .unwrap();
+        assert_eq!(
+            implicit.boxes().unwrap(),
+            vec![(None, Some(decimal::Decimal::integer(-5)))]
+        );
     }
 }

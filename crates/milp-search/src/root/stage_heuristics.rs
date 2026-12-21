@@ -294,7 +294,7 @@ pub(super) fn run_stage_heuristics(
                                 rctx.held_levels,
                                 (mip_policy, rctx.cancel),
                                 (rmut.main_clk, rmut.global_clock),
-                            )
+                            )?
                         {
                             return Ok(HeuristicsStageOutcome::EarlyReturn(Box::new(
                                 super::RootStageOutcome::Unbounded {

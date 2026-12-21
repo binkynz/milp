@@ -1,11 +1,72 @@
 //! Contradiction witness verification helpers for reduction log replay.
 
 use milp_core::{clock, problem, space};
-use milp_model::policy;
+use milp_model::{kernel, policy};
 
-use super::super::{clean, clique, component, indicator, math, record, reduce, trivial, working};
+use super::super::{
+    clean, clique, component, cover, disjunctive, indicator, math, record, reduce, trivial, working,
+};
 
 pub(super) fn confirm_contradiction(
+    ws: &mut working::Working,
+    orig_problem: &problem::Problem,
+    c: &record::Contradiction,
+    clock: &mut clock::DetClock,
+) -> bool {
+    // Run confirmation on an unframed clock preserving worker/weights so an expired outer
+    // frame cannot silently turn a valid witness into a false rejection.
+    let mut local_clock = clock::DetClock::new(clock.worker(), clock.weights());
+    let confirmed = confirm_contradiction_inner(ws, orig_problem, c, &mut local_clock);
+    clock.charge_sub_ticks(local_clock.spent_sub_ticks());
+    confirmed
+}
+
+fn clone_working(ws: &working::Working) -> working::Working {
+    working::Working {
+        cols: ws.cols.clone(),
+        inc: ws.inc.clone(),
+        form: ws.form.clone(),
+        xform: ws.xform.clone(),
+        log: ws.log.clone(),
+        dirty: ws.dirty.clone(),
+        cliques: ws.cliques.clone(),
+    }
+}
+
+fn column_touches_constraint(
+    ws: &working::Working,
+    constraint: problem::constraint::Id,
+    col_slot: usize,
+) -> bool {
+    if let Some(Some(r_idx)) = ws.form.orig_row_map.get(constraint.slot()).copied()
+        && let Some(rw) = ws.form.rows.get(r_idx)
+        && rw.live
+        && rw
+            .terms
+            .iter()
+            .any(|&(s, c)| s as usize == col_slot && c != 0)
+    {
+        return true;
+    }
+    if ws.form.indicators.iter().any(|ind| {
+        ind.live
+            && ind.orig_id == Some(constraint)
+            && (ind.literal as usize == col_slot
+                || ind
+                    .terms
+                    .iter()
+                    .any(|&(s, c)| s as usize == col_slot && c != 0))
+    }) {
+        return true;
+    }
+    ws.form.cardinalities.iter().any(|card| {
+        card.live
+            && card.orig_id == Some(constraint)
+            && card.columns.iter().any(|&s| s as usize == col_slot)
+    })
+}
+
+fn confirm_contradiction_inner(
     ws: &mut working::Working,
     orig_problem: &problem::Problem,
     c: &record::Contradiction,
@@ -21,9 +82,83 @@ pub(super) fn confirm_contradiction(
             {
                 return true;
             }
+            let col_touches_witness = row.is_some_and(|w| column_touches_constraint(ws, w, idx));
+            if let Some(w_id) = row
+                && col_touches_witness
+                && let Some(Some(r_idx)) = ws.form.orig_row_map.get(w_id.slot()).copied()
+                && let Some(rw) = ws.form.rows.get(r_idx)
+                && rw.live
+                && let Some(span) = math::Span::over(&rw.terms, &ws.cols.boxes, &ws.cols.opens)
+                && span.is_infeasible(rw.lower, rw.upper)
+            {
+                return true;
+            }
+            let matches_col =
+                |base_ws: &working::Working, deduced: &record::Contradiction| match deduced {
+                    record::Contradiction::Column {
+                        column: d_col,
+                        row: d_row,
+                    } => match row {
+                        Some(w) => {
+                            *d_row == Some(*w)
+                                && (d_col.slot() == column.slot() || col_touches_witness)
+                        }
+                        None => d_col.slot() == column.slot(),
+                    },
+                    record::Contradiction::Row { row: d_row, .. } => match row {
+                        Some(w) => w == d_row && col_touches_witness,
+                        None => base_ws.form.indicators.iter().any(|ind| {
+                            ind.orig_id == Some(*d_row) && ind.literal as usize == column.slot()
+                        }),
+                    },
+                    _ => false,
+                };
             let big_m_limit = policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT.get();
+            // Probe isolated passes on cloned workspaces first so an unrelated contradiction
+            // found earlier by another pass cannot preempt confirming the witnessed conflict.
+            {
+                let mut snap = clone_working(ws);
+                if let Err(ref deduced) =
+                    clique::run(&mut snap, space::Acceptance::Every, None, clock)
+                    && matches_col(&snap, deduced)
+                {
+                    return true;
+                }
+            }
+            {
+                let mut snap = clone_working(ws);
+                if let Err(ref deduced) =
+                    clean::run(&mut snap, space::Acceptance::Every, None, clock)
+                    && matches_col(&snap, deduced)
+                {
+                    return true;
+                }
+            }
+            {
+                let mut snap = clone_working(ws);
+                match indicator::run(
+                    &mut snap,
+                    orig_problem,
+                    policy::IndicatorPresolveMode::SixPhase,
+                    Some(big_m_limit),
+                    space::Acceptance::Every,
+                    None,
+                    clock,
+                ) {
+                    Err(ref deduced) if matches_col(&snap, deduced) => return true,
+                    Ok(_) => {
+                        if let Err(ref deduced) =
+                            clique::run(&mut snap, space::Acceptance::Every, None, clock)
+                            && matches_col(&snap, deduced)
+                        {
+                            return true;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
             for _ in 0..2 {
-                let ind_prog = indicator::run(
+                let ind_changed = match indicator::run(
                     ws,
                     orig_problem,
                     policy::IndicatorPresolveMode::SixPhase,
@@ -31,19 +166,20 @@ pub(super) fn confirm_contradiction(
                     space::Acceptance::Every,
                     None,
                     clock,
-                );
-                let Ok(ind_changed) = ind_prog else {
-                    return true;
+                ) {
+                    Ok(changed) => changed,
+                    Err(ref deduced) => return matches_col(ws, deduced),
                 };
-                let Ok(clean_changed) = clean::run(ws, space::Acceptance::Every, None, clock)
-                else {
-                    return true;
+                let clean_changed = match clean::run(ws, space::Acceptance::Every, None, clock) {
+                    Ok(changed) => changed,
+                    Err(ref deduced) => return matches_col(ws, deduced),
                 };
-                let Ok(clique_analysis) = clique::run(ws, space::Acceptance::Every, None, clock)
-                else {
-                    return true;
+                let clique_analysis = match clique::run(ws, space::Acceptance::Every, None, clock) {
+                    Ok(analysis) => analysis,
+                    Err(ref deduced) => return matches_col(ws, deduced),
                 };
                 if let Some(w_id) = row
+                    && column_touches_constraint(ws, *w_id, idx)
                     && let Some(Some(r_idx)) = ws.form.orig_row_map.get(w_id.slot()).copied()
                     && let Some(rw) = ws.form.rows.get(r_idx)
                     && rw.live
@@ -67,6 +203,40 @@ pub(super) fn confirm_contradiction(
             {
                 return true;
             }
+            let matches_row = |deduced: &record::Contradiction| matches!(deduced, record::Contradiction::Row { row: d_row, .. } if d_row == row);
+            let initial_decomp = component::decompose(ws, clock);
+            let target_only =
+                component::Decomposition {
+                    components: initial_decomp
+                        .components
+                        .into_iter()
+                        .filter(|comp| {
+                            comp.rows.iter().any(|&r| {
+                                ws.form.rows.get(r).and_then(|rw| rw.orig_id) == Some(*row)
+                            }) || comp.indicators.iter().any(|&i| {
+                                ws.form.indicators.get(i).and_then(|ind| ind.orig_id) == Some(*row)
+                            }) || comp.cardinalities.iter().any(|&k| {
+                                ws.form.cardinalities.get(k).and_then(|cd| cd.orig_id) == Some(*row)
+                            })
+                        })
+                        .collect(),
+                };
+            {
+                let mut snap = clone_working(ws);
+                if matches!(
+                    trivial::solve_trivial_components(
+                        &mut snap,
+                        orig_problem,
+                        &target_only,
+                        space::Acceptance::Every,
+                        None,
+                        clock,
+                    ),
+                    Err(ref deduced) if matches_row(deduced)
+                ) {
+                    return true;
+                }
+            }
             let max_iters = ws
                 .cols
                 .boxes
@@ -74,10 +244,7 @@ pub(super) fn confirm_contradiction(
                 .saturating_add(ws.form.indicators.len())
                 .saturating_add(4);
             for _ in 0..max_iters {
-                if clock.is_frame_expired() {
-                    break;
-                }
-                let Ok(ind_changed) = indicator::run(
+                let ind_changed = match indicator::run(
                     ws,
                     orig_problem,
                     policy::IndicatorPresolveMode::Basic,
@@ -85,36 +252,45 @@ pub(super) fn confirm_contradiction(
                     space::Acceptance::Every,
                     None,
                     clock,
-                ) else {
-                    return true;
+                ) {
+                    Ok(changed) => changed,
+                    Err(ref deduced) => return matches_row(deduced),
                 };
-                let Ok(clean_changed) = clean::run(ws, space::Acceptance::Every, None, clock)
-                else {
-                    return true;
+                let clean_changed = match clean::run(ws, space::Acceptance::Every, None, clock) {
+                    Ok(changed) => changed,
+                    Err(ref deduced) => return matches_row(deduced),
                 };
-                let Ok(merge_changed) = reduce::merge_parallel_rows(ws, None, clock) else {
-                    return true;
+                let merge_changed = match reduce::merge_parallel_rows(ws, None, clock) {
+                    Ok(changed) => changed,
+                    Err(ref deduced) => return matches_row(deduced),
                 };
                 if !(ind_changed || clean_changed || merge_changed) {
                     break;
                 }
             }
             let decomp = component::decompose(ws, clock);
-            trivial::solve_trivial_components(
-                ws,
-                orig_problem,
-                &decomp,
-                space::Acceptance::Every,
-                None,
-                clock,
+            matches!(
+                trivial::solve_trivial_components(
+                    ws,
+                    orig_problem,
+                    &decomp,
+                    space::Acceptance::Every,
+                    None,
+                    clock,
+                ),
+                Err(ref deduced) if matches_row(deduced)
             )
-            .is_err()
         }
-        record::Contradiction::Cardinality { constraint, .. } => ws
+        record::Contradiction::Cardinality {
+            constraint,
+            min_sum,
+            max_sum,
+            rhs,
+        } => ws
             .form
             .cardinalities
             .iter()
-            .filter(|card| card.orig_id == Some(*constraint))
+            .filter(|card| card.live && card.orig_id == Some(*constraint))
             .any(|card| {
                 let mut fixed_ones = 0_u32;
                 let mut max_ones = 0_u32;
@@ -128,17 +304,98 @@ pub(super) fn confirm_contradiction(
                         _ => max_ones = max_ones.saturating_add(1),
                     }
                 }
-                match card.sense {
+                let violated = match card.sense {
                     problem::constraint::CardinalitySense::AtMost => fixed_ones > card.rhs,
                     problem::constraint::CardinalitySense::AtLeast => max_ones < card.rhs,
                     problem::constraint::CardinalitySense::Equal => {
                         fixed_ones > card.rhs || max_ones < card.rhs
                     }
-                }
+                };
+                violated && fixed_ones == *min_sum && max_ones == *max_sum && card.rhs == *rhs
             }),
-        record::Contradiction::ProbeBothInfeasible { .. }
-        | record::Contradiction::DisjunctiveCover { .. } => true,
+        record::Contradiction::ProbeBothInfeasible { column, .. } => {
+            confirm_probe_both_infeasible(ws, *column, clock)
+        }
+        record::Contradiction::DisjunctiveCover { row, budget_k, .. } => {
+            let empty_imp = kernel::structure::ImplicationTable::new();
+            if cover::refute::verify_disjunctive_cover(ws, &empty_imp, *row, *budget_k, clock) {
+                return true;
+            }
+            let Ok(ca) = clique::run(ws, space::Acceptance::Every, None, clock) else {
+                return false;
+            };
+            if ca.implications.edges().is_empty() && !ca.modified {
+                return false;
+            }
+            cover::refute::verify_disjunctive_cover(ws, &ca.implications, *row, *budget_k, clock)
+        }
     }
+}
+
+fn branch_refuted(
+    ws: &working::Working,
+    engine: &mut disjunctive::SparseBranchEngine,
+    implications: &kernel::structure::ImplicationTable,
+    col_slot: u32,
+    val: i64,
+    clock: &mut clock::DetClock,
+) -> bool {
+    match engine.probe_branch(ws, implications, col_slot, val, None, clock) {
+        disjunctive::BranchOutcome::Infeasible { .. } => true,
+        disjunctive::BranchOutcome::Feasible { changes } => {
+            cover::conditional::check_conditional_covering_refutation(
+                ws,
+                engine,
+                implications,
+                cover::conditional::ProbeRefutationContext {
+                    probe_col: col_slot,
+                    probe_val: val,
+                    changes: &changes,
+                },
+                None,
+                clock,
+            )
+            .ok()
+            .flatten()
+            .is_some()
+        }
+        disjunctive::BranchOutcome::Interrupted => false,
+    }
+}
+
+fn confirm_probe_both_infeasible(
+    ws: &mut working::Working,
+    column: problem::column::Id,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let Ok(col_slot) = u32::try_from(column.slot()) else {
+        return false;
+    };
+    let col_idx = col_slot as usize;
+    let is_binary_or_fixed_bin = matches!(
+        ws.cols.kinds.get(col_idx),
+        Some(problem::column::Integrality::Integer)
+    ) && (ws.is_binary(col_slot)
+        || ws.fixed_value(col_slot).is_some_and(|v| v == 0 || v == 1));
+    if !is_binary_or_fixed_bin {
+        return false;
+    }
+    let empty_imp = kernel::structure::ImplicationTable::new();
+    let mut engine = disjunctive::SparseBranchEngine::new(ws, clock);
+    if branch_refuted(ws, &mut engine, &empty_imp, col_slot, 0, clock)
+        && branch_refuted(ws, &mut engine, &empty_imp, col_slot, 1, clock)
+    {
+        return true;
+    }
+    let Ok(ca) = clique::run(ws, space::Acceptance::Every, None, clock) else {
+        return false;
+    };
+    if ca.implications.edges().is_empty() && !ca.modified {
+        return false;
+    }
+    let mut engine2 = disjunctive::SparseBranchEngine::new(ws, clock);
+    branch_refuted(ws, &mut engine2, &ca.implications, col_slot, 0, clock)
+        && branch_refuted(ws, &mut engine2, &ca.implications, col_slot, 1, clock)
 }
 
 pub(super) fn is_same_contradiction_column(
@@ -146,8 +403,515 @@ pub(super) fn is_same_contradiction_column(
     col: problem::column::Id,
 ) -> bool {
     match c {
-        record::Contradiction::Column { column, .. }
-        | record::Contradiction::ProbeBothInfeasible { column, .. } => column.slot() == col.slot(),
+        record::Contradiction::Column { column, .. } => column.slot() == col.slot(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::{record, replay};
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform())
+    }
+
+    fn origin(tag: u32) -> problem::constraint::Origin {
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(tag))
+    }
+
+    #[test]
+    fn unverified_probe_both_and_disjunctive_cover_contradictions_are_rejected() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        let r0 = b
+            .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtLeast(1), origin(1))
+            .expect("r0");
+        b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let probe_fake = record::Contradiction::ProbeBothInfeasible {
+            column: x,
+            low_witness: None,
+            high_witness: None,
+        };
+        let mut clk1 = test_clock();
+        assert!(matches!(
+            replay::verify_replay(&prob, &[], Some(&probe_fake), &mut clk1),
+            Err(replay::ReplayError::UnconfirmedContradiction(_))
+        ));
+
+        let cover_fake = record::Contradiction::DisjunctiveCover {
+            row: r0,
+            budget_k: 1,
+            reachable_bound: 0,
+        };
+        let mut clk2 = test_clock();
+        assert!(matches!(
+            replay::verify_replay(&prob, &[], Some(&cover_fake), &mut clk2),
+            Err(replay::ReplayError::UnconfirmedContradiction(_))
+        ));
+
+        // A single-branch inconsistent bound tightening must not confirm ProbeBothInfeasible early.
+        let recs = [record::Record::BoundTightened {
+            column: x,
+            lower: Some(2),
+            upper: None,
+            fixing: record::Fixing::Activity,
+        }];
+        let mut clk3 = test_clock();
+        assert!(matches!(
+            replay::verify_replay(&prob, &recs, Some(&probe_fake), &mut clk3),
+            Err(replay::ReplayError::InconsistentBound {
+                index: 0,
+                column: 0,
+            })
+        ));
+    }
+
+    #[test]
+    fn confirm_contradiction_filters_retired_cardinality_and_ignores_unrelated_failures() {
+        // 1. Retired cardinality must not falsely confirm even if columns are later fixed to 1.
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        let card = b
+            .add_cardinality(
+                vec![x, y],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                origin(20),
+            )
+            .expect("card");
+        b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        assert!(ws.retire_cardinality(0));
+        let _ = ws.fix_column(
+            u32::try_from(x.slot()).expect("x"),
+            1,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        let _ = ws.fix_column(
+            u32::try_from(y.slot()).expect("y"),
+            1,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        let card_witness = record::Contradiction::Cardinality {
+            constraint: card,
+            min_sum: 2,
+            max_sum: 2,
+            rhs: 1,
+        };
+        assert!(!super::confirm_contradiction(
+            &mut ws,
+            &prob,
+            &card_witness,
+            &mut clk
+        ));
+
+        // 2. Unrelated infeasible row must not confirm a witness for a different row or column.
+        let mut b2 = problem::builder::Builder::new();
+        let a = b2.add_binary().expect("a");
+        let c = b2.add_binary().expect("c");
+        let r_bad = b2
+            .add_linear_domain(vec![(a, 1), (c, 1)], domain::Range::AtLeast(2), origin(21))
+            .expect("r_bad");
+        let r_ok = b2
+            .add_linear_domain(vec![(a, 1), (c, 1)], domain::Range::AtLeast(0), origin(22))
+            .expect("r_ok");
+        b2.objective(vec![(a, 1), (c, 1)]).expect("obj2");
+        let prob2 = b2.build().expect("prob2");
+
+        let wrong_row = record::Contradiction::Row {
+            row: r_ok,
+            least: 0,
+            most: 0,
+        };
+        let mut clk2 = test_clock();
+        let mut ws2 = crate::working::Working::from_problem(&prob2, None, &mut clk2).expect("ws2");
+        let _ = ws2.fix_column(
+            u32::try_from(a.slot()).expect("a"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        assert!(!super::confirm_contradiction(
+            &mut ws2, &prob2, &wrong_row, &mut clk2
+        ));
+
+        let wrong_col = record::Contradiction::Column {
+            column: a,
+            row: Some(r_ok),
+        };
+        let mut clk3 = test_clock();
+        let mut ws3 = crate::working::Working::from_problem(&prob2, None, &mut clk3).expect("ws3");
+        let _ = ws3.fix_column(
+            u32::try_from(a.slot()).expect("a"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        assert!(!super::confirm_contradiction(
+            &mut ws3, &prob2, &wrong_col, &mut clk3
+        ));
+
+        // 3. Matching Row contradiction confirms even when the caller's clock frame is expired.
+        let right_row = record::Contradiction::Row {
+            row: r_bad,
+            least: 0,
+            most: 1,
+        };
+        let mut clk4 = test_clock();
+        let mut frame = clk4.push_frame_sub_ticks(0);
+        let mut ws4 =
+            crate::working::Working::from_problem(&prob2, None, frame.clock_mut()).expect("ws4");
+        let _ = ws4.fix_column(
+            u32::try_from(a.slot()).expect("a"),
+            0,
+            record::Fixing::FixedInitially,
+            None,
+        );
+        assert!(frame.clock_mut().is_frame_expired());
+        assert!(super::confirm_contradiction(
+            &mut ws4,
+            &prob2,
+            &right_row,
+            frame.clock_mut()
+        ));
+    }
+
+    #[test]
+    fn unrelated_clique_error_does_not_confirm_disjunctive_cover_or_probe_both() {
+        let mut b = problem::builder::Builder::new();
+        let a = b.add_binary().expect("a");
+        let c = b.add_binary().expect("c");
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        // Contradictory pair forces `clique::run` to return `Err(_)` via Tarjan SCC.
+        b.add_linear_domain(vec![(a, 1), (c, 1)], domain::Range::Equal(1), origin(30))
+            .expect("eq_comp");
+        b.add_linear_domain(vec![(a, 1), (c, -1)], domain::Range::Equal(0), origin(31))
+            .expect("eq_same");
+        let r_ok = b
+            .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtLeast(1), origin(32))
+            .expect("r_ok");
+        b.objective(vec![(a, 1), (c, 1), (x, 1), (y, 1)])
+            .expect("obj");
+        let prob = b.build().expect("prob");
+
+        // Guard: ensure the fixture genuinely hits `clique::run -> Err(_)`.
+        let mut guard_clk = test_clock();
+        let mut guard_ws =
+            crate::working::Working::from_problem(&prob, None, &mut guard_clk).expect("guard_ws");
+        assert!(
+            crate::clique::run(
+                &mut guard_ws,
+                milp_core::space::Acceptance::Every,
+                None,
+                &mut guard_clk
+            )
+            .is_err(),
+            "fixture must trigger Err(_) from clique::run"
+        );
+
+        let cover_fake = record::Contradiction::DisjunctiveCover {
+            row: r_ok,
+            budget_k: 1,
+            reachable_bound: 0,
+        };
+        let mut clk_cover = test_clock();
+        assert!(matches!(
+            replay::verify_replay(&prob, &[], Some(&cover_fake), &mut clk_cover),
+            Err(replay::ReplayError::UnconfirmedContradiction(_))
+        ));
+
+        let probe_fake = record::Contradiction::ProbeBothInfeasible {
+            column: x,
+            low_witness: None,
+            high_witness: None,
+        };
+        let mut clk_probe = test_clock();
+        assert!(matches!(
+            replay::verify_replay(&prob, &[], Some(&probe_fake), &mut clk_probe),
+            Err(replay::ReplayError::UnconfirmedContradiction(_))
+        ));
+    }
+
+    #[test]
+    fn unrelated_covering_group_early_exits_do_not_confirm_disjunctive_cover() {
+        // Case 1 (budget exhausted via infeasible inactive branches, cover::refute line 579):
+        // Native cardinality `a + b + c <= 1` with `a == 1` and `b == 1` forced indirectly via
+        // linear rows so all three remain unfixed binaries until probed.
+        let mut b = problem::builder::Builder::new();
+        let a = b.add_binary().expect("a");
+        let bv = b.add_binary().expect("b");
+        let c = b.add_binary().expect("c");
+        let d = b.add_binary().expect("d");
+        let e = b.add_binary().expect("e");
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        let card_bad = b
+            .add_cardinality(
+                vec![a, bv, c],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                origin(40),
+            )
+            .expect("card_bad");
+        // a + d >= 1 and a - d >= 1 force a = 1 under probing without fixing a initially.
+        b.add_linear_domain(vec![(a, 1), (d, 1)], domain::Range::AtLeast(1), origin(41))
+            .expect("a_force_1");
+        b.add_linear_domain(vec![(a, 1), (d, -1)], domain::Range::AtLeast(1), origin(42))
+            .expect("a_force_2");
+        // b + e >= 1 and b - e >= 1 force b = 1 under probing without fixing b initially.
+        b.add_linear_domain(vec![(bv, 1), (e, 1)], domain::Range::AtLeast(1), origin(43))
+            .expect("b_force_1");
+        b.add_linear_domain(
+            vec![(bv, 1), (e, -1)],
+            domain::Range::AtLeast(1),
+            origin(44),
+        )
+        .expect("b_force_2");
+        let r_ok = b
+            .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtLeast(1), origin(45))
+            .expect("r_ok");
+        b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let cover_fake = record::Contradiction::DisjunctiveCover {
+            row: r_ok,
+            budget_k: 1,
+            reachable_bound: 0,
+        };
+        let mut clk_fake = test_clock();
+        assert!(matches!(
+            replay::verify_replay(&prob, &[], Some(&cover_fake), &mut clk_fake),
+            Err(replay::ReplayError::UnconfirmedContradiction(_))
+        ));
+
+        let cover_real = record::Contradiction::DisjunctiveCover {
+            row: card_bad,
+            budget_k: 1,
+            reachable_bound: 0,
+        };
+        let mut clk_real = test_clock();
+        let rep = replay::verify_replay(&prob, &[], Some(&cover_real), &mut clk_real)
+            .expect("matching covering group must confirm");
+        assert!(rep.contradiction_confirmed);
+
+        // Case 2 (both branches infeasible, cover::refute line 573):
+        // Native cardinality `a + b + c <= 1` where `a` fails on both 0 and 1 via linear rows
+        // (without contradicting `clique::run`).
+        let mut b2 = problem::builder::Builder::new();
+        let a2 = b2.add_binary().expect("a2");
+        let b2v = b2.add_binary().expect("b2");
+        let c2 = b2.add_binary().expect("c2");
+        let d2 = b2.add_integer(0, 1).expect("d2");
+        let x2 = b2.add_binary().expect("x2");
+        let y2 = b2.add_binary().expect("y2");
+        let card_both = b2
+            .add_cardinality(
+                vec![a2, b2v, c2],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                origin(50),
+            )
+            .expect("card_both");
+        // a2 = 0 => d2 >= 2 (impossible); a2 = 1 => d2 <= -1 (impossible).
+        b2.add_linear_domain(
+            vec![(a2, 2), (d2, 1)],
+            domain::Range::AtLeast(2),
+            origin(51),
+        )
+        .expect("both_lo");
+        b2.add_linear_domain(vec![(a2, 2), (d2, 1)], domain::Range::AtMost(1), origin(52))
+            .expect("both_hi");
+        let r_ok2 = b2
+            .add_linear_domain(
+                vec![(x2, 1), (y2, 1)],
+                domain::Range::AtLeast(1),
+                origin(53),
+            )
+            .expect("r_ok2");
+        b2.objective(vec![(x2, 1), (y2, 1)]).expect("obj2");
+        let prob2 = b2.build().expect("prob2");
+
+        let cover_fake2 = record::Contradiction::DisjunctiveCover {
+            row: r_ok2,
+            budget_k: 1,
+            reachable_bound: 0,
+        };
+        let mut clk_fake2 = test_clock();
+        assert!(matches!(
+            replay::verify_replay(&prob2, &[], Some(&cover_fake2), &mut clk_fake2),
+            Err(replay::ReplayError::UnconfirmedContradiction(_))
+        ));
+
+        let cover_real2 = record::Contradiction::DisjunctiveCover {
+            row: card_both,
+            budget_k: 1,
+            reachable_bound: 0,
+        };
+        let mut clk_real2 = test_clock();
+        let rep2 = replay::verify_replay(&prob2, &[], Some(&cover_real2), &mut clk_real2)
+            .expect("matching both-infeasible covering group must confirm");
+        assert!(rep2.contradiction_confirmed);
+    }
+
+    #[test]
+    fn retry_loop_span_check_rejects_unrelated_and_zero_coeff_column_witness() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        let z = b.add_integer(0, 2).expect("z");
+        let t = b.add_integer(0, 2).expect("t");
+        let r = b.add_integer(0, 2).expect("r");
+        let u = b.add_continuous(0, 1).expect("u");
+        let w_row = b
+            .add_linear_domain(
+                vec![(z, 1), (t, 1), (r, 1)],
+                domain::Range::AtMost(2),
+                origin(60),
+            )
+            .expect("w_row");
+        b.add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::Equal(1), origin(61))
+            .expect("xy_eq_1");
+        b.add_linear_domain(
+            vec![(x, 2), (y, 2), (z, 1)],
+            domain::Range::AtLeast(3),
+            origin(62),
+        )
+        .expect("trig_z");
+        b.add_linear_domain(
+            vec![(x, 2), (y, 2), (t, 1)],
+            domain::Range::AtLeast(3),
+            origin(63),
+        )
+        .expect("trig_t");
+        b.add_linear_domain(
+            vec![(x, 2), (y, 2), (r, 1)],
+            domain::Range::AtLeast(3),
+            origin(64),
+        )
+        .expect("trig_r");
+        b.add_linear_domain(vec![(u, 1)], domain::Range::AtLeast(0), origin(65))
+            .expect("u_ok");
+        b.objective(vec![(u, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        // Verify non-vacuity: the loop passes all return Ok(_), yet `w_row` transitions from
+        // span-feasible before the loop to span-infeasible right at the retry-loop span check.
+        let mut clk_probe = test_clock();
+        let mut ws_probe =
+            crate::working::Working::from_problem(&prob, None, &mut clk_probe).expect("ws_probe");
+        let r_idx = ws_probe
+            .form
+            .orig_row_map
+            .get(w_row.slot())
+            .copied()
+            .flatten()
+            .expect("w_row mapped");
+        let init_row = ws_probe.form.rows.get(r_idx).expect("init_row");
+        let init_span =
+            crate::math::Span::over(&init_row.terms, &ws_probe.cols.boxes, &ws_probe.cols.opens)
+                .expect("init_span");
+        assert!(!init_span.is_infeasible(init_row.lower, init_row.upper));
+        let big_m = milp_model::policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT.get();
+        let _ = crate::indicator::run(
+            &mut ws_probe,
+            &prob,
+            milp_model::policy::IndicatorPresolveMode::SixPhase,
+            Some(big_m),
+            milp_core::space::Acceptance::Every,
+            None,
+            &mut clk_probe,
+        )
+        .expect("indicator returns Ok");
+        let _ = crate::clean::run(
+            &mut ws_probe,
+            milp_core::space::Acceptance::Every,
+            None,
+            &mut clk_probe,
+        )
+        .expect("clean returns Ok");
+        let _ = crate::clique::run(
+            &mut ws_probe,
+            milp_core::space::Acceptance::Every,
+            None,
+            &mut clk_probe,
+        )
+        .expect("clique returns Ok");
+        let post_row = ws_probe.form.rows.get(r_idx).expect("post_row");
+        let post_span =
+            crate::math::Span::over(&post_row.terms, &ws_probe.cols.boxes, &ws_probe.cols.opens)
+                .expect("post_span");
+        assert!(
+            post_span.is_infeasible(post_row.lower, post_row.upper),
+            "fixture must make w_row span-infeasible during the retry loop"
+        );
+
+        // Unrelated column (both absent and with a dead zero-coefficient term) must be rejected.
+        let mut clk = test_clock();
+        let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        ws.form
+            .rows
+            .get_mut(r_idx)
+            .expect("w_row mut")
+            .terms
+            .push((u32::try_from(u.slot()).expect("u"), 0));
+        assert!(!super::column_touches_constraint(&ws, w_row, u.slot()));
+        assert!(super::column_touches_constraint(&ws, w_row, z.slot()));
+
+        let wrong_col = record::Contradiction::Column {
+            column: u,
+            row: Some(w_row),
+        };
+        assert!(!super::confirm_contradiction(
+            &mut ws, &prob, &wrong_col, &mut clk
+        ));
+        let mut clk_replay = test_clock();
+        assert!(matches!(
+            replay::verify_replay(&prob, &[], Some(&wrong_col), &mut clk_replay),
+            Err(replay::ReplayError::UnconfirmedContradiction(_))
+        ));
+
+        // Zero-coefficient term in an indicator payload must also be ignored.
+        let mut b_ind = problem::builder::Builder::new();
+        let a = b_ind.add_binary().expect("a");
+        let c = b_ind.add_binary().expect("c");
+        let d = b_ind.add_continuous(0, 1).expect("d");
+        let ind_id = b_ind
+            .add_indicator(
+                a,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(c, 1)],
+                problem::scalar::LinearRange::ge(1),
+                origin(70),
+            )
+            .expect("ind");
+        b_ind.objective(vec![(a, 1)]).expect("obj_ind");
+        let prob_ind = b_ind.build().expect("prob_ind");
+        let mut clk_ind = test_clock();
+        let mut ws_ind =
+            crate::working::Working::from_problem(&prob_ind, None, &mut clk_ind).expect("ws_ind");
+        ws_ind
+            .form
+            .indicators
+            .get_mut(0)
+            .expect("ind mut")
+            .terms
+            .push((u32::try_from(d.slot()).expect("d"), 0));
+        assert!(!super::column_touches_constraint(&ws_ind, ind_id, d.slot()));
+        assert!(super::column_touches_constraint(&ws_ind, ind_id, a.slot()));
+        assert!(super::column_touches_constraint(&ws_ind, ind_id, c.slot()));
     }
 }

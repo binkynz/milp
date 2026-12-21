@@ -12,9 +12,10 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 //! - John A. J. Hall, Ken I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
 
+use milp_core::index::{self, Key as _};
+
 use crate::basis;
 use crate::factor::route;
-use crate::index::{self, Key as _};
 use crate::model::{self, column};
 use crate::sparse::scattered;
 use crate::state::{self, domain, partition};
@@ -391,7 +392,8 @@ impl PhaseState {
 mod tests {
     use std::sync::Arc;
 
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::model::{builder, column, fixture, row};
     use crate::primal::{acceptance, phase, pricing};
     use crate::state::{domain, partition};

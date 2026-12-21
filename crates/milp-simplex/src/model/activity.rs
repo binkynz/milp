@@ -1,8 +1,10 @@
 //! Resolve terms against column boxes and clip row ranges to exact activity ranges with
 //! steering-side saturation, so every row logical is boxed.
 
+use milp_core::index;
+
 use crate::model::{self, builder, column, row, term};
-use crate::{index, slot};
+use crate::slot;
 
 // Terms resolved against a set of column boxes, with their activity range.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,16 +99,31 @@ impl Activity {
         )
     }
 
-    // A requested side within the activity range is the row's own. A side the range leaves
-    // open, or one the activity range limits, is the activity's, and steers when a steering
-    // side contributes to it or it lies past the limit. A requested side beyond a steering
-    // activity side is reachable by the free column behind it, so that activity side is met
-    // at the requested one and steers, instead of the row being refused as unreachable: only
-    // real sides prove a row unreachable.
+    // A requested side that is finite and within `Bounds::LIMIT` is the row's own rather than
+    // clipped to a steering column stand-in. An open side, a side that exceeds `Bounds::LIMIT`, or
+    // one a non-steering activity range limits, is the activity's, and steers when a steering side
+    // contributes to it or it lies past the limit. A requested side beyond a steering activity
+    // side is reachable by the free column behind it, so that activity side is met at the
+    // requested one instead of the row being refused as unreachable: only real sides prove a row
+    // unreachable.
     pub(crate) fn clip(self, range: row::Range) -> Result<row::Clipped, builder::Error> {
         let (requested_lower, requested_upper) = row::range_sides(range, self.lower, self.upper);
-        let mut lower = requested_lower.max(self.lower);
-        let mut upper = requested_upper.min(self.upper);
+        let (own_lower, own_upper) = range.bounds();
+        let lower_representable =
+            own_lower.is_some_and(|own| column::Bounds::admits(i128::from(own)));
+        let upper_representable =
+            own_upper.is_some_and(|own| column::Bounds::admits(i128::from(own)));
+
+        let mut lower = if lower_representable && self.steering_lower != 0 {
+            requested_lower
+        } else {
+            requested_lower.max(self.lower)
+        };
+        let mut upper = if upper_representable && self.steering_upper != 0 {
+            requested_upper
+        } else {
+            requested_upper.min(self.upper)
+        };
 
         if lower > upper && requested_lower > self.upper && self.steering_upper != 0 {
             upper = lower;
@@ -122,15 +139,16 @@ impl Activity {
             });
         }
 
-        let (own_lower, own_upper) = range.bounds();
         let sides = self.steering();
         let steering = column::Steering::of(
             column::SideRole::from_steering(
                 sides.lower.is_steering()
+                    && !lower_representable
                     && own_lower.is_none_or(|own| i128::from(own) < self.lower),
             ),
             column::SideRole::from_steering(
                 sides.upper.is_steering()
+                    && !upper_representable
                     && own_upper.is_none_or(|own| i128::from(own) > self.upper),
             ),
         );
@@ -200,5 +218,50 @@ impl Activity {
         } else {
             side
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{activity, column, fixture, row};
+
+    #[test]
+    fn clip_keeps_explicit_finite_row_bounds_beyond_steering_stand_in() {
+        let act = activity::Activity::of([(
+            1,
+            fixture::bounds(0, 100),
+            column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+        )]);
+
+        let above = act.clip(fixture::between(150, 200)).unwrap();
+        assert_eq!((above.lower(), above.upper()), (150, 200));
+        assert_eq!(above.steering(), column::Steering::NONE);
+        assert!(above.written() == row::Written::default());
+
+        let eq = act.clip(row::Range::Equal(150)).unwrap();
+        assert_eq!((eq.lower(), eq.upper()), (150, 150));
+        assert_eq!(eq.steering(), column::Steering::NONE);
+        assert!(eq.written() == row::Written::default());
+
+        let straddle = act.clip(fixture::between(50, 200)).unwrap();
+        assert_eq!((straddle.lower(), straddle.upper()), (50, 200));
+        assert_eq!(straddle.steering(), column::Steering::NONE);
+        assert!(straddle.written() == row::Written::default());
+
+        let open_upper = act.clip(row::Range::AtLeast(150)).unwrap();
+        assert_eq!((open_upper.lower(), open_upper.upper()), (150, 150));
+        assert_eq!(
+            open_upper.steering(),
+            column::Steering::of(column::SideRole::Owned, column::SideRole::Steering)
+        );
+
+        let beyond_limit = column::Bounds::LIMIT + 10;
+        let unrep_upper = act.clip(fixture::between(50, beyond_limit)).unwrap();
+        assert_eq!((unrep_upper.lower(), unrep_upper.upper()), (50, 100));
+        assert_eq!(
+            unrep_upper.steering(),
+            column::Steering::of(column::SideRole::Owned, column::SideRole::Steering)
+        );
+        assert_eq!(unrep_upper.written().upper, Some(beyond_limit));
     }
 }

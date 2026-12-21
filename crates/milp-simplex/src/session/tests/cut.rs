@@ -1,13 +1,12 @@
 //! Unit tests for cut insertion, continuation chunks, cancellation, and crash basis behavior.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use crate::basis::{self as shared_basis, inverse};
 use crate::dual;
-use crate::index::Key as _;
 use crate::model::{
     column, objective, row, {builder, fixture, generator},
 };
@@ -17,7 +16,7 @@ use crate::{bound, counter, factor, slot, solve};
 
 fn objective(engine: &mut session::Session) -> f64 {
     match engine.solve(super::request(None)).unwrap() {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     }
 }
@@ -461,7 +460,7 @@ fn ended(
                 let bits = view
                     .values()
                     .map(|(_, value)| value.to_bits())
-                    .chain([view.objective().to_bits()])
+                    .chain([view.objective().unwrap().to_bits()])
                     .collect();
                 return (Ended::Optimal(bits), engine.counters(), unsolved);
             }
@@ -491,7 +490,7 @@ fn unchunked(mut counters: counter::Counters, unsolved: u64, pass: u64) -> count
 // The optimum's objective under the price.
 fn optimum() -> f64 {
     match engine().solve(chunk(u32::MAX, None)).unwrap() {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     }
 }
@@ -634,7 +633,7 @@ fn a_solve_stopped_under_one_objective_finishes_under_the_next() {
     fresh.activate(objective::Id::new(1)).unwrap();
 
     let objective = |engine: &mut session::Session| match engine.solve(chunk(u32::MAX, None)) {
-        Ok(solve::Outcome::Optimal(view)) => view.objective(),
+        Ok(solve::Outcome::Optimal(view)) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     };
     let (ours, theirs) = (objective(&mut switched), objective(&mut fresh));
@@ -838,7 +837,7 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         })
         .expect("catalogue contains an instance requiring >= 80 dual pivots");
 
-    // 1. Mid-solve cancellation inside `Dual::iterate` via a real concurrent `CancelToken`.
+    // 1. Deterministic mid-solve cancellation coverage after partial dual progress.
     let large_job = generator::Job {
         items: 120,
         sources: 240,
@@ -848,91 +847,61 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
     let large_model = Arc::new(fixture::model(&large_job));
     let mut ref_large =
         session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
-    let ref_start = std::time::Instant::now();
     let expected_large = match ref_large.solve(full_request()).unwrap() {
         solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
         other => panic!("expected optimal on large job, got {other:?}"),
     };
-    let ref_elapsed = ref_start.elapsed();
     let ref_pivots = ref_large.counters().pivots;
     assert!(
         ref_pivots >= 128,
         "expected large job to require >= 128 pivots so dual cancel poll window exists, got {ref_pivots}"
     );
+    let partial_64 = solve::Request {
+        budget: solve::Budget::new(solve::Pivots::new(64)),
+        cutoff: None,
+        bound: solve::Bound::Each,
+    };
+    let advance_to_64 = |engine: &mut session::Session| {
+        for _ in 0..8 {
+            if engine.counters().pivots >= 64 {
+                break;
+            }
+            let stopped = engine.solve(partial_64).unwrap();
+            assert!(matches!(
+                stopped,
+                solve::Outcome::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Budget,
+                    ..
+                })
+            ));
+        }
+        assert!(engine.counters().pivots >= 64);
+        assert!(
+            engine.counters().pivots < ref_pivots,
+            "expected partial progress below ref_pivots={ref_pivots}, got {}",
+            engine.counters().pivots
+        );
+        assert_eq!(engine.last_optimum(), shared_basis::Optimum::Stopped);
+        assert_eq!(engine.continuation(), driver::Continuation::Continuing);
+    };
+
+    // (a) Public API cancellation after a partial budget stop (>= 64 pivots).
     let mut engine =
         session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
-    let mut cancel_flag = clock::CancelToken::new();
-    let mut lo = std::time::Duration::ZERO;
-    let mut hi = ref_elapsed.max(std::time::Duration::from_millis(1));
-    let mut cancelled_mid_solve = false;
-    let mut last_cancelled = false;
-    for attempt in 0..64 {
-        engine = session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
-        cancel_flag = clock::CancelToken::new();
-        let delay = lo + (hi.saturating_sub(lo) / 2);
-        let ready = Arc::new(std::sync::Barrier::new(2));
-        let done = Arc::new(AtomicBool::new(false));
-        let flag_tx = cancel_flag.clone();
-        let ready_tx = Arc::clone(&ready);
-        let done_tx = Arc::clone(&done);
-        let tripper = std::thread::spawn(move || {
-            ready_tx.wait();
-            if attempt < 32 {
-                std::thread::sleep(delay);
-            } else {
-                let target = std::time::Instant::now() + delay;
-                while std::time::Instant::now() < target && !done_tx.load(Ordering::Relaxed) {
-                    std::thread::yield_now();
-                }
-            }
-            if !done_tx.load(Ordering::Relaxed) {
-                flag_tx.cancel();
-            }
-        });
-        ready.wait();
-        let solve_start = std::time::Instant::now();
-        let cancelled = {
-            let outcome = engine
-                .solve_with_cancel(full_request(), Some(&cancel_flag))
-                .unwrap();
-            matches!(
-                outcome,
-                solve::Outcome::Unsolved(solve::Unsolved {
-                    cause: solve::Cause::Cancelled,
-                    bound: None,
-                })
-            )
-        };
-        let solve_elapsed = solve_start.elapsed();
-        done.store(true, Ordering::Relaxed);
-        tripper.join().expect("cancel tripper thread panicked");
-        last_cancelled = cancelled;
-        let pivots = engine.counters().pivots;
-        if cancelled && pivots >= 64 {
-            cancelled_mid_solve = true;
-            break;
-        }
-        if cancelled {
-            // Cancelled during startup/factorization or before the 64-pivot poll window.
-            lo = lo.max(delay);
-        } else {
-            // Solve completed before the flag tripped.
-            hi = delay.min(solve_elapsed).max(lo);
-        }
-        if hi.saturating_sub(lo) < std::time::Duration::from_micros(5) {
-            // Widen bracket when scheduling jitter collapses the search window.
-            lo /= 2;
-            hi = solve_elapsed
-                .max(ref_elapsed)
-                .max(delay.saturating_mul(2))
-                .max(std::time::Duration::from_micros(200));
-        }
-    }
-    assert!(
-        cancelled_mid_solve,
-        "expected mid-solve cancel after >= 64 pivots, last cancelled={last_cancelled}, last pivots={}, ref_pivots={ref_pivots}, ref_elapsed={ref_elapsed:?}",
-        engine.counters().pivots
-    );
+    advance_to_64(&mut engine);
+
+    let cancel_flag = clock::CancelToken::new();
+    cancel_flag.cancel();
+    let cancelled = engine
+        .solve_with_cancel(full_request(), Some(&cancel_flag))
+        .unwrap();
+    assert!(matches!(
+        cancelled,
+        solve::Outcome::Unsolved(solve::Unsolved {
+            cause: solve::Cause::Cancelled,
+            bound: None,
+        })
+    ));
     assert!(cancel_flag.is_cancelled());
     assert!(engine.counters().pivots >= 64);
     assert_eq!(engine.last_optimum(), shared_basis::Optimum::Lost);
@@ -943,6 +912,50 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         other => panic!("expected optimal after mid-solve cancel, got {other:?}"),
     };
     assert_eq!(recovered, expected_large);
+
+    // (b) Direct `Dual::pivots` cancellation poll path via `Dual::iterate` with a live factored
+    // dual basis after >= 64 pivots.
+    let mut direct_engine =
+        session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
+    advance_to_64(&mut direct_engine);
+    assert_eq!(direct_engine.last_engine(), session::ActiveEngine::Dual);
+    assert_eq!(
+        direct_engine.shared_basis().inverse().status(),
+        inverse::Status::Factored
+    );
+
+    let direct_flag = clock::CancelToken::new();
+    direct_flag.cancel();
+    let scaling = direct_engine.spec.problem.scaling().clone();
+    let mut det_clock =
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let direct_exit = direct_engine
+        .engines
+        .dual_mut()
+        .iterate(
+            &mut direct_engine.basis,
+            &mut direct_engine.state,
+            &scaling,
+            &mut direct_engine.stats.counters,
+            Some(&direct_flag),
+            &mut det_clock,
+        )
+        .unwrap();
+    assert_eq!(direct_exit, dual::iteration::Exit::Cancelled);
+    assert_eq!(
+        direct_engine.basis.trust().standing(),
+        shared_basis::maintenance::Standing::Unverified
+    );
+    assert_eq!(
+        direct_engine.basis.trust().trigger(),
+        shared_basis::maintenance::CheckTrigger::ResidualOrDrift
+    );
+
+    let recovered_direct = match direct_engine.solve(full_request()).unwrap() {
+        solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+        other => panic!("expected optimal after direct Dual::iterate cancel, got {other:?}"),
+    };
+    assert_eq!(recovered_direct, expected_large);
 
     // 2. Cancelling a `StartBasis::Crashed` engine at 0 pivots preserves the crashed flag
     // until the next uncancelled `solve()` clears it.

@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use milp_core::{clock, problem};
-use milp_model::kernel::{model, propagation, structure, trail};
-use milp_model::lp_bridge::session;
+use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
+use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
+use milp_simplex::session::snapshot as simplex_snapshot;
 
 use super::branch;
 use super::tail;
@@ -50,8 +51,9 @@ pub(super) fn run_dive_with_session(
     }
     if lp_handle.ownership == DiveLpOwnership::Owned
         && let Some(basis_state) = req.warm_basis
+        && let Err(err) = lp.load_basis_or_adapt(basis_state)
     {
-        let _ = lp.load_basis_or_adapt(basis_state);
+        ignore_non_invariant_basis_error(err)?;
     }
     let dive_pivots = u32::try_from(ncols).unwrap_or(u32::MAX).max(512);
     let pivots_cap = lp_policy.max_node_pivots.get().min(dive_pivots);
@@ -314,9 +316,8 @@ pub(super) fn run_dive_with_session(
                 }
 
                 let lp_mark = lp.mark();
-                let t_mark = cur_trail.mark();
-                let p_mark = prop.mark();
                 let prev_synced = synced_lp_len;
+                let mut scope = trail_scope::PropagationScope::new(&mut cur_trail, &mut prop);
 
                 let mut push_ok = true;
                 let mut batch_prev = Vec::with_capacity(cur_batch);
@@ -325,7 +326,7 @@ pub(super) fn run_dive_with_session(
                         push_ok = false;
                         break;
                     };
-                    let outcome = cur_trail.push_decision(trail::Literal {
+                    let outcome = scope.trail_mut().push_decision(trail::Literal {
                         column: spec.id,
                         side: choice.primary_side,
                         value: choice.primary_val,
@@ -340,17 +341,14 @@ pub(super) fn run_dive_with_session(
 
                 let s_clk_rem = search_budget_cap
                     .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
-                if push_ok
-                    && branch::propagate_dive_step(
-                        &mut prop,
-                        &mut cur_trail,
-                        st,
-                        level_id,
-                        s_clk_rem,
-                        s_clk,
-                    )
-                    && branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
-                {
+                let prop_and_sync_ok = if push_ok {
+                    let (tr_ref, prop_ref) = scope.parts();
+                    branch::propagate_dive_step(prop_ref, tr_ref, st, level_id, s_clk_rem, s_clk)
+                        && branch::sync_dive_trail_into_lp(tr_ref, &mut synced_lp_len, lp, s_clk)?
+                } else {
+                    false
+                };
+                if prop_and_sync_ok {
                     match lp.solve(req_template, cancel, s_clk)? {
                         session::LpOutcome::Optimal {
                             objective_approx,
@@ -386,17 +384,19 @@ pub(super) fn run_dive_with_session(
                                 if cur_batch == batch_cap && batch_cap < max_batch {
                                     batch_cap = batch_cap.saturating_add(1).min(max_batch);
                                 }
+                                scope.commit();
                                 step_ok = true;
                                 break;
                             }
                         }
                         session::LpOutcome::Unsolved { .. } => {
+                            let (tr_ref, prop_ref) = scope.parts();
                             let mut tail_ctx = tail::TailCompleteInput {
                                 km,
                                 st,
                                 level_id,
-                                cur_trail: &cur_trail,
-                                prop: &mut prop,
+                                cur_trail: tr_ref,
+                                prop: prop_ref,
                                 primal: &cur_primal,
                                 obj_i64: &obj_i64,
                                 lp_policy,
@@ -419,8 +419,7 @@ pub(super) fn run_dive_with_session(
                     }
                 }
 
-                cur_trail.rollback_to(t_mark);
-                prop.rollback_to(p_mark);
+                scope.rollback_and_record(s_clk);
                 lp.undo(lp_mark)?;
                 synced_lp_len = prev_synced.min(cur_trail.entries().len());
                 if early_outcome.is_some() {
@@ -449,12 +448,11 @@ pub(super) fn run_dive_with_session(
 
                 let bt_start_sub = s_clk.spent_sub_ticks();
                 let alt_lp_mark = lp.mark();
-                let alt_t_mark = cur_trail.mark();
-                let alt_p_mark = prop.mark();
                 let alt_prev_synced = synced_lp_len;
                 let prev_x = cur_primal.get(top.col).copied().unwrap_or(0.0);
+                let mut alt_scope = trail_scope::PropagationScope::new(&mut cur_trail, &mut prop);
 
-                let alt_res = cur_trail.push_decision(trail::Literal {
+                let alt_res = alt_scope.trail_mut().push_decision(trail::Literal {
                     column: spec.id,
                     side: top.alt_side,
                     value: top.alt_val,
@@ -463,17 +461,14 @@ pub(super) fn run_dive_with_session(
 
                 let alt_clk_rem = search_budget_cap
                     .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
-                if alt_push_ok
-                    && branch::propagate_dive_step(
-                        &mut prop,
-                        &mut cur_trail,
-                        st,
-                        level_id,
-                        alt_clk_rem,
-                        s_clk,
-                    )
-                    && branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
-                {
+                let alt_prop_and_sync_ok = if alt_push_ok {
+                    let (tr_ref, prop_ref) = alt_scope.parts();
+                    branch::propagate_dive_step(prop_ref, tr_ref, st, level_id, alt_clk_rem, s_clk)
+                        && branch::sync_dive_trail_into_lp(tr_ref, &mut synced_lp_len, lp, s_clk)?
+                } else {
+                    false
+                };
+                if alt_prop_and_sync_ok {
                     match lp.solve(req_template, cancel, s_clk)? {
                         session::LpOutcome::Optimal {
                             objective_approx,
@@ -502,17 +497,19 @@ pub(super) fn run_dive_with_session(
                                 );
                                 cur_obj = next_obj;
                                 cur_primal = primal;
+                                alt_scope.commit();
                                 step_ok = true;
                                 break;
                             }
                         }
                         session::LpOutcome::Unsolved { .. } => {
+                            let (tr_ref, prop_ref) = alt_scope.parts();
                             let mut tail_ctx = tail::TailCompleteInput {
                                 km,
                                 st,
                                 level_id,
-                                cur_trail: &cur_trail,
-                                prop: &mut prop,
+                                cur_trail: tr_ref,
+                                prop: prop_ref,
                                 primal: &cur_primal,
                                 obj_i64: &obj_i64,
                                 lp_policy,
@@ -535,8 +532,7 @@ pub(super) fn run_dive_with_session(
                     }
                 }
 
-                cur_trail.rollback_to(alt_t_mark);
-                prop.rollback_to(alt_p_mark);
+                alt_scope.rollback_and_record(s_clk);
                 lp.undo(alt_lp_mark)?;
                 synced_lp_len = alt_prev_synced.min(cur_trail.entries().len());
                 backtrack_work_used = backtrack_work_used
@@ -588,4 +584,51 @@ pub(super) fn run_dive_with_session(
     }
 
     Ok(outcome)
+}
+
+fn ignore_non_invariant_basis_error(err: session::SessionError) -> Result<(), heur::HeurError> {
+    match err {
+        session::SessionError::Basis {
+            error:
+                basis::BridgeBasisError::RestoreFailed {
+                    error:
+                        simplex_snapshot::Error::Foreign
+                        | simplex_snapshot::Error::Rows { .. }
+                        | simplex_snapshot::Error::Statuses { .. }
+                        | simplex_snapshot::Error::Basics { .. }
+                        | simplex_snapshot::Error::Weights { .. }
+                        | simplex_snapshot::Error::Weight { .. },
+                },
+        } => Ok(()),
+        other => Err(other.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_model::lp_bridge::{basis, session};
+    use milp_simplex::session::snapshot as simplex_snapshot;
+
+    #[test]
+    fn ignore_non_invariant_basis_error_allowlists_compat_variants_only() {
+        for snap_err in [
+            simplex_snapshot::Error::Foreign,
+            simplex_snapshot::Error::Rows {
+                snapshot: 2,
+                engine: 1,
+            },
+            simplex_snapshot::Error::Statuses { given: 1, model: 2 },
+            simplex_snapshot::Error::Basics { basic: 1, rows: 2 },
+            simplex_snapshot::Error::Weights { given: 1, rows: 2 },
+            simplex_snapshot::Error::Weight { at: 0 },
+        ] {
+            let err = session::SessionError::Basis {
+                error: basis::BridgeBasisError::RestoreFailed { error: snap_err },
+            };
+            super::ignore_non_invariant_basis_error(err).expect("compat variant ignored");
+        }
+
+        let other = session::SessionError::UnknownColumn { slot: 3 };
+        assert!(super::ignore_non_invariant_basis_error(other).is_err());
+    }
 }

@@ -398,10 +398,14 @@ fn integer_disjunction_overflow_is_rejected() {
     let err = derive_cut::derive_split_cut(
         &basis_arc,
         &active,
-        None,
-        &[(x0, 1)],
-        i128::MAX,
-        &[empty_arm.clone(), empty_arm],
+        &derive_cut::SplitCutSpec {
+            origin_id: None,
+            cut_terms: None,
+            cut_upper: None,
+            disjunction: &[(x0, 1)],
+            floor: i128::MAX,
+            arms: &[empty_arm.clone(), empty_arm],
+        },
         &mut d,
     );
     assert_eq!(err, Err(cert::ViprError::CapacityOverflow));
@@ -580,10 +584,14 @@ fn split_cut_rejects_mismatched_column_premise_value() {
     let err = derive_cut::derive_split_cut(
         &basis_arc,
         &active,
-        None,
-        &[(x0, 1)],
-        0,
-        &[arm0, arm1],
+        &derive_cut::SplitCutSpec {
+            origin_id: None,
+            cut_terms: None,
+            cut_upper: None,
+            disjunction: &[(x0, 1)],
+            floor: 0,
+            arms: &[arm0, arm1],
+        },
         &mut d,
     );
     assert_eq!(
@@ -604,10 +612,14 @@ fn split_cut_rejects_mismatched_column_premise_value() {
     let err_lo = derive_cut::derive_split_cut(
         &basis_arc,
         &active,
-        None,
-        &[(x0, 1)],
-        0,
-        &[arm0_lo, arm1_lo],
+        &derive_cut::SplitCutSpec {
+            origin_id: None,
+            cut_terms: None,
+            cut_upper: None,
+            disjunction: &[(x0, 1)],
+            floor: 0,
+            arms: &[arm0_lo, arm1_lo],
+        },
         &mut d,
     );
     assert_eq!(
@@ -716,10 +728,14 @@ fn non_identity_proof_step_id_resolves_axiom_via_line_index() {
     let split_step = derive_cut::derive_split_cut(
         &shifted_basis,
         &shifted_active,
-        None,
-        &[(x0, 1)],
-        0,
-        &[same_arm, arm1],
+        &derive_cut::SplitCutSpec {
+            origin_id: None,
+            cut_terms: None,
+            cut_upper: None,
+            disjunction: &[(x0, 1)],
+            floor: 0,
+            arms: &[same_arm, arm1],
+        },
         &mut sink_dag,
     )
     .expect("split cut must resolve via axiom_lines");

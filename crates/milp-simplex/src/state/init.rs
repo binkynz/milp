@@ -1,5 +1,7 @@
 //! State initialization, crash placement, cold primal repositioning, and post-fault renewal.
 
+use milp_core::index::Key as _;
+
 use super::cost;
 use super::crash;
 use super::domain;
@@ -7,7 +9,6 @@ use super::nonbasic;
 use super::partition;
 use super::price;
 use super::primal;
-use crate::index::Key as _;
 use crate::model::{self, column, objective};
 use crate::session;
 use crate::{policy, scale, slot};
@@ -22,27 +23,12 @@ impl super::State {
         )
     }
 
-    pub(crate) fn crash(model: &model::Model, scaling: &scale::Scaling) -> super::State {
-        let placed = crash::crash(model, scaling);
-        super::State::from_placed(model, scaling, &placed)
-    }
-
     pub(crate) fn try_crash(
         model: &model::Model,
         scaling: &scale::Scaling,
     ) -> Result<super::State, session::InvariantError> {
         let placed = crash::crash(model, scaling);
         super::State::try_from_placed(model, scaling, &placed)
-    }
-
-    pub(crate) fn crash_auto(model: &model::Model, scaling: &scale::Scaling) -> super::State {
-        let placed = crash::crash(model, scaling);
-        let placed_count = placed.iter().filter(|entry| entry.is_some()).count();
-        if placed_count > 0 && placed_count.saturating_mul(4) >= model.rows() as usize {
-            super::State::from_placed(model, scaling, &placed)
-        } else {
-            super::State::slack(model, scaling)
-        }
     }
 
     pub(crate) fn try_crash_auto(
@@ -55,20 +41,6 @@ impl super::State {
             super::State::try_from_placed(model, scaling, &placed)
         } else {
             Ok(super::State::slack(model, scaling))
-        }
-    }
-
-    fn from_placed(
-        model: &model::Model,
-        scaling: &scale::Scaling,
-        placed: &[Option<slot::Var>],
-    ) -> super::State {
-        match super::State::try_from_placed(model, scaling, placed) {
-            Ok(state) => state,
-            Err(err) => {
-                debug_assert!(false, "crash partition invariant failed at {}", err.at);
-                super::State::slack(model, scaling)
-            }
         }
     }
 

@@ -8,7 +8,8 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::session::snapshot;
 use crate::state::{self, partition};
 use crate::{model, policy, scale, session, slot};

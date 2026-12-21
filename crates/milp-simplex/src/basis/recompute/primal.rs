@@ -1,8 +1,9 @@
 //! Primal recomputation and residual checks for [`super::Recompute`].
 
+use milp_core::index::Key as _;
+
 use crate::basis::{inverse, maintenance};
 use crate::factor::route;
-use crate::index::Key as _;
 use crate::{counter, scale, session, slot, state};
 
 /// Nonbasic settlement mode during `Recompute::primal`.

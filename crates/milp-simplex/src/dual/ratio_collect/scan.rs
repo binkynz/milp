@@ -2,8 +2,9 @@
 
 use std::cmp::Ordering;
 
+use milp_core::index::Key as _;
+
 use crate::dual::{ratio, ratio_breakpoints as breakpoint};
-use crate::index::Key as _;
 use crate::slot;
 use crate::sparse::{bitmap, scattered};
 use crate::state::{self, domain};

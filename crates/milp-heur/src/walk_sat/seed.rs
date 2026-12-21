@@ -161,26 +161,26 @@ pub(super) fn choose_best_seed(
         let locks = st.locks.get(spec.id);
         let p_val = if has_relaxation {
             let rx = relaxed.get(c).copied().unwrap_or(0.0);
-            verify::round_f64_in_box(spec.lower, spec.upper, rx)
+            verify::round_f64_in_box(cbox.lower, cbox.upper, rx)
         } else {
             verify::initial_integer_seed_in_box(cbox, obj_c, locks)
         };
-        let z_base = verify::clamp_i64_to_box(spec.lower, spec.upper, 0);
+        let z_base = verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0);
         let z_val = if obj_c == 0 && locks.up == 0 && locks.down > 0 {
-            spec.upper.finite().unwrap_or(z_base)
+            cbox.upper.finite().unwrap_or(z_base)
         } else if obj_c == 0 && locks.down == 0 && locks.up > 0 {
-            spec.lower.finite().unwrap_or(z_base)
+            cbox.lower.finite().unwrap_or(z_base)
         } else {
             z_base
         };
         let c_raw = if obj_c > 0 || (obj_c == 0 && locks.down == 0 && locks.up > 0) {
-            spec.lower.finite().unwrap_or(z_val)
+            cbox.lower.finite().unwrap_or(z_val)
         } else if obj_c < 0 || (obj_c == 0 && locks.up == 0 && locks.down > 0) {
-            spec.upper.finite().unwrap_or(z_val)
+            cbox.upper.finite().unwrap_or(z_val)
         } else {
             z_val
         };
-        let c_val = verify::clamp_i64_to_box(spec.lower, spec.upper, c_raw);
+        let c_val = verify::clamp_i64_to_box(cbox.lower, cbox.upper, c_raw);
 
         if let Some(dst) = seed_primary.get_mut(c) {
             *dst = p_val;
@@ -254,10 +254,13 @@ pub(super) fn choose_best_seed(
                     domain::Endpoint::Finite(v) => c.checked_mul(i128::from(v)),
                     domain::Endpoint::Free => None,
                 };
+                let (b_lo, b_hi) = boxes
+                    .get(slot)
+                    .map_or((spec.lower, spec.upper), |b| (b.lower, b.upper));
                 let (t_lo, t_hi) = if c > 0 {
-                    (ep(spec.lower), ep(spec.upper))
+                    (ep(b_lo), ep(b_hi))
                 } else {
-                    (ep(spec.upper), ep(spec.lower))
+                    (ep(b_hi), ep(b_lo))
                 };
                 cont_min = match (cont_min, t_lo) {
                     (Some(a), Some(b)) => a.checked_add(b),
@@ -310,6 +313,53 @@ pub(super) fn choose_best_seed(
         .into_iter()
         .min_by_key(|&(v, pref, o, _)| (v, pref, o))
         .map_or_else(Vec::new, |(_, _, _, s)| s)
+}
+
+pub(super) struct LpFreeSeedCtx<'a> {
+    pub(super) km: &'a model::Model,
+    pub(super) st: &'a structure::Structure,
+    pub(super) boxes: &'a [trail::ColBox],
+    pub(super) obj_coeffs: &'a [i64],
+    pub(super) seed_vals: &'a [i64],
+    pub(super) pre_lp_seed: Option<&'a [i64]>,
+    pub(super) rem_search: u64,
+}
+
+pub(super) fn select_lp_free_seed(
+    ctx: &LpFreeSeedCtx<'_>,
+    clock: &mut clock::DetClock,
+) -> Option<Vec<i64>> {
+    let ncols = ctx.boxes.len();
+    let clamped_pre = ctx.pre_lp_seed.filter(|s| s.len() == ncols).map(|pre| {
+        pre.iter()
+            .zip(ctx.boxes.iter())
+            .map(|(&v, b)| verify::clamp_i64_to_box(b.lower, b.upper, v))
+            .collect::<Vec<i64>>()
+    });
+    if let Some(pre) = clamped_pre.filter(|p| p != ctx.seed_vals) {
+        super::charge_clock_dense_scan(clock, ncols);
+        return Some(pre);
+    }
+    let unrelaxed = verify::relaxation_values(ctx.km, None);
+    let mut sframe = clock.push_frame_sub_ticks(ctx.rem_search.max(1));
+    sframe.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
+    );
+    let lp_free = choose_best_seed(
+        ctx.km,
+        ctx.st,
+        ctx.boxes,
+        ctx.obj_coeffs,
+        &unrelaxed,
+        false,
+        &mut sframe,
+    );
+    let _ = sframe.finish();
+    if clock.is_frame_expired() || lp_free == ctx.seed_vals {
+        return None;
+    }
+    Some(lp_free)
 }
 
 pub(super) fn collect_eq_zeros(

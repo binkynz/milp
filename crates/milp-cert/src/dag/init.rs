@@ -382,7 +382,6 @@ impl super::ProofDag {
     pub fn discharge_cutoff(
         &mut self,
         mut proved: basis::ProvedClaim,
-        _incumbent_with_offset: &number::Rational,
     ) -> Result<basis::ProvedClaim, cert::ViprError> {
         if self.cutoff_premises.is_empty() {
             return Ok(proved);
@@ -505,9 +504,7 @@ mod tests {
         let absurd = proof_dag
             .derive_farkas_leaf(&prob, &active, &[])
             .unwrap_or(basis::ProvedClaim::Absurd(cutoff.0));
-        let discharged = proof_dag
-            .discharge_cutoff(absurd, &inc)
-            .expect("discharge ok");
+        let discharged = proof_dag.discharge_cutoff(absurd).expect("discharge ok");
         assert!(matches!(discharged, basis::ProvedClaim::Bound { .. }));
     }
 }

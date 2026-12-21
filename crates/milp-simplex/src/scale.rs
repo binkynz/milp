@@ -10,7 +10,8 @@
 
 mod equilibrate;
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::sparse::{self, scattered};
 use crate::{model, slot};
 use crate::{policy, session};

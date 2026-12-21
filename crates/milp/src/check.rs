@@ -232,6 +232,16 @@ fn check_ray_with_held_levels(
 
     let scaled_entries: Vec<(problem::column::Id, i128)> = match prob.rescale() {
         Some(rs) => {
+            for &(var, step) in ray.entries() {
+                if var.index() >= num_vars && step != 0 {
+                    return Err(Violation::InvalidRay {
+                        detail: format!(
+                            "ray entry references out-of-range variable index {} (model has {num_vars})",
+                            var.index()
+                        ),
+                    });
+                }
+            }
             let mut scaled_rats = Vec::with_capacity(num_vars);
             for slot in 0..num_vars {
                 let var = u32::try_from(slot)
@@ -344,16 +354,7 @@ pub fn check_outcome(built: &model::BuiltModel, out: &outcome::Outcome) -> Resul
             }
             if let Some(ray) = unb.ray() {
                 let target_lvl = ray.level().to_core();
-                let enforced_holds: Vec<problem::objective::LevelId> = unb
-                    .levels()
-                    .iter()
-                    .filter(|info| {
-                        let lvl = info.level.to_core();
-                        lvl < target_lvl
-                            && !matches!(info.hold, outcome::LevelHold::DroppedUnsettled)
-                    })
-                    .map(|info| info.level.to_core())
-                    .collect();
+                let enforced_holds = enforced_hold_levels(unb.levels(), target_lvl);
                 let held_levels = if unb.levels().is_empty() {
                     proof::HeldLevels::AllEarlier
                 } else {
@@ -406,10 +407,33 @@ pub fn check_mps(loaded: &mps::LoadedMps, out: &outcome::Outcome) -> Result<(), 
     Ok(())
 }
 
+fn enforced_hold_levels(
+    levels: &[outcome::LevelOutcome],
+    target_lvl: problem::objective::LevelId,
+) -> Vec<problem::objective::LevelId> {
+    levels
+        .iter()
+        .filter(|info| {
+            info.level.to_core() < target_lvl
+                && matches!(info.hold, outcome::LevelHold::Enforced(_))
+        })
+        .map(|info| info.level.to_core())
+        .collect()
+}
+
 fn verify_objectives(
     reported: &[exact::Rational],
     computed: &[exact::Rational],
 ) -> Result<(), Violation> {
+    if reported.len() != computed.len() {
+        return Err(Violation::InvalidInput {
+            detail: format!(
+                "reported objective count {} does not match model objective level count {}",
+                reported.len(),
+                computed.len()
+            ),
+        });
+    }
     for (idx, (rep, comp)) in reported.iter().zip(computed.iter()).enumerate() {
         if rep != comp {
             return Err(Violation::ObjectiveMismatch {
@@ -554,5 +578,60 @@ mod tests {
         assert!(out.is_optimal(), "expected Optimal(-3), got {out:?}");
         assert_eq!(out.objective(), Some(&exact::Rational::from_i64(-3)));
         check::check_outcome(&built, &out).expect("outcome checks");
+    }
+
+    #[test]
+    fn check_ray_rejects_out_of_range_nonzero_entry_on_rescaled_model() {
+        let half = exact::Rational::from_i64(1)
+            .checked_div(&exact::Rational::from_i64(2))
+            .expect("1/2");
+        let mut m = model::Model::new();
+        let x = m.real_var(half..).expect("x");
+        m.minimize(-x).expect("obj");
+        let built = m.build().expect("builds");
+        assert!(built.core_problem().rescale().is_some());
+
+        let oob_var = model::Var::from_slot(10);
+        let ray = outcome::Ray::new(model::LevelId::from_slot(0), vec![(x, 1), (oob_var, 1)]);
+        assert!(matches!(
+            check::check_ray(&built, None, &ray),
+            Err(check::Violation::InvalidRay { .. })
+        ));
+    }
+
+    #[test]
+    fn enforced_hold_levels_excludes_none_and_dropped() {
+        let lvl = |slot: u32, hold: outcome::LevelHold| outcome::LevelOutcome {
+            level: model::LevelId::from_slot(slot),
+            status: outcome::LevelStatus::Optimal,
+            objective: None,
+            dual_bound: None,
+            hold,
+            nodes: 0,
+            work_units: 0,
+        };
+        let levels = vec![
+            lvl(0, outcome::LevelHold::None),
+            lvl(1, outcome::LevelHold::Enforced(exact::Rational::ZERO)),
+            lvl(2, outcome::LevelHold::DroppedUnsettled),
+            lvl(3, outcome::LevelHold::Enforced(exact::Rational::ZERO)),
+        ];
+        let held = check::enforced_hold_levels(&levels, model::LevelId::from_slot(3).to_core());
+        assert_eq!(held, vec![model::LevelId::from_slot(1).to_core()]);
+    }
+
+    #[test]
+    fn verify_objectives_rejects_length_mismatch() {
+        let zero = exact::Rational::ZERO;
+        assert!(matches!(
+            check::verify_objectives(&[], std::slice::from_ref(&zero)),
+            Err(check::Violation::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            check::verify_objectives(&[zero.clone(), zero.clone()], std::slice::from_ref(&zero)),
+            Err(check::Violation::InvalidInput { .. })
+        ));
+        check::verify_objectives(std::slice::from_ref(&zero), std::slice::from_ref(&zero))
+            .expect("equal lengths pass");
     }
 }

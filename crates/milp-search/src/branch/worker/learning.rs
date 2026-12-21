@@ -78,12 +78,11 @@ pub(super) fn record_child_lp_pseudocost(
         .unwrap_or(0.5);
     let per_unit = pseudocost::compute_unit_gain_f64(lp_value, parent_obj, child_obj, dir);
     let unit_gain_ppm = pseudocost::scoring::float_to_clamped_ppm(per_unit);
-    let scoring = worker.policies.mip.branch.scoring;
     worker
         .policies
         .branch_selector
         .table_mut()
-        .record_observation(branch_col, dir, unit_gain_ppm, 0, scoring);
+        .record_observation(branch_col, dir, unit_gain_ppm, 0);
     worker
         .policies
         .branch_selector

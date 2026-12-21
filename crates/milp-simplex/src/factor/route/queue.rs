@@ -26,7 +26,7 @@ impl super::Queue {
         u64::from(slots.div_ceil(super::Queue::BITS))
     }
 
-    pub(crate) fn open(&mut self, slots: u32, _direction: super::Direction) {
+    pub(crate) fn open(&mut self, slots: u32) {
         if self.min_word <= self.max_word {
             let _ = self.close();
         }

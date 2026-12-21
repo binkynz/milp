@@ -239,7 +239,6 @@ impl PseudocostEntry {
         dir: BranchDirection,
         unit_gain_ppm: u64,
         probe_work_sub_ticks: u64,
-        _scoring: policy::BranchScoringPolicy,
     ) {
         let (mean, sum, obs) = match dir {
             BranchDirection::Down => (
@@ -287,9 +286,9 @@ fn ensure_pseudocost_slot(
 }
 
 impl PseudocostTable {
-    /// Creates an empty pseudocost table (seed retained on signature for deterministic callers).
+    /// Creates an empty pseudocost table.
     #[must_use]
-    pub fn new(_seed: u64) -> Self {
+    pub fn new() -> Self {
         Self {
             entries: Vec::new(),
             global_down_sum_ppm: 0,
@@ -370,7 +369,6 @@ impl PseudocostTable {
         dir: BranchDirection,
         unit_gain_ppm: u64,
         probe_work_sub_ticks: u64,
-        scoring: policy::BranchScoringPolicy,
     ) {
         let Some(entry) = ensure_pseudocost_slot(&mut self.entries, col) else {
             return;
@@ -379,7 +377,7 @@ impl PseudocostTable {
             BranchDirection::Down => (entry.down_sum_ppm, entry.down_obs),
             BranchDirection::Up => (entry.up_sum_ppm, entry.up_obs),
         };
-        entry.record_observation(dir, unit_gain_ppm, probe_work_sub_ticks, scoring);
+        entry.record_observation(dir, unit_gain_ppm, probe_work_sub_ticks);
         match dir {
             BranchDirection::Down => {
                 self.global_down_sum_ppm = self
@@ -503,7 +501,7 @@ mod tests {
     fn pseudocost_ema_backoff_and_deterministic_merge_behave_smoothly() {
         let scoring = policy::BranchScoringPolicy::default();
         let backoff = policy::SbBackoffPolicy::default();
-        let mut t1 = branch::PseudocostTable::new(42);
+        let mut t1 = branch::PseudocostTable::new();
         let col = column::Id::new(3);
         let col2 = column::Id::new(4);
 
@@ -545,7 +543,7 @@ mod tests {
         assert_eq!(t1.global_up_mean_ppm(), Some(1_500_000));
 
         // Sequential observations converge by exact arithmetic mean instead of forgetting 75% per sample.
-        t1.record_observation(col, branch::BranchDirection::Down, 100_000, 0, scoring);
+        t1.record_observation(col, branch::BranchDirection::Down, 100_000, 0);
         let after_third = t1.entry(col).unwrap();
         assert_eq!(after_third.down_obs, 3);
         assert_eq!(after_third.down_ema_ppm, 500_000);

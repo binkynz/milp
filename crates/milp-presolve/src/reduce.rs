@@ -18,7 +18,7 @@ pub(crate) mod dual;
 pub(crate) mod subst;
 pub(crate) mod witness;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem, space};
 use milp_exact::integer;
@@ -208,48 +208,65 @@ pub fn merge_parallel_rows(
             {
                 continue;
             }
-            if other_scale != keep_scale {
-                // Only merge when `other_scale` divides or scales cleanly into integer sides (no rounding loss!).
-                let same_sign = keep_flip == other_flip;
-                let (o_lo, o_hi) = if same_sign {
-                    (o_row.lower, o_row.upper)
-                } else {
-                    (o_row.upper.map(|u| -u), o_row.lower.map(|l| -l))
-                };
-                if o_lo.is_some_and(|v| (v.saturating_mul(keep_scale)) % other_scale != 0)
-                    || o_hi.is_some_and(|v| (v.saturating_mul(keep_scale)) % other_scale != 0)
-                {
-                    continue;
-                }
-                let scaled_lo =
-                    o_lo.and_then(|v| (v.checked_mul(keep_scale))?.checked_div(other_scale));
-                let scaled_hi =
-                    o_hi.and_then(|v| (v.checked_mul(keep_scale))?.checked_div(other_scale));
-                progress |= absorb_parallel_row(
-                    ws,
-                    (keeper_idx, keeper_id),
-                    (other_idx, o_row.orig_id),
-                    (scaled_lo, scaled_hi),
-                    working::RecordLog::Emit,
-                )?;
-            } else {
-                let (o_lo, o_hi) = if keep_flip == other_flip {
-                    (o_row.lower, o_row.upper)
-                } else {
-                    (o_row.upper.map(|u| -u), o_row.lower.map(|l| -l))
-                };
-                progress |= absorb_parallel_row(
-                    ws,
-                    (keeper_idx, keeper_id),
-                    (other_idx, o_row.orig_id),
-                    (o_lo, o_hi),
-                    working::RecordLog::Emit,
-                )?;
-            }
+            let same_sign = keep_flip == other_flip;
+            let Some((scaled_lo, scaled_hi)) = rescale_parallel_sides(
+                o_row.lower,
+                o_row.upper,
+                same_sign,
+                keep_scale,
+                other_scale,
+            ) else {
+                continue;
+            };
+            progress |= absorb_parallel_row(
+                ws,
+                (keeper_idx, keeper_id),
+                (other_idx, o_row.orig_id),
+                (scaled_lo, scaled_hi),
+                working::RecordLog::Emit,
+            )?;
         }
     }
 
     Ok(progress)
+}
+
+fn rescale_parallel_sides(
+    lower: Option<i128>,
+    upper: Option<i128>,
+    same_sign: bool,
+    keep_scale: i128,
+    other_scale: i128,
+) -> Option<(Option<i128>, Option<i128>)> {
+    let (o_lo, o_hi) = if same_sign {
+        (lower, upper)
+    } else {
+        let neg_lo = match upper {
+            Some(u) => Some(u.checked_neg()?),
+            None => None,
+        };
+        let neg_hi = match lower {
+            Some(l) => Some(l.checked_neg()?),
+            None => None,
+        };
+        (neg_lo, neg_hi)
+    };
+    if other_scale == keep_scale {
+        return Some((o_lo, o_hi));
+    }
+    let scale_side = |side: Option<i128>| -> Option<Option<i128>> {
+        match side {
+            None => Some(None),
+            Some(v) => {
+                let prod = v.checked_mul(keep_scale)?;
+                if prod.checked_rem(other_scale)? != 0 {
+                    return None;
+                }
+                Some(Some(prod.checked_div(other_scale)?))
+            }
+        }
+    };
+    Some((scale_side(o_lo)?, scale_side(o_hi)?))
 }
 
 fn resolve_row_ref(
@@ -355,23 +372,14 @@ pub(super) fn replay_merge_parallel_rows(
         return Ok(false);
     }
     let same_sign = k_ent.flip_sign == o_ent.flip_sign;
-    let (o_lo, o_hi) = if same_sign {
-        (o_row.lower, o_row.upper)
-    } else {
-        (o_row.upper.map(|u| -u), o_row.lower.map(|l| -l))
-    };
-    let (scaled_lo, scaled_hi) = if o_ent.scale_abs != k_ent.scale_abs {
-        if o_lo.is_some_and(|v| (v.saturating_mul(k_ent.scale_abs)) % o_ent.scale_abs != 0)
-            || o_hi.is_some_and(|v| (v.saturating_mul(k_ent.scale_abs)) % o_ent.scale_abs != 0)
-        {
-            return Ok(false);
-        }
-        (
-            o_lo.and_then(|v| (v.checked_mul(k_ent.scale_abs))?.checked_div(o_ent.scale_abs)),
-            o_hi.and_then(|v| (v.checked_mul(k_ent.scale_abs))?.checked_div(o_ent.scale_abs)),
-        )
-    } else {
-        (o_lo, o_hi)
+    let Some((scaled_lo, scaled_hi)) = rescale_parallel_sides(
+        o_row.lower,
+        o_row.upper,
+        same_sign,
+        k_ent.scale_abs,
+        o_ent.scale_abs,
+    ) else {
+        return Ok(false);
     };
     absorb_parallel_row(
         ws,
@@ -479,6 +487,7 @@ pub fn merge_parallel_cols(
     }
 
     let mut progress = false;
+    let mut invalidated_probe_cols = BTreeSet::new();
     for cols in sig_groups.into_values() {
         if cols.len() < 2 {
             continue;
@@ -547,6 +556,8 @@ pub fn merge_parallel_cols(
                 rep_lower,
             };
             ws.xform.push_merge(merge);
+            invalidated_probe_cols.insert(rep);
+            invalidated_probe_cols.insert(absorbed);
             ws.log.records.push(record::Record::ColumnsMerged {
                 into: problem::column::Id::new(rep),
                 absorbed: problem::column::Id::new(absorbed),
@@ -554,6 +565,18 @@ pub fn merge_parallel_cols(
             progress = true;
         }
         ws.mark_col_rows_dirty(rep);
+    }
+    if !invalidated_probe_cols.is_empty() && !ws.log.probe_observations.is_empty() {
+        ws.log
+            .probe_observations
+            .retain(|obs| !invalidated_probe_cols.contains(&obs.column));
+        for obs in &mut ws.log.probe_observations {
+            obs.implied
+                .retain(|&(col, _, _)| !invalidated_probe_cols.contains(&col));
+        }
+        ws.log.probe_observations.retain(|obs| {
+            !obs.implied.is_empty() || !matches!(obs.verdict, record::ProbeVerdict::Feasible)
+        });
     }
 
     Ok(progress)
@@ -2017,5 +2040,30 @@ mod tests {
             "x1 should be dominated and fixed to 0 even when row_inc order was reversed"
         );
         assert_eq!(ws.fixed_value(1), Some(0));
+    }
+
+    #[test]
+    fn rescale_parallel_sides_rejects_neg_and_mul_overflow() {
+        // Unchecked negation of i128::MIN when flipping sign must abort cleanly.
+        assert_eq!(
+            super::rescale_parallel_sides(Some(i128::MIN), None, false, 1, 1),
+            None
+        );
+        assert_eq!(
+            super::rescale_parallel_sides(None, Some(i128::MIN), false, 1, 1),
+            None
+        );
+        // Product overflows i128 even though i128::MIN is divisible by 4; must return None.
+        let half_min_minus_1 = (i128::MIN / 2) - 1;
+        assert_eq!(half_min_minus_1.saturating_mul(2) % 4, 0);
+        assert_eq!(
+            super::rescale_parallel_sides(Some(half_min_minus_1), None, true, 2, 4),
+            None
+        );
+        // Exact non-overflowing rescale still succeeds.
+        assert_eq!(
+            super::rescale_parallel_sides(Some(-6), Some(12), false, 2, 3),
+            Some((Some(-8), Some(4)))
+        );
     }
 }

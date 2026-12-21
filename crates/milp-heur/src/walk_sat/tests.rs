@@ -2384,3 +2384,119 @@ fn skipped_and_neighbor_reland_loops_flush_and_expire() {
         );
     }
 }
+
+#[test]
+fn choose_best_seed_and_lp_free_pass_respect_local_boxes() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    let c = b.add_continuous(0_i64, 10_i64).expect("c");
+    // With local c in [0, 2], x0 + c >= 3 requires x0 = 1 (whereas root c in [0, 10] allows x0 = 0).
+    b.add_linear(
+        [(x0, 1_i64), (c, 1_i64)],
+        problem::scalar::LinearRange::ge(3_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("cov");
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::eq(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+    )
+    .expect("eq");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 10_i64), (x1, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let st = structure::Structure::extract_from_model(&km, &mut clk);
+    let obj = [10_i64, 1_i64, 0_i64];
+
+    let x0_fixed_box = milp_model::kernel::trail::ColBox {
+        lower: domain::Endpoint::Finite(1),
+        upper: domain::Endpoint::Finite(1),
+        integrality: problem::column::Integrality::Integer,
+    };
+    let x1_box = milp_model::kernel::trail::ColBox {
+        lower: domain::Endpoint::Finite(0),
+        upper: domain::Endpoint::Finite(1),
+        integrality: problem::column::Integrality::Integer,
+    };
+    let c_local_box = milp_model::kernel::trail::ColBox {
+        lower: domain::Endpoint::Finite(0),
+        upper: domain::Endpoint::Finite(2),
+        integrality: problem::column::Integrality::Continuous,
+    };
+    let local_boxes = [x0_fixed_box, x1_box, c_local_box];
+
+    // Even with relaxation = [0.0, 1.0, 0.0], locally fixed x0 in [1, 1] must seed to 1.
+    let mut f1 = clk.push_frame(clock::QuantizedCap::from_ticks(10_000));
+    let seed_rel = super::seed::choose_best_seed(
+        &km,
+        &st,
+        &local_boxes,
+        &obj,
+        &[0.0, 1.0, 0.0],
+        true,
+        &mut f1,
+    );
+    let _ = f1.finish();
+    assert_eq!(seed_rel.first().copied(), Some(1));
+
+    // Continuous widening must use local c in [0, 2] even when x0 is free in [0, 1]:
+    // with relaxed = [0, 1, 0] and obj = [-1, 10, 0], seed_primary = [0, 1, 0] has 0
+    // violations under root c in [0, 10] but violates x0 + c >= 3 under local c in [0, 2],
+    // so choose_best_seed must select seed_cost = [1, 0, 0].
+    let obj_cont = [-1_i64, 10_i64, 0_i64];
+    let local_cont_only = [x1_box, x1_box, c_local_box];
+    let mut f2 = clk.push_frame(clock::QuantizedCap::from_ticks(10_000));
+    let seed_cont = super::seed::choose_best_seed(
+        &km,
+        &st,
+        &local_cont_only,
+        &obj_cont,
+        &[0.0, 1.0, 0.0],
+        true,
+        &mut f2,
+    );
+    let _ = f2.finish();
+    assert_eq!(seed_cont.first().copied(), Some(1));
+
+    // Out-of-box pre_lp_seed must be clamped to local_boxes in PassSeed::LpFree.
+    let pre_lp_seed = [0_i64, 0_i64, 5_i64];
+    let mut f3 = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+    let lp_free_seed = super::seed::select_lp_free_seed(
+        &super::seed::LpFreeSeedCtx {
+            km: &km,
+            st: &st,
+            boxes: &local_boxes,
+            obj_coeffs: &obj,
+            seed_vals: &[0_i64, 1_i64, 0_i64],
+            pre_lp_seed: Some(&pre_lp_seed),
+            rem_search: clock::DetClock::work_units_to_sub_ticks(100_000),
+        },
+        f3.clock_mut(),
+    );
+    let _ = f3.finish();
+    assert_eq!(lp_free_seed, Some(vec![1_i64, 0_i64, 2_i64]));
+    // When clamped pre_lp_seed and LP-free seed both match seed_vals, no duplicate pass runs.
+    let mut f4 = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+    let lp_free_dup = super::seed::select_lp_free_seed(
+        &super::seed::LpFreeSeedCtx {
+            km: &km,
+            st: &st,
+            boxes: &local_boxes,
+            obj_coeffs: &obj,
+            seed_vals: &[1_i64, 0_i64, 2_i64],
+            pre_lp_seed: Some(&pre_lp_seed),
+            rem_search: clock::DetClock::work_units_to_sub_ticks(100_000),
+        },
+        f4.clock_mut(),
+    );
+    let _ = f4.finish();
+    assert_eq!(lp_free_dup, None);
+}

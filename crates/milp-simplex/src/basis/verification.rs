@@ -10,14 +10,15 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 //! - Arnold Neumaier, Oleg Shcherbina (2004). Safe bounds in linear and mixed-integer linear programming. Mathematical Programming 99(2):283-296.
 
+#[cfg(any(test, debug_assertions))]
+use milp_core::index;
+use milp_core::index::Key as _;
+
 use crate::basis::unscaled;
 #[cfg(any(test, debug_assertions))]
 use crate::basis::{inverse, maintenance, recompute};
 #[cfg(any(test, debug_assertions))]
 use crate::factor::route;
-#[cfg(any(test, debug_assertions))]
-use crate::index;
-use crate::index::Key as _;
 #[cfg(any(test, debug_assertions))]
 use crate::sparse::scattered;
 use crate::state::{domain, partition};
@@ -450,9 +451,10 @@ impl Audit {
 mod tests {
     use std::sync::Arc;
 
+    use milp_core::index::Key as _;
+
     use super as verification;
     use crate::basis::{inverse, recompute};
-    use crate::index::Key as _;
     use crate::model::{
         row, {builder, fixture},
     };

@@ -104,13 +104,14 @@ impl super::IncrementalRows {
                 if let Some(la) = self.indicators.lit_active.get_mut(ind_slot) {
                     *la = lit_active;
                 }
-                let act = self.indicators.acts.get(ind_slot).copied().unwrap_or(0);
                 let ovf = self
                     .indicators
                     .overflowed
                     .get(ind_slot)
                     .copied()
                     .unwrap_or(false);
+                let act =
+                    (!ovf).then_some(self.indicators.acts.get(ind_slot).copied().unwrap_or(0));
                 let can_range = self
                     .indicators
                     .can_ranges
@@ -119,7 +120,7 @@ impl super::IncrementalRows {
                     .unwrap_or((None, None));
                 let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
                 let viol = widened::indicator_violated_at(
-                    ind.mode, lit_active, act, ovf, can_range, must_range,
+                    ind.mode, lit_active, act, can_range, must_range,
                 );
                 self.indicators.violated.set(ind_slot, viol);
             }
@@ -170,13 +171,14 @@ impl super::IncrementalRows {
                     .get(ind_slot)
                     .copied()
                     .unwrap_or(false);
-                let act = self.indicators.acts.get(ind_slot).copied().unwrap_or(0);
                 let ovf = self
                     .indicators
                     .overflowed
                     .get(ind_slot)
                     .copied()
                     .unwrap_or(false);
+                let act =
+                    (!ovf).then_some(self.indicators.acts.get(ind_slot).copied().unwrap_or(0));
                 let can_range = self
                     .indicators
                     .can_ranges
@@ -185,7 +187,7 @@ impl super::IncrementalRows {
                     .unwrap_or((None, None));
                 let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
                 let viol = widened::indicator_violated_at(
-                    ind.mode, lit_active, act, ovf, can_range, must_range,
+                    ind.mode, lit_active, act, can_range, must_range,
                 );
                 self.indicators.violated.set(ind_slot, viol);
             }
@@ -275,13 +277,14 @@ impl super::IncrementalRows {
                 continue;
             }
             if let Some(ind) = km.indicators().get(ind_slot) {
-                let act = self.indicators.acts.get(ind_slot).copied().unwrap_or(0);
                 let ovf = self
                     .indicators
                     .overflowed
                     .get(ind_slot)
                     .copied()
                     .unwrap_or(false);
+                let act =
+                    (!ovf).then_some(self.indicators.acts.get(ind_slot).copied().unwrap_or(0));
                 let can_range = self
                     .indicators
                     .can_ranges
@@ -295,7 +298,6 @@ impl super::IncrementalRows {
                     ind.mode,
                     old_lit_active,
                     act,
-                    ovf,
                     can_range,
                     must_range,
                 ));
@@ -303,7 +305,6 @@ impl super::IncrementalRows {
                     ind.mode,
                     new_lit_active,
                     act,
-                    ovf,
                     can_range,
                     must_range,
                 ));
@@ -330,14 +331,13 @@ impl super::IncrementalRows {
                     .get(ind_slot)
                     .copied()
                     .unwrap_or(false);
-                let (new_act, new_ovf) = if old_ovf {
-                    (old_act, true)
-                } else if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
-                    && let Some(next) = old_act.checked_add(d_act)
-                {
-                    (next, false)
+                let old_opt = (!old_ovf).then_some(old_act);
+                let new_opt = if old_ovf {
+                    None
                 } else {
-                    (old_act, true)
+                    i128::from(entry.coeff)
+                        .checked_mul(delta)
+                        .and_then(|d_act| old_act.checked_add(d_act))
                 };
                 let can_range = self
                     .indicators
@@ -347,10 +347,10 @@ impl super::IncrementalRows {
                     .unwrap_or((None, None));
                 let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
                 let old_bad = i128::from(widened::indicator_violated_at(
-                    ind.mode, lit_active, old_act, old_ovf, can_range, must_range,
+                    ind.mode, lit_active, old_opt, can_range, must_range,
                 ));
                 let new_bad = i128::from(widened::indicator_violated_at(
-                    ind.mode, lit_active, new_act, new_ovf, can_range, must_range,
+                    ind.mode, lit_active, new_opt, can_range, must_range,
                 ));
                 net = net.saturating_add((new_bad - old_bad).saturating_mul(16));
             }

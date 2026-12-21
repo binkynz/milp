@@ -1,11 +1,11 @@
 //! Phase I / Phase II transition, primal violation scanning, and Farkas fallback helpers.
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use crate::basis::recovery;
 use crate::dual::iteration as dual_iter;
 use crate::factor::policy as factor_policy;
-use crate::index::Key as _;
 use crate::primal::{self, acceptance, phase};
 use crate::state::{self, domain, partition};
 use crate::{basis, model, session, slot};
@@ -41,14 +41,15 @@ impl primal::Primal {
         let primal_tol = basis.tolerances().numerical.feasibility.primal;
         let (max_viol, scan1) = max_owned_basic_violation(env.model, state)?;
         self.core.pricing.record_external_scans(scan1, clock);
-        if max_viol > 100.0 * primal_tol {
+        let exceeds = |v: f64| !v.is_finite() || v > 100.0 * primal_tol;
+        if exceeds(max_viol) {
             let _ = self
                 .core
                 .perturbation
                 .restore_temporary(basis, env.scaling, state, clock)?;
             let (max_viol_after, scan2) = max_owned_basic_violation(env.model, state)?;
             self.core.pricing.record_external_scans(scan2, clock);
-            if max_viol_after > 100.0 * primal_tol
+            if exceeds(max_viol_after)
                 && self
                     .core
                     .phase
@@ -201,7 +202,6 @@ impl primal::Primal {
         (reason, scope): (factor_policy::Reason, partition::scope::ColumnScope<'_>),
     ) -> Result<Option<dual_iter::Exit>, session::InvariantError> {
         let vars = state.partition().vars();
-        let partition = state.partition().clone();
         let mut adapter = acceptance::PricingAdapter::new(&mut self.core.pricing, vars);
         let verify_env = basis::verify::VerifyEnv {
             state,
@@ -216,11 +216,17 @@ impl primal::Primal {
             reason,
             scope,
         )?;
-        if let Some(stop) = basis.recovery_mut().rebuilt(verified, &partition) {
+        if let Some(stop) = basis.recovery_mut().rebuilt(verified, state.partition()) {
             return Ok(Some(match stop {
                 recovery::RebuildStop::Trouble(trouble) => dual_iter::Exit::Trouble(trouble),
                 recovery::RebuildStop::Cancelled => dual_iter::Exit::Cancelled,
             }));
+        }
+        if matches!(
+            verified,
+            basis::verify::Verified::Trusted(moved) if moved != basis::verify::Moved::Kept
+        ) {
+            self.core.pricing.mark_weights_for_reset();
         }
         basis.refine_primals(env.scaling, state)?;
         self.core.perturbation.clear_after_unperturbed_rebuild();
@@ -243,10 +249,16 @@ fn max_owned_basic_violation(
         let (low, up) = state.domain().get(var)?;
         let steering = phase::effective_steering(model, state.domain(), var);
         if !steering.lower.is_steering() && low.is_finite() {
-            worst = worst.max(low - x);
+            let viol = low - x;
+            if viol.is_nan() || viol > worst {
+                worst = viol;
+            }
         }
         if !steering.upper.is_steering() && up.is_finite() {
-            worst = worst.max(x - up);
+            let viol = x - up;
+            if viol.is_nan() || viol > worst {
+                worst = viol;
+            }
         }
     }
     Ok((worst, scanned))
@@ -269,4 +281,86 @@ fn first_infeasible_pos(
 #[inline]
 fn dual_tol_base(basis: &basis::Basis) -> f64 {
     basis.tolerances().numerical.feasibility.dual
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{builder, column, row, term};
+    use crate::{scale, state};
+
+    #[test]
+    fn max_owned_basic_violation_propagates_nan() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        let x1 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        let r0 = b
+            .row(
+                term::Terms::new([(x0, term::Coefficient::new(1).unwrap())]).unwrap(),
+                row::Range::AtLeast(0),
+            )
+            .unwrap();
+        let r1 = b
+            .row(
+                term::Terms::new([(x1, term::Coefficient::new(1).unwrap())]).unwrap(),
+                row::Range::AtLeast(0),
+            )
+            .unwrap();
+        let (b, _) = b
+            .objective(term::Terms::new([(x0, term::Coefficient::new(1).unwrap())]).unwrap())
+            .unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let s0 = scaling.logical_of(r0.into()).unwrap();
+        let s1 = scaling.logical_of(r1.into()).unwrap();
+        state.primal_mut().set(s0, 0.0).unwrap();
+        state.primal_mut().set(s1, f64::NAN).unwrap();
+
+        let (worst, _) = super::max_owned_basic_violation(&model, &state).unwrap();
+        assert!(worst.is_nan(), "expected NaN violation, got {worst}");
+    }
+
+    #[test]
+    fn verify_and_rebuild_primal_marks_weights_reset_when_basis_refactored() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        b.row(
+            term::Terms::new([(x0, term::Coefficient::new(1).unwrap())]).unwrap(),
+            row::Range::AtMost(5),
+        )
+        .unwrap();
+        let (b, _) = b
+            .objective(term::Terms::new([(x0, term::Coefficient::new(-1).unwrap())]).unwrap())
+            .unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let policy = crate::policy::SimplexPolicy::default();
+        let mut bs = crate::basis::Basis::new(&scaling, policy);
+        let mut counters = crate::counter::Counters::default();
+        let mut engine = crate::primal::Primal::new(&scaling, policy);
+        engine.core.phase.set_phase_ii();
+        assert!(!engine.core.pricing.has_pending_weight_reset());
+
+        // Basis starts Unfactored so verify_primal_scoped refactors (Moved::Refactored != Kept).
+        let mut env = crate::primal::RunEnv {
+            model: &model,
+            scaling: &scaling,
+            counters: &mut counters,
+            cancel: None,
+        };
+        let exit = engine
+            .verify_and_rebuild_primal(
+                &mut bs,
+                &mut state,
+                &mut env,
+                (
+                    crate::factor::policy::Reason::PivotMismatch,
+                    crate::state::partition::scope::ColumnScope::All,
+                ),
+            )
+            .unwrap();
+        assert!(exit.is_none());
+        assert!(engine.core.pricing.has_pending_weight_reset());
+    }
 }

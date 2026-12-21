@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, space};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
 
 use crate as heur;
@@ -253,6 +253,7 @@ pub(crate) fn run_rounding_in_suite(
         }
         let mut cur_trail = root_trail.clone();
         prop.rollback_to(root_prop_mark);
+        prop.record_pending_work(clock);
 
         let mut vals = vec![0_i64; ncols];
         // Trail copy plus the dense value vector fill.
@@ -475,17 +476,16 @@ fn round_mode_columns(
             if try_val < lo || try_val > hi {
                 continue;
             }
-            let mark = cur_trail.mark();
-            let prop_mark = prop.mark();
+            let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
             let ok_lo = try_val == lo
-                || cur_trail.push_decision(trail::Literal {
+                || scope.trail_mut().push_decision(trail::Literal {
                     column: spec.id,
                     side: domain::Side::Lower,
                     value: try_val,
                 }) != Ok(trail::TightenOutcome::Conflict);
             let ok_hi = ok_lo
                 && (try_val == hi
-                    || cur_trail.push_decision(trail::Literal {
+                    || scope.trail_mut().push_decision(trail::Literal {
                         column: spec.id,
                         side: domain::Side::Upper,
                         value: try_val,
@@ -496,12 +496,14 @@ fn round_mode_columns(
                     .prop_budget_sub_ticks
                     .saturating_sub(prop_spent_sub_ticks);
                 let mut pframe = clock.push_frame_sub_ticks(rem_prop.max(1));
+                let (tr_ref, prop_ref) = scope.parts();
                 let prop_out =
-                    prop.propagate(cur_trail, ctx.st, ctx.level_id, None, pframe.clock_mut());
+                    prop_ref.propagate(tr_ref, ctx.st, ctx.level_id, None, pframe.clock_mut());
                 let step_prop_spent = pframe.finish();
                 prop_spent_sub_ticks = prop_spent_sub_ticks.saturating_add(step_prop_spent);
                 match prop_out {
                     propagation::PropagateOutcome::Consistent { .. } => {
+                        scope.commit();
                         if let Some(target) = vals.get_mut(col) {
                             *target = try_val;
                         }
@@ -509,19 +511,16 @@ fn round_mode_columns(
                         break;
                     }
                     propagation::PropagateOutcome::Conflict { .. } => {
-                        cur_trail.rollback_to(mark);
-                        prop.rollback_to(prop_mark);
+                        scope.rollback_and_record(clock);
                     }
                     propagation::PropagateOutcome::BudgetExpired { .. } => {
-                        cur_trail.rollback_to(mark);
-                        prop.rollback_to(prop_mark);
+                        scope.rollback_and_record(clock);
                         prop_active = false;
                         break;
                     }
                 }
             } else {
-                cur_trail.rollback_to(mark);
-                prop.rollback_to(prop_mark);
+                scope.rollback_and_record(clock);
             }
         }
         if !assigned && let Some(target) = vals.get_mut(col) {
@@ -1010,5 +1009,137 @@ mod tests {
             cand.values.get(1).cloned(),
             Some(number::Rational::from(5_i64))
         );
+    }
+
+    #[test]
+    fn round_mode_columns_flushes_pending_rollback_work_on_conflict() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        let z = b.add_binary().expect("z");
+        let u = b.add_binary().expect("u");
+        let v = b.add_binary().expect("v");
+        // x = 0 forces y = 1, z = 1 (violates y + z <= 1).
+        b.add_linear(
+            [(x, 1_i64), (y, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("xy");
+        b.add_linear(
+            [(x, 1_i64), (z, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("xz");
+        b.add_linear(
+            [(y, 1_i64), (z, 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("yz");
+        // x = 1 forces u = 0, v = 0 (violates u + v >= 1).
+        b.add_linear(
+            [(x, 1_i64), (u, 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(3)),
+        )
+        .expect("xu");
+        b.add_linear(
+            [(x, 1_i64), (v, 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(4)),
+        )
+        .expect("xv");
+        b.add_linear(
+            [(u, 1_i64), (v, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(5)),
+        )
+        .expect("uv");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let st = milp_model::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+        let mut prop =
+            milp_model::kernel::propagation::Propagation::new(std::sync::Arc::new(km.clone()));
+        let mut cur_trail = milp_model::kernel::trail::Trail::from_model(&km);
+        let _ = prop.propagate(
+            &mut cur_trail,
+            &st,
+            problem::objective::LevelId::new(0),
+            None,
+            &mut clk,
+        );
+        for col in [x, y, z, u, v] {
+            let cbox = cur_trail.box_of(col).expect("box");
+            assert_eq!(cbox.lower, milp_core::domain::Endpoint::Finite(0));
+            assert_eq!(cbox.upper, milp_core::domain::Endpoint::Finite(1));
+        }
+        let relaxed = [0.2_f64, 0.5_f64, 0.5_f64, 0.5_f64, 0.5_f64];
+        let obj_coeffs = [1_i64, 0_i64, 0_i64, 0_i64, 0_i64];
+        let order = [(0_u64, 0_usize)];
+        let mut vals = vec![0_i64; 5];
+
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(10_000));
+        let prop_before = frame
+            .clock_mut()
+            .family_count(clock::CounterFamily::Propagation);
+        let ctx = super::RoundingModeCtx {
+            km: &km,
+            st: &st,
+            level_id: problem::objective::LevelId::new(0),
+            relaxed: &relaxed,
+            obj_coeffs: &obj_coeffs,
+            order: &order,
+            mode: 0,
+            prop_budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(100_000),
+            initial_prop_ok: true,
+        };
+        let completed = super::round_mode_columns(
+            &ctx,
+            &mut cur_trail,
+            &mut prop,
+            &mut vals,
+            None,
+            frame.clock_mut(),
+        );
+        assert!(completed);
+
+        let prop_after = frame
+            .clock_mut()
+            .family_count(clock::CounterFamily::Propagation);
+        assert!(
+            prop_after > prop_before,
+            "expected propagation conflict trials to run (before={prop_before}, after={prop_after})"
+        );
+        for col in [x, y, z, u, v] {
+            let cbox = cur_trail.box_of(col).expect("rolled back box");
+            assert_eq!(cbox.lower, milp_core::domain::Endpoint::Finite(0));
+            assert_eq!(cbox.upper, milp_core::domain::Endpoint::Finite(1));
+        }
+        let scan_after = frame.clock_mut().family_count(clock::CounterFamily::Scan);
+        prop.record_pending_work(frame.clock_mut());
+        assert_eq!(
+            frame
+                .clock_mut()
+                .family_count(clock::CounterFamily::Propagation),
+            prop_after,
+            "conflict rollback must not leave uncharged propagation ops pending"
+        );
+        assert_eq!(
+            frame.clock_mut().family_count(clock::CounterFamily::Scan),
+            scan_after,
+            "conflict rollback must not leave uncharged scan ops pending"
+        );
+        let _ = frame.finish();
     }
 }

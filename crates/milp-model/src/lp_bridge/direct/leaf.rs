@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use milp_core::{clock, domain, problem};
 use milp_exact::number;
+use milp_lp::dyadic;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, model as simplex_model, session, solve};
 
@@ -204,32 +205,18 @@ fn multipliers_to_constraint_rationals(
         let Some(&cid) = row_to_cid.get(&rid) else {
             return Err(super::DirectError::UnknownRowReference);
         };
-        out.push((cid, multiplier_to_rational(mult)?));
+        let rational = if mult.numerator() == 0 {
+            if mult.exponent().unsigned_abs() > dyadic::MAX_EXPONENT {
+                return Err(super::DirectError::MultiplierExponentOverflow);
+            }
+            number::Rational::from(0_i64)
+        } else {
+            dyadic::DyadicMultiplier::from_simplex(mult)
+                .ok_or(super::DirectError::MultiplierExponentOverflow)?
+                .to_rational()
+        };
+        out.push((cid, rational));
     }
 
     Ok(out)
-}
-
-fn multiplier_to_rational(mult: bound::Multiplier) -> Result<number::Rational, super::DirectError> {
-    let num = num_bigint::BigInt::from(mult.numerator());
-    let exp = mult.exponent();
-    let rational = if exp >= 0 {
-        let shift =
-            usize::try_from(exp).map_err(|_| super::DirectError::MultiplierExponentOverflow)?;
-        if shift > 1024 {
-            return Err(super::DirectError::MultiplierExponentOverflow);
-        }
-        let den = num_bigint::BigInt::from(1_u8) << shift;
-        num_rational::BigRational::new(num, den)
-    } else {
-        let shift = usize::try_from(-i32::from(exp))
-            .map_err(|_| super::DirectError::MultiplierExponentOverflow)?;
-        if shift > 1024 {
-            return Err(super::DirectError::MultiplierExponentOverflow);
-        }
-        let scale = num_bigint::BigInt::from(1_u8) << shift;
-        num_rational::BigRational::from_integer(num * scale)
-    };
-
-    Ok(number::Rational::from_big(rational))
 }

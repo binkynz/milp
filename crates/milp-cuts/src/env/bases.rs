@@ -103,7 +103,13 @@ pub fn collect_base_inequalities(
                 constraint::ConstraintKind::Indicator(_) | _ => continue,
             };
 
-        if let Some(hi) = sides.exact_upper().or(orig_hi)
+        let valid_hi = match (sides.exact_upper(), orig_hi) {
+            (Some(hi), Some(orig)) if hi < orig => Some(orig),
+            (Some(hi), Some(_)) => Some(hi),
+            (Some(_), None) => None,
+            (None, orig) => orig,
+        };
+        if let Some(hi) = valid_hi
             && let Some(deriv) = exact::Derivation::raw_exact(terms.clone(), i128::from(hi))
         {
             bases.push(BaseInequality {
@@ -113,7 +119,13 @@ pub fn collect_base_inequalities(
             });
         }
 
-        if let Some(lo) = sides.exact_lower().or(orig_lo)
+        let valid_lo = match (sides.exact_lower(), orig_lo) {
+            (Some(lo), Some(orig)) if lo > orig => Some(orig),
+            (Some(lo), Some(_)) => Some(lo),
+            (Some(_), None) => None,
+            (None, orig) => orig,
+        };
+        if let Some(lo) = valid_lo
             && let Some(neg_rhs) = i128::from(lo).checked_neg()
         {
             let neg_terms: Option<Vec<(column::Id, i128)>> = terms
@@ -367,5 +379,66 @@ mod tests {
                 assert!(!super::row_covers_members(&members, row.iter().copied()));
             }
         }
+    }
+
+    #[test]
+    fn collect_base_inequalities_does_not_stamp_tighter_row_bounds_as_problem_validity() {
+        use milp_core::domain;
+        use milp_core::problem::{builder, constraint, objective};
+
+        use crate::exact;
+
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let x = b.add_integer(0, 100).expect("x");
+        // Row 0 has upper bound 10 and no lower bound.
+        let r0 = b
+            .add_linear_domain(vec![(x, 1)], domain::Range::AtMost(10), tag(0))
+            .expect("r0");
+        // Row 1 has lower bound 2 and no upper bound.
+        let r1 = b
+            .add_linear_domain(vec![(x, 1)], domain::Range::AtLeast(2), tag(1))
+            .expect("r1");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        // Supply strictly tighter live row sides on both rows (including inventing missing sides).
+        let row_sides = vec![
+            exact::BoundSides::new(
+                domain::Bounds::new(3, 6).expect("r0 bounds"),
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            ),
+            exact::BoundSides::new(
+                domain::Bounds::new(5, 8).expect("r1 bounds"),
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            ),
+        ];
+        let bases = super::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        assert_eq!(bases.len(), 2);
+        let r0_base = bases.iter().find(|base| {
+            matches!(
+                base.rows.as_slice(),
+                [(milp_model::kernel::cut_proof::RowPremise::Problem { constraint, .. }, 1)]
+                    if *constraint == r0
+            )
+        });
+        let r0_base = r0_base.expect("r0 base");
+        assert_eq!(r0_base.derivation.upper(), 10);
+        let r1_base = bases.iter().find(|base| {
+            matches!(
+                base.rows.as_slice(),
+                [(milp_model::kernel::cut_proof::RowPremise::Problem { constraint, .. }, 1)]
+                    if *constraint == r1
+            )
+        });
+        let r1_base = r1_base.expect("r1 base");
+        assert_eq!(r1_base.derivation.upper(), -2);
     }
 }

@@ -4,7 +4,7 @@
 pub(crate) mod bitmap;
 pub(crate) mod scattered;
 
-use crate::index;
+use milp_core::index;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Lines<I, V = i64> {

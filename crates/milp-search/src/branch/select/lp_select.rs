@@ -171,6 +171,7 @@ impl super::ReliabilitySelector {
             let mut sb_frame = clock.push_frame_sub_ticks(hard_cap);
             for cand in ranked_unreliable {
                 if clock::CancelToken::any_cancelled(cancel) {
+                    self.probe_cache.evict_node(node_key);
                     return Err(branch::BranchError::Stopped {
                         reason: clock::StopReason::Cancelled,
                     });
@@ -223,7 +224,7 @@ impl super::ReliabilitySelector {
                     )
                 } else {
                     let hold = *active_hold.get_or_insert_with(|| lp.hold());
-                    let probe_out = probe::probe_candidate_with_learning(
+                    let probe_out = match probe::probe_candidate_with_learning(
                         lp,
                         trail,
                         probe::ProbeRequest {
@@ -239,7 +240,13 @@ impl super::ReliabilitySelector {
                         rt.learn_ctx.as_mut(),
                         Some((&self.table, &self.steering)),
                         sb_frame.clock_mut(),
-                    )?;
+                    ) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            self.probe_cache.evict_node(node_key);
+                            return Err(err);
+                        }
+                    };
                     probes_done = probes_done.saturating_add(1);
                     let cache_entry = strong_cache::CachedProbeEntry::from_outcome(
                         &probe_out,
@@ -247,12 +254,7 @@ impl super::ReliabilitySelector {
                         lp_stamp,
                     );
                     self.probe_cache.insert(node_key, cand.col, cache_entry);
-                    self.record_probe_observations(
-                        cand,
-                        lp_ctx.parent_obj,
-                        &probe_out,
-                        &input.policy.scoring,
-                    );
+                    self.record_probe_observations(cand, lp_ctx.parent_obj, &probe_out);
                     let down = strong_cache::CachedArmOutcome::from_probe_arm(&probe_out.down);
                     let up = strong_cache::CachedArmOutcome::from_probe_arm(&probe_out.up);
                     (
@@ -345,12 +347,16 @@ impl super::ReliabilitySelector {
                             reason: branch::PruneReason::Infeasible,
                         });
                     }
-                    if let Some(hold) = active_hold {
-                        lp.resume(&hold).map_err(branch::BranchError::Session)?;
+                    if let Some(hold) = active_hold
+                        && let Err(err) = lp.resume(&hold)
+                    {
+                        self.probe_cache.evict_node(node_key);
+                        return Err(branch::BranchError::Session(err));
                     }
-                    let _ = lp
-                        .tighten_column(cand.col, forced_side, forced_val)
-                        .map_err(branch::BranchError::Session)?;
+                    if let Err(err) = lp.tighten_column(cand.col, forced_side, forced_val) {
+                        self.probe_cache.evict_node(node_key);
+                        return Err(branch::BranchError::Session(err));
+                    }
                     extra_fixings.push(branch::DomainBoundChange::new(
                         cand.col,
                         forced_side,
@@ -422,8 +428,10 @@ impl super::ReliabilitySelector {
         if lp_ctx.lp_hold.is_none()
             && probes_done > 0
             && let Some(hold) = active_hold
+            && let Err(err) = lp.resume(&hold)
         {
-            lp.resume(&hold).map_err(branch::BranchError::Session)?;
+            self.probe_cache.evict_node(node_key);
+            return Err(branch::BranchError::Session(err));
         }
 
         let lock_table = rt

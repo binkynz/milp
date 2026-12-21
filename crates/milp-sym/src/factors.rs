@@ -37,10 +37,10 @@ pub struct LexFactor {
     pub generators: Vec<verify::Permutation>,
     /// Ordered column slots forming `Omega` (`0..k`) in canonical branching order.
     pub omega: Vec<u32>,
-    /// Rank lookup (`omega_pos_of[col]` or `u32::MAX` if not in `omega`).
-    pub omega_rank: Vec<u32>,
-    /// Sign `tau` (`1` prefers larger values first, `-1` prefers smaller values first).
-    pub tau_sign: i8,
+    /// Rank lookup (`Some(pos)` if in `omega`, `None` otherwise).
+    pub omega_rank: Vec<Option<u32>>,
+    /// Value preference direction inferred from global row/objective signs.
+    pub tau_sign: OrbitalDirection,
 }
 
 /// Dynamic orbital fixing CSR index allowing fast stabilizer orbit computation.
@@ -303,11 +303,6 @@ fn build_lex_factors(
         comp_map.entry(root).or_default().push(perm.clone());
     }
 
-    let tau_sign = match direction {
-        OrbitalDirection::Upper => 1_i8,
-        OrbitalDirection::Lower => -1_i8,
-    };
-
     let mut factors = Vec::with_capacity(comp_map.len());
     for (_, comp_gens) in comp_map {
         let mut support_cols: Vec<u32> = comp_gens
@@ -317,10 +312,10 @@ fn build_lex_factors(
         support_cols.sort_unstable();
         support_cols.dedup();
 
-        let mut omega_rank = vec![u32::MAX; num_cols];
+        let mut omega_rank = vec![None; num_cols];
         for (rank_pos, &col) in support_cols.iter().enumerate() {
             if let Some(slot) = omega_rank.get_mut(col as usize) {
-                *slot = u32::try_from(rank_pos).unwrap_or(u32::MAX);
+                *slot = u32::try_from(rank_pos).ok();
             }
         }
         clock.record(
@@ -332,7 +327,7 @@ fn build_lex_factors(
             generators: comp_gens,
             omega: support_cols,
             omega_rank,
-            tau_sign,
+            tau_sign: direction,
         });
     }
 

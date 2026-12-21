@@ -159,6 +159,7 @@ fn try_push_branch(
 
     state.rollback_trail(trail_mark);
     state.prop.rollback_to(prop_mark);
+    state.prop.record_pending_work(clock);
     state
         .tracker
         .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
@@ -172,9 +173,11 @@ fn rollback_frame(
     trail_mark: trail::TrailMark,
     undo_mark: (usize, usize, usize),
     prop_mark: propagation::Checkpoint,
+    clock: &mut clock::DetClock,
 ) {
     state.rollback_trail(trail_mark);
     state.prop.rollback_to(prop_mark);
+    state.prop.record_pending_work(clock);
     state
         .tracker
         .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
@@ -264,6 +267,7 @@ pub(super) fn dfs_clauses(
             }
             state.rollback_trail(leaf_tmark);
             state.prop.rollback_to(leaf_pmark);
+            state.prop.record_pending_work(clock);
             state
                 .tracker
                 .rollback_to_undo(leaf_umark, state.cur_trail.entries().len());
@@ -531,7 +535,13 @@ pub(super) fn dfs_clauses(
 
         let mut conflict_path: Vec<(usize, i64)> = stack.iter().map(|f| f.decision).collect();
         while let Some(frame) = stack.pop() {
-            rollback_frame(state, frame.trail_mark, frame.undo_mark, frame.prop_mark);
+            rollback_frame(
+                state,
+                frame.trail_mark,
+                frame.undo_mark,
+                frame.prop_mark,
+                clock,
+            );
             if !conflict_path.is_empty() {
                 let mut ng_frame =
                     clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));

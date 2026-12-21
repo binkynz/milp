@@ -6,10 +6,10 @@
 //!
 //! - Daniel E. Steffy, Kati Wolter (2013). Valid linear programming bounds for exact mixed-integer programming. INFORMS Journal on Computing 25(2):271-284.
 
+use milp_core::index::{self, Key as _};
 use milp_exact::{integer, value, vast, wide};
 
 use crate::bound::{effort, evaluation, kernel, listing, peeling};
-use crate::index::{self, Key as _};
 use crate::model::{self, column, row};
 use crate::{slot, state};
 

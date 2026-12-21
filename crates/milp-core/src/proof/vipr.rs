@@ -324,9 +324,21 @@ impl ProofDag {
     }
 
     /// Verifies every step in topological order against `problem`, checks that no undischarged
-    /// branching assumptions reach `claim.proof_step()`, and checks that the root step entails
-    /// `claim`.
+    /// branching or unbound cutoff assumptions reach `claim.proof_step()`, and checks that the
+    /// root step entails `claim`.
     pub fn verify(&self, problem: &problem::Problem, claim: &ProofClaim) -> Result<(), ViprError> {
+        self.verify_with_cutoff(problem, claim, None)
+    }
+
+    /// Verifies a proof DAG against `problem` and `claim`, optionally binding any
+    /// [`AssumptionKind::Cutoff`] assumptions to `(level, cutoff_value)` in original level space
+    /// (including level offset).
+    pub fn verify_with_cutoff(
+        &self,
+        problem: &problem::Problem,
+        claim: &ProofClaim,
+        cutoff: Option<(objective::LevelId, &number::Rational)>,
+    ) -> Result<(), ViprError> {
         let mut open_assumptions: Vec<BTreeSet<ProofStepId>> = Vec::with_capacity(self.steps.len());
 
         for (expected_slot, step) in self.steps.iter().enumerate() {
@@ -354,6 +366,25 @@ impl ProofDag {
                             level: *lvl_id,
                         });
                     }
+                    let Some((expected_lvl, expected_cutoff)) = cutoff else {
+                        return Err(ViprError::InvalidCutoff {
+                            step: step.id(),
+                            level: *lvl_id,
+                        });
+                    };
+                    if expected_lvl != *lvl_id {
+                        return Err(ViprError::InvalidCutoff {
+                            step: step.id(),
+                            level: *lvl_id,
+                        });
+                    }
+                    verify::verify_cutoff_assumption(
+                        problem,
+                        *lvl_id,
+                        step.constraint(),
+                        expected_cutoff,
+                        step.id(),
+                    )?;
                     let mut set = BTreeSet::new();
                     set.insert(step.id());
                     set
@@ -389,7 +420,21 @@ impl ProofDag {
                 return Err(ViprError::UnknownStep(open_id));
             };
             match open_step.kind() {
-                ProofStepKind::Assumption(AssumptionKind::Cutoff(_)) => {}
+                ProofStepKind::Assumption(AssumptionKind::Cutoff(lvl_id)) => {
+                    let Some((expected_lvl, expected_cutoff)) = cutoff else {
+                        return Err(ViprError::InvalidCutoff {
+                            step: open_id,
+                            level: *lvl_id,
+                        });
+                    };
+                    if expected_lvl != *lvl_id {
+                        return Err(ViprError::InvalidCutoff {
+                            step: open_id,
+                            level: *lvl_id,
+                        });
+                    }
+                    verify::check_claim_under_cutoff(claim, expected_lvl, expected_cutoff)?;
+                }
                 _ => {
                     return Err(ViprError::UndischargedAssumption {
                         root: root_id,
@@ -461,6 +506,14 @@ pub enum ViprError {
     /// Cutoff assumption level disagreed with claim validity reach.
     #[error("cutoff assumption at step {step:?} level {level:?} exceeds claim validity")]
     CutoffValidityMismatch {
+        /// Cutoff assumption step.
+        step: ProofStepId,
+        /// Referenced level identifier.
+        level: objective::LevelId,
+    },
+    /// Cutoff assumption was unbound, mismatched the level objective, or strengthened the claimed cutoff.
+    #[error("cutoff assumption at step {step:?} for level {level:?} is invalid or unbound")]
+    InvalidCutoff {
         /// Cutoff assumption step.
         step: ProofStepId,
         /// Referenced level identifier.

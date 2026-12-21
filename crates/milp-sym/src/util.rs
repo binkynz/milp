@@ -11,7 +11,7 @@ pub(super) fn lex_factor_covered(
     check_orbitopes: bool,
     static_lex_pairs: &[factors::BinaryLexPair],
 ) -> bool {
-    let in_omega = |slot: usize| lex.omega_rank.get(slot).copied().unwrap_or(u32::MAX) != u32::MAX;
+    let in_omega = |slot: usize| lex.omega_rank.get(slot).copied().flatten().is_some();
     if static_lex_pairs.iter().any(|p| in_omega(p.leader.slot())) {
         return true;
     }

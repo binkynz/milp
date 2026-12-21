@@ -7,7 +7,8 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - Robert E. Bixby (2002). Solving real-world linear programs: a decade and more of progress. Operations Research 50(1):3-15.
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::state::partition;
 use crate::{counter, policy, session};
 use crate::{slot, sparse};
@@ -442,18 +443,18 @@ impl Nonbasic {
 
     // What the slot of a held matrix entry holds: its variable, its value's bits and whether it
     // points back at the entry; None while the entry is absent.
-    fn content(&self, entry: usize) -> Option<(Option<slot::Var>, Option<u64>, bool)> {
+    fn content(&self, entry: usize) -> Option<SlotContent> {
         let slot = self.entries.get(entry)?.slot;
         if slot == Nonbasic::ABSENT {
             return None;
         }
         let slot = slot as usize;
 
-        Some((
-            self.pool.var.get(slot).copied(),
-            self.pool.value.get(slot).map(|value| value.to_bits()),
-            self.pool.holds.get(slot).map(|&held| held as usize) == Some(entry),
-        ))
+        Some(SlotContent {
+            var: self.pool.var.get(slot).copied(),
+            value_bits: self.pool.value.get(slot).map(|value| value.to_bits()),
+            points_back: self.pool.holds.get(slot).map(|&held| held as usize) == Some(entry),
+        })
     }
 
     fn span(column_start: &[u32], var: slot::Var) -> Option<(usize, usize)> {
@@ -462,6 +463,13 @@ impl Nonbasic {
 
         Some((begin, end))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotContent {
+    var: Option<slot::Var>,
+    value_bits: Option<u64>,
+    points_back: bool,
 }
 
 // The same rows hold the same entries with the same contents, whatever order the history left
@@ -509,7 +517,8 @@ impl Clone for Nonbasic {
 
 #[cfg(test)]
 mod tests {
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::state::{nonbasic, partition};
     use crate::{slot, sparse};
 

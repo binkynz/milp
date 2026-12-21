@@ -364,9 +364,10 @@ impl Standing {
 mod tests {
     use std::sync::Arc;
 
+    use milp_core::index::Key as _;
+
     use super as maintenance;
     use crate::basis::{inverse, recompute, recovery};
-    use crate::index::Key as _;
     use crate::model::{builder, column, fixture, row};
     use crate::sparse::scattered;
     use crate::state::partition;
@@ -505,6 +506,37 @@ mod tests {
             refined < -5.0e-16,
             "power-of-2 scaled refine_primals must recover sub-1e-14 residual onto near-zero basic var, got {refined:.3e}"
         );
+    }
+
+    #[test]
+    fn refine_primals_stops_when_any_residual_is_nan() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        let x1 = b.column(column::Bounds::new(0, 10).unwrap()).unwrap();
+        let r0 = b
+            .row(fixture::terms([(x0, 1)]), row::Range::AtLeast(0))
+            .unwrap();
+        let r1 = b
+            .row(fixture::terms([(x1, 1)]), row::Range::AtLeast(0))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, 1), (x1, 1)])).unwrap();
+        let model = b.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut state = state::State::slack(&model, &scaling);
+        let mut inverse = inverse::Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inverse.refactor(&mut state, &scaling, None).unwrap();
+
+        let s0 = scaling.logical_of(r0.into()).unwrap();
+        let s1 = scaling.logical_of(r1.into()).unwrap();
+        state.primal_mut().set(s0, 1.0).unwrap();
+        state.primal_mut().set(s1, f64::NAN).unwrap();
+
+        let mut recompute = recompute::Recompute::new(model.rows());
+        recompute
+            .refine_primals(&mut inverse, &scaling, &mut state)
+            .unwrap();
+        assert_eq!(state.primal().value(s0).unwrap(), 1.0);
+        assert!(state.primal().value(s1).unwrap().is_nan());
     }
 
     #[test]

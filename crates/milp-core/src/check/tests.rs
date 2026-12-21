@@ -482,3 +482,148 @@ fn check_problem_original_unscales_reordered_multi_objective_levels() {
         vec![number::Rational::from(102), number::Rational::from(15)]
     );
 }
+
+#[test]
+fn builder_rescale_indexes_by_objective_id_and_rejects_conflicts() {
+    // Unused ObjectiveId(0), Maximize level referencing ObjectiveId(1).
+    let mut b = builder::Builder::new();
+    let x = b.add_integer(0, 10).unwrap();
+    let _unused = b.objective(vec![(x, 1)]).unwrap();
+    b.add_level(
+        objective::Sense::Maximize,
+        vec![(x, 1)],
+        10,
+        objective::HoldRule::Exact,
+    )
+    .unwrap();
+    let prob = b.build().unwrap();
+    let vals = check::check_problem_original(
+        &prob,
+        &[number::Rational::from(3)],
+        check::CheckMode::Integral,
+    )
+    .unwrap();
+    assert_eq!(vals, vec![number::Rational::from(13)]);
+
+    // Two levels referencing the same ObjectiveId with conflicting sense/offset are rejected.
+    let mut conflict = builder::Builder::new();
+    let y = conflict.add_integer(0, 10).unwrap();
+    let o0 = conflict.objective(vec![(y, 1)]).unwrap();
+    conflict
+        .level(objective::Level::new(
+            o0,
+            0,
+            None,
+            objective::HoldRule::Exact,
+            None,
+            objective::Position::Earlier,
+        ))
+        .unwrap();
+    conflict
+        .level(objective::Level::new(
+            o0,
+            5,
+            None,
+            objective::HoldRule::Exact,
+            None,
+            objective::Position::Last,
+        ))
+        .unwrap();
+    // Force needs_rescale = true via a fractional continuous column bound.
+    let _c = conflict
+        .add_var(
+            scalar::Bounds::between(
+                number::Rational::new(1, 2).unwrap(),
+                number::Rational::from(2),
+            )
+            .unwrap(),
+            column::Integrality::Continuous,
+        )
+        .unwrap();
+    assert!(matches!(
+        conflict.build(),
+        Err(builder::Error::InvalidLevel { .. })
+    ));
+}
+
+#[test]
+fn check_problem_original_does_not_double_count_raw_level_offset_when_rescaled() {
+    let mut b = builder::Builder::new();
+    let x = b.add_integer(0, 10).unwrap();
+    // Fractional continuous bound forces needs_rescale = true.
+    let _c = b
+        .add_var(
+            scalar::Bounds::between(
+                number::Rational::new(1, 2).unwrap(),
+                number::Rational::from(2),
+            )
+            .unwrap(),
+            column::Integrality::Continuous,
+        )
+        .unwrap();
+    let o0 = b.objective(vec![(x, 3)]).unwrap();
+    b.level(objective::Level::new(
+        o0,
+        7,
+        Some(1),
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Last,
+    ))
+    .unwrap();
+    let prob = b.build().unwrap();
+    assert!(prob.rescale().is_some());
+    assert_eq!(
+        prob.objectives()
+            .level(objective::LevelId::new(0))
+            .unwrap()
+            .offset(),
+        0
+    );
+
+    // At x = 2, c = 1: original objective = 3 * 2 + 7 = 13 (must not be 3 * 2 + 14 = 20).
+    let vals = check::check_problem_original(
+        &prob,
+        &[number::Rational::from(2), number::Rational::from(1)],
+        check::CheckMode::Integral,
+    )
+    .unwrap();
+    assert_eq!(vals, vec![number::Rational::from(13)]);
+}
+
+#[test]
+fn builder_raw_level_with_offset_matches_equivalent_scalar_level_on_same_objective() {
+    let mut b = builder::Builder::new();
+    let x = b.add_integer(0, 10).unwrap();
+    let o0 = b.objective(vec![(x, 2)]).unwrap();
+    b.level(objective::Level::new(
+        o0,
+        5,
+        Some(1),
+        objective::HoldRule::Exact,
+        None,
+        objective::Position::Earlier,
+    ))
+    .unwrap();
+    // Force needs_rescale = true via a Maximize scalar level.
+    b.add_level(
+        objective::Sense::Maximize,
+        vec![(x, 1)],
+        10,
+        objective::HoldRule::Exact,
+    )
+    .unwrap();
+    let prob = b.build().unwrap();
+    assert!(prob.rescale().is_some());
+    // At x = 4: level 0 (Raw, offset 5) = 2 * 4 + 5 = 13; level 1 (Max, offset 10) = 14.
+    let vals = check::check_problem_original(
+        &prob,
+        &[number::Rational::from(4)],
+        check::CheckMode::Integral,
+    )
+    .unwrap();
+    assert_eq!(
+        vals,
+        vec![number::Rational::from(13), number::Rational::from(14)]
+    );
+}

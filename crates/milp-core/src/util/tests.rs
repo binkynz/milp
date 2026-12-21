@@ -231,6 +231,20 @@ fn f64_clamped_conversions_saturate_and_guard_nan() {
     assert_eq!(util::f64_to_u64_clamped((1_u128 << 64) as f64), u64::MAX);
     assert_eq!(util::f64_to_u64_clamped(f64::INFINITY), u64::MAX);
 
+    let u128_upper = ((1_u128 << 127) as f64) * 2.0;
+    let u128_below_upper = f64::from_bits(u128_upper.to_bits() - 1);
+    assert_eq!(util::f64_to_u128_clamped(f64::NAN), 0);
+    assert_eq!(util::f64_to_u128_clamped(f64::NEG_INFINITY), 0);
+    assert_eq!(util::f64_to_u128_clamped(-1.0), 0);
+    assert_eq!(util::f64_to_u128_clamped(0.0), 0);
+    assert_eq!(util::f64_to_u128_clamped(42.9), 42);
+    assert_eq!(
+        util::f64_to_u128_clamped(u128_below_upper),
+        ((1_u128 << 53) - 1) << 75
+    );
+    assert_eq!(util::f64_to_u128_clamped(u128_upper), u128::MAX);
+    assert_eq!(util::f64_to_u128_clamped(f64::INFINITY), u128::MAX);
+
     assert_eq!(util::f64_to_i64_clamped(f64::NAN), 0);
     assert_eq!(util::f64_to_i64_clamped(f64::NEG_INFINITY), i64::MIN);
     assert_eq!(util::f64_to_i64_clamped(i64::MIN as f64), i64::MIN);

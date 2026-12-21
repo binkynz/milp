@@ -3,15 +3,15 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, proof, space};
 use milp_exact::{number, value};
 use milp_heur::{self as heur, adapter, scheduler, suite};
 use milp_model::kernel::{dive, metrics, regime};
-use milp_model::lp_bridge::session;
+use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
 
 use crate::branch::state;
-use crate::{self as search, commit, node_tasks};
+use crate::{self as search, commit, node_tasks, pure_lp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pass2ResumeOutcome {
@@ -539,4 +539,41 @@ pub(super) fn add_metrics_delta(dst: &mut metrics::MetricsDelta, src: &metrics::
     dst.clauses_learned = dst.clauses_learned.saturating_add(src.clauses_learned);
     dst.tightenings = dst.tightenings.saturating_add(src.tightenings);
     dst.restarts = dst.restarts.saturating_add(src.restarts);
+}
+
+pub(super) fn detect_ray_budgeted(
+    ctx: &state::LevelContext,
+    held_levels: proof::HeldLevels<'_>,
+    lowered: &Arc<direct::LoweredModel>,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    acct: (
+        &mut clock::GlobalClock,
+        &mut clock::DetClock,
+        &mut metrics::MetricsDelta,
+    ),
+) -> Result<Option<proof::Ray>, search::SearchError> {
+    let (global_clock, det_clock, delta) = acct;
+    let ray_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+    if ray_rem == Some(0) {
+        return Ok(None);
+    }
+    let res = search::with_optional_stop_frame(det_clock, ray_rem, |active_clk| {
+        pure_lp::ray::detect_unbounded_ray_with_held_levels(
+            &ctx.problems.problem,
+            ctx.objective.active_level,
+            held_levels,
+            lowered,
+            mip_policy,
+            cancel,
+            active_clk,
+        )
+    });
+    let ray_clk = det_clock.take_delta();
+    let ray_sub = ray_clk.sub_ticks();
+    if ray_sub > 0 {
+        delta.add_phase_sub_ticks(metrics::Phase::RootLp, ray_sub);
+        global_clock.merge_deltas([ray_clk]);
+    }
+    res
 }

@@ -60,6 +60,7 @@ pub struct ExportedProof {
 
 impl ExportedProof {
     /// Returns a streaming [`super::Writer`] borrowing this exported certificate.
+    #[must_use]
     pub fn writer(&self) -> super::Writer<'_> {
         super::Writer::new(
             &self.problem,
@@ -77,18 +78,22 @@ impl ExportedProof {
     }
 
     /// VIPR problem header and axiom constraints.
+    #[must_use]
     pub fn problem(&self) -> &super::Problem {
         &self.problem
     }
     /// Derived VIPR lines (`DER`).
+    #[must_use]
     pub fn derived(&self) -> &super::Lines {
         &self.derived
     }
     /// Claimed proof statement (`RTP`).
+    #[must_use]
     pub fn claim(&self) -> &super::Claim {
         &self.claim
     }
     /// Optional primal witness coordinates (`SOL 1`).
+    #[must_use]
     pub fn solution(&self) -> Option<&[(usize, num_rational::BigRational)]> {
         self.solution.as_deref()
     }
@@ -107,6 +112,7 @@ pub fn export_proof(
     witness: Option<&space::Point>,
     column_names: Option<&[String]>,
 ) -> Result<ExportedProof, ProofExportError> {
+    let reachable = reachable_steps(dag, claim.proof_step())?;
     dag.verify(problem, claim)?;
     let col_count = problem.columns().len();
     if let Some(names) = column_names
@@ -149,7 +155,6 @@ pub fn export_proof(
         (_, None) => None,
     };
 
-    let reachable = reachable_steps(dag, claim.proof_step())?;
     let (obj_terms, vipr_claim) = claim_objective_and_rtp(problem, claim)?;
     let (names, integer) = column_metadata(problem, column_names);
     let axioms = collect_axioms(dag, &reachable)?;
@@ -412,9 +417,10 @@ fn build_derived_lines(
             core_vipr::ProofStepKind::Assumption(core_vipr::AssumptionKind::Cutoff(_)) => {
                 return Err(ProofExportError::OpenCutoffAssumption { step: step.id() });
             }
-            core_vipr::ProofStepKind::Derived(deriv) => {
-                ('d', build_derivation_reason(deriv, &step_line)?)
-            }
+            core_vipr::ProofStepKind::Derived(deriv) => (
+                'd',
+                build_derivation_reason(deriv, step.constraint().sense(), &step_line)?,
+            ),
             core_vipr::ProofStepKind::Unsplit(unsplit) => {
                 let lookup = |id| {
                     step_line
@@ -457,6 +463,7 @@ fn build_derived_lines(
 
 fn build_derivation_reason(
     deriv: &core_vipr::Derivation,
+    sense: core_vipr::ProofSense,
     step_line: &BTreeMap<core_vipr::ProofStepId, u64>,
 ) -> Result<super::Reason, ProofExportError> {
     let mut merged: BTreeMap<u64, num_rational::BigRational> = BTreeMap::new();
@@ -471,7 +478,7 @@ fn build_derivation_reason(
     let listed: Vec<(u64, num_rational::BigRational)> =
         merged.into_iter().filter(|(_, c)| !c.is_zero()).collect();
 
-    Ok(if deriv.round() {
+    Ok(if deriv.round() && sense != core_vipr::ProofSense::Equal {
         super::Reason::Rnd(listed)
     } else {
         super::Reason::Lin(listed)

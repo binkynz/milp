@@ -315,7 +315,7 @@ impl Presolve {
             }
 
             // Post-round cleanup to fold any newly fixed values/rows cleanly.
-            if let Some(RuleStatus::Infeasible(c)) = registry.run_step(
+            if let Some(status) = registry.run_step(
                 ablation::PresolveRuleId::Clean,
                 &mut ws,
                 &mut ctx,
@@ -323,11 +323,20 @@ impl Presolve {
                 round_budget_sub_ticks,
                 frame.clock_mut(),
             )? {
-                return Ok(infeasible_outcome(
-                    &ws,
-                    c,
-                    frame.clock_mut().spent_sub_ticks(),
-                ));
+                match status {
+                    RuleStatus::Completed { .. } => {}
+                    RuleStatus::Stopped => {
+                        stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                        break;
+                    }
+                    RuleStatus::Infeasible(c) => {
+                        return Ok(infeasible_outcome(
+                            &ws,
+                            c,
+                            frame.clock_mut().spent_sub_ticks(),
+                        ));
+                    }
+                }
             }
 
             ws.log.counts.rounds = ws.log.counts.rounds.saturating_add(1);

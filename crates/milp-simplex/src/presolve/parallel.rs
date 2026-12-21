@@ -375,11 +375,15 @@ impl working::Working {
                 let mut new_keeper_gcd = keeper_gcd;
                 let mut scaled_keeper_entries = Vec::new();
                 let (l1_p, u1_p, l2_p, u2_p) = if m_1 == 1 {
-                    let Some(l2) = scale_row_bound(other_row.lower, 1, m_2) else {
-                        continue;
+                    let l2 = match scale_row_bound(other_row.lower, 1, m_2) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
                     };
-                    let Some(u2) = scale_row_bound(other_row.upper, 1, m_2) else {
-                        continue;
+                    let u2 = match scale_row_bound(other_row.upper, 1, m_2) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
                     };
                     (keeper.lower, keeper.upper, l2, u2)
                 } else if other_row
@@ -388,9 +392,21 @@ impl working::Working {
                     && other_row
                         .upper
                         .is_none_or(|v| i128::from(v) % i128::from(m_1) == 0)
-                    && let Some(l2) = scale_row_bound(other_row.lower, m_1, m_2)
-                    && let Some(u2) = scale_row_bound(other_row.upper, m_1, m_2)
+                    && let working::BoundUpdate::Unbounded | working::BoundUpdate::Finite(_) =
+                        scale_row_bound(other_row.lower, m_1, m_2)
+                    && let working::BoundUpdate::Unbounded | working::BoundUpdate::Finite(_) =
+                        scale_row_bound(other_row.upper, m_1, m_2)
                 {
+                    let l2 = match scale_row_bound(other_row.lower, m_1, m_2) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
+                    };
+                    let u2 = match scale_row_bound(other_row.upper, m_1, m_2) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
+                    };
                     (keeper.lower, keeper.upper, l2, u2)
                 } else {
                     let Some(next_gcd) = keeper_gcd.checked_mul(m_1) else {
@@ -419,17 +435,25 @@ impl working::Working {
                     if !entries_ok {
                         continue;
                     }
-                    let Some(l1) = scale_row_bound(keeper.lower, 1, m_1) else {
-                        continue;
+                    let l1 = match scale_row_bound(keeper.lower, 1, m_1) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
                     };
-                    let Some(u1) = scale_row_bound(keeper.upper, 1, m_1) else {
-                        continue;
+                    let u1 = match scale_row_bound(keeper.upper, 1, m_1) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
                     };
-                    let Some(l2) = scale_row_bound(other_row.lower, 1, m_2) else {
-                        continue;
+                    let l2 = match scale_row_bound(other_row.lower, 1, m_2) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
                     };
-                    let Some(u2) = scale_row_bound(other_row.upper, 1, m_2) else {
-                        continue;
+                    let u2 = match scale_row_bound(other_row.upper, 1, m_2) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
                     };
                     new_keeper_gcd = next_gcd;
                     (l1, u1, l2, u2)
@@ -439,11 +463,15 @@ impl working::Working {
                 let (l2_f, u2_f) = if same_sign {
                     (l2_p, u2_p)
                 } else {
-                    let Some(nl) = negate_row_bound(u2_p) else {
-                        continue;
+                    let nl = match negate_row_bound(u2_p) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
                     };
-                    let Some(nu) = negate_row_bound(l2_p) else {
-                        continue;
+                    let nu = match negate_row_bound(l2_p) {
+                        working::BoundUpdate::Unbounded => None,
+                        working::BoundUpdate::Finite(v) => Some(v),
+                        working::BoundUpdate::Rejected => continue,
                     };
                     (nl, nu)
                 };
@@ -497,33 +525,43 @@ impl working::Working {
     }
 }
 
-fn scale_row_bound(side: Option<i64>, div: u64, mul: u64) -> Option<Option<i64>> {
+fn scale_row_bound(side: Option<i64>, div: u64, mul: u64) -> working::BoundUpdate<i64> {
     match side {
-        None => Some(None),
+        None => working::BoundUpdate::Unbounded,
         Some(v) => {
             let v_i128 = i128::from(v);
             let div_i128 = i128::from(div);
             if div_i128 == 0 || v_i128 % div_i128 != 0 {
-                return None;
+                return working::BoundUpdate::Rejected;
             }
-            let scaled = (v_i128 / div_i128).checked_mul(i128::from(mul))?;
+            let Some(scaled) = (v_i128 / div_i128).checked_mul(i128::from(mul)) else {
+                return working::BoundUpdate::Rejected;
+            };
             if !column::Bounds::admits(scaled) {
-                return None;
+                return working::BoundUpdate::Rejected;
             }
-            Some(Some(i64::try_from(scaled).ok()?))
+            match i64::try_from(scaled) {
+                Ok(v) => working::BoundUpdate::Finite(v),
+                Err(_) => working::BoundUpdate::Rejected,
+            }
         }
     }
 }
 
-fn negate_row_bound(side: Option<i64>) -> Option<Option<i64>> {
+fn negate_row_bound(side: Option<i64>) -> working::BoundUpdate<i64> {
     match side {
-        None => Some(None),
+        None => working::BoundUpdate::Unbounded,
         Some(v) => {
-            let neg = i128::from(v).checked_neg()?;
+            let Some(neg) = i128::from(v).checked_neg() else {
+                return working::BoundUpdate::Rejected;
+            };
             if !column::Bounds::admits(neg) {
-                return None;
+                return working::BoundUpdate::Rejected;
             }
-            Some(Some(i64::try_from(neg).ok()?))
+            match i64::try_from(neg) {
+                Ok(v) => working::BoundUpdate::Finite(v),
+                Err(_) => working::BoundUpdate::Rejected,
+            }
         }
     }
 }

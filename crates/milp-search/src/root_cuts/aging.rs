@@ -52,13 +52,12 @@ pub(super) fn compute_regime_round_cap(
 /// The measured root LP cost; the clock's LP families also hold heuristic re-solves, so they
 /// only stand in when the root LP was not measured.
 pub(super) fn measured_root_lp_sub_ticks(
-    root_lp_sub_ticks: u64,
+    root_lp_sub_ticks: Option<u64>,
     det_clock: &clock::DetClock,
 ) -> u64 {
-    match root_lp_sub_ticks {
-        0 => lp_sub_ticks_from_clock(det_clock),
-        measured => measured,
-    }
+    root_lp_sub_ticks
+        .filter(|&measured| measured > 0)
+        .unwrap_or_else(|| lp_sub_ticks_from_clock(det_clock))
 }
 
 pub(super) fn lp_sub_ticks_from_clock(det_clock: &clock::DetClock) -> u64 {
@@ -97,7 +96,6 @@ pub(super) fn update_cut_slack_streaks(
     let mut scan_ops = applied_order.len().saturating_add(dyn_statuses.len());
     for &(_, dyn_id, rref) in applied_order {
         let Some(entry) = cut_pool.entry(rref) else {
-            slack_streaks.insert(rref, u32::MAX);
             continue;
         };
         scan_ops = scan_ops.saturating_add(entry.cut().terms().len());
@@ -263,32 +261,6 @@ pub(super) fn resync_applied_order_after_compaction(
     applied_order: &mut Vec<(usize, basis::DynamicRowId, row_origin::RowRef)>,
     det_clock: &mut clock::DetClock,
 ) {
-    let live_ids: Vec<basis::DynamicRowId> = lp
-        .dynamic_row_statuses()
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    if live_ids.len() == applied_order.len() {
-        det_clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(applied_order.len()).unwrap_or(u64::MAX),
-        );
-        applied_dyn_rows.clear();
-        for (idx, ((mark, dyn_id, rref), new_id)) in
-            applied_order.iter_mut().zip(live_ids).enumerate()
-        {
-            *mark = idx;
-            *dyn_id = new_id;
-            applied_dyn_rows.insert(new_id, *rref);
-        }
-        return;
-    }
-
-    let live_pos: BTreeMap<basis::DynamicRowId, usize> = live_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
     let active_rows = lp.active_dynamic_cut_rows();
     det_clock.record(
         clock::CounterFamily::Scan,
@@ -305,28 +277,29 @@ pub(super) fn resync_applied_order_after_compaction(
     }
     let mut used_active = vec![false; active_rows.len()];
     let mut retained = Vec::with_capacity(applied_order.len().min(active_rows.len()));
-    let mut unmatched = Vec::new();
 
     for &(_, dyn_id, rref) in applied_order.iter() {
-        if let Some(&pos) = live_pos.get(&dyn_id) {
-            if let Some(slot) = used_active.get_mut(pos) {
-                *slot = true;
-            }
-            retained.push((pos, dyn_id, rref));
-        } else {
-            unmatched.push(rref);
-        }
-    }
-
-    for rref in unmatched {
         let Some(entry) = cut_pool.entry(rref) else {
             continue;
         };
         let target_bounds = domain::Range::AtMost(entry.cut().upper()).bounds();
-        if let Some(positions) = active_by_terms.get(&(target_bounds, entry.cut().terms()))
-            && let Some(&pos) = positions
-                .iter()
-                .find(|&&idx| !used_active.get(idx).copied().unwrap_or(true))
+        let Some(positions) = active_by_terms.get(&(target_bounds, entry.cut().terms())) else {
+            continue;
+        };
+        let chosen = positions
+            .iter()
+            .copied()
+            .find(|&idx| {
+                !used_active.get(idx).copied().unwrap_or(true)
+                    && active_rows.get(idx).is_some_and(|r| r.row_id == dyn_id)
+            })
+            .or_else(|| {
+                positions
+                    .iter()
+                    .copied()
+                    .find(|&idx| !used_active.get(idx).copied().unwrap_or(true))
+            });
+        if let Some(pos) = chosen
             && let Some(row) = active_rows.get(pos)
         {
             if let Some(slot) = used_active.get_mut(pos) {

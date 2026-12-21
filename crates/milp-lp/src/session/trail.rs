@@ -11,18 +11,22 @@ use crate::scale;
 
 #[derive(Clone)]
 pub(super) struct TrailEntry {
-    scale_gen: u64,
+    stamp: u64,
     var_idx: usize,
     prev_scaled_bounds: (Option<i64>, Option<i64>),
     prev_col_scale: number::Rational,
     prev_rescaled: Option<RescaledSnapshot>,
 }
 
+impl TrailEntry {
+    pub(super) const fn stamp(&self) -> u64 {
+        self.stamp
+    }
+}
+
 #[derive(Clone)]
 struct RescaledSnapshot {
     full_bounds: Vec<(Option<i64>, Option<i64>)>,
-    rows: Vec<crate::MirrorRow>,
-    obj: crate::MirrorObjective,
     col_scales: Vec<number::Rational>,
 }
 
@@ -31,7 +35,16 @@ pub(super) struct TrailState<'a> {
     pub(super) session: &'a mut simplex_session::Session,
     pub(super) policy: simplex_policy::SimplexPolicy,
     pub(super) trail: &'a mut Vec<TrailEntry>,
+    pub(super) next_trail_stamp: &'a mut u64,
     pub(super) pivots_offset: &'a mut u64,
+}
+
+fn alloc_stamp(next_trail_stamp: &mut u64) -> Result<u64, crate::LpError> {
+    let stamp = *next_trail_stamp;
+    *next_trail_stamp = next_trail_stamp
+        .checked_add(1)
+        .ok_or(crate::LpError::Overflow)?;
+    Ok(stamp)
 }
 
 pub(super) fn tighten_bound(
@@ -45,6 +58,7 @@ pub(super) fn tighten_bound(
         session,
         policy,
         trail,
+        next_trail_stamp,
         pivots_offset,
     } = state;
     let idx = var.index();
@@ -80,8 +94,9 @@ pub(super) fn tighten_bound(
 
         return match res {
             simplex_bound::Tightened::Applied => {
+                let stamp = alloc_stamp(next_trail_stamp)?;
                 trail.push(TrailEntry {
-                    scale_gen: model.scale_gen(),
+                    stamp,
                     var_idx: idx,
                     prev_scaled_bounds: cur_pair,
                     prev_col_scale: col_scale,
@@ -99,7 +114,10 @@ pub(super) fn tighten_bound(
         };
     }
 
-    let (cur_lo, cur_hi) = model
+    let crate::scale::EndpointPair {
+        lower: cur_lo,
+        upper: cur_hi,
+    } = model
         .unscaled_bounds(var)
         .ok_or(crate::LpError::UnknownVar(var))?;
     match side {
@@ -177,19 +195,18 @@ pub(super) fn tighten_bound(
     let next_rows = scale::rescale_rows_for_col(model.rows(), idx, &mult_rat)?;
     let next_obj = scale::rescale_objective_for_col(model.objective(), idx, &mult_rat)?;
     // Fresh model lineage after column rescaling starts from the rebuilt session's initial basis.
+    let stamp = alloc_stamp(next_trail_stamp)?;
     let (rebuilt, col_ids, row_ids) =
         model::rebuild_simplex_session(&next_bounds, &next_rows, &next_obj, policy)?;
 
     let prev = model.swap_rescaled(next_bounds, next_rows, next_obj, next_scales);
     trail.push(TrailEntry {
-        scale_gen: model.scale_gen(),
+        stamp,
         var_idx: idx,
         prev_scaled_bounds: cur_pair,
         prev_col_scale: col_scale,
         prev_rescaled: Some(RescaledSnapshot {
             full_bounds: prev.full_bounds,
-            rows: prev.rows,
-            obj: prev.obj,
             col_scales: prev.col_scales,
         }),
     });
@@ -213,6 +230,14 @@ pub(super) fn restore(
     if mark.solver_id() != solver_id || mark.top_len() > trail.len() {
         return Err(crate::LpError::StaleMark);
     }
+    let stamp_ok = match (mark.top_len().checked_sub(1), mark.top_stamp()) {
+        (None, None) => true,
+        (Some(idx), Some(stamp)) => trail.get(idx).is_some_and(|e| e.stamp == stamp),
+        _ => false,
+    };
+    if !stamp_ok {
+        return Err(crate::LpError::StaleMark);
+    }
     let target_len = mark.top_len();
     let same_scale = mark.scale_gen() == model.scale_gen()
         && trail
@@ -231,31 +256,53 @@ pub(super) fn restore(
         return Ok(());
     }
 
-    while trail.len() > target_len {
-        let Some(entry) = trail.pop() else {
-            break;
-        };
-        if let Some(rs) = entry.prev_rescaled {
-            model.restore_rescaled(
-                rs.full_bounds,
-                rs.rows,
-                rs.obj,
-                rs.col_scales,
-                entry.scale_gen,
-            );
-        } else {
-            model.set_prime_bounds(entry.var_idx, entry.prev_scaled_bounds);
-            model.set_col_scale(entry.var_idx, entry.prev_col_scale);
+    let cur_scales = model.col_scales();
+    let mut next_bounds = model.prime_bounds().to_vec();
+    let mut next_scales = cur_scales.to_vec();
+    if let Some(entries) = trail.get(target_len..) {
+        for entry in entries.iter().rev() {
+            if let Some(rs) = &entry.prev_rescaled {
+                next_bounds.clone_from(&rs.full_bounds);
+                next_scales.clone_from(&rs.col_scales);
+            } else {
+                if let Some(slot) = next_bounds.get_mut(entry.var_idx) {
+                    *slot = entry.prev_scaled_bounds;
+                }
+                if let Some(cs) = next_scales.get_mut(entry.var_idx) {
+                    cs.clone_from(&entry.prev_col_scale);
+                }
+            }
         }
     }
 
+    // Preserve non-trailed global mutations (appended rows and replaced objectives) by rescaling
+    // the current model rows and objective back into the restored column-scale coordinates.
+    let mut next_rows = model.rows().to_vec();
+    let mut next_obj = model.objective().clone();
+    for (col_idx, (cur_s, tgt_s)) in cur_scales.iter().zip(next_scales.iter()).enumerate() {
+        if cur_s != tgt_s {
+            let ratio = tgt_s.checked_div(cur_s).ok_or(crate::LpError::Overflow)?;
+            next_rows = scale::rescale_rows_for_col(&next_rows, col_idx, &ratio)?;
+            next_obj = scale::rescale_objective_for_col(&next_obj, col_idx, &ratio)?;
+        }
+    }
+
+    // Keep scale_gen strictly monotonic across rebuilds so marks from earlier lineages never alias.
+    let next_scale_gen = model
+        .scale_gen()
+        .checked_add(1)
+        .ok_or(crate::LpError::Overflow)?;
     // Fresh model lineage after column rescaling starts from the rebuilt session's initial basis.
-    let (rebuilt, col_ids, row_ids) = model::rebuild_simplex_session(
-        model.prime_bounds(),
-        model.rows(),
-        model.objective(),
-        policy,
-    )?;
+    let (rebuilt, col_ids, row_ids) =
+        model::rebuild_simplex_session(&next_bounds, &next_rows, &next_obj, policy)?;
+    trail.truncate(target_len);
+    model.restore_rescaled(
+        next_bounds,
+        next_rows,
+        next_obj,
+        next_scales,
+        next_scale_gen,
+    );
     *pivots_offset = pivots_offset.saturating_add(session.counters().pivots);
     *session = rebuilt;
     model.set_ids(col_ids, row_ids);

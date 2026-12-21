@@ -44,7 +44,7 @@ fn det_clock_chunked_quantized_cap_matches_unchunked_solve() {
         .solve_with_clock(whole_req, None, &mut whole_clock)
         .unwrap()
     {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("expected Optimal, got {other:?}"),
     };
 
@@ -64,7 +64,7 @@ fn det_clock_chunked_quantized_cap_matches_unchunked_solve() {
                 for &c in &cols {
                     assert!(view.value(c).is_some());
                 }
-                final_obj = Some(view.objective());
+                final_obj = Some(view.objective().unwrap());
                 break;
             }
             solve::Outcome::Unsolved(unsolved) => {
@@ -209,7 +209,7 @@ fn cold_dual_start_with_tight_frame_exits_promptly_with_budget_and_recovers() {
             .solve_with_clock(full_req, None, &mut ref_clk)
             .unwrap()
         {
-            solve::Outcome::Optimal(view) => view.objective(),
+            solve::Outcome::Optimal(view) => view.objective().unwrap(),
             other => panic!("n={n}: expected reference Optimal, got {other:?}"),
         };
 
@@ -239,13 +239,95 @@ fn cold_dual_start_with_tight_frame_exits_promptly_with_budget_and_recovers() {
                         assert!(view.value(c).is_some());
                     }
                     assert!(
-                        (view.objective() - ref_obj).abs() <= 1e-9,
+                        (view.objective().unwrap() - ref_obj).abs() <= 1e-9,
                         "n={n} cap={cap_sub}: obj {} vs ref {ref_obj}",
-                        view.objective()
+                        view.objective().unwrap()
                     );
                 }
                 other => panic!("n={n} cap={cap_sub}: expected Optimal on recovery, got {other:?}"),
             }
         }
     }
+}
+
+#[test]
+fn undo_invalid_mark_preserves_optimal_and_stopped_session_state() {
+    let (model, cols) = scaled_knapsack_lp(12);
+    let x = *cols.first().unwrap();
+    let other_sess = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+    let foreign_mark = other_sess.mark();
+    let full_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)));
+
+    // 1. Optimal session: foreign and stale marks must fail without losing optimum/tableau/proof.
+    let mut opt_sess = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+    let root = opt_sess.mark();
+    // Create a non-root stale mark by actually tightening x's [0, 1] box to [1, 1] and unwinding it.
+    let _ = opt_sess.tighten(x, bound::Side::Lower, 1).unwrap();
+    let stale_mark = opt_sess.mark();
+    assert_ne!(stale_mark, root);
+    opt_sess.undo(root).unwrap();
+
+    let pd = match opt_sess.solve(full_req).unwrap() {
+        solve::Outcome::Optimal(view) => view.primal_dual().unwrap(),
+        other => panic!("expected Optimal, got {other:?}"),
+    };
+    assert!(opt_sess.tableau().is_some());
+    assert!(opt_sess.iterate().is_some());
+
+    assert!(matches!(
+        opt_sess.undo(foreign_mark),
+        Err(session::trail::Error::Foreign { .. })
+    ));
+    assert!(opt_sess.tableau().is_some());
+    assert!(opt_sess.iterate().is_some());
+    if let Some(ref cert) = pd {
+        assert!(opt_sess.verify_primal_dual(cert).unwrap());
+    }
+
+    assert!(matches!(
+        opt_sess.undo(stale_mark),
+        Err(session::trail::Error::Stale { .. })
+    ));
+    assert!(opt_sess.tableau().is_some());
+    assert!(opt_sess.iterate().is_some());
+    if let Some(ref cert) = pd {
+        assert!(opt_sess.verify_primal_dual(cert).unwrap());
+    }
+
+    // 2. Budget-stopped session: foreign and stale marks must fail without losing iterate/continuation.
+    let mut ref_sess = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+    let mut ref_clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let _ = ref_sess
+        .solve_with_clock(full_req, None, &mut ref_clk)
+        .unwrap();
+    let ref_pivots = ref_sess.counters().pivots;
+
+    let mut stopped = session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+    let stopped_root = stopped.mark();
+    let _ = stopped.tighten(x, bound::Side::Lower, 1).unwrap();
+    let stopped_stale_mark = stopped.mark();
+    assert_ne!(stopped_stale_mark, stopped_root);
+    stopped.undo(stopped_root).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let tight_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1)));
+    match stopped.solve_with_clock(tight_req, None, &mut clk).unwrap() {
+        solve::Outcome::Unsolved(unsolved) => assert_eq!(unsolved.cause, solve::Cause::Budget),
+        other => panic!("expected Unsolved(Budget), got {other:?}"),
+    }
+    assert!(stopped.iterate().is_some());
+
+    assert!(matches!(
+        stopped.undo(foreign_mark),
+        Err(session::trail::Error::Foreign { .. })
+    ));
+    assert!(stopped.iterate().is_some());
+    assert!(matches!(
+        stopped.undo(stopped_stale_mark),
+        Err(session::trail::Error::Stale { .. })
+    ));
+    assert!(stopped.iterate().is_some());
+
+    let resumed = stopped.solve_with_clock(full_req, None, &mut clk).unwrap();
+    assert!(matches!(resumed, solve::Outcome::Optimal(_)));
+    assert_eq!(stopped.counters().pivots, ref_pivots);
 }

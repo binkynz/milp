@@ -1,7 +1,7 @@
 //! Candidate eligibility, probe-arm evaluation, dominance lifting, and reliability thresholds.
 
-use milp_core::domain;
 use milp_core::problem::{column, metadata};
+use milp_core::{domain, util};
 use milp_exact::number;
 use milp_model::kernel::{metrics, regime, structure};
 use milp_model::policy;
@@ -137,11 +137,7 @@ pub(super) fn regime_adjusted_scoring(
         let scaled = (f64::from(pm.get()) * factor)
             .round()
             .clamp(0.0, f64::from(policy::PerMille::MAX));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "scaled is explicitly clamped to [0, PerMille::MAX]"
-        )]
-        let raw = scaled as u32;
+        let raw = u32::try_from(util::f64_to_u64_clamped(scaled)).unwrap_or(policy::PerMille::MAX);
         policy::PerMille::const_clamped(raw)
     };
     let mut adj = *base;

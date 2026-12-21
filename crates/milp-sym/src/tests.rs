@@ -76,7 +76,7 @@ fn covering_orbitope_stays_feasible_with_lex_enabled() {
     let x12 = b.add_binary().unwrap();
 
     // Row 0 is partitioning (`== 1`); row 1 and column couplings are covering (`>= 1`),
-    // giving `lower_bias > upper_bias` and therefore `tau_sign = -1` on the lex factor.
+    // giving `lower_bias > upper_bias` and therefore `OrbitalDirection::Lower` on the lex factor.
     b.add_linear_domain(
         vec![(x00, 1), (x01, 1), (x02, 1)],
         domain::Range::Equal(1),
@@ -129,7 +129,7 @@ fn covering_orbitope_stays_feasible_with_lex_enabled() {
             .structure
             .lex_factors
             .iter()
-            .all(|f| f.tau_sign == -1)
+            .all(|f| f.tau_sign == factors::OrbitalDirection::Lower)
     );
 
     let mut pol = policy::SymmetryPolicy::default();
@@ -964,4 +964,133 @@ fn verify_orbit_symmetric_action_distinguishes_full_symmetric_from_proper_subgro
         &[swap(0, 1), swap(2, 3)],
         &[0, 1, 2, 3]
     ));
+}
+
+#[test]
+fn lex_and_orbital_do_not_double_break_cyclic_generator() {
+    let z4_gen = verify::Permutation {
+        support: vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+    };
+
+    for (range, expected_dir, first_branch, backtrack_branch, expected_first_box) in [
+        (
+            domain::Range::AtLeast(1),
+            factors::OrbitalDirection::Lower,
+            1_i64,
+            0_i64,
+            (1_i64, 1_i64),
+        ),
+        (
+            domain::Range::AtMost(1),
+            factors::OrbitalDirection::Upper,
+            0_i64,
+            1_i64,
+            (0_i64, 0_i64),
+        ),
+    ] {
+        let mut b = problem::builder::Builder::new();
+        let x: Vec<_> = (0..4).map(|_| b.add_binary().unwrap()).collect();
+        b.add_linear_domain(x.iter().map(|&c| (c, 1)).collect(), range, tag(0))
+            .unwrap();
+        b.objective(x.iter().map(|&c| (c, 1)).collect()).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut prop = propagate::SymmetryPropagator::from_generators(
+            &prob,
+            std::slice::from_ref(&z4_gen),
+            &mut clk,
+        );
+        assert!(prop.orbitopes.is_empty());
+        assert!(prop.static_lex_pairs().is_empty());
+        assert_eq!(prop.structure.lex_factors.len(), 1);
+        assert_eq!(
+            prop.structure.orbital_group.as_ref().unwrap().direction,
+            expected_dir
+        );
+
+        let mut pol = policy::SymmetryPolicy::default();
+        pol.lex = policy::Switch::On;
+        pol.orbital = policy::Switch::On;
+        pol.orbital_gate = policy::SymmetryGate::Always;
+
+        // First branch: static lex enforces ordering along the Z_4 generator.
+        let mut first_boxes = vec![(0_i64, 1_i64); 4];
+        if let Some(slot) = first_boxes.first_mut() {
+            *slot = (first_branch, first_branch);
+        }
+        let first_path = [propagate::BranchDecision {
+            column: 0,
+            branched_val: first_branch,
+            sibling_explored: false,
+        }];
+        let out_first = prop.propagate_boxes(
+            &pol,
+            &mut first_boxes,
+            propagate::BoxSearchContext::new(&first_path, 1, 1),
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            out_first,
+            propagate::PropagationOutcome::Propagated {
+                orbital_status: propagate::OrbitalStatus::Disabled,
+                ..
+            }
+        ));
+        assert_eq!(first_boxes, vec![expected_first_box; 4]);
+
+        // Backtrack branch with sibling_explored=true: dynamic orbital must NOT also fire
+        // on the same Z_4 generator, keeping optimal solutions (0,0,0,1) / (1,0,0,0) alive.
+        let mut back_boxes = vec![(0_i64, 1_i64); 4];
+        if let Some(slot) = back_boxes.first_mut() {
+            *slot = (backtrack_branch, backtrack_branch);
+        }
+        let back_path = [propagate::BranchDecision {
+            column: 0,
+            branched_val: backtrack_branch,
+            sibling_explored: true,
+        }];
+        let out_back = prop.propagate_boxes(
+            &pol,
+            &mut back_boxes,
+            propagate::BoxSearchContext::new(&back_path, 2, 1),
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            out_back,
+            propagate::PropagationOutcome::Propagated {
+                orbital_status: propagate::OrbitalStatus::Disabled,
+                ..
+            }
+        ));
+        assert_eq!(
+            back_boxes,
+            vec![(backtrack_branch, backtrack_branch), (0, 1), (0, 1), (0, 1)]
+        );
+
+        // With lex disabled, dynamic orbital still fires on the uncovered Z_4 generator.
+        let mut orbital_only = pol;
+        orbital_only.lex = policy::Switch::Off;
+        let mut orb_boxes = vec![(0_i64, 1_i64); 4];
+        if let Some(slot) = orb_boxes.first_mut() {
+            *slot = (backtrack_branch, backtrack_branch);
+        }
+        let out_orb = prop.propagate_boxes(
+            &orbital_only,
+            &mut orb_boxes,
+            propagate::BoxSearchContext::new(&back_path, 2, 1),
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            out_orb,
+            propagate::PropagationOutcome::Propagated {
+                orbital_status: propagate::OrbitalStatus::Ran,
+                ..
+            }
+        ));
+        assert_eq!(orb_boxes, vec![(backtrack_branch, backtrack_branch); 4]);
+    }
 }

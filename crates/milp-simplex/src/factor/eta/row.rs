@@ -1,6 +1,7 @@
 //! Row-eta solves and lazy row-to-eta transpose index.
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::sparse::scattered;
 use crate::{session, slot};
 

@@ -245,8 +245,18 @@ fn run_dive_worker_task(
     let explicit_rules = root_worker_rules(
         worker_id,
         env.round_index,
-        env.incumbent_bound.is_some(),
-        relaxed.is_some(),
+        WorkerRuleState {
+            incumbent: if env.incumbent_bound.is_some() {
+                IncumbentPresence::Present
+            } else {
+                IncumbentPresence::Absent
+            },
+            lp: if relaxed.is_some() {
+                LpPresence::Available
+            } else {
+                LpPresence::Unavailable
+            },
+        },
         &env.heur_scheduler,
     );
     let mut m_snap = metrics::Metrics::new();
@@ -302,12 +312,15 @@ fn run_dive_worker_task(
 }
 
 /// Checks the non-binary coefficient dynamism cut guard (`nonbin_cut_guard`, `nonbin_cut_max_shift`).
+/// Exact crushed lazy constraints are exempt so all workers share them consistently.
 pub(crate) fn accept_nonbin_cut(
     problem: &problem::Problem,
     candidate_cut: &cut::Cut,
     par_root: &policy::ParRootPolicy,
 ) -> bool {
-    if par_root.nonbin_cut_guard.is_off() {
+    if par_root.nonbin_cut_guard.is_off()
+        || crate::branch::candidate_lazy::is_exact_lazy_cut(candidate_cut)
+    {
         return true;
     }
     let has_nonbin = candidate_cut
@@ -325,13 +338,32 @@ pub(crate) fn accept_nonbin_cut(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IncumbentPresence {
+    Absent,
+    Present,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LpPresence {
+    Unavailable,
+    Available,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerRuleState {
+    incumbent: IncumbentPresence,
+    lp: LpPresence,
+}
+
 fn root_worker_rules(
     worker_id: clock::WorkerId,
     round_index: u32,
-    has_incumbent: bool,
-    has_lp: bool,
+    state: WorkerRuleState,
     heur_scheduler: &scheduler::HeurScheduler,
 ) -> Vec<heur::RuleFamily> {
+    let has_incumbent = state.incumbent == IncumbentPresence::Present;
+    let has_lp = state.lp == LpPresence::Available;
     if round_index.is_multiple_of(2) || !has_lp {
         let idx_adj = worker_id.index().saturating_sub(1);
         let constructive_slot = idx_adj.saturating_add(round_index as usize) % 3;

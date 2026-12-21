@@ -116,13 +116,13 @@ pub(super) fn run_tree_search_loop(
                 &mut tree,
                 Some(pending),
                 &env,
-                (
-                    &mut global_clock,
-                    &mut global_metrics,
-                    &mut heur_scheduler,
-                    &mut heur_delta,
-                ),
-                observer,
+                super::SearchAccounting {
+                    global_clock: &mut global_clock,
+                    global_metrics: &mut global_metrics,
+                    heur_scheduler: &mut heur_scheduler,
+                    heur_delta: &mut heur_delta,
+                    observer,
+                },
             )?
             .into_exit();
             if exit.is_some() {
@@ -436,14 +436,15 @@ pub(super) fn run_tree_search_loop(
         match restart_decision {
             restart::RestartDecision::None => {}
             restart::RestartDecision::CleanFrontier => {
-                if let Some(applied) = restart::root_restart::apply_clean_frontier_restart(
+                match restart::root_restart::apply_clean_frontier_restart(
                     &mut tree.coord,
                     &tree.ctx_arc,
                     tree.root.basis.as_ref(),
                     mip_policy,
                     &mut global_metrics,
                 ) {
-                    if applied {
+                    restart::root_restart::CleanFrontierOutcome::Skipped => {}
+                    restart::root_restart::CleanFrontierOutcome::Applied => {
                         tree.restart.restarts_done = tree.restart.restarts_done.saturating_add(1);
                         tree.coord.restart.nodes_processed_at_restart = tree
                             .prior
@@ -463,7 +464,11 @@ pub(super) fn run_tree_search_loop(
                         let epoch_gen =
                             u32::try_from(tree.coord.restart.generation).unwrap_or(u32::MAX);
                         tree.barrier_runner.clean_frontier_epoch_sync(epoch_gen);
-                    } else {
+                    }
+                    restart::root_restart::CleanFrontierOutcome::Closed => {
+                        break;
+                    }
+                    restart::root_restart::CleanFrontierOutcome::Infeasible => {
                         exit = Some(restart::finalize::TreeExit::Infeasible);
                         break;
                     }
@@ -474,13 +479,13 @@ pub(super) fn run_tree_search_loop(
                     &mut tree,
                     None,
                     &env,
-                    (
-                        &mut global_clock,
-                        &mut global_metrics,
-                        &mut heur_scheduler,
-                        &mut heur_delta,
-                    ),
-                    observer,
+                    super::SearchAccounting {
+                        global_clock: &mut global_clock,
+                        global_metrics: &mut global_metrics,
+                        heur_scheduler: &mut heur_scheduler,
+                        heur_delta: &mut heur_delta,
+                        observer,
+                    },
                 )?
                 .into_exit();
                 if exit.is_some() {

@@ -841,3 +841,43 @@ fn conditional_linear_at_least_and_ranged_covering_refutation_parametric() {
         }
     }
 }
+
+#[test]
+fn cover_margins_return_none_on_i128_overflow_instead_of_wrapping_or_saturating() {
+    let half_plus_one = i128::MAX / 2 + 1;
+    assert!(
+        super::margins::summarize_cover_margins(
+            0,
+            vec![half_plus_one, half_plus_one],
+            2,
+            super::margins::SideGoal::AtLeast(0),
+        )
+        .is_none()
+    );
+    assert!(
+        super::margins::summarize_cover_margins(
+            i128::MAX,
+            vec![10],
+            1,
+            super::margins::SideGoal::AtLeast(0),
+        )
+        .is_none()
+    );
+    assert!(
+        super::margins::summarize_cover_margins(
+            i128::MIN,
+            vec![10],
+            1,
+            super::margins::SideGoal::AtMost(0),
+        )
+        .is_none()
+    );
+    assert!(
+        super::margins::beneficial_delta(
+            i128::MIN,
+            i128::MAX,
+            super::margins::SideGoal::AtLeast(0),
+        )
+        .is_none()
+    );
+}

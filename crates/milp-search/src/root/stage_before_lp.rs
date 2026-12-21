@@ -1,13 +1,13 @@
 //! Stage 1 of Node 0: `BeforeLpGate` implied-fixing propagation and pre-LP primal pipeline.
 
-use milp_core::{clock, problem};
+use milp_core::{clock, domain, problem};
 
 use super::budgets;
 use super::parallel;
 use crate::{self as search, before_lp};
 
 pub(super) struct BeforeLpReady {
-    pub(super) before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+    pub(super) before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     pub(super) root_heur_spent: u64,
     pub(super) pre_lp_seed: Option<Vec<i64>>,
 }
@@ -24,7 +24,7 @@ pub(super) fn run_stage_before_lp(
     let km = &rctx.ctx.problems.kernel_model;
     let active_level = rctx.ctx.objective.active_level;
 
-    let mut blf: Vec<(problem::column::Id, bool, i64)> = Vec::new();
+    let mut blf: Vec<(problem::column::Id, domain::Side, i64)> = Vec::new();
     let mut blf_heur_spent = 0_u64;
     let mut blf_seed: Option<Vec<i64>> = None;
 

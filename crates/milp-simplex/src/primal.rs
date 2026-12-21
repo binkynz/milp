@@ -86,10 +86,10 @@ enum StartupPopulate {
 /// Top-level primal simplex engine state carried across chunk resumes and hot-start holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Primal {
-    pub(in crate::primal) core: engine_state::PrimalCore,
-    pub(in crate::primal) verify: engine_state::VerifyState,
-    pub(in crate::primal) stall: engine_state::StallState,
-    pub(in crate::primal) run: engine_state::RunState,
+    core: engine_state::PrimalCore,
+    verify: engine_state::VerifyState,
+    stall: engine_state::StallState,
+    run: engine_state::RunState,
     clocked: engine_state::ClockedStats,
 }
 
@@ -417,7 +417,6 @@ impl Primal {
         basis: &mut basis::Basis,
         state: &mut state::State,
         counters: &mut counter::Counters,
-        _ending: Option<counter_diag::Ending>,
         clock: &mut clock::DetClock,
     ) {
         self.flush_touched_to_clock(basis, clock);

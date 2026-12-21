@@ -1,6 +1,7 @@
 //! Variable placement, bound flips, and primal basis exchanges over a `Partition`.
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::column;
 use crate::session;
 use crate::sparse::scattered;

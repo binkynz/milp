@@ -422,14 +422,11 @@ impl ViprRecorder {
         incumbent_active_value: Option<&number::Rational>,
         fallback_root_claim: Option<&basis::ProvedClaim>,
     ) -> Result<EmittedProof, ViprError> {
+        let _ = incumbent_active_value;
         self.account_and_check_cap()?;
         let root_claim = self.collapse_tree_iteratively(root_node_id())?;
         let discharged = match root_claim.or_else(|| fallback_root_claim.cloned()) {
-            Some(claim) => {
-                let fallback_inc = number::Rational::from(0);
-                let inc_ref = incumbent_active_value.unwrap_or(&fallback_inc);
-                Some(self.dag.discharge_cutoff(claim, inc_ref)?)
-            }
+            Some(claim) => Some(self.dag.discharge_cutoff(claim)?),
             None => None,
         };
         self.account_and_check_cap()?;

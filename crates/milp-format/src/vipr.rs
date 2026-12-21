@@ -13,11 +13,13 @@ use std::fmt::Write as _;
 use sha2::Digest as _;
 
 /// Computes the raw 32-byte SHA-256 digest of serialized certificate `bytes`.
+#[must_use]
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
 /// Formats a 32-byte SHA-256 digest as a lowercase 64-character hexadecimal string.
+#[must_use]
 pub fn hex_digest(digest: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for byte in digest {
@@ -482,5 +484,69 @@ mod tests {
             writer::export_proof(&problem, &open_cut_dag, &open_cut_claim, None, None),
             Err(writer::ProofExportError::OpenCutoffAssumption { .. })
         ));
+    }
+
+    #[test]
+    fn exports_equal_step_with_round_true_as_lin_accepted_by_checker() {
+        let mut pb = builder::Builder::new();
+        let x = pb.add_integer(0, 1).unwrap();
+        let eq = pb
+            .add_linear(
+                vec![(x, 1_i64)],
+                scalar::LinearRange::eq(1_i64),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        let lvl = pb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x, 1_i64)],
+                0_i64,
+                objective::HoldRule::Exact,
+            )
+            .unwrap();
+        let problem = pb.build().unwrap();
+
+        let s0 = core_vipr::ProofStep::new(
+            step_id(0),
+            core_vipr::ProofConstraint::new(
+                vec![(x, core_rat(1, 1))],
+                core_vipr::ProofSense::Equal,
+                core_rat(1, 1),
+            ),
+            core_vipr::ProofStepKind::Axiom(core_vipr::AxiomSource::Constraint(eq)),
+        );
+        let s1 = core_vipr::ProofStep::new(
+            step_id(1),
+            core_vipr::ProofConstraint::new(
+                vec![(x, core_rat(1, 1))],
+                core_vipr::ProofSense::Equal,
+                core_rat(1, 1),
+            ),
+            core_vipr::ProofStepKind::Derived(core_vipr::Derivation::new(
+                vec![(step_id(0), core_rat(1, 1))],
+                true,
+            )),
+        );
+        let dag = core_vipr::ProofDag::new(vec![s0, s1]);
+        let claim = core_vipr::ProofClaim::Optimality {
+            level: lvl,
+            objective: value::Value::ratio(1, 1).unwrap(),
+            proof_step: step_id(1),
+            validity: problem.validity(),
+        };
+        dag.verify(&problem, &claim).unwrap();
+
+        let witness = space::Point::new(vec![1]);
+        let exported = writer::export_proof(&problem, &dag, &claim, Some(&witness), None).unwrap();
+        let text = exported.to_vipr_string().unwrap();
+        assert!(
+            !text.contains("rnd"),
+            "equal step with round=true must export as lin, not rnd:\n{text}"
+        );
+        assert_eq!(
+            checker::Checker::new(&text).check(),
+            checker::Verdict::Accepted
+        );
     }
 }

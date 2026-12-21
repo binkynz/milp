@@ -164,24 +164,24 @@ pub(crate) struct TreeFinalizeInput<'a> {
 /// closed on 2^53 steering stand-ins: only a recession ray verified at the incumbent proves
 /// `Unbounded`, and any `Bounded` or `Undecided` recession result stops the solve cleanly with
 /// no dual bound (never claiming `Optimal`).
-fn settle_exhausted_tree(
+fn resolve_exhausted_open_bound(
     input: &TreeFinalizeInput<'_>,
     status: search::SolveStatus,
     incumbent: Option<&search::IncumbentRecord>,
     coord: &mut commit::CoordinatorState,
     global_clock: &mut clock::GlobalClock,
-) -> (search::SolveStatus, Option<proof::Ray>) {
+) -> Result<(search::SolveStatus, Option<proof::Ray>), search::SearchError> {
     if status == search::SolveStatus::Infeasible && coord.has_unproved_leaf_closure() {
-        return (
+        return Ok((
             commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
             None,
-        );
+        ));
     }
     if status != search::SolveStatus::Optimal
         || (!coord.has_unproved_leaf_closure()
             && (input.root.dual_bound.is_some() || coord.primal_dual.best_dual_bound.is_some()))
     {
-        return (status, None);
+        return Ok((status, None));
     }
     let orig_prob = &input.ctx.problems.original_problem;
     let base_pt = incumbent.map(|inc| inc.point.values.as_slice());
@@ -190,7 +190,7 @@ fn settle_exhausted_tree(
         clock::WorkerId::MAIN,
         input.mip_policy.execution.family_weights(),
     );
-    let recession = search::recession::settle_at_with_held_levels(
+    let recession_res = search::recession::settle_at_with_held_levels(
         orig_prob,
         input.active_level,
         base_pt,
@@ -200,7 +200,8 @@ fn settle_exhausted_tree(
         &mut clk,
     );
     global_clock.merge_deltas([clk.take_delta()]);
-    match recession {
+    let recession = recession_res?;
+    Ok(match recession {
         search::recession::Recession::Ray(ray) => {
             let valid_at_orig = base_pt.is_some()
                 || !search::recession::has_unfixed_indicators_or_families(orig_prob);
@@ -221,7 +222,7 @@ fn settle_exhausted_tree(
         search::recession::Recession::Undecided { reason } => {
             (commit::strict_anytime_stop_status(incumbent, reason), None)
         }
-    }
+    })
 }
 
 fn certify_candidate_ray(
@@ -230,7 +231,7 @@ fn certify_candidate_ray(
     incumbent: Option<&search::IncumbentRecord>,
     coord: &mut commit::CoordinatorState,
     global_clock: &mut clock::GlobalClock,
-) -> Result<proof::Ray, clock::StopReason> {
+) -> Result<Result<proof::Ray, clock::StopReason>, search::SearchError> {
     let base_pt = incumbent.map(|inc| inc.point.values.as_slice());
     let mut ray_clk = clock::DetClock::new(
         clock::WorkerId::MAIN,
@@ -254,28 +255,30 @@ fn resolve_ray_status(
     incumbent: Option<&search::IncumbentRecord>,
     coord: &mut commit::CoordinatorState,
     global_clock: &mut clock::GlobalClock,
-) -> (search::SolveStatus, Option<proof::Ray>) {
+) -> Result<(search::SolveStatus, Option<proof::Ray>), search::SearchError> {
     let orig_prob = &input.ctx.problems.original_problem;
     let valid_at_orig =
         incumbent.is_some() || !search::recession::has_unfixed_indicators_or_families(orig_prob);
-    match certify_candidate_ray(
-        input,
-        input.candidate_ray.as_ref(),
-        incumbent,
-        coord,
-        global_clock,
-    ) {
-        Ok(r) if incumbent.is_some() && valid_at_orig => {
-            coord.primal_dual.best_dual_bound = None;
-            (search::SolveStatus::Unbounded, Some(r))
-        }
-        Ok(r) if incumbent.is_none() => (search::SolveStatus::InfeasibleOrUnbounded, Some(r)),
-        Ok(_) => (
-            commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
-            None,
-        ),
-        Err(reason) => (commit::strict_anytime_stop_status(incumbent, reason), None),
-    }
+    Ok(
+        match certify_candidate_ray(
+            input,
+            input.candidate_ray.as_ref(),
+            incumbent,
+            coord,
+            global_clock,
+        )? {
+            Ok(r) if incumbent.is_some() && valid_at_orig => {
+                coord.primal_dual.best_dual_bound = None;
+                (search::SolveStatus::Unbounded, Some(r))
+            }
+            Ok(r) if incumbent.is_none() => (search::SolveStatus::InfeasibleOrUnbounded, Some(r)),
+            Ok(_) => (
+                commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
+                None,
+            ),
+            Err(reason) => (commit::strict_anytime_stop_status(incumbent, reason), None),
+        },
+    )
 }
 
 /// Polishes final incumbent, builds optimality/VIPR witnesses, and constructs [`coordinator::SingleLevelResult`].
@@ -310,7 +313,7 @@ pub(crate) fn finalize_tree_search(
     let (final_status, ray) = match input.exit {
         Some(TreeExit::Infeasible) => (search::SolveStatus::Infeasible, None),
         Some(TreeExit::Unbounded) => {
-            resolve_ray_status(&input, polished_inc.as_ref(), &mut coord, &mut global_clock)
+            resolve_ray_status(&input, polished_inc.as_ref(), &mut coord, &mut global_clock)?
         }
         Some(TreeExit::Stopped(reason)) => {
             let base = commit::strict_anytime_stop_status(polished_inc.as_ref(), reason);
@@ -322,7 +325,7 @@ pub(crate) fn finalize_tree_search(
                     polished_inc.as_ref(),
                     &mut coord,
                     &mut global_clock,
-                )
+                )?
             {
                 if polished_inc.is_some() {
                     coord.primal_dual.best_dual_bound = None;
@@ -340,13 +343,13 @@ pub(crate) fn finalize_tree_search(
             } else {
                 search::SolveStatus::Infeasible
             };
-            settle_exhausted_tree(
+            resolve_exhausted_open_bound(
                 &input,
                 status,
                 polished_inc.as_ref(),
                 &mut coord,
                 &mut global_clock,
-            )
+            )?
         }
     };
 
@@ -396,7 +399,9 @@ pub(crate) fn finalize_tree_search(
 
     let keep_reduced = match input.table_retention {
         TableRetention::PreserveWorkingSpace => true,
-        TableRetention::OnlyWhenIdentity => input.ctx.problems.postsolve.is_identity(),
+        TableRetention::OnlyWhenIdentity => {
+            input.ctx.problems.postsolve.is_identity() && coord.fixings.orig_fixings.is_empty()
+        }
     };
     let cached_reduced = Some(coordinator::CachedReducedState {
         ctx: Arc::clone(input.ctx),

@@ -206,6 +206,7 @@ pub struct Mark {
     solver_id: u64,
     scale_gen: u64,
     top_len: usize,
+    top_stamp: Option<u64>,
     simplex_mark: simplex_session::trail::Mark,
 }
 
@@ -214,12 +215,14 @@ impl Mark {
         solver_id: u64,
         scale_gen: u64,
         top_len: usize,
+        top_stamp: Option<u64>,
         simplex_mark: simplex_session::trail::Mark,
     ) -> Self {
         Self {
             solver_id,
             scale_gen,
             top_len,
+            top_stamp,
             simplex_mark,
         }
     }
@@ -234,6 +237,10 @@ impl Mark {
 
     pub(crate) const fn top_len(self) -> usize {
         self.top_len
+    }
+
+    pub(crate) const fn top_stamp(self) -> Option<u64> {
+        self.top_stamp
     }
 
     pub(crate) const fn simplex_mark(self) -> simplex_session::trail::Mark {

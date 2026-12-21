@@ -1,6 +1,7 @@
 //! Dual loading and reduced-cost recomputation with plain or compensated dot products.
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::sparse::scattered;
 use crate::state::{cost, partition};
 use crate::{scale, session, slot};

@@ -10,7 +10,8 @@
 mod load;
 mod step;
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::state::{domain, partition};
 use crate::{counter, session, slot};
 // Row duals y and reduced costs d, both under the working costs. An entry of a pivot row below

@@ -11,8 +11,9 @@
 //! - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method. Mathematical Programming Computation 10(1):119-142.
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
+use milp_core::index::Key as _;
+
 use crate::basis::{inverse, price};
-use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{self, partition};
 use crate::{factor, scale, session, slot};

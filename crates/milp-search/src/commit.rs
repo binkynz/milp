@@ -47,9 +47,7 @@ impl CoordinatorState {
             tables: records::SharedTables {
                 cuts: records::VersionedTable::new(init.cut_pool),
                 clauses: records::VersionedTable::new(conflict_store),
-                pseudocosts: records::VersionedTable::new(branch::PseudocostTable::new(
-                    0x9e37_79b9_7f4a_7c15,
-                )),
+                pseudocosts: records::VersionedTable::new(branch::PseudocostTable::new()),
                 pending_pseudocosts: pseudocost::PendingPseudocostUpdates::new(),
             },
             fixings: records::GlobalFixingsState {
@@ -95,7 +93,7 @@ impl CoordinatorState {
     }
 
     /// Returns the cached active global fixings slice for `active_level`, recomputing only
-    /// when `global_fixings` or search generation/pool state changed.
+    /// when `global_fixings` or search generation changed.
     pub(crate) fn active_global_fixings_slice(
         &self,
         active_level: problem::objective::LevelId,
@@ -109,7 +107,6 @@ impl CoordinatorState {
             && cached.level == active_level
             && cached.rev == self.fixings.rev
             && cached.generation == self.restart.generation
-            && cached.pool_rev == self.tables.cuts.rev
         {
             return Arc::clone(&cached.slice);
         }
@@ -119,7 +116,6 @@ impl CoordinatorState {
             level: active_level,
             rev: self.fixings.rev,
             generation: self.restart.generation,
-            pool_rev: self.tables.cuts.rev,
             slice: Arc::clone(&slice),
         });
 

@@ -12,9 +12,9 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use crate::basis;
-use crate::index::Key as _;
 use crate::model;
 use crate::primal::{phase, ratio};
 use crate::state::{self, partition};
@@ -348,8 +348,8 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::clock;
+    use milp_core::index::Key as _;
 
-    use crate::index::Key as _;
     use crate::model::{builder, fixture, row};
     use crate::primal::{acceptance, perturbation, phase, pricing, ratio};
     use crate::{basis, counter, policy, scale, slot, state};

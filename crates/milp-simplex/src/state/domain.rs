@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::model::{self, activity, column, row};
 use crate::sparse::bitmap;
 use crate::state::partition;

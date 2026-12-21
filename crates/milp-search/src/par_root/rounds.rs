@@ -10,7 +10,7 @@ use milp_model::lp_bridge::{basis, completion_working, session, verify};
 use milp_model::policy;
 
 use super::steering;
-use crate::{self as search, commit, node_tasks, pure_lp, root_tasks};
+use crate::{self as search, commit, node_tasks, root_tasks};
 
 pub(super) fn run_parallel_rounds(
     req_in: &super::ParRootRequest<'_>,
@@ -400,7 +400,12 @@ pub(super) fn run_parallel_rounds(
                 .simplex_pivots
                 .saturating_add(primary_lp.last_solve_pivots());
             let extra_delta = det_clock.take_delta();
-            global_clock.merge_deltas([extra_delta]);
+            let extra_sub = extra_delta.sub_ticks();
+            if extra_sub > 0 {
+                delta.add_phase_sub_ticks(metrics::Phase::RootLp, extra_sub);
+                delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(extra_sub);
+                global_clock.merge_deltas([extra_delta]);
+            }
 
             match decision {
                 completion_working::SettleDecision::AdoptedAux(adopted) => {
@@ -516,8 +521,10 @@ pub(super) fn run_parallel_rounds(
                     cut_loop_lp = None;
                     cut_loop_advanced = false;
                 }
-                completion_working::SettleDecision::PrimaryInfeasible { .. } => {
-                    return Ok(super::ParRootOutcome::Infeasible);
+                completion_working::SettleDecision::PrimaryInfeasible { verified } => {
+                    if let Some(outcome) = settle_primary_infeasible_outcome(verified) {
+                        return Ok(outcome);
+                    }
                 }
                 completion_working::SettleDecision::PrimaryCutoff { safe_bound } => {
                     let r = ctx.objective.bound_from_safe(safe_bound.value());
@@ -569,14 +576,13 @@ pub(super) fn run_parallel_rounds(
                 ..
             })
         )
-        && let Some(ray) = pure_lp::ray::detect_unbounded_ray_with_held_levels(
-            prob,
-            ctx.objective.active_level,
+        && let Some(ray) = steering::detect_ray_budgeted(
+            ctx,
             held_levels,
             primary_lp.lowered(),
             mip_policy,
             cancel,
-            det_clock,
+            (global_clock, det_clock, delta),
         )?
     {
         candidate_ray = Some(ray.clone());
@@ -608,4 +614,114 @@ pub(super) fn run_parallel_rounds(
             candidate_ray,
         },
     )))
+}
+
+fn settle_primary_infeasible_outcome(verified: bool) -> Option<super::ParRootOutcome> {
+    verified.then_some(super::ParRootOutcome::Infeasible)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn primary_infeasible_requires_verified_farkas() {
+        assert!(matches!(
+            super::settle_primary_infeasible_outcome(true),
+            Some(super::super::ParRootOutcome::Infeasible)
+        ));
+        assert!(super::settle_primary_infeasible_outcome(false).is_none());
+    }
+
+    #[test]
+    fn detect_ray_budgeted_respects_stop_frame_and_records_root_lp_ticks() {
+        use std::sync::Arc;
+
+        use milp_core::problem::{builder, constraint, objective};
+        use milp_core::{clock, domain, proof};
+        use milp_model::kernel::metrics;
+        use milp_model::lp_bridge::direct;
+        use milp_model::policy;
+
+        use crate::branch::state;
+
+        let mut mb = builder::Builder::new();
+        let x = mb
+            .sided(
+                milp_core::problem::column::Column::sided(
+                    milp_core::problem::column::Side::Finite(0),
+                    milp_core::problem::column::Side::Free,
+                    milp_core::problem::column::Integrality::Continuous,
+                )
+                .expect("col"),
+            )
+            .expect("x");
+        mb.add_linear_domain(
+            vec![(x, 1)],
+            domain::Range::AtLeast(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, -1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lo"));
+
+        // Zero remaining budget skips ray detection completely without advancing clocks.
+        let mut zero_pol = policy::MipPolicy::default();
+        zero_pol.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(1));
+        let mut exhausted_global = clock::GlobalClock::new(zero_pol.execution.family_weights());
+        let mut clk0 =
+            clock::DetClock::new(clock::WorkerId::MAIN, zero_pol.execution.family_weights());
+        clk0.record(clock::CounterFamily::Scan, 1);
+        exhausted_global.merge_deltas([clk0.take_delta()]);
+        let mut det0 =
+            clock::DetClock::new(clock::WorkerId::MAIN, zero_pol.execution.family_weights());
+        let mut delta0 = metrics::MetricsDelta::new();
+        let ray0 = super::steering::detect_ray_budgeted(
+            &ctx,
+            proof::HeldLevels::AllEarlier,
+            &lowered,
+            &zero_pol,
+            None,
+            (&mut exhausted_global, &mut det0, &mut delta0),
+        )
+        .expect("ray0");
+        assert!(ray0.is_none());
+        assert_eq!(
+            delta0
+                .phase_sub_ticks
+                .get(metrics::Phase::RootLp.index())
+                .copied(),
+            Some(0)
+        );
+
+        // With available budget, ray ticks are recorded in RootLp and merged into GlobalClock.
+        let pol = policy::MipPolicy::default();
+        let mut global = clock::GlobalClock::new(pol.execution.family_weights());
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+        let mut delta = metrics::MetricsDelta::new();
+        let ray = super::steering::detect_ray_budgeted(
+            &ctx,
+            proof::HeldLevels::AllEarlier,
+            &lowered,
+            &pol,
+            None,
+            (&mut global, &mut det, &mut delta),
+        )
+        .expect("ray");
+        assert!(ray.is_some());
+        let root_lp_ticks = delta
+            .phase_sub_ticks
+            .get(metrics::Phase::RootLp.index())
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(root_lp_ticks, global.cumulative_sub_ticks());
+        assert!(root_lp_ticks > 0);
+    }
 }

@@ -14,13 +14,33 @@ use milp::{exec, options, outcome};
 
 use crate::{canary, manifest, miplib, multilevel, netlib};
 
+pub(crate) fn outcome_status_str(out: &outcome::Outcome, timed_out: bool) -> &'static str {
+    match out {
+        outcome::Outcome::Optimal(_) => "optimal",
+        outcome::Outcome::Feasible(_) => "feasible",
+        outcome::Outcome::Infeasible(_) => "infeasible",
+        outcome::Outcome::Unbounded(_) => "unbounded",
+        outcome::Outcome::Unknown(unk) if unk.is_infeasible_or_unbounded() => {
+            "infeasible-or-unbounded"
+        }
+        outcome::Outcome::Unknown(unk)
+            if timed_out || unk.reason() == outcome::StopReason::Cancelled =>
+        {
+            "timeout"
+        }
+        outcome::Outcome::Unknown(_) => "unknown",
+        _ => "unknown",
+    }
+}
+
 pub(crate) fn stop_detail(
     out: &outcome::Outcome,
     status: &str,
+    timed_out: bool,
     clock_work: u64,
     budget: u64,
 ) -> String {
-    if status == "timeout" {
+    if status == "timeout" || timed_out {
         return "wall-clock timeout".to_owned();
     }
     let reason = match out {
@@ -29,6 +49,7 @@ pub(crate) fn stop_detail(
         _ => None,
     };
     match reason {
+        Some(outcome::StopReason::Cancelled) => "cancelled".to_owned(),
         Some(outcome::StopReason::WorkLimit) if budget > 0 => format!("work_limit:{budget}"),
         Some(outcome::StopReason::MemoryLimit) => "memory_limit".to_owned(),
         Some(outcome::StopReason::NodeLimit) => "node_limit".to_owned(),

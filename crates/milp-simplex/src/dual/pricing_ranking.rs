@@ -8,8 +8,10 @@
 
 use std::cmp::Ordering;
 
+use milp_core::index;
+
 use crate::dual::pivot;
-use crate::{index, session, slot};
+use crate::{session, slot};
 
 // The listed rows in a heap by score, for CHUZR on a large basis: the positions whose δ or
 // weight changed since they were keyed, to key again at the next CHUZR, and the listed positions
@@ -506,8 +508,9 @@ enum Upkeep {
 mod tests {
     use std::cmp::Ordering;
 
+    use milp_core::index::Key as _;
+
     use crate::dual::{pivot, pricing_ranking as ranking};
-    use crate::index::Key as _;
     use crate::slot;
     use crate::state::partition;
 

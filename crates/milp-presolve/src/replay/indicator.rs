@@ -1,14 +1,16 @@
 //! Indicator reduction record replay helper.
 
-use milp_core::problem;
+use milp_core::{clock, problem};
 
 use super::super::{indicator, indicator_shadow, math, working};
 
 pub(super) fn replay_indicator_reduced_step(
     ws: &mut working::Working,
+    orig_problem: &problem::Problem,
     constraint: problem::constraint::Id,
     prev_ind_witness: Option<(u32, problem::constraint::Id)>,
     idx: usize,
+    clock: &mut clock::DetClock,
 ) -> Result<(), super::ReplayError> {
     let Some(i_idx) = ws
         .form
@@ -22,13 +24,24 @@ pub(super) fn replay_indicator_reduced_step(
         return Err(super::ReplayError::InvalidRecord { index: idx });
     };
 
-    if prev_ind_witness == Some((ind.literal, constraint)) {
-        indicator::retire::retire_indicator_and_shadow_with_log(
-            ws,
-            i_idx,
-            working::RecordLog::Suppress,
-        );
-        return Ok(());
+    if prev_ind_witness == Some((ind.literal, constraint))
+        && let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens)
+    {
+        let lit_val = ws.fixed_value(ind.literal);
+        let always_ok = span.always_satisfied(ind.lower, ind.upper)
+            && ind.mode.includes_only_if()
+            && lit_val == Some(ind.active_on.value());
+        let infeas_ok = span.is_infeasible(ind.lower, ind.upper)
+            && ind.mode.includes_if()
+            && lit_val == Some(ind.active_on.other().value());
+        if always_ok || infeas_ok {
+            indicator::retire::retire_indicator_and_shadow_with_log(
+                ws,
+                i_idx,
+                working::RecordLog::Suppress,
+            );
+            return Ok(());
+        }
     }
 
     if let Some(lit_val) = ws.fixed_value(ind.literal) {
@@ -95,10 +108,17 @@ pub(super) fn replay_indicator_reduced_step(
 
     if matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
         && indicator::retire::can_weaken_iff_to_if_preconditions(ws, &ind)
-        && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx)
     {
-        ind_mut.mode = problem::constraint::IndicatorMode::If;
-        return Ok(());
+        ws.recompute_locks(orig_problem, clock);
+        let locks = ws.lock_counts(ind.literal);
+        let push_off_safe = match ind.active_on {
+            problem::constraint::ActiveOn::One => locks.up <= 1,
+            problem::constraint::ActiveOn::Zero => locks.down <= 1,
+        };
+        if push_off_safe && let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
+            ind_mut.mode = problem::constraint::IndicatorMode::If;
+            return Ok(());
+        }
     }
 
     if indicator_shadow::try_linearize_single_var_if(
@@ -163,4 +183,88 @@ pub(super) fn replay_shadow_materialized(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use crate::{record, replay, working};
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform())
+    }
+
+    fn origin(tag: u32) -> problem::constraint::Origin {
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(tag))
+    }
+
+    #[test]
+    fn prev_ind_witness_does_not_drop_non_tautological_iff_payload() {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().expect("z");
+        let x = b.add_integer(0, 10).expect("x");
+        let ind = b
+            .add_indicator(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::Iff,
+                vec![(x, 1)],
+                problem::scalar::LinearRange::le(5),
+                origin(1),
+            )
+            .expect("ind");
+        b.objective(vec![(z, -1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let z_slot = u32::try_from(z.slot()).expect("z slot");
+        assert_eq!(
+            ws.fix_column(z_slot, 1, record::Fixing::IndicatorOrCardinality, Some(ind)),
+            working::BoundUpdate::Updated
+        );
+        super::replay_indicator_reduced_step(&mut ws, &prob, ind, Some((z_slot, ind)), 1, &mut clk)
+            .expect("fixed trigger promotes payload");
+
+        // `x <= 5` must still be enforced as a live linear row, never silently dropped.
+        assert!(ws.form.rows.iter().any(|r| {
+            r.live
+                && r.terms == vec![(u32::try_from(x.slot()).expect("x"), 1)]
+                && r.upper == Some(5)
+        }));
+    }
+
+    #[test]
+    fn iff_to_if_weakening_rejects_when_trigger_has_extra_locks() {
+        let mut b = problem::builder::Builder::new();
+        let z = b.add_binary().expect("z");
+        let x = b.add_integer(0, 10).expect("x");
+        let ind = b
+            .add_indicator(
+                z,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::Iff,
+                vec![(x, 1)],
+                problem::scalar::LinearRange::le(5),
+                origin(1),
+            )
+            .expect("ind");
+        // Extra upper lock on z (locks.up[z] == 2) forbids weakening Iff -> If.
+        b.add_linear_domain(vec![(z, 1)], domain::Range::AtMost(0), origin(2))
+            .expect("r1");
+        b.objective(vec![(z, -1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        assert!(matches!(
+            replay::verify_replay(
+                &prob,
+                &[record::Record::IndicatorReduced { constraint: ind }],
+                None,
+                &mut clk,
+            ),
+            Err(replay::ReplayError::InvalidRecord { index: 0 })
+        ));
+    }
 }

@@ -7,8 +7,16 @@ use milp_core::clock;
 
 /// Checked per-mille fraction bounded to `0..=1_000`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PerMille(u32);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PerMille {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <u32 as serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl PerMille {
     /// Zero per mille (`0`).
@@ -59,8 +67,16 @@ impl fmt::Display for PerMille {
 
 /// Checked parts-per-million ratio bounded to `0..=1_000_000`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct RatioPpm(u32);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for RatioPpm {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <u32 as serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl RatioPpm {
     /// Zero parts per million (`0`).
@@ -177,8 +193,16 @@ impl PositiveU64 {
 
 /// Bounded non-negative counter capped at `1_000_000_000`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct BoundCount(u32);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for BoundCount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <u32 as serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Self::new(value, "bound_count").map_err(serde::de::Error::custom)
+    }
+}
 
 impl BoundCount {
     /// Zero count (`0`).
@@ -218,8 +242,16 @@ impl BoundCount {
 
 /// Checked binary shift exponent bounded to `0..=30`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct ShiftCap(u8);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ShiftCap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <u8 as serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl ShiftCap {
     /// Zero shift (`0`).
@@ -257,8 +289,16 @@ impl ShiftCap {
 
 /// Checked worker concurrency count bounded to `1..=1024`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct WorkerCount(u16);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for WorkerCount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let count = <u16 as serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Self::new(count).map_err(serde::de::Error::custom)
+    }
+}
 
 impl WorkerCount {
     /// Single worker execution (`1`).
@@ -307,8 +347,16 @@ impl Default for WorkerCount {
 
 /// Bounded tree storage soft memory limit in bytes (`16 MiB..=256 GiB`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TreeMemoryBytes(u64);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for TreeMemoryBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = <u64 as serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Self::new(bytes).map_err(serde::de::Error::custom)
+    }
+}
 
 impl TreeMemoryBytes {
     /// Minimum supported soft memory limit (`16 MiB`).

@@ -143,15 +143,21 @@ impl dual::Dual {
         match basis.recovery_mut().uncertified(position) {
             recovery::Uncertified::Forbid => Ok(None),
             recovery::Uncertified::Retry => {
-                let partition = env.state.partition().clone();
+                let state = env.state;
+                let verify_env = shared_basis::verify::VerifyEnv {
+                    state,
+                    scaling: env.scaling,
+                    counters: env.counters,
+                    cancel: env.cancel,
+                };
                 let verified = dual_basis::DualBasis::new(basis, &mut self.pricing).rebuild(
-                    env,
+                    verify_env,
                     &mut self.step.budget,
                     reason,
                 )?;
                 Ok(basis
                     .recovery_mut()
-                    .rebuilt(verified, &partition)
+                    .rebuilt(verified, state.partition())
                     .map(|stop| match stop {
                         recovery::RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
                         recovery::RebuildStop::Cancelled => solve::Cause::Cancelled,

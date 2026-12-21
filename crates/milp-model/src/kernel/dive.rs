@@ -3,7 +3,7 @@
 //! Provides the canonical eight-arm [`DiveArm`] catalogue and small pure helpers
 //! over [`model::Model`] and [`trail::ColBox`] consumed by both `branch` and `heur`.
 
-use milp_core::domain;
+use milp_core::{domain, util};
 
 use crate::kernel::{model, trail};
 
@@ -139,13 +139,7 @@ pub fn round_f64_in_box(lower: domain::Endpoint, upper: domain::Endpoint, val: f
         None => clamped_hi,
     };
 
-    let as_i64 = if clamped >= (i64::MAX as f64) {
-        i64::MAX
-    } else if clamped <= (i64::MIN as f64) {
-        i64::MIN
-    } else {
-        clamped as i64
-    };
+    let as_i64 = util::f64_to_i64_clamped(clamped);
 
     clamp_i64_to_box(lower, upper, as_i64)
 }

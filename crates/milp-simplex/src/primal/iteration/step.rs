@@ -44,7 +44,11 @@ impl primal::Primal {
             .placement()
             .flip_primal(entering.var, basis.workspace().column(), opp_side)?;
         if opp_role == model::column::SideRole::Steering && step > primal::SAFE_STEER_STEP_CAP {
-            basis.recompute_primals(env.scaling, state)?;
+            if let Some(shift) = self.core.perturbation.row_rhs_shift() {
+                basis.recompute_primals_shifted(env.scaling, state, shift)?;
+            } else {
+                basis.recompute_primals(env.scaling, state)?;
+            }
         }
         env.counters.flipped(1);
         env.counters.pivoted();
@@ -153,7 +157,11 @@ impl primal::Primal {
             partition::Status::Basic(_) => false,
         };
         if leaving_steered && leaving.step > primal::SAFE_STEER_STEP_CAP {
-            basis.recompute_primals(env.scaling, state)?;
+            if let Some(shift) = self.core.perturbation.row_rhs_shift() {
+                basis.recompute_primals_shifted(env.scaling, state, shift)?;
+            } else {
+                basis.recompute_primals(env.scaling, state)?;
+            }
         }
 
         let phase_mode = self.core.phase.mode();
@@ -419,5 +427,266 @@ fn opposite_bound_side(side: partition::Status) -> bound::Side {
     match side {
         partition::Status::Lower | partition::Status::Basic(_) => bound::Side::Upper,
         partition::Status::Upper => bound::Side::Lower,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::index::Key as _;
+
+    use crate::model::{builder, fixture, row};
+    use crate::primal::{self, acceptance, pricing, ratio};
+    use crate::state::partition;
+    use crate::{basis, counter, model, policy, scale, slot, state};
+
+    #[test]
+    fn large_steered_flip_and_exchange_preserve_active_rhs_shift() {
+        let big = 1_i64 << 30;
+        let pol = policy::SimplexPolicy::default();
+
+        // Part 1: large steered flip step preserves shift on an unaffected near-zero basic row.
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .steered(
+                fixture::bounds(0, big),
+                model::column::Steering::of(
+                    model::column::SideRole::Owned,
+                    model::column::SideRole::Steering,
+                ),
+            )
+            .unwrap();
+        let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x0, 1)]), row::Range::AtLeast(0))
+            .unwrap();
+        let r1 = b
+            .row(fixture::terms([(x1, 1)]), row::Range::AtLeast(0))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, 1), (x1, 1)])).unwrap();
+        let mdl = b.build();
+        let scaling = scale::Scaling::new(&mdl);
+        let mut st = state::State::slack(&mdl, &scaling);
+        let mut bs = basis::Basis::new(&scaling, pol);
+        let mut counters = counter::Counters::default();
+        let mut engine = primal::Primal::new(&scaling, pol);
+        engine.core.phase.set_phase_ii();
+        let mut adapter =
+            acceptance::PricingAdapter::new(&mut engine.core.pricing, st.partition().vars());
+        assert!(
+            bs.refactor(&mut st, &scaling, &mut counters, &mut adapter, None, None)
+                .unwrap()
+                .is_some()
+        );
+        bs.recompute_primals(&scaling, &mut st).unwrap();
+        let _ = bs.recompute_duals(&mut st, &scaling).unwrap();
+
+        let s1 = scaling.logical_of(r1.into()).unwrap();
+        for _ in 0..16 {
+            engine
+                .core
+                .perturbation
+                .record_step(ratio::StepClass::Degenerate);
+        }
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        engine
+            .core
+            .perturbation
+            .apply_phase2(&mdl, &scaling, &mut st, &bs, &mut clk)
+            .unwrap();
+        let shift = engine
+            .core
+            .perturbation
+            .row_rhs_shift()
+            .expect("perturbation active")
+            .to_vec();
+        let shifted_s1 = st.primal().value(s1).unwrap();
+        assert!(
+            shifted_s1.abs() > 1e-9,
+            "expected non-tiny shift on s1: {shifted_s1}"
+        );
+
+        bs.ftran_column(&scaling, x0.into()).unwrap();
+        let mut env = primal::RunEnv {
+            model: &mdl,
+            scaling: &scaling,
+            counters: &mut counters,
+            cancel: None,
+        };
+        let entering = pricing::Entering {
+            var: x0.into(),
+            side: partition::Status::Lower,
+            sign: ratio::MovementSign::Increase,
+            reduced: -1.0,
+        };
+        engine
+            .execute_flip_step(
+                &mut bs,
+                &mut st,
+                &mut env,
+                (
+                    entering,
+                    primal::SAFE_STEER_STEP_CAP * 2.0,
+                    ratio::StepClass::Positive,
+                    state::domain::Allowance::Strict(pol.numerical.feasibility.primal),
+                    partition::scope::ColumnScope::All,
+                ),
+                &mut clk,
+            )
+            .unwrap();
+
+        let mut shifted_ref = st.clone();
+        bs.recompute_primals_shifted(&scaling, &mut shifted_ref, &shift)
+            .unwrap();
+        let mut unshifted_ref = st.clone();
+        bs.recompute_primals(&scaling, &mut unshifted_ref).unwrap();
+        let got_s1 = st.primal().value(s1).unwrap();
+        let exp_s1 = shifted_ref.primal().value(s1).unwrap();
+        let unshifted_s1 = unshifted_ref.primal().value(s1).unwrap();
+        assert!(
+            (unshifted_s1 - exp_s1).abs() > 1e-9,
+            "test setup failed to distinguish shifted ({exp_s1}) from unshifted ({unshifted_s1})"
+        );
+        assert!(
+            (got_s1 - exp_s1).abs() <= 1e-14,
+            "flip dropped rhs shift: got {got_s1}, expected {exp_s1}, unshifted {unshifted_s1}"
+        );
+
+        // Part 2: large steered leaving exchange step preserves shift on an unaffected near-zero row.
+        let mut b = builder::Builder::new();
+        let x0 = b.column(fixture::bounds(0, big)).unwrap();
+        let x1 = b
+            .steered(
+                fixture::bounds(0, big),
+                model::column::Steering::of(
+                    model::column::SideRole::Owned,
+                    model::column::SideRole::Steering,
+                ),
+            )
+            .unwrap();
+        let x2 = b.column(fixture::bounds(0, 10)).unwrap();
+        let r0 = b
+            .row(fixture::terms([(x2, 1)]), row::Range::AtLeast(0))
+            .unwrap();
+        b.row(fixture::terms([(x0, 1), (x1, -1)]), row::Range::AtMost(0))
+            .unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(x0, -1), (x1, 1), (x2, 1)]))
+            .unwrap();
+        let mdl = b.build();
+        let scaling = scale::Scaling::new(&mdl);
+        let mut st = state::State::slack(&mdl, &scaling);
+        let mut bs = basis::Basis::new(&scaling, pol);
+        let mut counters = counter::Counters::default();
+        let mut engine = primal::Primal::new(&scaling, pol);
+        engine.core.phase.set_phase_ii();
+        let pos1 = slot::Position::from_slot(1);
+        let s0 = scaling.logical_of(r0.into()).unwrap();
+        let mut adapter =
+            acceptance::PricingAdapter::new(&mut engine.core.pricing, st.partition().vars());
+        assert!(
+            bs.refactor(&mut st, &scaling, &mut counters, &mut adapter, None, None)
+                .unwrap()
+                .is_some()
+        );
+        bs.ftran_column(&scaling, x1.into()).unwrap();
+        st.placement()
+            .pivot_primal(
+                partition::placement::PrimalExchange {
+                    position: pos1,
+                    entering: x1.into(),
+                    side: partition::Status::Lower,
+                    movement_sign: 1.0,
+                },
+                bs.workspace().column(),
+            )
+            .unwrap();
+        let mut adapter =
+            acceptance::PricingAdapter::new(&mut engine.core.pricing, st.partition().vars());
+        assert!(
+            bs.refactor(&mut st, &scaling, &mut counters, &mut adapter, None, None)
+                .unwrap()
+                .is_some()
+        );
+        bs.recompute_primals(&scaling, &mut st).unwrap();
+        let _ = bs.recompute_duals(&mut st, &scaling).unwrap();
+
+        for _ in 0..16 {
+            engine
+                .core
+                .perturbation
+                .record_step(ratio::StepClass::Degenerate);
+        }
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        engine
+            .core
+            .perturbation
+            .apply_phase2(&mdl, &scaling, &mut st, &bs, &mut clk)
+            .unwrap();
+        let shift = engine
+            .core
+            .perturbation
+            .row_rhs_shift()
+            .expect("perturbation active")
+            .to_vec();
+        let shifted_s0 = st.primal().value(s0).unwrap();
+        assert!(
+            shifted_s0.abs() > 1e-9,
+            "expected non-tiny shift on s0: {shifted_s0}"
+        );
+
+        bs.ftran_column(&scaling, x0.into()).unwrap();
+        let alpha = bs.workspace().column().value(pos1).unwrap();
+        let mut env = primal::RunEnv {
+            model: &mdl,
+            scaling: &scaling,
+            counters: &mut counters,
+            cancel: None,
+        };
+        let entering = pricing::Entering {
+            var: x0.into(),
+            side: partition::Status::Lower,
+            sign: ratio::MovementSign::Increase,
+            reduced: -1.0,
+        };
+        let leaving = ratio::Leaving {
+            position: pos1,
+            var: x1.into(),
+            side: partition::Status::Upper,
+            alpha,
+            step: primal::SAFE_STEER_STEP_CAP * 2.0,
+            class: ratio::StepClass::Positive,
+        };
+        let exit = engine
+            .execute_exchange_step(
+                &mut bs,
+                &mut st,
+                &mut env,
+                (
+                    entering,
+                    leaving,
+                    state::domain::Allowance::Strict(pol.numerical.feasibility.primal),
+                    partition::scope::ColumnScope::All,
+                ),
+                &mut clk,
+            )
+            .unwrap();
+        assert!(exit.is_none());
+
+        let mut shifted_ref = st.clone();
+        bs.recompute_primals_shifted(&scaling, &mut shifted_ref, &shift)
+            .unwrap();
+        let mut unshifted_ref = st.clone();
+        bs.recompute_primals(&scaling, &mut unshifted_ref).unwrap();
+        let got_s0 = st.primal().value(s0).unwrap();
+        let exp_s0 = shifted_ref.primal().value(s0).unwrap();
+        let unshifted_s0 = unshifted_ref.primal().value(s0).unwrap();
+        assert!(
+            (unshifted_s0 - exp_s0).abs() > 1e-9,
+            "test setup failed to distinguish shifted ({exp_s0}) from unshifted ({unshifted_s0})"
+        );
+        assert!(
+            (got_s0 - exp_s0).abs() <= 1e-14,
+            "exchange dropped rhs shift: got {got_s0}, expected {exp_s0}, unshifted {unshifted_s0}"
+        );
     }
 }

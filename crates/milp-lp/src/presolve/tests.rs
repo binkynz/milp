@@ -10,9 +10,9 @@ use crate::polish;
 fn remaining_presolve_budget_reports_none_when_exhausted_and_zero_budget_blocks_polish() {
     let opts = crate::LpOptions::new().with_pivot_limit(5);
     let clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-    assert!(super::remaining_presolve_budget_after_pivots(&opts, 4, &clk).is_some());
-    assert!(super::remaining_presolve_budget_after_pivots(&opts, 5, &clk).is_none());
-    assert!(super::remaining_presolve_budget_after_pivots(&opts, 9, &clk).is_none());
+    assert!(super::remaining_presolve_budget_after_pivots(&opts, 4, &clk, 0).is_some());
+    assert!(super::remaining_presolve_budget_after_pivots(&opts, 5, &clk, 0).is_none());
+    assert!(super::remaining_presolve_budget_after_pivots(&opts, 9, &clk, 0).is_none());
 
     let work_opts = crate::LpOptions::new().with_work_limit(1);
     let mut spent_clk =
@@ -21,7 +21,42 @@ fn remaining_presolve_budget_reports_none_when_exhausted_and_zero_budget_blocks_
         clock::CounterFamily::Scan,
         clock::DetClock::work_units_to_sub_ticks(1),
     );
-    assert!(super::remaining_presolve_budget_after_pivots(&work_opts, 0, &spent_clk).is_none());
+    assert!(super::remaining_presolve_budget_after_pivots(&work_opts, 0, &spent_clk, 0).is_none());
+
+    // Reusing a clock that already spent 50 work units with a per-call limit of 40 must still
+    // grant the full 40-unit call budget relative to `call_start_sub`.
+    let mut reused_clk =
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    reused_clk.record(
+        clock::CounterFamily::Scan,
+        clock::DetClock::work_units_to_sub_ticks(50),
+    );
+    let call_start_sub = reused_clk.spent_sub_ticks();
+    let per_call_opts = crate::LpOptions::new().with_work_limit(40);
+    let budget = super::remaining_presolve_budget_after_pivots(
+        &per_call_opts,
+        0,
+        &reused_clk,
+        call_start_sub,
+    )
+    .expect("per-call budget must ignore prior clock spend");
+    assert_eq!(
+        budget.work,
+        clock::QuantizedCap::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(40))
+    );
+    reused_clk.record(
+        clock::CounterFamily::Scan,
+        clock::DetClock::work_units_to_sub_ticks(40),
+    );
+    assert!(
+        super::remaining_presolve_budget_after_pivots(
+            &per_call_opts,
+            0,
+            &reused_clk,
+            call_start_sub
+        )
+        .is_none()
+    );
 
     assert_eq!(polish::ZERO_BUDGET.pivots.get(), 0);
     assert_eq!(polish::ZERO_BUDGET.work, clock::QuantizedCap::ZERO);

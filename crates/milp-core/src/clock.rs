@@ -214,6 +214,7 @@ pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
     /// Creates an uncancelled token.
+    #[must_use]
     pub fn new() -> CancelToken {
         CancelToken(Arc::new(AtomicBool::new(false)))
     }
@@ -224,23 +225,21 @@ impl CancelToken {
     }
 
     /// Returns `true` once cancellation has been signaled.
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 
     /// Borrows the underlying atomic flag for downstream cooperative cancellation checks.
+    #[must_use]
     pub fn as_atomic(&self) -> &AtomicBool {
         &self.0
     }
 
     /// Returns `true` if `cancel` is present and has cancellation signaled.
+    #[must_use]
     pub fn any_cancelled(cancel: Option<&CancelToken>) -> bool {
         cancel.is_some_and(CancelToken::is_cancelled)
-    }
-
-    /// Returns `true` if the raw atomic cancellation `flag` is present and set.
-    pub fn flag_cancelled(flag: Option<&AtomicBool>) -> bool {
-        flag.is_some_and(|atomic| atomic.load(Ordering::Acquire))
     }
 }
 

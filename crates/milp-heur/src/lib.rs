@@ -48,7 +48,7 @@ use thiserror::Error;
 use milp_core::{clock, invariant, space};
 use milp_exact::number;
 use milp_model::ablation;
-use milp_model::kernel::{self, enum_table};
+use milp_model::kernel::{self, dive as kernel_dive, enum_table};
 use milp_model::lp_bridge;
 use milp_model::policy;
 
@@ -94,8 +94,6 @@ pub enum ExecutionStage {
     /// Bounded end-of-search solution polishing pass.
     Polish,
 }
-
-use milp_model::kernel::dive as kernel_dive;
 
 /// Canonical solver primal heuristic rule family.
 #[non_exhaustive]

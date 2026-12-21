@@ -180,6 +180,9 @@ pub(super) fn build_problem_slice(
         if !row.live {
             continue;
         }
+        if row.lower.is_none() && row.upper.is_none() {
+            continue;
+        }
         let range = range_from_opt_i128(row.lower, row.upper)?;
         let mut terms = Vec::with_capacity(row.terms.len());
         for &(orig_u32, coeff) in &row.terms {
@@ -203,6 +206,12 @@ pub(super) fn build_problem_slice(
     for &i_idx in &comp.indicators {
         let ind = ws.form.indicators.get(i_idx)?;
         if !ind.live {
+            continue;
+        }
+        if ind.lower.is_none() && ind.upper.is_none() {
+            if ind.mode.includes_only_if() {
+                return None;
+            }
             continue;
         }
         let range = range_from_opt_i128(ind.lower, ind.upper)?;
@@ -352,6 +361,14 @@ fn range_from_opt_i128(lower: Option<i128>, upper: Option<i128>) -> Option<domai
             }
             Some(domain::Range::AtMost(i64::try_from(hi).ok()?))
         }
-        (None, None) => Some(domain::Range::AtLeast(0)),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn range_from_opt_i128_rejects_unbounded_pair() {
+        assert_eq!(super::range_from_opt_i128(None, None), None);
     }
 }

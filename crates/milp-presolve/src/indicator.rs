@@ -54,7 +54,7 @@ pub fn run(
         // Phase 1: Fold fixed payload terms, GCD-scale integer payloads, tighten conditional coeffs,
         // and compress simple IFF single-binary equivalences.
         progress |= normalize_indicator_payloads(ws, cancel, clock)?;
-        progress |= compress_iff_equivalences(ws, problem, acceptance, cancel, clock)?;
+        progress |= compress_iff_equivalences(ws, acceptance, cancel, clock)?;
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
@@ -106,7 +106,7 @@ fn resolve_fixed_triggers(
         let Some(ind) = ws.form.indicators.get(i_idx) else {
             continue;
         };
-        if !ind.live {
+        if !ind.live || ind.guard == working::Guard::Protected {
             continue;
         }
         let Some(lit_val) = ws.fixed_value(ind.literal) else {
@@ -307,7 +307,7 @@ fn normalize_indicator_payloads(
         let Some(ind_snap) = ws.form.indicators.get(i_idx) else {
             continue;
         };
-        if !ind_snap.live {
+        if !ind_snap.live || ind_snap.guard == working::Guard::Protected {
             continue;
         }
         let orig_id = ind_snap.orig_id;
@@ -450,7 +450,6 @@ fn normalize_indicator_payloads(
 
 fn compress_iff_equivalences(
     ws: &mut working::Working,
-    _problem: &problem::Problem,
     acceptance: space::Acceptance,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -481,7 +480,10 @@ pub(super) fn try_compress_iff_equivalence(
     let Some(ind) = ws.form.indicators.get(i_idx) else {
         return false;
     };
-    if !ind.live || !matches!(ind.mode, problem::constraint::IndicatorMode::Iff) {
+    if !ind.live
+        || ind.guard == working::Guard::Protected
+        || !matches!(ind.mode, problem::constraint::IndicatorMode::Iff)
+    {
         return false;
     }
     if ind.terms.len() != 1 {
@@ -554,7 +556,7 @@ fn simplify_spans_and_dual_locks(
         let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
             continue;
         };
-        if !ind.live {
+        if !ind.live || ind.guard == working::Guard::Protected {
             continue;
         }
         if let Some(lit_val) = ws.fixed_value(ind.literal) {
@@ -716,5 +718,99 @@ mod tests {
         .unwrap();
         assert!(progressed);
         assert_eq!(ws.cols.boxes.get(x.slot()).map(|bx| bx.upper()), Some(9));
+    }
+
+    #[test]
+    fn protected_indicator_and_cardinality_guards_block_mutation_and_retirement() {
+        struct ProtectCons(Vec<problem::constraint::Id>);
+        impl space::hold::HoldLowering for ProtectCons {
+            fn support(
+                &self,
+                _level: problem::objective::LevelId,
+            ) -> (Vec<problem::column::Id>, Vec<problem::constraint::Id>) {
+                (Vec::new(), self.0.clone())
+            }
+            fn hold(
+                &self,
+                _level: problem::objective::LevelId,
+                _value: i128,
+            ) -> Result<space::hold::Effect, milp_core::invariant::Error> {
+                Err(milp_core::invariant::Error::new(&"test"))
+            }
+            fn cap(
+                &self,
+                _level: problem::objective::LevelId,
+                _value: i128,
+            ) -> Result<space::hold::Effect, milp_core::invariant::Error> {
+                Err(milp_core::invariant::Error::new(&"test"))
+            }
+        }
+
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let lit = b.add_binary().expect("lit");
+        let x = b.add_binary().expect("x");
+        let ind_id = b
+            .add_indicator(
+                lit,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(x, 1)],
+                problem::scalar::LinearRange::le(0),
+                tag(0),
+            )
+            .expect("ind");
+        let card_id = b
+            .add_cardinality(
+                vec![lit, x],
+                problem::constraint::CardinalitySense::AtMost,
+                2,
+                tag(1),
+            )
+            .expect("card");
+        b.objective(vec![(lit, 1), (x, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let hold = ProtectCons(vec![ind_id, card_id]);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, Some(&hold), &mut clk).expect("ws");
+        assert_eq!(
+            ws.form.indicators.first().map(|i| i.guard),
+            Some(working::Guard::Protected)
+        );
+        assert_eq!(
+            ws.form.cardinalities.first().map(|c| c.guard),
+            Some(working::Guard::Protected)
+        );
+
+        let _ = ws.fix_column(
+            u32::try_from(lit.slot()).expect("lit"),
+            0,
+            crate::record::Fixing::FixedInitially,
+            None,
+        );
+        assert!(
+            !indicator::run(
+                &mut ws,
+                &prob,
+                policy::IndicatorPresolveMode::SixPhase,
+                Some(10_000),
+                space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .expect("indicator run")
+        );
+        assert!(ws.form.indicators.first().is_some_and(|i| i.live));
+
+        assert!(
+            !crate::clean::reduce_cardinalities(&mut ws, None, &mut clk)
+                .expect("reduce_cardinalities")
+        );
+        assert!(ws.form.cardinalities.first().is_some_and(|c| c.live));
+        assert_eq!(
+            ws.form.cardinalities.first().map(|c| c.columns.len()),
+            Some(2)
+        );
     }
 }

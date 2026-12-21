@@ -246,14 +246,15 @@ pub(crate) fn commit_barrier_epoch(
     if !coord.tables.pending_pseudocosts.observations.is_empty()
         || !coord.tables.pending_pseudocosts.sb_rounds.is_empty()
         || coord.tables.pending_pseudocosts.cooldown_steps > 0
-        || !coord.tables.pending_pseudocosts.conflict_bumps.is_empty()
-        || !coord.tables.pending_pseudocosts.inference_bumps.is_empty()
     {
         coord.tables.pending_pseudocosts.flush_into(
             Arc::make_mut(&mut coord.tables.pseudocosts.table),
             mip_policy.branch.scoring,
             mip_policy.branch.sb_backoff,
         );
+    } else {
+        coord.tables.pending_pseudocosts.conflict_bumps.clear();
+        coord.tables.pending_pseudocosts.inference_bumps.clear();
     }
     if ps_updated {
         let prev_rev = coord.tables.pseudocosts.rev;
@@ -297,13 +298,11 @@ pub(crate) fn commit_barrier_epoch(
         let pool_mut = Arc::make_mut(&mut coord.tables.cuts.table);
         let mut inserted_any = false;
         for c in separated_cuts_batch {
-            if single_worker_id.is_none()
-                && !crate::root_tasks::accept_nonbin_cut(
-                    &ctx.problems.problem,
-                    &c,
-                    &mip_policy.search.par_root,
-                )
-            {
+            if !crate::root_tasks::accept_nonbin_cut(
+                &ctx.problems.problem,
+                &c,
+                &mip_policy.search.par_root,
+            ) {
                 continue;
             }
             if pool_mut.insert(c).is_some() {
@@ -322,9 +321,11 @@ pub(crate) fn commit_barrier_epoch(
                 .len()
                 .saturating_sub(mip_policy.cuts.pool_capacity.get() as usize);
             let _trimmed = pool_mut.purge_oldest(excess);
-            let prev_rev = coord.tables.cuts.rev;
             coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
-            coord.tables.cuts.last_writer = single_worker_id.map(|w| (w, prev_rev));
+            // Do not elide CutPool broadcasts via last_writer: single-worker local_pool
+            // diverges with node-local and dormant cuts, so StampedRowRef identities must
+            // always be synchronized from the coordinator pool.
+            coord.tables.cuts.last_writer = None;
         }
     }
 
@@ -416,4 +417,196 @@ pub(crate) fn commit_barrier_epoch(
         #[cfg(feature = "vipr")]
         vipr_budget_capped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::problem::{builder, objective};
+    use milp_core::{clock, domain};
+    use milp_cuts::pool;
+    use milp_heur::scheduler;
+    use milp_model::kernel::{cut, cut_proof, metrics};
+    use milp_model::policy;
+
+    use crate as search;
+    use crate::branch::{eval, reduced_costs, state, store, worker};
+    use crate::commit;
+    use crate::node_tasks::{self, snapshot};
+
+    struct NoopObserver;
+
+    impl search::SearchObserver for NoopObserver {
+        fn on_event(&mut self, _event: &search::SearchEvent) {}
+    }
+
+    fn make_worker_result(
+        worker_id: clock::WorkerId,
+        cuts: Vec<cut::Cut>,
+    ) -> node_tasks::WorkerTaskResult {
+        let mut clk = clock::DetClock::new(worker_id, clock::FamilyWeights::uniform());
+        node_tasks::WorkerTaskResult {
+            worker_id,
+            epoch_delta: worker::WorkerEpochDelta::default(),
+            tree: snapshot::WorkerTreeOutput {
+                spawned: Vec::new(),
+                paused_task: None,
+                tree_delta: milp_model::kernel::estimate::TreeDelta::default(),
+            },
+            primal: snapshot::WorkerPrimalOutput {
+                candidates: Vec::new(),
+                heur_delta: scheduler::SchedulerDelta::new(),
+                last_primals: None,
+                frac_snapshot: None,
+            },
+            separated_cuts: cuts,
+            leaf_closure_proof: eval::LeafClosureProof::Proven,
+            clock_delta: clk.take_delta(),
+            #[cfg(feature = "vipr")]
+            vipr_fragment: None,
+        }
+    }
+
+    fn run_epoch_with_cuts(
+        ctx: &state::LevelContext,
+        mip: &policy::MipPolicy,
+        results: Vec<node_tasks::WorkerTaskResult>,
+    ) -> usize {
+        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: *mip,
+            frontier: store::FrontierQueue::new(mip.branch.node_selection),
+            cut_pool: pool::CutPool::with_capacity(64),
+            fixings: reduced_costs::GlobalFixingTable::new(),
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: None,
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut gmetrics = metrics::Metrics::new();
+        let mut gheur = scheduler::HeurScheduler::from_heur_policy(&mip.heur);
+        let mut obs = NoopObserver;
+        let _ = super::commit_barrier_epoch(
+            &mut coord,
+            ctx,
+            mip,
+            results,
+            super::CommitTargets {
+                global_clock: &mut gclk,
+                global_metrics: &mut gmetrics,
+                heur_scheduler: &mut gheur,
+                #[cfg(feature = "vipr")]
+                vipr_rec: None,
+                observer: &mut obs,
+            },
+        )
+        .unwrap();
+
+        coord.tables.cuts.table.len()
+    }
+
+    #[test]
+    fn commit_barrier_epoch_applies_nonbin_guard_uniformly_and_exempts_exact_lazy_cuts() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 100).unwrap();
+        let x1 = mb.add_integer(0, 100).unwrap();
+        let _ = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1), (x1, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mut mip = policy::MipPolicy::default();
+        mip.search.par_root.nonbin_cut_guard = policy::Switch::On;
+        mip.search.par_root.nonbin_cut_max_shift = policy::ShiftCap::new(4).unwrap();
+
+        // High-dynamism non-binary heuristic cut (ratio 1000 > 2^4 = 16).
+        let heur_proof = cut_proof::CutProof::combined(
+            ctx.objective.base_validity,
+            cut_proof::CombinedProof::new(
+                Vec::new(),
+                Vec::new(),
+                1,
+                cut_proof::RoundMode::IntegerRounded,
+            ),
+        );
+        let high_dyn_heur = cut::Cut::new(
+            cut::SeparatorSlot::Gomory,
+            vec![(x0, 1), (x1, 1_000)],
+            5_000,
+            heur_proof,
+        )
+        .unwrap();
+
+        assert_eq!(
+            run_epoch_with_cuts(
+                &ctx,
+                &mip,
+                vec![make_worker_result(
+                    clock::WorkerId::MAIN,
+                    vec![high_dyn_heur.clone()],
+                )],
+            ),
+            0,
+            "single-worker epoch must apply nonbin_cut_guard just like multi-worker epochs"
+        );
+        assert_eq!(
+            run_epoch_with_cuts(
+                &ctx,
+                &mip,
+                vec![
+                    make_worker_result(clock::WorkerId::MAIN, vec![high_dyn_heur]),
+                    make_worker_result(clock::WorkerId::new(1), Vec::new()),
+                ],
+            ),
+            0
+        );
+
+        // High-dynamism non-binary exact lazy cut must be accepted for BOTH 1-worker and 2-worker epochs.
+        let lazy_row = milp_core::problem::constraint::LinearConstraint::new(
+            vec![(x0, 1), (x1, 1_000)],
+            domain::Range::AtMost(5_000),
+        );
+        let high_dyn_lazy = crate::branch::candidate_lazy::lazy_rows_to_cuts(
+            &[(milp_core::space::lazy::Id::new(0), lazy_row)],
+            &ctx.problems.postsolve,
+            ctx.objective.base_validity,
+        )
+        .cuts
+        .pop()
+        .unwrap();
+        assert!(crate::branch::candidate_lazy::is_exact_lazy_cut(
+            &high_dyn_lazy
+        ));
+
+        assert_eq!(
+            run_epoch_with_cuts(
+                &ctx,
+                &mip,
+                vec![make_worker_result(
+                    clock::WorkerId::MAIN,
+                    vec![high_dyn_lazy.clone()],
+                )],
+            ),
+            1
+        );
+        assert_eq!(
+            run_epoch_with_cuts(
+                &ctx,
+                &mip,
+                vec![
+                    make_worker_result(clock::WorkerId::MAIN, vec![high_dyn_lazy]),
+                    make_worker_result(clock::WorkerId::new(1), Vec::new()),
+                ],
+            ),
+            1
+        );
+    }
 }

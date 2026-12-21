@@ -28,13 +28,35 @@ pub(super) fn solve_trivial_components(
     clock: &mut clock::DetClock,
 ) -> Result<record::ComponentReport, record::Contradiction> {
     let mut solved_trivial = 0_usize;
-    let exact_holds = problem
-        .objectives()
-        .levels()
-        .all(|(_, lvl)| lvl.rule() == problem::objective::HoldRule::exact());
-    let single_obj = ws.form.objectives.len() <= 1;
+    let levels: Vec<_> = problem.objectives().levels().map(|(_, lvl)| lvl).collect();
+    let (active_objs, can_solve_lex) = if levels.is_empty() {
+        let mut fallback = Vec::with_capacity(ws.form.objectives.len());
+        for i in 0..ws.form.objectives.len() {
+            if let Ok(slot) = u32::try_from(i) {
+                fallback.push(problem::objective::ObjectiveId::new(slot));
+            }
+        }
+        (fallback, true)
+    } else {
+        let exact_holds = levels
+            .iter()
+            .all(|lvl| lvl.rule() == problem::objective::HoldRule::exact());
+        let unit_grid = levels.iter().all(|lvl| lvl.grid().is_none_or(|g| g <= 1));
+        let single_level = levels.len() <= 1;
+        let mut active = Vec::with_capacity(levels.len());
+        for lvl in &levels {
+            if lvl.objective().slot() >= ws.form.objectives.len() {
+                return Ok(record::ComponentReport {
+                    total_components: decomp.components.len(),
+                    solved_trivial: 0,
+                });
+            }
+            active.push(lvl.objective());
+        }
+        (active, (exact_holds || single_level) && unit_grid)
+    };
 
-    if matches!(acceptance, space::Acceptance::Refusing) {
+    if matches!(acceptance, space::Acceptance::Refusing) || !can_solve_lex {
         return Ok(record::ComponentReport {
             total_components: decomp.components.len(),
             solved_trivial: 0,
@@ -50,7 +72,7 @@ pub(super) fn solve_trivial_components(
         }
 
         if comp.rows.is_empty() && comp.indicators.is_empty() && comp.cardinalities.is_empty() {
-            if solve_zero_constraint_component(ws, comp, exact_holds || single_obj, clock)? {
+            if solve_zero_constraint_component(ws, comp, &active_objs, clock)? {
                 solved_trivial = solved_trivial.saturating_add(1);
                 ws.log.counts.trivial_blocks_solved =
                     ws.log.counts.trivial_blocks_solved.saturating_add(1);
@@ -58,9 +80,8 @@ pub(super) fn solve_trivial_components(
             continue;
         }
 
-        if (exact_holds || single_obj)
-            && comp.cols.len() <= TINY_BLOCK_MAX_COLS
-            && solve_tiny_integer_component(ws, comp, clock)?
+        if comp.cols.len() <= TINY_BLOCK_MAX_COLS
+            && solve_tiny_integer_component(ws, comp, &active_objs, clock)?
         {
             solved_trivial = solved_trivial.saturating_add(1);
             ws.log.counts.trivial_blocks_solved =
@@ -96,6 +117,26 @@ fn component_eligible(ws: &working::Working, comp: &component::Component) -> boo
             return false;
         }
     }
+    for &i_idx in &comp.indicators {
+        if ws
+            .form
+            .indicators
+            .get(i_idx)
+            .is_some_and(|ind| ind.guard == working::Guard::Protected)
+        {
+            return false;
+        }
+    }
+    for &k_idx in &comp.cardinalities {
+        if ws
+            .form
+            .cardinalities
+            .get(k_idx)
+            .is_some_and(|c| c.guard == working::Guard::Protected)
+        {
+            return false;
+        }
+    }
 
     true
 }
@@ -103,13 +144,9 @@ fn component_eligible(ws: &working::Working, comp: &component::Component) -> boo
 fn solve_zero_constraint_component(
     ws: &mut working::Working,
     comp: &component::Component,
-    exact_levels: bool,
+    active_objs: &[problem::objective::ObjectiveId],
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    if !exact_levels && ws.form.objectives.len() > 1 {
-        return Ok(false);
-    }
-
     for &slot in &comp.cols {
         let idx = slot as usize;
         let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
@@ -117,13 +154,16 @@ fn solve_zero_constraint_component(
         };
         clock.record(clock::CounterFamily::Scan, 1);
 
-        // Lexicographic sign of column across objectives: first non-zero objective coefficient fixes direction!
+        // Lexicographic sign of column across active levels in priority order:
+        // first non-zero coefficient fixes direction.
         let mut first_sign: i128 = 0;
-        for obj in &ws.form.objectives {
-            let c = obj.terms.get(&slot).copied().unwrap_or(0);
-            if c != 0 {
-                first_sign = c;
-                break;
+        for &obj_id in active_objs {
+            if let Some(obj) = ws.form.objectives.get(obj_id.slot()) {
+                let c = obj.terms.get(&slot).copied().unwrap_or(0);
+                if c != 0 {
+                    first_sign = c;
+                    break;
+                }
             }
         }
 
@@ -176,6 +216,7 @@ fn solve_zero_constraint_component(
 fn solve_tiny_integer_component(
     ws: &mut working::Working,
     comp: &component::Component,
+    active_objs: &[problem::objective::ObjectiveId],
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let mut domain_sizes = 1_usize;
@@ -217,6 +258,7 @@ fn solve_tiny_integer_component(
     if enum_block_dfs(
         ws,
         comp,
+        active_objs,
         &ranges,
         0,
         &mut current,
@@ -302,9 +344,11 @@ fn solve_tiny_integer_component(
 #[derive(Clone, Copy, Debug)]
 struct ExactOverflow;
 
+#[expect(clippy::too_many_arguments, reason = "recursive block DFS state")]
 fn enum_block_dfs(
     ws: &working::Working,
     comp: &component::Component,
+    active_objs: &[problem::objective::ObjectiveId],
     ranges: &[(u32, i64, i64)],
     depth: usize,
     current: &mut [i64],
@@ -315,7 +359,7 @@ fn enum_block_dfs(
         if !block_point_feasible(ws, comp, ranges, current)? {
             return Ok(());
         }
-        let rank = eval_lex_rank(ws, ranges, current)?;
+        let rank = eval_lex_rank(ws, active_objs, ranges, current)?;
         if best_rank.as_ref().is_none_or(|b| &rank < b) {
             *best_rank = Some(rank);
             *best_point = Some(current.to_vec());
@@ -332,6 +376,7 @@ fn enum_block_dfs(
         enum_block_dfs(
             ws,
             comp,
+            active_objs,
             ranges,
             depth.saturating_add(1),
             current,
@@ -431,13 +476,14 @@ fn block_point_feasible(
 
 fn eval_lex_rank(
     ws: &working::Working,
+    active_objs: &[problem::objective::ObjectiveId],
     ranges: &[(u32, i64, i64)],
     vals: &[i64],
 ) -> Result<Vec<i128>, ExactOverflow> {
-    ws.form
-        .objectives
+    active_objs
         .iter()
-        .map(|obj| {
+        .map(|obj_id| {
+            let obj = ws.form.objectives.get(obj_id.slot()).ok_or(ExactOverflow)?;
             ranges
                 .iter()
                 .enumerate()
@@ -540,5 +586,133 @@ mod tests {
         assert_eq!(report.solved_trivial, 0);
         assert!(ws.fixed_value(0).is_none());
         assert!(ws.fixed_value(1).is_none());
+    }
+
+    #[test]
+    fn trivial_solver_respects_level_priority_unreferenced_objectives_and_grid() {
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(1));
+
+        // 1. Reversed priority order on zero-constraint component: obj0 = x, obj1 = -x,
+        //    levels = [obj1 (Exact), obj0 (Exact)] => true optimum is x = 1.
+        let mut b1 = problem::builder::Builder::new();
+        let x1 = b1.add_binary().expect("x1");
+        let o1_0 = b1.objective(vec![(x1, 1)]).expect("o1_0");
+        let o1_1 = b1.objective(vec![(x1, -1)]).expect("o1_1");
+        b1.level(problem::objective::Level::new(
+            o1_1,
+            0,
+            None,
+            problem::objective::HoldRule::exact(),
+            None,
+            problem::objective::Position::Earlier,
+        ))
+        .expect("lvl0");
+        b1.level(problem::objective::Level::new(
+            o1_0,
+            0,
+            None,
+            problem::objective::HoldRule::exact(),
+            None,
+            problem::objective::Position::Last,
+        ))
+        .expect("lvl1");
+        let prob1 = b1.build().expect("prob1");
+        let mut clk1 = test_clock();
+        let mut ws1 = working::Working::from_problem(&prob1, None, &mut clk1).expect("ws1");
+        let decomp1 = component::decompose(&ws1, &mut clk1);
+        let rep1 = trivial::solve_trivial_components(
+            &mut ws1,
+            &prob1,
+            &decomp1,
+            space::Acceptance::Every,
+            None,
+            &mut clk1,
+        )
+        .expect("ok");
+        assert_eq!(rep1.solved_trivial, 1);
+        assert_eq!(ws1.fixed_value(0), Some(1));
+
+        // 2. Reversed priority order + unreferenced objective on tiny integer block.
+        let mut b2 = problem::builder::Builder::new();
+        let x2 = b2.add_binary().expect("x2");
+        let y2 = b2.add_binary().expect("y2");
+        b2.add_linear_domain(vec![(x2, 1), (y2, 1)], domain::Range::AtMost(1), tag)
+            .expect("r2");
+        let _unref = b2.objective(vec![(x2, 100)]).expect("unref");
+        let o2_1 = b2.objective(vec![(x2, -1)]).expect("o2_1");
+        let o2_2 = b2.objective(vec![(y2, -1)]).expect("o2_2");
+        b2.level(problem::objective::Level::new(
+            o2_1,
+            0,
+            None,
+            problem::objective::HoldRule::exact(),
+            None,
+            problem::objective::Position::Earlier,
+        ))
+        .expect("lvl2_0");
+        b2.level(problem::objective::Level::new(
+            o2_2,
+            0,
+            None,
+            problem::objective::HoldRule::exact(),
+            None,
+            problem::objective::Position::Last,
+        ))
+        .expect("lvl2_1");
+        let prob2 = b2.build().expect("prob2");
+        let mut clk2 = test_clock();
+        let mut ws2 = working::Working::from_problem(&prob2, None, &mut clk2).expect("ws2");
+        let decomp2 = component::decompose(&ws2, &mut clk2);
+        let rep2 = trivial::solve_trivial_components(
+            &mut ws2,
+            &prob2,
+            &decomp2,
+            space::Acceptance::Every,
+            None,
+            &mut clk2,
+        )
+        .expect("ok");
+        assert_eq!(rep2.solved_trivial, 1);
+        assert_eq!(ws2.fixed_value(0), Some(1));
+        assert_eq!(ws2.fixed_value(1), Some(0));
+
+        // 3. Earlier level with grid > 1 must decline solving.
+        let mut b3 = problem::builder::Builder::new();
+        let x3 = b3.add_binary().expect("x3");
+        let o3_0 = b3.objective(vec![(x3, 1)]).expect("o3_0");
+        let o3_1 = b3.objective(vec![(x3, -1)]).expect("o3_1");
+        b3.level(problem::objective::Level::new(
+            o3_0,
+            0,
+            Some(2),
+            problem::objective::HoldRule::exact(),
+            None,
+            problem::objective::Position::Earlier,
+        ))
+        .expect("lvl3_0");
+        b3.level(problem::objective::Level::new(
+            o3_1,
+            0,
+            None,
+            problem::objective::HoldRule::exact(),
+            None,
+            problem::objective::Position::Last,
+        ))
+        .expect("lvl3_1");
+        let prob3 = b3.build().expect("prob3");
+        let mut clk3 = test_clock();
+        let mut ws3 = working::Working::from_problem(&prob3, None, &mut clk3).expect("ws3");
+        let decomp3 = component::decompose(&ws3, &mut clk3);
+        let rep3 = trivial::solve_trivial_components(
+            &mut ws3,
+            &prob3,
+            &decomp3,
+            space::Acceptance::Every,
+            None,
+            &mut clk3,
+        )
+        .expect("ok");
+        assert_eq!(rep3.solved_trivial, 0);
+        assert!(ws3.fixed_value(0).is_none());
     }
 }

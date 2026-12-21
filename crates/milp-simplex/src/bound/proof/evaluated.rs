@@ -2,10 +2,10 @@
 
 use std::cmp::Ordering;
 
+use milp_core::index::{self, Key as _};
 use milp_exact::value;
 
 use crate::bound::{self, correction, effort, evaluation, listing, multiplier};
-use crate::index::{self, Key as _};
 use crate::model::{self, column, row};
 use crate::sparse::scattered;
 use crate::{scale, session, slot, state};

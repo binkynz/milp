@@ -98,11 +98,17 @@ fn objective_rescale_hold_limit_computes_exact_tolerance_in_original_z_space() {
         number::Rational::from(1150)
     );
     assert_eq!(
-        min_scaled.unscale(&min_scaled.hold_limit(tol_rule, &y_min).unwrap()),
-        min_unit.unscale(&min_unit.hold_limit(tol_rule, &y_min_unit).unwrap())
+        min_scaled
+            .unscale(&min_scaled.hold_limit(tol_rule, &y_min).unwrap())
+            .unwrap(),
+        min_unit
+            .unscale(&min_unit.hold_limit(tol_rule, &y_min_unit).unwrap())
+            .unwrap()
     );
     assert_eq!(
-        min_scaled.unscale(&min_scaled.hold_limit(abs_rule, &y_min).unwrap()),
+        min_scaled
+            .unscale(&min_scaled.hold_limit(abs_rule, &y_min).unwrap())
+            .unwrap(),
         number::Rational::from(17)
     );
 
@@ -124,11 +130,17 @@ fn objective_rescale_hold_limit_computes_exact_tolerance_in_original_z_space() {
         number::Rational::from(-850)
     );
     assert_eq!(
-        max_scaled.unscale(&max_scaled.hold_limit(tol_rule, &y_max).unwrap()),
-        max_unit.unscale(&max_unit.hold_limit(tol_rule, &y_max_unit).unwrap())
+        max_scaled
+            .unscale(&max_scaled.hold_limit(tol_rule, &y_max).unwrap())
+            .unwrap(),
+        max_unit
+            .unscale(&max_unit.hold_limit(tol_rule, &y_max_unit).unwrap())
+            .unwrap()
     );
     assert_eq!(
-        max_scaled.unscale(&max_scaled.hold_limit(abs_rule, &y_max).unwrap()),
+        max_scaled
+            .unscale(&max_scaled.hold_limit(abs_rule, &y_max).unwrap())
+            .unwrap(),
         number::Rational::from(13)
     );
 
@@ -160,7 +172,7 @@ fn objective_rescale_absolute_ratio_handles_minimize_and_maximize() {
     let y_min_limit = min_scaled.hold_limit(quarter, &y_min).unwrap();
     assert_eq!(y_min_limit, number::Rational::from(5));
     assert_eq!(
-        min_scaled.unscale(&y_min_limit),
+        min_scaled.unscale(&y_min_limit).unwrap(),
         number::Rational::new(7, 4).unwrap()
     );
 
@@ -174,8 +186,31 @@ fn objective_rescale_absolute_ratio_handles_minimize_and_maximize() {
     let y_max_limit = max_scaled.hold_limit(quarter, &y_max).unwrap();
     assert_eq!(y_max_limit, number::Rational::from(-3));
     assert_eq!(
-        max_scaled.unscale(&y_max_limit),
+        max_scaled.unscale(&y_max_limit).unwrap(),
         number::Rational::new(5, 4).unwrap()
+    );
+}
+
+#[test]
+fn objective_rescale_unscale_rejects_non_positive_sigma() {
+    let zero_scale = scale::ObjectiveRescale::new(
+        raw::RawSense::Minimize,
+        number::Rational::zero(),
+        number::Rational::from(7),
+    );
+    assert_eq!(
+        zero_scale.unscale(&number::Rational::from(42)),
+        Err(scale::ScaleError::ZeroObjectiveScale)
+    );
+
+    let neg_scale = scale::ObjectiveRescale::new(
+        raw::RawSense::Maximize,
+        number::Rational::from(-2),
+        number::Rational::from(7),
+    );
+    assert_eq!(
+        neg_scale.unscale(&number::Rational::from(42)),
+        Err(scale::ScaleError::ZeroObjectiveScale)
     );
 }
 

@@ -1,6 +1,8 @@
 //! Growable per-line entry arena with spare slots and automatic compaction, because factorisation and updates reuse line storage across pivots.
 
-use crate::{index, session};
+use milp_core::index;
+
+use crate::session;
 
 const MINIMUM_CAPACITY: u32 = 4;
 

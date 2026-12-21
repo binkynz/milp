@@ -39,6 +39,7 @@ pub enum Sense {
 
 impl Sense {
     /// Returns the single-character VIPR 1.0 sense token (`"G"`, `"L"`, or `"E"`).
+    #[must_use]
     pub fn token(self) -> &'static str {
         match self {
             Sense::AtLeast => "G",
@@ -93,6 +94,7 @@ pub struct Constraint {
 
 impl Constraint {
     /// Creates a named constraint; `terms = None` uses the VIPR `OBJ` shorthand.
+    #[must_use]
     pub fn new(
         name: String,
         sense: Sense,
@@ -108,21 +110,25 @@ impl Constraint {
     }
 
     /// Constraint identifier name.
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Constraint relation sense.
+    #[must_use]
     pub fn sense(&self) -> Sense {
         self.sense
     }
 
     /// Explicit `(variable_index, coefficient)` terms, or `None` for `OBJ`.
+    #[must_use]
     pub fn terms(&self) -> Option<&[(usize, num_rational::BigRational)]> {
         self.terms.as_deref()
     }
 
     /// Right-hand side value.
+    #[must_use]
     pub fn rhs(&self) -> &num_rational::BigRational {
         &self.rhs
     }
@@ -150,6 +156,7 @@ impl fmt::Display for Constraint {
 }
 
 /// Justification clause for a derived VIPR 1.0 line (`asm`, `lin`, `rnd`, or `uns`).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reason {
     /// Local assumption (`asm`).
@@ -196,6 +203,7 @@ pub struct Derivation {
 
 impl Derivation {
     /// Creates a derived proof line with permanent lifetime (`-1`).
+    #[must_use]
     pub fn new(constraint: Constraint, reason: Reason) -> Derivation {
         Derivation {
             constraint,
@@ -205,6 +213,7 @@ impl Derivation {
     }
 
     /// Creates a derived proof line with an explicit VIPR last-use `lifetime` index.
+    #[must_use]
     pub fn with_lifetime(constraint: Constraint, reason: Reason, lifetime: i64) -> Derivation {
         Derivation {
             constraint,
@@ -214,16 +223,19 @@ impl Derivation {
     }
 
     /// Derived constraint statement.
+    #[must_use]
     pub fn constraint(&self) -> &Constraint {
         &self.constraint
     }
 
     /// Justification clause.
+    #[must_use]
     pub fn reason(&self) -> &Reason {
         &self.reason
     }
 
     /// VIPR lifetime marker (`-1` if retained through the end of the proof).
+    #[must_use]
     pub fn lifetime(&self) -> i64 {
         self.lifetime
     }
@@ -253,6 +265,7 @@ pub struct Problem {
 impl Problem {
     /// Creates a VIPR problem header with variable `names`, `integer` indices, objective `sense`
     /// and nonzero `objective` terms, `constraints`, and leading `bounds` constraint count.
+    #[must_use]
     pub fn new(
         names: Vec<String>,
         integer: Vec<usize>,
@@ -272,31 +285,37 @@ impl Problem {
     }
 
     /// Variable names in column order.
+    #[must_use]
     pub fn names(&self) -> &[String] {
         &self.names
     }
 
     /// Indices of integer-constrained variables.
+    #[must_use]
     pub fn integer(&self) -> &[usize] {
         &self.integer
     }
 
     /// Optimization direction.
+    #[must_use]
     pub fn sense(&self) -> Direction {
         self.sense
     }
 
     /// Nonzero objective `(variable_index, coefficient)` terms.
+    #[must_use]
     pub fn objective(&self) -> &[(usize, num_rational::BigRational)] {
         &self.objective
     }
 
     /// Initial constraints (variable bounds followed by linear rows).
+    #[must_use]
     pub fn constraints(&self) -> &[Constraint] {
         &self.constraints
     }
 
     /// Count of leading constraints that represent simple variable bounds.
+    #[must_use]
     pub fn bounds(&self) -> usize {
         self.bounds
     }
@@ -313,6 +332,7 @@ pub struct Writer<'w> {
 
 impl<'w> Writer<'w> {
     /// Creates a VIPR 1.0 writer for `problem`, `derived`, `claim`, and optional primal witness.
+    #[must_use]
     pub fn new(
         problem: &'w Problem,
         derived: &'w Lines,

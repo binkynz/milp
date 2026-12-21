@@ -61,7 +61,7 @@ fn lex_levels_hold_rules_exact_absolute_and_relative_produce_distinct_optima() {
     assert_eq!(opt_a.get(y_a).unwrap(), &exact::Rational::ONE);
     assert_eq!(
         opt_a.levels().first().unwrap().hold,
-        outcome::LevelHold::Enforced(exact::Rational::from(2))
+        outcome::LevelHold::Enforced(exact::Rational::from(5))
     );
 
     // 3. Relative hold (50% of optimal 2 = 1): x <= 2 * (1 + 1/2) = 3 => secondary = 3 + 2 = 5.
@@ -77,6 +77,10 @@ fn lex_levels_hold_rules_exact_absolute_and_relative_produce_distinct_optima() {
         &[exact::Rational::from(3), exact::Rational::from(5)]
     );
     assert_eq!(opt_r.get(x_r).unwrap(), &exact::Rational::from(3));
+    assert_eq!(
+        opt_r.levels().first().unwrap().hold,
+        outcome::LevelHold::Enforced(exact::Rational::from(3))
+    );
 }
 
 #[test]

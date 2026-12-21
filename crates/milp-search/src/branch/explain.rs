@@ -628,7 +628,7 @@ mod tests {
         let prob = mb.build().unwrap();
         let km = model::Model::from_problem(&prob).unwrap();
 
-        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr = trail::BranchTrail::from_model(&km);
         let _ = tr
             .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -674,7 +674,7 @@ mod tests {
         let prob = mb.build().unwrap();
         let km = model::Model::from_problem(&prob).unwrap();
 
-        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr = trail::BranchTrail::from_model(&km);
         // Tighten c1 >= 39 and c2 <= 54 and decide b = 1 -> min activity 39 - 54 + 60 = 45 > 44.
         let _ = tr
             .push_decision(kernel_trail::Literal::lower(b, 1), trail::BoxOrigin::Exact)
@@ -731,7 +731,7 @@ mod tests {
         .unwrap();
         let prob2 = mb2.build().unwrap();
         let km2 = model::Model::from_problem(&prob2).unwrap();
-        let mut tr2 = trail::BranchTrail::from_model(&km2, prob2.validity());
+        let mut tr2 = trail::BranchTrail::from_model(&km2);
         let _ = tr2
             .push_decision(kernel_trail::Literal::lower(rb, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -793,8 +793,7 @@ mod tests {
         let ctx = state::LevelContext::new(bundle, 0, None);
         let mip = policy::MipPolicy::default();
 
-        let mut tr =
-            trail::BranchTrail::from_model(&ctx.problems.kernel_model, ctx.objective.base_validity);
+        let mut tr = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
         let mut lp =
             session::LpSession::from_kernel_model(&ctx.problems.kernel_model, mip.lp_bridge)
                 .unwrap();
@@ -888,7 +887,7 @@ mod tests {
             .unwrap();
             let prob = mb.build().unwrap();
             let km = model::Model::from_problem(&prob).unwrap();
-            let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+            let mut tr = trail::BranchTrail::from_model(&km);
             let _ = tr
                 .push_decision(kernel_trail::Literal::upper(y, 0), trail::BoxOrigin::Exact)
                 .unwrap();
@@ -941,7 +940,7 @@ mod tests {
         let row_id = km.linear_rows().first().expect("row").id;
         let derived = kernel_trail::Literal::lower(x0, 1);
 
-        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr = trail::BranchTrail::from_model(&km);
         let _ = tr
             .push_decision(kernel_trail::Literal::upper(x1, 0), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1004,7 +1003,7 @@ mod tests {
         let prob_steered = mb_steered.build().unwrap();
         let km_steered = model::Model::from_problem(&prob_steered).unwrap();
         let srow_id = km_steered.linear_rows().first().expect("row").id;
-        let mut tr_steered = trail::BranchTrail::from_model(&km_steered, prob_steered.validity());
+        let mut tr_steered = trail::BranchTrail::from_model(&km_steered);
         let _ = tr_steered
             .push_decision(
                 kernel_trail::Literal::upper(sx1, 0),
@@ -1079,7 +1078,7 @@ mod tests {
             validity: structure::global_validity(),
         });
 
-        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr = trail::BranchTrail::from_model(&km);
         let _ = tr
             .push_decision(kernel_trail::Literal::upper(x0, 0), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1213,7 +1212,7 @@ mod tests {
         st_amo
             .cliques
             .insert(st.cliques.records().get(amo_idx).unwrap().clone());
-        let mut tr1 = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr1 = trail::BranchTrail::from_model(&km);
         let _ = tr1
             .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1254,7 +1253,7 @@ mod tests {
         );
 
         // 2) AtMostOne true_count > 1 conflict.
-        let mut tr2 = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr2 = trail::BranchTrail::from_model(&km);
         let _ = tr2
             .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1293,7 +1292,7 @@ mod tests {
         st_eo
             .cliques
             .insert(st.cliques.records().get(eo_idx).unwrap().clone());
-        let mut tr3 = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr3 = trail::BranchTrail::from_model(&km);
         let _ = tr3
             .push_decision(kernel_trail::Literal::upper(x0, 0), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1388,10 +1387,7 @@ mod tests {
             let bundle = state::ProblemBundle::unreduced(prob).unwrap();
             let ctx = state::LevelContext::new(bundle, 0, None);
             let mip = policy::MipPolicy::default();
-            let mut tr = trail::BranchTrail::from_model(
-                &ctx.problems.kernel_model,
-                ctx.objective.base_validity,
-            );
+            let mut tr = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
             let mut lp =
                 session::LpSession::from_kernel_model(&ctx.problems.kernel_model, mip.lp_bridge)
                     .unwrap();
@@ -1487,7 +1483,7 @@ mod tests {
             .unwrap();
             let prob = mb.build().unwrap();
             let km = Arc::new(model::Model::from_problem(&prob).unwrap());
-            let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+            let mut tr = trail::BranchTrail::from_model(&km);
             let _ = tr
                 .push_decision(kernel_trail::Literal::upper(x0, 0), trail::BoxOrigin::Exact)
                 .unwrap();
@@ -1553,7 +1549,7 @@ mod tests {
             .unwrap();
             let prob = mb.build().unwrap();
             let km = Arc::new(model::Model::from_problem(&prob).unwrap());
-            let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+            let mut tr = trail::BranchTrail::from_model(&km);
             let _ = tr
                 .push_decision(kernel_trail::Literal::lower(y, 1), trail::BoxOrigin::Exact)
                 .unwrap();
@@ -1613,7 +1609,7 @@ mod tests {
             .unwrap();
             let prob2 = mb2.build().unwrap();
             let km2 = Arc::new(model::Model::from_problem(&prob2).unwrap());
-            let mut tr2 = trail::BranchTrail::from_model(&km2, prob2.validity());
+            let mut tr2 = trail::BranchTrail::from_model(&km2);
             let _ = tr2
                 .push_decision(kernel_trail::Literal::upper(y2, 0), trail::BoxOrigin::Exact)
                 .unwrap();
@@ -1673,7 +1669,7 @@ mod tests {
             });
 
             // Binary-binary implication conflict.
-            let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+            let mut tr = trail::BranchTrail::from_model(&km);
             let _ = tr
                 .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
                 .unwrap();
@@ -1710,7 +1706,7 @@ mod tests {
             );
 
             // Binary-to-continuous implication conflict (c >= 5 at root falsifies c <= 4).
-            let mut tr_c = trail::BranchTrail::from_model(&km, prob.validity());
+            let mut tr_c = trail::BranchTrail::from_model(&km);
             let _ = tr_c
                 .push_decision(kernel_trail::Literal::upper(x0, 0), trail::BoxOrigin::Exact)
                 .unwrap();
@@ -1867,7 +1863,7 @@ mod tests {
                 .at_cutoff(),
         });
 
-        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr = trail::BranchTrail::from_model(&km);
         let _ = tr
             .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1947,7 +1943,7 @@ mod tests {
         let prob = mb.build().unwrap();
         let km = model::Model::from_problem(&prob).unwrap();
 
-        let tr_empty = trail::BranchTrail::from_model(&km, prob.validity());
+        let tr_empty = trail::BranchTrail::from_model(&km);
         // Unforced (zero fixed ones for AtMost(1)).
         assert_eq!(
             explain::explain_trail_bound(
@@ -1960,7 +1956,7 @@ mod tests {
             explain::ExplainOutcome::Unexplainable
         );
 
-        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        let mut tr = trail::BranchTrail::from_model(&km);
         let _ = tr
             .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
             .unwrap();

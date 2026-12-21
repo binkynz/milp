@@ -396,6 +396,12 @@ fn from_value_preserves_full_odd_denominator_when_shift_overflows_u128() {
             num_bigint::BigInt::from(i128::MIN)
         )
     );
+
+    for bad in [
+        "1e++2", "1e+-2", "1e-+2", "1e--2", "1E++2", "1d+-2", "1D++2",
+    ] {
+        assert!(bad.parse::<number::Rational>().is_err(), "{bad}");
+    }
 }
 
 proptest! {

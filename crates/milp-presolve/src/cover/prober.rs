@@ -87,6 +87,9 @@ impl SwitchProber {
         r_idx: usize,
         clock: &mut clock::DetClock,
     ) -> Option<math::Span> {
+        if self.rows.is_overflowed(r_idx) {
+            return None;
+        }
         if let Some(span) = self.rows.get_stamped(r_idx) {
             return Some(span);
         }
@@ -237,13 +240,21 @@ impl SwitchProber {
                         let Some(mut span) = self.ensure_row_span(ws, r_idx, clock) else {
                             continue;
                         };
-                        if !disjunctive_eval::apply_coeff_delta(
+                        match disjunctive_eval::apply_coeff_delta(
                             &mut span,
                             coeff,
                             old_box.as_tuple(),
                             new_box.as_tuple(),
                         ) {
-                            continue;
+                            disjunctive_eval::DeltaOutcome::Updated => {}
+                            disjunctive_eval::DeltaOutcome::Unchanged => continue,
+                            disjunctive_eval::DeltaOutcome::Overflow => {
+                                // Skip eager recomputation here because `self.cols.boxes_view(ws)`
+                                // includes queued, unflushed overrides whose deltas would be
+                                // applied a second time when popped later in this branch.
+                                self.rows.mark_overflowed(r_idx);
+                                continue;
+                            }
                         }
                         self.rows.update(r_idx, span);
                         clock.record(clock::CounterFamily::Propagation, 1);
@@ -530,5 +541,175 @@ impl SwitchProber {
             .collect();
 
         disjunctive::BranchOutcome::Feasible { changes }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+    use milp_model::kernel;
+
+    use crate::{disjunctive, working};
+
+    #[test]
+    fn switch_prober_marks_row_overflowed_when_delta_and_recompute_overflow() {
+        const COEFF: i64 = 9_000_000_000_000_000_000;
+        const B: i64 = domain::BOUND_LIMIT;
+        const N_FIXED: usize = 2_098;
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let y = b.add_binary().expect("y");
+        let x1 = b
+            .sided(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Finite(-B),
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("x1"),
+            )
+            .expect("add x1");
+        let mut terms = Vec::with_capacity(N_FIXED + 2);
+        terms.push((x1, 1_i64));
+        for _ in 0..N_FIXED {
+            let z = b.add_continuous(B, B).expect("z");
+            terms.push((z, 1_i64));
+        }
+        let x0 = b.add_continuous(0, B).expect("x0");
+        terms.push((x0, 1_i64));
+        b.add_linear(
+            terms,
+            problem::scalar::LinearRange::le(i64::MAX),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("r0");
+        b.add_linear(
+            [(x0, 1_i64), (y, -1_i64)],
+            problem::scalar::LinearRange::ge(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("r1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(y, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        if let Some(r0) = ws.form.rows.get_mut(0) {
+            for (_, coeff) in &mut r0.terms {
+                *coeff = COEFF;
+            }
+        }
+        let y_slot = u32::try_from(y.slot()).expect("y_slot");
+        if let Some(r1) = ws.form.rows.get_mut(1) {
+            for (slot, coeff) in &mut r1.terms {
+                if *slot == y_slot {
+                    *coeff = -B;
+                }
+            }
+        }
+
+        let imp = kernel::structure::ImplicationTable::new();
+        let mut prober = super::SwitchProber::new(&ws);
+        let out = prober.probe_branch(&ws, &imp, y_slot, 1, None, &mut clk);
+        assert!(matches!(out, disjunctive::BranchOutcome::Feasible { .. }));
+        assert!(prober.rows.is_overflowed(0));
+        assert!(prober.ensure_row_span(&ws, 0, &mut clk).is_none());
+
+        prober.begin_branch();
+        assert!(!prober.rows.is_overflowed(0));
+    }
+
+    #[test]
+    fn switch_prober_queued_override_overflow_avoids_false_infeasibility() {
+        const COEFF: i64 = 9_000_000_000_000_000_000;
+        const B: i64 = domain::BOUND_LIMIT;
+        const N_FIXED: usize = 2_098;
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let y = b.add_binary().expect("y");
+        let x0 = b.add_continuous(0, B).expect("x0");
+        let x1 = b
+            .sided(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Finite(-B),
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("x1"),
+            )
+            .expect("add x1");
+        let x2 = b
+            .sided(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Finite(0),
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("x2"),
+            )
+            .expect("add x2");
+        let mut terms = Vec::with_capacity(N_FIXED + 3);
+        terms.push((x0, 1_i64));
+        terms.push((x1, 1_i64));
+        terms.push((x2, 1_i64));
+        for _ in 0..N_FIXED {
+            let z = b.add_continuous(B, B).expect("z");
+            terms.push((z, 1_i64));
+        }
+        b.add_linear(
+            terms,
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("r0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(y, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let x2_slot = u32::try_from(x2.slot()).expect("x2_slot");
+        if let Some(r0) = ws.form.rows.get_mut(0) {
+            for (slot, coeff) in &mut r0.terms {
+                if *slot != x2_slot {
+                    *coeff = COEFF;
+                }
+            }
+        }
+
+        // Queue x0 (overflows apply_coeff_delta) before x1 (closes open lower bound)
+        // while x2 remains open below so r0 stays feasible.
+        let mut imp = kernel::structure::ImplicationTable::new();
+        let validity = kernel::structure::global_validity();
+        imp.insert(kernel::structure::ImplicationEdge {
+            trigger: kernel::trail::Literal::lower(y, 1),
+            implied: kernel::trail::Literal::lower(x0, B),
+            support: None,
+            validity,
+        });
+        imp.insert(kernel::structure::ImplicationEdge {
+            trigger: kernel::trail::Literal::lower(y, 1),
+            implied: kernel::trail::Literal::lower(x1, -B),
+            support: None,
+            validity,
+        });
+
+        let y_slot = u32::try_from(y.slot()).expect("y_slot");
+        let mut prober = super::SwitchProber::new(&ws);
+        let out = prober.probe_branch(&ws, &imp, y_slot, 1, None, &mut clk);
+        assert!(matches!(out, disjunctive::BranchOutcome::Feasible { .. }));
+        assert!(prober.rows.is_overflowed(0));
+        assert!(prober.ensure_row_span(&ws, 0, &mut clk).is_none());
     }
 }

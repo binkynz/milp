@@ -43,6 +43,7 @@ pub struct ExactLpSession {
     policy: simplex_policy::SimplexPolicy,
     model: SessionModel,
     trail: Vec<trail::TrailEntry>,
+    next_trail_stamp: u64,
     pivots_offset: u64,
     work_sub_ticks: u64,
 }
@@ -86,6 +87,7 @@ impl ExactLpSession {
             policy,
             model,
             trail: Vec::new(),
+            next_trail_stamp: 1,
             pivots_offset: 0,
             work_sub_ticks: 0,
         })
@@ -218,7 +220,10 @@ impl ExactLpSession {
             .iter()
             .map(|&(cid, c)| (cid.slot(), c))
             .collect();
-        let obj_rescale = match prob.rescale().and_then(|rs| rs.objectives().first()) {
+        let obj_rescale = match prob
+            .rescale()
+            .and_then(|rs| rs.objectives().get(lvl0.objective().slot()))
+        {
             Some(or) => or.clone(),
             None => milp_core::scale::ObjectiveRescale::new(
                 milp_core::raw::RawSense::Minimize,
@@ -284,12 +289,9 @@ impl ExactLpSession {
         &self.model
     }
 
-    /// Returns the active unscaled exact `(lower, upper)` bounds of `var`, or `None` if unknown.
+    /// Returns the active unscaled exact bounds of `var`, or `None` if unknown.
     #[must_use]
-    pub fn bounds(
-        &self,
-        var: crate::Var,
-    ) -> Option<(Option<number::Rational>, Option<number::Rational>)> {
+    pub fn bounds(&self, var: crate::Var) -> Option<scale::EndpointPair<number::Rational>> {
         self.model.unscaled_bounds(var)
     }
 
@@ -344,6 +346,7 @@ impl crate::ExactLpRelaxation for ExactLpSession {
                 session: &mut self.session,
                 policy: self.policy,
                 trail: &mut self.trail,
+                next_trail_stamp: &mut self.next_trail_stamp,
                 pivots_offset: &mut self.pivots_offset,
             },
             var,
@@ -388,6 +391,7 @@ impl crate::ExactLpRelaxation for ExactLpSession {
             self.solver_id,
             self.model.scale_gen(),
             self.trail.len(),
+            self.trail.last().map(trail::TrailEntry::stamp),
             self.session.mark(),
         )
     }

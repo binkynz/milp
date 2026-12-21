@@ -27,6 +27,15 @@ mod tests;
 
 use crate::{self as search, barrier, commit, holds, pure_lp, restart, root};
 
+/// Search-loop accounting bundles charged and observed across root and restart stages.
+pub(crate) struct SearchAccounting<'a> {
+    pub(crate) global_clock: &'a mut clock::GlobalClock,
+    pub(crate) global_metrics: &'a mut metrics::Metrics,
+    pub(crate) heur_scheduler: &'a mut heur::scheduler::HeurScheduler,
+    pub(crate) heur_delta: &'a mut heur::scheduler::SchedulerDelta,
+    pub(crate) observer: &'a mut dyn search::SearchObserver,
+}
+
 /// Execution phase mode for a single-level solve invocation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SolvePhaseMode {
@@ -423,24 +432,13 @@ pub(crate) fn solve_single_level_with_control(
         coord.tables.clauses.table = Arc::new(input.clone_state.carried_clauses);
         coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
     }
-    if let Some(ps_table) = carried_pseudocost_table {
-        coord.tables.pseudocosts.table = ps_table;
-        coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
-    } else if let Some(mut pending) = input.clone_state.carried_pseudocosts.clone()
-        && (!pending.observations.is_empty()
-            || !pending.sb_rounds.is_empty()
-            || pending.cooldown_steps > 0)
-    {
-        pending.flush_into(
-            Arc::make_mut(&mut coord.tables.pseudocosts.table),
-            mip_policy.branch.scoring,
-            mip_policy.branch.sb_backoff,
-        );
-        coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
-    }
-    if let Some(pending) = input.clone_state.carried_pseudocosts {
-        coord.tables.pending_pseudocosts = pending;
-    }
+    restore_carried_pseudocosts(
+        &mut coord,
+        carried_pseudocost_table,
+        input.clone_state.carried_pseudocosts.as_ref(),
+        mip_policy,
+    );
+    let carried_steering_pending = input.clone_state.carried_pseudocosts;
     if !carried_orig_fixings.is_empty() {
         coord.fixings.orig_fixings = carried_orig_fixings;
     }
@@ -471,7 +469,9 @@ pub(crate) fn solve_single_level_with_control(
     }
 
     let mut steering = pseudocost::SteeringTable::new();
-    steering.apply_pending(&coord.tables.pending_pseudocosts);
+    if let Some(ref pending) = carried_steering_pending {
+        steering.apply_pending(pending);
+    }
 
     let initial_root_dual = root_lb;
     barrier_runner.sync_steering(&mut steering);
@@ -561,13 +561,13 @@ pub(crate) fn solve_single_level_with_control(
             &mut tree_state,
             None,
             &env,
-            (
-                &mut global_clock,
-                &mut global_metrics,
-                &mut heur_scheduler,
-                &mut heur_delta,
-            ),
-            observer,
+            SearchAccounting {
+                global_clock: &mut global_clock,
+                global_metrics: &mut global_metrics,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
+                observer,
+            },
         )?
     } else {
         slice_policy::RestartStep::Continue
@@ -582,4 +582,33 @@ pub(crate) fn solve_single_level_with_control(
         (heur_scheduler, heur_delta),
         observer,
     )
+}
+
+fn restore_carried_pseudocosts(
+    coord: &mut commit::CoordinatorState,
+    carried_table: Option<Arc<branch::PseudocostTable>>,
+    carried_pending: Option<&pseudocost::PendingPseudocostUpdates>,
+    mip_policy: &policy::MipPolicy,
+) {
+    let mut ps_rev_changed = false;
+    if let Some(ps_table) = carried_table {
+        coord.tables.pseudocosts.table = ps_table;
+        ps_rev_changed = true;
+    }
+    if let Some(pending) = carried_pending
+        && (!pending.observations.is_empty()
+            || !pending.sb_rounds.is_empty()
+            || pending.cooldown_steps > 0)
+    {
+        let mut flushed = pending.clone();
+        flushed.flush_into(
+            Arc::make_mut(&mut coord.tables.pseudocosts.table),
+            mip_policy.branch.scoring,
+            mip_policy.branch.sb_backoff,
+        );
+        ps_rev_changed = true;
+    }
+    if ps_rev_changed {
+        coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
+    }
 }

@@ -51,6 +51,18 @@ LEAF_CRATES = (
     "milp-heur",
     "milp-cert",
 )
+ALGORITHMIC_CRATES = (
+    "milp-exact",
+    "milp-simplex",
+    "milp-lp",
+    "milp-model",
+    "milp-presolve",
+    "milp-cuts",
+    "milp-sym",
+    "milp-heur",
+    "milp-cert",
+    "milp-search",
+)
 
 STRUCT_DECL_RE = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -59,6 +71,12 @@ CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 MOD_HEADER_RE = re.compile(
     r"(?:unsafe\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*[;{]"
 )
+MOD_DECL_RE = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*(;|\{)"
+)
+PUB_IN_CRATE_RE = re.compile(r"\bpub\s*\(\s*in\s+crate::([A-Za-z0-9_:]+)\s*\)")
+DEBUG_ASSERT_FALSE_RE = re.compile(r"\bdebug_assert!\s*\(\s*false\b")
+WALL_CLOCK_NOW_RE = re.compile(r"\b(?:Instant|SystemTime)::now\b")
 PUB_VIS_RE = re.compile(r"pub(?:\s*\([^)]*\))?\s+")
 WS_RE = re.compile(r"\s+")
 PROPTEST_FORBIDDEN_RE = re.compile(
@@ -1004,6 +1022,171 @@ def find_dead_code_suppressions(prod_clean: str) -> list[tuple[int, str]]:
     return hits
 
 
+def check_no_mod_rs() -> list[str]:
+    """Forbid `mod.rs` files anywhere under `crates/` and `bench/` (skipping `target/`)."""
+    errors: list[str] = []
+    for root_name in ("crates", "bench"):
+        root_dir = WORKSPACE_ROOT / root_name
+        if not root_dir.is_dir():
+            continue
+        for mod_rs in sorted(root_dir.rglob("mod.rs")):
+            rel = mod_rs.relative_to(WORKSPACE_ROOT)
+            if "target" in rel.parts:
+                continue
+            errors.append(
+                f"{rel}: forbidden Rust 2015 `mod.rs` layout\n"
+                f"  fix: replace `{rel}` with a sibling `<dir>.rs` file using Rust 2024 module layout."
+            )
+    return errors
+
+
+def check_no_prod_debug_assert_false() -> list[str]:
+    """Forbid `debug_assert!(false` in production `crates/*/src/`."""
+    errors: list[str] = []
+    crates_root = WORKSPACE_ROOT / "crates"
+    if not crates_root.is_dir():
+        return errors
+
+    for crate_dir in sorted(crates_root.iterdir()):
+        src_dir = crate_dir / "src"
+        if not crate_dir.is_dir() or not src_dir.is_dir():
+            continue
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            if is_test_filename(rs_file):
+                continue
+            clean = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+            prod_clean, _ = mask_cfg_test_mods(clean)
+            for line_no, line in enumerate(prod_clean.splitlines(), start=1):
+                if DEBUG_ASSERT_FALSE_RE.search(line):
+                    rel = rs_file.relative_to(WORKSPACE_ROOT)
+                    errors.append(
+                        f"{rel}:{line_no}: forbidden `debug_assert!(false, ...)` in production code\n"
+                        f"  fix: return a loud typed `Err(...)` (`milp_core::invariant::Error` or crate error) instead."
+                    )
+    return errors
+
+
+def check_no_algo_wall_clock() -> list[str]:
+    """Forbid `Instant::now` and `SystemTime::now` in production `src/` of algorithmic crates."""
+    errors: list[str] = []
+    crates_root = WORKSPACE_ROOT / "crates"
+    for crate_name in ALGORITHMIC_CRATES:
+        src_dir = crates_root / crate_name / "src"
+        if not src_dir.is_dir():
+            continue
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            if is_test_filename(rs_file):
+                continue
+            clean = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+            prod_clean, _ = mask_cfg_test_mods(clean)
+            for line_no, line in enumerate(prod_clean.splitlines(), start=1):
+                m = WALL_CLOCK_NOW_RE.search(line)
+                if m:
+                    rel = rs_file.relative_to(WORKSPACE_ROOT)
+                    errors.append(
+                        f"{rel}:{line_no}: forbidden wall-clock call `{m.group(0)}` in algorithmic crate `{crate_name}`\n"
+                        f"  fix: read deterministic work via `ClockView` or observe external `CancelToken` instead."
+                    )
+    return errors
+
+
+def src_module_path(crate_dir: pathlib.Path, file_path: pathlib.Path) -> tuple[str, ...]:
+    """Return module segments under `src/` relative to crate root."""
+    sub = list(file_path.relative_to(crate_dir / "src").parts)
+    if sub == ["lib.rs"] or sub == ["main.rs"]:
+        return ()
+    stem = sub[-1][:-3]
+    if stem == "mod":
+        return tuple(sub[:-1])
+    return tuple(sub[:-1] + [stem])
+
+
+def _check_pub_in_crate_match(
+    pm: re.Match[str],
+    base_mod: tuple[str, ...],
+    stack: list[tuple[int, str]],
+    rel: pathlib.Path,
+    line_no: int,
+    errors: list[str],
+) -> None:
+    """Append an error if `pm` names the current module or its immediate parent."""
+    target_segs = tuple(s for s in pm.group(1).split("::") if s)
+    eff_mod = base_mod + tuple(name for _, name in stack)
+    if target_segs == eff_mod:
+        errors.append(
+            f"{rel}:{line_no}: redundant `{pm.group(0)}` equals current module `crate::{'::'.join(eff_mod)}`\n"
+            f"  fix: remove `pub(in crate::{pm.group(1)})` and use private visibility."
+        )
+    elif eff_mod and target_segs == eff_mod[:-1]:
+        errors.append(
+            f"{rel}:{line_no}: verbose `{pm.group(0)}` equals immediate parent module `crate::{'::'.join(eff_mod[:-1])}`\n"
+            f"  fix: replace `pub(in crate::{pm.group(1)})` with `pub(super)`."
+        )
+
+
+def check_no_redundant_pub_in_crate() -> list[str]:
+    """Flag `pub(in crate::...)` targeting the item's own module or immediate parent module."""
+    errors: list[str] = []
+    crates_root = WORKSPACE_ROOT / "crates"
+    if not crates_root.is_dir():
+        return errors
+
+    for crate_dir in sorted(crates_root.iterdir()):
+        src_dir = crate_dir / "src"
+        if not crate_dir.is_dir() or not src_dir.is_dir():
+            continue
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            clean = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+            base_mod = src_module_path(crate_dir, rs_file)
+            rel = rs_file.relative_to(WORKSPACE_ROOT)
+            brace_depth = 0
+            stack: list[tuple[int, str]] = []
+            i = 0
+            n = len(clean)
+            line_no = 1
+            while i < n:
+                ch = clean[i]
+                if ch == "\n":
+                    line_no += 1
+                    i += 1
+                    continue
+                if ch == "{":
+                    brace_depth += 1
+                    i += 1
+                    continue
+                if ch == "}":
+                    while stack and stack[-1][0] == brace_depth:
+                        stack.pop()
+                    brace_depth = max(0, brace_depth - 1)
+                    i += 1
+                    continue
+                is_ident_start = i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == "_")
+                if is_ident_start and (clean.startswith("mod", i) or clean.startswith("pub", i)):
+                    mm = MOD_DECL_RE.match(clean, i)
+                    if mm:
+                        if clean.startswith("pub", i):
+                            pm = PUB_IN_CRATE_RE.match(clean, i)
+                            if pm and pm.end() < mm.end():
+                                _check_pub_in_crate_match(pm, base_mod, stack, rel, line_no, errors)
+                        name = mm.group(1)
+                        term = mm.group(2)
+                        line_no += clean[i : mm.end()].count("\n")
+                        if term == "{":
+                            brace_depth += 1
+                            stack.append((brace_depth, name))
+                        i = mm.end()
+                        continue
+                if is_ident_start and clean.startswith("pub", i):
+                    pm = PUB_IN_CRATE_RE.match(clean, i)
+                    if pm:
+                        _check_pub_in_crate_match(pm, base_mod, stack, rel, line_no, errors)
+                        line_no += clean[i : pm.end()].count("\n")
+                        i = pm.end()
+                        continue
+                i += 1
+    return errors
+
+
 def check_no_prod_dead_code() -> list[str]:
     """Forbid `allow(dead_code)` and `expect(dead_code)` suppressions in production `crates/*/src/`."""
     errors: list[str] = []
@@ -1209,6 +1392,11 @@ def check_ratchet(
             f"  fix: remove `#[cfg(test)]` hooks from production structs/modules; inject test seams "
             f"via traits (`ExactLpRelaxation`, `CutSink`, `DetClock`) instead."
         )
+    elif ratchet_hooks > cfg_test_hooks:
+        errors.append(
+            f"cfg_test_prod_hooks ratchet is loose: current {cfg_test_hooks} < ratcheted {ratchet_hooks}\n"
+            f"  fix: run `python3 scripts/check_arch.py --update-ratchet` to tighten the baseline."
+        )
 
     ratchet_lines: dict[str, int] = data.get("max_prod_lines", {})
     for path, loc in sorted(prod_lines.items()):
@@ -1221,6 +1409,17 @@ def check_ratchet(
             errors.append(
                 f"{path}: {loc} prod lines exceeds ratcheted ceiling {ratchet_lines[path]}\n"
                 f"  fix: move new logic into a cohesive sibling module so `{path}` stays <= {ratchet_lines[path]} prod lines."
+            )
+    for path, ceiling in sorted(ratchet_lines.items()):
+        if path not in prod_lines:
+            errors.append(
+                f"stale max_prod_lines ratchet entry `{path}` (ratcheted {ceiling})\n"
+                f"  fix: run `python3 scripts/check_arch.py --update-ratchet` to remove stale entries."
+            )
+        elif int(ceiling) > prod_lines[path]:
+            errors.append(
+                f"{path}: max_prod_lines ratchet is loose: current {prod_lines[path]} < ratcheted {ceiling}\n"
+                f"  fix: run `python3 scripts/check_arch.py --update-ratchet` to tighten the baseline."
             )
 
     ratchet_structs: dict[str, int] = data.get("max_struct_fields", {})
@@ -1235,6 +1434,17 @@ def check_ratchet(
                 f"{key}: {nfields} fields exceeds ratcheted ceiling {ratchet_structs[key]}\n"
                 f"  fix: group new state into an existing or new sub-struct rather than adding fields to `{key}`."
             )
+    for key, ceiling in sorted(ratchet_structs.items()):
+        if key not in large_structs:
+            errors.append(
+                f"stale max_struct_fields ratchet entry `{key}` (ratcheted {ceiling})\n"
+                f"  fix: run `python3 scripts/check_arch.py --update-ratchet` to remove stale entries."
+            )
+        elif int(ceiling) > large_structs[key]:
+            errors.append(
+                f"{key}: max_struct_fields ratchet is loose: current {large_structs[key]} < ratcheted {ceiling}\n"
+                f"  fix: run `python3 scripts/check_arch.py --update-ratchet` to tighten the baseline."
+            )
 
     ratchet_untested: dict[str, int] = data.get("untested_subsystems", {})
     for key, loc in sorted(untested.items()):
@@ -1247,6 +1457,17 @@ def check_ratchet(
             errors.append(
                 f"{key}: {loc} untested prod LOC exceeds ratcheted ceiling {ratchet_untested[key]}\n"
                 f"  fix: add unit tests inside `{key}/` or a matching integration test file instead of growing `{key}` untested."
+            )
+    for key, ceiling in sorted(ratchet_untested.items()):
+        if key not in untested:
+            errors.append(
+                f"stale untested_subsystems ratchet entry `{key}` (ratcheted {ceiling})\n"
+                f"  fix: run `python3 scripts/check_arch.py --update-ratchet` to remove stale entries."
+            )
+        elif int(ceiling) > untested[key]:
+            errors.append(
+                f"{key}: untested_subsystems ratchet is loose: current {untested[key]} < ratcheted {ceiling}\n"
+                f"  fix: run `python3 scripts/check_arch.py --update-ratchet` to tighten the baseline."
             )
 
     return errors
@@ -1295,6 +1516,10 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(check_boundary_sync())
     errors.extend(check_live_trait_dispatch())
     errors.extend(check_no_prod_dead_code())
+    errors.extend(check_no_mod_rs())
+    errors.extend(check_no_prod_debug_assert_false())
+    errors.extend(check_no_algo_wall_clock())
+    errors.extend(check_no_redundant_pub_in_crate())
 
     if errors:
         for err in errors:

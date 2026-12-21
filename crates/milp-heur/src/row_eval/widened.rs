@@ -49,8 +49,7 @@ pub fn count_widened_row_violations(
         if indicator_violated_at(
             ind.mode,
             lit_active,
-            sum,
-            ovf,
+            (!ovf).then_some(sum),
             widened.can_range,
             widened.must_range,
         ) {
@@ -93,17 +92,20 @@ pub(super) struct WidenedRangeInfo {
     pub(super) must_range: Option<(Option<i128>, Option<i128>)>,
 }
 
+/// Returns whether an indicator constraint is violated for `lit_active` and integer-part
+/// activity `act` (`None` on checked `i128` overflow, which fails closed as violated).
+///
+/// Unknown future [`problem::constraint::IndicatorMode`] variants fail closed as violated.
 pub(super) fn indicator_violated_at(
     mode: problem::constraint::IndicatorMode,
     lit_active: bool,
-    act: i128,
-    ovf: bool,
+    act: Option<i128>,
     can_range: (Option<i128>, Option<i128>),
     must_range: Option<(Option<i128>, Option<i128>)>,
 ) -> bool {
-    if ovf {
+    let Some(act) = act else {
         return true;
-    }
+    };
     let can_hold = super::range_exact_violation_i128(can_range, act) == 0;
     let must_hold = must_range.is_some_and(|mr| super::range_exact_violation_i128(mr, act) == 0);
 
@@ -113,6 +115,7 @@ pub(super) fn indicator_violated_at(
         problem::constraint::IndicatorMode::Iff => {
             (lit_active && !can_hold) || (!lit_active && must_hold)
         }
+        // Fail closed for future `#[non_exhaustive]` variants.
         _ => true,
     }
 }

@@ -4,17 +4,34 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::domain;
-use milp_core::problem::{self, column};
+use milp_core::problem::{self, column, constraint};
 use milp_core::space::validity;
 use milp_exact::number;
 use milp_model::kernel::cut_proof as pf;
 use milp_model::policy;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CoarsenStep {
+    Exact,
+    Rounded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TargetIntegrality {
+    AllInteger,
+    Mixed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CoarsenSpec {
+    pub(super) step: CoarsenStep,
+    pub(super) target: TargetIntegrality,
+}
+
 pub(super) fn update_proof_for_coarsening(
     proof: &pf::CutProof,
     div: i128,
-    rounded_step: bool,
-    all_scaled_int: bool,
+    spec: CoarsenSpec,
     extra_rows: &[(pf::RowPremise, i128)],
     extra_cols: &[(pf::ColumnPremise, i128)],
     certified: policy::CertifiedMode,
@@ -26,6 +43,8 @@ pub(super) fn update_proof_for_coarsening(
     if div == 1 && extra_rows.is_empty() && extra_cols.is_empty() {
         return Some(proof.clone());
     }
+    let rounded_step = spec.step == CoarsenStep::Rounded;
+    let all_scaled_int = spec.target == TargetIntegrality::AllInteger;
     let mut updated = proof.clone();
     if let pf::ProofEvidence::Combined(ref mut comb) = updated.evidence {
         let fresh = comb.divisor == 1 && comb.round == pf::RoundMode::Exact;
@@ -138,10 +157,17 @@ pub(crate) fn is_combined_proof_certifiable(
         let Some(con) = problem.constraints().get(cid) else {
             return false;
         };
-        let Some(lin) = con.as_linear() else {
-            return false;
+        let (lo, hi, lin_terms, card_cols) = match con.kind() {
+            constraint::ConstraintKind::Linear(lin) => {
+                let (lo, hi) = lin.range().bounds();
+                (lo, hi, Some(lin.terms()), None)
+            }
+            constraint::ConstraintKind::Cardinality(card) => {
+                let (lo, hi) = card.range().bounds();
+                (lo, hi, None, Some(card.columns()))
+            }
+            constraint::ConstraintKind::Indicator(_) | _ => return false,
         };
-        let (lo, hi) = lin.range().bounds();
         let Some(axiom_rhs_i64) = (match side {
             domain::Side::Upper => hi,
             domain::Side::Lower => lo,
@@ -159,32 +185,34 @@ pub(crate) fn is_combined_proof_certifiable(
             return false;
         };
         base_rhs = &base_rhs + &(&signed * &axiom_rhs);
-        for &(col, coeff) in lin.terms() {
-            if coeff == 0 {
-                continue;
+        if let Some(lterms) = lin_terms {
+            for &(col, coeff) in lterms {
+                if coeff == 0 {
+                    continue;
+                }
+                let Ok(c_rat) = number::Rational::new(i128::from(coeff), 1) else {
+                    return false;
+                };
+                let prod = &signed * &c_rat;
+                let entry = base_terms
+                    .entry(col.slot())
+                    .or_insert_with(number::Rational::zero);
+                *entry = &*entry + &prod;
             }
-            let Ok(c_rat) = number::Rational::new(i128::from(coeff), 1) else {
-                return false;
-            };
-            let prod = &signed * &c_rat;
-            let entry = base_terms
-                .entry(col.slot())
-                .or_insert_with(number::Rational::zero);
-            *entry = &*entry + &prod;
+        } else if let Some(cols) = card_cols {
+            for &col in cols {
+                let entry = base_terms
+                    .entry(col.slot())
+                    .or_insert_with(number::Rational::zero);
+                *entry = &*entry + &signed;
+            }
         }
     }
 
     let mut target_by_col: BTreeMap<usize, number::Rational> = BTreeMap::new();
-    let mut all_int = true;
     for &(col, coeff) in terms {
         if coeff == 0 {
             continue;
-        }
-        let Some(col_info) = problem.columns().get(col) else {
-            return false;
-        };
-        if col_info.integrality() != column::Integrality::Integer {
-            all_int = false;
         }
         let Ok(c_rat) = number::Rational::new(coeff, 1) else {
             return false;
@@ -193,6 +221,22 @@ pub(crate) fn is_combined_proof_certifiable(
             .entry(col.slot())
             .or_insert_with(number::Rational::zero);
         *entry = &*entry + &c_rat;
+    }
+    target_by_col.retain(|_, v| !v.is_zero());
+    if target_by_col.is_empty() {
+        return false;
+    }
+    let mut all_int = true;
+    for &col_slot in target_by_col.keys() {
+        let Ok(slot_u32) = u32::try_from(col_slot) else {
+            return false;
+        };
+        let Some(col_info) = problem.columns().get(column::Id::new(slot_u32)) else {
+            return false;
+        };
+        if col_info.integrality() != column::Integrality::Integer {
+            all_int = false;
+        }
     }
 
     let Some(mut rhs_acc) = base_rhs.checked_div(&div_rat) else {
@@ -393,12 +437,15 @@ mod tests {
     #[test]
     fn update_proof_for_coarsening_rejects_uncertified_noop_in_vipr_mode() {
         let proof = pf::CutProof::uncertified(validity::Validity::below(node::NodeId::new(0, 0)));
+        let exact_int = super::CoarsenSpec {
+            step: super::CoarsenStep::Exact,
+            target: super::TargetIntegrality::AllInteger,
+        };
         assert!(
             super::update_proof_for_coarsening(
                 &proof,
                 1,
-                false,
-                true,
+                exact_int,
                 &[],
                 &[],
                 policy::CertifiedMode::Vipr,
@@ -406,7 +453,7 @@ mod tests {
             .is_none()
         );
         for mode in [policy::CertifiedMode::Off, policy::CertifiedMode::Checked] {
-            let kept = super::update_proof_for_coarsening(&proof, 1, false, true, &[], &[], mode)
+            let kept = super::update_proof_for_coarsening(&proof, 1, exact_int, &[], &[], mode)
                 .expect("non-VIPR mode preserves uncertified proof");
             assert!(matches!(kept.evidence, pf::ProofEvidence::Uncertified));
         }
@@ -415,6 +462,18 @@ mod tests {
     #[test]
     fn update_proof_for_coarsening_handles_combined_split_relaxed_and_overflow() {
         let global = structure::global_validity();
+        let exact_int = super::CoarsenSpec {
+            step: super::CoarsenStep::Exact,
+            target: super::TargetIntegrality::AllInteger,
+        };
+        let rounded_int = super::CoarsenSpec {
+            step: super::CoarsenStep::Rounded,
+            target: super::TargetIntegrality::AllInteger,
+        };
+        let exact_mixed = super::CoarsenSpec {
+            step: super::CoarsenStep::Exact,
+            target: super::TargetIntegrality::Mixed,
+        };
         let comb_proof = pf::CutProof::combined(
             global,
             pf::CombinedProof::new(Vec::new(), Vec::new(), 1, pf::RoundMode::Exact),
@@ -424,8 +483,7 @@ mod tests {
             super::update_proof_for_coarsening(
                 &comb_proof,
                 1,
-                false,
-                true,
+                exact_int,
                 &[],
                 &[],
                 policy::CertifiedMode::Vipr,
@@ -436,8 +494,7 @@ mod tests {
         let scaled = super::update_proof_for_coarsening(
             &comb_proof,
             3,
-            true,
-            true,
+            rounded_int,
             &[],
             &[],
             policy::CertifiedMode::Vipr,
@@ -457,8 +514,7 @@ mod tests {
             super::update_proof_for_coarsening(
                 &near_max,
                 3,
-                false,
-                true,
+                exact_int,
                 &[],
                 &[],
                 policy::CertifiedMode::Vipr,
@@ -470,8 +526,7 @@ mod tests {
             super::update_proof_for_coarsening(
                 &comb_proof,
                 2,
-                false,
-                false,
+                exact_mixed,
                 &[],
                 &[],
                 policy::CertifiedMode::Vipr,
@@ -481,8 +536,7 @@ mod tests {
         let relaxed = super::update_proof_for_coarsening(
             &comb_proof,
             2,
-            false,
-            false,
+            exact_mixed,
             &[],
             &[],
             policy::CertifiedMode::Checked,
@@ -505,8 +559,7 @@ mod tests {
         let split_scaled = super::update_proof_for_coarsening(
             &split_proof,
             3,
-            false,
-            true,
+            exact_int,
             &[],
             &[],
             policy::CertifiedMode::Vipr,
@@ -524,8 +577,7 @@ mod tests {
             super::update_proof_for_coarsening(
                 &split_proof,
                 2,
-                true,
-                true,
+                rounded_int,
                 &[],
                 &[],
                 policy::CertifiedMode::Vipr,
@@ -535,8 +587,7 @@ mod tests {
         let split_relaxed = super::update_proof_for_coarsening(
             &split_proof,
             2,
-            true,
-            true,
+            rounded_int,
             &[],
             &[],
             policy::CertifiedMode::Checked,

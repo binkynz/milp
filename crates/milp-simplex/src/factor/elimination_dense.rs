@@ -7,8 +7,9 @@
 //! - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method.
 //!   Mathematical Programming Computation 10(1):119-142.
 
+use milp_core::index::Key as _;
+
 use crate::factor::{active, elimination, eta, upper};
-use crate::index::Key as _;
 use crate::{policy, session, slot};
 
 // Cache tile edge matching dense-bump tile cap for L1-resident blocked panel updates.

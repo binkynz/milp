@@ -597,9 +597,9 @@ fn single_copy_debt_not_double_charged_across_hold_resume_load_and_auto_engine_s
     let held = sess.hold();
     sess.resume(&held).unwrap();
     let expected_debt = hold_fp.saturating_add(sess.resume_footprint());
-    sess.set_method(policy::Method::Primal);
-    sess.set_method(policy::Method::Dual);
-    sess.set_method(policy::Method::Auto);
+    sess.set_method(policy::Method::Primal).unwrap();
+    sess.set_method(policy::Method::Dual).unwrap();
+    sess.set_method(policy::Method::Auto).unwrap();
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     sess.settle_copies(&mut clk);
     assert_eq!(
@@ -613,7 +613,7 @@ fn single_copy_debt_not_double_charged_across_hold_resume_load_and_auto_engine_s
     sess.load(&snap).unwrap();
     let load_debt = sess.shared_basis().pending_copied();
     assert!(load_debt > 0);
-    sess.set_method(policy::Method::Sifting);
+    sess.set_method(policy::Method::Sifting).unwrap();
     assert!(matches!(
         sess.solve(req).unwrap(),
         solve::Outcome::Optimal(_)

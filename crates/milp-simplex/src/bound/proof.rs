@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use milp_core::clock;
+use milp_core::index::{self, Key as _};
 use milp_exact::value;
 
 mod evaluated;
@@ -14,7 +15,6 @@ mod evaluated;
 use crate::bound::{self, correction, effort, evaluation, listing, multiplier, vertex};
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::index;
 use crate::model::{self, row};
 use crate::sparse::scattered;
 use crate::{scale, session, slot, state};
@@ -225,7 +225,7 @@ pub(crate) struct Ray<'a> {
 pub(crate) struct Verification;
 
 impl Proof {
-    pub(crate) fn new(_rows: u32, _columns: u32) -> Proof {
+    pub(crate) fn new() -> Proof {
         Proof {
             scratch: None,
             leaving_scratch: Mutex::new(None),
@@ -534,5 +534,145 @@ impl Verification {
         Ok(margin
             .value()
             .is_some_and(|margin| margin.sign() == Ordering::Greater))
+    }
+
+    // Re-verifies exact weak duality from `cert`'s dyadic row multipliers against `model`,
+    // `state`'s active boxes, and the active objective, and checks that every column's exact
+    // reduced cost matches `cert.reduced_costs()`. Rejects certificates referencing deactivated,
+    // out-of-range, or duplicate rows, or multipliers/reduced costs leaning on steering sides.
+    pub(crate) fn primal_dual(
+        model: &model::Model,
+        state: &state::State,
+        cert: &certificate::PrimalDual,
+    ) -> Result<bool, session::InvariantError> {
+        let Some(safe_bound) = cert.safe_bound() else {
+            return Ok(false);
+        };
+        let multipliers = cert.multipliers();
+        if multipliers
+            .iter()
+            .any(|&(row, _)| state.rows().deactivated(slot::Row::from(row)))
+        {
+            return Ok(false);
+        }
+        let row_count = usize::try_from(model.rows()).map_err(|_| session::InvariantError {
+            at: "verification::primal_dual",
+        })?;
+        let mut seen = vec![false; row_count];
+        for &(row, _) in multipliers {
+            let Some(flag) = seen.get_mut(slot::Row::from(row).slot()) else {
+                return Ok(false);
+            };
+            if *flag {
+                return Ok(false);
+            }
+            *flag = true;
+        }
+        let objective = crate::bound::active_objective(model, state)?;
+        let listed = multiplier::Multipliers::from_listed(model.rows(), multipliers)?;
+        if model.steered() && listed.lean_on_steering(model) {
+            return Ok(false);
+        }
+        let mut eval = evaluation::Evaluation::new(model.rows(), model.columns());
+        let reading = eval.evaluate(&listed, model, state.domain().boxes(), objective);
+        let Some(recomputed) = reading.value() else {
+            return Ok(false);
+        };
+        if !same_exact_value(recomputed, safe_bound.value()) {
+            return Ok(false);
+        }
+        let reduced = cert.reduced_costs();
+        let expected_cols =
+            usize::try_from(model.columns()).map_err(|_| session::InvariantError {
+                at: "verification::primal_dual",
+            })?;
+        if reduced.len() != expected_cols {
+            return Ok(false);
+        }
+        for (idx, &(col, rc)) in reduced.iter().enumerate() {
+            if usize::try_from(col.get()).ok() != Some(idx) {
+                return Ok(false);
+            }
+            let Some(expected_rc) = eval.reduced(slot::Var::from(col)) else {
+                return Ok(false);
+            };
+            if !same_exact_value(expected_rc, rc.value()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+// Compares two reduced `value::Value`s mathematically by stripping redundant binary factors from
+// dyadic or reduced rational numerators up to `exponent`, so `Evaluation` outputs with different
+// common binary shifts (e.g. from zero-multiplier rows) still compare equal.
+fn same_exact_value(lhs: value::Value, rhs: value::Value) -> bool {
+    canonical_value(lhs) == canonical_value(rhs)
+}
+
+fn canonical_value(val: value::Value) -> (Ordering, [u64; 6], u16, [u64; 6]) {
+    let sign = val.sign();
+    if sign == Ordering::Equal {
+        return (Ordering::Equal, [0; 6], 0, [1, 0, 0, 0, 0, 0]);
+    }
+    let mut mag = val.magnitude();
+    let exp = val.exponent();
+    let den = val.denominator();
+    let mut tz = 0_u16;
+    for &limb in &mag {
+        if limb == 0 {
+            tz = tz.saturating_add(64);
+        } else {
+            tz = tz.saturating_add(u16::try_from(limb.trailing_zeros()).unwrap_or(64));
+            break;
+        }
+    }
+    let strip = tz.min(exp);
+    let reduced_exp = exp.saturating_sub(strip);
+    if strip > 0 {
+        let word_shift = usize::from(strip / 64);
+        let bit_shift = u32::from(strip % 64);
+        let mut next = [0_u64; 6];
+        for (i, dst) in next.iter_mut().enumerate() {
+            let src = i.saturating_add(word_shift);
+            if let Some(&lo) = mag.get(src) {
+                let mut v = lo >> bit_shift;
+                if bit_shift > 0
+                    && let Some(&hi) = mag.get(src.saturating_add(1))
+                {
+                    v |= hi << (64 - bit_shift);
+                }
+                *dst = v;
+            }
+        }
+        mag = next;
+    }
+    (sign, mag, reduced_exp, den)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_exact::{value, wide};
+
+    use crate::bound::proof;
+
+    #[test]
+    fn same_exact_value_normalizes_dyadic_exponents_and_distinguishes_values() {
+        let one_a = value::Value::new(wide::Wide::from_i128(1), 0);
+        let one_b = value::Value::new(wide::Wide::from_i128(1 << 5), 5);
+        assert!(proof::same_exact_value(one_a, one_b));
+
+        let zero_a = value::Value::new(wide::Wide::ZERO, 0);
+        let zero_b = value::Value::new(wide::Wide::ZERO, 55);
+        assert!(proof::same_exact_value(zero_a, zero_b));
+
+        let neg_shifted = value::Value::new(wide::Wide::from_i128(-3 << 65), 67);
+        let neg_base = value::Value::new(wide::Wide::from_i128(-3), 2);
+        assert!(proof::same_exact_value(neg_shifted, neg_base));
+
+        let other = value::Value::new(wide::Wide::from_i128(5), 2);
+        assert!(!proof::same_exact_value(one_a, other));
+        assert!(!proof::same_exact_value(neg_base, other));
     }
 }

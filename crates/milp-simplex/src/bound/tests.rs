@@ -1,8 +1,11 @@
 //! Tests for clock-metered proof evaluation, frame budgets, and root-bound caching.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_exact::integer::Integer as _;
+use milp_exact::{integer, value, vast};
 
 use crate::model::{builder, column, row, term};
 use crate::{policy, session, solve};
@@ -218,4 +221,28 @@ fn root_bound_with_clock_does_not_poison_cached_interior_on_transient_budget_exp
             "n={n}: transient budget exhaustion must not poison CachedInterior"
         );
     }
+}
+
+pub(super) fn vast_from_limbs(limbs: [u64; 6]) -> vast::Vast {
+    let mut acc = vast::Vast::ZERO;
+    for &limb in limbs.iter().rev() {
+        acc = acc
+            .checked_shl(64)
+            .unwrap()
+            .checked_add(&vast::Vast::from_i128(i128::from(limb)))
+            .unwrap();
+    }
+    acc
+}
+
+pub(super) fn rational(value: &value::Value) -> integer::Fraction<vast::Vast> {
+    let num = vast_from_limbs(value.magnitude());
+    let num = match value.sign() {
+        Ordering::Less => num.checked_neg().unwrap(),
+        Ordering::Equal | Ordering::Greater => num,
+    };
+    let den = vast_from_limbs(value.denominator())
+        .checked_shl(u32::from(value.exponent()))
+        .unwrap();
+    integer::Fraction::new(num, den).unwrap()
 }

@@ -387,8 +387,18 @@ impl Derivation {
         let gcd_proof = coarsen::update_proof_for_coarsening(
             &proof,
             gcd_div,
-            gcd_mode == pf::RoundMode::IntegerRounded,
-            all_reduced_int,
+            coarsen::CoarsenSpec {
+                step: if gcd_mode == pf::RoundMode::IntegerRounded {
+                    coarsen::CoarsenStep::Rounded
+                } else {
+                    coarsen::CoarsenStep::Exact
+                },
+                target: if all_reduced_int {
+                    coarsen::TargetIntegrality::AllInteger
+                } else {
+                    coarsen::TargetIntegrality::Mixed
+                },
+            },
             &[],
             &[],
             ctx.certified,
@@ -477,29 +487,42 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
             }
         }
         pf::ProofEvidence::Split(split) => {
-            if split.disjunction.is_empty()
+            let mut merged: std::collections::BTreeMap<column::Id, i128> =
+                std::collections::BTreeMap::new();
+            for &(col, c) in &split.disjunction {
+                if c == 0 {
+                    continue;
+                }
+                let entry = merged.entry(col).or_insert(0);
+                let sum = entry.checked_add(c)?;
+                *entry = sum;
+            }
+            merged.retain(|_, c| *c != 0);
+            if merged.is_empty()
                 || split.floor.checked_add(1).is_none()
-                || !split.disjunction.iter().any(|&(_, c)| c != 0)
-                || !split.disjunction.iter().all(|&(col, c)| {
-                    c == 0
-                        || ctx
-                            .problem
-                            .columns()
-                            .get(col)
-                            .is_some_and(|info| info.integrality() == column::Integrality::Integer)
+                || !merged.keys().all(|&col| {
+                    ctx.problem
+                        .columns()
+                        .get(col)
+                        .is_some_and(|info| info.integrality() == column::Integrality::Integer)
                 })
-                || split
-                    .arms
-                    .iter()
-                    .any(|arm| arm.divisor <= 0 || arm.premises.iter().any(|&(_, w)| w < 0))
+                || split.arms.iter().any(|arm| {
+                    arm.divisor <= 0
+                        || arm.premises.iter().any(|(premise, w)| {
+                            *w < 0
+                                || matches!(
+                                    premise,
+                                    pf::SplitPremise::Row(pf::RowPremise::Cut { .. })
+                                )
+                        })
+                })
             {
                 None
             } else {
                 Some(built)
             }
         }
-        pf::ProofEvidence::Relaxed(_) | pf::ProofEvidence::Uncertified => None,
-        _ => Some(built),
+        pf::ProofEvidence::Relaxed(_) | pf::ProofEvidence::Uncertified | _ => None,
     }
 }
 

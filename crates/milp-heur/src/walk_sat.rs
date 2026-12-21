@@ -457,32 +457,21 @@ pub(super) fn run_walk_sat_inner(
         let pass_vals = match pass_seed {
             PassSeed::Walk => seed_vals.clone(),
             PassSeed::LpFree => {
-                if let Some(pre) = opts.pre_lp_seed.filter(|s| s.len() == ncols)
-                    && pre != seed_vals.as_slice()
-                {
-                    pre.to_vec()
-                } else {
-                    let unrelaxed = verify::relaxation_values(km, None);
-                    let mut sframe = clock.push_frame_sub_ticks(rem_search.max(1));
-                    sframe.record(
-                        clock::CounterFamily::Scan,
-                        u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
-                    );
-                    let lp_free = seed::choose_best_seed(
+                let Some(lp_free) = seed::select_lp_free_seed(
+                    &seed::LpFreeSeedCtx {
                         km,
                         st,
-                        &boxes,
-                        &obj_coeffs,
-                        &unrelaxed,
-                        false,
-                        &mut sframe,
-                    );
-                    let _ = sframe.finish();
-                    if clock.is_frame_expired() || lp_free == seed_vals {
-                        continue;
-                    }
-                    lp_free
-                }
+                        boxes: &boxes,
+                        obj_coeffs: &obj_coeffs,
+                        seed_vals: &seed_vals,
+                        pre_lp_seed: opts.pre_lp_seed,
+                        rem_search,
+                    },
+                    clock,
+                ) else {
+                    continue;
+                };
+                lp_free
             }
             PassSeed::Zero => {
                 charge_clock_dense_scan(clock, ncols);

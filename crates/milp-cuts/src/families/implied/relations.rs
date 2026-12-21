@@ -234,18 +234,24 @@ pub(super) fn collect_relations(
             vub.factor.abs(),
             &mut cols,
         );
-        let (lit, lo_off, hi_off) = if vub.factor > 0 {
+        let (lit, lo_off, hi_off) = if vub.factor > 0
+            && let Some(u1) = vub.offset.checked_add(vub.factor)
+        {
             (
                 structure::BinaryLiteral::new(vub.binary, structure::BinaryPolarity::One),
                 vub.offset,
-                vub.offset.saturating_add(vub.factor),
+                u1,
             )
-        } else {
+        } else if vub.factor < 0
+            && let Some(u0) = vub.offset.checked_add(vub.factor)
+        {
             (
                 structure::BinaryLiteral::new(vub.binary, structure::BinaryPolarity::Zero),
-                vub.offset.saturating_add(vub.factor),
+                u0,
                 vub.offset,
             )
+        } else {
+            continue;
         };
         if hi_off > lo_off {
             insert_vub_relation(
@@ -300,18 +306,24 @@ pub(super) fn collect_relations(
                 vlb.factor.abs(),
                 &mut cols,
             );
-            let (lit, lo_off, hi_off) = if vlb.factor > 0 {
+            let (lit, lo_off, hi_off) = if vlb.factor > 0
+                && let Some(l1) = vlb.offset.checked_add(vlb.factor)
+            {
                 (
                     structure::BinaryLiteral::new(vlb.binary, structure::BinaryPolarity::One),
                     vlb.offset,
-                    vlb.offset.saturating_add(vlb.factor),
+                    l1,
                 )
-            } else {
+            } else if vlb.factor < 0
+                && let Some(l0) = vlb.offset.checked_add(vlb.factor)
+            {
                 (
                     structure::BinaryLiteral::new(vlb.binary, structure::BinaryPolarity::Zero),
-                    vlb.offset.saturating_add(vlb.factor),
+                    l0,
                     vlb.offset,
                 )
+            } else {
+                continue;
             };
             if hi_off > lo_off {
                 insert_vlb_relation(
@@ -399,5 +411,60 @@ fn insert_vlb_relation(
     };
     if replace {
         *prev = rel;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, objective};
+    use milp_model::kernel::structure;
+
+    use crate::env as separate;
+    use crate::exact;
+
+    #[test]
+    fn collect_relations_skips_overflowing_vub_and_vlb_offsets() {
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        let x = b.add_continuous(0, 100).expect("x");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let mut st = structure::Structure::new();
+        st.vubs.insert(structure::VubEntry {
+            variable: x,
+            binary: y,
+            factor: 10,
+            offset: i128::MAX - 5,
+            validity: prob.validity(),
+        });
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = Vec::new();
+        let point = [0.5_f64, 50.0_f64];
+        let mut derived =
+            crate::vub::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &[]);
+        derived.vlb_table.insert(structure::VubEntry {
+            variable: x,
+            binary: y,
+            factor: -10,
+            offset: i128::MIN + 5,
+            validity: prob.validity(),
+        });
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&derived);
+        let lookup = separate::SupportBaseLookup::new(0, &[]);
+        let mut work = 0_u64;
+        let (vubs, vlbs) = super::collect_relations(&env, &[], &lookup, 100, &mut work);
+        assert!(vubs.is_empty(), "overflowing VUB must be skipped");
+        assert!(vlbs.is_empty(), "overflowing VLB must be skipped");
     }
 }

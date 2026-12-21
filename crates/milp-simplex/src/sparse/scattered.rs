@@ -72,7 +72,7 @@ pub(crate) enum SortedColumn<'a, I> {
     Slice(&'a [I], &'a [f64]),
 }
 
-impl<I: crate::index::Key + Ord> Scattered<I> {
+impl<I: milp_core::index::Key + Ord> Scattered<I> {
     // Fast L1 sequential word scan threshold vs 2-level hierarchical summary threshold.
     const FLAT_WORDS_PER_ENTRY: usize = 8;
     const SUMMARY_WORDS_PER_ENTRY: usize = 2;

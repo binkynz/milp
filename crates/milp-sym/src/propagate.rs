@@ -350,6 +350,7 @@ impl SymmetryPropagator {
             return PropagationOutcome::Stopped { fixings };
         }
 
+        let mut active_lex_cols = BTreeSet::new();
         if policy.lex.is_on() && !self.structure.lex_factors.is_empty() {
             ran_static_phase = true;
             for lex in &self.structure.lex_factors {
@@ -370,6 +371,15 @@ impl SymmetryPropagator {
                     infeasible = true;
                     break;
                 }
+                if policy.orbital.is_on() {
+                    active_lex_cols.extend(lex.omega.iter().copied());
+                    for perm in &lex.generators {
+                        for &(col, img) in &perm.support {
+                            active_lex_cols.insert(col);
+                            active_lex_cols.insert(img);
+                        }
+                    }
+                }
             }
         }
         if infeasible {
@@ -379,12 +389,45 @@ impl SymmetryPropagator {
             return PropagationOutcome::Stopped { fixings };
         }
 
-        let excluded_gens = match (policy.orbitopal.is_on(), self.static_lex_pairs.is_empty()) {
+        let base_excluded = match (policy.orbitopal.is_on(), self.static_lex_pairs.is_empty()) {
             (true, true) => Some(self.orbitope_gen_covered.as_slice()),
             (false, true) => None,
             (false, false) => Some(self.static_lex_gen_covered.as_slice()),
             (true, false) => Some(self.combined_gen_covered.as_slice()),
         };
+        let lex_excluded_buf = if !active_lex_cols.is_empty()
+            && let Some(group) = &self.structure.orbital_group
+        {
+            let mut mask: Vec<bool> = match base_excluded {
+                Some(base) => (0..group.generators.len())
+                    .map(|gid| base.get(gid).copied().unwrap_or(false))
+                    .collect(),
+                None => vec![false; group.generators.len()],
+            };
+            let mut scan_ops = 0_u64;
+            for (gid, perm) in group.generators.iter().enumerate() {
+                if mask.get(gid).copied().unwrap_or(true) {
+                    continue;
+                }
+                scan_ops = scan_ops
+                    .saturating_add(u64::try_from(perm.support.len()).unwrap_or(u64::MAX).max(1));
+                if perm.support.iter().any(|&(col, img)| {
+                    active_lex_cols.contains(&col) || active_lex_cols.contains(&img)
+                }) && let Some(flag) = mask.get_mut(gid)
+                {
+                    *flag = true;
+                }
+            }
+            if scan_ops > 0 {
+                frame
+                    .clock_mut()
+                    .record(clock::CounterFamily::Propagation, scan_ops);
+            }
+            Some(mask)
+        } else {
+            None
+        };
+        let excluded_gens = lex_excluded_buf.as_deref().or(base_excluded);
         let has_uncovered_orbital_gens = |group: &factors::OrbitalGroup| -> bool {
             if let Some(excl) = excluded_gens {
                 (0..group.generators.len()).any(|gid| !excl.get(gid).copied().unwrap_or(false))
@@ -406,6 +449,7 @@ impl SymmetryPropagator {
                     search.node_count >= u64::from(min_nodes.get())
                         || search.depth >= min_depth.get()
                 }
+                // Fail-closed for any future `#[non_exhaustive]` `SymmetryGate` variant.
                 _ => false,
             };
             if !gate_open {

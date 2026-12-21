@@ -5,8 +5,8 @@
 //! warm-start basis state without matrix-shape blacklists or hard size cutoffs.
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
-use crate::index::Key as _;
 use crate::primal::phase as primal_phase;
 use crate::session::driver;
 use crate::sifting::working_set;
@@ -227,7 +227,7 @@ fn select_factored(
     let allowance = crate::state::domain::Allowance::Loose(primal_tol);
     let mut primal_infeas: u64 = u64::from(state.moved().has_nonbasics());
     for r_slot in 0..rows {
-        let pos = crate::index::Key::from_slot(r_slot);
+        let pos = milp_core::index::Key::from_slot(r_slot);
         let basic = state.partition().basic_at(pos)?;
         if primal_phase::classify_variable(model, state, basic, allowance)?
             != primal_phase::ViolateState::Feasible
@@ -307,7 +307,7 @@ fn select_cold(
 
     let mut init_primal: u64 = 0;
     for r_slot in 0..rows {
-        let row_id = crate::index::Key::from_slot(r_slot);
+        let row_id = milp_core::index::Key::from_slot(r_slot);
         let var = slot::Var::from_slot(cols.saturating_add(r_slot));
         if state.partition().is_basic(var).unwrap_or(false)
             && let Some(range) = model.ranges().get(row_id)

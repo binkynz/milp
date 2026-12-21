@@ -233,9 +233,9 @@ All five core abstraction families execute on the live production path (checked 
    and `test_model!` in `milp-testkit` eliminate repetitive test boilerplate.
 8. **Ratchets (`scripts/arch-ratchet.toml`)**: Strictly monotonic downward ceilings enforced by
    `python3 scripts/check_arch.py`. Currently `cfg_test_prod_hooks = 0`, `untested_subsystems = 0`,
-   with remaining legacy `max_prod_lines` (111 files > 700 prod LOC) and `max_struct_fields` (16
-   structs > 12 fields) strictly prohibited from growing. Every new prod `.rs` file must be
-   `<= 700` LOC and every new prod struct `<= 12` fields.
+   `max_prod_lines = 0`, and `max_struct_fields = 4` (`SimplexPolicy` 14, `SchedulerConfig` 13,
+   `PhaseWork` 14, `Stats` 13). Every new prod `.rs` file must be `<= 700` LOC and every new prod
+   struct `<= 12` fields.
 
 ## Formal TLA+ & Determinism Invariants
 

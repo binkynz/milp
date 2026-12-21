@@ -157,6 +157,7 @@ impl session::Session {
         self.conclude(shared_basis::Optimum::Lost);
         self.history.hot.forget();
         self.proofs.proof.forget(&mut self.stats.counters);
+        self.proofs.root.clear();
         self.history.version = self.history.version.following();
 
         if !self.spec.problem.replace_objective(obj_id, entries)
@@ -209,6 +210,7 @@ impl session::Session {
     ///
     /// Fails with [`trail::Error::Stale`] or [`trail::Error::Foreign`] if `mark` is invalid.
     pub fn undo(&mut self, mark: trail::Mark) -> Result<(), trail::Error> {
+        self.history.trail.validate(mark)?;
         self.conclude(shared_basis::Optimum::Lost);
         if !self.history.trail.at(mark) {
             self.history.continuation = driver::Continuation::Fresh;
@@ -283,6 +285,7 @@ impl session::Session {
             },
             ..self.spec.settings
         };
+        self.basis.set_tolerances(self.spec.settings);
         if let Some(primal) = &mut self.engines.primal {
             primal.set_perturbation(self.spec.settings.perturbation);
         }
@@ -522,7 +525,7 @@ impl session::Session {
             self.basis.mark_crashed();
         }
         self.last_engine = super::ActiveEngine::default();
-        *self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        *self.proofs.proof = proof::Proof::new();
         self.history.hot.forget();
         self.history.continuation = driver::Continuation::Fresh;
         self.history.warm_loaded = false;

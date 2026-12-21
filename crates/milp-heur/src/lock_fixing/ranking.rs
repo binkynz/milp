@@ -501,7 +501,7 @@ pub(super) struct FixCounter {
 pub(super) fn count_new_fixes(
     cur_trail: &trail::Trail,
     from_len: usize,
-    pos_of_col: &[usize],
+    pos_of_col: &[Option<usize>],
     counter: &mut FixCounter,
     clock: &mut clock::DetClock,
 ) -> usize {
@@ -511,7 +511,7 @@ pub(super) fn count_new_fixes(
     let mut fixed = 0_usize;
     for entry in entries {
         let slot = entry.column.slot();
-        let ranked = pos_of_col.get(slot).is_some_and(|&p| p != usize::MAX);
+        let ranked = pos_of_col.get(slot).copied().flatten().is_some();
         let Some(mark) = counter.stamp.get_mut(slot) else {
             continue;
         };

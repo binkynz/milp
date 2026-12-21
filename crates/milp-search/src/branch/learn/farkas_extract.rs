@@ -292,8 +292,11 @@ pub(super) fn extract_farkas_narrow(
 
     farkas::NarrowFarkas::Done {
         analysis: Some(farkas::finalize_farkas_analysis(
-            clause_ok,
-            strictly_infeasible,
+            if clause_ok && strictly_infeasible {
+                farkas::FarkasClauseStatus::StrictlyInfeasible
+            } else {
+                farkas::FarkasClauseStatus::Excluded
+            },
             ctx.max_clause_len,
             &lits,
             support_columns,
@@ -484,8 +487,11 @@ pub(super) fn extract_farkas_wide(
     clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
 
     Some(farkas::finalize_farkas_analysis(
-        clause_ok,
-        strictly_infeasible,
+        if clause_ok && strictly_infeasible {
+            farkas::FarkasClauseStatus::StrictlyInfeasible
+        } else {
+            farkas::FarkasClauseStatus::Excluded
+        },
         ctx.max_clause_len,
         &lits,
         support_columns,

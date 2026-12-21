@@ -339,7 +339,7 @@ fn certified_two_level_drop_hold_and_hold_rule_report_honest_status() {
     assert_eq!(
         opt_abs.levels().first().map(|l| &l.hold),
         Some(&outcome::LevelHold::Enforced(milp::exact::Rational::from(
-            0_i64
+            1_i64
         )))
     );
     let cert_abs = opt_abs.certificate().expect("certificate attached");

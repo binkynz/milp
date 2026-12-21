@@ -120,6 +120,26 @@ impl HoldTable {
             }
             problem::objective::HoldRule::Relative { .. }
             | problem::objective::HoldRule::Absolute { .. } => {
+                if !all_optimal {
+                    match lex_policy.unsettled_exact {
+                        policy::UnsettledExactMode::DropHold => {
+                            self.mark_dropped(level_slot, lex_policy);
+                            return Ok(HoldKind::Dropped);
+                        }
+                        policy::UnsettledExactMode::Stop => {
+                            return Err(search::SearchError::Verify {
+                                detail: "hold cannot be lowered before proving optimality"
+                                    .to_owned(),
+                            });
+                        }
+                        _ => {
+                            return Err(search::SearchError::Verify {
+                                detail: "hold cannot be lowered before proving optimality"
+                                    .to_owned(),
+                            });
+                        }
+                    }
+                }
                 let mut loosened = Vec::with_capacity(base_limits.len());
                 for val in &base_limits {
                     let core_val = rational_to_core_value(val)?;
@@ -656,5 +676,33 @@ mod tests {
         assert_eq!(clone.carried_clauses.max_width(), 16);
         assert_eq!(clone.carried_cuts.len(), 0);
         assert_eq!(clone.carried_cuts.capacity(), 64);
+    }
+
+    #[test]
+    fn hold_table_rejects_or_drops_unsettled_relative_and_absolute_holds() {
+        let abs_rule =
+            problem::objective::HoldRule::absolute(problem::value::Value::ratio(2, 1).unwrap())
+                .expect("abs");
+        let rel_rule = problem::objective::HoldRule::relative(1_u32, 4_u32).expect("rel");
+        let reading = [Some(number::Rational::from(10_i64))];
+
+        for rule in [abs_rule, rel_rule] {
+            let mut drop_pol = policy::LexHoldPolicy::default();
+            drop_pol.unsettled_exact = policy::UnsettledExactMode::DropHold;
+            let mut drop_table = super::HoldTable::new(2, 1);
+            let kind = drop_table
+                .install_level(0, rule, super::Combination::Sum, false, &reading, &drop_pol)
+                .expect("drop hold succeeds");
+            assert_eq!(kind, super::HoldKind::Dropped);
+            assert!(drop_table.has_dropped());
+            assert!(drop_table.exact_holds_for_component(0, 1).is_empty());
+
+            let stop_pol = policy::LexHoldPolicy::default();
+            let mut stop_table = super::HoldTable::new(2, 1);
+            let err = stop_table
+                .install_level(0, rule, super::Combination::Sum, false, &reading, &stop_pol)
+                .unwrap_err();
+            assert!(matches!(err, search::SearchError::Verify { .. }));
+        }
     }
 }

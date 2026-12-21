@@ -7,9 +7,10 @@
 //!
 //! - Nicholas J. Higham (2002). *Accuracy and Stability of Numerical Algorithms*. SIAM, Philadelphia.
 
+use milp_core::index::Key as _;
+
 use crate::basis::{inverse, maintenance, recompute};
 use crate::factor::route;
-use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{self, partition};
 use crate::{counter, scale, session, slot};
@@ -37,8 +38,8 @@ impl recompute::Recompute {
                 .values()
                 .iter()
                 .take(row_count)
-                .map(|v| v.abs())
-                .fold(0.0_f64, f64::max);
+                .copied()
+                .fold(0.0_f64, recompute::Recompute::larger);
             if max_res == 0.0 || !max_res.is_finite() {
                 self.rows.clear();
                 break;

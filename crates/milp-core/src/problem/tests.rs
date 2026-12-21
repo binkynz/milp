@@ -299,6 +299,20 @@ fn hold_rule_and_value_enforce_exact_checked_invariants() {
             .cmp(&value::Value::from(-1)),
         Ordering::Less
     );
+    assert_eq!(value::Value::from(i128::MIN).checked_abs(), None);
+    assert_eq!(
+        value::Value::from(-5).checked_abs(),
+        Some(value::Value::from(5))
+    );
+    assert_eq!(
+        value::Value::ratio(-3, 2).unwrap().checked_abs(),
+        value::Value::ratio(3, 2)
+    );
+    assert_eq!(value::Value::ZERO.checked_abs(), Some(value::Value::ZERO));
+    assert_eq!(
+        value::Value::from(5).checked_abs(),
+        Some(value::Value::from(5))
+    );
 }
 
 struct StubFamily {

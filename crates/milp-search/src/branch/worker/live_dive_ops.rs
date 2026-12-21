@@ -238,6 +238,7 @@ pub(super) fn verify_live_dive_integral(
         lp_policy,
         incumbent_bound: spec.incumbent_bound,
         incumbent_rank: spec.incumbent_rank,
+        incumbent_exact_rank: None,
         held_limits: spec.held_limits,
         cutoff_rule,
         source: lazy::Source::Heuristic,

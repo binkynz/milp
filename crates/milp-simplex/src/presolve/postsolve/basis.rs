@@ -1,6 +1,7 @@
 //! Basis snapshot reconstruction and steepest-edge weight adaptation for postsolve.
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{self, column, row, term};
 use crate::session::snapshot;
 use crate::{policy, slot};

@@ -46,19 +46,32 @@ pub(super) enum InitialBlocks {
     },
 }
 
+/// Bundled request inputs for [`solve_all_levels_with_ablation`].
+pub(crate) struct LevelsSolveRequest<'a> {
+    pub(crate) problem: &'a problem::Problem,
+    pub(crate) mip_policy: &'a policy::MipPolicy,
+    pub(crate) level_overrides: &'a [(problem::objective::LevelId, policy::MipPolicy)],
+    pub(crate) ablation: &'a ablation::AblationOverrides,
+    pub(crate) execution: &'a exec::Execution,
+    pub(crate) warm_starts: &'a [Vec<number::Rational>],
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
+}
+
 /// Orchestrates all declared lexicographic objective levels honoring per-component
 /// [`ablation::AblationOverrides`].
-#[expect(clippy::too_many_arguments, reason = "internal orchestrator boundary")]
 pub(crate) fn solve_all_levels_with_ablation(
-    problem: &problem::Problem,
-    mip_policy_in: &policy::MipPolicy,
-    level_overrides_in: &[(problem::objective::LevelId, policy::MipPolicy)],
-    ablation_ov: &ablation::AblationOverrides,
-    execution: &exec::Execution,
-    warm_starts: &[Vec<number::Rational>],
-    cancel: Option<&clock::CancelToken>,
+    req: LevelsSolveRequest<'_>,
     observer: &mut dyn search::SearchObserver,
 ) -> Result<search::SolveOutcome, search::SearchError> {
+    let LevelsSolveRequest {
+        problem,
+        mip_policy: mip_policy_in,
+        level_overrides: level_overrides_in,
+        ablation: ablation_ov,
+        execution,
+        warm_starts,
+        cancel,
+    } = req;
     let (base_policy, eff_overrides) =
         vipr_bridge::apply_symmetry_ablation(mip_policy_in, level_overrides_in, ablation_ov);
     let mip_policy = &base_policy;
@@ -327,12 +340,17 @@ pub(crate) fn solve_all_levels_with_ablation(
                 std::slice::from_ref(&comb_inc),
                 lex_pol,
             )?;
+            let installed_bound = hold_table
+                .exact_holds_for_component(0, lvl_idx + 1)
+                .into_iter()
+                .find(|(id, _)| *id == lvl_id)
+                .map(|(_, lim)| lim);
             hold_state_reported = match kind {
                 holds::HoldKind::None => search::HoldState::None,
-                holds::HoldKind::Exact | holds::HoldKind::Relative => match comb_inc {
-                    Some(ref b) => search::HoldState::Enforced {
+                holds::HoldKind::Exact | holds::HoldKind::Relative => match installed_bound {
+                    Some(b) => search::HoldState::Enforced {
                         level: lvl_id,
-                        bound: b.clone(),
+                        bound: b,
                     },
                     None => search::HoldState::None,
                 },
@@ -430,14 +448,17 @@ mod tests {
         cancel: Option<&milp_core::clock::CancelToken>,
         observer: &mut dyn search::SearchObserver,
     ) -> Result<search::SolveOutcome, search::SearchError> {
+        let default_ablation = milp_model::ablation::AblationOverrides::default();
         super::solve_all_levels_with_ablation(
-            problem,
-            mip_policy,
-            level_overrides,
-            &milp_model::ablation::AblationOverrides::default(),
-            execution,
-            warm_starts,
-            cancel,
+            super::LevelsSolveRequest {
+                problem,
+                mip_policy,
+                level_overrides,
+                ablation: &default_ablation,
+                execution,
+                warm_starts,
+                cancel,
+            },
             observer,
         )
     }
@@ -1565,5 +1586,49 @@ mod tests {
             }
         );
         assert!(out.witnesses.optimality.is_none());
+    }
+
+    #[test]
+    fn level_outcome_hold_state_reports_loosened_absolute_and_relative_bound() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(10, 20).unwrap();
+        let l0 = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1)],
+                0_i64,
+                objective::HoldRule::absolute(
+                    milp_core::problem::value::Value::ratio(2, 1).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let _l1 = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, -1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let mip = policy::MipPolicy::default();
+        let execution = exec::Execution::Inline;
+        let mut obs = NoopObserver;
+        let outcome =
+            solve_all_levels(&prob, &mip, &execution, &[], None, &mut obs).expect("solve succeeds");
+
+        assert_eq!(outcome.status, search::SolveStatus::Optimal);
+        let lvl0 = outcome.levels.first().unwrap();
+        assert_eq!(lvl0.best_incumbent, Some(number::Rational::from(10_i64)));
+        assert_eq!(
+            lvl0.hold_state,
+            search::HoldState::Enforced {
+                level: l0,
+                bound: number::Rational::from(12_i64),
+            }
+        );
+        let inc = outcome.incumbent.unwrap();
+        assert_eq!(inc.point.values, vec![number::Rational::from(12_i64)]);
     }
 }

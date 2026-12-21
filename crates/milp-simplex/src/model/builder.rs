@@ -4,8 +4,10 @@
 
 use std::fmt;
 
+use milp_core::index;
+
 use crate::model::{self, activity, column, objective, row, term};
-use crate::{index, slot, sparse};
+use crate::{slot, sparse};
 
 /// Typestate builder for a [`model::Model`].
 ///

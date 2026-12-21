@@ -9,8 +9,9 @@
 //! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
 //! - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method. Mathematical Programming Computation 10(1):119-142.
 
+use milp_core::index::Key as _;
+
 use crate::basis::workspace;
-use crate::index::Key as _;
 use crate::sparse::{self, scattered};
 use crate::state::{self, partition};
 use crate::{policy, scale, session, slot};
@@ -525,9 +526,10 @@ pub(crate) fn select_best_chunked8(scores: &[f64], cols: &[slot::Var]) -> Option
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index::Key as _;
+
     use super as price;
     use crate::basis::workspace;
-    use crate::index::Key as _;
     use crate::model::{builder, fixture, row};
     use crate::scale;
     use crate::slot;
@@ -578,7 +580,7 @@ mod tests {
                 .unwrap();
             let model = b.build();
             let scaling = scale::Scaling::new(&model);
-            let st = state::State::crash(&model, &scaling);
+            let st = state::State::try_crash(&model, &scaling).unwrap();
 
             let mut ws_row = workspace::Workspace::new(&scaling);
             let mut ws_col = workspace::Workspace::new(&scaling);

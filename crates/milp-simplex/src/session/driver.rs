@@ -223,7 +223,7 @@ impl SolveDriver {
                     bound: first_bound,
                 })),
                 Ok(Ended::Unsolved(mut second)) => {
-                    second.bound = merge_safe_bounds(first_bound, second.bound);
+                    second.bound = merge_retry_bound(first_bound, &second);
                     Ok(Ended::Unsolved(second))
                 }
                 other => other,
@@ -312,7 +312,7 @@ impl SolveDriver {
         session.state = renewed;
         session.basis = shared_basis::Basis::new(scaling, session.spec.settings);
         session.engines = engine::EngineBank::new(scaling, session.spec.settings);
-        *session.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        *session.proofs.proof = proof::Proof::new();
         session.history.hot.forget();
         session.history.continuation = Continuation::Fresh;
         Self::run_once(session, active, request, cancel, clock)
@@ -365,7 +365,7 @@ impl SolveDriver {
         session.basis.distrust();
         let mut ended = Self::run_once(session, complement, request, cancel, clock);
         if let Ok(Ended::Unsolved(ref mut second)) = ended {
-            second.bound = merge_safe_bounds(first_bound, second.bound);
+            second.bound = merge_retry_bound(first_bound, second);
         }
         ended
     }
@@ -467,27 +467,23 @@ impl SolveDriver {
     }
 }
 
-/// Captures the tighter of two exact safe dual bounds when an `Auto` retry runs after a primary
-/// solve stopped with a partial safe bound.
-pub(super) fn merge_safe_bounds(
+/// Merges exact safe dual bounds after a retry, preserving `bound: None` on cancellation.
+pub(super) fn merge_retry_bound(
     first: Option<bound::Safe>,
-    second: Option<bound::Safe>,
+    second: &solve::Unsolved,
 ) -> Option<bound::Safe> {
-    match (first, second) {
+    if second.cause == solve::Cause::Cancelled {
+        return None;
+    }
+    match (first, second.bound) {
         (Some(a), Some(b)) => {
             let cmp = a
                 .value()
                 .compare(&b.value())
                 .unwrap_or_else(|| a.value().approximate().total_cmp(&b.value().approximate()));
-            if cmp == Ordering::Less {
-                Some(b)
-            } else {
-                Some(a)
-            }
+            Some(if cmp == Ordering::Less { b } else { a })
         }
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+        (a, b) => a.or(b),
     }
 }
 

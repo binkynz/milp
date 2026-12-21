@@ -180,6 +180,7 @@ pub(super) fn prove_primal_feasibility(
                     lp_policy: &mip_policy.lp_bridge,
                     incumbent_bound: None,
                     incumbent_rank: None,
+                    incumbent_exact_rank: None,
                     held_limits: &[],
                     cutoff_rule: candidate::CutoffRule::AtMost,
                     source: space::lazy::Source::Node,

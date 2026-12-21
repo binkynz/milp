@@ -431,9 +431,12 @@ mod tests {
             let on_clock = aging::lp_sub_ticks_from_clock(&clk);
             assert!(on_clock > 0);
             for root_lp in [1_u64, 1_000, 1_000_000] {
-                assert_eq!(aging::measured_root_lp_sub_ticks(root_lp, &clk), root_lp);
+                assert_eq!(
+                    aging::measured_root_lp_sub_ticks(Some(root_lp), &clk),
+                    root_lp
+                );
             }
-            assert_eq!(aging::measured_root_lp_sub_ticks(0, &clk), on_clock);
+            assert_eq!(aging::measured_root_lp_sub_ticks(None, &clk), on_clock);
         }
     }
 
@@ -964,5 +967,457 @@ mod tests {
             Some(pool::PoolEntryState::ActiveInLp)
         );
         assert_eq!(lp.dynamic_cut_count(), 1);
+    }
+
+    #[test]
+    fn purge_infeasible_requires_verified_farkas() {
+        assert!(matches!(
+            purge::classify_purge_infeasible(true),
+            purge::PurgeResolveResult::StopOrClose(super::RootCutLoopOutcome::Infeasible)
+        ));
+        assert!(matches!(
+            purge::classify_purge_infeasible(false),
+            purge::PurgeResolveResult::StopCutting
+        ));
+    }
+
+    #[test]
+    fn root_face_fixings_stamp_depth_zero_and_propagate_trail_errors() {
+        use std::sync::Arc;
+
+        use crate::branch::{reduced_costs, state, trail};
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+        let mut fixings = reduced_costs::GlobalFixingTable::default();
+        let mut deltas = Vec::new();
+        let cutoff_val = ctx
+            .objective
+            .base_validity
+            .join(ctx.objective.cutoff_validity())
+            .expect("cutoff validity");
+
+        // Valid root face fixing stamps explicit depth 0 so depth-1 branches never collide.
+        let conflict = super::resolve_step::apply_root_face_fixings(
+            ctx.objective.active_level,
+            cutoff_val,
+            &[(x0, domain::Side::Upper, 0)],
+            &mut root_trail,
+            &mut lp,
+            &mut fixings,
+            &mut deltas,
+        )
+        .expect("valid fixing");
+        assert!(!conflict);
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas.first().and_then(|d| d.depth), Some(0));
+
+        let mut branch_deltas = deltas.clone();
+        branch_deltas.push(
+            trail::PendingBoundDelta::new(x1, domain::Side::Lower, 1, trail::BoxOrigin::Exact)
+                .with_depth(1),
+        );
+        assert_eq!(
+            trail::binary_decision_at_depth(&branch_deltas, 1).map(|(_, c, _, _)| c),
+            Some(x1)
+        );
+
+        // Invalid column id returns Err rather than false Optimal.
+        let bad_col = milp_core::problem::column::Id::new(99);
+        let err = super::resolve_step::apply_root_face_fixings(
+            ctx.objective.active_level,
+            cutoff_val,
+            &[(bad_col, domain::Side::Upper, 0)],
+            &mut root_trail,
+            &mut lp,
+            &mut fixings,
+            &mut deltas,
+        );
+        assert!(err.is_err(), "trail error must propagate loudly");
+    }
+
+    #[test]
+    fn separate_step_preserves_cutoff_reach_and_does_not_widen_across_lex_levels() {
+        use std::sync::Arc;
+
+        use milp_core::space::validity;
+        use milp_model::kernel::trail as kernel_trail;
+
+        use crate::branch::{reduced_costs, state, trail};
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        let x2 = mb.add_binary().expect("x2");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("lvl0");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("lvl1");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+
+        // Entry 0: prior to any ObjectiveCutoff -> AllLevels.
+        root_trail
+            .tighten(
+                x0,
+                domain::Side::Upper,
+                0,
+                kernel_trail::TrailReason::Clause {
+                    id: kernel_trail::ClauseId::new(0),
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .expect("x0");
+        // Entry 1: ObjectiveCutoff at level 0 -> Level(0).
+        root_trail
+            .tighten(
+                x1,
+                domain::Side::Upper,
+                0,
+                kernel_trail::TrailReason::ObjectiveCutoff {
+                    level: ctx.objective.active_level,
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .expect("x1");
+        // Entry 2: subsequent propagation after ObjectiveCutoff -> must stay Level(0).
+        root_trail
+            .tighten(
+                x2,
+                domain::Side::Lower,
+                1,
+                kernel_trail::TrailReason::Clause {
+                    id: kernel_trail::ClauseId::new(1),
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .expect("x2");
+
+        let promoted = super::separate_step::promote_root_trail_fixings(
+            &prob,
+            root_trail.kernel().entries(),
+            ctx.objective.base_validity,
+            ctx.objective.cutoff_validity(),
+        );
+        assert_eq!(promoted.len(), 3);
+        let lvl0_reach = validity::Reach::Level(ctx.objective.active_level);
+        assert_eq!(
+            promoted.first().map(|f| f.validity.reach()),
+            Some(validity::Reach::AllLevels)
+        );
+        assert_eq!(
+            promoted.get(1).map(|f| f.validity.reach()),
+            Some(lvl0_reach)
+        );
+        assert_eq!(
+            promoted.get(2).map(|f| f.validity.reach()),
+            Some(lvl0_reach)
+        );
+
+        let mut table = reduced_costs::GlobalFixingTable::default();
+        let cutoff_val = ctx
+            .objective
+            .base_validity
+            .join(ctx.objective.cutoff_validity())
+            .expect("cutoff");
+        let _ = table.merge_fixings(&[reduced_costs::GlobalFixing::new(
+            x1,
+            domain::Side::Upper,
+            0,
+            cutoff_val,
+        )]);
+        let _ = table.merge_fixings(&promoted);
+        let lvl1 = objective::LevelId::new(1);
+        assert!(
+            table
+                .active_slice(lvl1, None)
+                .iter()
+                .all(|f| f.column == x0),
+            "cutoff-dependent fixings must not leak into level 1"
+        );
+    }
+
+    #[test]
+    fn resync_applied_order_does_not_bind_dropped_cut_to_renumbered_row() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        let x2 = mb.add_binary().expect("x2");
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2), (x2, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = mb.build().expect("prob");
+        let mip = policy::MipPolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+
+        let c_global = sample_cut(prob.validity(), vec![(x0, 1)], 1);
+        let c1 = sample_cut(prob.validity(), vec![(x1, 1)], 1);
+        let c2 = sample_cut(prob.validity(), vec![(x2, 1)], 1);
+        let r1 = cut_pool.insert(c1.clone()).expect("ins1").row_ref;
+        let r2 = cut_pool.insert(c2.clone()).expect("ins2").row_ref;
+
+        // Untracked global row ensures live_ids.len() != applied_order.len().
+        let _global_id = lp
+            .append_global_integer_row(c_global.terms(), domain::Range::AtMost(c_global.upper()))
+            .expect("global");
+        let d1 = lp
+            .append_integer_row(c1.terms(), domain::Range::AtMost(c1.upper()))
+            .expect("d1");
+        let d2 = lp
+            .append_integer_row(c2.terms(), domain::Range::AtMost(c2.upper()))
+            .expect("d2");
+        lp.deactivate_dynamic_cuts(&[d1]).expect("deactivate");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let _ = lp
+            .solve(
+                session::LpRequest::from_policy(&mip.lp_bridge),
+                None,
+                &mut clk,
+            )
+            .expect("solve");
+
+        // Simulate stale pre-compaction IDs: `r1` was dropped while `d2` now holds `c2`/`r2`.
+        let mut applied_dyn_rows = BTreeMap::from([(d2, r1), (d1, r2)]);
+        let mut applied_order = vec![(0, d2, r1), (1, d1, r2)];
+        aging::resync_applied_order_after_compaction(
+            &lp,
+            &cut_pool,
+            &mut applied_dyn_rows,
+            &mut applied_order,
+            &mut clk,
+        );
+
+        assert_eq!(applied_order.len(), 1);
+        assert_eq!(applied_order.first().map(|&(_, _, r)| r), Some(r2));
+        assert_eq!(applied_order.first().map(|&(_, id, _)| id), Some(d2));
+        assert_eq!(applied_dyn_rows.get(&d2), Some(&r2));
+        assert!(applied_dyn_rows.values().all(|&r| r != r1));
+    }
+
+    struct FracLazyRow {
+        x0: milp_core::problem::column::Id,
+        x1: milp_core::problem::column::Id,
+        support: [milp_core::problem::column::Id; 2],
+    }
+
+    impl milp_core::space::lazy::LazyFamily for FracLazyRow {
+        fn id(&self) -> milp_core::space::lazy::Id {
+            milp_core::space::lazy::Id::new(0)
+        }
+
+        fn capabilities(&self) -> milp_core::space::lazy::Capabilities {
+            milp_core::space::lazy::Capabilities::Fractional
+        }
+
+        fn support(&self) -> &[milp_core::problem::column::Id] {
+            &self.support
+        }
+
+        fn owned(&self) -> &[milp_core::problem::column::Id] {
+            &[]
+        }
+
+        fn check(
+            &self,
+            _point: &milp_core::space::Point,
+            _meter: &mut milp_core::space::lazy::Meter,
+        ) -> milp_core::space::lazy::Verdict {
+            milp_core::space::lazy::Verdict::Holds
+        }
+
+        fn complete(
+            &self,
+            point: &milp_core::space::Point,
+            _meter: &mut milp_core::space::lazy::Meter,
+        ) -> Option<milp_core::space::Point> {
+            Some(point.clone())
+        }
+
+        fn separate(
+            &self,
+            _point: &milp_core::space::Relaxed,
+            out: &mut Vec<constraint::LinearConstraint>,
+            meter: &mut milp_core::space::lazy::Meter,
+        ) {
+            meter.charge(1);
+            out.push(constraint::LinearConstraint::new(
+                vec![(self.x0, 1), (self.x1, 1)],
+                domain::Range::AtLeast(2),
+            ));
+        }
+
+        fn locks(
+            &self,
+            _column: milp_core::problem::column::Id,
+        ) -> Option<milp_core::space::lazy::Locks> {
+            None
+        }
+    }
+
+    #[test]
+    fn separate_step_attributes_lazy_apply_ticks_to_root_cuts() {
+        use milp_cuts::control::{self as scheduler, round};
+        use milp_cuts::settings;
+        use milp_model::kernel::{cert_policy, metrics};
+
+        use crate::branch::{reduced_costs, state, store, trail};
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let fam = std::sync::Arc::new(FracLazyRow {
+            x0,
+            x1,
+            support: [x0, x1],
+        });
+        let prob = std::sync::Arc::new(
+            mb.build()
+                .expect("prob")
+                .with_families(milp_core::space::lazy::Families::new(vec![fam]))
+                .expect("families"),
+        );
+        let bundle = state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mut mip = policy::MipPolicy::default();
+        mip.cuts.enabled = policy::Switch::Off;
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+        let mut fixings = reduced_costs::GlobalFixingTable::new();
+        let mut global_clock = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut det_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let mut delta = metrics::MetricsDelta::new();
+        let mut node_allocator = store::NodeAllocator::new(0, 1);
+        let root_node = store::StoredNode::root(node_allocator.next_id(), 0);
+        let mut state = super::ResumableRootCutLoopState {
+            root_node,
+            last_primals: Some(vec![0.5, 0.5]),
+            controller: scheduler::CutLoopController::new(
+                mip.cuts,
+                scheduler::ContextMode::Root,
+                1,
+                2,
+                1_000,
+                None,
+            ),
+            counters: phase::RootCutCounters {
+                max_rounds: 4,
+                rounds_done: 0,
+                applied_refs_total: 0,
+                lazy_rounds_done: 0,
+            },
+            sync_phase: phase::RootCutSyncPhase::Steady,
+            best_reduced_costs: None,
+            ledger: phase::AppliedCutLedger::default(),
+        };
+        let lctx = super::CutLoopCtx {
+            ctx: &ctx,
+            mip_policy: &mip,
+            cert_pol: cert_policy::CertificationPolicy::from_policy(mip.cert),
+            initial_incumbent: None,
+            exact_held: &[],
+            has_frac_lazy: true,
+            initial_nnz: 2,
+            max_lp_seed: 100,
+            cancel: None,
+        };
+        let mut muts = super::CutLoopMut {
+            lp: &mut lp,
+            root_trail: &mut root_trail,
+            cut_pool: &mut cut_pool,
+            fixings: &mut fixings,
+            global_clock: &mut global_clock,
+            det_clock: &mut det_clock,
+            delta: &mut delta,
+            node_allocator: &mut node_allocator,
+        };
+        let round_driver = round::CutRound::new(mip.cuts);
+        let cut_settings = settings::CutSettings::from_policy(mip.cuts);
+        let ablation = milp_model::ablation::AblationOverrides::default();
+        let budget = scheduler::RoundBudget::new(10, 100, 10_000);
+
+        let out = super::separate_step::separate_and_apply_round(
+            &lctx,
+            &mut muts,
+            &mut state,
+            &[0.5, 0.5],
+            super::separate_step::SepRoundParams {
+                round_driver: &round_driver,
+                cut_settings,
+                ablation: &ablation,
+                budget,
+                round_idx: 0,
+            },
+        )
+        .expect("separate_step");
+        assert!(matches!(
+            out,
+            super::separate_step::SepRoundOutcome::Continue {
+                added_this_round: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            delta
+                .phase_sub_ticks
+                .get(metrics::Phase::RootCuts.index())
+                .copied(),
+            Some(det_clock.spent_sub_ticks())
+        );
     }
 }

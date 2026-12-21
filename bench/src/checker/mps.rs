@@ -125,6 +125,7 @@ impl<'m> MpsChecker<'m> {
         values: &[num_rational::BigRational],
         integrality: checker::Integrality,
     ) -> Result<num_rational::BigRational, checker::Rejection> {
+        self.reject_unsupported_sections("mps")?;
         let columns = self.file.columns();
         if values.len() != columns.len() {
             return Err(checker::Rejection::Count {
@@ -224,6 +225,7 @@ impl<'m> MpsChecker<'m> {
         entries: &[(usize, num_rational::BigRational)],
         integrality: checker::Integrality,
     ) -> Result<(), checker::Rejection> {
+        self.reject_unsupported_sections("ray")?;
         let refused = |reason: String| checker::Rejection::Certificate {
             certificate: "ray".to_owned(),
             reason,
@@ -281,6 +283,23 @@ impl<'m> MpsChecker<'m> {
             return Err(refused(format!(
                 "objective moves by {obj_delta} (does not improve)"
             )));
+        }
+
+        Ok(())
+    }
+
+    fn reject_unsupported_sections(&self, certificate: &str) -> Result<(), checker::Rejection> {
+        if !self.file.indicators().is_empty() {
+            return Err(checker::Rejection::Certificate {
+                certificate: certificate.to_owned(),
+                reason: "MPS INDICATORS section is not supported by MpsChecker".to_owned(),
+            });
+        }
+        if !self.file.sos().is_empty() {
+            return Err(checker::Rejection::Certificate {
+                certificate: certificate.to_owned(),
+                reason: "MPS SOS section is not supported by MpsChecker".to_owned(),
+            });
         }
 
         Ok(())

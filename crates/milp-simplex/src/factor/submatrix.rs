@@ -7,8 +7,9 @@
 //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
+use milp_core::index::{self, Key as _};
+
 use crate::factor::{arena, eta, upper};
-use crate::index::{self, Key as _};
 use crate::slot;
 use crate::{policy, session};
 
@@ -155,7 +156,8 @@ impl Submatrix {
     fn column_max(&self, position: slot::Position) -> Option<(f64, u64)> {
         let column = self.column(position)?;
         let max = column.iter().try_fold(0.0, |max: f64, &entry| {
-            Some(max.max(self.at(position, entry)?.abs()))
+            let mag = self.at(position, entry)?.abs();
+            Some(if mag.is_nan() || mag > max { mag } else { max })
         })?;
 
         Some((max, column.len() as u64))
@@ -321,6 +323,10 @@ impl Maxima {
         let Maximum::Known(value) = *maximum else {
             return Ok(());
         };
+        if value.is_nan() {
+            *maximum = Maximum::Stale;
+            return Ok(());
+        }
         let (old, new) = (old.abs(), new.abs());
         if old < value {
             if new > value || new.is_nan() {
@@ -634,7 +640,8 @@ enum Maximum {
 
 #[cfg(test)]
 mod tests {
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::{session, slot};
 
     impl super::Submatrix {
@@ -754,5 +761,40 @@ mod tests {
             assert!(matrix.linked(4));
         }
         assert_eq!(searched, slotted);
+    }
+
+    #[test]
+    fn column_max_propagates_nan() {
+        let mut matrix = super::Submatrix::new();
+        matrix.reset(2);
+        let pos = slot::Position::from_slot(0);
+        matrix
+            .insert(slot::Row::from_slot(0), pos, f64::NAN)
+            .unwrap();
+        matrix.insert(slot::Row::from_slot(1), pos, 5.0).unwrap();
+
+        let (max, read) = matrix.column_max(pos).unwrap();
+        assert!(max.is_nan(), "expected NaN max, got {max}");
+        assert_eq!(read, 2);
+    }
+
+    #[test]
+    fn maxima_change_does_not_overwrite_known_nan() {
+        let mut matrix = super::Submatrix::new();
+        matrix.reset(1);
+        let pos = slot::Position::from_slot(0);
+        matrix.insert(slot::Row::from_slot(0), pos, 5.0).unwrap();
+        matrix.insert(slot::Row::from_slot(0), pos, 1.0).unwrap();
+
+        let mut maxima = super::Maxima::new();
+        maxima.reset(1);
+        assert_eq!(maxima.know(pos, &matrix).unwrap(), 5.0);
+
+        // old=1.0 < 5.0 and new=NaN sets Known(NaN); subsequent finite update must mark Stale
+        // instead of overwriting Known(NaN) with Known(2.0).
+        maxima.change(pos, 1.0, f64::NAN).unwrap();
+        assert!(maxima.known(pos).is_some_and(f64::is_nan));
+        maxima.change(pos, 1.0, 2.0).unwrap();
+        assert_eq!(maxima.known(pos), None);
     }
 }

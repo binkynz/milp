@@ -57,6 +57,7 @@ pub struct ParsedProblem {
 
 impl ParsedProblem {
     /// Returns the objective terms converted to [`number::Rational`].
+    #[must_use]
     pub fn objective_rationals(&self) -> BTreeMap<usize, number::Rational> {
         self.objective
             .iter()
@@ -65,6 +66,7 @@ impl ParsedProblem {
     }
 
     /// Returns each axiom constraint as `(sense_sign, rhs, nonzero_terms)` in [`number::Rational`].
+    #[must_use]
     pub fn constraint_rationals(
         &self,
     ) -> Vec<(i8, number::Rational, BTreeMap<usize, number::Rational>)> {
@@ -96,11 +98,13 @@ pub struct Checker<'t> {
 
 impl<'t> Checker<'t> {
     /// Creates a checker over serialized VIPR certificate `text`.
+    #[must_use]
     pub fn new(text: &'t str) -> Checker<'t> {
         Checker { text }
     }
 
     /// Parses and verifies the entire certificate in exact rational arithmetic.
+    #[must_use]
     pub fn check(&self) -> Verdict {
         match self.checked() {
             Ok(()) => Verdict::Accepted,
@@ -521,17 +525,20 @@ impl Combined {
     }
 
     /// Resulting combined linear constraint.
+    #[must_use]
     pub fn line(&self) -> &ParsedLine {
         &self.line
     }
 
     /// Union of assumption line indices inherited from referenced lines.
+    #[must_use]
     pub fn assumed(&self) -> &BTreeSet<usize> {
         &self.assumed
     }
 
     /// Applies Chvatal-Gomory integrality rounding when every nonzero coefficient is integral on
     /// an integer variable.
+    #[must_use]
     pub fn rounded(&self, integer: &BTreeSet<usize>) -> Option<ParsedLine> {
         let integral = self
             .line
@@ -559,6 +566,7 @@ pub struct ParsedLine {
 
 impl ParsedLine {
     /// Creates a parsed constraint, stripping any zero coefficients.
+    #[must_use]
     pub fn new(
         sign: i8,
         rhs: num_rational::BigRational,
@@ -575,21 +583,25 @@ impl ParsedLine {
     }
 
     /// Sense sign (`+1` at least, `0` equal, `-1` at most).
+    #[must_use]
     pub fn sign(&self) -> i8 {
         self.sign
     }
 
     /// Right-hand side rational value.
+    #[must_use]
     pub fn rhs(&self) -> &num_rational::BigRational {
         &self.rhs
     }
 
     /// Nonzero `(variable_index, coefficient)` map.
+    #[must_use]
     pub fn terms(&self) -> &BTreeMap<usize, num_rational::BigRational> {
         &self.terms
     }
 
     /// Returns `true` if this constraint is trivially contradictory (`0 >= +`, `0 <= -`, `0 = !=0`).
+    #[must_use]
     pub fn absurd(&self) -> bool {
         self.terms.is_empty()
             && match self.sign {
@@ -600,6 +612,7 @@ impl ParsedLine {
     }
 
     /// Returns `true` if every point satisfying `self` also satisfies `other`.
+    #[must_use]
     pub fn dominates(&self, other: &ParsedLine) -> bool {
         if self.absurd() {
             return true;
@@ -615,6 +628,7 @@ impl ParsedLine {
     }
 
     /// Evaluates whether sparse `point` satisfies this constraint exactly.
+    #[must_use]
     pub fn holds(&self, point: &BTreeMap<usize, num_rational::BigRational>) -> bool {
         let activity = self
             .terms

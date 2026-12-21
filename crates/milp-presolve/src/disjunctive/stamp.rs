@@ -301,6 +301,7 @@ impl StampedColBounds {
 /// Stamp-isolated incremental residual row spans for branch probing.
 pub(crate) struct StampedRowSpans {
     pub(crate) row_stamp: Vec<u32>,
+    pub(crate) overflow_stamp: Vec<u32>,
     pub(crate) cur_row_stamp: u32,
     pub(crate) row_least: Vec<i128>,
     pub(crate) row_most: Vec<i128>,
@@ -313,6 +314,7 @@ impl StampedRowSpans {
     pub(crate) fn new(num_rows: usize) -> Self {
         Self {
             row_stamp: vec![0; num_rows],
+            overflow_stamp: vec![0; num_rows],
             cur_row_stamp: 0,
             row_least: vec![0; num_rows],
             row_most: vec![0; num_rows],
@@ -325,6 +327,7 @@ impl StampedRowSpans {
     pub(crate) fn ensure_capacity(&mut self, num_rows: usize) {
         if self.row_stamp.len() < num_rows {
             self.row_stamp.resize(num_rows, 0);
+            self.overflow_stamp.resize(num_rows, 0);
             self.row_least.resize(num_rows, 0);
             self.row_most.resize(num_rows, 0);
             self.row_open_lo.resize(num_rows, 0);
@@ -336,14 +339,29 @@ impl StampedRowSpans {
     pub(crate) fn begin_branch(&mut self) {
         if self.cur_row_stamp >= u32::MAX - 2 {
             self.row_stamp.fill(0);
+            self.overflow_stamp.fill(0);
             self.cur_row_stamp = 0;
         }
         self.cur_row_stamp = self.cur_row_stamp.saturating_add(1);
     }
 
-    /// Returns the stamped span for `r_idx` if initialized in the current branch.
+    /// Returns `true` if `r_idx` overflowed and was disabled for the current branch.
+    pub(crate) fn is_overflowed(&self, r_idx: usize) -> bool {
+        self.overflow_stamp.get(r_idx).copied() == Some(self.cur_row_stamp)
+    }
+
+    /// Disables `r_idx` for the remainder of the current branch after a span overflow.
+    pub(crate) fn mark_overflowed(&mut self, r_idx: usize) {
+        if let Some(st) = self.overflow_stamp.get_mut(r_idx) {
+            *st = self.cur_row_stamp;
+        }
+    }
+
+    /// Returns the stamped span for `r_idx` if initialized and not disabled in the current branch.
     pub(crate) fn get_stamped(&self, r_idx: usize) -> Option<math::Span> {
-        if self.row_stamp.get(r_idx).copied() != Some(self.cur_row_stamp) {
+        if self.is_overflowed(r_idx)
+            || self.row_stamp.get(r_idx).copied() != Some(self.cur_row_stamp)
+        {
             return None;
         }
         Some(math::Span {

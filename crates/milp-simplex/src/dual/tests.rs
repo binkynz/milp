@@ -1,10 +1,10 @@
 //! Unit and integration tests for the dual simplex engine.
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use crate::basis::{self, recovery};
 use crate::dual::{self, iteration, perturbation, pivot, pricing, ratio};
-use crate::index::Key as _;
 use crate::model::{
     column, row, {builder, fixture},
 };
@@ -1158,6 +1158,7 @@ fn amortised_trajectory_is_invariant_to_hypersparsity_across_ladder() {
 
 mod remedies {
     use milp_core::clock;
+    use milp_core::index::Key as _;
 
     use crate::basis::{self, recovery, verification};
     use crate::dual;
@@ -1165,7 +1166,6 @@ mod remedies {
     use crate::dual::iteration;
     use crate::dual::pricing;
     use crate::dual::tests as core;
-    use crate::index::Key as _;
     use crate::model::{
         column, row, {builder, fixture},
     };

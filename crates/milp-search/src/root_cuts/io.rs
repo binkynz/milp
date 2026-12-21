@@ -18,7 +18,7 @@ pub(crate) struct RootCutLoopRequest<'a> {
     pub(crate) initial_primals: Option<Vec<f64>>,
     pub(crate) initial_incumbent: Option<&'a search::IncumbentRecord>,
     pub(crate) exact_held: &'a [number::Rational],
-    pub(crate) root_lp_sub_ticks: u64,
+    pub(crate) root_lp_sub_ticks: Option<u64>,
     pub(crate) resumable: bool,
     pub(crate) resume_state: Option<Box<super::ResumableRootCutLoopState>>,
     pub(crate) ablation: &'a ablation::AblationOverrides,

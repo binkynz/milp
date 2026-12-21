@@ -49,7 +49,11 @@ impl super::Builder {
 
         let num_levels = self.objectives.levels.len();
         let mut resolved_levels = Vec::with_capacity(num_levels);
-        let mut obj_rescales = Vec::with_capacity(num_levels);
+        let mut obj_rescales: Vec<Option<scale::ObjectiveRescale>> = if needs_rescale {
+            vec![None; self.objectives.objectives.len()]
+        } else {
+            Vec::new()
+        };
 
         for (idx, pending) in self.objectives.levels.into_iter().enumerate() {
             let is_last = idx + 1 == num_levels;
@@ -65,14 +69,42 @@ impl super::Builder {
                             reason: "raw level positions must mark Earlier before final Last",
                         });
                     }
-                    if needs_rescale {
-                        obj_rescales.push(scale::ObjectiveRescale::new(
-                            raw::RawSense::Minimize,
-                            one.clone(),
-                            number::Rational::from(lvl.offset()),
-                        ));
-                    }
-                    resolved_levels.push(lvl);
+                    let pushed = if needs_rescale {
+                        let orig_offset = lvl.offset();
+                        record_obj_rescale(
+                            &mut obj_rescales,
+                            lvl.objective(),
+                            scale::ObjectiveRescale::new(
+                                raw::RawSense::Minimize,
+                                one.clone(),
+                                number::Rational::from(orig_offset),
+                            ),
+                        )?;
+                        let grid = match (lvl.grid(), orig_offset != 0) {
+                            (Some(_), true) => {
+                                let terms = self
+                                    .objectives
+                                    .objectives
+                                    .get(lvl.objective().slot())
+                                    .ok_or(super::Error::UnknownObjective(lvl.objective()))?
+                                    .terms();
+                                problem::derive_grid(&self.matrix.columns, terms, 0)
+                            }
+                            (existing, false) => existing,
+                            (None, true) => None,
+                        };
+                        objective::Level::new(
+                            lvl.objective(),
+                            0,
+                            grid,
+                            lvl.rule(),
+                            lvl.row(),
+                            lvl.position(),
+                        )
+                    } else {
+                        lvl
+                    };
+                    resolved_levels.push(pushed);
                 }
                 super::PendingLevel::Scalar {
                     objective,
@@ -117,7 +149,11 @@ impl super::Builder {
                             objective::Sense::Minimize => raw::RawSense::Minimize,
                             objective::Sense::Maximize => raw::RawSense::Maximize,
                         };
-                        obj_rescales.push(scale::ObjectiveRescale::new(raw_sense, sigma, constant));
+                        record_obj_rescale(
+                            &mut obj_rescales,
+                            objective,
+                            scale::ObjectiveRescale::new(raw_sense, sigma, constant),
+                        )?;
                     }
 
                     resolved_levels.push(objective::Level::new(
@@ -147,7 +183,19 @@ impl super::Builder {
         );
 
         if needs_rescale {
-            built = built.with_rescale(scale::Rescale::new(self.matrix.col_scales, obj_rescales));
+            let rescales = obj_rescales
+                .into_iter()
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        scale::ObjectiveRescale::new(
+                            raw::RawSense::Minimize,
+                            one.clone(),
+                            number::Rational::zero(),
+                        )
+                    })
+                })
+                .collect();
+            built = built.with_rescale(scale::Rescale::new(self.matrix.col_scales, rescales));
         }
 
         Ok(built)
@@ -263,6 +311,26 @@ pub(super) fn big_to_side(
     }
 
     Ok(column::Side::Finite(bound))
+}
+
+fn record_obj_rescale(
+    slots: &mut [Option<scale::ObjectiveRescale>],
+    objective_id: objective::ObjectiveId,
+    rescale: scale::ObjectiveRescale,
+) -> Result<(), super::Error> {
+    let slot = slots
+        .get_mut(objective_id.slot())
+        .ok_or(super::Error::UnknownObjective(objective_id))?;
+    match slot {
+        Some(existing) if *existing != rescale => Err(super::Error::InvalidLevel {
+            reason: "levels sharing an objective must agree on sense, scale, and offset",
+        }),
+        Some(_) => Ok(()),
+        None => {
+            *slot = Some(rescale);
+            Ok(())
+        }
+    }
 }
 
 fn maybe_add_hold_row(

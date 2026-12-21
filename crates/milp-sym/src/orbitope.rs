@@ -302,7 +302,6 @@ fn align_matrix_by_transpositions(
     matrix.push(row0.clone());
 
     for row in orbits.iter().skip(1) {
-        let mut aligned_row = vec![u32::MAX; k];
         let mut col0_to_row: BTreeMap<u32, u32> = BTreeMap::new();
 
         let mut candidates = Vec::new();
@@ -341,15 +340,10 @@ fn align_matrix_by_transpositions(
         if col0_to_row.len() != k {
             return None;
         }
-        for (c_idx, &x0) in row0.iter().enumerate() {
-            let xr = *col0_to_row.get(&x0)?;
-            if let Some(slot) = aligned_row.get_mut(c_idx) {
-                *slot = xr;
-            }
-        }
-        if aligned_row.contains(&u32::MAX) {
-            return None;
-        }
+        let aligned_row: Vec<u32> = row0
+            .iter()
+            .map(|x0| col0_to_row.get(x0).copied())
+            .collect::<Option<Vec<u32>>>()?;
         let mut sorted_aligned = aligned_row.clone();
         sorted_aligned.sort_unstable();
         if sorted_aligned != *row {

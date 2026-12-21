@@ -46,16 +46,24 @@ impl ObjectiveRescale {
     }
 
     /// Maps a scaled minimized objective value (excluding constant) back to original units and sense.
-    pub fn unscale(&self, scaled_value: &number::Rational) -> number::Rational {
+    ///
+    /// Fails with [`scale::ScaleError::ZeroObjectiveScale`] if `sigma <= 0`.
+    pub fn unscale(
+        &self,
+        scaled_value: &number::Rational,
+    ) -> Result<number::Rational, scale::ScaleError> {
+        if !self.sigma.is_positive() {
+            return Err(scale::ScaleError::ZeroObjectiveScale);
+        }
         let ratio = scaled_value
             .checked_div(&self.sigma)
-            .unwrap_or_else(number::Rational::zero);
+            .ok_or(scale::ScaleError::ZeroObjectiveScale)?;
         let oriented = match self.sense {
             raw::RawSense::Minimize => ratio,
             raw::RawSense::Maximize => ratio.negated(),
         };
 
-        oriented + &self.constant
+        Ok(oriented + &self.constant)
     }
 
     /// Maps an original objective value (including constant and sense) into scaled minimized space.
@@ -111,10 +119,7 @@ impl ObjectiveRescale {
         rule: objective::HoldRule,
         scaled_value: &number::Rational,
     ) -> Result<number::Rational, scale::ScaleError> {
-        if !self.sigma.is_positive() {
-            return Err(scale::ScaleError::ZeroObjectiveScale);
-        }
-        let original = self.unscale(scaled_value);
+        let original = self.unscale(scaled_value)?;
         let tol = ObjectiveRescale::rule_tolerance(rule, &original)?;
         let original_limit = match self.sense {
             raw::RawSense::Minimize => original + tol,
@@ -330,7 +335,7 @@ impl Rescale {
             });
         };
 
-        Ok(obj.unscale(scaled_value))
+        obj.unscale(scaled_value)
     }
 
     /// Maps an original objective value at `objective_index` into scaled minimized space.

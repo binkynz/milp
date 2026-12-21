@@ -527,7 +527,7 @@ mod tests {
         let mut store = conflict::ConflictStore::with_limits(64, 16);
         let level0 = objective::LevelId::new(0);
         let global = structure::global_validity();
-        let mut tr = trail::BranchTrail::from_model(&km, global);
+        let mut tr = trail::BranchTrail::from_model(&km);
 
         // Clause C1: (x1 <= 0 OR x2 >= 1); Clause C2: (x1 <= 0 OR x3 >= 1)
         let c1_id = store
@@ -694,7 +694,7 @@ mod tests {
             .unwrap();
         let f_prob = x2_mb.build().unwrap();
         let f_km = model::Model::from_problem(&f_prob).unwrap();
-        let mut f_tr = trail::BranchTrail::from_model(&f_km, global);
+        let mut f_tr = trail::BranchTrail::from_model(&f_km);
         // Push an unrelated decision on `c` first, then `a == 0`.
         let _ = f_tr
             .push_decision(kernel_trail::Literal::lower(c, 1), trail::BoxOrigin::Exact)
@@ -785,8 +785,7 @@ mod tests {
         let prob = mb.build().unwrap();
         let km = model::Model::from_problem(&prob).unwrap();
         let node_id = space_node::NodeId::new(0, 1);
-        let global = structure::global_validity();
-        let mut tr = trail::BranchTrail::from_model(&km, global);
+        let mut tr = trail::BranchTrail::from_model(&km);
         let _ = tr
             .push_decision(kernel_trail::Literal::upper(x0, 0), trail::BoxOrigin::Exact)
             .unwrap();
@@ -914,7 +913,6 @@ mod tests {
         let prob = mb.build().unwrap();
         let km = model::Model::from_problem(&prob).unwrap();
         let node_id = space_node::NodeId::new(0, 1);
-        let global = structure::global_validity();
         let ray = session::FarkasRay {
             entries: vec![session::FarkasRayEntry {
                 origin: session::FarkasRowOrigin::LinearRow(0),
@@ -934,7 +932,7 @@ mod tests {
 
         // Case A: Steered x2 == 1 has cost 1 <= slack 9 -> relaxed (slack = 8), then x0 >= 5 widens
         // by 8/2 = 4 down to x0 >= 1 (lit x0 <= 0) while x1 >= 3 keeps x1 <= 2.
-        let mut tr_steered = trail::BranchTrail::from_model(&km, global);
+        let mut tr_steered = trail::BranchTrail::from_model(&km);
         let _ = tr_steered
             .push_decision(kernel_trail::Literal::lower(x0, 5), trail::BoxOrigin::Exact)
             .unwrap();
@@ -965,7 +963,7 @@ mod tests {
         );
 
         // Case B: Insufficient slack to relax steered x1 >= 3 (cost 9 > slack 0) suppresses clause.
-        let mut tr_tight = trail::BranchTrail::from_model(&km, global);
+        let mut tr_tight = trail::BranchTrail::from_model(&km);
         let _ = tr_tight
             .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -987,7 +985,7 @@ mod tests {
         assert!(analysis_b.initial_literals.is_empty());
 
         // Case C: Zero-slack exact integers fast-path emits un-widened negated literals.
-        let mut tr_zero = trail::BranchTrail::from_model(&km, global);
+        let mut tr_zero = trail::BranchTrail::from_model(&km);
         let _ = tr_zero
             .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1034,7 +1032,7 @@ mod tests {
                 .unwrap();
                 let prob = mb.build().unwrap();
                 let km = model::Model::from_problem(&prob).unwrap();
-                let mut tr = trail::BranchTrail::from_model(&km, structure::global_validity());
+                let mut tr = trail::BranchTrail::from_model(&km);
                 let _ = tr
                     .push_decision(
                         kernel_trail::Literal::lower(x_main, width_w),
@@ -1107,7 +1105,7 @@ mod tests {
         .unwrap();
         let prob = mb.build().unwrap();
         let km = model::Model::from_problem(&prob).unwrap();
-        let mut tr = trail::BranchTrail::from_model(&km, structure::global_validity());
+        let mut tr = trail::BranchTrail::from_model(&km);
         let _ = tr
             .push_decision(kernel_trail::Literal::lower(x0, 6), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1193,7 +1191,6 @@ mod tests {
     fn farkas_widening_and_1uip_preserve_node_local_and_level_reach_clause_validity() {
         use milp_core::space::validity;
 
-        let global = structure::global_validity();
         let mip = policy::MipPolicy::default();
         let root_id = space_node::NodeId::new(0, 0);
         let node_id = space_node::NodeId::new(0, 7);
@@ -1250,7 +1247,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut tr1 = trail::BranchTrail::from_model(&km1, global);
+        let mut tr1 = trail::BranchTrail::from_model(&km1);
         let _ = tr1
             .push_decision(kernel_trail::Literal::lower(y, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1372,7 +1369,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut tr2 = trail::BranchTrail::from_model(&km2, global);
+        let mut tr2 = trail::BranchTrail::from_model(&km2);
         let _ = tr2
             .push_decision(kernel_trail::Literal::lower(yl, 1), trail::BoxOrigin::Exact)
             .unwrap();
@@ -1443,7 +1440,7 @@ mod tests {
         let prob = mb.build().unwrap();
         let km = model::Model::from_problem(&prob).unwrap();
         let global = prob.validity();
-        let mut tr = trail::BranchTrail::from_model(&km, global);
+        let mut tr = trail::BranchTrail::from_model(&km);
         let _ = tr
             .push_decision(kernel_trail::Literal::lower(x0, 1), trail::BoxOrigin::Exact)
             .unwrap();

@@ -2,10 +2,11 @@
 //! measure weight error at hash-picked positions so sampling is unbiased, and hold carried iterates
 //! in debug builds to a from-scratch audit.
 
+use milp_core::index::Key as _;
+
 use crate::basis::inverse;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::route;
-use crate::index::Key as _;
 use crate::policy;
 use crate::slot;
 use crate::sparse::scattered;

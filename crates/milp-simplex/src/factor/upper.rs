@@ -13,8 +13,9 @@ mod ftran;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use milp_core::index::Key as _;
+
 use crate::factor::{eta, route, upper_table as table};
-use crate::index::Key as _;
 use crate::slot;
 use crate::sparse::scattered;
 use crate::{policy, session};
@@ -325,8 +326,9 @@ mod tests {
 
     #[test]
     fn replace_preserves_nan_in_spike_norm_and_off_diagonal_entries() {
+        use milp_core::index::Key as _;
+
         use crate::factor::eta;
-        use crate::index::Key as _;
         use crate::sparse::scattered;
 
         let mut u = super::Upper::new();

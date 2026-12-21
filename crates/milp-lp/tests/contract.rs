@@ -462,13 +462,18 @@ fn verify_i128_and_bigint_fallback_parity() {
         nums,
         vec![num_bigint::BigInt::from(-3), num_bigint::BigInt::from(5)]
     );
-    assert_eq!(verify::rational_from_i128_pair(6, 4), rat(3, 2));
+    assert_eq!(verify::rational_from_i128_pair(6, 4), Some(rat(3, 2)));
+    assert_eq!(verify::rational_from_i128_pair(6, 0), None);
     assert_eq!(
         verify::rational_from_big_pair(
             &(num_bigint::BigInt::from(6) * &factor),
             &(num_bigint::BigInt::from(4) * &factor)
         ),
-        rat(3, 2)
+        Some(rat(3, 2))
+    );
+    assert_eq!(
+        verify::rational_from_big_pair(&num_bigint::BigInt::from(1), &num_bigint::BigInt::from(0)),
+        None
     );
     assert!(verify::dual_row_sign_ok(
         &rows[0],

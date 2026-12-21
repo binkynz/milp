@@ -61,7 +61,7 @@ impl FarkasCertificate {
     /// `If` or `Iff` mode; `Cardinality` constraints expand to unit-sum rows over their binary
     /// columns.
     pub fn verify(&self, problem: &problem::Problem) -> Result<(), FarkasError> {
-        let cap_map = collect_cap_map(&self.held_caps)?;
+        let cap_map = collect_cap_map(problem, &self.held_caps, self.validity.reach(), None)?;
         let (reduced, row_upper) = combine_upper_rows(problem, &self.multipliers, &cap_map)?;
         let col_lower = column_lower_over_expr(problem, &reduced)?;
 
@@ -146,7 +146,12 @@ impl DualBoundCertificate {
             return Err(FarkasError::UnknownLevel(self.level));
         };
 
-        let cap_map = collect_cap_map(&self.held_caps)?;
+        let cap_map = collect_cap_map(
+            problem,
+            &self.held_caps,
+            self.validity.reach(),
+            Some(self.level),
+        )?;
         let (row_sum, row_lower) = combine_lower_rows(problem, &self.multipliers, &cap_map)?;
 
         let mut residual: BTreeMap<column::Id, number::Rational> = BTreeMap::new();
@@ -195,6 +200,9 @@ pub enum FarkasError {
     /// Referenced lexicographic level does not exist in the problem.
     #[error("unknown lexicographic level {0:?}")]
     UnknownLevel(objective::LevelId),
+    /// Held cap referenced a non-level constraint or exceeded certificate validity reach/level.
+    #[error("held cap on constraint {0:?} is not valid for this certificate scope")]
+    InvalidHeldCap(constraint::Id),
     /// Multiplier sign required a finite constraint side, but that side was infinite.
     #[error("constraint {0:?} lacks required finite side for multiplier sign")]
     InfiniteConstraintSide(constraint::Id),
@@ -224,7 +232,10 @@ pub enum FarkasError {
 }
 
 fn collect_cap_map(
+    problem: &problem::Problem,
     held_caps: &[(constraint::Id, i128)],
+    reach: validity::Reach,
+    bounded_level: Option<objective::LevelId>,
 ) -> Result<BTreeMap<constraint::Id, i128>, FarkasError> {
     let mut map = BTreeMap::new();
     let mut prev: Option<constraint::Id> = None;
@@ -235,6 +246,22 @@ fn collect_cap_map(
             return Err(FarkasError::Order);
         }
         prev = Some(cid);
+
+        let Some(item) = problem.constraints().get(cid) else {
+            return Err(FarkasError::UnknownConstraint(cid));
+        };
+        let constraint::Origin::Level(earlier) = item.origin() else {
+            return Err(FarkasError::InvalidHeldCap(cid));
+        };
+        if !validity::Reach::After(earlier).covers(reach) {
+            return Err(FarkasError::InvalidHeldCap(cid));
+        }
+        if let Some(level) = bounded_level
+            && earlier >= level
+        {
+            return Err(FarkasError::InvalidHeldCap(cid));
+        }
+
         map.insert(cid, cap);
     }
 

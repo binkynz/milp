@@ -137,25 +137,52 @@ pub fn run_node_step(
         .record_pending_work(&mut worker.runtime.clock);
     let dyn_mark = worker.relaxation.lp.dynamic_cut_mark();
     let res = run_node_step_inner(spec, &incoming_global, dyn_mark, node, worker, tables);
+    if let Ok(ref step_res) = res
+        && matches!(step_res.kind, NodeStepKind::Paused { .. })
+    {
+        worker
+            .policies
+            .branch_selector
+            .evict_node_probe_cache(node.tree.generation, node.id);
+    }
 
-    worker
+    finish_node_step_cleanup(worker, dyn_mark, res)
+}
+
+pub(super) fn finish_node_step_cleanup(
+    worker: &mut super::WorkerState,
+    dyn_mark: usize,
+    res: Result<NodeStepResult, branch::BranchError>,
+) -> Result<NodeStepResult, branch::BranchError> {
+    let mut cleanup_err: Option<branch::BranchError> = None;
+    if let Err(err) = worker
         .active_path
-        .restore_active_tip(&mut worker.relaxation)?;
+        .restore_active_tip(&mut worker.relaxation)
+    {
+        cleanup_err = Some(err);
+    }
     worker
         .relaxation
         .propagator
         .record_pending_work(&mut worker.runtime.clock);
     let cuts_before_deactivate = worker.relaxation.lp.dynamic_cut_mark();
     if cuts_before_deactivate > dyn_mark {
-        if let Err(err) = worker.relaxation.lp.deactivate_dynamic_cuts_since(dyn_mark) {
-            return Err(branch::BranchError::Session(err));
+        if let Err(err) = worker.relaxation.lp.deactivate_dynamic_cuts_since(dyn_mark)
+            && cleanup_err.is_none()
+        {
+            cleanup_err = Some(branch::BranchError::Session(err));
         }
         if worker.relaxation.lp.dynamic_cut_mark() < cuts_before_deactivate {
             worker.on_lp_rebuilt();
         }
     }
 
-    res
+    let step_res = res?;
+    if let Some(err) = cleanup_err {
+        return Err(err);
+    }
+
+    Ok(step_res)
 }
 
 pub(super) fn run_node_step_inner(

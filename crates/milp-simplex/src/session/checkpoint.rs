@@ -30,6 +30,14 @@ impl session::Session {
     pub fn load(&mut self, snapshot: &snapshot::Snapshot) -> Result<(), snapshot::Error> {
         let partition = snapshot.partition(self.spec.problem.model())?;
 
+        self.load_partition(partition, snapshot.weights())
+    }
+
+    fn load_partition(
+        &mut self,
+        partition: state::partition::Partition,
+        weights: Option<&snapshot::Carried>,
+    ) -> Result<(), snapshot::Error> {
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
         self.state.placement().restore(partition)?;
@@ -38,7 +46,7 @@ impl session::Session {
             &mut self.state,
             self.spec.problem.scaling(),
             &mut self.stats.counters,
-            snapshot.weights(),
+            weights,
         )?;
         self.engines
             .invalidate_non_dual(self.spec.problem.scaling());
@@ -87,9 +95,15 @@ impl session::Session {
         mark: trail::Mark,
         snapshot: &snapshot::Snapshot,
     ) -> Result<(), session::RenewError> {
+        self.history.trail.validate(mark)?;
+        let partition = snapshot.partition(self.spec.problem.model())?;
+        let state = state::State::renewed(
+            self.spec.problem.model(),
+            self.spec.problem.scaling(),
+            &self.state,
+        )?;
         self.tally();
-        let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
-        let state = state::State::renewed(model, scaling, &self.state)?;
+        let scaling = self.spec.problem.scaling();
 
         self.proofs.proof.forget(&mut self.stats.counters);
         let path = self.stats.diagnostics.trace.path;
@@ -99,11 +113,12 @@ impl session::Session {
         self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
         self.engines = engine::EngineBank::new(scaling, self.spec.settings);
         self.last_engine = super::ActiveEngine::default();
-        *self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
+        *self.proofs.proof = proof::Proof::new();
         self.history.hot.forget();
         self.history.continuation = driver::Continuation::Fresh;
         self.history.optimum = shared_basis::Optimum::Lost;
         self.history.warm_loaded = false;
+        self.history.init_fault = None;
         // The renewed iterate and the fresh basis were built entry by entry, owed with the
         // load's own restore to the next solve.
         let common = self
@@ -128,7 +143,7 @@ impl session::Session {
         };
         self.basis.owe_copied(built);
         self.undo(mark)?;
-        self.load(snapshot)?;
+        self.load_partition(partition, snapshot.weights())?;
         Ok(())
     }
 
@@ -241,6 +256,11 @@ impl session::Session {
         self.history.warm_loaded = true;
         self.history.optimum = saved.optimum();
         self.last_engine = saved.last_engine();
+        self.proofs.proof.forget(&mut self.stats.counters);
+        self.proofs.proof.unbind();
+        if saved.optimum() == shared_basis::Optimum::Factored {
+            self.proofs.proof.settle(&mut self.stats.counters);
+        }
         self.basis.owe_copied(copied);
         Ok(())
     }

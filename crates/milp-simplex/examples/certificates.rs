@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or("expected primal-dual certificate")?;
         println!(
             "root optimal = {}, direct safe bound = {:?}, primal-dual multipliers = {}",
-            view.objective(),
+            view.objective()?,
             direct.map(|s| s.value().approximate()),
             pd.multipliers().len()
         );

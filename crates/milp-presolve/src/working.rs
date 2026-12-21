@@ -103,6 +103,8 @@ pub struct WorkingIndicator {
     pub upper: Option<i128>,
     /// Active liveness flag.
     pub live: bool,
+    /// Reduction protection flag.
+    pub guard: Guard,
     /// Origin preserved for model emission.
     pub origin: problem::constraint::Origin,
     /// Original constraint identifier if present in input problem.
@@ -122,6 +124,8 @@ pub struct WorkingCardinality {
     pub rhs: u32,
     /// Active liveness flag.
     pub live: bool,
+    /// Reduction protection flag.
+    pub guard: Guard,
     /// Origin preserved for model emission.
     pub origin: problem::constraint::Origin,
     /// Original constraint identifier.

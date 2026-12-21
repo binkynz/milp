@@ -1,6 +1,7 @@
 //! Round duals to dyadic multipliers in scaled space, coarsening the grid rather than clamping, so the safe bound stays exact in integers.
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::model::{self, row};
 use crate::{bound, scale, slot};
 use crate::{policy, session};
@@ -218,13 +219,11 @@ impl Multipliers {
 
 #[cfg(test)]
 mod tests {
-    use std::cmp::Ordering;
-
+    use milp_core::index::{self, Key as _};
     use milp_exact::integer::Integer as _;
-    use milp_exact::{integer, value, vast};
+    use milp_exact::{integer, vast};
 
-    use crate::bound::{evaluation, multiplier};
-    use crate::index::{self, Key as _};
+    use crate::bound::{evaluation, multiplier, tests as bound_tests};
     use crate::model::{
         self, column, term, {builder, fixture},
     };
@@ -235,30 +234,6 @@ mod tests {
 
     const COEFFICIENT: i64 = term::Coefficient::LIMIT;
     const BOUND: i64 = column::Bounds::LIMIT;
-
-    fn vast_from_limbs(limbs: [u64; 6]) -> vast::Vast {
-        let mut acc = vast::Vast::ZERO;
-        for &limb in limbs.iter().rev() {
-            acc = acc
-                .checked_shl(64)
-                .unwrap()
-                .checked_add(&vast::Vast::from_i128(i128::from(limb)))
-                .unwrap();
-        }
-        acc
-    }
-
-    fn rational(value: &value::Value) -> Fraction {
-        let num = vast_from_limbs(value.magnitude());
-        let num = match value.sign() {
-            Ordering::Less => num.checked_neg().unwrap(),
-            Ordering::Equal | Ordering::Greater => num,
-        };
-        let den = vast_from_limbs(value.denominator())
-            .checked_shl(u32::from(value.exponent()))
-            .unwrap();
-        Fraction::new(num, den).unwrap()
-    }
 
     fn integer(value: i64) -> Fraction {
         Fraction::integer(vast::Vast::from_i128(i128::from(value)))
@@ -382,7 +357,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(
-                rational(&value),
+                bound_tests::rational(&value),
                 reference(&model, state.domain().boxes(), &multipliers, &costs),
                 "{duals:?}"
             );

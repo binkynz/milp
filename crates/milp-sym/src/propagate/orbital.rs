@@ -1,6 +1,6 @@
 //! Dynamic orbital fixing and setwise stabilizer tracking along a branch path.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use milp_core::clock;
 
@@ -40,7 +40,18 @@ pub(super) fn propagate_orbital_group_masked(
         }
     }
 
-    let branch_cols: BTreeSet<u32> = branch_path.iter().map(|step| step.column).collect();
+    let mut branch_vals: BTreeMap<u32, i64> = BTreeMap::new();
+    for step in branch_path {
+        if group
+            .binary_cols
+            .get(step.column as usize)
+            .copied()
+            .unwrap_or(false)
+            && (step.branched_val == 0 || step.branched_val == 1)
+        {
+            branch_vals.entry(step.column).or_insert(step.branched_val);
+        }
+    }
     let mut init_scan_ops = 0_u64;
     for (gid, active) in gen_active.iter_mut().enumerate() {
         if !*active {
@@ -52,14 +63,13 @@ pub(super) fn propagate_orbital_group_masked(
         init_scan_ops =
             init_scan_ops.saturating_add(u64::try_from(moved.len()).unwrap_or(u64::MAX));
         let bounds_ok = moved.iter().all(|&(src, dst)| {
-            if branch_cols.contains(&src) || branch_cols.contains(&dst) {
-                return true;
+            match (
+                pre_branch_bound(group, &branch_vals, bounds, src),
+                pre_branch_bound(group, &branch_vals, bounds, dst),
+            ) {
+                (Some(b_src), Some(b_dst)) => b_src == b_dst,
+                _ => false,
             }
-            let (Some(b_src), Some(b_dst)) = (bounds.get(src as usize), bounds.get(dst as usize))
-            else {
-                return false;
-            };
-            b_src == b_dst
         });
         if !bounds_ok {
             *active = false;
@@ -77,7 +87,12 @@ pub(super) fn propagate_orbital_group_masked(
 
     for step in branch_path {
         newly_stabilized.clear();
-        if step.sibling_explored {
+        let step_is_binary = group
+            .binary_cols
+            .get(step.column as usize)
+            .copied()
+            .unwrap_or(false);
+        if step.sibling_explored && step_is_binary {
             let target_val = step.branched_val;
             if let Some(&(lo, hi)) = bounds.get(step.column as usize) {
                 if lo > hi {
@@ -147,7 +162,7 @@ pub(super) fn propagate_orbital_group_masked(
         let mask_ctx = StabilizerMaskCtx {
             group,
             stabilized_set: &stabilized_set,
-            branch_cols: &branch_cols,
+            branch_vals: &branch_vals,
             bounds,
         };
         for &stab_col in &newly_stabilized {
@@ -239,10 +254,31 @@ fn stabilize_and_fix_orbit(
     true
 }
 
+fn pre_branch_bound(
+    group: &factors::OrbitalGroup,
+    branch_vals: &BTreeMap<u32, i64>,
+    bounds: &[(i64, i64)],
+    col: u32,
+) -> Option<(i64, i64)> {
+    let cur = *bounds.get(col as usize)?;
+    if group
+        .binary_cols
+        .get(col as usize)
+        .copied()
+        .unwrap_or(false)
+        && let Some(&branched_val) = branch_vals.get(&col)
+        && (cur == (0, 1) || cur == (branched_val, branched_val))
+    {
+        Some((0, 1))
+    } else {
+        Some(cur)
+    }
+}
+
 struct StabilizerMaskCtx<'a> {
     group: &'a factors::OrbitalGroup,
     stabilized_set: &'a [Option<i64>],
-    branch_cols: &'a BTreeSet<u32>,
+    branch_vals: &'a BTreeMap<u32, i64>,
     bounds: &'a [(i64, i64)],
 }
 
@@ -267,21 +303,22 @@ fn update_stabilizer_mask(
         let Some(moved) = ctx.group.moved_cols_for_gen(gid) else {
             continue;
         };
-        // Setwise stabilizer check over stabilized set and non-branch-path bounds: every
+        // Setwise stabilizer check over stabilized set and pre-branch bounds: every
         // moved pair must map stabilized members to the same stabilized value and preserve
-        // bounds on columns outside the branch path.
+        // pre-branch bounds (future binary branch columns only match `(0, 1)`).
         let preserves = moved.iter().all(|&(src, dst)| {
             let val_src = ctx.stabilized_set.get(src as usize).copied().flatten();
             let val_dst = ctx.stabilized_set.get(dst as usize).copied().flatten();
             if val_src.is_some() || val_dst.is_some() {
                 val_src == val_dst
-            } else if !ctx.branch_cols.contains(&src) && !ctx.branch_cols.contains(&dst) {
-                match (ctx.bounds.get(src as usize), ctx.bounds.get(dst as usize)) {
+            } else {
+                match (
+                    pre_branch_bound(ctx.group, ctx.branch_vals, ctx.bounds, src),
+                    pre_branch_bound(ctx.group, ctx.branch_vals, ctx.bounds, dst),
+                ) {
                     (Some(b_src), Some(b_dst)) => b_src == b_dst,
                     _ => false,
                 }
-            } else {
-                true
             }
         });
         if !preserves && let Some(flag) = gen_active.get_mut(gid) {
@@ -529,5 +566,126 @@ mod tests {
         assert_eq!(bounds_asym, vec![(0, 1), (0, 0), (0, 0), (1, 1)]);
         let asym_fixed: Vec<u32> = fixings_asym.iter().map(|f| f.column).collect();
         assert_eq!(asym_fixed, vec![2, 1]);
+    }
+
+    #[test]
+    fn orbital_fixing_rejects_unequal_non_branch_pair_with_future_branch_col() {
+        let mut builder = problem::builder::Builder::new();
+        for _ in 0..4 {
+            builder.add_binary().unwrap();
+        }
+        let prob = builder.build().unwrap();
+        let gens = vec![verify::Permutation {
+            support: vec![(0, 2), (1, 3), (2, 0), (3, 1)],
+        }];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let structure = factors::compile_structure(&prob, &gens, &mut clk);
+        let group = structure.orbital_group.as_ref().unwrap();
+
+        // x3 is fixed to 0 while x1 is a future branch column (t' = 1 > t = 0) branched to 1.
+        // Because (1, 3) does not preserve pre-branch bounds, g must be disabled at step 0
+        // and must not fix x2 = 0.
+        let path = [
+            super::super::BranchDecision {
+                column: 0,
+                branched_val: 0,
+                sibling_explored: true,
+            },
+            super::super::BranchDecision {
+                column: 1,
+                branched_val: 1,
+                sibling_explored: false,
+            },
+        ];
+        let mut bounds = vec![(0_i64, 0_i64), (1, 1), (0, 1), (0, 0)];
+        let mut fixings = Vec::new();
+        assert!(super::propagate_orbital_group(
+            group,
+            &mut bounds,
+            &path,
+            &mut fixings,
+            &mut clk,
+        ));
+        assert_eq!(bounds, vec![(0, 0), (1, 1), (0, 1), (0, 0)]);
+        assert!(fixings.is_empty());
+
+        // Even when x3 matches x1's branched bound (1, 1), x3 is not guaranteed to be (0, 1)
+        // before step 0, so g must still be disabled.
+        let mut bounds_eq_fixed = vec![(0_i64, 0_i64), (1, 1), (0, 1), (1, 1)];
+        let mut fixings_eq_fixed = Vec::new();
+        assert!(super::propagate_orbital_group(
+            group,
+            &mut bounds_eq_fixed,
+            &path,
+            &mut fixings_eq_fixed,
+            &mut clk,
+        ));
+        assert_eq!(bounds_eq_fixed, vec![(0, 0), (1, 1), (0, 1), (1, 1)]);
+        assert!(fixings_eq_fixed.is_empty());
+
+        // Multi-level S_4 case where non-branched images remain (0, 1) still propagates
+        // deeper orbital fixings.
+        let s4_gens = vec![
+            verify::Permutation {
+                support: vec![(0, 1), (1, 0)],
+            },
+            verify::Permutation {
+                support: vec![(1, 2), (2, 1)],
+            },
+            verify::Permutation {
+                support: vec![(2, 3), (3, 2)],
+            },
+        ];
+        let s4_structure = factors::compile_structure(&prob, &s4_gens, &mut clk);
+        let s4_group = s4_structure.orbital_group.as_ref().unwrap();
+        let mut s4_bounds = vec![(1_i64, 1_i64), (0, 0), (0, 1), (0, 1)];
+        let mut s4_fixings = Vec::new();
+        let s4_path = [
+            super::super::BranchDecision {
+                column: 0,
+                branched_val: 1,
+                sibling_explored: false,
+            },
+            super::super::BranchDecision {
+                column: 1,
+                branched_val: 0,
+                sibling_explored: true,
+            },
+        ];
+        assert!(super::propagate_orbital_group(
+            s4_group,
+            &mut s4_bounds,
+            &s4_path,
+            &mut s4_fixings,
+            &mut clk,
+        ));
+        assert_eq!(s4_bounds, vec![(1, 1), (0, 0), (0, 0), (0, 0)]);
+
+        // Non-binary column with sibling_explored = true must not be fixed by orbital propagation.
+        let mut nb_builder = problem::builder::Builder::new();
+        nb_builder.add_integer(0, 5).unwrap();
+        nb_builder.add_integer(0, 5).unwrap();
+        let nb_prob = nb_builder.build().unwrap();
+        let nb_gens = vec![verify::Permutation {
+            support: vec![(0, 1), (1, 0)],
+        }];
+        let nb_structure = factors::compile_structure(&nb_prob, &nb_gens, &mut clk);
+        let nb_group = nb_structure.orbital_group.as_ref().unwrap();
+        let mut nb_bounds = vec![(0_i64, 5_i64), (0, 5)];
+        let mut nb_fixings = Vec::new();
+        let nb_path = [super::super::BranchDecision {
+            column: 0,
+            branched_val: 0,
+            sibling_explored: true,
+        }];
+        assert!(super::propagate_orbital_group(
+            nb_group,
+            &mut nb_bounds,
+            &nb_path,
+            &mut nb_fixings,
+            &mut clk,
+        ));
+        assert_eq!(nb_bounds, vec![(0, 5), (0, 5)]);
+        assert!(nb_fixings.is_empty());
     }
 }

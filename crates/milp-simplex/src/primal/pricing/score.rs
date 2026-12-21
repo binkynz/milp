@@ -1,7 +1,8 @@
 //! Candidate scoring, contiguous chunked scan, and bounded shortlist ranking for pricing.
 
+use milp_core::index::Key as _;
+
 use crate::basis::{price, unscaled};
-use crate::index::Key as _;
 use crate::primal::{ratio, weights};
 use crate::sparse::bitmap;
 use crate::state::{self, domain, partition};

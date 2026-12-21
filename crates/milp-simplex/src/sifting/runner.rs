@@ -3,7 +3,6 @@
 use milp_core::clock;
 
 use crate::dual::{self, iteration as dual_iter};
-use crate::index::Key as _;
 use crate::primal::{self, phase};
 use crate::sifting::{dual_sub as sub, pricing as outer_pricing, working_set as ws};
 use crate::state::{self, partition};
@@ -28,7 +27,7 @@ impl super::Sifting {
             let stage = std::mem::replace(&mut self.stage, super::SiftStage::Idle);
             match stage {
                 super::SiftStage::Idle => {
-                    self.prepare_initial_stage(env.model, basis, state, clock)
+                    self.prepare_initial_stage(env.model, basis, state, clock)?;
                 }
                 super::SiftStage::InitNorms { mut next_col, mode } => {
                     let (ops, done) = self
@@ -98,7 +97,7 @@ impl super::Sifting {
                             self.engines.terminal = session::ActiveEngine::Dual;
                             self.stage = super::SiftStage::DualSubRound;
                         } else {
-                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock);
+                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock)?;
                         }
                     } else {
                         self.stage = super::SiftStage::DualSubInit(init);
@@ -112,7 +111,7 @@ impl super::Sifting {
                     let rem_pivots = self.remaining_pivots(pivots, env.counters);
                     let outcome = {
                         let Some(ref mut ds) = self.dual_sub else {
-                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock);
+                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock)?;
                             continue;
                         };
                         ds.solve_step(
@@ -142,11 +141,10 @@ impl super::Sifting {
                             self.stage = self.outer_price_stage(
                                 outer_pricing::OuterPriceMode::PhaseII,
                                 env.model,
-                                None,
                             );
                         }
                         sub::DualSubOutcome::BailOut => {
-                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock);
+                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock)?;
                         }
                     }
                 }
@@ -179,18 +177,12 @@ impl super::Sifting {
                     }
                     let snap_ops = self.working_set.capture_round_snapshot(state.partition());
                     let expired = primal.record_external_scan_poll(basis, snap_ops, clock);
-                    self.stage = super::SiftStage::PrimalSubproblem {
-                        round_start_pivots: env.counters.pivots,
-                        round_start_obj: state.working_objective().ok().map(|(v, _)| v),
-                    };
+                    self.stage = super::SiftStage::PrimalSubproblem;
                     if expired {
                         return Ok(dual_iter::Exit::Budget);
                     }
                 }
-                super::SiftStage::PrimalSubproblem {
-                    round_start_pivots,
-                    round_start_obj,
-                } => {
+                super::SiftStage::PrimalSubproblem => {
                     self.ensure_primal_begun(basis, primal, pivots, env.counters);
                     let p0 = env.counters.pivots;
                     let scope = self.working_set.scope();
@@ -199,17 +191,11 @@ impl super::Sifting {
                     self.record_subproblem_pivots(env.counters.pivots.saturating_sub(p0));
                     match exit {
                         dual_iter::Exit::Budget => {
-                            self.stage = super::SiftStage::PrimalSubproblem {
-                                round_start_pivots,
-                                round_start_obj,
-                            };
+                            self.stage = super::SiftStage::PrimalSubproblem;
                             return Ok(dual_iter::Exit::Budget);
                         }
                         dual_iter::Exit::Cancelled => {
-                            self.stage = super::SiftStage::PrimalSubproblem {
-                                round_start_pivots,
-                                round_start_obj,
-                            };
+                            self.stage = super::SiftStage::PrimalSubproblem;
                             return Ok(dual_iter::Exit::Cancelled);
                         }
                         dual_iter::Exit::Optimal => {
@@ -217,11 +203,10 @@ impl super::Sifting {
                                 .working_set
                                 .sync_basics(state.partition(), self.outer.rounds);
                             let _ = primal.record_external_scan_poll(basis, sync_ops, clock);
-                            self.update_outer_progress(state, round_start_obj);
+                            self.update_outer_progress(state)?;
                             self.stage = self.outer_price_stage(
                                 outer_pricing::OuterPriceMode::PhaseII,
                                 env.model,
-                                None,
                             );
                         }
                         dual_iter::Exit::Ray { position, .. } => {
@@ -231,9 +216,10 @@ impl super::Sifting {
                             let _ = primal.record_external_scan_poll(basis, sync_ops, clock);
                             if primal.phase_mode() == phase::PhaseMode::PhaseI {
                                 self.stage = self.outer_price_stage(
-                                    outer_pricing::OuterPriceMode::PhaseI,
+                                    outer_pricing::OuterPriceMode::PhaseI {
+                                        farkas_pos: position,
+                                    },
                                     env.model,
-                                    Some(position),
                                 );
                             } else {
                                 self.divert_to_direct(basis, state, primal, clock);
@@ -253,10 +239,7 @@ impl super::Sifting {
                         }
                     }
                 }
-                super::SiftStage::OuterPrice {
-                    mut cursor,
-                    farkas_pos,
-                } => {
+                super::SiftStage::OuterPrice { mut cursor } => {
                     let dual_tol = basis.tolerances().numerical.feasibility.dual;
                     let mode = cursor.mode;
                     let outcome =
@@ -265,7 +248,7 @@ impl super::Sifting {
                         })?;
                     match outcome {
                         outer_pricing::OuterPriceOutcome::Yielded => {
-                            self.stage = super::SiftStage::OuterPrice { cursor, farkas_pos };
+                            self.stage = super::SiftStage::OuterPrice { cursor };
                             return Ok(dual_iter::Exit::Budget);
                         }
                         outer_pricing::OuterPriceOutcome::Admit(admitted) => {
@@ -275,7 +258,7 @@ impl super::Sifting {
                         outer_pricing::OuterPriceOutcome::ConfirmedZero => {
                             self.outer.last_cursor = cursor.cursor;
                             match mode {
-                                outer_pricing::OuterPriceMode::PhaseI => {
+                                outer_pricing::OuterPriceMode::PhaseI { farkas_pos } => {
                                     if !primal.prepare_farkas_ray(basis)? {
                                         self.divert_to_direct(basis, state, primal, clock);
                                         continue;
@@ -283,10 +266,8 @@ impl super::Sifting {
                                     self.engines.terminal = session::ActiveEngine::Primal;
                                     self.stage =
                                         super::primal_polish(super::PrimalPolishStage::Iterate);
-                                    let pos =
-                                        farkas_pos.unwrap_or_else(|| slot::Position::from_slot(0));
                                     return Ok(dual_iter::Exit::Ray {
-                                        position: pos,
+                                        position: farkas_pos,
                                         direction: 1.0,
                                     });
                                 }
@@ -362,7 +343,7 @@ impl super::Sifting {
                             (&purged_vars, &admit_vars),
                             clock,
                         )? {
-                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock);
+                            self.handle_dual_sub_bailout(env.model, basis, state, primal, clock)?;
                             continue;
                         }
                         let snap_ops = self
@@ -415,10 +396,7 @@ impl super::Sifting {
                         update_ops.saturating_add(snap_ops),
                         clock,
                     );
-                    self.stage = super::SiftStage::PrimalSubproblem {
-                        round_start_pivots: env.counters.pivots,
-                        round_start_obj: state.working_objective().ok().map(|(v, _)| v),
-                    };
+                    self.stage = super::SiftStage::PrimalSubproblem;
                     if expired {
                         return Ok(dual_iter::Exit::Budget);
                     }

@@ -121,7 +121,7 @@ fn rows_whose_open_sides_pass_the_limit_solve_with_a_safe_bound() {
         let solve::Outcome::Optimal(view) = engine.solve(request(None)).unwrap() else {
             panic!("scale {scale}");
         };
-        assert_eq!(view.objective(), 4.0, "scale {scale}");
+        assert_eq!(view.objective().unwrap(), 4.0, "scale {scale}");
         let safe = view.safe().unwrap().unwrap().value();
         assert_eq!(
             safe.compare(&value::Value::from_i128(4)),
@@ -156,7 +156,7 @@ fn a_cutoff_at_or_above_the_optimum_never_prunes() {
         let mut engine = choose_three();
 
         match engine.solve(request(Some(cutoff))).unwrap() {
-            solve::Outcome::Optimal(view) => assert_eq!(view.objective(), 6.0),
+            solve::Outcome::Optimal(view) => assert_eq!(view.objective().unwrap(), 6.0),
             other => panic!("{cutoff}: {other:?}"),
         }
     }
@@ -310,7 +310,7 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
     assert!(sess.engines.primal().is_none());
     assert!(sess.engines.sifting().is_none());
 
-    sess.set_method(policy::Method::Primal);
+    sess.set_method(policy::Method::Primal).unwrap();
     assert!(sess.engines.primal().is_none());
     assert!(sess.engines.sifting().is_none());
     assert!(matches!(
@@ -320,7 +320,7 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
     assert!(sess.engines.primal().is_some());
     assert!(sess.engines.sifting().is_none());
 
-    sess.set_method(policy::Method::Sifting);
+    sess.set_method(policy::Method::Sifting).unwrap();
     assert!(sess.engines.sifting().is_none());
     assert!(matches!(
         sess.solve(req).unwrap(),
@@ -412,8 +412,8 @@ fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
             match (branch_outcome, fresh_outcome) {
                 (solve::Outcome::Optimal(b_view), solve::Outcome::Optimal(f_view)) => {
                     assert_eq!(
-                        b_view.objective().to_bits(),
-                        f_view.objective().to_bits(),
+                        b_view.objective().unwrap().to_bits(),
+                        f_view.objective().unwrap().to_bits(),
                         "branch {idx} objective bits mismatch"
                     );
                     assert_eq!(
@@ -553,8 +553,14 @@ fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
             solve::Outcome::Optimal(fh_view),
             solve::Outcome::Optimal(f_view),
         ) => {
-            assert_eq!(s_view.objective().to_bits(), fh_view.objective().to_bits());
-            assert_eq!(s_view.objective().to_bits(), f_view.objective().to_bits());
+            assert_eq!(
+                s_view.objective().unwrap().to_bits(),
+                fh_view.objective().unwrap().to_bits()
+            );
+            assert_eq!(
+                s_view.objective().unwrap().to_bits(),
+                f_view.objective().unwrap().to_bits()
+            );
             let s_safe = s_view.safe().unwrap().unwrap().value();
             assert_eq!(s_safe, fh_view.safe().unwrap().unwrap().value());
             assert_eq!(s_safe, f_view.safe().unwrap().unwrap().value());
@@ -640,14 +646,14 @@ fn resume_before_primal_allocation_drops_primal_footprint_and_matches_fresh_dete
     assert!(sess.engines.primal().is_none());
 
     // Also verify Sifting allocation before resuming a pre-allocation hold drops both engines.
-    sess.set_method(policy::Method::Sifting);
+    sess.set_method(policy::Method::Sifting).unwrap();
     assert!(matches!(
         sess.solve(req).unwrap(),
         solve::Outcome::Optimal(_)
     ));
     assert!(sess.engines.primal().is_some());
     assert!(sess.engines.sifting().is_some());
-    sess.set_method(policy::Method::Primal);
+    sess.set_method(policy::Method::Primal).unwrap();
     sess.resume(&hold_after_resume).unwrap();
     assert!(sess.engines.primal().is_none());
     assert!(sess.engines.sifting().is_none());
@@ -669,7 +675,10 @@ fn resume_before_primal_allocation_drops_primal_footprint_and_matches_fresh_dete
     let fresh_out = fresh.solve_with_clock(req, None, &mut fresh_clk).unwrap();
     match (sess_out, fresh_out) {
         (solve::Outcome::Optimal(s_view), solve::Outcome::Optimal(f_view)) => {
-            assert_eq!(s_view.objective().to_bits(), f_view.objective().to_bits());
+            assert_eq!(
+                s_view.objective().unwrap().to_bits(),
+                f_view.objective().unwrap().to_bits()
+            );
             assert_eq!(s_view.safe().unwrap(), f_view.safe().unwrap());
         }
         (s_other, f_other) => panic!("expected optimal solves, got {s_other:?} vs {f_other:?}"),
@@ -685,5 +694,228 @@ fn resume_before_primal_allocation_drops_primal_footprint_and_matches_fresh_dete
     assert_eq!(
         sess.diagnostics().trace.path,
         fresh.diagnostics().trace.path
+    );
+}
+
+#[test]
+fn set_method_failure_keeps_method_and_records_init_fault() {
+    let mut sess = choose_three();
+    let mark = sess.mark();
+    let snap = sess.basis(session::snapshot::Weights::Drop);
+    assert_eq!(sess.policy().method, policy::Method::Dual);
+
+    sess.state.drop_primal_for_fault_test();
+    let err = sess.set_method(policy::Method::Primal).unwrap_err();
+    assert_eq!(sess.policy().method, policy::Method::Dual);
+    assert_eq!(sess.history.init_fault, Some(err));
+    assert!(matches!(
+        sess.solve(request(None)),
+        Err(solve::Error::Invariant(found)) if found == err
+    ));
+    assert_eq!(sess.set_method(policy::Method::Primal), Err(err));
+    assert_eq!(sess.policy().method, policy::Method::Dual);
+
+    sess.renew(mark, &snap).unwrap();
+    assert!(sess.history.init_fault.is_none());
+    assert!(matches!(
+        sess.solve(request(None)).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+}
+
+#[test]
+fn rebuild_cannot_bypass_init_fault_and_only_renew_recovers() {
+    let mut sess = choose_three();
+    let mark = sess.mark();
+    let snap = sess.basis(session::snapshot::Weights::Drop);
+    let fault = session::InvariantError {
+        at: "test::init_fault",
+    };
+    sess.history.init_fault = Some(fault);
+
+    assert!(matches!(
+        sess.solve(request(None)),
+        Err(solve::Error::Invariant(found)) if found == fault
+    ));
+    assert!(matches!(
+        sess.rebuild(&[], session::snapshot::Weights::Keep),
+        Err(session::RebuildError::Invariant(found)) if found == fault
+    ));
+    assert!(matches!(
+        sess.rebuild(&[], session::snapshot::Weights::Drop),
+        Err(session::RebuildError::Invariant(found)) if found == fault
+    ));
+
+    sess.renew(mark, &snap).unwrap();
+    assert!(sess.history.init_fault.is_none());
+    assert!(matches!(
+        sess.solve(request(None)).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+}
+
+#[test]
+fn append_row_and_append_rows_leave_session_untouched_on_scaling_mismatch() {
+    let mut sess = choose_three();
+    assert!(matches!(
+        sess.solve(request(None)).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert!(sess.is_optimal());
+    let rows_before = sess.model().rows();
+
+    // Build a scaling with 0 rows for a 5-column model so scaling.rows() != model.rows().
+    let mut empty = builder::Builder::new();
+    let cols: Vec<column::Id> = (0..5)
+        .map(|_| empty.column(fixture::bounds(0, 1)).unwrap())
+        .collect();
+    let first_col = *cols.first().unwrap();
+    let (empty, _) = empty.objective(fixture::terms([(first_col, 1)])).unwrap();
+    let empty_model = empty.build();
+    sess.spec.problem.scaling = crate::scale::Scaling::new(&empty_model);
+
+    let cut_col = sess.model().column_id(0).unwrap();
+    let terms = fixture::terms([(cut_col, 1)]);
+    assert!(matches!(
+        sess.append_row(terms.clone(), row::Range::AtLeast(0)),
+        Err(session::rowset::Error::Invariant(_))
+    ));
+    assert_eq!(sess.model().rows(), rows_before);
+    assert!(sess.is_optimal());
+
+    assert!(matches!(
+        sess.append_rows(
+            [(terms.clone(), row::Range::AtLeast(0))],
+            session::rowset::Charge::Batch,
+        ),
+        Err(session::rowset::BatchError::Invariant(_))
+    ));
+    assert_eq!(sess.model().rows(), rows_before);
+    assert!(sess.is_optimal());
+
+    assert!(matches!(
+        sess.append_rows(
+            [(terms, row::Range::AtLeast(0))],
+            session::rowset::Charge::Rows,
+        ),
+        Err(session::rowset::BatchError::Invariant(_))
+    ));
+    assert_eq!(sess.model().rows(), rows_before);
+    assert!(sess.is_optimal());
+
+    // Also verify the rows==0 Charge::Rows path (which delegates to append_checked).
+    let mut zero_row_sess =
+        session::Session::new(Arc::new(empty_model), policy::SimplexPolicy::default());
+    let mut one_row = builder::Builder::new();
+    let one_cols: Vec<column::Id> = (0..5)
+        .map(|_| one_row.column(fixture::bounds(0, 1)).unwrap())
+        .collect();
+    let first_one_col = *one_cols.first().unwrap();
+    one_row
+        .row(fixture::terms([(first_one_col, 1)]), row::Range::AtLeast(0))
+        .unwrap();
+    let (one_row, _) = one_row
+        .objective(fixture::terms([(first_one_col, 1)]))
+        .unwrap();
+    zero_row_sess.spec.problem.scaling = crate::scale::Scaling::new(&one_row.build());
+    let zero_col = zero_row_sess.model().column_id(0).unwrap();
+    assert!(matches!(
+        zero_row_sess.append_rows(
+            [(fixture::terms([(zero_col, 1)]), row::Range::AtLeast(0))],
+            session::rowset::Charge::Rows,
+        ),
+        Err(session::rowset::BatchError::Invariant(_))
+    ));
+    assert_eq!(zero_row_sess.model().rows(), 0);
+}
+
+#[test]
+fn resume_resets_proof_cache_before_re_evaluation() {
+    let mut b = builder::Builder::new();
+    let x = b.column(fixture::bounds(0, 10)).unwrap();
+    b.row(fixture::terms([(x, 1)]), row::Range::AtLeast(2))
+        .unwrap();
+    let (mut b, obj0) = b.objective(fixture::terms([(x, 1)])).unwrap();
+    let obj1 = b.objective(fixture::terms([(x, 5)])).unwrap();
+    let mut sess = session::Session::new(Arc::new(b.build()), policy::SimplexPolicy::default());
+
+    let mark = sess.mark();
+    sess.activate(obj0).unwrap();
+    let solve::Outcome::Optimal(view0) = sess.solve(request(None)).unwrap() else {
+        panic!("expected optimal obj0");
+    };
+    assert_eq!(view0.safe().unwrap().unwrap().value().floor(), Some(2));
+    let hold = sess.hold();
+
+    sess.activate(obj1).unwrap();
+    let solve::Outcome::Optimal(view1) = sess.solve(request(None)).unwrap() else {
+        panic!("expected optimal obj1");
+    };
+    assert_eq!(view1.safe().unwrap().unwrap().value().floor(), Some(10));
+
+    sess.undo(mark).unwrap();
+    sess.resume(&hold).unwrap();
+    assert_eq!(sess.state.costs().objective(), obj0);
+    // Resuming must have cleared obj1's cached evaluation and re-armed obj0's optimum slot.
+    let eval = sess
+        .proofs
+        .proof
+        .optimum(
+            sess.spec.problem.model(),
+            sess.spec.problem.scaling(),
+            &sess.state,
+        )
+        .unwrap()
+        .expect("resumed factored optimum re-armed");
+    assert_eq!(eval.bound().and_then(|v| v.floor()), Some(2));
+}
+
+#[test]
+fn renew_leaves_session_and_init_fault_intact_on_invalid_mark_or_snapshot() {
+    let mut sess = choose_three();
+    let other = choose_three();
+    let foreign_mark = other.mark();
+    let foreign_snap = other.basis(session::snapshot::Weights::Drop);
+    let own_mark = sess.mark();
+    let own_snap = sess.basis(session::snapshot::Weights::Drop);
+    let fault = session::InvariantError {
+        at: "test::renew_fault",
+    };
+    sess.history.init_fault = Some(fault);
+
+    let err_mark = sess.renew(foreign_mark, &own_snap).unwrap_err();
+    assert!(matches!(err_mark, session::RenewError::Trail(_)));
+    assert_eq!(sess.history.init_fault, Some(fault));
+
+    let err_snap = sess.renew(own_mark, &foreign_snap).unwrap_err();
+    assert!(matches!(err_snap, session::RenewError::Basis(_)));
+    assert_eq!(sess.history.init_fault, Some(fault));
+}
+
+#[test]
+fn merge_retry_bound_keeps_none_on_cancelled_retry() {
+    let mut sess = choose_three();
+    let solve::Outcome::Optimal(view) = sess.solve(request(None)).unwrap() else {
+        panic!("expected optimal");
+    };
+    let first_bound = view.safe().unwrap();
+    assert!(first_bound.is_some());
+
+    let cancelled = solve::Unsolved {
+        cause: solve::Cause::Cancelled,
+        bound: None,
+    };
+    assert_eq!(
+        session::driver::merge_retry_bound(first_bound, &cancelled),
+        None
+    );
+
+    let numerical = solve::Unsolved {
+        cause: solve::Cause::Numerical(solve::Trouble::Dual),
+        bound: None,
+    };
+    assert_eq!(
+        session::driver::merge_retry_bound(first_bound, &numerical),
+        first_bound
     );
 }

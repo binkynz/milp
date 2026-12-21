@@ -1,6 +1,7 @@
 //! Per-unit pseudocost gain conversion, directional estimation, and hybrid candidate scoring.
 
 use milp_core::problem::column;
+use milp_core::util;
 use milp_model::policy;
 
 use crate::branch;
@@ -265,11 +266,5 @@ pub(crate) fn float_to_clamped_ppm(value: f64) -> u64 {
         return u64::MAX / 4;
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "scaled is finite, >= 0.0, and bounded strictly below u64::MAX / 4"
-    )]
-    {
-        scaled.round() as u64
-    }
+    util::f64_to_u64_clamped(scaled.round()).min(u64::MAX / 4)
 }

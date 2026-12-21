@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{
     column, row, {fixture, generator},
 };
@@ -20,7 +21,7 @@ fn optimum(engine: &mut session::Session) -> f64 {
         bound: solve::Bound::Each,
     };
     match engine.solve(request).unwrap() {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     }
 }

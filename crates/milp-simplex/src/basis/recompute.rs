@@ -6,9 +6,10 @@
 
 mod primal;
 
+use milp_core::index::Key as _;
+
 use crate::basis::{self, inverse, maintenance};
 use crate::factor::route;
-use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{self, partition};
 use crate::{counter, policy, scale, session, slot};
@@ -446,10 +447,11 @@ pub(super) fn dot_col_y(
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index::Key as _;
+
     use super as recompute;
     use crate::basis::{inverse, maintenance};
     use crate::factor::route;
-    use crate::index::Key as _;
     use crate::model::{builder, fixture};
     use crate::sparse::scattered;
     use crate::state::{self, partition};

@@ -1,7 +1,9 @@
 //! Shortlist buffer and admission floor for linear-scan dual CHUZR.
 
+use milp_core::index;
+
 use crate::sparse::scattered;
-use crate::{counter, index, slot};
+use crate::{counter, slot};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ShortlistFloor {
@@ -82,7 +84,7 @@ impl Shortlist {
         ])
     }
 
-    pub(super) fn new(_rows: u32) -> Shortlist {
+    pub(super) fn new() -> Shortlist {
         Shortlist {
             entries: Vec::new(),
             in_entries: index::Vec::new(),

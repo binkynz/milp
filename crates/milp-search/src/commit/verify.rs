@@ -42,6 +42,7 @@ pub(crate) fn verify_carried_or_warm_incumbent(
             lp_policy: &mip_policy.lp_bridge,
             incumbent_bound: best.as_ref().map(|b| &b.point.objective),
             incumbent_rank: None,
+            incumbent_exact_rank: None,
             held_limits: exact_held,
             cutoff_rule: node_tasks::cutoff_rule_for_ctx(ctx),
             source: src_tag,
@@ -107,12 +108,30 @@ pub(crate) fn build_opt_witness(
     if rank_vals.len() != lvls.len() {
         return None;
     }
+    let tie_vals = compute_exact_tie_values(orig_prob, &pt_vals)?;
 
     Some(proof::Optimality::new(
         space::Point::new(pt_vals),
-        space::Rank::new(rank_vals, Vec::new()),
+        space::Rank::new(rank_vals, tie_vals),
         active_level,
     ))
+}
+
+fn compute_exact_tie_values(orig_prob: &problem::Problem, pt_vals: &[i64]) -> Option<Vec<i64>> {
+    let entries = orig_prob.tie().entries();
+    let Some(max_coord) = entries.iter().map(|e| e.coordinate().get()).max() else {
+        return Some(Vec::new());
+    };
+    let num_tie = usize::try_from(max_coord).ok()?.checked_add(1)?;
+    let mut sums = vec![0_i128; num_tie];
+    for entry in entries {
+        let coord_idx = usize::try_from(entry.coordinate().get()).ok()?;
+        let val = *pt_vals.get(entry.column().slot())?;
+        let prod = i128::from(entry.scale()).checked_mul(i128::from(val))?;
+        let slot = sums.get_mut(coord_idx)?;
+        *slot = slot.checked_add(prod)?;
+    }
+    sums.into_iter().map(|s| i64::try_from(s).ok()).collect()
 }
 
 /// Deduces exact global reduced-cost fixings from saved root reduced costs whenever the incumbent
@@ -155,4 +174,67 @@ pub(crate) fn apply_incumbent_reduced_cost_fixings(
     }
 
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, metadata, objective};
+    use milp_exact::number;
+
+    use crate as search;
+
+    #[test]
+    fn build_opt_witness_preserves_exact_tie_coordinates() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 10).unwrap();
+        let x1 = mb.add_integer(0, 10).unwrap();
+        let l0 = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1), (x1, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        mb.tie(metadata::TieEntry::new(
+            metadata::TieCoordinate::new(0),
+            x0,
+            3,
+        ))
+        .unwrap();
+        mb.tie(metadata::TieEntry::new(
+            metadata::TieCoordinate::new(0),
+            x1,
+            -2,
+        ))
+        .unwrap();
+        // Leave slot 1 sparse (expected 0) and populate slot 2.
+        mb.tie(metadata::TieEntry::new(
+            metadata::TieCoordinate::new(2),
+            x1,
+            5,
+        ))
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let inc = search::IncumbentRecord::new(
+            milp_heur::PrimalCandidate {
+                values: vec![number::Rational::from(2_i64), number::Rational::from(4_i64)],
+                objective: number::Rational::from(6_i64),
+                source: milp_heur::CandidateSource::PreLpTrivial,
+                rule: None,
+            },
+            0,
+            0,
+            vec![number::Rational::from(6_i64)],
+            milp_core::space::lazy::Source::Node,
+            search::Discovery::new(
+                milp_heur::ExecutionStage::Root,
+                milp_model::kernel::metrics::Phase::NodeLp,
+                0,
+            ),
+        );
+        let wit = super::build_opt_witness(&prob, &inc, l0).expect("witness built");
+        assert_eq!(wit.rank().tie(), &[3 * 2 - 2 * 4, 0, 5 * 4]);
+    }
 }

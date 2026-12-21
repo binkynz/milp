@@ -29,6 +29,7 @@ EXEMPT_DERIVE_MACRO_PATHS = frozenset(
     }
 )
 EXEMPT_MODULE_PATHS = frozenset({"proptest::sample"})
+EXEMPT_EXTERNAL_MACROS = frozenset({"libfuzzer_sys::fuzz_target"})
 # Monotonic ratchet ceiling for remaining bare non-std type/enum/const/fn imports.
 MAX_BARE_NON_STD_IMPORTS = 0
 
@@ -69,6 +70,16 @@ def discover_workspace_crates() -> dict[str, str]:
             pkg_name = pkg_data.get("package", {}).get("name")
             if not pkg_name:
                 continue
+            lib_name = pkg_data.get("lib", {}).get("name") or pkg_name
+            crates[lib_name.replace("-", "_")] = pkg_name
+
+    # Standalone fuzz crate is excluded from the root workspace but uses local
+    # crate imports alongside workspace crates (Rule-4 group 3).
+    fuzz_toml = WORKSPACE_ROOT / "fuzz" / "Cargo.toml"
+    if fuzz_toml.is_file():
+        pkg_data = tomllib.loads(fuzz_toml.read_text(encoding="utf-8"))
+        pkg_name = pkg_data.get("package", {}).get("name")
+        if pkg_name:
             lib_name = pkg_data.get("lib", {}).get("name") or pkg_name
             crates[lib_name.replace("-", "_")] = pkg_name
     return crates
@@ -389,8 +400,8 @@ def check_import_groups(
     return issues
 
 
-def active_workspace_paths() -> tuple[list[pathlib.Path], bool]:
-    """Return `(crate_dirs, include_fuzz)` from `Cargo.toml`."""
+def active_workspace_paths() -> list[pathlib.Path]:
+    """Return active workspace crate directories from `Cargo.toml`."""
     manifest = tomllib.loads((WORKSPACE_ROOT / "Cargo.toml").read_text())
     ws = manifest.get("workspace", {})
     members = ws.get("members", ["crates/*"])
@@ -414,13 +425,19 @@ def active_workspace_paths() -> tuple[list[pathlib.Path], bool]:
         for p in included
         if (p.parent == crates_root or p == bench_dir) and (p / "Cargo.toml").is_file()
     )
-    fuzz_resolved = (WORKSPACE_ROOT / "fuzz").resolve()
-    include_fuzz = fuzz_resolved in included and fuzz_resolved not in excluded
-    return crate_dirs, include_fuzz
+    return crate_dirs
 
 
 def collect_bare_non_std_imports(
-    parsed_files: list[tuple[pathlib.Path, pathlib.Path, str, list[tuple[int, bool, tuple[str, ...], str]]]],
+    parsed_files: list[
+        tuple[
+            pathlib.Path,
+            str,
+            pathlib.Path,
+            str,
+            list[tuple[int, bool, tuple[str, ...], str]],
+        ]
+    ],
 ) -> list[tuple[pathlib.Path, int, str]]:
     """Return remaining bare non-`std` type/enum/const/free-fn imports.
 
@@ -429,21 +446,26 @@ def collect_bare_non_std_imports(
     `macro_rules!`, traits (when not shadowed by a type of the same name), and
     owning module imports.
     """
-    decl_mods: set[str] = set()
+    src_decl_mods: set[str] = set()
+    target_decl_mods: dict[str, set[str]] = {}
     decl_traits: set[str] = set()
     decl_types: set[str] = set()
     decl_macros: set[str] = set()
 
-    for crate_dir, rs_file, clean, _scoped_uses in parsed_files:
+    for crate_dir, root_key, rs_file, clean, _scoped_uses in parsed_files:
         rel_parts = rs_file.relative_to(crate_dir).parts
         if rel_parts[0] == "src":
             stem = rs_file.stem
             if stem not in ("lib", "main", "mod"):
-                decl_mods.add(stem)
+                src_decl_mods.add(stem)
             for part in rel_parts[1:-1]:
-                decl_mods.add(part)
-        for m in MOD_NAME_RE.finditer(clean):
-            decl_mods.add(m.group(1))
+                src_decl_mods.add(part)
+            for m in MOD_NAME_RE.finditer(clean):
+                src_decl_mods.add(m.group(1))
+        else:
+            tmods = target_decl_mods.setdefault(root_key, set())
+            for m in MOD_NAME_RE.finditer(clean):
+                tmods.add(m.group(1))
         for m in TRAIT_NAME_RE.finditer(clean):
             decl_traits.add(m.group(1))
         for m in TYPE_NAME_RE.finditer(clean):
@@ -452,10 +474,11 @@ def collect_bare_non_std_imports(
             decl_macros.add(m.group(1))
 
     hits: list[tuple[pathlib.Path, int, str]] = []
-    for _crate_dir, rs_file, _clean, scoped_uses in parsed_files:
+    for crate_dir, root_key, rs_file, _clean, scoped_uses in parsed_files:
         rel = rs_file.relative_to(WORKSPACE_ROOT)
         if "tests/ui" in rel.as_posix():
             continue
+        is_src = rs_file.relative_to(crate_dir).parts[0] == "src"
         for line_no, is_pub, _eff_mod, body in scoped_uses:
             if is_pub:
                 continue
@@ -468,6 +491,7 @@ def collect_bare_non_std_imports(
                 path = "::".join(segs)
                 if (
                     path in EXEMPT_DERIVE_MACRO_PATHS
+                    or path in EXEMPT_EXTERNAL_MACROS
                     or path in EXEMPT_MODULE_PATHS
                     or last in decl_macros
                 ):
@@ -478,7 +502,9 @@ def collect_bare_non_std_imports(
                     kind = "const"
                 elif last[0].isupper():
                     kind = "type"
-                elif last not in decl_mods:
+                elif last not in src_decl_mods and (
+                    is_src or last not in target_decl_mods.get(root_key, ())
+                ):
                     kind = "fn"
                 else:
                     continue
@@ -495,7 +521,7 @@ def collect_bare_non_std_imports(
 
 def main() -> int:
     files_to_check: list[tuple[pathlib.Path, str, list[str], pathlib.Path]] = []
-    crate_dirs, include_fuzz = active_workspace_paths()
+    crate_dirs = active_workspace_paths()
     for crate_dir in crate_dirs:
         src_dir = crate_dir / "src"
         if src_dir.is_dir():
@@ -511,7 +537,7 @@ def main() -> int:
                     files_to_check.append((crate_dir, tkey, mod_path, rs_file))
 
     fuzz_targets_dir = WORKSPACE_ROOT / "fuzz" / "fuzz_targets"
-    if include_fuzz and fuzz_targets_dir.is_dir():
+    if fuzz_targets_dir.is_dir():
         for rs_file in sorted(fuzz_targets_dir.glob("*.rs")):
             files_to_check.append(
                 (WORKSPACE_ROOT / "fuzz", f"milp-fuzz::{rs_file.stem}", [], rs_file)
@@ -519,9 +545,15 @@ def main() -> int:
 
     violations: list[tuple[pathlib.Path, int, str]] = []
     parsed_for_bare: list[
-        tuple[pathlib.Path, pathlib.Path, str, list[tuple[int, bool, tuple[str, ...], str]]]
+        tuple[
+            pathlib.Path,
+            str,
+            pathlib.Path,
+            str,
+            list[tuple[int, bool, tuple[str, ...], str]],
+        ]
     ] = []
-    for crate_dir, _root_key, mod_path, rs_file in files_to_check:
+    for crate_dir, root_key, mod_path, rs_file in files_to_check:
         raw = rs_file.read_text(encoding="utf-8")
         clean = strip_comments_and_strings(raw)
         clean_lines = clean.splitlines()
@@ -545,7 +577,7 @@ def main() -> int:
             rel, raw.splitlines(), clean_lines, scoped_uses
         ):
             violations.append((rel_path, line_no, msg))
-        parsed_for_bare.append((crate_dir, rs_file, clean, scoped_uses))
+        parsed_for_bare.append((crate_dir, root_key, rs_file, clean, scoped_uses))
 
     bare_imports = collect_bare_non_std_imports(parsed_for_bare)
     if len(bare_imports) > MAX_BARE_NON_STD_IMPORTS:

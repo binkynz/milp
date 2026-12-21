@@ -50,19 +50,22 @@ struct NameIndex<'a> {
     last_column: Option<(&'a str, usize)>,
 }
 
-struct ReadCursor {
+struct ReadCursor<'a> {
     section: lexer::Section,
     format: Format,
     // The kind the last MARKER line set for the columns that follow it.
     marker: core_raw::RawVarKind,
     entries_buf: Vec<mps::Entry>,
     active_sos: Option<mps::Sos>,
+    rhs_name: Option<&'a str>,
+    ranges_name: Option<&'a str>,
+    bounds_name: Option<&'a str>,
 }
 
 struct Parser<'a> {
     doc: DocBuffer,
     names: NameIndex<'a>,
-    cursor: ReadCursor,
+    cursor: ReadCursor<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -85,6 +88,9 @@ impl<'a> Parser<'a> {
                 marker: core_raw::RawVarKind::Continuous,
                 entries_buf: Vec::with_capacity(4),
                 active_sos: None,
+                rhs_name: None,
+                ranges_name: None,
+                bounds_name: None,
             },
         }
     }
@@ -116,16 +122,12 @@ impl<'a> Parser<'a> {
                     lexer::Section::Rows => self.row(number, line, &[])?,
                     lexer::Section::Columns => self.column(number, line, &[])?,
                     lexer::Section::Rhs => {
-                        self.read_entries(number, line, &[])?;
-                        self.doc
-                            .sections
-                            .extend_rhs(self.cursor.entries_buf.drain(..));
+                        let name = self.read_entries(number, line, &[])?;
+                        self.record_rhs_entries(name);
                     }
                     lexer::Section::Ranges => {
-                        self.read_entries(number, line, &[])?;
-                        self.doc
-                            .sections
-                            .extend_ranges(self.cursor.entries_buf.drain(..));
+                        let name = self.read_entries(number, line, &[])?;
+                        self.record_range_entries(name);
                     }
                     lexer::Section::Bounds => self.bound(number, line, &[])?,
                     lexer::Section::Indicators => self.indicator(number, line, &[])?,
@@ -175,16 +177,12 @@ impl<'a> Parser<'a> {
                 lexer::Section::Rows => self.row(number, line, &tokens)?,
                 lexer::Section::Columns => self.column(number, line, &tokens)?,
                 lexer::Section::Rhs => {
-                    self.read_entries(number, line, &tokens)?;
-                    self.doc
-                        .sections
-                        .extend_rhs(self.cursor.entries_buf.drain(..));
+                    let name = self.read_entries(number, line, &tokens)?;
+                    self.record_rhs_entries(name);
                 }
                 lexer::Section::Ranges => {
-                    self.read_entries(number, line, &tokens)?;
-                    self.doc
-                        .sections
-                        .extend_ranges(self.cursor.entries_buf.drain(..));
+                    let name = self.read_entries(number, line, &tokens)?;
+                    self.record_range_entries(name);
                 }
                 lexer::Section::Bounds => self.bound(number, line, &tokens)?,
                 lexer::Section::Indicators => self.indicator(number, line, &tokens)?,
@@ -312,7 +310,12 @@ impl<'a> Parser<'a> {
             name: name.to_owned(),
             kind,
         });
-        self.names.rows.insert(name, index);
+        if self.names.rows.insert(name, index).is_none() {
+            return Err(mps::Error::Malformed {
+                line: number,
+                reason: "row name table overflow",
+            });
+        }
         Ok(())
     }
 
@@ -350,7 +353,12 @@ impl<'a> Parser<'a> {
                                 kind: self.cursor.marker,
                                 entries: Vec::with_capacity(4),
                             });
-                            self.names.columns.insert(column, index);
+                            if self.names.columns.insert(column, index).is_none() {
+                                return Err(mps::Error::Malformed {
+                                    line: number,
+                                    reason: "column name table overflow",
+                                });
+                            }
                             index
                         }
                     };
@@ -405,12 +413,34 @@ impl<'a> Parser<'a> {
         Ok(lexer::ColumnCard::Entries { column: name })
     }
 
+    fn record_rhs_entries(&mut self, vec_name: &'a str) {
+        let selected = self.cursor.rhs_name.get_or_insert(vec_name);
+        if *selected == vec_name {
+            self.doc
+                .sections
+                .extend_rhs(self.cursor.entries_buf.drain(..));
+        } else {
+            self.cursor.entries_buf.clear();
+        }
+    }
+
+    fn record_range_entries(&mut self, vec_name: &'a str) {
+        let selected = self.cursor.ranges_name.get_or_insert(vec_name);
+        if *selected == vec_name {
+            self.doc
+                .sections
+                .extend_ranges(self.cursor.entries_buf.drain(..));
+        } else {
+            self.cursor.entries_buf.clear();
+        }
+    }
+
     fn read_entries(
         &mut self,
         number: usize,
         line: &'a str,
         tokens: &[&'a str],
-    ) -> Result<(), mps::Error> {
+    ) -> Result<&'a str, mps::Error> {
         match self.cursor.format {
             Format::Fixed => {
                 lexer::fixed_entries(number, line, &self.names.rows, &mut self.cursor.entries_buf)
@@ -424,14 +454,18 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn entries(&mut self, number: usize, tokens: &[&str]) -> Result<(), mps::Error> {
-        let pairs = if tokens.len() % 2 == 1 {
-            tokens.get(1..).unwrap_or_default()
+    fn entries(&mut self, number: usize, tokens: &[&'a str]) -> Result<&'a str, mps::Error> {
+        let (vec_name, pairs) = if tokens.len() % 2 == 1 {
+            (
+                tokens.first().copied().unwrap_or_default(),
+                tokens.get(1..).unwrap_or_default(),
+            )
         } else {
-            tokens
+            ("", tokens)
         };
 
-        self.pairs(number, pairs)
+        self.pairs(number, pairs)?;
+        Ok(vec_name)
     }
 
     fn pairs(&mut self, number: usize, pairs: &[&str]) -> Result<(), mps::Error> {
@@ -466,76 +500,44 @@ impl<'a> Parser<'a> {
         line: &'a str,
         tokens: &[&'a str],
     ) -> Result<(), mps::Error> {
-        let bound = match self.cursor.format {
+        let (set_name, bound) = match self.cursor.format {
             Format::Fixed => lexer::fixed_bound(number, line, &self.names.columns)?,
             Format::Free => {
-                let free = self.free_bound(number, tokens);
-                self.try_fixed_fallback(free, |_, cols, _| lexer::fixed_bound(number, line, cols))?
-            }
-        };
-
-        self.doc.sections.push_bound(bound);
-        Ok(())
-    }
-
-    fn free_bound(&self, number: usize, tokens: &[&str]) -> Result<mps::Bound, mps::Error> {
-        let [kind, rest @ ..] = tokens else {
-            return Err(mps::Error::Malformed {
-                line: number,
-                reason: "empty bound line",
-            });
-        };
-        if mps::Limit::refused(kind) {
-            return Err(mps::Error::Unsupported {
-                line: number,
-                section: format!("BOUNDS {kind}"),
-            });
-        }
-        let kind = mps::Limit::parse(kind).ok_or(mps::Error::Malformed {
-            line: number,
-            reason: "unknown bound type",
-        })?;
-        let (column, value) = match (kind.valued(), rest) {
-            (true, [_, column, value] | [column, value]) => (*column, Some(*value)),
-            (false, [_, column] | [column]) if kind != mps::Limit::Binary => (*column, None),
-            // The format ignores a value field on FR, MI and PL. It must still be a number, and it
-            // is dropped, so the model keeps no value on those kinds and writes back without it.
-            (false, [_, column, value]) if kind != mps::Limit::Binary => {
-                value.parse::<decimal::Decimal>()?;
-                (*column, None)
-            }
-            (false, [_, column, value]) if kind == mps::Limit::Binary => (*column, Some(*value)),
-            (false, [first, second]) if kind == mps::Limit::Binary => {
-                if self.names.columns.contains_key(first)
-                    && second.parse::<decimal::Decimal>().is_ok()
-                {
-                    (*first, Some(*second))
+                let disambiguated_fixed = match tokens {
+                    [kind, _, second]
+                        if mps::Limit::parse(kind) == Some(mps::Limit::Binary)
+                            && self.names.columns.contains_key(second) =>
+                    {
+                        lexer::fixed_bound(number, line, &self.names.columns).ok()
+                    }
+                    _ => None,
+                };
+                if let Some(fixed) = disambiguated_fixed {
+                    fixed
                 } else {
-                    (*second, None)
+                    let free = lexer::free_bound(number, tokens, &self.names.columns);
+                    self.try_fixed_fallback(free, |_, cols, _| {
+                        lexer::fixed_bound(number, line, cols)
+                    })?
                 }
             }
-            (false, [column]) => (*column, None),
-            _ => {
-                return Err(mps::Error::Malformed {
-                    line: number,
-                    reason: "wrong number of fields in a bound",
-                });
-            }
         };
-        let column = *self
-            .names
-            .columns
-            .get(column)
-            .ok_or_else(|| mps::Error::UnknownName {
-                line: number,
-                name: column.to_owned(),
-            })?;
 
-        Ok(mps::Bound {
-            column,
-            kind,
-            value: value.map(str::parse::<decimal::Decimal>).transpose()?,
-        })
+        // The canonical writer omits the bound-set token on valueless `BV <col>` cards so
+        // they stay unambiguous beside columns named `BND`; accept that shorthand alongside the
+        // selected bound set while still isolating distinct explicit sets.
+        let is_shorthand_bv =
+            set_name.is_none() && bound.kind == mps::Limit::Binary && bound.value.is_none();
+        if is_shorthand_bv {
+            self.doc.sections.push_bound(bound);
+        } else {
+            let name = set_name.unwrap_or("");
+            let selected = self.cursor.bounds_name.get_or_insert(name);
+            if *selected == name {
+                self.doc.sections.push_bound(bound);
+            }
+        }
+        Ok(())
     }
 
     fn try_fixed_fallback<T>(
@@ -963,5 +965,102 @@ ENDATA
             mps::Mps::parse(bad_decimal_text),
             Err(mps::Error::Decimal(..))
         ));
+    }
+
+    #[test]
+    fn ignores_secondary_rhs_ranges_and_bounds_vectors_in_free_and_fixed_formats() {
+        let free = "\
+NAME MULTIVEC
+ROWS
+ N  OBJ
+ L  R1
+ L  R2
+COLUMNS
+    X  OBJ  1  R1  1  R2  1
+RHS
+    RHS1  R1  10
+    RHS2  R1  20  R2  5
+    RHS1  R1  12
+RANGES
+    RNG1  R1  3
+    RNG2  R1  9  R2  4
+    RNG1  R1  2
+BOUNDS
+    UP  BND1  X  7
+    UP  BND2  X  99
+    UP  BND1  X  5
+ENDATA
+";
+        let parsed_free = mps::Mps::parse(free).expect("free multi-vector MPS");
+        assert_eq!(
+            parsed_free
+                .rhs()
+                .iter()
+                .map(|e| (e.row, e.value.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, decimal::Decimal::integer(10)),
+                (1, decimal::Decimal::integer(12)),
+            ]
+        );
+        assert_eq!(
+            parsed_free
+                .ranges()
+                .iter()
+                .map(|e| (e.row, e.value.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, decimal::Decimal::integer(3)),
+                (1, decimal::Decimal::integer(2)),
+            ]
+        );
+        assert_eq!(
+            parsed_free
+                .bounds()
+                .iter()
+                .map(|b| (b.column, b.value.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, Some(decimal::Decimal::integer(7))),
+                (0, Some(decimal::Decimal::integer(5))),
+            ]
+        );
+
+        let fixed = "\
+NAME MULTIFIX
+ROWS
+ N  OBJ
+ L  R   1
+ L  R   2
+COLUMNS
+    C   1     OBJ                 1.   R   1               1.
+    C   1     R   2               1.
+RHS
+    RHS 1     R   1              10.
+    RHS 2     R   1              20.   R   2               5.
+RANGES
+    RNG 1     R   1               3.
+    RNG 2     R   1               9.   R   2               4.
+BOUNDS
+ UP BND 1     C   1               7.
+ UP BND 2     C   1              99.
+ENDATA
+";
+        let parsed_fixed = mps::Mps::parse(fixed).expect("fixed multi-vector MPS");
+        assert_eq!(parsed_fixed.rhs().len(), 1);
+        assert_eq!(
+            parsed_fixed.rhs().first().map(|e| &e.value),
+            Some(&decimal::Decimal::integer(10))
+        );
+        assert_eq!(parsed_fixed.ranges().len(), 1);
+        assert_eq!(
+            parsed_fixed.ranges().first().map(|e| &e.value),
+            Some(&decimal::Decimal::integer(3))
+        );
+        assert_eq!(parsed_fixed.bounds().len(), 1);
+        assert_eq!(
+            parsed_fixed.bounds().first().and_then(|b| b.value.as_ref()),
+            Some(&decimal::Decimal::integer(7))
+        );
     }
 }

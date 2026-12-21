@@ -98,6 +98,10 @@ pub(super) fn advance_blocks_to_next_level(
             .as_ref()
             .map(|cached| Arc::clone(&cached.ctx.problems.postsolve))
             .or_else(|| block.last_postsolve.clone());
+        let has_orig_fixings = block
+            .cached_reduced
+            .as_ref()
+            .is_some_and(|cached| !cached.orig_fixings.is_empty());
         let postsolve_is_identity = level_postsolve.as_ref().is_none_or(|ps| ps.is_identity());
         block.cached_reduced = None;
         let next_limit = if single_block_mode {
@@ -142,7 +146,16 @@ pub(super) fn advance_blocks_to_next_level(
             Vec::new()
         };
 
-        if !postsolve_is_identity {
+        if has_orig_fixings {
+            block.working.carried_basis = None;
+            block.working.carried_pseudocosts = None;
+            block.working.carried_fixings.clear();
+            block.working.carried_clauses =
+                conflict::ConflictStore::from_policy(&next_level_policy.kernel);
+            block.working.carried_cuts = pool::CutPool::with_capacity(
+                usize::try_from(next_level_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+            );
+        } else if !postsolve_is_identity {
             let ps_ref = level_postsolve.as_deref();
             if !ps_ref.is_some_and(coordinator::records::is_column_identity) {
                 block.working.carried_basis = None;
@@ -452,5 +465,264 @@ mod tests {
             "non-split branch must set pending_infeasible when base_problem + face_fixings is infeasible"
         );
         assert_eq!(out.blocks.len(), 1);
+    }
+
+    #[test]
+    fn restarted_block_with_identity_postsolve_and_orig_fixings_clears_tables_across_levels() {
+        use std::sync::Arc;
+
+        use milp_cuts::pool;
+        use milp_model::kernel::{cut, cut_proof, model, structure, trail};
+        use milp_model::lp_bridge::{basis, session};
+        use milp_presolve::postsolve;
+
+        use crate::branch::{pseudocost, reduced_costs, store};
+        use crate::{commit, restart};
+
+        let mut b = builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        b.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(0),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("c0");
+        let l0 = b
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("l0");
+        let _l1 = b
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(y, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("l1");
+        let prob = Arc::new(b.build().expect("prob"));
+
+        let mut mip = policy::MipPolicy::default();
+        mip.search.lex_hold.carry_warm_basis = policy::Switch::On;
+        mip.search.lex_hold.carry_pseudocosts = policy::Switch::On;
+        mip.search.lex_hold.carry_valid_cuts_and_clauses = policy::Switch::On;
+        mip.search.epoch.component_decomposition = policy::Switch::Off;
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let st = structure::Structure::extract_from_model(
+            &model::Model::from_problem(&prob).expect("km"),
+            &mut clk,
+        );
+        let ctx = Arc::new(
+            restart::root_restart::build_level_ctx(
+                Arc::clone(&prob),
+                Arc::clone(&prob),
+                postsolve::Postsolve::identity(),
+                st,
+                0,
+            )
+            .expect("ctx"),
+        );
+        assert!(ctx.problems.postsolve.is_identity());
+
+        let mut cut_pool = pool::CutPool::with_capacity(8);
+        let proof = cut_proof::CutProof::combined(
+            ctx.objective.base_validity,
+            cut_proof::CombinedProof::new(Vec::new(), Vec::new(), 1, cut_proof::RoundMode::Exact),
+        );
+        let c = cut::Cut::new(cut::SeparatorSlot::Cglp, vec![(x, 1)], 0, proof).expect("cut");
+        let _ = cut_pool.insert(c).expect("ins");
+
+        let mut fixings = reduced_costs::GlobalFixingTable::new();
+        let leaked_fix = reduced_costs::GlobalFixing::new(
+            x,
+            domain::Side::Upper,
+            0,
+            ctx.objective.base_validity,
+        );
+        let _ = fixings.merge_fixings(&[leaked_fix]);
+
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let dummy_basis = lp.capture_basis(basis::CaptureWeights::from(policy::Switch::Off));
+
+        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: mip,
+            frontier: store::FrontierQueue::new(mip.branch.node_selection),
+            cut_pool,
+            fixings,
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: None,
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        let _ = Arc::make_mut(&mut coord.tables.clauses.table)
+            .insert_with_lbd(
+                &[trail::Literal::upper(x, 0)],
+                ctx.objective.base_validity,
+                1,
+                l0,
+                None,
+                &mut clk,
+            )
+            .expect("clause");
+        coord
+            .tables
+            .pending_pseudocosts
+            .observations
+            .push(pseudocost::PseudocostObservation {
+                col: x,
+                dir: crate::branch::BranchDirection::Up,
+                unit_gain_ppm: 1_000_000,
+                probe_work_sub_ticks: 10,
+            });
+        // Simulate a restarted problem where presolve returned Unchanged after baking a
+        // level-scoped cutoff fixing into tightened_prob.
+        let baked = reduced_costs::GlobalFixing::new(
+            x,
+            domain::Side::Upper,
+            0,
+            ctx.objective.cutoff_validity(),
+        );
+        coord.fixings.orig_fixings.push(baked);
+
+        let finalized = restart::finalize::finalize_tree_search(
+            restart::finalize::TreeFinalizeInput {
+                ctx: &ctx,
+                #[cfg(feature = "vipr")]
+                prob: &prob,
+                active_level: l0,
+                mip_policy: &mip,
+                root: restart::finalize::TreeRootState {
+                    basis: Some(dummy_basis),
+                    postsolve: None,
+                    reduced_costs: None,
+                    dual_bound: None,
+                },
+                exit: Some(restart::finalize::TreeExit::Stopped(
+                    clock::StopReason::WorkLimit,
+                )),
+                candidate_ray: None,
+                #[cfg(not(feature = "vipr"))]
+                cert_pol: milp_model::kernel::cert_policy::CertificationPolicy::default(),
+                table_retention: restart::finalize::TableRetention::PreserveWorkingSpace,
+                cancel: None,
+            },
+            coord,
+            clock::GlobalClock::new(mip.execution.family_weights()),
+            metrics::Metrics::new(),
+            (
+                heur::scheduler::HeurScheduler::default(),
+                heur::scheduler::SchedulerDelta::new(),
+            ),
+            #[cfg(feature = "vipr")]
+            None,
+            &mut crate::NullObserver,
+        )
+        .expect("finalize");
+        assert!(
+            finalized
+                .carryover
+                .cached_reduced
+                .as_ref()
+                .is_some_and(|c| !c.orig_fixings.is_empty()),
+            "PreserveWorkingSpace keeps orig_fixings until cross-level transition"
+        );
+
+        let mut working = holds::LexWorkingClone::new((*prob).clone(), &mip);
+        working.carried_basis = finalized.carryover.final_basis;
+        working.carried_cuts = finalized.carryover.surviving_cuts;
+        working.carried_clauses = finalized.carryover.surviving_clauses;
+        working.carried_fixings = finalized.carryover.surviving_fixings;
+        working.carried_pseudocosts = finalized.carryover.surviving_pseudocosts;
+        assert!(working.carried_basis.is_some());
+        assert!(!working.carried_cuts.is_empty());
+        assert_eq!(working.carried_clauses.unit_count(), 1);
+        assert!(!working.carried_fixings.is_empty());
+        assert!(working.carried_pseudocosts.is_some());
+
+        let block = super::super::ActiveBlock {
+            orig_col_map: None,
+            working,
+            warm_starts: Vec::new(),
+            local_exact_holds: vec![(l0, number::Rational::zero())],
+            last_postsolve: None,
+            last_reduced_costs: None,
+            last_reading: Some(number::Rational::zero()),
+            cached_reduced: finalized.carryover.cached_reduced,
+            resumable: None,
+            settled_optimal: true,
+        };
+
+        let level_defs: Vec<_> = prob
+            .objectives()
+            .levels()
+            .map(|(id, lvl)| (id, *lvl))
+            .collect();
+        let (_, lvl_def) = *level_defs.first().expect("l0 def");
+        let mut hold_table = holds::HoldTable::new(level_defs.len(), 1);
+        let reading = number::Rational::zero();
+        let kind = hold_table
+            .install_level(
+                0,
+                lvl_def.rule(),
+                holds::Combination::Sum,
+                true,
+                &[Some(reading.clone())],
+                &mip.search.lex_hold,
+            )
+            .expect("install hold");
+
+        let mut fixed_parent_cols = vec![None; 2];
+        let mut all_fixed_obj_offsets = vec![0_i128; 2];
+        let mut acc = super::super::loop_step::LevelAccumulators {
+            cumulative_sub_ticks: 0,
+            cumulative_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
+            total_metrics: metrics::Metrics::new(),
+            total_heur: heur::scheduler::HeurScheduler::from_heur_policy(&mip.heur),
+            final_ray: None,
+            final_opt: None,
+            final_vipr_status: crate::ViprStatus::NotRequested,
+            #[cfg(feature = "vipr")]
+            final_vipr_proof: None,
+            #[cfg(feature = "vipr")]
+            level_vipr_proofs: Vec::new(),
+        };
+
+        let out = super::advance_blocks_to_next_level(
+            &super::TransitionContext {
+                problem: &prob,
+                level_defs: &level_defs,
+                mip_policy: &mip,
+                level_overrides: &[],
+                lvl_idx: 0,
+                lvl_id: l0,
+                lvl_def,
+                fixed_offset_here: 0,
+                level_all_optimal: true,
+                kind,
+                comb_inc: Some(&reading),
+            },
+            super::TransitionTables {
+                blocks: vec![block],
+                fixed_parent_cols: &mut fixed_parent_cols,
+                all_fixed_obj_offsets: &mut all_fixed_obj_offsets,
+                hold_table: &hold_table,
+            },
+            &mut acc,
+        )
+        .expect("transition succeeds");
+
+        let next = out.blocks.first().expect("next block");
+        assert!(next.cached_reduced.is_none());
+        assert!(next.working.carried_basis.is_none());
+        assert!(next.working.carried_pseudocosts.is_none());
+        assert!(next.working.carried_fixings.is_empty());
+        assert!(next.working.carried_cuts.is_empty());
+        assert_eq!(next.working.carried_clauses.unit_count(), 0);
     }
 }

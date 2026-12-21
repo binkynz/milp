@@ -6,6 +6,7 @@
 //!   integer programming results. Mathematical Programming Computation 9:263-294.
 
 pub(super) mod coeff;
+pub(super) mod equality;
 pub(super) mod merge;
 
 use std::collections::BTreeSet;
@@ -14,6 +15,25 @@ use milp_core::{clock, problem};
 
 use super as replay;
 use super::super::{clique, record, reduce, working};
+
+pub(super) fn replay_coefficient_tightened(
+    ws: &mut working::Working,
+    r_idx: usize,
+    col_slot: u32,
+    new_coeff: i64,
+    clock: &mut clock::DetClock,
+) -> bool {
+    coeff::replay_coefficient_tightened(ws, r_idx, col_slot, new_coeff, clock)
+}
+
+pub(super) fn replay_indicator_coefficient_tightened(
+    ws: &mut working::Working,
+    i_idx: usize,
+    col_slot: u32,
+    new_coeff: i64,
+) -> bool {
+    coeff::replay_indicator_coefficient_tightened(ws, i_idx, col_slot, new_coeff)
+}
 
 /// Extracts minimal backward slice of causal record indices leading up to contradiction `c`.
 #[must_use]
@@ -256,15 +276,36 @@ pub(super) fn replay_row_merged_step(
         Ok(false) => Err(replay::ReplayError::InvalidRecord { index: idx }),
         Err(err_c) => {
             if let Some(c) = contradiction {
-                if matches!(
-                    c,
-                    record::Contradiction::Row { row, .. }
-                        if record::RowRef::Original(*row) == into
-                            || record::RowRef::Original(*row) == absorbed
-                ) {
+                let both_synthetic = matches!(into, record::RowRef::Synthetic(_))
+                    && matches!(absorbed, record::RowRef::Synthetic(_));
+                let matched = match (c, &err_c) {
+                    (
+                        record::Contradiction::Row { row, least, most },
+                        record::Contradiction::Row {
+                            least: err_least,
+                            most: err_most,
+                            ..
+                        },
+                    ) => {
+                        let ref_match = record::RowRef::Original(*row) == into
+                            || record::RowRef::Original(*row) == absorbed;
+                        let syn_match = both_synthetic
+                            && *row == problem::constraint::Id::new(0)
+                            && *least == *err_least
+                            && *most == *err_most;
+                        ref_match || syn_match
+                    }
+                    _ => false,
+                };
+                if matched {
+                    let mut dep = extract_dependency(records, idx.saturating_add(1), c);
+                    if both_synthetic && !dep.contains(&idx) {
+                        dep.push(idx);
+                        dep.sort_unstable();
+                    }
                     return Ok(Some(replay::ReplayReport {
                         records_checked: idx.saturating_add(1),
-                        minimal_dependency: extract_dependency(records, idx, c),
+                        minimal_dependency: dep,
                         contradiction_confirmed: true,
                     }));
                 }
@@ -311,41 +352,6 @@ fn build_row_formula_for_replay(
     Some(formula)
 }
 
-fn try_apply_equality_substitution(
-    ws: &mut working::Working,
-    r_idx: usize,
-    col_slot: u32,
-    expected_denom: Option<i64>,
-    clock: &mut clock::DetClock,
-) -> bool {
-    let eq_rhs = ws
-        .form
-        .rows
-        .get(r_idx)
-        .and_then(|r| match (r.lower, r.upper) {
-            (Some(lo), Some(hi)) if is_open_linear_row(r) && lo == hi => Some(lo),
-            _ => None,
-        });
-    let Some(formula) = eq_rhs
-        .and_then(|rhs| build_row_formula_for_replay(ws, r_idx, col_slot, rhs, expected_denom))
-    else {
-        return false;
-    };
-    let mut ignored = Vec::new();
-    matches!(
-        reduce::subst::apply_formula_substitution_tracking(
-            ws,
-            r_idx,
-            None,
-            formula,
-            reduce::subst::SubstitutionRecordKind::Equality,
-            &mut ignored,
-            clock,
-        ),
-        Ok(true)
-    )
-}
-
 pub(super) fn replay_equality_substitution(
     ws: &mut working::Working,
     column: problem::column::Id,
@@ -354,15 +360,7 @@ pub(super) fn replay_equality_substitution(
     clock: &mut clock::DetClock,
     idx: usize,
 ) -> Result<(), replay::ReplayError> {
-    let Some(&r_idx) = ws
-        .form
-        .orig_row_map
-        .get(row.slot())
-        .and_then(|o| o.as_ref())
-    else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    replay_equality_substitution_at_row(ws, column, r_idx, expected_denom, clock, idx)
+    equality::replay_equality_substitution(ws, column, row, expected_denom, clock, idx)
 }
 
 pub(super) fn replay_equality_substitution_at_row(
@@ -373,25 +371,7 @@ pub(super) fn replay_equality_substitution_at_row(
     clock: &mut clock::DetClock,
     idx: usize,
 ) -> Result<(), replay::ReplayError> {
-    let Ok(col_slot) = u32::try_from(column.slot()) else {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    };
-    if !is_open_pivot_column(ws, col_slot as usize)
-        || !ws.form.rows.get(r_idx).is_some_and(is_open_linear_row)
-    {
-        return Err(replay::ReplayError::InvalidRecord { index: idx });
-    }
-    if try_apply_equality_substitution(ws, r_idx, col_slot, expected_denom, clock) {
-        return Ok(());
-    }
-    if matches!(
-        ws.fold_linear_row_in_place(r_idx),
-        Some(working::BoundUpdate::Updated)
-    ) && try_apply_equality_substitution(ws, r_idx, col_slot, expected_denom, clock)
-    {
-        return Ok(());
-    }
-    Err(replay::ReplayError::InvalidRecord { index: idx })
+    equality::replay_equality_substitution_at_row(ws, column, r_idx, expected_denom, clock, idx)
 }
 
 fn try_apply_slack_fold(
@@ -1125,5 +1105,170 @@ mod tests {
                 prop_assert_eq!(before_ok, after_ok, "mismatch at (x={}, y={})", xv, yv);
             }
         }
+    }
+
+    #[test]
+    fn equality_substitution_rejects_unimplied_bounded_pivot_and_projects_doubleton_first() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0, 1).expect("x");
+        let y = b.add_integer(0, 10).expect("y");
+        let z = b.add_integer(0, 10).expect("z");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x, 1), (y, 1), (z, 1)],
+                domain::Range::Equal(10),
+                tag(1),
+            )
+            .expect("r0");
+        b.add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(10), tag(2))
+            .expect("r1");
+        b.objective(vec![(x, 1), (y, 1), (z, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        assert!(matches!(
+            super::replay::verify_replay(
+                &prob,
+                &[record::Record::Substituted { column: x, row: r0 }],
+                None,
+                &mut clk,
+            ),
+            Err(super::replay::ReplayError::InvalidRecord { index: 0 })
+        ));
+
+        // Doubleton producer must emit companion bound tightening BEFORE Substituted/ScaledSubstituted.
+        let mut b2 = problem::builder::Builder::new();
+        let x_p = b2.add_continuous(0, 1).expect("x_p");
+        let x_q = b2.add_integer(0, 1).expect("x_q");
+        let eq = b2
+            .add_linear_domain(vec![(x_p, 2), (x_q, 3)], domain::Range::Equal(3), tag(10))
+            .expect("eq");
+        b2.add_linear_domain(vec![(x_p, 1), (x_q, 1)], domain::Range::AtMost(10), tag(11))
+            .expect("r1");
+        b2.objective(vec![(x_q, 1)]).expect("obj");
+        let prob2 = b2.build().expect("prob2");
+
+        let mut clk2 = test_clock();
+        let mut ws2 = working::Working::from_problem(&prob2, None, &mut clk2).expect("ws2");
+        assert!(
+            crate::aggregate::substitute_equalities_with_policy(
+                &mut ws2,
+                milp_core::space::Acceptance::Every,
+                milp_model::policy::PerMille::const_clamped(200),
+                milp_model::policy::PositiveU64::const_new(1_000_000),
+                None,
+                &mut clk2,
+            )
+            .expect("aggregate ok")
+        );
+        let fix_pos = ws2
+            .log
+            .records
+            .iter()
+            .position(|r| matches!(r, record::Record::ColumnFixed { column, value: 1, .. } if *column == x_q))
+            .expect("companion fix");
+        let sub_pos = ws2
+            .log
+            .records
+            .iter()
+            .position(|r| matches!(r, record::Record::ScaledSubstituted { column, row, .. } if *column == x_p && *row == eq))
+            .expect("scaled sub");
+        assert!(fix_pos < sub_pos);
+
+        let mut rclk = test_clock();
+        super::replay::verify_replay(&prob2, &ws2.log.records, None, &mut rclk).expect("replay ok");
+    }
+
+    #[test]
+    fn synthetic_row_merge_conflict_confirms_and_includes_trigger_record() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let r0 = ws.push_linear_row(working::WorkingRow {
+            terms: vec![(0, 1), (1, -1)],
+            lower: Some(1),
+            upper: Some(1),
+            live: true,
+            guard: working::Guard::Open,
+            origin: tag(1),
+            orig_id: None,
+            shadow_of_indicator: None,
+        });
+        let r1 = ws.push_linear_row(working::WorkingRow {
+            terms: vec![(0, 1), (1, -1)],
+            lower: Some(0),
+            upper: Some(0),
+            live: true,
+            guard: working::Guard::Open,
+            origin: tag(2),
+            orig_id: None,
+            shadow_of_indicator: None,
+        });
+        let recs = [record::Record::SyntheticRowMerged {
+            into: record::RowRef::Synthetic(0),
+            absorbed: record::RowRef::Synthetic(1),
+        }];
+        let witness = record::Contradiction::Row {
+            row: problem::constraint::Id::new(0),
+            least: 1,
+            most: 0,
+        };
+        let rep = super::replay_row_merged_step(
+            &mut ws,
+            (r0, r1),
+            (record::RowRef::Synthetic(0), record::RowRef::Synthetic(1)),
+            &recs,
+            0,
+            Some(&witness),
+        )
+        .expect("ok")
+        .expect("must confirm synthetic merge conflict");
+        assert!(rep.contradiction_confirmed);
+        assert_eq!(rep.records_checked, 1);
+        assert_eq!(rep.minimal_dependency, vec![0]);
+
+        // Mismatched least/most on synthetic conflict must still be rejected.
+        let mut ws2 = working::Working::from_problem(&prob, None, &mut clk).expect("ws2");
+        let s0 = ws2.push_linear_row(working::WorkingRow {
+            terms: vec![(0, 1), (1, -1)],
+            lower: Some(1),
+            upper: Some(1),
+            live: true,
+            guard: working::Guard::Open,
+            origin: tag(1),
+            orig_id: None,
+            shadow_of_indicator: None,
+        });
+        let s1 = ws2.push_linear_row(working::WorkingRow {
+            terms: vec![(0, 1), (1, -1)],
+            lower: Some(0),
+            upper: Some(0),
+            live: true,
+            guard: working::Guard::Open,
+            origin: tag(2),
+            orig_id: None,
+            shadow_of_indicator: None,
+        });
+        let bad_witness = record::Contradiction::Row {
+            row: problem::constraint::Id::new(0),
+            least: 9,
+            most: 0,
+        };
+        assert!(matches!(
+            super::replay_row_merged_step(
+                &mut ws2,
+                (s0, s1),
+                (record::RowRef::Synthetic(0), record::RowRef::Synthetic(1),),
+                &recs,
+                0,
+                Some(&bad_witness),
+            ),
+            Err(super::replay::ReplayError::UnconfirmedContradiction(_))
+        ));
     }
 }

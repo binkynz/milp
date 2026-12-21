@@ -15,13 +15,13 @@
 use std::fmt;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 use milp_exact::{integer, value, wide};
 
-use crate::bound::{self, effort, kernel};
-use crate::index::Key as _;
-use crate::model::{column, row};
+use crate::bound::{self, effort, kernel, proof};
+use crate::model::{self, column, row};
 use crate::session::{self, snapshot, trail};
-use crate::slot;
+use crate::{slot, state};
 
 /// An exact Farkas proof that the active LP has no feasible point.
 ///
@@ -441,12 +441,15 @@ impl PrimalDual {
         self.binding
     }
 
-    // Runs non-metered verification of a primal-dual certificate inside a `DummyClockGuard`.
+    // Runs non-metered verification of a primal-dual certificate inside a `DummyClockGuard`,
+    // checking both binding equality and exact weak duality against `model` and `state`.
     pub(crate) fn verify_with_clock(
         &self,
         clock: &mut clock::DetClock,
         expected: Binding,
-    ) -> Result<(), ConfirmationError> {
+        model: &model::Model,
+        state: &state::State,
+    ) -> Result<bool, ConfirmationError> {
         let _guard = clock.enter_dummy();
         if self.binding != expected {
             return Err(ConfirmationError::Stale);
@@ -463,7 +466,7 @@ impl PrimalDual {
         {
             return Err(ConfirmationError::Stale);
         }
-        Ok(())
+        Ok(proof::Verification::primal_dual(model, state, self)?)
     }
 }
 
@@ -516,7 +519,10 @@ mod tests {
         let candidates: Vec<_> = view.row_ray_candidates().collect();
         assert_eq!(candidates.len(), 1);
         let (row_id, _) = *candidates.first().unwrap();
-        let ray = view.row_ray(row_id).expect("exact row ray expected");
+        let ray = view
+            .row_ray(row_id)
+            .unwrap()
+            .expect("exact row ray expected");
         assert_eq!(ray.entries(), &[(x, 1)]);
     }
 
@@ -550,7 +556,7 @@ mod tests {
         };
         let rays: Vec<_> = view
             .ray_candidates()
-            .filter_map(|(column, _)| view.ray(column))
+            .filter_map(|(column, _)| view.ray(column).unwrap())
             .collect();
         assert!(
             rays.iter().any(|ray| ray.entries() == [(x, 7), (y, 3)]),
@@ -589,5 +595,130 @@ mod tests {
         let err = cert::Ray::edge(&solver, column::Id::new(999))
             .expect_err("out-of-range column must surface typed InvariantError");
         assert_eq!(err.at, "partition::status");
+    }
+
+    #[test]
+    fn verify_primal_dual_rejects_tampered_witnesses_despite_matching_binding() {
+        use crate::bound;
+
+        let mut build = builder::Builder::new();
+        let x = build.column(fixture::bounds(0, 10)).unwrap();
+        let y = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x, 1), (y, 1)]), row::Range::AtLeast(3))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x, 1), (y, 2)])).unwrap();
+        let mut solver =
+            session::Session::new(Arc::new(build.build()), policy::SimplexPolicy::default());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(100)));
+        let valid = match solver.solve_with_clock(req, None, &mut clk).unwrap() {
+            solve::Outcome::Optimal(view) => view.primal_dual().unwrap().unwrap(),
+            other => panic!("expected Optimal, got {other:?}"),
+        };
+        let before = clk.spent_sub_ticks();
+        assert!(
+            solver
+                .verify_primal_dual_with_clock(&valid, &mut clk)
+                .unwrap()
+        );
+        assert_eq!(clk.spent_sub_ticks(), before);
+
+        let binding = valid.binding();
+        let wrong_bound = bound::Safe::new(milp_exact::value::Value::from_i128(999), binding);
+        let tampered_bound = cert::PrimalDual::new(
+            Some(wrong_bound),
+            valid.multipliers().to_vec(),
+            valid.reduced_costs().to_vec(),
+            valid.primal_values().to_vec(),
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&tampered_bound, &mut clk)
+                .unwrap()
+        );
+
+        let tampered_multipliers = cert::PrimalDual::new(
+            valid.safe_bound(),
+            Vec::new(),
+            valid.reduced_costs().to_vec(),
+            valid.primal_values().to_vec(),
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&tampered_multipliers, &mut clk)
+                .unwrap()
+        );
+
+        let tampered_rc = cert::PrimalDual::new(
+            valid.safe_bound(),
+            valid.multipliers().to_vec(),
+            Vec::new(),
+            valid.primal_values().to_vec(),
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&tampered_rc, &mut clk)
+                .unwrap()
+        );
+
+        let mut wrong_rcs = valid.reduced_costs().to_vec();
+        wrong_rcs.first_mut().unwrap().1 =
+            cert::Reduced::new(milp_exact::value::Value::from_i128(777), binding);
+        let tampered_rc_val = cert::PrimalDual::new(
+            valid.safe_bound(),
+            valid.multipliers().to_vec(),
+            wrong_rcs,
+            valid.primal_values().to_vec(),
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&tampered_rc_val, &mut clk)
+                .unwrap()
+        );
+        assert_eq!(clk.spent_sub_ticks(), before);
+    }
+
+    #[test]
+    fn primal_dual_returns_none_when_safe_bound_uses_free_column_correction() {
+        let mut build = builder::Builder::new();
+        let x0 = build
+            .steered(fixture::bounds(-(1 << 20), 1 << 20), column::Steering::BOTH)
+            .unwrap();
+        let x1 = build
+            .steered(fixture::bounds(-(1 << 20), 1 << 20), column::Steering::BOTH)
+            .unwrap();
+        let s = build.column(fixture::bounds(0, 100)).unwrap();
+        build
+            .row(
+                fixture::terms([(x0, 3), (x1, 2), (s, 1)]),
+                row::Range::Equal(7),
+            )
+            .unwrap();
+        build
+            .row(
+                fixture::terms([(x0, 1), (x1, 3), (s, 1)]),
+                row::Range::Equal(5),
+            )
+            .unwrap();
+        let (build, _) = build
+            .objective(fixture::terms([(x0, 1), (x1, 2), (s, 1)]))
+            .unwrap();
+        let mut solver =
+            session::Session::new(Arc::new(build.build()), policy::SimplexPolicy::default());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(200)));
+        match solver.solve(req).unwrap() {
+            solve::Outcome::Optimal(view) => {
+                assert!(view.safe().unwrap().is_some());
+                assert!(view.safe_correction().unwrap().is_some());
+                assert!(view.safe_multipliers().unwrap().is_none());
+                assert!(view.primal_dual().unwrap().is_none());
+            }
+            other => panic!("expected Optimal, got {other:?}"),
+        }
     }
 }

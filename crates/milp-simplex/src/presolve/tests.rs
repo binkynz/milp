@@ -277,8 +277,8 @@ fn check_random_sparse_lp_presolve_matches_direct_solve(seed: u64, ncols: usize,
                     let red_safe = vr.safe().unwrap();
                     match (orig_safe, red_safe) {
                         (Some(_), Some(_)) => {
-                            let orig_obj = vo.objective();
-                            let red_obj = vr.objective()
+                            let orig_obj = vo.objective().unwrap();
+                            let red_obj = vr.objective().unwrap()
                                 * (presolved.stack().objective_gcd() as f64)
                                 + (presolved.stack().objective_offset() as f64);
                             let tol = 1e-5 * (1.0 + orig_obj.abs().max(red_obj.abs()));

@@ -4,12 +4,12 @@
 //! preserving primal feasibility avoids repeated dual-cleanup flips.
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use crate::basis::{self, inverse, maintenance};
 use crate::dual::basis as dual_basis;
 use crate::dual::iteration;
 use crate::factor::policy as factor_policy;
-use crate::index::Key as _;
 use crate::primal::ratio as primal_ratio;
 use crate::state::{self, domain, partition};
 use crate::{counter, scale, slot};
@@ -146,24 +146,15 @@ pub(crate) fn solve(
                     leaving,
                     cancel,
                 )?;
-                match outcome {
-                    PivotOutcome::Applied => {
-                        progress.degenerate_streak = if leaving.step <= primal_tol {
-                            progress.degenerate_streak.saturating_add(1)
-                        } else {
-                            0
-                        };
-                    }
-                    PivotOutcome::Refactored => {
-                        if basis.recompute_duals(state, scaling)? != maintenance::Residual::Within
-                            || !basis.feasible(state, allowance)?
-                        {
-                            return Ok(Outcome::Trouble);
-                        }
-                        progress.degenerate_streak = 0;
-                    }
-                    PivotOutcome::Cancelled => return Ok(Outcome::Cancelled),
-                    PivotOutcome::Trouble => return Ok(Outcome::Trouble),
+                if let Some(done) = handle_pivot_outcome(
+                    basis,
+                    state,
+                    scaling,
+                    progress,
+                    (allowance, primal_tol, leaving.step),
+                    outcome,
+                )? {
+                    return Ok(done);
                 }
             }
         }
@@ -186,6 +177,44 @@ enum PivotOutcome {
     Refactored,
     Cancelled,
     Trouble,
+}
+
+fn handle_pivot_outcome(
+    basis: &mut dual_basis::DualBasis<'_>,
+    state: &mut state::State,
+    scaling: &scale::Scaling,
+    progress: &mut Progress,
+    (allowance, primal_tol, leaving_step): (domain::Allowance, f64, f64),
+    outcome: PivotOutcome,
+) -> Result<Option<Outcome>, session::InvariantError> {
+    match outcome {
+        PivotOutcome::Applied => {
+            progress.degenerate_streak = if leaving_step <= primal_tol {
+                progress.degenerate_streak.saturating_add(1)
+            } else {
+                0
+            };
+            Ok(None)
+        }
+        PivotOutcome::Refactored => {
+            if basis.recompute_duals(state, scaling)? != maintenance::Residual::Within
+                || !basis.feasible(state, allowance)?
+            {
+                *progress = Progress::default();
+                return Ok(Some(Outcome::Trouble));
+            }
+            progress.degenerate_streak = 0;
+            Ok(None)
+        }
+        PivotOutcome::Cancelled => {
+            *progress = Progress::default();
+            Ok(Some(Outcome::Cancelled))
+        }
+        PivotOutcome::Trouble => {
+            *progress = Progress::default();
+            Ok(Some(Outcome::Trouble))
+        }
+    }
 }
 
 fn finish_verified(
@@ -258,16 +287,16 @@ fn apply_pivot(
         return Ok(PivotOutcome::Refactored);
     }
 
+    let theta = entering.reduced / leaving.alpha;
+    if !theta.is_finite() {
+        return Ok(PivotOutcome::Trouble);
+    }
     state.placement().pivot(
         leaving.position,
         entering.var,
         basis.workspace().column(),
         leaving.side,
     )?;
-    let theta = entering.reduced / leaving.alpha;
-    if !theta.is_finite() {
-        return Ok(PivotOutcome::Trouble);
-    }
     let dual_tol = basis.tolerances().numerical.feasibility.dual;
     {
         let workspace = basis.workspace();
@@ -279,10 +308,9 @@ fn apply_pivot(
         )?;
     }
 
-    let refactor_reason =
-        basis
-            .pivoting()
-            .primal_exchange(leaving.position, leaving.var, entering.var)?;
+    let refactor_reason = basis
+        .pivoting()
+        .primal_exchange(leaving.position, entering.var)?;
     counters.pivoted();
     step.budget.charge(crate::basis::work::Work::PIVOT);
 
@@ -417,6 +445,7 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::clock;
+    use milp_core::index::Key as _;
 
     use crate::basis;
     use crate::dual::basis as dual_basis;
@@ -425,7 +454,6 @@ mod tests {
     use crate::dual::pricing;
     use crate::dual::ratio;
     use crate::dual::{acceptance, perturbation};
-    use crate::index::Key as _;
     use crate::model::{builder, fixture, row};
     use crate::policy;
     use crate::{counter, scale, slot, solve, state};
@@ -791,5 +819,187 @@ mod tests {
                 .unwrap()
                 .to_bits())
         );
+    }
+
+    #[test]
+    fn apply_pivot_leaves_partition_unchanged_on_non_finite_theta() {
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+        let r0 = build
+            .row(fixture::terms([(x0, 1)]), row::Range::AtMost(5))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x0, -1)])).unwrap();
+        let model = Arc::new(build.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let test_policy = policy::SimplexPolicy {
+            pricing: policy::PricingPolicy {
+                devex: policy::Devex::Off,
+                chuzr: policy::Chuzr::Gauged,
+                ..policy::PricingPolicy::default()
+            },
+            ..policy::SimplexPolicy::default()
+        };
+        let mut shared = basis::Basis::new(&scaling, test_policy);
+        let mut pricing = pricing::Pricing::new(
+            (scaling.rows(), scaling.structurals()),
+            (test_policy.pricing.devex, test_policy.pricing.chuzr),
+        );
+        let mut counters = counter::Counters::default();
+        let mut step = iteration::StepState {
+            ratio: ratio::Ratio::default(),
+            perturbation: perturbation::Perturbation::new(
+                test_policy.perturbation.mode,
+                test_policy.perturbation.raise,
+            ),
+            budget: crate::basis::work::Budget::new(
+                solve::Pivots::new(100),
+                crate::basis::work::Work::NONE,
+            ),
+            progress: iteration::Progress::new(),
+        };
+        let mut db = dual_basis::DualBasis::new(&mut shared, &mut pricing);
+        assert!(
+            db.refactor(&mut st, &scaling, &mut counters, None, None)
+                .unwrap()
+                .is_some()
+        );
+        db.primal(&mut st, &scaling).unwrap();
+        db.recompute_duals(&mut st, &scaling).unwrap();
+
+        let entering_var = slot::Var::from(x0);
+        let pos0 = slot::Position::from_slot(0);
+        let leaving_var = scaling.logical_of(r0.into()).unwrap();
+        db.pivoting().ftran_column(&scaling, entering_var).unwrap();
+        let alpha = db
+            .workspace()
+            .column()
+            .entries()
+            .find(|&(pos, _)| pos == pos0)
+            .map(|(_, a)| a)
+            .unwrap();
+        let partition_before = st.partition().clone();
+        let entering = cleanup::Entering {
+            var: entering_var,
+            side: state::partition::Status::Lower,
+            reduced: f64::INFINITY,
+            direction: 1.0,
+        };
+        let leaving = cleanup::Leaving {
+            position: pos0,
+            var: leaving_var,
+            side: state::partition::Status::Upper,
+            alpha,
+            step: 5.0,
+        };
+
+        let outcome = cleanup::apply_pivot(
+            &mut db,
+            &mut step,
+            (&mut st, &scaling, &mut counters),
+            entering,
+            leaving,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, cleanup::PivotOutcome::Trouble);
+        assert_eq!(st.partition(), &partition_before);
+    }
+
+    #[test]
+    fn cleanup_resets_progress_on_cancelled_and_trouble() {
+        let mut build = builder::Builder::new();
+        let x0 = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x0, 1)]), row::Range::AtMost(5))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x0, -2)])).unwrap();
+        let model = Arc::new(build.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let test_policy = policy::SimplexPolicy::default();
+        let mut shared = basis::Basis::new(&scaling, test_policy);
+        let mut pricing = pricing::Pricing::new(
+            (scaling.rows(), scaling.structurals()),
+            (test_policy.pricing.devex, test_policy.pricing.chuzr),
+        );
+        let mut counters = counter::Counters::default();
+        let mut db = dual_basis::DualBasis::new(&mut shared, &mut pricing);
+        assert!(
+            db.refactor(&mut st, &scaling, &mut counters, None, None)
+                .unwrap()
+                .is_some()
+        );
+        db.primal(&mut st, &scaling).unwrap();
+        let primal_tol = policy::Feasibility::default().primal;
+        let allowance = state::domain::Allowance::Loose(primal_tol);
+
+        let active = || cleanup::Progress {
+            active: true,
+            remaining: 10,
+            degenerate_streak: 3,
+        };
+
+        // Clean Refactored keeps progress active and clears the degenerate streak.
+        let mut progress = active();
+        let done = cleanup::handle_pivot_outcome(
+            &mut db,
+            &mut st,
+            &scaling,
+            &mut progress,
+            (allowance, primal_tol, 0.0),
+            cleanup::PivotOutcome::Refactored,
+        )
+        .unwrap();
+        assert_eq!(done, None);
+        assert!(progress.is_active());
+        assert_eq!(progress.remaining, 10);
+        assert_eq!(progress.degenerate_streak, 0);
+
+        // Cancelled resets active progress.
+        let mut progress = active();
+        let done = cleanup::handle_pivot_outcome(
+            &mut db,
+            &mut st,
+            &scaling,
+            &mut progress,
+            (allowance, primal_tol, 0.0),
+            cleanup::PivotOutcome::Cancelled,
+        )
+        .unwrap();
+        assert_eq!(done, Some(cleanup::Outcome::Cancelled));
+        assert_eq!(progress, cleanup::Progress::default());
+
+        // Trouble resets active progress.
+        let mut progress = active();
+        let done = cleanup::handle_pivot_outcome(
+            &mut db,
+            &mut st,
+            &scaling,
+            &mut progress,
+            (allowance, primal_tol, 0.0),
+            cleanup::PivotOutcome::Trouble,
+        )
+        .unwrap();
+        assert_eq!(done, Some(cleanup::Outcome::Trouble));
+        assert_eq!(progress, cleanup::Progress::default());
+
+        // Refactored with violated primal feasibility resets active progress and returns Trouble.
+        st.placement()
+            .rest(x0.into(), state::partition::Status::Upper)
+            .unwrap();
+        db.primal(&mut st, &scaling).unwrap();
+        let mut progress = active();
+        let done = cleanup::handle_pivot_outcome(
+            &mut db,
+            &mut st,
+            &scaling,
+            &mut progress,
+            (allowance, primal_tol, 0.0),
+            cleanup::PivotOutcome::Refactored,
+        )
+        .unwrap();
+        assert_eq!(done, Some(cleanup::Outcome::Trouble));
+        assert_eq!(progress, cleanup::Progress::default());
     }
 }

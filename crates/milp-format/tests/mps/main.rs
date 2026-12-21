@@ -242,7 +242,7 @@ ENDATA
             (decimal(0), None),
             (decimal(0), decimal(1)),
             (None, decimal(-2)),
-            (None, decimal(-5)),
+            (decimal(0), decimal(-5)),
             (decimal(0), None),
         ]
     );

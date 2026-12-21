@@ -293,8 +293,7 @@ pub(crate) fn run_root_stage(
                     let (primary_lp, root_trail, resumed_cut_state) = match cut_session {
                         Some(sess) => (sess.primary_lp, sess.root_trail, sess.cut_loop_state),
                         None => {
-                            let mut t =
-                                trail::BranchTrail::from_model(km, ctx.objective.base_validity);
+                            let mut t = trail::BranchTrail::from_model(km);
                             budgets::apply_before_lp_fixings_to_trail(&mut t, &before_lp_fixings);
                             let mut lp = session::LpSession::from_lowered(
                                 Arc::clone(&lowered),

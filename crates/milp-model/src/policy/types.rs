@@ -131,6 +131,27 @@ pub enum CutStrategy {
     Aggressive,
 }
 
+impl CutStrategy {
+    /// Selects a value matching this strategy tier without exposing a wildcard fallback.
+    #[must_use]
+    pub const fn select<T: Copy>(self, conservative: T, balanced: T, aggressive: T) -> T {
+        match self {
+            Self::Conservative => conservative,
+            Self::Balanced => balanced,
+            Self::Aggressive => aggressive,
+        }
+    }
+
+    /// Escalates this strategy one tier toward [`Self::Aggressive`].
+    #[must_use]
+    pub const fn escalated(self) -> Self {
+        match self {
+            Self::Conservative => Self::Balanced,
+            Self::Balanced | Self::Aggressive => Self::Aggressive,
+        }
+    }
+}
+
 /// Tail-off stopping rule controlling when root cutting-plane rounds conclude.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,6 +163,17 @@ pub enum CutTailOffMode {
     /// stagnation without rectangular row cutoffs.
     #[default]
     ScaleAwareRelative,
+}
+
+impl CutTailOffMode {
+    /// Returns `true` when tail-off thresholds scale with model ROI and work ratio.
+    #[must_use]
+    pub const fn is_scale_aware(self) -> bool {
+        match self {
+            Self::FixedRelative => false,
+            Self::ScaleAwareRelative => true,
+        }
+    }
 }
 
 /// Matrix scaling mode configured on the underlying dual simplex engine.

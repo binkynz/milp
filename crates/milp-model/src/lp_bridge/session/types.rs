@@ -71,11 +71,22 @@ pub enum SessionError {
         slot: usize,
     },
     /// Objective activation failed.
-    #[error("invalid objective level slot {slot:?}")]
+    #[error("{}", InvalidObjectiveDisplay(*slot))]
     InvalidObjective {
         /// Requested level index, or `None` when the active objective id is missing from the lowered map.
         slot: Option<usize>,
     },
+}
+
+struct InvalidObjectiveDisplay(Option<usize>);
+
+impl std::fmt::Display for InvalidObjectiveDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(idx) => write!(f, "invalid objective level slot {idx}"),
+            None => f.write_str("active objective is missing from the lowered model"),
+        }
+    }
 }
 
 /// Metadata snapshot of one active dynamic cut row held by [`super::LpSession`].
@@ -232,4 +243,21 @@ pub struct PresolveWarmOutcome {
     pub presolve_sub_ticks: u64,
     /// Terminal or budget-paused status of the reduced presolved LP solve.
     pub status: PresolveWarmStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn invalid_objective_display_avoids_debug_option_syntax() {
+        let missing = super::SessionError::InvalidObjective { slot: None }.to_string();
+        assert_eq!(
+            missing,
+            "active objective is missing from the lowered model"
+        );
+        assert!(!missing.contains("None"));
+
+        let indexed = super::SessionError::InvalidObjective { slot: Some(3) }.to_string();
+        assert_eq!(indexed, "invalid objective level slot 3");
+        assert!(!indexed.contains("Some("));
+    }
 }

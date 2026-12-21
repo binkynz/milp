@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use milp_core::index::Key as _;
+
 use crate::dual::devex_account as account;
 use crate::dual::pricing;
-use crate::index::Key as _;
 use crate::model::{
     builder, column, objective, row, term, {fixture, generator},
 };
@@ -86,11 +87,11 @@ fn a_bound_left_to_asking_is_the_one_each_chunk_reports() {
                 bound,
             }) => bound,
             solve::Outcome::Optimal(view) => {
-                let objective = view.objective();
+                let objective = view.objective().unwrap();
                 for engine in [&mut asked, &mut unasked] {
                     match engine.solve(chunk(solve::Bound::Asked)).unwrap() {
                         solve::Outcome::Optimal(view) => {
-                            assert_eq!(view.objective().to_bits(), objective.to_bits());
+                            assert_eq!(view.objective().unwrap().to_bits(), objective.to_bits());
                         }
                         other => panic!("{other:?}"),
                     }
@@ -350,7 +351,7 @@ fn solved(name: &str, settings: policy::SimplexPolicy) -> session::Session {
 
 fn objective(engine: &mut session::Session) -> f64 {
     match engine.solve(super::request(None)).unwrap() {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     }
 }
@@ -358,7 +359,7 @@ fn objective(engine: &mut session::Session) -> f64 {
 // The optimum's objective, or a certificate the engine proves again.
 fn ending(engine: &mut session::Session) -> Option<f64> {
     match engine.solve(super::request(None)).unwrap() {
-        solve::Outcome::Optimal(view) => Some(view.objective()),
+        solve::Outcome::Optimal(view) => Some(view.objective().unwrap()),
         solve::Outcome::Infeasible(farkas) => {
             assert_eq!(engine.verify(&farkas), Ok(true));
             None

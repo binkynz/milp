@@ -231,7 +231,9 @@ pub(super) fn compute_cover_margins_cached(
         };
         let (eff_lo, eff_hi, _, _) =
             effective_col_box(b, o, super::sorted_bounds_get(ctx.overrides, col));
-        let global_extreme = margins::term_bound(a, (eff_lo, eff_hi), goal);
+        let Some(global_extreme) = margins::term_bound(a, (eff_lo, eff_hi), goal) else {
+            return (None, ops);
+        };
 
         let Some(effects) = col_effects_get(ctx.col_effects, col) else {
             continue;
@@ -250,8 +252,12 @@ pub(super) fn compute_cover_margins_cached(
                 .on_bounds
                 .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
                 .unwrap_or((eff_lo, eff_hi));
-            let off_val = margins::term_bound(a, off_b, goal);
-            let on_val = margins::term_bound(a, on_b, goal);
+            let (Some(off_val), Some(on_val)) = (
+                margins::term_bound(a, off_b, goal),
+                margins::term_bound(a, on_b, goal),
+            ) else {
+                return (None, ops);
+            };
             if margins::strictly_tighter(off_val, global_extreme, goal) {
                 tight_off_list.push((pos, off_val, on_val));
             }
@@ -262,12 +268,18 @@ pub(super) fn compute_cover_margins_cached(
         }
         if tight_off_list.len() == 1 {
             let (pos, off_val, on_val) = tight_off_list.first().copied().unwrap_or((0, 0, 0));
-            base_bound = base_bound
-                .saturating_sub(global_extreme)
-                .saturating_add(off_val);
-            let gain = margins::beneficial_delta(off_val, on_val, goal);
+            let Some(next_base) = shift_bound(base_bound, global_extreme, off_val) else {
+                return (None, ops);
+            };
+            base_bound = next_base;
+            let Some(gain) = margins::beneficial_delta(off_val, on_val, goal) else {
+                return (None, ops);
+            };
             if let Some(sd) = switch_deltas.get_mut(pos) {
-                *sd = (*sd).saturating_add(gain);
+                let Some(next_sd) = (*sd).checked_add(gain) else {
+                    return (None, ops);
+                };
+                *sd = next_sd;
             }
         } else if tight_off_list.len() > ctx.budget_k {
             let mut offs: Vec<i128> = tight_off_list.iter().map(|&(_, off_v, _)| off_v).collect();
@@ -277,21 +289,26 @@ pub(super) fn compute_cover_margins_cached(
             }
             let safe_idx = offs.len().saturating_sub(1).saturating_sub(ctx.budget_k);
             let kth_safe = offs.get(safe_idx).copied().unwrap_or(global_extreme);
-            base_bound = base_bound
-                .saturating_sub(global_extreme)
-                .saturating_add(kth_safe);
+            let Some(next_base) = shift_bound(base_bound, global_extreme, kth_safe) else {
+                return (None, ops);
+            };
+            base_bound = next_base;
         }
     }
 
     (
-        Some(margins::summarize_cover_margins(
-            base_bound,
-            switch_deltas,
-            ctx.budget_k,
-            goal,
-        )),
+        margins::summarize_cover_margins(base_bound, switch_deltas, ctx.budget_k, goal),
         ops,
     )
+}
+
+fn shift_bound(base: i128, old_term: i128, new_term: i128) -> Option<i128> {
+    if let Some(delta) = new_term.checked_sub(old_term)
+        && let Some(shifted) = base.checked_add(delta)
+    {
+        return Some(shifted);
+    }
+    base.checked_sub(old_term)?.checked_add(new_term)
 }
 
 fn merge_override(map: &mut BTreeMap<u32, (i64, i64)>, col: u32, lo: i64, hi: i64) -> bool {
@@ -347,8 +364,21 @@ pub(super) fn merge_override_and_touch(
                     .and_then(|pos| row.terms.get(pos))
                     .map(|&(_, a)| a)
                 {
-                    disjunctive_eval::apply_coeff_delta(&mut cached.span, coeff, old_box, new_box);
-                    cached.dirty = true;
+                    match disjunctive_eval::apply_coeff_delta(
+                        &mut cached.span,
+                        coeff,
+                        old_box,
+                        new_box,
+                    ) {
+                        disjunctive_eval::DeltaOutcome::Unchanged => {}
+                        disjunctive_eval::DeltaOutcome::Updated => {
+                            cached.dirty = true;
+                        }
+                        disjunctive_eval::DeltaOutcome::Overflow => {
+                            row_cache.remove(&r_idx);
+                            pending_rows.push(r_idx);
+                        }
+                    }
                 }
             } else {
                 pending_rows.push(r_idx);
@@ -385,4 +415,72 @@ pub(super) fn collect_candidate_rows(
     candidate_rows.sort_unstable();
     candidate_rows.dedup();
     candidate_rows
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use super::super::margins;
+    use crate::working;
+
+    #[test]
+    fn cached_cover_margin_avoids_intermediate_overflow_and_saturation() {
+        let e37 = 10_000_000_000_000_000_000_000_000_000_000_000_000_i128;
+        assert_eq!(
+            super::shift_bound(16 * e37, -5 * e37, -6 * e37),
+            Some(15 * e37)
+        );
+        assert_eq!(
+            super::shift_bound(16 * e37, 15 * e37, -15 * e37),
+            Some(-14 * e37)
+        );
+        assert_eq!(super::shift_bound(i128::MAX, 0, 1), None);
+
+        // Build a minimal working state where a single switch tightens a term from -5e37 to -6e37
+        // while cached.span.most = 1.6e38 (so 1.6e38 - (-5e37) would overflow i128).
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(-6, -5).expect("x");
+        b.add_linear_domain(vec![(x, 1)], domain::Range::AtMost(-5), tag)
+            .expect("r");
+        b.objective(vec![(x, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+
+        let coeff = 9_000_000_000_000_000_000_i64;
+        let base = i128::MAX - 10;
+        let cached = super::CachedCoverRow {
+            span: crate::math::Span {
+                least: base,
+                most: base,
+                open_least: 0,
+                open_most: 0,
+            },
+            affected_terms: vec![(0, coeff)],
+            dirty: false,
+        };
+        let eff = super::ColSwitchEffect {
+            switch_slot: 0,
+            off_bounds: Some((-6, -6)),
+            on_bounds: Some((-5, -5)),
+        };
+        let col_effects = vec![(0_u32, vec![eff])];
+        let surviving_pos = vec![Some(0)];
+        let ctx = super::CachedMarginCtx {
+            col_effects: &col_effects,
+            surviving_pos: &surviving_pos,
+            surviving_len: 1,
+            budget_k: 1,
+            overrides: &[],
+        };
+        let goal = margins::SideGoal::AtLeast(base - 20 * i128::from(coeff));
+        let (summary, _) = super::compute_cover_margins_cached(&ws, &cached, &ctx, goal);
+        let summary = summary.expect("exact delta update must not overflow");
+        let expected_base = base - i128::from(coeff);
+        assert_eq!(summary.base_bound, expected_base);
+        assert_eq!(summary.overall_reachable, base);
+        assert!(!margins::is_violated(summary.overall_reachable, goal));
+    }
 }

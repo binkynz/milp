@@ -7,9 +7,10 @@
 //! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
 //! - John R. Gilbert, Tim Peierls (1988). Sparse partial pivoting in time proportional to arithmetic operations. SIAM Journal on Scientific and Statistical Computing 9(5):862-874.
 
+use milp_core::index::{self, Key as _};
+
 use crate::factor::route as reach;
 use crate::factor::{eta, route};
-use crate::index::{self, Key as _};
 use crate::sparse::scattered;
 use crate::{session, slot};
 
@@ -156,7 +157,7 @@ impl Lower {
         let missing = session::InvariantError {
             at: "lower::ftran_walked",
         };
-        queue.open(count, reach::Direction::Forward);
+        queue.open(count);
         let mut touched = x.count() as u64;
         if queue.is_flat() {
             for &row in x.keys_slice() {
@@ -308,7 +309,7 @@ impl Lower {
             at: "lower::btran_walked",
         };
 
-        queue.open(self.etas.count(), reach::Direction::Backward);
+        queue.open(self.etas.count());
         let mut touched = x.count() as u64;
         let mut links: u64 = 0;
         let mut overflow_init = false;
@@ -551,8 +552,9 @@ impl Clone for Links {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index::Key as _;
+
     use crate::factor::{lower as factor_lower, route};
-    use crate::index::Key as _;
     use crate::slot;
     use crate::sparse::scattered;
 

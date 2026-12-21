@@ -180,54 +180,26 @@ pub(super) fn resolve_after_cuts_step(
                                 u64::try_from(rc.entries.len().saturating_add(face_fixings.len()))
                                     .unwrap_or(u64::MAX),
                             );
-                            let mut rc_fixings = Vec::new();
-                            for (col, side, val) in face_fixings {
-                                match muts.root_trail.tighten(
-                                    col,
-                                    side,
-                                    val,
-                                    kernel_trail::TrailReason::ObjectiveCutoff {
-                                        level: active_level,
+                            if apply_root_face_fixings(
+                                active_level,
+                                cutoff_val,
+                                &face_fixings,
+                                muts.root_trail,
+                                muts.lp,
+                                muts.fixings,
+                                &mut state.root_node.payload.deltas,
+                            )? {
+                                state.best_reduced_costs = Some(rc);
+                                return Ok(prepare::StepFlow::Return(
+                                    super::RootCutLoopOutcome::Optimal {
+                                        dual_bound: inc.point.objective.clone(),
+                                        incumbent: inc.clone(),
+                                        reduced_costs: state
+                                            .best_reduced_costs
+                                            .take()
+                                            .map(Box::new),
                                     },
-                                    trail::BoxOrigin::Exact,
-                                    false,
-                                ) {
-                                    Ok(kernel_trail::TightenOutcome::Tightened) => {
-                                        // `Tightened::Empty` leaves the LP interval unmodified;
-                                        // `root_trail` holds the exact fixing and any crossed LP
-                                        // box is caught on the next solve or trail sync.
-                                        let _ = muts.lp.tighten_column(col, side, val)?;
-                                        rc_fixings.push(reduced_costs::GlobalFixing::new(
-                                            col, side, val, cutoff_val,
-                                        ));
-                                        state.root_node.payload.deltas.push(
-                                            trail::PendingBoundDelta::new(
-                                                col,
-                                                side,
-                                                val,
-                                                trail::BoxOrigin::Exact,
-                                            ),
-                                        );
-                                    }
-                                    Ok(kernel_trail::TightenOutcome::Unchanged) => {}
-                                    Ok(kernel_trail::TightenOutcome::Conflict) | Err(_) => {
-                                        state.best_reduced_costs = Some(rc);
-                                        return Ok(prepare::StepFlow::Return(
-                                            super::RootCutLoopOutcome::Optimal {
-                                                dual_bound: inc.point.objective.clone(),
-                                                incumbent: inc.clone(),
-                                                reduced_costs: state
-                                                    .best_reduced_costs
-                                                    .take()
-                                                    .map(Box::new),
-                                            },
-                                        ));
-                                    }
-                                }
-                            }
-                            if !rc_fixings.is_empty() {
-                                // Updated entry count is informational; all face fixings are merged.
-                                let _ = muts.fixings.merge_fixings(&rc_fixings);
+                                ));
                             }
                         }
                     }
@@ -433,4 +405,52 @@ pub(super) fn resolve_after_cuts_step(
             Ok(prepare::StepFlow::Break)
         }
     }
+}
+
+pub(super) fn apply_root_face_fixings(
+    active_level: milp_core::problem::objective::LevelId,
+    cutoff_val: milp_core::space::validity::Validity,
+    face_fixings: &[(milp_core::problem::column::Id, milp_core::domain::Side, i64)],
+    root_trail: &mut trail::BranchTrail,
+    lp: &mut session::LpSession,
+    fixings: &mut reduced_costs::GlobalFixingTable,
+    deltas: &mut Vec<trail::PendingBoundDelta>,
+) -> Result<bool, search::SearchError> {
+    let mut rc_fixings = Vec::new();
+    for &(col, side, val) in face_fixings {
+        match root_trail.tighten(
+            col,
+            side,
+            val,
+            kernel_trail::TrailReason::ObjectiveCutoff {
+                level: active_level,
+            },
+            trail::BoxOrigin::Exact,
+            false,
+        ) {
+            Ok(kernel_trail::TightenOutcome::Tightened) => {
+                // `Tightened::Empty` leaves the LP interval unmodified; `root_trail` holds the
+                // exact fixing and any crossed LP box is caught on the next solve or trail sync.
+                let _ = lp.tighten_column(col, side, val)?;
+                rc_fixings.push(reduced_costs::GlobalFixing::new(col, side, val, cutoff_val));
+                deltas.push(
+                    trail::PendingBoundDelta::new(col, side, val, trail::BoxOrigin::Exact)
+                        .with_depth(0),
+                );
+            }
+            Ok(kernel_trail::TightenOutcome::Unchanged) => {}
+            Ok(kernel_trail::TightenOutcome::Conflict) => return Ok(true),
+            Err(err) => {
+                return Err(search::SearchError::Model {
+                    detail: err.to_string(),
+                });
+            }
+        }
+    }
+    if !rc_fixings.is_empty() {
+        // Updated entry count is informational; all face fixings are merged.
+        let _ = fixings.merge_fixings(&rc_fixings);
+    }
+
+    Ok(false)
 }

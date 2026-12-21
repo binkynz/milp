@@ -9,8 +9,9 @@
 //! - Philip Wolfe (1963). A technique for resolving degeneracy in linear programming. Journal of the Society for Industrial and Applied Mathematics 11(2):205-211.
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
+use milp_core::index::Key as _;
+
 use crate::basis::{self, recovery};
-use crate::index::Key as _;
 use crate::model::{self, column};
 use crate::primal::{phase, ratio};
 use crate::state::{self, partition};
@@ -556,7 +557,8 @@ fn choose_phase1_single_step(
 mod tests {
     use std::sync::Arc;
 
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::model::{builder, fixture, row};
     use crate::primal::{acceptance, phase, pricing, ratio};
     use crate::state::{domain, partition};

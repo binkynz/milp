@@ -49,12 +49,9 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         .unwrap_or(4_096)
         .max(1);
     let base_cut_cap = base_rows.div_ceil(2).max(32).min(policy_pool_cap);
-    let pool_ref = view
-        .tables
-        .pool
-        .table
-        .as_deref()
-        .unwrap_or(&slot.local_pool);
+    let Some(pool_ref) = view.tables.pool.table.as_deref() else {
+        return Ok(());
+    };
     let desired_all = pool_ref.valid_stamped_refs(view.ctx.objective.active_level, None);
     slot.state.runtime.clock.record(
         clock::CounterFamily::Scan,

@@ -10,10 +10,10 @@
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use crate::basis::{self, inverse, unscaled, verification};
 use crate::factor::policy as factor_policy;
-use crate::index::Key as _;
 use crate::primal::{perturbation, phase, pricing};
 use crate::state::{domain, partition};
 use crate::{counter, model, scale, session, solve, state};

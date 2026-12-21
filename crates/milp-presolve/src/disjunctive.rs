@@ -276,13 +276,21 @@ impl SparseBranchEngine {
                     else {
                         continue;
                     };
-                    if let Some(Some(span)) = self.base_row_spans.get_mut(r_idx) {
-                        let _ = disjunctive_eval::apply_coeff_delta(
+                    if let Some(slot_span) = self.base_row_spans.get_mut(r_idx)
+                        && let Some(span) = slot_span.as_mut()
+                        && disjunctive_eval::apply_coeff_delta(
                             span,
                             coeff,
                             old_box.as_tuple(),
                             new_box.as_tuple(),
-                        );
+                        ) == disjunctive_eval::DeltaOutcome::Overflow
+                    {
+                        scan_ops = scan_ops
+                            .saturating_add(u64::try_from(row.terms.len()).unwrap_or(u64::MAX));
+                        *slot_span = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
+                        if let Some(st) = self.refresh.refresh_row_stamp.get_mut(r_idx) {
+                            *st = cur_refresh;
+                        }
                     }
                 }
             }
@@ -300,6 +308,9 @@ impl SparseBranchEngine {
     }
 
     fn ensure_row_span(&mut self, r_idx: usize) -> Option<math::Span> {
+        if self.rows.is_overflowed(r_idx) {
+            return None;
+        }
         if let Some(span) = self.rows.get_stamped(r_idx) {
             return Some(span);
         }
@@ -610,5 +621,116 @@ mod tests {
         eng_full.refresh_base(&ws, &mut clk);
 
         assert_eq!(eng_inc.base_row_spans, eng_full.base_row_spans);
+    }
+
+    #[test]
+    fn refresh_incremental_stamps_row_on_overflow_to_prevent_double_apply() {
+        const COEFF: i64 = 9_000_000_000_000_000_000;
+        const B: i64 = domain::BOUND_LIMIT;
+        const N_FIXED: usize = 2_098;
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        // Column order ensures term order (x0, x2, z_0..z_2097, x1).
+        let x0 = b
+            .sided(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Finite(0),
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("x0"),
+            )
+            .expect("add x0");
+        let x2 = b
+            .sided(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Finite(-B),
+                    problem::column::Integrality::Continuous,
+                )
+                .expect("x2"),
+            )
+            .expect("add x2");
+        let mut terms = Vec::with_capacity(N_FIXED + 3);
+        terms.push((x0, 1_i64));
+        terms.push((x2, 1_i64));
+        for _ in 0..N_FIXED {
+            let z = b.add_continuous(B, B).expect("z");
+            terms.push((z, 1_i64));
+        }
+        let x1 = b.add_continuous(0, B).expect("x1");
+        terms.push((x1, 1_i64));
+        b.add_linear(
+            terms,
+            problem::scalar::LinearRange::le(i64::MAX),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("r0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Simulate aggregated row coefficients within i64 whose sum nears i128::MAX.
+        if let Some(row) = ws.form.rows.get_mut(0) {
+            for (slot, coeff) in &mut row.terms {
+                if *slot != 0 {
+                    *coeff = COEFF;
+                }
+            }
+        }
+        let mut eng_inc = super::SparseBranchEngine::new(&ws, &mut clk);
+        let mut eng_full = super::SparseBranchEngine::new(&ws, &mut clk);
+
+        let init_span = eng_inc
+            .base_row_spans
+            .first()
+            .copied()
+            .flatten()
+            .expect("initial span");
+        assert_eq!(init_span.open_least, 2);
+
+        let x1_slot = u32::try_from(x1.slot()).expect("x1_slot");
+        let x2_slot = u32::try_from(x2.slot()).expect("x2_slot");
+        assert_eq!(
+            ws.tighten_bound(
+                x1_slot,
+                domain::Side::Lower,
+                B,
+                record::Fixing::Probed,
+                None
+            ),
+            working::BoundUpdate::Updated
+        );
+        assert_eq!(
+            ws.tighten_bound(
+                x2_slot,
+                domain::Side::Lower,
+                -B,
+                record::Fixing::Probed,
+                None
+            ),
+            working::BoundUpdate::Updated
+        );
+
+        // x1 overflows i128::MAX and falls back to Span::over using post-batch bounds;
+        // x2 must NOT re-apply its delta onto that recomputed span.
+        eng_inc.refresh_incremental(&ws, &[x1_slot, x2_slot], &[], &mut clk);
+        eng_full.refresh_base(&ws, &mut clk);
+
+        assert_eq!(eng_inc.base_row_spans, eng_full.base_row_spans);
+        let post_span = eng_inc
+            .base_row_spans
+            .first()
+            .copied()
+            .flatten()
+            .expect("post span");
+        assert_eq!(post_span.open_least, 1);
     }
 }

@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 
 use super::*;
-use crate::index::Key as _;
 use crate::model::{builder, column, fixture, row, term};
 use crate::session::snapshot;
 use crate::state;
@@ -298,8 +298,14 @@ fn outer_pricing_round_trip_admits_improving_and_confirms_zero() {
     );
 
     // Phase I with zero dual vector tightens tolerance and finishes with ConfirmedZero.
-    let mut phase1 =
-        outer_pricing::OuterPriceCursor::new(outer_pricing::OuterPriceMode::PhaseI, 0, 3, 1);
+    let mut phase1 = outer_pricing::OuterPriceCursor::new(
+        outer_pricing::OuterPriceMode::PhaseI {
+            farkas_pos: slot::Position::from_slot(0),
+        },
+        0,
+        3,
+        1,
+    );
     assert_eq!(
         phase1.step(&scaling, &st, &ws, 1e-7, |_| false).unwrap(),
         outer_pricing::OuterPriceOutcome::ConfirmedZero

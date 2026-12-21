@@ -12,8 +12,8 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_core::{clock, domain, invariant, problem};
+use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
 
 use crate as heur;
@@ -552,8 +552,7 @@ pub(crate) fn run_dep_graph_in_suite(
 
             let mut progressed = false;
             for &try_val in &[first_val, second_val] {
-                let mark = cur_trail.mark();
-                let prop_mark = prop.mark();
+                let mut scope = trail_scope::PropagationScope::new(&mut cur_trail, &mut prop);
                 let side = if try_val >= hi {
                     domain::Side::Lower
                 } else {
@@ -564,27 +563,32 @@ pub(crate) fn run_dep_graph_in_suite(
                     side,
                     value: try_val,
                 };
-                if cur_trail.push_decision(lit) != Ok(trail::TightenOutcome::Conflict) {
-                    match prop.propagate(&mut cur_trail, st, level_id, None, clock) {
-                        propagation::PropagateOutcome::Consistent { .. } => {
-                            progressed = true;
-                            break;
-                        }
-                        propagation::PropagateOutcome::Conflict { .. } => {
-                            cur_trail.rollback_to(mark);
-                            prop.rollback_to(prop_mark);
-                            prop.record_pending_work(clock);
-                        }
-                        propagation::PropagateOutcome::BudgetExpired { .. } => {
-                            cur_trail.rollback_to(mark);
-                            prop.rollback_to(prop_mark);
-                            prop.record_pending_work(clock);
-                            failed = true;
-                            break;
+                match scope.trail_mut().push_decision(lit) {
+                    Ok(trail::TightenOutcome::Tightened | trail::TightenOutcome::Unchanged) => {
+                        let (tr_ref, prop_ref) = scope.parts();
+                        match prop_ref.propagate(tr_ref, st, level_id, None, clock) {
+                            propagation::PropagateOutcome::Consistent { .. } => {
+                                scope.commit();
+                                progressed = true;
+                                break;
+                            }
+                            propagation::PropagateOutcome::Conflict { .. } => {
+                                scope.rollback_and_record(clock);
+                            }
+                            propagation::PropagateOutcome::BudgetExpired { .. } => {
+                                scope.rollback_and_record(clock);
+                                failed = true;
+                                break;
+                            }
                         }
                     }
-                } else {
-                    cur_trail.rollback_to(mark);
+                    Ok(trail::TightenOutcome::Conflict) => {
+                        scope.rollback();
+                    }
+                    Err(_) => {
+                        scope.rollback();
+                        return Err(invariant::Error::new(&"dep_graph::push_decision").into());
+                    }
                 }
             }
 

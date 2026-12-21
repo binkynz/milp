@@ -1,7 +1,9 @@
 //! Internal state sub-structs grouped by borrow cadence for [`super::EdgeWeights`].
 
+use milp_core::index;
+
 use crate::sparse::bitmap;
-use crate::{crossover, index, slot};
+use crate::{crossover, slot};
 
 /// Whether edge weights are synchronized with the current basis factorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

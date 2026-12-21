@@ -2,11 +2,13 @@
 //! unreachable rows, and separated cutting planes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::marker::PhantomData;
 
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::clock;
 use milp_core::problem::{self, constraint};
+use milp_core::space::validity;
 use milp_exact::linear;
 use milp_exact::number;
 use milp_model::kernel::{cut, cut_proof};
@@ -298,6 +300,36 @@ pub fn try_derive_dual_bound_from_basis_bounded_with<
     }
 }
 
+struct GlobalAxiomBounds<'a, S>(&'a basis::ProblemBasis, PhantomData<fn() -> S>);
+
+impl<S: basis::ProofSink> basis::BoundTable<S::Ref> for GlobalAxiomBounds<'_, S> {
+    fn col_count(&self) -> usize {
+        self.0
+            .axioms
+            .col_lower
+            .len()
+            .min(self.0.axioms.col_upper.len())
+    }
+
+    fn lower_bound(&self, col_slot: usize) -> Option<(S::Ref, &num_rational::BigRational)> {
+        self.0
+            .axioms
+            .col_lower
+            .get(col_slot)
+            .and_then(|o| o.as_ref())
+            .map(|b| (S::global_ref(b.step), &b.value))
+    }
+
+    fn upper_bound(&self, col_slot: usize) -> Option<(S::Ref, &num_rational::BigRational)> {
+        self.0
+            .axioms
+            .col_upper
+            .get(col_slot)
+            .and_then(|o| o.as_ref())
+            .map(|b| (S::global_ref(b.step), &b.value))
+    }
+}
+
 /// Derives an exact VIPR cutting-plane step inside `sink` from a separated [`cut::Cut`]'s
 /// [`cut_proof::ViprDerivationKind`] metadata.
 pub fn derive_cut_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
@@ -307,6 +339,7 @@ pub fn derive_cut_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     sink: &mut S,
 ) -> Result<S::Ref, cert::ViprError> {
     let meta = cut_obj.vipr_metadata();
+    let is_global = cut_obj.proof().validity.region() == validity::Region::Global;
 
     match &meta.kind {
         cut_proof::ViprDerivationKind::LinearOrRounded {
@@ -319,25 +352,41 @@ pub fn derive_cut_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
                 cut_proof::RowPremise::Problem { constraint, .. } => Some(constraint),
                 cut_proof::RowPremise::Cut { .. } => None,
             });
-            derive_cut::derive_linear_or_rounded_cut(
-                basis,
-                active,
-                &derive_cut::LinearCutSpec {
-                    origin_id,
-                    cut_terms: &meta.terms,
-                    cut_upper: meta.upper,
-                    rounded: *rounded,
-                    divisor: *divisor,
-                    rows,
-                },
-                sink,
-            )
+            let spec = derive_cut::LinearCutSpec {
+                origin_id,
+                cut_terms: &meta.terms,
+                cut_upper: meta.upper,
+                rounded: *rounded,
+                divisor: *divisor,
+                rows,
+            };
+            if is_global {
+                let global = GlobalAxiomBounds::<S>(basis, PhantomData);
+                derive_cut::derive_linear_or_rounded_cut(basis, &global, &spec, sink)
+            } else {
+                derive_cut::derive_linear_or_rounded_cut(basis, active, &spec, sink)
+            }
         }
         cut_proof::ViprDerivationKind::DisjunctiveUnsplit {
             disjunction,
             floor,
             arms,
-        } => derive_cut::derive_split_cut(basis, active, None, disjunction, *floor, arms, sink),
+        } => {
+            let spec = derive_cut::SplitCutSpec {
+                origin_id: None,
+                cut_terms: Some(&meta.terms),
+                cut_upper: Some(meta.upper),
+                disjunction,
+                floor: *floor,
+                arms,
+            };
+            if is_global {
+                let global = GlobalAxiomBounds::<S>(basis, PhantomData);
+                derive_cut::derive_split_cut(basis, &global, &spec, sink)
+            } else {
+                derive_cut::derive_split_cut(basis, active, &spec, sink)
+            }
+        }
         cut_proof::ViprDerivationKind::Relaxed | cut_proof::ViprDerivationKind::Uncertified => {
             Err(cert::ViprError::UnsupportedCutProof(None))
         }

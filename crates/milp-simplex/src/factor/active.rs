@@ -7,8 +7,10 @@
 //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
+use milp_core::index;
+
 use crate::factor::{eta, submatrix, upper};
-use crate::{index, slot};
+use crate::slot;
 use crate::{policy, session};
 
 const NONE: u32 = u32::MAX;

@@ -109,7 +109,7 @@ fn run_integral_node_with(
         }
     );
     let accepted = match disp {
-        eval::IntegralNodeDisposition::Accepted { incumbent, .. } => Some(incumbent),
+        eval::IntegralNodeDisposition::Accepted { incumbent, .. } => Some(*incumbent),
         _ => None,
     };
 
@@ -343,7 +343,7 @@ fn integral_node_early_cutoff_and_pure_int_fastpath() {
         )
         .unwrap();
         let inc = match disp_acc {
-            eval::IntegralNodeDisposition::Accepted { incumbent, .. } => incumbent,
+            eval::IntegralNodeDisposition::Accepted { incumbent, .. } => *incumbent,
             other => panic!("n={n}: expected Accepted pure incumbent, got {other:?}"),
         };
         assert!(inc.exact_proven);
@@ -972,4 +972,540 @@ fn fallback_branch_rejected_integral_picks_largest_tiny_fractionality() {
     .expect("fallback branch children");
     assert_eq!(children.len(), 2);
     assert_eq!(step.selected_col, x2);
+}
+
+#[test]
+fn confirm_leaf_closure_requires_strict_bound_when_ties_or_later_levels_remain_open() {
+    use milp_core::clock;
+    use milp_core::problem::column;
+    use milp_model::lp_bridge::session;
+    use milp_model::policy;
+
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+    // 1. Accepted path with non-empty `prob.tie()` and `node_lower == inc`: must stay Unproved;
+    //    when `node_lower > inc` (strict), confirms `LeafClosureProof::Proven`.
+    let mut mb_tie = builder::Builder::new();
+    let tx = mb_tie
+        .add_column(column::Column::bounded(1, 1, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let ty = mb_tie
+        .add_column(column::Column::bounded(0, 2, column::Integrality::Integer).unwrap())
+        .unwrap();
+    mb_tie
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(tx, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    mb_tie
+        .tie(milp_core::problem::metadata::TieEntry::new(
+            milp_core::problem::metadata::TieCoordinate::new(0),
+            ty,
+            1,
+        ))
+        .unwrap();
+    let tie_prob = Arc::new(mb_tie.build().unwrap());
+    let tie_bundle = state::ProblemBundle::unreduced(Arc::clone(&tie_prob)).unwrap();
+    let tie_ctx = state::LevelContext::new(tie_bundle, 0, None);
+    let mut tie_lp =
+        session::LpSession::from_kernel_model(&tie_ctx.problems.kernel_model, lp_pol).unwrap();
+    let tie_node = store::StoredNode::root(space_node::NodeId::new(0, 30), 0);
+    let tie_trail = crate::branch::test_helpers::trail_from_problem(&tie_prob).unwrap();
+    let mut alloc = store::NodeAllocator::new(0, 2);
+    let lb_1 = number::Rational::from(1_i128);
+    let lb_2 = number::Rational::from(2_i128);
+    let disp_tie = eval::evaluate_integral_node(
+        eval::IntegralNodeRequest {
+            ctx: &tie_ctx,
+            node: &tie_node,
+            lp_policy: lp_pol,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            node_lower: Some(&lb_1),
+            own_lower_proven: eval::LeafClosureProof::Proven,
+            objective_approx: 1.0,
+            cancel: None,
+        },
+        &[1.0, 0.0],
+        &tie_trail,
+        &mut tie_lp,
+        None,
+        &mut alloc,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            disp_tie,
+            eval::IntegralNodeDisposition::Accepted {
+                closure_proof: eval::LeafClosureProof::Unproved,
+                ..
+            }
+        ),
+        "non-empty tie() with matching lower bound must leave leaf closure Unproved: got {disp_tie:?}"
+    );
+    let disp_tie_strict = eval::evaluate_integral_node(
+        eval::IntegralNodeRequest {
+            ctx: &tie_ctx,
+            node: &tie_node,
+            lp_policy: lp_pol,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            node_lower: Some(&lb_2),
+            own_lower_proven: eval::LeafClosureProof::Proven,
+            objective_approx: 1.0,
+            cancel: None,
+        },
+        &[1.0, 0.0],
+        &tie_trail,
+        &mut tie_lp,
+        None,
+        &mut alloc,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            disp_tie_strict,
+            eval::IntegralNodeDisposition::Accepted {
+                closure_proof: eval::LeafClosureProof::Proven,
+                ..
+            }
+        ),
+        "non-empty tie() with strictly larger lower bound must be Proven: got {disp_tie_strict:?}"
+    );
+
+    // 2. `Position::Earlier` with empty `prob.tie()` and `incumbent_rank: None`:
+    //    `node_lower == inc` proves active-level optimality (`LeafClosureProof::Proven`)
+    //    because later lex levels run in subsequent passes after installing the hold.
+    let mut mb_ctrl = builder::Builder::new();
+    let cx = mb_ctrl
+        .add_column(column::Column::bounded(1, 1, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let cy = mb_ctrl
+        .add_column(column::Column::bounded(0, 2, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    mb_ctrl
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(cx, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    mb_ctrl
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(cy, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let ctrl_prob = Arc::new(mb_ctrl.build().unwrap());
+    let ctrl_bundle = state::ProblemBundle::unreduced(Arc::clone(&ctrl_prob)).unwrap();
+    let ctrl_ctx = state::LevelContext::new(ctrl_bundle, 0, None);
+    let mut ctrl_lp =
+        session::LpSession::from_kernel_model(&ctrl_ctx.problems.kernel_model, lp_pol).unwrap();
+    let ctrl_node = store::StoredNode::root(space_node::NodeId::new(0, 32), 0);
+    let ctrl_trail = crate::branch::test_helpers::trail_from_problem(&ctrl_prob).unwrap();
+    let disp_ctrl = eval::evaluate_integral_node(
+        eval::IntegralNodeRequest {
+            ctx: &ctrl_ctx,
+            node: &ctrl_node,
+            lp_policy: lp_pol,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            node_lower: Some(&lb_1),
+            own_lower_proven: eval::LeafClosureProof::Proven,
+            objective_approx: 1.0,
+            cancel: None,
+        },
+        &[1.0, 0.0],
+        &ctrl_trail,
+        &mut ctrl_lp,
+        None,
+        &mut alloc,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            disp_ctrl,
+            eval::IntegralNodeDisposition::Accepted {
+                closure_proof: eval::LeafClosureProof::Proven,
+                ..
+            }
+        ),
+        "Position::Earlier with empty tie() and incumbent_rank: None must be Proven on lb == inc: got {disp_ctrl:?}"
+    );
+
+    // 3. CutoffRejected path with `incumbent_rank = Some([1, 3])`, `incumbent_bound = 1`,
+    //    continuous completion hitting `[1, 5] > [1, 3]`:
+    //    must stay Unproved when `node_lower == 1`, and become Proven when `node_lower == 2`.
+    let mut mb_lex = builder::Builder::new();
+    let bx = mb_lex
+        .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let cy = mb_lex
+        .add_column(column::Column::bounded(1, 5, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    mb_lex
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(bx, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    mb_lex
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(cy, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let lex_prob = Arc::new(mb_lex.build().unwrap());
+    let lex_bundle = state::ProblemBundle::unreduced(Arc::clone(&lex_prob)).unwrap();
+    let lex_ctx = state::LevelContext::new(lex_bundle, 0, None);
+    let mut lex_lp =
+        session::LpSession::from_kernel_model(&lex_ctx.problems.kernel_model, lp_pol).unwrap();
+    let _ = lex_lp.tighten_column(bx, domain::Side::Lower, 1).unwrap();
+    let _ = lex_lp.tighten_column(cy, domain::Side::Lower, 5).unwrap();
+    let _ = lex_lp
+        .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+        .unwrap();
+    let lex_node = store::StoredNode::root(space_node::NodeId::new(0, 31), 0);
+    let mut lex_trail = crate::branch::test_helpers::trail_from_problem(&lex_prob).unwrap();
+    lex_trail
+        .tighten(
+            bx,
+            domain::Side::Lower,
+            1,
+            milp_model::kernel::trail::TrailReason::Decision,
+            trail::BoxOrigin::Exact,
+            false,
+        )
+        .unwrap();
+    let inc_rank = milp_core::space::Rank::new(vec![1_i128, 3_i128], Vec::new());
+    let disp_lex = eval::evaluate_integral_node(
+        eval::IntegralNodeRequest {
+            ctx: &lex_ctx,
+            node: &lex_node,
+            lp_policy: lp_pol,
+            incumbent_bound: Some(&lb_1),
+            incumbent_rank: Some(&inc_rank),
+            held_limits: &[],
+            node_lower: Some(&lb_1),
+            own_lower_proven: eval::LeafClosureProof::Proven,
+            objective_approx: 1.0,
+            cancel: None,
+        },
+        &[1.0, 5.0],
+        &lex_trail,
+        &mut lex_lp,
+        None,
+        &mut alloc,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            disp_lex,
+            eval::IntegralNodeDisposition::CutoffRejected {
+                closure_proof: eval::LeafClosureProof::Unproved,
+            }
+        ),
+        "non-strict bound with open lex rank must stay Unproved: got {disp_lex:?}"
+    );
+    let disp_lex_strict = eval::evaluate_integral_node(
+        eval::IntegralNodeRequest {
+            ctx: &lex_ctx,
+            node: &lex_node,
+            lp_policy: lp_pol,
+            incumbent_bound: Some(&lb_1),
+            incumbent_rank: Some(&inc_rank),
+            held_limits: &[],
+            node_lower: Some(&lb_2),
+            own_lower_proven: eval::LeafClosureProof::Proven,
+            objective_approx: 1.0,
+            cancel: None,
+        },
+        &[1.0, 5.0],
+        &lex_trail,
+        &mut lex_lp,
+        None,
+        &mut alloc,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            disp_lex_strict,
+            eval::IntegralNodeDisposition::CutoffRejected {
+                closure_proof: eval::LeafClosureProof::Proven,
+            }
+        ),
+        "strict bound with open lex rank must be Proven: got {disp_lex_strict:?}"
+    );
+}
+
+struct EmptyInfeasibleLazy {
+    x: milp_core::problem::column::Id,
+    support: [milp_core::problem::column::Id; 1],
+}
+
+impl milp_core::space::lazy::LazyFamily for EmptyInfeasibleLazy {
+    fn id(&self) -> milp_core::space::lazy::Id {
+        milp_core::space::lazy::Id::new(0)
+    }
+
+    fn capabilities(&self) -> milp_core::space::lazy::Capabilities {
+        milp_core::space::lazy::Capabilities::IntegralOnly
+    }
+
+    fn support(&self) -> &[milp_core::problem::column::Id] {
+        &self.support
+    }
+
+    fn owned(&self) -> &[milp_core::problem::column::Id] {
+        &[]
+    }
+
+    fn check(
+        &self,
+        _pt: &milp_core::space::Point,
+        _meter: &mut milp_core::space::lazy::Meter,
+    ) -> milp_core::space::lazy::Verdict {
+        // Empty-term row 0 <= -1 crushes to CrushLazyOutcome::Infeasible.
+        let row = constraint::LinearConstraint::new(Vec::new(), domain::Range::AtMost(-1));
+        milp_core::space::lazy::Verdict::Violated { rows: vec![row] }
+    }
+
+    fn complete(
+        &self,
+        pt: &milp_core::space::Point,
+        _meter: &mut milp_core::space::lazy::Meter,
+    ) -> Option<milp_core::space::Point> {
+        Some(pt.clone())
+    }
+
+    fn separate(
+        &self,
+        _point: &milp_core::space::Relaxed,
+        _out: &mut Vec<constraint::LinearConstraint>,
+        _meter: &mut milp_core::space::lazy::Meter,
+    ) {
+    }
+
+    fn locks(
+        &self,
+        _column: milp_core::problem::column::Id,
+    ) -> Option<milp_core::space::lazy::Locks> {
+        let _ = self.x;
+        None
+    }
+}
+
+struct CutAtLeastOneLazy {
+    x: milp_core::problem::column::Id,
+    support: [milp_core::problem::column::Id; 1],
+}
+
+impl milp_core::space::lazy::LazyFamily for CutAtLeastOneLazy {
+    fn id(&self) -> milp_core::space::lazy::Id {
+        milp_core::space::lazy::Id::new(1)
+    }
+
+    fn capabilities(&self) -> milp_core::space::lazy::Capabilities {
+        milp_core::space::lazy::Capabilities::IntegralOnly
+    }
+
+    fn support(&self) -> &[milp_core::problem::column::Id] {
+        &self.support
+    }
+
+    fn owned(&self) -> &[milp_core::problem::column::Id] {
+        &[]
+    }
+
+    fn check(
+        &self,
+        _pt: &milp_core::space::Point,
+        _meter: &mut milp_core::space::lazy::Meter,
+    ) -> milp_core::space::lazy::Verdict {
+        let row = constraint::LinearConstraint::new(vec![(self.x, 1)], domain::Range::AtLeast(1));
+        milp_core::space::lazy::Verdict::Violated { rows: vec![row] }
+    }
+
+    fn complete(
+        &self,
+        pt: &milp_core::space::Point,
+        _meter: &mut milp_core::space::lazy::Meter,
+    ) -> Option<milp_core::space::Point> {
+        Some(pt.clone())
+    }
+
+    fn separate(
+        &self,
+        _point: &milp_core::space::Relaxed,
+        _out: &mut Vec<constraint::LinearConstraint>,
+        _meter: &mut milp_core::space::lazy::Meter,
+    ) {
+    }
+
+    fn locks(
+        &self,
+        _column: milp_core::problem::column::Id,
+    ) -> Option<milp_core::space::lazy::Locks> {
+        None
+    }
+}
+
+#[test]
+fn evaluate_integral_node_propagates_lazy_infeasible_and_handles_full_pool() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_integer(0, 3).unwrap();
+    let _ = mb
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let base = mb.build().unwrap();
+    let fam_infeas = Arc::new(EmptyInfeasibleLazy {
+        x: x0,
+        support: [x0],
+    });
+    let prob_infeas = Arc::new(
+        base.clone()
+            .with_families(milp_core::space::lazy::Families::new(vec![fam_infeas]))
+            .unwrap(),
+    );
+    let ctx_infeas = state::LevelContext::new(
+        state::ProblemBundle::unreduced(Arc::clone(&prob_infeas)).unwrap(),
+        0,
+        None,
+    );
+    let lp_pol = milp_model::policy::LpBridgePolicy::default();
+    let mut lp = milp_model::lp_bridge::session::LpSession::from_kernel_model(
+        &ctx_infeas.problems.kernel_model,
+        lp_pol,
+    )
+    .unwrap();
+    let tr = crate::branch::test_helpers::trail_from_problem(&ctx_infeas.problems.problem).unwrap();
+    let mut cpool = milp_cuts::pool::CutPool::with_capacity(8);
+    let mut alloc = store::NodeAllocator::new(0, 1);
+    let mut clk = milp_core::clock::DetClock::new(
+        milp_core::clock::WorkerId::MAIN,
+        milp_core::clock::FamilyWeights::uniform(),
+    );
+    let root_id = space_node::NodeId::new(0, 0);
+    let root = store::StoredNode::new(
+        root_id,
+        store::NodeTreeMeta {
+            depth: 0,
+            generation: 0,
+            lineage: space_node::Lineage::root(root_id),
+            parent: None,
+            last_branch_col: None,
+        },
+        store::NodeBoundMeta {
+            lower: None,
+            estimate: number::Rational::zero(),
+            parent_lp_obj: None,
+        },
+        Vec::new(),
+    );
+    let disp_infeas = eval::evaluate_integral_node(
+        eval::IntegralNodeRequest {
+            ctx: &ctx_infeas,
+            node: &root,
+            lp_policy: lp_pol,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            node_lower: None,
+            own_lower_proven: eval::LeafClosureProof::Proven,
+            objective_approx: 0.0,
+            cancel: None,
+        },
+        &[0.0],
+        &tr,
+        &mut lp,
+        Some(&mut cpool),
+        &mut alloc,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(
+        matches!(disp_infeas, eval::IntegralNodeDisposition::Infeasible),
+        "expected Infeasible from empty infeasible lazy row, got {disp_infeas:?}"
+    );
+
+    // Full unpurgeable CutPool: must not append untracked row and must not re-enqueue.
+    let fam_cut = Arc::new(CutAtLeastOneLazy {
+        x: x0,
+        support: [x0],
+    });
+    let prob_cut = Arc::new(
+        base.with_families(milp_core::space::lazy::Families::new(vec![fam_cut]))
+            .unwrap(),
+    );
+    let ctx_cut = state::LevelContext::new(
+        state::ProblemBundle::unreduced(Arc::clone(&prob_cut)).unwrap(),
+        0,
+        None,
+    );
+    let mut full_pool = milp_cuts::pool::CutPool::with_capacity(1);
+    let blocker_row = constraint::LinearConstraint::new(vec![(x0, 1)], domain::Range::AtMost(2));
+    let blocker = crate::branch::candidate_lazy::lazy_rows_to_cuts(
+        &[(milp_core::space::lazy::Id::new(9), blocker_row)],
+        &milp_presolve::postsolve::Postsolve::identity(),
+        ctx_cut.objective.base_validity,
+    )
+    .cuts
+    .pop()
+    .unwrap();
+    let blocker_ref = full_pool.insert(blocker).unwrap();
+    full_pool.mark_active(blocker_ref.row_ref);
+    full_pool.mark_sticky(blocker_ref.row_ref);
+    let mut lp2 = milp_model::lp_bridge::session::LpSession::from_kernel_model(
+        &ctx_cut.problems.kernel_model,
+        lp_pol,
+    )
+    .unwrap();
+    let mark_before = lp2.dynamic_cut_mark();
+    let disp_full = eval::evaluate_integral_node(
+        eval::IntegralNodeRequest {
+            ctx: &ctx_cut,
+            node: &root,
+            lp_policy: lp_pol,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            node_lower: None,
+            own_lower_proven: eval::LeafClosureProof::Proven,
+            objective_approx: 0.0,
+            cancel: None,
+        },
+        &[0.0],
+        &tr,
+        &mut lp2,
+        Some(&mut full_pool),
+        &mut alloc,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(matches!(disp_full, eval::IntegralNodeDisposition::Rejected));
+    assert_eq!(lp2.dynamic_cut_mark(), mark_before);
 }

@@ -97,6 +97,9 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
         *entry += rat;
     }
     target_by_col.retain(|_, v| !v.is_zero());
+    if target_by_col.is_empty() {
+        return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
+    }
     let final_terms: Vec<(usize, num_rational::BigRational)> = target_by_col
         .iter()
         .map(|(&slot, v)| (slot, v.clone()))
@@ -209,36 +212,77 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
     }
 }
 
+pub(crate) struct SplitCutSpec<'a> {
+    pub(crate) origin_id: Option<constraint::Id>,
+    pub(crate) cut_terms: Option<&'a [(column::Id, i64)]>,
+    pub(crate) cut_upper: Option<i64>,
+    pub(crate) disjunction: &'a [(column::Id, i128)],
+    pub(crate) floor: i128,
+    pub(crate) arms: &'a [cut_proof::SplitArm; 2],
+}
+
 pub(crate) fn derive_split_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     basis: &basis::ProblemBasis,
     active: &B,
-    origin_id: Option<constraint::Id>,
-    disjunction: &[(column::Id, i128)],
-    floor: i128,
-    arms: &[cut_proof::SplitArm; 2],
+    spec: &SplitCutSpec<'_>,
     sink: &mut S,
 ) -> Result<S::Ref, cert::ViprError> {
+    let origin_id = spec.origin_id;
+    let disjunction = spec.disjunction;
+    let floor = spec.floor;
+    let arms = spec.arms;
     if disjunction.is_empty() {
         return Err(cert::ViprError::UnsupportedCutProof(origin_id));
     }
 
     let integer_cols = derive::integer_col_set(basis);
-    let mut split_terms = Vec::with_capacity(disjunction.len());
+    let mut split_by_col: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
     for &(col, coeff) in disjunction {
         if coeff == 0 {
             continue;
         }
-        if !integer_cols.get(col.slot()).copied().unwrap_or(false) {
-            return Err(cert::ViprError::UnsupportedCutProof(origin_id));
-        }
-        split_terms.push((
-            col.slot(),
-            num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff)),
-        ));
+        let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
+        let entry = split_by_col
+            .entry(col.slot())
+            .or_insert_with(num_rational::BigRational::zero);
+        *entry += rat;
     }
-    if split_terms.is_empty() {
+    split_by_col.retain(|_, v| !v.is_zero());
+    if split_by_col.is_empty() {
         return Err(cert::ViprError::UnsupportedCutProof(origin_id));
     }
+    for &col_slot in split_by_col.keys() {
+        if !integer_cols.get(col_slot).copied().unwrap_or(false) {
+            return Err(cert::ViprError::UnsupportedCutProof(origin_id));
+        }
+    }
+    let split_terms: Vec<(usize, num_rational::BigRational)> = split_by_col.into_iter().collect();
+
+    let expected_target =
+        if let (Some(cut_terms), Some(cut_upper)) = (spec.cut_terms, spec.cut_upper) {
+            let mut target_by_col: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
+            for &(col, coeff) in cut_terms {
+                if coeff == 0 {
+                    continue;
+                }
+                let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
+                let entry = target_by_col
+                    .entry(col.slot())
+                    .or_insert_with(num_rational::BigRational::zero);
+                *entry += rat;
+            }
+            target_by_col.retain(|_, v| !v.is_zero());
+            let expected_terms: Vec<(usize, num_rational::BigRational)> =
+                target_by_col.into_iter().collect();
+            if expected_terms.is_empty() {
+                return Err(cert::ViprError::UnsupportedCutProof(origin_id));
+            }
+            let cut_upper_rat =
+                num_rational::BigRational::from_integer(num_bigint::BigInt::from(cut_upper));
+            Some((expected_terms, cut_upper_rat))
+        } else {
+            None
+        };
 
     let floor_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(floor));
     let ceil_val = floor
@@ -246,59 +290,66 @@ pub(crate) fn derive_split_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>
         .ok_or(cert::ViprError::CapacityOverflow)?;
     let ceil_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(ceil_val));
 
-    let arm0_asm = sink.push_assumption(basis::ViprConstraintSpec::new(
-        basis::ViprSense::AtMost,
-        floor_rat.clone(),
-        Some(split_terms.clone()),
-    ))?;
-    let arm1_asm = sink.push_assumption(basis::ViprConstraintSpec::new(
-        basis::ViprSense::AtLeast,
-        ceil_rat.clone(),
-        Some(split_terms.clone()),
-    ))?;
-
     let arm0_ctx = SplitArmInput {
         origin_id,
         arm: &arms[0],
         split_terms: &split_terms,
         asm_rhs: &floor_rat,
-        asm_ref: &arm0_asm,
         asm_side: domain::Side::Upper,
     };
-    let arm0 = combine_split_arm::<S, B>(basis, active, &arm0_ctx)?;
+    let mut arm0 = combine_split_arm::<S, B>(basis, active, &arm0_ctx)?;
 
     let arm1_ctx = SplitArmInput {
         origin_id,
         arm: &arms[1],
         split_terms: &split_terms,
         asm_rhs: &ceil_rat,
-        asm_ref: &arm1_asm,
         asm_side: domain::Side::Lower,
     };
-    let arm1 = combine_split_arm::<S, B>(basis, active, &arm1_ctx)?;
+    let mut arm1 = combine_split_arm::<S, B>(basis, active, &arm1_ctx)?;
 
     if arm0.terms != arm1.terms {
         return Err(cert::ViprError::UnsupportedCutProof(origin_id));
     }
 
+    let final_rhs = (&arm0.rhs).max(&arm1.rhs).clone();
+    if let Some((expected_terms, cut_upper_rat)) = expected_target
+        && (arm0.terms != expected_terms || final_rhs > cut_upper_rat)
+    {
+        return Err(cert::ViprError::UnsupportedCutProof(origin_id));
+    }
+
+    let arm0_asm = sink.push_assumption(basis::ViprConstraintSpec::new(
+        basis::ViprSense::AtMost,
+        floor_rat,
+        Some(split_terms.clone()),
+    ))?;
+    let arm1_asm = sink.push_assumption(basis::ViprConstraintSpec::new(
+        basis::ViprSense::AtLeast,
+        ceil_rat,
+        Some(split_terms),
+    ))?;
+
+    if !arm0.asm_net.is_zero() {
+        arm0.refs.push((arm0_asm.clone(), arm0.asm_net));
+    }
+    if !arm1.asm_net.is_zero() {
+        arm1.refs.push((arm1_asm.clone(), arm1.asm_net));
+    }
+
     let arm0_derived = sink.push_linear(
         basis::ViprConstraintSpec::new(
             basis::ViprSense::AtMost,
-            arm0.rhs.clone(),
+            arm0.rhs,
             Some(arm0.terms.clone()),
         ),
         arm0.refs,
     )?;
     let arm1_derived = sink.push_linear(
-        basis::ViprConstraintSpec::new(
-            basis::ViprSense::AtMost,
-            arm1.rhs.clone(),
-            Some(arm1.terms.clone()),
-        ),
+        basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, arm1.rhs, Some(arm1.terms)),
         arm1.refs,
     )?;
 
-    let final_rhs = arm0.rhs.max(arm1.rhs);
     sink.push_unsplit(
         basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, final_rhs, Some(arm0.terms)),
         arm0_derived,
@@ -308,12 +359,11 @@ pub(crate) fn derive_split_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>
     )
 }
 
-struct SplitArmInput<'a, R> {
+struct SplitArmInput<'a> {
     origin_id: Option<constraint::Id>,
     arm: &'a cut_proof::SplitArm,
     split_terms: &'a [(usize, num_rational::BigRational)],
     asm_rhs: &'a num_rational::BigRational,
-    asm_ref: &'a R,
     asm_side: domain::Side,
 }
 
@@ -321,12 +371,13 @@ struct CombinedArm<R> {
     terms: Vec<(usize, num_rational::BigRational)>,
     refs: Vec<(R, num_rational::BigRational)>,
     rhs: num_rational::BigRational,
+    asm_net: num_rational::BigRational,
 }
 
 fn combine_split_arm<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     basis: &basis::ProblemBasis,
     active: &B,
-    input: &SplitArmInput<'_, S::Ref>,
+    input: &SplitArmInput<'_>,
 ) -> Result<CombinedArm<S::Ref>, cert::ViprError> {
     if input.arm.divisor <= 0 {
         return Err(cert::ViprError::UnsupportedCutProof(input.origin_id));
@@ -385,9 +436,7 @@ fn combine_split_arm<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     }
 
     let mut out = acc.finish::<S>();
-    if !asm_net.is_zero() {
-        out.refs.push((input.asm_ref.clone(), asm_net));
-    }
+    out.asm_net = asm_net;
 
     Ok(out)
 }
@@ -538,6 +587,7 @@ impl<R: Clone> CutCombinationAcc<R> {
             terms,
             refs,
             rhs: self.rhs,
+            asm_net: num_rational::BigRational::zero(),
         }
     }
 }

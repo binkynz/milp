@@ -342,10 +342,10 @@ fn run_lock_fixing_observed(
         if ranked.is_empty() || clock.is_frame_expired() {
             continue;
         }
-        let mut pos_of_col = vec![usize::MAX; ncols];
+        let mut pos_of_col: Vec<Option<usize>> = vec![None; ncols];
         for (idx, &c) in ranked.iter().enumerate() {
             if let Some(slot) = pos_of_col.get_mut(c) {
-                *slot = idx;
+                *slot = Some(idx);
             }
         }
 

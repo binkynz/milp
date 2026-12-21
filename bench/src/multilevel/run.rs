@@ -96,7 +96,7 @@ pub(super) fn run_instance(
         Err(err) => return error_row(&permuted, (rows, cols), started, err.to_string()),
     };
 
-    let status = outcome_status_str(&out, timed_out);
+    let status = runner::outcome_status_str(&out, timed_out);
     let check_err = verify_multilevel_outcome(&built, status, &out, total_levels);
     let check_str = match &check_err {
         Some(err) => format!("rejected: {err}"),
@@ -114,11 +114,6 @@ pub(super) fn run_instance(
         ("open".to_owned(), "-".to_owned())
     };
 
-    let obj = out.objective().map(|r| r.to_big());
-    let bound = match status {
-        "infeasible" | "unbounded" => None,
-        _ => out.dual_bound().map(|r| r.to_big()),
-    };
     let levels_done = out
         .levels()
         .iter()
@@ -131,6 +126,27 @@ pub(super) fn run_instance(
             )
         })
         .count();
+    let (obj, bound) = match status {
+        "infeasible" | "unbounded" => (out.objective().map(|r| r.to_big()), None),
+        "optimal" | "infeasible-or-unbounded" => (
+            out.objective().map(|r| r.to_big()),
+            out.dual_bound().map(|r| r.to_big()),
+        ),
+        _ => match out
+            .levels()
+            .last()
+            .filter(|r| !matches!(r.status, outcome::LevelStatus::Optimal))
+        {
+            Some(last_rec) => (
+                last_rec.objective.as_ref().map(|r| r.to_big()),
+                last_rec.dual_bound.as_ref().map(|r| r.to_big()),
+            ),
+            None => (
+                out.objective().map(|r| r.to_big()),
+                out.dual_bound().map(|r| r.to_big()),
+            ),
+        },
+    };
     let rel_gap = compute_multilevel_rel_gap(status, &out, levels_done, total_levels);
     let stats = out.stats();
     let clock_work = out
@@ -140,7 +156,8 @@ pub(super) fn run_instance(
         .fold(0_u64, u64::saturating_add)
         .max(stats.work_units);
     let detail = if detail == "-" {
-        let base_detail = runner::stop_detail(&out, status, clock_work, work_budget_for_detail);
+        let base_detail =
+            runner::stop_detail(&out, status, timed_out, clock_work, work_budget_for_detail);
         if let Some(nodes) = req.node_limit
             && matches!(status, "feasible" | "unknown")
             && (base_detail == "-" || base_detail == "node_limit")
@@ -166,8 +183,8 @@ pub(super) fn run_instance(
         outcome: crate::BenchOutcome {
             status: status.to_owned(),
             verdict,
-            objective: fmt_big_rat(obj.as_ref()),
-            bound: fmt_big_rat(bound.as_ref()),
+            objective: crate::fmt_big_rat(obj.as_ref()),
+            bound: crate::fmt_big_rat(bound.as_ref()),
             published: "feas".to_owned(),
             check: check_str,
             detail,
@@ -291,25 +308,6 @@ fn build_constraint(
     }
 }
 
-fn outcome_status_str(out: &outcome::Outcome, timed_out: bool) -> &'static str {
-    match out {
-        outcome::Outcome::Optimal(_) => "optimal",
-        outcome::Outcome::Feasible(_) => "feasible",
-        outcome::Outcome::Infeasible(_) => "infeasible",
-        outcome::Outcome::Unbounded(_) => "unbounded",
-        outcome::Outcome::Unknown(unk) if unk.is_infeasible_or_unbounded() => {
-            "infeasible-or-unbounded"
-        }
-        outcome::Outcome::Unknown(unk)
-            if timed_out || unk.reason() == outcome::StopReason::Cancelled =>
-        {
-            "timeout"
-        }
-        outcome::Outcome::Unknown(_) => "unknown",
-        _ => "unknown",
-    }
-}
-
 fn verify_multilevel_outcome(
     built: &model::BuiltModel,
     status: &str,
@@ -382,21 +380,6 @@ fn compute_multilevel_rel_gap(
     let one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
     let denom = obj.abs().max(one);
     (diff / denom).to_f64().filter(|g| g.is_finite())
-}
-
-fn fmt_big_rat(v: Option<&num_rational::BigRational>) -> String {
-    match v {
-        None => "-".to_owned(),
-        Some(r) if r.is_integer() => r.numer().to_string(),
-        Some(r) => {
-            let s = r.to_string();
-            if s.len() <= 32 {
-                s
-            } else {
-                r.to_f64().map_or(s, |f| format!("{f:.12e}"))
-            }
-        }
-    }
 }
 
 fn error_row(
@@ -557,8 +540,28 @@ mod tests {
         let row = multilevel::run_instance(ccc_small, &req);
         assert_ne!(row.outcome.verdict, "wrong");
         assert!(row.anytime.has_incumbent);
-        assert_eq!(row.outcome.objective, "1");
         assert!(row.anytime.levels_done >= 1);
+        if row.anytime.rel_gap.is_some_and(|g| g > 0.0) {
+            assert_ne!(
+                row.outcome.objective, row.outcome.bound,
+                "open multi-level row must align objective and bound with the active level used for rel_gap"
+            );
+        } else {
+            assert_eq!(row.outcome.objective, "1");
+        }
+        let (built_ccc, _) = super::build_spec_model(&ccc_small.spec).expect("builds ccc");
+        let ccc_opts = options::Options::new().with_limits(options::Limits::work(
+            options::WorkUnits::new(req.work_limit).expect("work limit"),
+        ));
+        let ccc_out = built_ccc.solve(&ccc_opts).expect("solve succeeds");
+        assert_eq!(
+            ccc_out
+                .levels()
+                .first()
+                .and_then(|l| l.objective.as_ref())
+                .map(|r| r.to_big().to_string()),
+            Some("1".to_owned())
+        );
 
         let wsa_small = suite
             .iter()

@@ -4,6 +4,8 @@
 //! fallback, threading cooperative cancellation (`abort: Option<&clock::CancelToken>`) through
 //! both solvers.
 
+mod fallback;
+
 use std::collections::BTreeMap;
 
 use num_traits::{One as _, Zero as _};
@@ -399,7 +401,7 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
 
     let k = basic_cols.len();
     if k != nonbasic_rows.len() {
-        return reconstruct_rational_fallback(&ctx, &nonbasic_vals, limit, abort);
+        return fallback::reconstruct_rational_fallback(&ctx, &nonbasic_vals, limit, abort);
     }
 
     if k == 0 {
@@ -566,78 +568,6 @@ fn build_nonbasic_rhs(
     Some(NonbasicRhs {
         rhs: primal_rhs,
         basic_rows: primal_rows,
-    })
-}
-
-fn reconstruct_rational_fallback(
-    ctx: &verify::EvalContext<'_>,
-    nonbasic_vals: &[i64],
-    limit: linear::Limit,
-    abort: Option<&clock::CancelToken>,
-) -> Option<ReconstructedBasis> {
-    let basic_count = ctx.col_to_basic.iter().filter(|&&b| b != u32::MAX).count();
-    if basic_count == 0 && ctx.nonbasic_rows.is_empty() {
-        let one = num_bigint::BigInt::one();
-        let (duals_min, reduced_costs_min) =
-            unpack_dual_check(verify::verify_duals(ctx, &[], &one)?);
-        let primal = verify::verify_primals(ctx, nonbasic_vals, &[], &one)?;
-        return Some(ReconstructedBasis {
-            primal,
-            duals_min,
-            reduced_costs_min,
-        });
-    }
-    if ctx.nonbasic_rows.len() < basic_count {
-        return None;
-    }
-
-    let mut eqs: Vec<(
-        BTreeMap<usize, num_rational::BigRational>,
-        num_rational::BigRational,
-    )> = Vec::with_capacity(ctx.nonbasic_rows.len());
-    for &r_slot in ctx.nonbasic_rows {
-        let r_idx = r_slot as usize;
-        let row = ctx.rows.get(r_idx)?;
-        let status = *ctx.row_statuses.get(r_idx)?;
-        let side = verify::nonbasic_row_side(row, status)?;
-        let mut rhs = num_rational::BigRational::from_integer(num_bigint::BigInt::from(side));
-        let mut map = BTreeMap::new();
-        for &(c_idx, coeff) in row.terms {
-            let &b_slot = ctx.col_to_basic.get(c_idx)?;
-            if b_slot == u32::MAX {
-                let &nb_val = nonbasic_vals.get(c_idx)?;
-                if nb_val != 0 {
-                    rhs -= num_rational::BigRational::from_integer(
-                        num_bigint::BigInt::from(coeff) * num_bigint::BigInt::from(nb_val),
-                    );
-                }
-            } else {
-                *map.entry(b_slot as usize)
-                    .or_insert_with(num_rational::BigRational::zero) +=
-                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
-            }
-        }
-        eqs.push((map, rhs));
-    }
-
-    let flag = abort.map(clock::CancelToken::as_atomic);
-    let solved =
-        linear::solve_rational_scaled_with(eqs, linear::DixonPolicy::AlwaysFirst, limit, flag)?;
-    let (numer_map, mut common_den) = solved.solution;
-    if common_den.is_zero() {
-        return None;
-    }
-    let mut x_b_nums = Vec::with_capacity(basic_count);
-    for b_idx in 0..basic_count {
-        x_b_nums.push(numer_map.get(&b_idx)?.clone());
-    }
-    verify::normalize_positive_den(&mut x_b_nums, &mut common_den);
-    let primal = verify::verify_primals(ctx, nonbasic_vals, &x_b_nums, &common_den)?;
-
-    Some(ReconstructedBasis {
-        primal,
-        duals_min: Vec::new(),
-        reduced_costs_min: Vec::new(),
     })
 }
 

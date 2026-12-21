@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use milp_core::index::Key as _;
+
 use super::fixtures;
 use crate::dual::pricing;
-use crate::index::Key as _;
 use crate::model::{
     column, row, {builder, fixture, generator},
 };
@@ -86,7 +87,9 @@ fn chunk(engine: &mut session::Session) -> String {
         ..super::request(None)
     };
     match engine.solve(request).unwrap() {
-        solve::Outcome::Optimal(view) => format!("optimal {:x}", view.objective().to_bits()),
+        solve::Outcome::Optimal(view) => {
+            format!("optimal {:x}", view.objective().unwrap().to_bits())
+        }
         solve::Outcome::Unsolved(unsolved) => format!(
             "{:?} {:?}",
             unsolved.cause,
@@ -99,7 +102,9 @@ fn chunk(engine: &mut session::Session) -> String {
 
 fn ended(engine: &mut session::Session) -> String {
     match engine.solve(super::request(None)).unwrap() {
-        solve::Outcome::Optimal(view) => format!("optimal {:x}", view.objective().to_bits()),
+        solve::Outcome::Optimal(view) => {
+            format!("optimal {:x}", view.objective().unwrap().to_bits())
+        }
         other => format!("{other:?}"),
     }
 }
@@ -301,9 +306,10 @@ fn a_weighted_rebuild_that_drops_rows_keeps_the_factor_schedule() {
 
 fn outcome_summary(outcome: solve::Outcome<'_>) -> (bool, String) {
     match outcome {
-        solve::Outcome::Optimal(view) => {
-            (false, format!("optimal {:x}", view.objective().to_bits()))
-        }
+        solve::Outcome::Optimal(view) => (
+            false,
+            format!("optimal {:x}", view.objective().unwrap().to_bits()),
+        ),
         solve::Outcome::Unsolved(unsolved) => (true, format!("unsolved {:?}", unsolved.cause)),
         solve::Outcome::Infeasible(_) => (false, "infeasible".to_owned()),
         solve::Outcome::Cutoff(_) => (false, "cutoff".to_owned()),
@@ -749,7 +755,7 @@ fn a_refreshed_weight_is_the_reweighed_weight_bit_for_bit() {
         let rows = u32::try_from(basis.pricing.weights().values().len()).unwrap();
         let mut nontrivial = 0;
         for slot in 0..rows {
-            let position = crate::index::Key::from_slot(slot);
+            let position = milp_core::index::Key::from_slot(slot);
             basis.pivoting().btran(position).unwrap();
             let refreshed = basis.pricing.weights().get(position).unwrap();
             let _ = basis.reweigh_slot(slot).unwrap();

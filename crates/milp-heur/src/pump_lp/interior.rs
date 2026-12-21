@@ -7,7 +7,7 @@ use milp_model::kernel::model;
 use milp_model::lp_bridge::direct;
 use milp_model::policy;
 use milp_simplex::session::snapshot as simplex_snapshot;
-use milp_simplex::{model as simplex_model, session as simplex_session};
+use milp_simplex::{bound, model as simplex_model, session as simplex_session};
 
 use crate as heur;
 
@@ -21,6 +21,14 @@ pub(super) struct InteriorSession {
     pub(super) orig_col_map: Vec<simplex_model::column::Id>,
     pub(super) pairs: Vec<Option<InteriorPair>>,
     pub(super) simplex: Box<simplex_session::Session>,
+    pub(super) built_at_epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BaseSimplexView<'a> {
+    pub(super) simplex: &'a simplex_session::Session,
+    pub(super) col_map: &'a [simplex_model::column::Id],
+    pub(super) bound_epoch: u64,
 }
 
 fn side_role(ep: domain::Endpoint) -> simplex_model::column::SideRole {
@@ -34,11 +42,12 @@ fn side_role(ep: domain::Endpoint) -> simplex_model::column::SideRole {
 pub(super) fn build_interior_session(
     km: &model::Model,
     lp_policy: policy::LpBridgePolicy,
-    base_simplex: &simplex_session::Session,
+    base: BaseSimplexView<'_>,
     target: &[i64],
     prev_lp: &[f64],
     clock: &mut clock::DetClock,
 ) -> Result<Option<Box<InteriorSession>>, heur::HeurError> {
+    let base_simplex = base.simplex;
     if clock.is_frame_expired() {
         return Ok(None);
     }
@@ -48,13 +57,16 @@ pub(super) fn build_interior_session(
     );
     let mut pb = simplex_model::builder::Builder::new();
     let mut orig_col_map = Vec::with_capacity(km.num_cols());
-    for col_spec in km.columns() {
-        let bounds = domain::Bounds::steered(col_spec.lower, col_spec.upper)
-            .map_err(direct::DirectError::from)?;
-        let steering = simplex_model::column::Steering::of(
-            side_role(col_spec.lower),
-            side_role(col_spec.upper),
-        );
+    for (col_slot, col_spec) in km.columns().iter().enumerate() {
+        let base_bounds = base
+            .col_map
+            .get(col_slot)
+            .copied()
+            .and_then(|base_sid| base_simplex.bounds(bound::Target::Column(base_sid)));
+        let (live_lo, live_hi) = super::live_endpoint_bounds(col_spec, base_bounds);
+        let bounds =
+            domain::Bounds::steered(live_lo, live_hi).map_err(direct::DirectError::from)?;
+        let steering = simplex_model::column::Steering::of(side_role(live_lo), side_role(live_hi));
         let sid = pb
             .steered(bounds, steering)
             .map_err(direct::DirectError::from)?;
@@ -67,9 +79,18 @@ pub(super) fn build_interior_session(
         if !super::is_bounded_non_binary_int(col_spec) {
             continue;
         }
-        let (Some(lo), Some(hi)) = (col_spec.lower.finite(), col_spec.upper.finite()) else {
+        let base_bounds = base
+            .col_map
+            .get(col_slot)
+            .copied()
+            .and_then(|base_sid| base_simplex.bounds(bound::Target::Column(base_sid)));
+        let (live_lo, live_hi) = super::live_endpoint_bounds(col_spec, base_bounds);
+        let (Some(lo), Some(hi)) = (live_lo.finite(), live_hi.finite()) else {
             continue;
         };
+        if lo >= hi {
+            continue;
+        }
         let Some(span) = hi.checked_sub(lo) else {
             continue;
         };
@@ -264,5 +285,6 @@ pub(super) fn build_interior_session(
         orig_col_map,
         pairs,
         simplex: Box::new(int_simplex),
+        built_at_epoch: base.bound_epoch,
     })))
 }

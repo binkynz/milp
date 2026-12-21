@@ -1,6 +1,7 @@
 //! Bounded power-of-two alternating row/column matrix equilibration.
 
-use crate::index::{self, Key as _};
+use milp_core::index::{self, Key as _};
+
 use crate::sparse;
 use crate::{model, policy, slot};
 

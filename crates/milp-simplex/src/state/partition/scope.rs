@@ -1,6 +1,7 @@
 //! Optional column restriction applied to pricing, dual updates, and working-set sifting.
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::slot;
 
 /// Optional column restriction applied to pricing, nonbasic dual updates, and working-set sifting.

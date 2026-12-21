@@ -14,6 +14,7 @@ const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const U64_UPPER_EXCLUSIVE: f64 = (1_u128 << 64) as f64;
+const U128_UPPER_EXCLUSIVE: f64 = ((1_u128 << 127) as f64) * 2.0;
 const I64_UPPER_EXCLUSIVE: f64 = (1_u128 << 63) as f64;
 const I64_LOWER_INCLUSIVE: f64 = i64::MIN as f64;
 
@@ -88,6 +89,7 @@ pub const fn integer_sqrt(n: u64) -> u64 {
 
 /// Converts `v` to `u64`, mapping `NaN` and negative values to `0` and saturating values at or
 /// above `2^64` (including `+inf`) to `u64::MAX`.
+#[must_use]
 pub const fn f64_to_u64_clamped(v: f64) -> u64 {
     if v.is_nan() || v <= 0.0 {
         0
@@ -98,8 +100,22 @@ pub const fn f64_to_u64_clamped(v: f64) -> u64 {
     }
 }
 
+/// Converts `v` to `u128`, mapping `NaN` and negative values to `0` and saturating values at or
+/// above `2^128` (including `+inf`) to `u128::MAX`.
+#[must_use]
+pub const fn f64_to_u128_clamped(v: f64) -> u128 {
+    if v.is_nan() || v <= 0.0 {
+        0
+    } else if v >= U128_UPPER_EXCLUSIVE {
+        u128::MAX
+    } else {
+        v as u128
+    }
+}
+
 /// Converts `v` to `i64`, mapping `NaN` to `0` and saturating out-of-range finite or infinite
 /// values to `i64::MIN` / `i64::MAX`.
+#[must_use]
 pub const fn f64_to_i64_clamped(v: f64) -> i64 {
     if v.is_nan() {
         0
@@ -113,11 +129,13 @@ pub const fn f64_to_i64_clamped(v: f64) -> i64 {
 }
 
 /// Computes the 64-bit FNV-1a hash of `bytes`.
+#[must_use]
 pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
     fnv1a_64_update(FNV1A_64_OFFSET_BASIS, bytes)
 }
 
 /// Updates an in-progress 64-bit FNV-1a hash `state` with `bytes`.
+#[must_use]
 pub const fn fnv1a_64_update(mut state: u64, mut bytes: &[u8]) -> u64 {
     while let Some((&byte, rest)) = bytes.split_first() {
         state ^= byte as u64;
@@ -181,11 +199,13 @@ impl TimeoutWatchdog {
     }
 
     /// Returns the combined [`clock::CancelToken`] observed by downstream operations.
+    #[must_use]
     pub fn token(&self) -> &clock::CancelToken {
         &self.token
     }
 
     /// Returns `true` if a background OS thread is backing this watchdog.
+    #[must_use]
     pub fn has_thread(&self) -> bool {
         self.worker.is_some()
     }

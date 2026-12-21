@@ -1,7 +1,9 @@
 //! Tidying, dense detection, summary-bitset sorting, and key extraction for [`super::Scattered`].
 
+use milp_core::index;
+
+use crate::policy;
 use crate::sparse::bitmap;
-use crate::{index, policy};
 
 fn visit_summary_words(
     summary: &mut [u64],

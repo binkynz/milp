@@ -1,7 +1,7 @@
 //! Chronological backtracking propagation loop for a single lock-fixing order.
 
 use milp_core::{clock, domain, problem};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 
 use super::LockFixingObserver;
 use super::guard_cover;
@@ -23,7 +23,7 @@ pub(super) struct OrderLoopEnv<'a> {
 
 pub(super) struct OrderLoopState<'a> {
     pub(super) ranked: &'a mut [usize],
-    pub(super) pos_of_col: &'a mut [usize],
+    pub(super) pos_of_col: &'a mut [Option<usize>],
     pub(super) cur_trail: &'a mut trail::Trail,
     pub(super) prop: &'a mut propagation::Propagation,
     pub(super) guard_tracker: &'a mut guard_cover::GuardCoverTracker,
@@ -108,10 +108,10 @@ pub(super) fn run_fixing_order_loop(
                 {
                     state.ranked.swap(pos, best_pos);
                     if let Some(pa) = state.pos_of_col.get_mut(c_a) {
-                        *pa = best_pos;
+                        *pa = Some(best_pos);
                     }
                     if let Some(pb) = state.pos_of_col.get_mut(c_b) {
-                        *pb = pos;
+                        *pb = Some(pos);
                     }
                     obs.on_swap(pos, best_pos);
                 }
@@ -175,14 +175,16 @@ pub(super) fn run_fixing_order_loop(
                 ranking::choose_decision(&cbox, spec.id, obj_c, locks, pull_v, cfg.pref)
             };
 
-            let trail_mark = state.cur_trail.mark();
-            let trail_len = state.cur_trail.len();
-            let prop_mark = state.prop.mark();
+            let mut scope = trail_scope::PropagationScope::new(state.cur_trail, state.prop);
+            let trail_mark = scope.mark();
+            let trail_len = scope.trail().len();
+            let prop_mark = scope.prop_mark();
             let lit = trail::Literal::new(spec.id, side, val);
             let prop_before_step = prop_spent_sub_ticks;
+            let (tr_ref, prop_ref) = scope.parts();
             let mut step_ctx = ranking::PropStepCtx {
-                cur_trail: state.cur_trail,
-                prop: state.prop,
+                cur_trail: tr_ref,
+                prop: prop_ref,
                 st,
                 level_id,
                 prop_budget_sub_ticks,
@@ -200,12 +202,13 @@ pub(super) fn run_fixing_order_loop(
                 super::PushOutcome::Ok => {
                     let fixed_before = cur_fixed;
                     cur_fixed = cur_fixed.saturating_add(ranking::count_new_fixes(
-                        state.cur_trail,
+                        scope.trail(),
                         trail_len,
                         state.pos_of_col,
                         state.fix_counter,
                         o_clk,
                     ));
+                    scope.commit();
                     deepest_fixed = deepest_fixed.max(cur_fixed);
                     if can_complement {
                         stack.push(super::PropFrame {
@@ -222,23 +225,22 @@ pub(super) fn run_fixing_order_loop(
                     pos = pos.saturating_add(1);
                 }
                 super::PushOutcome::BudgetExpired => {
-                    state.cur_trail.rollback_to(trail_mark);
-                    state.prop.rollback_to(prop_mark);
+                    scope.rollback();
                     break;
                 }
                 super::PushOutcome::Conflict => {
-                    state.cur_trail.rollback_to(trail_mark);
-                    state.prop.rollback_to(prop_mark);
+                    scope.rollback();
 
                     let cur_flipped = can_complement
                         && ranking::complement_literal(spec.id, side, val).is_some_and(
                             |comp_lit| {
-                                let f_tmark = state.cur_trail.mark();
-                                let f_pmark = state.prop.mark();
+                                let mut flip_scope =
+                                    trail_scope::PropagationScope::new(state.cur_trail, state.prop);
                                 let prop_before_flip = prop_spent_sub_ticks;
+                                let (tr_ref, prop_ref) = flip_scope.parts();
                                 let mut flip_ctx = ranking::PropStepCtx {
-                                    cur_trail: state.cur_trail,
-                                    prop: state.prop,
+                                    cur_trail: tr_ref,
+                                    prop: prop_ref,
                                     st,
                                     level_id,
                                     prop_budget_sub_ticks,
@@ -258,24 +260,23 @@ pub(super) fn run_fixing_order_loop(
                                     super::PushOutcome::Ok => {
                                         cur_fixed =
                                             cur_fixed.saturating_add(ranking::count_new_fixes(
-                                                state.cur_trail,
+                                                flip_scope.trail(),
                                                 trail_len,
                                                 state.pos_of_col,
                                                 state.fix_counter,
                                                 o_clk,
                                             ));
+                                        flip_scope.commit();
                                         deepest_fixed = deepest_fixed.max(cur_fixed);
                                         true
                                     }
                                     super::PushOutcome::BudgetExpired => {
-                                        state.cur_trail.rollback_to(f_tmark);
-                                        state.prop.rollback_to(f_pmark);
+                                        flip_scope.rollback();
                                         prop_active = false;
                                         false
                                     }
                                     super::PushOutcome::Conflict => {
-                                        state.cur_trail.rollback_to(f_tmark);
-                                        state.prop.rollback_to(f_pmark);
+                                        flip_scope.rollback();
                                         false
                                     }
                                 }
@@ -327,13 +328,14 @@ pub(super) fn run_fixing_order_loop(
                         if let Some(comp_lit) =
                             ranking::complement_literal(prev.col, prev.side, prev.val)
                         {
-                            let u_tmark = state.cur_trail.mark();
-                            let u_len = state.cur_trail.len();
-                            let u_pmark = state.prop.mark();
+                            let mut unwind_scope =
+                                trail_scope::PropagationScope::new(state.cur_trail, state.prop);
+                            let u_len = unwind_scope.trail().len();
                             let prop_before_unwind = prop_spent_sub_ticks;
+                            let (tr_ref, prop_ref) = unwind_scope.parts();
                             let mut unwind_ctx = ranking::PropStepCtx {
-                                cur_trail: state.cur_trail,
-                                prop: state.prop,
+                                cur_trail: tr_ref,
+                                prop: prop_ref,
                                 st,
                                 level_id,
                                 prop_budget_sub_ticks,
@@ -348,12 +350,13 @@ pub(super) fn run_fixing_order_loop(
                             match unwind_out {
                                 super::PushOutcome::Ok => {
                                     cur_fixed = cur_fixed.saturating_add(ranking::count_new_fixes(
-                                        state.cur_trail,
+                                        unwind_scope.trail(),
                                         u_len,
                                         state.pos_of_col,
                                         state.fix_counter,
                                         o_clk,
                                     ));
+                                    unwind_scope.commit();
                                     deepest_fixed = deepest_fixed.max(cur_fixed);
                                     obs.on_attempted(prev.pos);
                                     pos = prev.pos.saturating_add(1);
@@ -362,14 +365,12 @@ pub(super) fn run_fixing_order_loop(
                                     break;
                                 }
                                 super::PushOutcome::BudgetExpired => {
-                                    state.cur_trail.rollback_to(u_tmark);
-                                    state.prop.rollback_to(u_pmark);
+                                    unwind_scope.rollback();
                                     prop_active = false;
                                     break;
                                 }
                                 super::PushOutcome::Conflict => {
-                                    state.cur_trail.rollback_to(u_tmark);
-                                    state.prop.rollback_to(u_pmark);
+                                    unwind_scope.rollback();
                                 }
                             }
                         }

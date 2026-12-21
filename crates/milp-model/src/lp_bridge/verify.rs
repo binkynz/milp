@@ -14,6 +14,7 @@ use thiserror::Error;
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{column, constraint};
+use milp_core::util;
 use milp_exact::{number, value};
 use milp_lp::verify as lp_verify;
 use milp_simplex::session::snapshot as simplex_snapshot;
@@ -170,15 +171,7 @@ pub fn compute_safe_integer_delta(gap: f64, magnitude_rc: f64) -> i64 {
     if !ratio.is_finite() || ratio >= 1e15 {
         return i64::MAX / 2;
     }
-    let clamped = ratio.floor().max(0.0);
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped >= 0.0 and ratio < 1e15 fits well inside signed i64"
-    )]
-    {
-        clamped as i64
-    }
+    util::f64_to_i64_clamped(ratio.floor().max(0.0))
 }
 
 /// Scope controlling reduced-cost extraction upon an optimal simplex solve.

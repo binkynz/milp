@@ -8,12 +8,13 @@
 pub(crate) mod scoring;
 mod shortlist;
 
+use milp_core::index::Key as _;
+
 use crate::counter::diagnostics as counter_diag;
 use crate::crossover;
 use crate::dual::{
     devex_weight as weight, pivot, pricing_candidates as candidate, pricing_ranking as ranking,
 };
-use crate::index::Key as _;
 use crate::policy;
 use crate::session;
 use crate::slot;
@@ -152,7 +153,7 @@ impl Selection {
     pub(crate) fn new(rows: u32, chuzr: policy::Chuzr) -> Selection {
         Selection {
             candidates: candidate::Candidates::new(rows),
-            shortlist: shortlist::Shortlist::new(rows),
+            shortlist: shortlist::Shortlist::new(),
             examined: 0,
             tally: scoring::Tally::default(),
             regime: Regime::new(chuzr),
@@ -658,8 +659,9 @@ impl Clone for Selection {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index::Key as _;
+
     use crate::dual::{pivot, pricing_selection as selection};
-    use crate::index::Key as _;
     use crate::slot;
 
     fn chosen(candidates: &[(u32, f64)]) -> selection::scoring::Choice {

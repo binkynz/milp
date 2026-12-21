@@ -243,21 +243,36 @@ impl working::Working {
                 return super::PivotOutcome::Kept { scanned_ops };
             };
 
-            let shift_side = |side: Option<i64>| -> Option<Option<i128>> {
+            let shift_side = |side: Option<i64>| -> working::BoundUpdate<i128> {
                 match side {
-                    None => Some(None),
+                    None => working::BoundUpdate::Unbounded,
                     Some(v) => {
-                        let shifted = m_e
-                            .checked_mul(i128::from(v))?
-                            .checked_sub(mult_r.checked_mul(i128::from(rhs))?)?;
-                        Some(Some(shifted))
+                        let Some(lhs) = m_e.checked_mul(i128::from(v)) else {
+                            return working::BoundUpdate::Rejected;
+                        };
+                        let Some(rhs_term) = mult_r.checked_mul(i128::from(rhs)) else {
+                            return working::BoundUpdate::Rejected;
+                        };
+                        match lhs.checked_sub(rhs_term) {
+                            Some(shifted) => working::BoundUpdate::Finite(shifted),
+                            None => working::BoundUpdate::Rejected,
+                        }
                     }
                 }
             };
-            let (Some(mut new_lo_i128), Some(mut new_hi_i128)) =
-                (shift_side(r2.lower), shift_side(r2.upper))
-            else {
-                return super::PivotOutcome::Kept { scanned_ops };
+            let mut new_lo_i128 = match shift_side(r2.lower) {
+                working::BoundUpdate::Unbounded => None,
+                working::BoundUpdate::Finite(v) => Some(v),
+                working::BoundUpdate::Rejected => {
+                    return super::PivotOutcome::Kept { scanned_ops };
+                }
+            };
+            let mut new_hi_i128 = match shift_side(r2.upper) {
+                working::BoundUpdate::Unbounded => None,
+                working::BoundUpdate::Finite(v) => Some(v),
+                working::BoundUpdate::Rejected => {
+                    return super::PivotOutcome::Kept { scanned_ops };
+                }
             };
 
             let mut row_g = merged.entries.iter().fold(0_u128, |acc, &(_, v)| {
@@ -285,21 +300,33 @@ impl working::Working {
                 new_hi_i128 = new_hi_i128.map(|v| v / div_g);
             }
 
-            let bound_from_i128 = |val: Option<i128>| -> Option<Option<i64>> {
+            let bound_from_i128 = |val: Option<i128>| -> working::BoundUpdate<i64> {
                 match val {
-                    None => Some(None),
+                    None => working::BoundUpdate::Unbounded,
                     Some(v) => {
                         if !column::Bounds::admits(v) {
-                            return None;
+                            return working::BoundUpdate::Rejected;
                         }
-                        Some(Some(i64::try_from(v).ok()?))
+                        match i64::try_from(v) {
+                            Ok(val) => working::BoundUpdate::Finite(val),
+                            Err(_) => working::BoundUpdate::Rejected,
+                        }
                     }
                 }
             };
-            let (Some(new_lo), Some(new_hi)) =
-                (bound_from_i128(new_lo_i128), bound_from_i128(new_hi_i128))
-            else {
-                return super::PivotOutcome::Kept { scanned_ops };
+            let new_lo = match bound_from_i128(new_lo_i128) {
+                working::BoundUpdate::Unbounded => None,
+                working::BoundUpdate::Finite(v) => Some(v),
+                working::BoundUpdate::Rejected => {
+                    return super::PivotOutcome::Kept { scanned_ops };
+                }
+            };
+            let new_hi = match bound_from_i128(new_hi_i128) {
+                working::BoundUpdate::Unbounded => None,
+                working::BoundUpdate::Finite(v) => Some(v),
+                working::BoundUpdate::Rejected => {
+                    return super::PivotOutcome::Kept { scanned_ops };
+                }
             };
             if let (Some(lo), Some(hi)) = (new_lo, new_hi)
                 && lo > hi

@@ -237,16 +237,17 @@ pub(crate) fn run_node_cut_round_with_controller(
                 candidate_lazy::LazyCutApplyOutcome::Applied {
                     applied_refs,
                     newly_minted_cuts,
+                    appended_rows,
                     ..
                 } => {
-                    if !applied_refs.is_empty() {
+                    if appended_rows > 0 {
                         round_applied_any = true;
-                        stats.applied_total =
-                            stats.applied_total.saturating_add(applied_refs.len());
+                        stats.applied_total = stats.applied_total.saturating_add(appended_rows);
                     }
                     out.applied_cut_refs.extend(applied_refs);
                     out.emitted_cuts.extend(newly_minted_cuts);
                 }
+                candidate_lazy::LazyCutApplyOutcome::Unrepresentable => {}
             }
         }
     }

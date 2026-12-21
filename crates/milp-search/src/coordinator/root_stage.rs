@@ -179,7 +179,8 @@ pub(super) fn run_root_stage_or_resume(
                 let inc_obj = initial_incumbent
                     .as_ref()
                     .map(|i| i.point.objective.clone());
-                let keep_reduced = slice_policy::retain_tables(table_retention, &ctx_arc);
+                let keep_reduced =
+                    slice_policy::retain_tables(table_retention, &ctx_arc, &carried_orig_fixings);
                 let surviving = records::select_surviving_tables(
                     keep_reduced,
                     input.clone_state,

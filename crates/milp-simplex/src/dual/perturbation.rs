@@ -6,8 +6,9 @@
 //!
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
+use milp_core::index::Key as _;
+
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::index::Key as _;
 use crate::state::{self, partition};
 use crate::{policy, session};
 use crate::{scale, slot};
@@ -473,7 +474,8 @@ mod tests {
 
     #[test]
     fn zero_objective_applies_nonzero_feasible_perturbation_and_raises_on_stall() {
-        use crate::index::Key as _;
+        use milp_core::index::Key as _;
+
         use crate::model::{
             row, {builder, fixture},
         };

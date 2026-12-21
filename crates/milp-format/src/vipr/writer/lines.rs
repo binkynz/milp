@@ -14,11 +14,13 @@ impl Lines {
     const CHUNK: usize = 1 << 20;
 
     /// Creates an empty formatted derivation buffer.
+    #[must_use]
     pub fn new() -> Lines {
         Lines::default()
     }
 
     /// Formats a slice of derivations into a new `Lines` buffer.
+    #[must_use]
     pub fn from_derived(derived: &[super::Derivation]) -> Lines {
         let mut lines = Lines::new();
         for line in derived {
@@ -28,16 +30,19 @@ impl Lines {
     }
 
     /// Number of stored derivation lines.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.count
     }
 
     /// Returns `true` if no derivation lines are stored.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
 
     /// Total serialized byte length across all stored lines.
+    #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes
     }

@@ -14,11 +14,11 @@ pub(crate) mod fold;
 
 use std::collections::BTreeMap;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, invariant, problem};
 use milp_model::kernel;
 
 use super::emit_structure;
-use super::{math, postsolve, record, working};
+use super::{postsolve, record, working};
 
 /// Output bundle returned by compiling a finalized [`working::Working`] state.
 pub struct EmittedReduction {
@@ -120,10 +120,16 @@ pub fn emit_reduced(
             continue;
         }
         let elim = ws.cols.eliminated.get(slot).copied().unwrap_or(false);
+        let is_referenced = referenced.get(slot).copied().unwrap_or(false);
+        if elim && is_referenced {
+            return Err(record::PresolveError::Invariant(invariant::Error::new(
+                &"emit::referenced_eliminated_col",
+            )));
+        }
         let is_fixed_open = ws
             .fixed_value(u32::try_from(slot).unwrap_or(u32::MAX))
             .is_some()
-            && !referenced.get(slot).copied().unwrap_or(false)
+            && !is_referenced
             && ws.cols.col_guards.get(slot).copied() == Some(working::Guard::Open)
             && !ws.cols.level_cols.get(slot).copied().unwrap_or(false);
 
@@ -232,102 +238,63 @@ pub fn emit_reduced(
     }
 
     // Build flattened transitive merged runs grouped by surviving root representative column.
+    // Bounds come directly from `orig.columns()` so post-merge tightening cannot invert or drop runs.
     let mut direct_rep: Vec<Option<u32>> = vec![None; n];
-    let mut children_lo_sum = vec![0_i128; n];
-    let mut children_hi_sum = vec![0_i128; n];
-    let mut merge_entries: Vec<(u32, i64, i64)> = Vec::with_capacity(ws.xform.merge_count());
-    let mut merge_bounds_valid = vec![true; n];
+    let mut absorbed_cols: Vec<u32> = Vec::with_capacity(ws.xform.merge_count());
     for m in ws.xform.merges() {
-        let abs_idx = m.absorbed as usize;
-        let rep_idx = m.rep as usize;
-        if let Some(slot) = direct_rep.get_mut(abs_idx) {
+        if let Some(slot) = direct_rep.get_mut(m.absorbed as usize) {
             *slot = Some(m.rep);
         }
-        let child_lo = children_lo_sum.get(abs_idx).copied().unwrap_or(0);
-        let child_hi = children_hi_sum.get(abs_idx).copied().unwrap_or(0);
-        let own_lo = i128::from(m.absorbed_lower).checked_sub(child_lo);
-        let own_hi = i128::from(m.absorbed_upper).checked_sub(child_hi);
-        if let (Some(lo_i), Some(hi_i)) = (own_lo, own_hi)
-            && let (Ok(lo64), Ok(hi64)) = (i64::try_from(lo_i), i64::try_from(hi_i))
-        {
-            merge_entries.push((m.absorbed, lo64, hi64));
-        } else if let Some(flag) = merge_bounds_valid.get_mut(rep_idx) {
-            *flag = false;
-        }
-        if let (Some(dst_lo), Some(dst_hi)) = (
-            children_lo_sum.get_mut(rep_idx),
-            children_hi_sum.get_mut(rep_idx),
-        ) {
-            match (
-                dst_lo.checked_add(i128::from(m.absorbed_lower)),
-                dst_hi.checked_add(i128::from(m.absorbed_upper)),
-            ) {
-                (Some(nl), Some(nh)) => {
-                    *dst_lo = nl;
-                    *dst_hi = nh;
-                }
-                _ => {
-                    if let Some(flag) = merge_bounds_valid.get_mut(rep_idx) {
-                        *flag = false;
-                    }
-                }
-            }
-        }
+        absorbed_cols.push(m.absorbed);
     }
 
     let mut runs_map: BTreeMap<u32, Vec<(problem::column::Id, i64, i64)>> = BTreeMap::new();
-    for (absorbed, own_lo, own_hi) in merge_entries {
+    let mut invalid_roots: BTreeMap<u32, bool> = BTreeMap::new();
+    for absorbed in absorbed_cols {
         let mut root = absorbed;
         let mut hops = 0_usize;
-        let mut chain_valid = merge_bounds_valid
-            .get(root as usize)
-            .copied()
-            .unwrap_or(false);
+        let mut chain_valid = true;
         while let Some(next_rep) = direct_rep.get(root as usize).copied().flatten() {
             root = next_rep;
-            chain_valid &= merge_bounds_valid
-                .get(root as usize)
-                .copied()
-                .unwrap_or(false);
             hops = hops.saturating_add(1);
             if hops > n {
                 chain_valid = false;
                 break;
             }
         }
-        if chain_valid {
-            runs_map.entry(root).or_default().push((
-                problem::column::Id::new(absorbed),
-                own_lo,
-                own_hi,
-            ));
+        if !chain_valid {
+            continue;
         }
+        let abs_id = problem::column::Id::new(absorbed);
+        let Some((lo, hi)) = orig.columns().get(abs_id).and_then(|c| {
+            let (Some(lo), Some(hi)) = (c.lower().finite(), c.upper().finite()) else {
+                return None;
+            };
+            (lo <= hi).then_some((lo, hi))
+        }) else {
+            invalid_roots.insert(root, true);
+            continue;
+        };
+        runs_map.entry(root).or_default().push((abs_id, lo, hi));
     }
     let mut runs = Vec::new();
     for (rep_slot, mut members) in runs_map {
-        let rep_idx = rep_slot as usize;
-        let cols = &ws.cols;
-        if let Some(red_rep) = orig_to_red.get(rep_idx).copied().flatten()
-            && cols
-                .opens
-                .get(rep_idx)
-                .copied()
-                .is_some_and(math::Open::both_bounded)
-            && let Some(&rep_box) = cols.boxes.get(rep_idx)
-            && let (Some(c_lo), Some(c_hi)) =
-                (children_lo_sum.get(rep_idx), children_hi_sum.get(rep_idx))
-            && let (Some(rep_own_lo), Some(rep_own_hi)) = (
-                i128::from(rep_box.lower()).checked_sub(*c_lo),
-                i128::from(rep_box.upper()).checked_sub(*c_hi),
-            )
-            && let (Ok(rep_lo64), Ok(rep_hi64)) =
-                (i64::try_from(rep_own_lo), i64::try_from(rep_own_hi))
-            && rep_lo64 <= rep_hi64
+        if invalid_roots.contains_key(&rep_slot) {
+            continue;
+        }
+        let rep_id = problem::column::Id::new(rep_slot);
+        if let Some(red_rep) = orig_to_red.get(rep_slot as usize).copied().flatten()
+            && let Some((rep_lo64, rep_hi64)) = orig.columns().get(rep_id).and_then(|c| {
+                let (Some(lo), Some(hi)) = (c.lower().finite(), c.upper().finite()) else {
+                    return None;
+                };
+                (lo <= hi).then_some((lo, hi))
+            })
         {
             members.sort_unstable_by_key(|&(id, _, _)| id);
             runs.push(postsolve::RunSplit {
                 reduced_rep: red_rep,
-                orig_rep: problem::column::Id::new(rep_slot),
+                orig_rep: rep_id,
                 orig_rep_lower: rep_lo64,
                 orig_rep_upper: rep_hi64,
                 members,
@@ -362,7 +329,7 @@ pub fn emit_reduced(
         };
         let empty_infeasible =
             terms.is_empty() && (rem_lo.is_some_and(|l| l > 0) || rem_hi.is_some_and(|u| u < 0));
-        if terms.is_empty() && !empty_infeasible {
+        if (terms.is_empty() && !empty_infeasible) || (rem_lo.is_none() && rem_hi.is_none()) {
             continue;
         }
         let range = fold::range_from_opt_i128(rem_lo, rem_hi)?;
@@ -389,9 +356,13 @@ pub fn emit_reduced(
         if !ind.live {
             continue;
         }
-        let Some(red_lit) = orig_to_red.get(ind.literal as usize).copied().flatten() else {
-            continue;
-        };
+        let red_lit = orig_to_red
+            .get(ind.literal as usize)
+            .copied()
+            .flatten()
+            .ok_or(record::PresolveError::Invariant(invariant::Error::new(
+                &"emit::indicator_unmapped_literal",
+            )))?;
         let (terms, constant_shift) = fold::remap_and_fold_terms(&ind.terms, &orig_to_red, ws)?;
         let rem_lo = match ind.lower {
             Some(l) => Some(
@@ -407,6 +378,9 @@ pub fn emit_reduced(
             ),
             None => None,
         };
+        if rem_lo.is_none() && rem_hi.is_none() && !ind.mode.includes_only_if() {
+            continue;
+        }
         let range = fold::range_from_opt_i128(rem_lo, rem_hi)?;
         let red_cid = problem::constraint::Id::new(
             u32::try_from(red_constraints.len())
@@ -439,17 +413,67 @@ pub fn emit_reduced(
         }
         let mut red_cols = Vec::with_capacity(card.columns.len());
         let mut fixed_ones = 0_u32;
+        let mut total_fixed_ones = 0_u32;
+        let mut total_free = 0_u32;
         for &orig_col in &card.columns {
-            if let Some(rc) = orig_to_red.get(orig_col as usize).copied().flatten() {
+            let kept = orig_to_red.get(orig_col as usize).copied().flatten();
+            if let Some(rc) = kept {
                 red_cols.push(rc);
-            } else if ws.fixed_value(orig_col) == Some(1) {
-                fixed_ones = fixed_ones.saturating_add(1);
+            }
+            match ws.fixed_value(orig_col) {
+                Some(1) => {
+                    total_fixed_ones = total_fixed_ones
+                        .checked_add(1)
+                        .ok_or(record::PresolveError::ArithmeticOverflow)?;
+                    if kept.is_none() {
+                        fixed_ones = fixed_ones
+                            .checked_add(1)
+                            .ok_or(record::PresolveError::ArithmeticOverflow)?;
+                    }
+                }
+                Some(0) => {}
+                Some(_) => {
+                    return Err(record::PresolveError::Invariant(invariant::Error::new(
+                        &"emit::cardinality_non_binary_fixed",
+                    )));
+                }
+                None => {
+                    if kept.is_none() {
+                        return Err(record::PresolveError::Invariant(invariant::Error::new(
+                            &"emit::cardinality_unmapped_free_col",
+                        )));
+                    }
+                    total_free = total_free
+                        .checked_add(1)
+                        .ok_or(record::PresolveError::ArithmeticOverflow)?;
+                }
             }
         }
-        if red_cols.is_empty() {
+        let max_sum = total_fixed_ones
+            .checked_add(total_free)
+            .ok_or(record::PresolveError::ArithmeticOverflow)?;
+        let violated = match card.sense {
+            problem::constraint::CardinalitySense::AtMost => total_fixed_ones > card.rhs,
+            problem::constraint::CardinalitySense::AtLeast => max_sum < card.rhs,
+            problem::constraint::CardinalitySense::Equal => {
+                total_fixed_ones > card.rhs || max_sum < card.rhs
+            }
+        };
+        if violated {
+            return Err(record::PresolveError::Invariant(invariant::Error::new(
+                &"emit::cardinality_infeasible",
+            )));
+        }
+        if red_cols.is_empty()
+            || (matches!(card.sense, problem::constraint::CardinalitySense::AtLeast)
+                && fixed_ones >= card.rhs)
+        {
             continue;
         }
-        let rem_rhs = card.rhs.saturating_sub(fixed_ones);
+        let rem_rhs = card
+            .rhs
+            .checked_sub(fixed_ones)
+            .ok_or(record::PresolveError::ArithmeticOverflow)?;
         let red_cid = problem::constraint::Id::new(
             u32::try_from(red_constraints.len())
                 .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
@@ -469,13 +493,29 @@ pub fn emit_reduced(
         }
     }
 
-    // Record RowMerged records cleanly in row_fates as Joined { into }.
+    // Follow RowMerged chains (e.g. C -> B -> A) to the surviving root before resolving row_fates.
+    let mut row_merged_into: BTreeMap<usize, usize> = BTreeMap::new();
     for rec in &ws.log.records {
-        if let record::Record::RowMerged { into, absorbed } = rec
-            && let (Some(&red_into), Some(rf)) = (
-                orig_cid_to_red.get(&into.slot()),
-                row_fates.get_mut(absorbed.slot()),
-            )
+        if let record::Record::RowMerged { into, absorbed } = rec {
+            row_merged_into.insert(absorbed.slot(), into.slot());
+        }
+    }
+    let max_hops = ws.form.num_orig_constraints;
+    for (&absorbed_slot, &direct_into) in &row_merged_into {
+        let mut root = direct_into;
+        let mut hops = 0_usize;
+        let mut acyclic = true;
+        while let Some(&next) = row_merged_into.get(&root) {
+            hops = hops.saturating_add(1);
+            if hops > max_hops {
+                acyclic = false;
+                break;
+            }
+            root = next;
+        }
+        if acyclic
+            && let (Some(&red_into), Some(rf)) =
+                (orig_cid_to_red.get(&root), row_fates.get_mut(absorbed_slot))
         {
             *rf = postsolve::RowFate::Joined { into: red_into };
         }
@@ -700,5 +740,151 @@ mod tests {
         assert!(emitted.structure.implications.edges().iter().any(|e| {
             e.trigger == trail::Literal::lower(y1, 1) && e.implied == trail::Literal::upper(x, 7)
         }));
+    }
+
+    #[test]
+    fn emit_rejects_referenced_eliminated_col_and_unmapped_indicator_literal() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0, 5).expect("x");
+        let y = b.add_binary().expect("y");
+        b.add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(5), tag(0))
+            .expect("r0");
+        b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        if let Some(flag) = ws.cols.eliminated.get_mut(x.slot()) {
+            *flag = true;
+        }
+        assert!(matches!(
+            emit::emit_reduced(&ws, &prob, None, &mut clk),
+            Err(record::PresolveError::Invariant(_))
+        ));
+
+        let mut b2 = problem::builder::Builder::new();
+        let lit = b2.add_binary().expect("lit");
+        let z = b2.add_integer(0, 5).expect("z");
+        b2.add_indicator(
+            lit,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(z, 1)],
+            problem::scalar::LinearRange::le(3),
+            tag(1),
+        )
+        .expect("ind");
+        b2.objective(vec![(lit, 1), (z, 1)]).expect("obj2");
+        let prob2 = b2.build().expect("prob2");
+        let mut ws2 = working::Working::from_problem(&prob2, None, &mut clk).expect("ws2");
+        ws2.xform.push_substitute(working::Formula {
+            column: u32::try_from(lit.slot()).expect("lit"),
+            denom: 1,
+            rhs: 0,
+            terms: Vec::new(),
+        });
+        assert!(matches!(
+            emit::emit_reduced(&ws2, &prob2, None, &mut clk),
+            Err(record::PresolveError::Invariant(_))
+        ));
+    }
+
+    #[test]
+    fn emit_run_split_uses_orig_bounds_after_post_merge_tightening_and_chains_row_merged() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 5).expect("x0");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let x2 = b.add_integer(0, 5).expect("x2");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                domain::Range::AtMost(8),
+                tag(0),
+            )
+            .expect("r0");
+        let r1 = b
+            .add_linear_domain(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                domain::Range::AtMost(10),
+                tag(1),
+            )
+            .expect("r1");
+        let r2 = b
+            .add_linear_domain(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                domain::Range::AtMost(12),
+                tag(2),
+            )
+            .expect("r2");
+        b.objective(vec![(x0, 1), (x1, 1), (x2, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        // Merge x1 -> x0, then tighten x0 below x1's upper bound before merging x0 -> x2,
+        // and tighten x2 post-merge. RunSplit must still emit original non-inverted bounds.
+        ws.xform.push_merge(working::ParallelMerge {
+            absorbed: u32::try_from(x1.slot()).expect("x1"),
+            rep: u32::try_from(x0.slot()).expect("x0"),
+            absorbed_lower: 0,
+            absorbed_upper: 5,
+            rep_lower: 0,
+        });
+        ws.remove_column_from_rows(u32::try_from(x1.slot()).expect("x1"));
+        if let Some(e) = ws.cols.eliminated.get_mut(x1.slot()) {
+            *e = true;
+        }
+        if let Some(bx) = ws.cols.boxes.get_mut(x0.slot()) {
+            *bx = domain::Bounds::new(0, 4).expect("tight x0");
+        }
+        ws.xform.push_merge(working::ParallelMerge {
+            absorbed: u32::try_from(x0.slot()).expect("x0"),
+            rep: u32::try_from(x2.slot()).expect("x2"),
+            absorbed_lower: 0,
+            absorbed_upper: 4,
+            rep_lower: 0,
+        });
+        ws.remove_column_from_rows(u32::try_from(x0.slot()).expect("x0"));
+        if let Some(e) = ws.cols.eliminated.get_mut(x0.slot()) {
+            *e = true;
+        }
+        if let Some(bx) = ws.cols.boxes.get_mut(x2.slot()) {
+            *bx = domain::Bounds::new(0, 3).expect("tight x2");
+        }
+        // Chained RowMerged: r2 -> r1 -> r0 (only r0 remains live).
+        ws.retire_row(r2.slot());
+        ws.retire_row(r1.slot());
+        ws.log.records.push(record::Record::RowMerged {
+            into: r1,
+            absorbed: r2,
+        });
+        ws.log.records.push(record::Record::RowMerged {
+            into: r0,
+            absorbed: r1,
+        });
+
+        let emitted = emit::emit_reduced(&ws, &prob, None, &mut clk).expect("emit");
+        assert_eq!(emitted.postsolve.runs().len(), 1);
+        let run = emitted.postsolve.runs().first().expect("run");
+        assert_eq!((run.orig_rep_lower, run.orig_rep_upper), (0, 5));
+        assert_eq!(run.members, vec![(x0, 0, 5), (x1, 0, 5)]);
+
+        let row_fates = emitted.postsolve.row_fates().expect("row_fates");
+        let Some(crate::postsolve::RowFate::Kept {
+            constraint: red_r0, ..
+        }) = row_fates.get(r0.slot()).copied()
+        else {
+            panic!("expected r0 to be Kept");
+        };
+        assert_eq!(
+            row_fates.get(r1.slot()).copied(),
+            Some(crate::postsolve::RowFate::Joined { into: red_r0 })
+        );
+        assert_eq!(
+            row_fates.get(r2.slot()).copied(),
+            Some(crate::postsolve::RowFate::Joined { into: red_r0 })
+        );
     }
 }

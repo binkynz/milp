@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{
     row, {builder, fixture},
 };
@@ -208,7 +209,7 @@ fn values_reduced_costs_and_duals_of_a_scaled_column_come_back_in_model_units() 
     };
     assert_eq!(view.value(spend), Some(30_000_000.0));
     assert!((view.value(used).unwrap() - 0.3).abs() < 1e-12);
-    assert!((view.objective() - 0.3).abs() < 1e-12);
+    assert!((view.objective().unwrap() - 0.3).abs() < 1e-12);
     assert_eq!(view.reduced_cost(used), Some(0.0));
     let dual = view.dual(crate::model::row::Id::new(1)).unwrap();
     assert!((dual - 1e-8).abs() < 1e-20, "{dual}");

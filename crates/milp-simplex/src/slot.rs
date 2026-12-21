@@ -2,7 +2,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::index;
+use milp_core::index;
+
 use crate::model::{column, row};
 
 static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);

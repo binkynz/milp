@@ -148,14 +148,9 @@ pub fn read_row_bound_sides(problem: &problem::Problem) -> Vec<BoundSides> {
         .collect()
 }
 
-fn tighten_bound_sides(
-    base: BoundSides,
-    live: domain::Bounds,
-    lo_free: bool,
-    hi_free: bool,
-) -> BoundSides {
-    let pick = |auth, free, tightened| {
-        if auth == SideAuthority::Exact || (free && tightened) {
+fn tighten_bound_sides(base: BoundSides, live: domain::Bounds) -> BoundSides {
+    let pick = |auth, tightened| {
+        if auth == SideAuthority::Exact || tightened {
             SideAuthority::Exact
         } else {
             SideAuthority::Steering
@@ -163,12 +158,8 @@ fn tighten_bound_sides(
     };
     BoundSides::new(
         live,
-        pick(
-            base.lower_auth,
-            lo_free,
-            live.lower() > -domain::BOUND_LIMIT,
-        ),
-        pick(base.upper_auth, hi_free, live.upper() < domain::BOUND_LIMIT),
+        pick(base.lower_auth, live.lower() > -domain::BOUND_LIMIT),
+        pick(base.upper_auth, live.upper() < domain::BOUND_LIMIT),
     )
 }
 
@@ -185,9 +176,7 @@ pub fn read_session_col_bound_sides(
         .map(|(col_id, col)| {
             let base = BoundSides::from_column(col);
             match lp_session.column_bounds(col_id) {
-                Some(live) => {
-                    tighten_bound_sides(base, live, col.lower().is_free(), col.upper().is_free())
-                }
+                Some(live) => tighten_bound_sides(base, live),
                 None => base,
             }
         })
@@ -204,12 +193,11 @@ pub fn read_session_row_bound_sides(
     let mut sides = read_row_bound_sides(problem);
     let mut linear_idx = 0_usize;
     for (cid, con) in problem.constraints().iter() {
-        if let constraint::ConstraintKind::Linear(row) = con.kind() {
+        if let constraint::ConstraintKind::Linear(_) = con.kind() {
             if let Some(live) = lp_session.linear_row_bounds(linear_idx)
                 && let Some(dst) = sides.get_mut(cid.slot())
             {
-                let (lo, hi) = row.range().bounds();
-                *dst = tighten_bound_sides(*dst, live, lo.is_none(), hi.is_none());
+                *dst = tighten_bound_sides(*dst, live);
             }
             linear_idx = linear_idx.saturating_add(1);
         }

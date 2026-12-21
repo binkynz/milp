@@ -794,8 +794,8 @@ fn extreme_i64_bounds_do_not_overflow_lex_or_orbitope_propagation() {
             support: vec![(0, 1), (1, 0)],
         }],
         omega: vec![0, 1],
-        omega_rank: vec![0, 1],
-        tau_sign: 1,
+        omega_rank: vec![Some(0), Some(1)],
+        tau_sign: factors::OrbitalDirection::Upper,
     };
     let mut clk = test_clock();
     let mut bounds_up = vec![(i64::MIN, i64::MAX - 1), (i64::MIN + 1, i64::MAX)];
@@ -810,7 +810,7 @@ fn extreme_i64_bounds_do_not_overflow_lex_or_orbitope_propagation() {
     assert_eq!(bounds_up.get(1), Some(&(i64::MIN + 1, i64::MAX - 1)));
 
     let lex_down = factors::LexFactor {
-        tau_sign: -1,
+        tau_sign: factors::OrbitalDirection::Lower,
         ..lex_up
     };
     let mut bounds_down = vec![(i64::MIN + 5, i64::MAX), (i64::MIN, i64::MAX - 5)];

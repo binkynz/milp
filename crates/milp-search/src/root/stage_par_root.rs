@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{lp_cost, metrics};
@@ -17,7 +17,7 @@ use crate::branch::{eval, store, trail};
 use crate::{self as search, node_tasks, par_root, root_cuts};
 
 pub(super) struct ParRootEntry<'a> {
-    pub(super) before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+    pub(super) before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     pub(super) resumed_lowered: Option<Arc<direct::LoweredModel>>,
     pub(super) resumed_basis: Option<basis::BasisState>,
     pub(super) resumed_lb: Option<number::Rational>,
@@ -27,7 +27,7 @@ pub(super) struct ParRootEntry<'a> {
 }
 
 pub(super) struct Stage3Entry {
-    pub(super) before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+    pub(super) before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     pub(super) lowered: Arc<direct::LoweredModel>,
     pub(super) primary_lp: Box<session::LpSession>,
     pub(super) root_trail: trail::BranchTrail,
@@ -75,7 +75,7 @@ pub(super) fn run_stage_par_root(
         level: active_level,
     });
     let mut root_delta = metrics::MetricsDelta::new();
-    let mut root_trail = trail::BranchTrail::from_model(km, ctx.objective.base_validity);
+    let mut root_trail = trail::BranchTrail::from_model(km);
     budgets::apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings);
 
     let lowered = match resumed_lowered {
@@ -153,7 +153,7 @@ pub(super) fn run_stage_par_root(
                     rctx.held_levels,
                     (mip_policy, rctx.cancel),
                     (rmut.main_clk, rmut.global_clock),
-                )
+                )?
             {
                 return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
                     super::RootStageOutcome::Unbounded {
@@ -246,7 +246,7 @@ pub(super) fn run_stage_par_root(
                     rctx.held_levels,
                     (mip_policy, rctx.cancel),
                     (rmut.main_clk, rmut.global_clock),
-                )
+                )?
             {
                 return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
                     super::RootStageOutcome::Unbounded {
@@ -394,7 +394,7 @@ pub(super) fn run_stage_par_root(
                             rctx.held_levels,
                             (mip_policy, rctx.cancel),
                             (rmut.main_clk, rmut.global_clock),
-                        )
+                        )?
                     {
                         return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
                             super::RootStageOutcome::Unbounded {
@@ -544,7 +544,7 @@ pub(super) fn run_stage_par_root(
                 rctx.held_levels,
                 (mip_policy, rctx.cancel),
                 (rmut.main_clk, rmut.global_clock),
-            )
+            )?
         {
             return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
                 super::RootStageOutcome::Unbounded {

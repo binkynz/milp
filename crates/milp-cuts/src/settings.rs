@@ -372,29 +372,31 @@ impl CutSettings {
             cglp: CglpSettings::default(),
             tree,
         };
-        match policy.strategy {
-            policy::CutStrategy::Conservative => {
-                settings.gomory.candidates = policy::PositiveCount::const_new(24);
-                settings.cglp.max_disjunctions = policy::PositiveCount::const_new(2);
-                settings.knapsack.max_dp_cover = policy::PositiveCount::const_new(16);
-                tree.bound_distance_horizon_ppm = 25_000;
-                tree.backoff_scale = policy::PositiveCount::const_new(1);
-                tree.work_share_ppm = 40_000;
-            }
-            policy::CutStrategy::Balanced => {}
-            policy::CutStrategy::Aggressive => {
-                settings.gomory.candidates = policy::PositiveCount::const_new(128);
-                settings.cglp.max_disjunctions = policy::PositiveCount::const_new(16);
-                settings.knapsack.max_dp_cover = policy::PositiveCount::const_new(384);
-                tree.bound_distance_horizon_ppm = 100_000;
-                tree.backoff_scale = policy::PositiveCount::const_new(3);
-                tree.work_share_ppm = 125_000;
-            }
-            // `CutStrategy` is `#[non_exhaustive]`; retain balanced defaults outside debug builds.
-            other => {
-                debug_assert!(false, "unhandled CutStrategy variant: {other:?}");
-            }
-        }
+        settings.gomory.candidates = policy.strategy.select(
+            policy::PositiveCount::const_new(24),
+            settings.gomory.candidates,
+            policy::PositiveCount::const_new(128),
+        );
+        settings.cglp.max_disjunctions = policy.strategy.select(
+            policy::PositiveCount::const_new(2),
+            settings.cglp.max_disjunctions,
+            policy::PositiveCount::const_new(16),
+        );
+        settings.knapsack.max_dp_cover = policy.strategy.select(
+            policy::PositiveCount::const_new(16),
+            settings.knapsack.max_dp_cover,
+            policy::PositiveCount::const_new(384),
+        );
+        tree.bound_distance_horizon_ppm =
+            policy
+                .strategy
+                .select(25_000, tree.bound_distance_horizon_ppm, 100_000);
+        tree.backoff_scale = policy.strategy.select(
+            policy::PositiveCount::const_new(1),
+            tree.backoff_scale,
+            policy::PositiveCount::const_new(3),
+        );
+        tree.work_share_ppm = policy.strategy.select(40_000, tree.work_share_ppm, 125_000);
         settings.tree = tree;
 
         settings

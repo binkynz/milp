@@ -124,6 +124,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         }
         let mut cur_trail = base_trail.clone();
         prop.rollback_to(base_prop_mark);
+        prop.record_pending_work(clock);
         tracker.reset_states_from_trail(&cur_trail, clock);
 
         let mut best_partial: Option<dfs::PartialSnapshot> = None;

@@ -68,10 +68,10 @@ enum WarmProbeMode {
 // candidate ray, or a reason to stop.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Dual {
-    pub(in crate::dual) pricing: pricing::Pricing,
-    pub(in crate::dual) step: iteration::StepState,
-    pub(in crate::dual) session: session::Session,
-    pub(in crate::dual) telemetry: iteration::Telemetry,
+    pricing: pricing::Pricing,
+    step: iteration::StepState,
+    session: session::Session,
+    telemetry: iteration::Telemetry,
     clocked_touched: counter::Touched,
     clocked_work: counter::touched::ClockWorkDeltas,
     warm_probe: WarmProbeMode,

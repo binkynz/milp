@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 use milp_exact::value;
 
 use crate::bound::{correction, effort, evaluation, proof, shift};
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::index::Key as _;
 use crate::model::{self, builder, column, objective, row, term};
 use crate::session;
 use crate::{cert, policy, scale, slot, solve, state};
@@ -172,6 +172,13 @@ impl Root {
     // Drops the last shift's combination: every root request starts with it, whether or not it
     // reaches a reading to shift.
     pub(super) fn forget(&mut self) {
+        self.last = None;
+    }
+
+    // Clears both the cached interior dual point and the last shifted combination when the active
+    // objective's coefficients are replaced under the same objective id.
+    pub(super) fn clear(&mut self) {
+        self.found = None;
         self.last = None;
     }
 
@@ -791,5 +798,30 @@ mod tests {
             assert_eq!(outcome, super::TryOutcome::BudgetExhausted);
             assert_eq!(seen, [(0, 100)]);
         }
+    }
+
+    #[test]
+    fn replace_objective_clears_cached_root_interior() {
+        use std::sync::Arc;
+
+        use crate::bound::shift;
+        use crate::model::{builder, fixture, row};
+        use crate::policy;
+
+        let mut b = builder::Builder::new();
+        let x = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x, 1)]), row::Range::AtLeast(2))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x, 1)])).unwrap();
+        let mut sess = session::Session::new(Arc::new(b.build()), policy::SimplexPolicy::default());
+        let obj_id = sess.state.costs().objective();
+        sess.proofs.root.found = Some(super::CachedInterior {
+            objective: obj_id,
+            result: Err(shift::Declined::Unverified),
+        });
+        assert!(sess.proofs.root.found.is_some());
+        sess.replace_objective(fixture::terms([(x, 3)])).unwrap();
+        assert!(sess.proofs.root.found.is_none());
+        assert!(sess.proofs.root.last.is_none());
     }
 }

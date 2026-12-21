@@ -130,7 +130,7 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
                     base_counts.levels_done, cand_counts.levels_done
                 ));
             }
-            if anytime.level_gap_common > 0 && anytime.level_adjusted_gap_ratio > 1.01 {
+            if anytime.level_gap_common > 0 && exceeds(anytime.level_adjusted_gap_ratio, 1.01) {
                 gate_failures.push(format!(
                     "low-budget gate: aggregate optimality gap regressed (level_adjusted_gap_ratio={:.4}x > 1.01x)",
                     anytime.level_adjusted_gap_ratio
@@ -138,7 +138,7 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
             }
             let improved_progress = cand_counts.levels_done > base_counts.levels_done
                 || (anytime.level_gap_common > 0 && anytime.level_adjusted_gap_ratio < 0.99);
-            if anytime.geomean_work_ratio > 1.02 && !improved_progress {
+            if exceeds(anytime.geomean_work_ratio, 1.02) && !improved_progress {
                 gate_failures.push(format!(
                     "low-budget gate: aggregate deterministic work regressed (geomean_work_ratio={:.4}x > 1.02x)",
                     anytime.geomean_work_ratio
@@ -222,9 +222,9 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
                 }
             }
             if anytime.gap_integral.common > 0
-                && anytime.gap_integral.geomean_ratio > 1.015
+                && exceeds(anytime.gap_integral.geomean_ratio, 1.015)
                 && gap.common > 0
-                && gap.geomean_gap_ratio > 1.015
+                && exceeds(gap.geomean_gap_ratio, 1.015)
             {
                 gate_failures.push(format!(
                     "dev gate: aggregate gap regressed (gap_integral={:.4}x > 1.015x and geomean_gap_ratio={:.4}x > 1.015x)",
@@ -235,6 +235,10 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
     }
 
     gate_failures
+}
+
+fn exceeds(ratio: f64, threshold: f64) -> bool {
+    !ratio.is_finite() || ratio > threshold
 }
 
 fn check_miplib_counts(
@@ -1204,5 +1208,112 @@ mod tests {
             .gate_failures
             .is_empty()
         );
+    }
+
+    #[test]
+    fn infer_sense_ignores_best_bound_and_does_not_invert_min_objective() {
+        let base = vec![miplib_row(
+            "m_best", "feasible", "open", "90", "-", "best:100", 50,
+        )];
+        let cand = vec![miplib_row(
+            "m_best", "feasible", "open", "85", "-", "best:100", 50,
+        )];
+        let summary = diff::evaluate_diff(&base, &cand, diff::Gate::None).unwrap();
+        assert_eq!(summary.primal_wl.wins, 1);
+        assert_eq!(summary.primal_wl.losses, 0);
+    }
+
+    #[test]
+    fn relative_gap_filters_non_finite_and_gates_reject_nan() {
+        assert_eq!(diff::compute_relative_gap_str("-1e308", "1e308"), None);
+
+        let base = vec![low_budget_row(
+            "nan_inst#p0",
+            "feasible",
+            "open",
+            1000,
+            1,
+            true,
+            Some(0.2),
+        )];
+        let cand = vec![low_budget_row(
+            "nan_inst#p0",
+            "feasible",
+            "open",
+            1000,
+            1,
+            true,
+            Some(f64::NAN),
+        )];
+        let lb = diff::evaluate_diff(&base, &cand, diff::Gate::LowBudget).unwrap();
+        assert!(lb.findings.gate_failures.is_empty());
+
+        let mut acc = super::eval::PairAccumulator::default();
+        acc.paired_base.push(base.first().unwrap());
+        acc.paired_cand.push(cand.first().unwrap());
+        let counts = diff::SummaryCounts::tally(&acc.paired_base);
+        let gap = diff::GapComparison {
+            common: 1,
+            mean_base_gap: 0.0,
+            mean_cand_gap: 0.0,
+            geomean_gap_ratio: f64::NAN,
+        };
+        let dual_gap = diff::DualGapComparison {
+            common: 0,
+            mean_base_gap: 0.0,
+            mean_cand_gap: 0.0,
+            geomean_ratio: 1.0,
+        };
+        let anytime = diff::AnytimeComparison {
+            base_work: 1000,
+            cand_work: 1000,
+            geomean_work_ratio: 1.0,
+            level_gap_common: 1,
+            level_adjusted_gap_ratio: f64::NAN,
+            cand_mean_root_heur_pct: None,
+            cand_mean_root_lp_pct: None,
+            gap_integral: diff::IntegralComparison {
+                common: 1,
+                mean_base: 0.0,
+                mean_cand: 0.0,
+                geomean_ratio: f64::NAN,
+                better: 0,
+                same: 0,
+                worse: 0,
+            },
+            primal_integral: diff::IntegralComparison {
+                common: 0,
+                mean_base: 0.0,
+                mean_cand: 0.0,
+                geomean_ratio: 1.0,
+                better: 0,
+                same: 0,
+                worse: 0,
+            },
+            tree_estimate: diff::TreeEstimateComparison {
+                progress_common: 0,
+                mean_base_progress: 0.0,
+                mean_cand_progress: 0.0,
+                error_common: 0,
+                mean_base_error: 0.0,
+                mean_cand_error: 0.0,
+                error_better: 0,
+                error_same: 0,
+                error_worse: 0,
+            },
+        };
+        let inputs = super::GateInputs {
+            acc: &acc,
+            base_counts: &counts,
+            cand_counts: &counts,
+            gap: &gap,
+            published_dual_gap: &dual_gap,
+            anytime: &anytime,
+            has_multi_perm: false,
+            all_cand_wrong: 0,
+            all_cand_timeout: 0,
+        };
+        assert!(!super::evaluate_gate(diff::Gate::LowBudget, &inputs).is_empty());
+        assert!(!super::evaluate_gate(diff::Gate::Dev { max_inc_drop: None }, &inputs).is_empty());
     }
 }

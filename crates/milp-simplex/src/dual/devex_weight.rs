@@ -10,10 +10,11 @@
 
 use std::ops::Range;
 
+use milp_core::index::{self, Key as _};
+
 use crate::basis::{inverse, maintenance, workspace};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{devex, pricing, tally};
-use crate::index::{self, Key as _};
 use crate::policy;
 use crate::session::{self, snapshot};
 use crate::slot;
@@ -698,9 +699,10 @@ enum Keys {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index::Key as _;
+
     use crate::counter::diagnostics as counter_diag;
     use crate::dual::{devex_weight as weight, pricing, tally};
-    use crate::index::Key as _;
     use crate::policy;
     use crate::session::snapshot;
     use crate::slot;

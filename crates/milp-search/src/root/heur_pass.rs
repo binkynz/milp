@@ -21,11 +21,11 @@ pub(super) fn try_certify_unbounded_at_incumbent(
     held_levels: proof::HeldLevels<'_>,
     opts: (&policy::MipPolicy, Option<&clock::CancelToken>),
     clocks: (&mut clock::DetClock, &mut clock::GlobalClock),
-) -> Option<proof::Ray> {
+) -> Result<Option<proof::Ray>, search::SearchError> {
     let (main_clk, global_clock) = clocks;
     let rem = search::remaining_work_sub_ticks(opts.0, global_clock);
     if rem == Some(0) {
-        return None;
+        return Ok(None);
     }
     let res = search::with_optional_stop_frame(main_clk, rem, |active_clk| {
         pure_lp::ray::original_ray_at_with_held_levels(
@@ -37,29 +37,23 @@ pub(super) fn try_certify_unbounded_at_incumbent(
             opts,
             active_clk,
         )
-        .ok()
     });
     let d = main_clk.take_delta();
     if d.sub_ticks() > 0 {
         global_clock.merge_deltas([d]);
     }
-    res
+    Ok(res?.ok())
 }
 
 pub(super) fn build_safe_reduced_cost_table(
     ctx: &state::LevelContext,
     raw: Option<&verify::RawReducedCostBundle>,
     fixings: &reduced_costs::GlobalFixingTable,
-    before_lp_fixings: &[(problem::column::Id, bool, i64)],
+    before_lp_fixings: &[(problem::column::Id, domain::Side, i64)],
 ) -> Option<reduced_costs::SafeReducedCostTable> {
     let bundle = raw?;
     let mut existing = fixings.active_slice(ctx.objective.active_level, None);
-    for &(column, is_lower, value) in before_lp_fixings {
-        let side = if is_lower {
-            domain::Side::Lower
-        } else {
-            domain::Side::Upper
-        };
+    for &(column, side, value) in before_lp_fixings {
         existing.push(reduced_costs::GlobalFixing::new(
             column,
             side,

@@ -69,9 +69,12 @@ pub fn verify_duals(
             .iter()
             .map(num_bigint::BigInt::to_i128)
             .collect::<Option<Vec<_>>>()
-        && let Some(res) = verify_duals_i128(ctx, &y_i128, den_i128)
     {
-        return res;
+        match verify_duals_i128(ctx, &y_i128, den_i128) {
+            super::FastCheck::Verified(res) => return Some(res),
+            super::FastCheck::Rejected => return None,
+            super::FastCheck::Overflow => {}
+        }
     }
 
     verify_duals_big(ctx, y_n_nums, y_den)
@@ -98,9 +101,12 @@ pub fn verify_duals_and_bound(
             .iter()
             .map(num_bigint::BigInt::to_i128)
             .collect::<Option<Vec<_>>>()
-        && let Some(res) = verify_duals_and_bound_i128(ctx, &y_i128, den_i128)
     {
-        return res;
+        match verify_duals_and_bound_i128(ctx, &y_i128, den_i128) {
+            super::FastCheck::Verified(res) => return Some(res),
+            super::FastCheck::Rejected => return None,
+            super::FastCheck::Overflow => {}
+        }
     }
 
     verify_duals_and_bound_big(ctx, y_n_nums, y_den)
@@ -110,70 +116,96 @@ fn compute_rc_i128(
     ctx: &super::EvalContext<'_>,
     y_n_nums: &[i128],
     y_den: i128,
-) -> Option<Option<Vec<i128>>> {
+) -> super::FastCheck<Vec<i128>> {
     for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
-        let r_idx = usize::try_from(r_slot).ok()?;
-        let row = ctx.rows.get(r_idx)?;
-        let status = *ctx.row_statuses.get(r_idx)?;
+        let Ok(r_idx) = usize::try_from(r_slot) else {
+            return super::FastCheck::Overflow;
+        };
+        let (Some(row), Some(&status)) = (ctx.rows.get(r_idx), ctx.row_statuses.get(r_idx)) else {
+            return super::FastCheck::Overflow;
+        };
         if !dual_row_sign_ok(row, status, super::SignClass::of_i128(y)) {
-            return Some(None);
+            return super::FastCheck::Rejected;
         }
     }
 
     let mut rc_nums = Vec::with_capacity(ctx.cols.len());
     for &c in ctx.costs_min {
-        rc_nums.push(i128::from(c).checked_mul(y_den)?);
+        let Some(scaled) = i128::from(c).checked_mul(y_den) else {
+            return super::FastCheck::Overflow;
+        };
+        rc_nums.push(scaled);
     }
     for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
         if y == 0 {
             continue;
         }
-        let r_idx = usize::try_from(r_slot).ok()?;
-        let row = ctx.rows.get(r_idx)?;
+        let Ok(r_idx) = usize::try_from(r_slot) else {
+            return super::FastCheck::Overflow;
+        };
+        let Some(row) = ctx.rows.get(r_idx) else {
+            return super::FastCheck::Overflow;
+        };
         for &(c_idx, coeff) in row.terms {
-            let prod = i128::from(coeff).checked_mul(y)?;
-            let slot = rc_nums.get_mut(c_idx)?;
-            *slot = slot.checked_sub(prod)?;
+            let Some(prod) = i128::from(coeff).checked_mul(y) else {
+                return super::FastCheck::Overflow;
+            };
+            let Some(slot) = rc_nums.get_mut(c_idx) else {
+                return super::FastCheck::Overflow;
+            };
+            let Some(next) = slot.checked_sub(prod) else {
+                return super::FastCheck::Overflow;
+            };
+            *slot = next;
         }
     }
 
     for ((col, &status), &rc) in ctx.cols.iter().zip(ctx.col_statuses).zip(&rc_nums) {
         if !rc_sign_ok(col, status, super::SignClass::of_i128(rc)) {
-            return Some(None);
+            return super::FastCheck::Rejected;
         }
     }
 
-    Some(Some(rc_nums))
+    super::FastCheck::Verified(rc_nums)
 }
 
 fn verify_duals_i128(
     ctx: &super::EvalContext<'_>,
     y_n_nums: &[i128],
     y_den: i128,
-) -> Option<Option<super::DualCheck>> {
-    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den)? {
-        Some(rc) => rc,
-        None => return Some(None),
+) -> super::FastCheck<super::DualCheck> {
+    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den) {
+        super::FastCheck::Verified(rc) => rc,
+        super::FastCheck::Rejected => return super::FastCheck::Rejected,
+        super::FastCheck::Overflow => return super::FastCheck::Overflow,
     };
 
     match ctx.need_duals {
-        super::NeedDuals::ScaledOnly => Some(Some(super::DualCheck::VerifiedOnly)),
+        super::NeedDuals::ScaledOnly => super::FastCheck::Verified(super::DualCheck::VerifiedOnly),
         super::NeedDuals::Yes => {
             let mut duals_min = vec![number::Rational::zero(); ctx.rows.len()];
             for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
-                let r_idx = usize::try_from(r_slot).ok()?;
+                let Ok(r_idx) = usize::try_from(r_slot) else {
+                    return super::FastCheck::Overflow;
+                };
                 if let Some(dst) = duals_min.get_mut(r_idx) {
-                    *dst = super::rational_from_i128_pair(y, y_den);
+                    let Some(val) = super::rational_from_i128_pair(y, y_den) else {
+                        return super::FastCheck::Overflow;
+                    };
+                    *dst = val;
                 }
             }
-            let reduced_costs_min = rc_nums
+            let Some(reduced_costs_min) = rc_nums
                 .into_iter()
                 .map(|rc| super::rational_from_i128_pair(rc, y_den))
-                .collect();
-            Some(Some(super::DualCheck::Exact {
+                .collect::<Option<Vec<_>>>()
+            else {
+                return super::FastCheck::Overflow;
+            };
+            super::FastCheck::Verified(super::DualCheck::Exact {
                 duals_min,
                 reduced_costs_min,
-            }))
+            })
         }
     }
 }
@@ -182,31 +214,53 @@ fn verify_duals_and_bound_i128(
     ctx: &super::EvalContext<'_>,
     y_n_nums: &[i128],
     y_den: i128,
-) -> Option<Option<number::Rational>> {
-    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den)? {
-        Some(rc) => rc,
-        None => return Some(None),
+) -> super::FastCheck<number::Rational> {
+    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den) {
+        super::FastCheck::Verified(rc) => rc,
+        super::FastCheck::Rejected => return super::FastCheck::Rejected,
+        super::FastCheck::Overflow => return super::FastCheck::Overflow,
     };
 
-    let mut obj_num = ctx.offset_min.checked_mul(y_den)?;
+    let Some(mut obj_num) = ctx.offset_min.checked_mul(y_den) else {
+        return super::FastCheck::Overflow;
+    };
     for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
         if y == 0 {
             continue;
         }
-        let r_idx = usize::try_from(r_slot).ok()?;
-        let row = ctx.rows.get(r_idx)?;
+        let Ok(r_idx) = usize::try_from(r_slot) else {
+            return super::FastCheck::Overflow;
+        };
+        let Some(row) = ctx.rows.get(r_idx) else {
+            return super::FastCheck::Overflow;
+        };
         let side = if y > 0 { row.box_lower } else { row.box_upper };
-        obj_num = obj_num.checked_add(y.checked_mul(i128::from(side))?)?;
+        let Some(term) = y.checked_mul(i128::from(side)) else {
+            return super::FastCheck::Overflow;
+        };
+        let Some(next) = obj_num.checked_add(term) else {
+            return super::FastCheck::Overflow;
+        };
+        obj_num = next;
     }
     for (col, &rc) in ctx.cols.iter().zip(&rc_nums) {
         if rc == 0 {
             continue;
         }
         let side = if rc > 0 { col.lower } else { col.upper };
-        obj_num = obj_num.checked_add(rc.checked_mul(i128::from(side))?)?;
+        let Some(term) = rc.checked_mul(i128::from(side)) else {
+            return super::FastCheck::Overflow;
+        };
+        let Some(next) = obj_num.checked_add(term) else {
+            return super::FastCheck::Overflow;
+        };
+        obj_num = next;
     }
 
-    Some(Some(super::rational_from_i128_pair(obj_num, y_den)))
+    match super::rational_from_i128_pair(obj_num, y_den) {
+        Some(val) => super::FastCheck::Verified(val),
+        None => super::FastCheck::Overflow,
+    }
 }
 
 fn compute_at_y_big(
@@ -303,7 +357,7 @@ fn verify_duals_big(
                 }
                 let r_idx = usize::try_from(r_slot).ok()?;
                 if let Some(dst) = duals_min.get_mut(r_idx) {
-                    *dst = super::rational_from_big_pair_with_scratch(y, y_den, &mut gcd_scratch);
+                    *dst = super::rational_from_big_pair_with_scratch(y, y_den, &mut gcd_scratch)?;
                 }
             }
             let reduced_costs_min = at_y
@@ -312,9 +366,9 @@ fn verify_duals_big(
                 .zip(ctx.costs_min)
                 .map(|((rc_num, unpert), &c)| {
                     if unpert {
-                        number::Rational::from(i128::from(c))
+                        Some(number::Rational::from(i128::from(c)))
                     } else if rc_num.is_zero() {
-                        number::Rational::zero()
+                        Some(number::Rational::zero())
                     } else {
                         super::rational_from_owned_big_pair_with_scratch(
                             rc_num,
@@ -323,7 +377,7 @@ fn verify_duals_big(
                         )
                     }
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()?;
 
             Some(super::DualCheck::Exact {
                 duals_min,
@@ -384,9 +438,5 @@ fn verify_duals_and_bound_big(
     }
 
     let mut scratch = rational::GcdScratch::new();
-    Some(super::rational_from_owned_big_pair_with_scratch(
-        obj_num,
-        y_den,
-        &mut scratch,
-    ))
+    super::rational_from_owned_big_pair_with_scratch(obj_num, y_den, &mut scratch)
 }

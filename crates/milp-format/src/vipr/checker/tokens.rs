@@ -13,6 +13,7 @@ impl<'t> Tokens<'t> {
     const MAX_FRACTION_DIGITS: usize = 4096;
 
     /// Tokenizes VIPR `text`, skipping `%` comment lines anywhere in the input.
+    #[must_use]
     pub fn new(text: &'t str) -> Tokens<'t> {
         let words = text
             .lines()
@@ -23,6 +24,7 @@ impl<'t> Tokens<'t> {
     }
 
     /// Returns the number of unconsumed tokens remaining.
+    #[must_use]
     pub fn remaining(&self) -> usize {
         self.words.len().saturating_sub(self.at)
     }
@@ -79,6 +81,7 @@ impl<'t> Tokens<'t> {
     }
 
     /// Peeks at the next token without consuming it.
+    #[must_use]
     pub fn peek(&self) -> Option<&'t str> {
         self.words.get(self.at).copied()
     }

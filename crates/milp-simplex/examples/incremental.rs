@@ -36,7 +36,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let incumbent = match sess.solve_with_clock(request, None, &mut det_clock)? {
         solve::Outcome::Optimal(view) => {
             let proven = view.safe()?.and_then(|safe| safe.value().ceil());
-            println!("level 1 price: {} (proven >= {proven:?})", view.objective());
+            println!(
+                "level 1 price: {} (proven >= {proven:?})",
+                view.objective()?
+            );
             price
                 .iter()
                 .map(|&(source, cost)| view.value(source).map(|v| v.round() as i64 * cost))
@@ -58,7 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let amounts: Vec<f64> = sources.iter().filter_map(|&s| view.value(s)).collect();
         println!(
             "level 2 min first source: {} (amounts = {amounts:?})",
-            view.objective()
+            view.objective()?
         );
     }
 
@@ -68,14 +71,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         row::Range::AtLeast(2),
     )?;
     if let solve::Outcome::Optimal(view) = sess.solve_with_clock(request, None, &mut det_clock)? {
-        println!("after cut first_source = {}", view.objective());
+        println!("after cut first_source = {}", view.objective()?);
     }
 
     // Compact dropped rows into a rebuilt session (carrying the basis and weights), and verify
     // hot-start vs. snapshot usage on a separate fresh copy.
     let mut rebuilt = sess.rebuild(&[cut_row], snapshot::Weights::Keep)?;
     if let solve::Outcome::Optimal(view) = rebuilt.engine().solve(request)? {
-        println!("rebuilt without cut: first_source = {}", view.objective());
+        println!("rebuilt without cut: first_source = {}", view.objective()?);
     }
 
     // Resume or reload back to root state after undoing modifications.

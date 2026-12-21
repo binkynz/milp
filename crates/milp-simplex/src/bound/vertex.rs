@@ -8,9 +8,9 @@
 
 mod grid;
 
+use milp_core::index::Key as _;
 use milp_exact::wide;
 
-use crate::index::Key as _;
 use crate::state;
 use crate::{model, scale, slot};
 use crate::{policy, session};

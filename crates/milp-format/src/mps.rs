@@ -39,6 +39,7 @@ impl Mps {
 
     /// Creates an `Mps` model from its problem `name`, optimization `sense`, and data `sections`,
     /// using the default infinity threshold of `10^20`.
+    #[must_use]
     pub fn new(name: String, sense: Sense, sections: Sections) -> Mps {
         Mps {
             name,
@@ -50,76 +51,91 @@ impl Mps {
     }
 
     /// Problem name from the `NAME` header.
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Optimization direction (`Minimise` by default unless `OBJSENSE` specifies `MAX`).
+    #[must_use]
     pub fn sense(&self) -> Sense {
         self.sense
     }
 
     /// Selected objective row name from an `OBJNAME` section, if present.
+    #[must_use]
     pub fn objname(&self) -> Option<&str> {
         self.objname.as_deref()
     }
 
     /// Returns a copy with `objname` replaced.
+    #[must_use]
     pub fn with_objname(self, objname: Option<String>) -> Mps {
         Mps { objname, ..self }
     }
 
     /// Rows in file order.
+    #[must_use]
     pub fn rows(&self) -> &[Row] {
         self.sections.rows()
     }
 
     /// Columns in file order.
+    #[must_use]
     pub fn columns(&self) -> &[Column] {
         self.sections.columns()
     }
 
     /// Right-hand-side entries in file order.
+    #[must_use]
     pub fn rhs(&self) -> &[Entry] {
         self.sections.rhs()
     }
 
     /// Range entries in file order.
+    #[must_use]
     pub fn ranges(&self) -> &[Entry] {
         self.sections.ranges()
     }
 
     /// Bound records in file order.
+    #[must_use]
     pub fn bounds(&self) -> &[Bound] {
         self.sections.bounds()
     }
 
     /// Indicator constraints declared in the `INDICATORS` section in file order.
+    #[must_use]
     pub fn indicators(&self) -> &[Indicator] {
         self.sections.indicators()
     }
 
     /// Special Ordered Set declarations from the `SOS` section in file order.
+    #[must_use]
     pub fn sos(&self) -> &[Sos] {
         self.sections.sos()
     }
 
     /// Returns a copy with `name` replaced.
+    #[must_use]
     pub fn with_name(self, name: String) -> Mps {
         Mps { name, ..self }
     }
 
     /// Magnitude threshold at or above which bounds, RHS, or ranges are interpreted as infinite.
+    #[must_use]
     pub fn infinity(&self) -> &decimal::Decimal {
         &self.infinity
     }
 
     /// Returns a copy with a custom `infinity` threshold.
+    #[must_use]
     pub fn with_infinity(self, infinity: decimal::Decimal) -> Mps {
         Mps { infinity, ..self }
     }
 
     /// Returns a copy with its `BOUNDS` section replaced by `bounds`.
+    #[must_use]
     pub fn with_bounds(self, bounds: Vec<Bound>) -> Mps {
         Mps {
             sections: self.sections.with_bounds(bounds),
@@ -128,6 +144,7 @@ impl Mps {
     }
 
     /// Returns a copy with its `INDICATORS` section replaced by `indicators`.
+    #[must_use]
     pub fn with_indicators(self, indicators: Vec<Indicator>) -> Mps {
         Mps {
             sections: self.sections.with_indicators(indicators),
@@ -136,6 +153,7 @@ impl Mps {
     }
 
     /// Returns a copy with its `SOS` section replaced by `sos`.
+    #[must_use]
     pub fn with_sos(self, sos: Vec<Sos>) -> Mps {
         Mps {
             sections: self.sections.with_sos(sos),
@@ -144,6 +162,7 @@ impl Mps {
     }
 
     /// Returns a copy with all `RHS` entries targeting `row` removed.
+    #[must_use]
     pub fn without_rhs_row(mut self, row: usize) -> Mps {
         self.sections.drop_rhs_row(row);
         self
@@ -171,6 +190,7 @@ impl Mps {
 
     /// Index of the primary objective row (matching `OBJNAME` if set, otherwise the first `N` /
     /// free row), if present.
+    #[must_use]
     pub fn objective(&self) -> Option<usize> {
         if let Some(ref target) = self.objname {
             return self
@@ -189,16 +209,19 @@ impl Mps {
 
     /// Resolves each column's integrality kind from `INTORG`/`INTEND` markers and `LI`/`UI`/`BV`
     /// bounds.
+    #[must_use]
     pub fn kinds(&self) -> Vec<core_raw::RawVarKind> {
         lowering::Boxing::new(self).kinds()
     }
 
     /// Returns `true` if any column is marked integer or binary.
+    #[must_use]
     pub fn has_integers(&self) -> bool {
         self.kinds().contains(&core_raw::RawVarKind::Integer)
     }
 
     /// Returns the sorted zero-based indices of all integer or binary columns.
+    #[must_use]
     pub fn integer_indices(&self) -> Vec<usize> {
         self.kinds()
             .into_iter()
@@ -282,6 +305,7 @@ pub struct LoweringOptions {
 
 impl LoweringOptions {
     /// Creates lowering options with `scale` and `cardinality` policies.
+    #[must_use]
     pub const fn new(
         scale: scale::ScalePolicy,
         cardinality: CardinalityLowering,

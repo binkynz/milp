@@ -131,16 +131,19 @@ impl working::Working {
         row: &working::RowState,
     ) -> working::SingletonOutcome {
         let a = i128::from(coeff);
-        let div_exact = |side: i64| -> Option<Option<i64>> {
+        let div_exact = |side: i64| -> working::BoundUpdate<i64> {
             let v = i128::from(side);
             if v % a != 0 {
-                return None;
+                return working::BoundUpdate::Rejected;
             }
             let q = v / a;
             if !column::Bounds::admits(q) {
-                return None;
+                return working::BoundUpdate::Rejected;
             }
-            Some(i64::try_from(q).ok())
+            match i64::try_from(q) {
+                Ok(val) => working::BoundUpdate::Finite(val),
+                Err(_) => working::BoundUpdate::Rejected,
+            }
         };
         let (raw_lo, raw_hi) = if a > 0 {
             (row.lower, row.upper)
@@ -149,15 +152,17 @@ impl working::Working {
         };
         let cand_lo = match raw_lo {
             Some(side) => match div_exact(side) {
-                Some(q) => q,
-                None => return working::SingletonOutcome::Kept,
+                working::BoundUpdate::Finite(q) => Some(q),
+                working::BoundUpdate::Unbounded => None,
+                working::BoundUpdate::Rejected => return working::SingletonOutcome::Kept,
             },
             None => None,
         };
         let cand_hi = match raw_hi {
             Some(side) => match div_exact(side) {
-                Some(q) => q,
-                None => return working::SingletonOutcome::Kept,
+                working::BoundUpdate::Finite(q) => Some(q),
+                working::BoundUpdate::Unbounded => None,
+                working::BoundUpdate::Rejected => return working::SingletonOutcome::Kept,
             },
             None => None,
         };

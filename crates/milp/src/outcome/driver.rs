@@ -258,10 +258,16 @@ fn run_solve(
 
     let rescale_opt = prob_ref.rescale();
     let senses = input.built.senses();
+    let level_to_objective: Vec<usize> = prob_ref
+        .objectives()
+        .levels()
+        .map(|(_, lvl)| lvl.objective().slot())
+        .collect();
     let mut bridge = ObserverBridge {
         inner: observer,
         rescale: rescale_opt,
         senses,
+        level_to_objective: &level_to_objective,
     };
 
     let mut driver = mip_search::KernelSearchDriver::new();
@@ -294,12 +300,18 @@ struct ObserverBridge<'obs, 'prob> {
     inner: Option<&'obs mut dyn outcome::Observer>,
     rescale: Option<&'prob milp_core::scale::Rescale>,
     senses: &'prob [model::Sense],
+    level_to_objective: &'prob [usize],
 }
 
 impl mip_search::SearchObserver for ObserverBridge<'_, '_> {
     fn on_event(&mut self, event: &mip_search::SearchEvent) {
         if let Some(obs) = self.inner.as_deref_mut()
-            && let Some(public_ev) = translate::translate_event(event, self.rescale, self.senses)
+            && let Some(public_ev) = translate::translate_event(
+                event,
+                self.rescale,
+                self.senses,
+                self.level_to_objective,
+            )
         {
             obs.on_event(&public_ev);
         }

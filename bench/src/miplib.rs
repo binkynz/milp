@@ -472,7 +472,7 @@ fn evaluate_miplib_outcome(
         budget,
         node_limit,
     } = *ctx;
-    let status = outcome_status_str(out, timed_out);
+    let status = runner::outcome_status_str(out, timed_out);
     let objective = out.objective().map(|r| r.to_big());
     let bound = match status {
         "infeasible" | "unbounded" => None,
@@ -561,7 +561,7 @@ fn evaluate_miplib_outcome(
         .max(stats.work_units)
         .max(recorder.last_event_work);
     let detail = if detail == "-" {
-        let base_detail = runner::stop_detail(out, status, clock_work, budget);
+        let base_detail = runner::stop_detail(out, status, timed_out, clock_work, budget);
         if let Some(nodes) = node_limit
             && matches!(status, "feasible" | "unknown")
             && (base_detail == "-" || base_detail == "node_limit")
@@ -599,8 +599,8 @@ fn evaluate_miplib_outcome(
         outcome: crate::BenchOutcome {
             status: status.to_owned(),
             verdict,
-            objective: fmt_rat(objective.as_ref()),
-            bound: fmt_rat(bound.as_ref()),
+            objective: crate::fmt_big_rat(objective.as_ref()),
+            bound: crate::fmt_big_rat(bound.as_ref()),
             published: published_str.to_owned(),
             check: check_str,
             detail,
@@ -624,40 +624,6 @@ fn evaluate_miplib_outcome(
             tree_estimate_error,
         },
         phases: Some(phases),
-    }
-}
-
-fn outcome_status_str(out: &outcome::Outcome, timed_out: bool) -> &'static str {
-    match out {
-        outcome::Outcome::Optimal(_) => "optimal",
-        outcome::Outcome::Feasible(_) => "feasible",
-        outcome::Outcome::Infeasible(_) => "infeasible",
-        outcome::Outcome::Unbounded(_) => "unbounded",
-        outcome::Outcome::Unknown(unk) if unk.is_infeasible_or_unbounded() => {
-            "infeasible-or-unbounded"
-        }
-        outcome::Outcome::Unknown(unk)
-            if timed_out || unk.reason() == outcome::StopReason::Cancelled =>
-        {
-            "timeout"
-        }
-        outcome::Outcome::Unknown(_) => "unknown",
-        _ => "unknown",
-    }
-}
-
-fn fmt_rat(v: Option<&num_rational::BigRational>) -> String {
-    match v {
-        None => "-".to_owned(),
-        Some(r) if r.is_integer() => r.numer().to_string(),
-        Some(r) => {
-            let s = r.to_string();
-            if s.len() <= 32 {
-                s
-            } else {
-                r.to_f64().map_or(s, |f| format!("{f:.12e}"))
-            }
-        }
     }
 }
 
@@ -838,15 +804,19 @@ mod tests {
         let out = built.solve(&milp::options::Options::default()).unwrap();
 
         assert_eq!(
-            crate::runner::stop_detail(&out, "optimal", 50_000, 100_000),
+            crate::runner::stop_detail(&out, "optimal", false, 50_000, 100_000),
             "-"
         );
         assert_eq!(
-            crate::runner::stop_detail(&out, "optimal", 120_000, 100_000),
+            crate::runner::stop_detail(&out, "optimal", false, 120_000, 100_000),
             "budget:100000"
         );
         assert_eq!(
-            crate::runner::stop_detail(&out, "timeout", 50_000, 100_000),
+            crate::runner::stop_detail(&out, "timeout", false, 50_000, 100_000),
+            "wall-clock timeout"
+        );
+        assert_eq!(
+            crate::runner::stop_detail(&out, "feasible", true, 50_000, 100_000),
             "wall-clock timeout"
         );
 
@@ -886,7 +856,7 @@ mod tests {
                 .map_or(kout.stats().work_units, |l| l.work_units);
             let cw = level_work.max(kout.stats().work_units);
             assert_eq!(
-                crate::runner::stop_detail(&kout, "feasible", cw, 50),
+                crate::runner::stop_detail(&kout, "feasible", false, cw, 50),
                 "work_limit:50"
             );
         }

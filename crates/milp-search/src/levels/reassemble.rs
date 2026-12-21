@@ -111,10 +111,16 @@ pub(super) fn reassemble_parent_incumbent(
     fail_closed: bool,
     trail: search::IncumbentTrail,
 ) -> Option<search::IncumbentRecord> {
+    let expected_levels = parent_problem.objectives().levels().count();
     if blocks.len() == 1
         && let Some(only) = blocks.first()
         && only.orig_col_map.is_none()
         && fixed_parent_cols.iter().all(Option::is_none)
+        && only
+            .working
+            .carried_incumbent
+            .as_ref()
+            .is_none_or(|inc| inc.rank_objectives.len() == expected_levels)
     {
         return only.working.carried_incumbent.clone();
     }

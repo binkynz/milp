@@ -93,7 +93,7 @@ fn solve(engine: &mut session::Session) -> solve::Outcome<'_> {
 
 fn optimum(engine: &mut session::Session) -> f64 {
     match solve(engine) {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     }
 }
@@ -327,7 +327,10 @@ fn bits(engine: &session::Session) -> Vec<u64> {
 // What an outcome says, its objective's bits and its bounds, and whether the budget stopped it.
 fn summary(outcome: solve::Outcome<'_>) -> (String, bool) {
     match outcome {
-        solve::Outcome::Optimal(view) => (format!("optimal {}", view.objective().to_bits()), false),
+        solve::Outcome::Optimal(view) => (
+            format!("optimal {}", view.objective().unwrap().to_bits()),
+            false,
+        ),
         solve::Outcome::Infeasible(farkas) => (format!("infeasible {:?}", farkas.margin()), false),
         solve::Outcome::Cutoff(safe) => (format!("cutoff {safe:?}"), false),
         solve::Outcome::Unsolved(unsolved) => (

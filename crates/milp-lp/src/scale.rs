@@ -37,6 +37,15 @@ pub enum ScalingError {
     InfiniteConstraint,
 }
 
+/// Optional inclusive lower and upper bound endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EndpointPair<T> {
+    /// Optional inclusive lower bound endpoint.
+    pub lower: Option<T>,
+    /// Optional inclusive upper bound endpoint.
+    pub upper: Option<T>,
+}
+
 /// Losslessly cleared coprime exact integer linear constraint.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -352,7 +361,7 @@ pub(crate) fn scale_col_bounds(
         return Err(ScalingError::CrossedRange);
     }
     if let Some(pair) = try_integer_bounds(lower, upper) {
-        return Ok((pair, number::Rational::one()));
+        return Ok(((pair.lower, pair.upper), number::Rational::one()));
     }
     let lo_big = lower.map(number::Rational::to_big_rational);
     let hi_big = upper.map(number::Rational::to_big_rational);
@@ -605,7 +614,7 @@ pub(crate) fn checked_bound_i64(val: &num_bigint::BigInt) -> Result<i64, Scaling
 fn try_integer_bounds(
     lower: Option<&number::Rational>,
     upper: Option<&number::Rational>,
-) -> Option<(Option<i64>, Option<i64>)> {
+) -> Option<EndpointPair<i64>> {
     let to_bound = |opt: Option<&number::Rational>| -> Option<Option<i64>> {
         match opt {
             None => Some(None),
@@ -619,5 +628,8 @@ fn try_integer_bounds(
         }
     };
 
-    Some((to_bound(lower)?, to_bound(upper)?))
+    Some(EndpointPair {
+        lower: to_bound(lower)?,
+        upper: to_bound(upper)?,
+    })
 }

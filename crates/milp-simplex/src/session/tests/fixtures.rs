@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{
     row, {fixture, generator},
 };

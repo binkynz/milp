@@ -1,7 +1,7 @@
 //! Propagated rounding, LP projection dispatch, cycle perturbation, and seed perturbation.
 
 use milp_core::{clock, domain, problem};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 
 use crate as heur;
 use crate::{pump_lp, verify};
@@ -143,8 +143,7 @@ pub(super) fn round_propagated(
     );
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let round_t_mark = ctx.trial_trail.mark();
-    let round_p_mark = ctx.prop.mark();
+    let mut round_scope = trail_scope::PropagationScope::new(ctx.trial_trail, ctx.prop);
     let mut pframe = clock.push_frame_sub_ticks(ctx.prop_round_cap);
     let mut prop_kept_active = true;
 
@@ -155,7 +154,7 @@ pub(super) fn round_propagated(
         let Some(spec) = ctx.km.columns().get(c) else {
             continue;
         };
-        let Some(cbox) = ctx.trial_trail.box_of(spec.id) else {
+        let Some(cbox) = round_scope.trail().box_of(spec.id) else {
             continue;
         };
         let (lo, hi) = verify::box_bounds_i64(&cbox);
@@ -169,42 +168,39 @@ pub(super) fn round_propagated(
             continue;
         }
         let cand_val = target.get(c).copied().unwrap_or(lo).clamp(lo, hi);
-        let step_t_mark = ctx.trial_trail.mark();
-        let step_p_mark = ctx.prop.mark();
-        let lo_res = ctx
-            .trial_trail
-            .push_decision(trail::Literal::lower(spec.id, cand_val));
-        let hi_res = ctx.trial_trail.propagate(
-            trail::Literal::upper(spec.id, cand_val),
-            trail::TrailReason::Decision,
-        );
-        let consistent = lo_res != Ok(trail::TightenOutcome::Conflict)
-            && hi_res != Ok(trail::TightenOutcome::Conflict)
-            && match ctx.prop.propagate(
-                ctx.trial_trail,
-                ctx.st,
-                ctx.level_id,
-                None,
-                pframe.clock_mut(),
-            ) {
-                propagation::PropagateOutcome::Consistent { .. } => true,
-                propagation::PropagateOutcome::Conflict { .. } => false,
-                propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    prop_kept_active = false;
-                    ctx.trial_trail.rollback_to(step_t_mark);
-                    ctx.prop.rollback_to(step_p_mark);
-                    break;
+        {
+            let (tr_ref, prop_ref) = round_scope.parts();
+            let mut step_scope = trail_scope::PropagationScope::new(tr_ref, prop_ref);
+            let lo_res = step_scope
+                .trail_mut()
+                .push_decision(trail::Literal::lower(spec.id, cand_val));
+            let hi_res = step_scope.trail_mut().propagate(
+                trail::Literal::upper(spec.id, cand_val),
+                trail::TrailReason::Decision,
+            );
+            let consistent = lo_res != Ok(trail::TightenOutcome::Conflict)
+                && hi_res != Ok(trail::TightenOutcome::Conflict)
+                && {
+                    let (s_tr, s_prop) = step_scope.parts();
+                    match s_prop.propagate(s_tr, ctx.st, ctx.level_id, None, pframe.clock_mut()) {
+                        propagation::PropagateOutcome::Consistent { .. } => true,
+                        propagation::PropagateOutcome::Conflict { .. } => false,
+                        propagation::PropagateOutcome::BudgetExpired { .. } => {
+                            prop_kept_active = false;
+                            step_scope.rollback_and_record(pframe.clock_mut());
+                            break;
+                        }
+                    }
+                };
+            if consistent {
+                step_scope.commit();
+                if let Some(cell) = target.get_mut(c) {
+                    *cell = cand_val;
                 }
-            };
-        if consistent {
-            if let Some(cell) = target.get_mut(c) {
-                *cell = cand_val;
+                continue;
             }
-            continue;
+            step_scope.rollback_and_record(pframe.clock_mut());
         }
-
-        ctx.trial_trail.rollback_to(step_t_mark);
-        ctx.prop.rollback_to(step_p_mark);
 
         let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(cand_val as f64);
         let alt_val = if lp_v >= cand_val as f64 {
@@ -227,38 +223,35 @@ pub(super) fn round_propagated(
             continue;
         }
 
-        let alt_t_mark = ctx.trial_trail.mark();
-        let alt_p_mark = ctx.prop.mark();
-        let alt_lo = ctx
-            .trial_trail
+        let (tr_ref, prop_ref) = round_scope.parts();
+        let mut alt_scope = trail_scope::PropagationScope::new(tr_ref, prop_ref);
+        let alt_lo = alt_scope
+            .trail_mut()
             .push_decision(trail::Literal::lower(spec.id, alt_val));
-        let alt_hi = ctx.trial_trail.propagate(
+        let alt_hi = alt_scope.trail_mut().propagate(
             trail::Literal::upper(spec.id, alt_val),
             trail::TrailReason::Decision,
         );
         let alt_ok = alt_lo != Ok(trail::TightenOutcome::Conflict)
             && alt_hi != Ok(trail::TightenOutcome::Conflict)
-            && match ctx.prop.propagate(
-                ctx.trial_trail,
-                ctx.st,
-                ctx.level_id,
-                None,
-                pframe.clock_mut(),
-            ) {
-                propagation::PropagateOutcome::Consistent { .. } => true,
-                propagation::PropagateOutcome::Conflict { .. } => false,
-                propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    prop_kept_active = false;
-                    false
+            && {
+                let (a_tr, a_prop) = alt_scope.parts();
+                match a_prop.propagate(a_tr, ctx.st, ctx.level_id, None, pframe.clock_mut()) {
+                    propagation::PropagateOutcome::Consistent { .. } => true,
+                    propagation::PropagateOutcome::Conflict { .. } => false,
+                    propagation::PropagateOutcome::BudgetExpired { .. } => {
+                        prop_kept_active = false;
+                        false
+                    }
                 }
             };
         if alt_ok {
+            alt_scope.commit();
             if let Some(cell) = target.get_mut(c) {
                 *cell = alt_val;
             }
         } else {
-            ctx.trial_trail.rollback_to(alt_t_mark);
-            ctx.prop.rollback_to(alt_p_mark);
+            alt_scope.rollback_and_record(pframe.clock_mut());
             if !prop_kept_active {
                 break;
             }
@@ -271,7 +264,7 @@ pub(super) fn round_propagated(
         {
             continue;
         }
-        if let Some(cbox) = ctx.trial_trail.box_of(spec.id)
+        if let Some(cbox) = round_scope.trail().box_of(spec.id)
             && let Some(fixed) = cbox.fixed_value()
             && let Some(cell) = target.get_mut(c)
         {
@@ -284,8 +277,7 @@ pub(super) fn round_propagated(
     );
 
     let _ = pframe.finish();
-    ctx.trial_trail.rollback_to(round_t_mark);
-    ctx.prop.rollback_to(round_p_mark);
+    round_scope.rollback_and_record(clock);
 
     prop_kept_active
 }

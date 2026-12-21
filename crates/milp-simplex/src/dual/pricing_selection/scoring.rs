@@ -1,9 +1,10 @@
 //! Steepest-edge row scoring, division-free cross-multiplication comparison, and CHUZR tally.
 
+use milp_core::index::Key as _;
+
 use super::shortlist;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{devex_weight as weight, pivot};
-use crate::index::Key as _;
 use crate::session;
 use crate::slot;
 use crate::state::{self, domain};

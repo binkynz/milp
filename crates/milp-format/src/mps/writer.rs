@@ -34,14 +34,20 @@ pub(super) fn write(mps: &mps::Mps, path: &Path) -> Result<(), mps::Error> {
 #[derive(Clone, Copy, Debug)]
 struct Formatter<'m> {
     mps: &'m mps::Mps,
+    fixed_width: bool,
 }
 
 impl<'m> Formatter<'m> {
     // A three-field column line with this second field is a marker line.
     const MARKER: &'static str = "'MARKER'";
+    const FIXED_VALUE_WIDTH: usize = 12;
 
     fn new(mps: &'m mps::Mps) -> Formatter<'m> {
-        Formatter { mps }
+        let has_ws = |name: &str| name.bytes().any(|b| b.is_ascii_whitespace());
+        let fixed_width = mps.rows().iter().any(|row| has_ws(&row.name))
+            || mps.columns().iter().any(|column| has_ws(&column.name))
+            || mps.sos().iter().any(|sos| has_ws(&sos.name));
+        Formatter { mps, fixed_width }
     }
 
     pub(super) fn text(&self) -> Result<String, mps::Error> {
@@ -71,7 +77,7 @@ impl<'m> Formatter<'m> {
             lines.push(format!(
                 "    RHS       {:<8}  {}",
                 self.row(entry.row)?,
-                entry.value
+                self.format_decimal(&entry.value)
             ));
         }
 
@@ -81,7 +87,7 @@ impl<'m> Formatter<'m> {
                 lines.push(format!(
                     "    RNG       {:<8}  {}",
                     self.row(entry.row)?,
-                    entry.value
+                    self.format_decimal(&entry.value)
                 ));
             }
         }
@@ -129,18 +135,10 @@ impl<'m> Formatter<'m> {
                     column: column.name.clone(),
                     reason: "it has no entries and the file has no row to declare it on",
                 })?;
-                lines.push(Formatter::entry(
-                    &column.name,
-                    &row.name,
-                    &decimal::Decimal::integer(0),
-                ));
+                lines.push(self.entry(&column.name, &row.name, &decimal::Decimal::integer(0)));
             }
             for entry in &column.entries {
-                lines.push(Formatter::entry(
-                    &column.name,
-                    self.row(entry.row)?,
-                    &entry.value,
-                ));
+                lines.push(self.entry(&column.name, self.row(entry.row)?, &entry.value));
             }
         }
         if marker == core_raw::RawVarKind::Integer {
@@ -150,13 +148,45 @@ impl<'m> Formatter<'m> {
         Ok(())
     }
 
-    fn entry(column: &str, row: &str, value: &decimal::Decimal) -> String {
+    fn format_decimal(&self, value: &decimal::Decimal) -> String {
+        let plain = value.to_string();
+        if !self.fixed_width || plain.len() <= Formatter::FIXED_VALUE_WIDTH {
+            return plain;
+        }
+        let exp = value.exponent();
+        if exp != 0 {
+            let sign = if value.is_negative() { "-" } else { "" };
+            let abs_digits = value.abs().mantissa().to_string();
+            let sci = format!("{sign}{abs_digits}e{exp}");
+            if sci.len() <= Formatter::FIXED_VALUE_WIDTH {
+                return sci;
+            }
+        }
+        if let Some(frac) = plain.strip_prefix("0.") {
+            let compact = format!(".{frac}");
+            if compact.len() <= Formatter::FIXED_VALUE_WIDTH {
+                return compact;
+            }
+        } else if let Some(frac) = plain.strip_prefix("-0.") {
+            let compact = format!("-.{frac}");
+            if compact.len() <= Formatter::FIXED_VALUE_WIDTH {
+                return compact;
+            }
+        }
+        plain
+    }
+
+    fn entry(&self, column: &str, row: &str, value: &decimal::Decimal) -> String {
+        let formatted = self.format_decimal(value);
         // A zero pair in front keeps an entry on a row named like the marker off the marker form;
         // the reader drops the zero.
         if row == Formatter::MARKER {
-            format!("    {column:<8}  {row:<8}  0   {row:<8}  {value}")
+            format!(
+                "    {column:<8}  {row:<8}  {:<12}   {row:<8}  {formatted}",
+                0
+            )
         } else {
-            format!("    {column:<8}  {row:<8}  {value}")
+            format!("    {column:<8}  {row:<8}  {formatted}")
         }
     }
 
@@ -165,7 +195,10 @@ impl<'m> Formatter<'m> {
         let column = self.column_name(bound.column)?;
 
         Ok(match (&bound.value, bound.kind) {
-            (Some(value), _) => format!(" {kind} BND       {column:<8}  {value}"),
+            (Some(value), _) => format!(
+                " {kind} BND       {column:<8}  {}",
+                self.format_decimal(value)
+            ),
             // Two fields after BV read as a column and its value when they can, so the
             // column stands alone.
             (None, mps::Limit::Binary) => format!(" {kind} {column}"),
@@ -192,15 +225,25 @@ impl<'m> Formatter<'m> {
         let kind = sos.kind.token();
         let header = match (sos.name.is_empty(), &sos.priority) {
             (true, None) => format!(" {kind}"),
-            (true, Some(priority)) => format!(" {kind} {:<8}            {priority}", ""),
+            (true, Some(priority)) => format!(
+                " {kind} {:<8}            {}",
+                "",
+                self.format_decimal(priority)
+            ),
             (false, None) => format!(" {kind} {}", sos.name),
-            (false, Some(priority)) => format!(" {kind} {:<8}            {priority}", sos.name),
+            (false, Some(priority)) => format!(
+                " {kind} {:<8}            {}",
+                sos.name,
+                self.format_decimal(priority)
+            ),
         };
         lines.push(header);
         for entry in &sos.entries {
             let column = self.column_name(entry.column)?;
             let line = match &entry.weight {
-                Some(weight) => format!("    {column:<8}            {weight}"),
+                Some(weight) => {
+                    format!("    {column:<8}            {}", self.format_decimal(weight))
+                }
                 None => format!("    {column}"),
             };
             lines.push(line);

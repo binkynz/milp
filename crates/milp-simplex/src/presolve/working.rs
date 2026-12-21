@@ -8,11 +8,22 @@
 use std::cmp::Ordering;
 
 use milp_core::clock;
+use milp_core::index::Key as _;
 use milp_exact::{value, wide};
 
-use crate::index::Key as _;
 use crate::model::{self, builder, column, objective, row, term};
 use crate::{presolve, slot};
+
+/// Outcome of computing or checking an optional bound endpoint in exact integer arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BoundUpdate<T> {
+    /// Endpoint is unbounded (`None`).
+    Unbounded,
+    /// Endpoint is a valid finite value.
+    Finite(T),
+    /// Endpoint failed exactness, divisibility, or domain-range checks.
+    Rejected,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CancelState {

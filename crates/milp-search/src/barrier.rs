@@ -359,19 +359,20 @@ impl BarrierRunner {
         let (shared_pool, shared_clauses, shared_pseudocosts) = if let Some(sole_arc) =
             self.slots.first().filter(|_| self.slots.len() == 1)
         {
-            let (sole_id, synced_pool_rev, synced_clauses_rev, synced_ps_rev) = {
+            let (sole_id, synced_pool_rev, synced_cuts_rev, synced_clauses_rev, synced_ps_rev) = {
                 let slot = sole_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
                     slot.worker_id,
                     slot.cursors.local_pool_rev,
+                    slot.cursors.cuts_rev,
                     slot.cursors.clauses_rev,
                     slot.cursors.pseudocost_rev,
                 )
             };
             let pool_caught_up = synced_pool_rev == input.coord.tables.cuts.rev
-                || input.coord.tables.cuts.last_writer == Some((sole_id, synced_pool_rev));
+                && synced_cuts_rev == input.coord.tables.cuts.rev;
             let clauses_caught_up = synced_clauses_rev == input.coord.tables.clauses.rev
                 || input.coord.tables.clauses.last_writer == Some((sole_id, synced_clauses_rev));
             let ps_caught_up = synced_ps_rev == input.coord.tables.pseudocosts.rev

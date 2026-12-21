@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use crate::index::Key as _;
+use milp_core::index::Key as _;
+
 use crate::model::{builder, column, fixture, row};
 use crate::{policy, session};
 use crate::{scale, slot, solve, state};
@@ -39,7 +40,7 @@ fn crash_prefers_free_and_skips_fixed_steered_columns() {
     let partition = state::partition::Partition::crash(built.columns(), built.rows(), &placed);
     let mut nonbasic = state::nonbasic::Nonbasic::new(scaling.by_row(), built.columns());
     assert!(nonbasic.refill(&partition).is_ok());
-    let crashed = state::State::crash(&built, &scaling);
+    let crashed = state::State::try_crash(&built, &scaling).unwrap();
     assert!(
         !state::State::renewed(&built, &scaling, &crashed)
             .unwrap()
@@ -271,7 +272,7 @@ fn crash_auto_places_triangular_blocks_without_steering_standins_across_ladder()
             built.rows()
         );
 
-        let crashed_state = state::State::crash_auto(&built, &scaling);
+        let crashed_state = state::State::try_crash_auto(&built, &scaling).unwrap();
         // No nonbasic variable/logical should rest on a steering stand-in.
         for (var, status) in crashed_state.partition().statuses() {
             if matches!(status, state::partition::Status::Basic(_)) {
@@ -342,7 +343,7 @@ fn crash_bixby_skips_flip_inducing_boxed_placements_across_ladder() {
         let built = builder.build();
         let scaling = scale::Scaling::new(&built);
 
-        let mut state = state::State::crash(&built, &scaling);
+        let mut state = state::State::try_crash(&built, &scaling).unwrap();
         let mut basis = crate::basis::Basis::new(&scaling, policy::SimplexPolicy::default());
         let mut dual = crate::dual::Dual::new(&scaling, policy::SimplexPolicy::default());
         let mut counters = crate::counter::Counters::default();
@@ -388,7 +389,7 @@ fn crash_from_placed_rests_displaced_at_most_logicals_at_finite_upper_bound() {
     let built = builder.build();
     let scaling = scale::Scaling::new(&built);
 
-    let crashed = state::State::crash(&built, &scaling);
+    let crashed = state::State::try_crash(&built, &scaling).unwrap();
     // Row 0 logical (slot 2) is displaced by free column `f` (`c_f = 0`, `AtMost(5)`):
     // it must rest at Status::Upper (5), never Status::Lower (-2^53 steering).
     let logical0 = slot::Var::from_slot(2);

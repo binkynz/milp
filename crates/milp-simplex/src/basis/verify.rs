@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn routine_refactor_with_altered_costs_uses_check_routine_fast_path() {
-        use crate::index::Key as _;
+        use milp_core::index::Key as _;
 
         let mut build = builder::Builder::new();
         let x0 = build.column(fixture::bounds(1, 5)).unwrap();

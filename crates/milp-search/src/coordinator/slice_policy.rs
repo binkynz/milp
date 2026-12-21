@@ -5,7 +5,7 @@ use std::sync::Arc;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
-use crate::branch::state;
+use crate::branch::{reduced_costs, state};
 use crate::restart;
 
 /// Whether the tree still searches the level's entry formulation or a restarted one.
@@ -63,10 +63,13 @@ impl RestartStep {
 pub(super) fn retain_tables(
     retention: restart::finalize::TableRetention,
     ctx: &state::LevelContext,
+    orig_fixings: &[reduced_costs::GlobalFixing],
 ) -> bool {
     match retention {
         restart::finalize::TableRetention::PreserveWorkingSpace => true,
-        restart::finalize::TableRetention::OnlyWhenIdentity => ctx.problems.postsolve.is_identity(),
+        restart::finalize::TableRetention::OnlyWhenIdentity => {
+            ctx.problems.postsolve.is_identity() && orig_fixings.is_empty()
+        }
     }
 }
 

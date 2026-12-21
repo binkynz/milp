@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use milp_core::index::Key as _;
+
 use crate::basis::{inverse, workspace};
 use crate::dual::devex_weight as weight;
-use crate::index::Key as _;
 use crate::model::row;
 use crate::session::{self, snapshot};
 use crate::state::partition;
@@ -55,6 +56,9 @@ impl Rebuilt {
         drop: &[row::Id],
         weights: snapshot::Weights,
     ) -> Result<Rebuilt, session::RebuildError> {
+        if let Some(err) = old.history.init_fault {
+            return Err(err.into());
+        }
         let model = old.spec.problem.model();
         let (structurals, rows) = (model.columns(), model.rows());
         let state = old.state();
@@ -111,7 +115,7 @@ impl Rebuilt {
                 start: Start::Whole,
             });
         }
-        let mut fresh = session::Session::from_slack(problem, old.spec.settings);
+        let mut fresh = session::Session::from_slack(problem, old.spec.settings)?;
         fresh.basis.owe_copied(old.basis.pending_copied());
 
         let carries = state
@@ -158,11 +162,14 @@ impl Rebuilt {
                 }
                 snapshot::Weights::Drop => None,
             };
-            debug_assert!(
-                carried
-                    .as_ref()
-                    .is_none_or(|carried| carried.weights().len() == model.rows() as usize)
-            );
+            if let Some(ref c) = carried
+                && c.weights().len() != model.rows() as usize
+            {
+                return Err(session::InvariantError {
+                    at: "rebuilt::weights_len",
+                }
+                .into());
+            }
             // The factor's schedule and densities and what the old engine owed go on; the factor
             // itself is new, since it cannot drop rows.
             if weights == snapshot::Weights::Keep {

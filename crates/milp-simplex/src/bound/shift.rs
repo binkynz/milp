@@ -8,11 +8,11 @@
 
 use std::cmp::Ordering;
 
+use milp_core::index::{self, Key as _};
 use milp_exact::integer::Integer as _;
 use milp_exact::{integer, value, vast, wide};
 
 use crate::bound::{correction, effort, evaluation, kernel, multiplier, peeling};
-use crate::index::{self, Key as _};
 use crate::model::{self, column};
 use crate::{counter, scale, session, slot, state};
 
@@ -495,16 +495,15 @@ mod tests {
     use std::cmp::Ordering;
     use std::sync::Arc;
 
-    use milp_core::clock;
+    use milp_core::{clock, index};
     use milp_exact::integer::Integer as _;
     use milp_exact::{integer, value, vast};
 
-    use crate::bound::{correction, effort, shift};
+    use crate::bound::{correction, effort, shift, tests as bound_tests};
     use crate::model::{
         self, column, {builder, fixture},
     };
-    use crate::{index, slot, state};
-    use crate::{policy, scale, session};
+    use crate::{policy, scale, session, slot, state};
 
     impl shift::Shifted {
         fn combination(&self) -> &correction::Corrected<vast::Vast> {
@@ -610,30 +609,6 @@ mod tests {
             multipliers.to_vec(),
             reduced.to_vec(),
         )
-    }
-
-    fn vast_from_limbs(limbs: [u64; 6]) -> vast::Vast {
-        let mut acc = vast::Vast::ZERO;
-        for &limb in limbs.iter().rev() {
-            acc = acc
-                .checked_shl(64)
-                .unwrap()
-                .checked_add(&vast::Vast::from_i128(i128::from(limb)))
-                .unwrap();
-        }
-        acc
-    }
-
-    fn rational(value: &value::Value) -> Fraction {
-        let num = vast_from_limbs(value.magnitude());
-        let num = match value.sign() {
-            Ordering::Less => num.checked_neg().unwrap(),
-            Ordering::Equal | Ordering::Greater => num,
-        };
-        let den = vast_from_limbs(value.denominator())
-            .checked_shl(u32::from(value.exponent()))
-            .unwrap();
-        Fraction::new(num, den).unwrap()
     }
 
     fn frac(numerator: i128, denominator: i128) -> Fraction {
@@ -745,7 +720,7 @@ mod tests {
         .unwrap()
         .0;
         let expected = evaluated(frac(5, 2), frac(1, 3));
-        assert_eq!(rational(&value), expected);
+        assert_eq!(bound_tests::rational(&value), expected);
         assert!(effort.operations() > 0);
     }
 
@@ -768,7 +743,7 @@ mod tests {
         .unwrap()
         .0;
         let expected = evaluated(frac(1, 2), Fraction::ZERO);
-        assert_eq!(rational(&value), expected);
+        assert_eq!(bound_tests::rational(&value), expected);
     }
 
     // A point whose own R₀* is negative cannot repair R₀: no bound.
@@ -813,7 +788,7 @@ mod tests {
         let listed: Vec<Fraction> = correction
             .multipliers()
             .iter()
-            .map(|(_, multiplier)| rational(multiplier))
+            .map(|(_, multiplier)| bound_tests::rational(multiplier))
             .collect();
         assert_eq!(listed, vec![frac(1, 1)]);
         assert_eq!(correction.moved(), 1);
@@ -823,7 +798,7 @@ mod tests {
             .unwrap();
         let again =
             value::Value::lowest(total, kept.exponent(), kept.combination().denominator()).unwrap();
-        assert_eq!(rational(&again), rational(&value));
+        assert_eq!(bound_tests::rational(&again), bound_tests::rational(&value));
     }
 
     #[test]

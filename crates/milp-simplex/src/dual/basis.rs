@@ -469,7 +469,6 @@ impl<'b> Pivoting<'b> {
     pub(crate) fn primal_exchange(
         self,
         position: slot::Position,
-        _leaving: slot::Var,
         entering: slot::Var,
     ) -> Result<Option<factor_policy::Reason>, session::InvariantError> {
         self.fallback

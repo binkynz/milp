@@ -68,7 +68,7 @@ pub(super) fn compute_cover_margins(
         if is_open_side {
             return None;
         }
-        let global_extreme = term_bound(a, (eff_lo, eff_hi), goal);
+        let global_extreme = term_bound(a, (eff_lo, eff_hi), goal)?;
 
         // Check how each active switch's `y_s == 0` (off) and `y_s == 1` (on) bounds column `col`:
         let mut tight_off_list: Vec<(usize, i128, i128)> = Vec::new();
@@ -84,21 +84,21 @@ pub(super) fn compute_cover_margins(
                 .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
                 .unwrap_or((eff_lo, eff_hi));
 
-            let off_val = term_bound(a, off_b, goal);
-            let on_val = term_bound(a, on_b, goal);
+            let off_val = term_bound(a, off_b, goal)?;
+            let on_val = term_bound(a, on_b, goal)?;
             if strictly_tighter(off_val, global_extreme, goal) {
                 tight_off_list.push((pos, off_val, on_val));
             }
         }
 
         if tight_off_list.is_empty() {
-            base_bound = base_bound.saturating_add(global_extreme);
+            base_bound = base_bound.checked_add(global_extreme)?;
         } else if tight_off_list.len() == 1 {
             let (pos, off_val, on_val) = tight_off_list.first().copied().unwrap_or((0, 0, 0));
-            base_bound = base_bound.saturating_add(off_val);
-            let gain = beneficial_delta(off_val, on_val, goal);
+            base_bound = base_bound.checked_add(off_val)?;
+            let gain = beneficial_delta(off_val, on_val, goal)?;
             if let Some(sd) = switch_deltas.get_mut(pos) {
-                *sd = (*sd).saturating_add(gain);
+                *sd = (*sd).checked_add(gain)?;
             }
         } else if tight_off_list.len() > budget_k {
             // Since AT MOST `K` switches equal `1`, AT LEAST `len - K >= 1` switches in
@@ -112,18 +112,13 @@ pub(super) fn compute_cover_margins(
             }
             let safe_idx = offs.len().saturating_sub(1).saturating_sub(budget_k);
             let kth_safe = offs.get(safe_idx).copied().unwrap_or(global_extreme);
-            base_bound = base_bound.saturating_add(kth_safe);
+            base_bound = base_bound.checked_add(kth_safe)?;
         } else {
-            base_bound = base_bound.saturating_add(global_extreme);
+            base_bound = base_bound.checked_add(global_extreme)?;
         }
     }
 
-    Some(summarize_cover_margins(
-        base_bound,
-        switch_deltas,
-        budget_k,
-        goal,
-    ))
+    summarize_cover_margins(base_bound, switch_deltas, budget_k, goal)
 }
 
 pub(super) fn summarize_cover_margins(
@@ -131,7 +126,7 @@ pub(super) fn summarize_cover_margins(
     switch_deltas: Vec<i128>,
     budget_k: usize,
     goal: SideGoal,
-) -> CoverMarginSummary {
+) -> Option<CoverMarginSummary> {
     let mut ranked: Vec<(i128, usize)> = switch_deltas
         .iter()
         .copied()
@@ -140,20 +135,22 @@ pub(super) fn summarize_cover_margins(
         .collect();
     ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let top_k_sum: i128 = ranked.iter().take(budget_k).map(|&(d, _)| d).sum();
-    let top_k_minus_1: i128 = ranked
+    let top_k_sum = ranked
+        .iter()
+        .take(budget_k)
+        .try_fold(0_i128, |acc, &(d, _)| acc.checked_add(d))?;
+    let top_k_minus_1 = ranked
         .iter()
         .take(budget_k.saturating_sub(1))
-        .map(|&(d, _)| d)
-        .sum();
+        .try_fold(0_i128, |acc, &(d, _)| acc.checked_add(d))?;
     let k1th_delta = ranked.get(budget_k).map_or(0, |&(d, _)| d);
 
     let overall_reachable = match goal {
-        SideGoal::AtLeast(_) => base_bound.saturating_add(top_k_sum),
-        SideGoal::AtMost(_) => base_bound.saturating_sub(top_k_sum),
+        SideGoal::AtLeast(_) => base_bound.checked_add(top_k_sum)?,
+        SideGoal::AtMost(_) => base_bound.checked_sub(top_k_sum)?,
     };
 
-    CoverMarginSummary {
+    Some(CoverMarginSummary {
         base_bound,
         switch_deltas,
         ranked,
@@ -161,7 +158,7 @@ pub(super) fn summarize_cover_margins(
         top_k_minus_1,
         k1th_delta,
         overall_reachable,
-    }
+    })
 }
 
 pub(super) fn build_rank_of_pos(ranked: &[(i128, usize)], m: usize) -> Vec<usize> {
@@ -188,27 +185,31 @@ pub(super) fn check_switch_forcing_bounds(
     let max_without_t = if my_rank < budget_k {
         summary
             .top_k_sum
-            .saturating_sub(my_delta)
-            .saturating_add(summary.k1th_delta)
+            .checked_sub(my_delta)
+            .and_then(|v| v.checked_add(summary.k1th_delta))
     } else {
-        summary.top_k_sum
+        Some(summary.top_k_sum)
     };
-    let reach_off = match goal {
-        SideGoal::AtLeast(_) => summary.base_bound.saturating_add(max_without_t),
-        SideGoal::AtMost(_) => summary.base_bound.saturating_sub(max_without_t),
-    };
+    let force_on = max_without_t
+        .and_then(|m| match goal {
+            SideGoal::AtLeast(_) => summary.base_bound.checked_add(m),
+            SideGoal::AtMost(_) => summary.base_bound.checked_sub(m),
+        })
+        .is_some_and(|reach_off| is_violated(reach_off, goal));
 
     let max_with_t = if my_rank < budget_k.saturating_sub(1) {
-        summary.top_k_sum
+        Some(summary.top_k_sum)
     } else {
-        summary.top_k_minus_1.saturating_add(my_delta)
+        summary.top_k_minus_1.checked_add(my_delta)
     };
-    let reach_on = match goal {
-        SideGoal::AtLeast(_) => summary.base_bound.saturating_add(max_with_t),
-        SideGoal::AtMost(_) => summary.base_bound.saturating_sub(max_with_t),
-    };
+    let force_off = max_with_t
+        .and_then(|m| match goal {
+            SideGoal::AtLeast(_) => summary.base_bound.checked_add(m),
+            SideGoal::AtMost(_) => summary.base_bound.checked_sub(m),
+        })
+        .is_some_and(|reach_on| is_violated(reach_on, goal));
 
-    (is_violated(reach_off, goal), is_violated(reach_on, goal))
+    (force_on, force_off)
 }
 
 pub(super) fn evaluate_cover_side(
@@ -297,14 +298,14 @@ pub(super) fn evaluate_cover_side(
     Ok(progress)
 }
 
-pub(super) fn term_bound(a: i64, bounds: (i64, i64), goal: SideGoal) -> i128 {
+pub(super) fn term_bound(a: i64, bounds: (i64, i64), goal: SideGoal) -> Option<i128> {
     let pick_upper = match (goal, a > 0) {
         (SideGoal::AtLeast(_), true) | (SideGoal::AtMost(_), false) => true,
         (SideGoal::AtLeast(_), false) | (SideGoal::AtMost(_), true) => false,
     };
     let val = if pick_upper { bounds.1 } else { bounds.0 };
 
-    i128::from(a).saturating_mul(i128::from(val))
+    i128::from(a).checked_mul(i128::from(val))
 }
 
 pub(super) const fn strictly_tighter(cand: i128, base: i128, goal: SideGoal) -> bool {
@@ -314,12 +315,16 @@ pub(super) const fn strictly_tighter(cand: i128, base: i128, goal: SideGoal) -> 
     }
 }
 
-pub(super) const fn beneficial_delta(off_v: i128, on_v: i128, goal: SideGoal) -> i128 {
+pub(super) const fn beneficial_delta(off_v: i128, on_v: i128, goal: SideGoal) -> Option<i128> {
     let d = match goal {
-        SideGoal::AtLeast(_) => on_v.saturating_sub(off_v),
-        SideGoal::AtMost(_) => off_v.saturating_sub(on_v),
+        SideGoal::AtLeast(_) => on_v.checked_sub(off_v),
+        SideGoal::AtMost(_) => off_v.checked_sub(on_v),
     };
-    if d > 0 { d } else { 0 }
+    match d {
+        Some(v) if v > 0 => Some(v),
+        Some(_) => Some(0),
+        None => None,
+    }
 }
 
 pub(super) const fn is_violated(bound: i128, goal: SideGoal) -> bool {

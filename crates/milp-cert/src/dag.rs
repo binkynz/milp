@@ -265,6 +265,11 @@ impl ProofDag {
         derive::push_node_raw(&mut self.nodes, &mut self.step_scopes, kind, scope)
     }
 
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.nodes.truncate(len);
+        self.step_scopes.truncate(len);
+    }
+
     /// Commits a rank-1 or split [`cut::Cut`] directly into immutable DAG steps independent of
     /// `CutPool` aging or eviction.
     pub fn record_cut(

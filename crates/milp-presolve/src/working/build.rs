@@ -155,6 +155,7 @@ impl super::Working {
                         lower: lo.map(i128::from),
                         upper: hi.map(i128::from),
                         live: true,
+                        guard,
                         origin: con.origin(),
                         orig_id: Some(cid),
                         shadow_row: None,
@@ -180,6 +181,7 @@ impl super::Working {
                         sense: card.sense(),
                         rhs: card.rhs(),
                         live: true,
+                        guard,
                         origin: con.origin(),
                         orig_id: Some(cid),
                     });

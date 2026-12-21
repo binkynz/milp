@@ -30,7 +30,7 @@ fn optimum(
 ) -> (f64, Vec<column::Id>) {
     match solve(engine, None) {
         solve::Outcome::Optimal(view) => (
-            view.objective(),
+            view.objective().unwrap(),
             columns
                 .iter()
                 .copied()
@@ -51,7 +51,7 @@ fn cold(closed: &[column::Id]) -> f64 {
     }
 
     match solve(&mut engine, None) {
-        solve::Outcome::Optimal(view) => view.objective(),
+        solve::Outcome::Optimal(view) => view.objective().unwrap(),
         other => panic!("{other:?}"),
     }
 }
@@ -307,7 +307,7 @@ fn chunked(pivots: u32) -> (Vec<u64>, counter::Counters, u64, u64) {
                 let bits = view
                     .values()
                     .map(|(_, value)| value.to_bits())
-                    .chain([view.objective().to_bits()])
+                    .chain([view.objective().unwrap().to_bits()])
                     .collect();
                 return (bits, engine.counters(), unsolved, inside);
             }
@@ -332,7 +332,7 @@ fn a_hidden_reduced_cost_is_retried_to_the_optimum() {
     let solve::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
         panic!("not optimal");
     };
-    assert_eq!(view.objective(), -20.0);
+    assert_eq!(view.objective().unwrap(), -20.0);
     let retried = engine.diagnostics().retried;
     assert_eq!((retried.summary.solves, retried.resolved.optimal), (1, 1));
     assert!(retried.summary.pivots > 7, "{retried:?}");
@@ -453,7 +453,7 @@ fn the_check_reads_the_callers_dual_tolerance() {
         let solve::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
             panic!("not optimal");
         };
-        assert_eq!(view.objective(), -20.0);
+        assert_eq!(view.objective().unwrap(), -20.0);
         let retried = engine.diagnostics().retried;
         assert_eq!(
             (retried.summary.solves, retried.summary.rounds),
@@ -488,7 +488,7 @@ fn equality_rows_raise_no_false_failure() {
     let solve::Outcome::Optimal(view) = engine.solve(request(u32::MAX, None)).unwrap() else {
         panic!("not optimal");
     };
-    assert_eq!(view.objective(), -3.0 * (1_u64 << 40) as f64);
+    assert_eq!(view.objective().unwrap(), -3.0 * (1_u64 << 40) as f64);
     let diagnostics = engine.diagnostics();
     assert_eq!(
         diagnostics

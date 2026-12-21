@@ -18,6 +18,7 @@ pub struct Bound {
 
 impl Bound {
     /// Emits canonical MPS bound lines expressing `[lower, upper]` (`None` denotes unbounded).
+    #[must_use]
     pub fn boxing(
         column: usize,
         lower: Option<decimal::Decimal>,
@@ -83,6 +84,7 @@ pub enum Kind {
 
 impl Kind {
     /// Parses a single-letter MPS row type token (`"N"`, `"E"`, `"L"`, `"G"`).
+    #[must_use]
     pub fn parse(token: &str) -> Option<Kind> {
         match token {
             "N" => Some(Kind::Free),
@@ -94,6 +96,7 @@ impl Kind {
     }
 
     /// Returns the canonical MPS row type token.
+    #[must_use]
     pub fn token(self) -> &'static str {
         match self {
             Kind::Free => "N",
@@ -129,6 +132,7 @@ pub enum Limit {
 
 impl Limit {
     /// Parses a two-letter MPS bound type token.
+    #[must_use]
     pub fn parse(token: &str) -> Option<Limit> {
         match token {
             "UP" => Some(Limit::Upper),
@@ -146,11 +150,13 @@ impl Limit {
 
     /// Returns `true` for recognized but unsupported semi-continuous / semi-integer tokens
     /// (`"SC"`, `"SI"`).
+    #[must_use]
     pub fn refused(token: &str) -> bool {
         matches!(token, "SC" | "SI")
     }
 
     /// Returns the canonical two-letter MPS bound token.
+    #[must_use]
     pub fn token(self) -> &'static str {
         match self {
             Limit::Upper => "UP",
@@ -166,6 +172,7 @@ impl Limit {
     }
 
     /// Returns `true` if this bound type requires a numeric value field.
+    #[must_use]
     pub fn valued(self) -> bool {
         matches!(
             self,
@@ -174,6 +181,7 @@ impl Limit {
     }
 
     /// Returns `true` if this bound type declares the variable to be integer (`BV`, `LI`, `UI`).
+    #[must_use]
     pub fn integral(self) -> bool {
         matches!(
             self,
@@ -217,6 +225,7 @@ pub enum SosKind {
 
 impl SosKind {
     /// Parses a two-character MPS SOS type token (`"S1"` or `"S2"`).
+    #[must_use]
     pub fn parse(token: &str) -> Option<SosKind> {
         match token {
             "S1" => Some(SosKind::S1),
@@ -226,6 +235,7 @@ impl SosKind {
     }
 
     /// Returns the canonical MPS SOS type token (`"S1"` or `"S2"`).
+    #[must_use]
     pub fn token(self) -> &'static str {
         match self {
             SosKind::S1 => "S1",
@@ -273,6 +283,7 @@ impl Sections {
     /// Constructs a `Sections` container from its five primary linear/bound vectors (with empty
     /// `indicators` and `sos`; chain [`Sections::with_indicators`] and [`Sections::with_sos`] to
     /// attach them).
+    #[must_use]
     pub fn new(
         rows: Vec<Row>,
         columns: Vec<Column>,
@@ -292,46 +303,55 @@ impl Sections {
     }
 
     /// Declared rows in file order.
+    #[must_use]
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
 
     /// Declared columns in file order.
+    #[must_use]
     pub fn columns(&self) -> &[Column] {
         &self.columns
     }
 
     /// Right-hand-side entries in file order.
+    #[must_use]
     pub fn rhs(&self) -> &[Entry] {
         &self.rhs
     }
 
     /// Range entries in file order.
+    #[must_use]
     pub fn ranges(&self) -> &[Entry] {
         &self.ranges
     }
 
     /// Bound records in file order.
+    #[must_use]
     pub fn bounds(&self) -> &[Bound] {
         &self.bounds
     }
 
     /// Indicator constraints from `INDICATORS` in file order.
+    #[must_use]
     pub fn indicators(&self) -> &[Indicator] {
         &self.indicators
     }
 
     /// Special Ordered Set declarations from `SOS` in file order.
+    #[must_use]
     pub fn sos(&self) -> &[Sos] {
         &self.sos
     }
 
     /// Returns a copy with `indicators` replaced.
+    #[must_use]
     pub fn with_indicators(self, indicators: Vec<Indicator>) -> Sections {
         Sections { indicators, ..self }
     }
 
     /// Returns a copy with `sos` replaced.
+    #[must_use]
     pub fn with_sos(self, sos: Vec<Sos>) -> Sections {
         Sections { sos, ..self }
     }
@@ -390,6 +410,7 @@ pub struct PermuteSeed {
 
 impl PermuteSeed {
     /// Creates a permutation seed from a 0-based permutation index and a 64-bit instance hash.
+    #[must_use]
     pub const fn new(perm_idx: u32, instance_hash: u64) -> PermuteSeed {
         PermuteSeed {
             perm_idx,
@@ -398,6 +419,7 @@ impl PermuteSeed {
     }
 
     /// Computes a deterministic 64-bit FNV-1a hash from an MPS instance name.
+    #[must_use]
     pub fn hash_name(name: &str) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for &byte in name.as_bytes() {
@@ -409,11 +431,13 @@ impl PermuteSeed {
     }
 
     /// Returns the permutation index.
+    #[must_use]
     pub const fn perm_idx(self) -> u32 {
         self.perm_idx
     }
 
     /// Returns the 64-bit instance hash.
+    #[must_use]
     pub const fn instance_hash(self) -> u64 {
         self.instance_hash
     }
@@ -431,6 +455,7 @@ pub enum Sense {
 impl Sense {
     /// Parses an `OBJSENSE` direction token (`MIN`, `MINIMIZE`, `MINIMISE`, `MAX`, `MAXIMIZE`,
     /// `MAXIMISE`).
+    #[must_use]
     pub fn parse(token: &str) -> Option<Sense> {
         match token {
             "MAX" | "MAXIMIZE" | "MAXIMISE" => Some(Sense::Maximise),

@@ -6,7 +6,7 @@ use milp_core::{clock, problem, row_origin, space};
 use milp_cuts::control::{self as scheduler, round};
 use milp_cuts::{env as separate, pool, settings};
 use milp_model::ablation;
-use milp_model::kernel::metrics;
+use milp_model::kernel::{metrics, trail as kernel_trail};
 use milp_model::lp_bridge::basis;
 
 use super::purge;
@@ -204,53 +204,46 @@ pub(super) fn separate_and_apply_round(
                 &relaxed_orig,
                 muts.det_clock,
             );
-            muts.delta
-                .record_phase_elapsed(metrics::Phase::RootCuts, t_lazy, muts.det_clock);
             if !lazy_sep.rows.is_empty() {
-                match candidate_lazy::apply_lazy_rows_to_lp(
+                let apply_res = candidate_lazy::apply_lazy_rows_to_lp(
                     &lazy_sep.rows,
                     lctx.ctx,
                     muts.cut_pool,
                     muts.lp,
                     u64::from(params.round_idx),
                     muts.det_clock,
-                )? {
+                );
+                muts.delta
+                    .record_phase_elapsed(metrics::Phase::RootCuts, t_lazy, muts.det_clock);
+                match apply_res? {
                     candidate_lazy::LazyCutApplyOutcome::ProvedInfeasible => {
                         return Ok(SepRoundOutcome::EarlyReturn(
                             super::RootCutLoopOutcome::Infeasible,
                         ));
                     }
-                    candidate_lazy::LazyCutApplyOutcome::Applied { applied_refs, .. } => {
-                        let applied = applied_refs.len();
-                        added_this_round = added_this_round.saturating_add(applied);
-                        state.counters.applied_refs_total =
-                            state.counters.applied_refs_total.saturating_add(applied);
+                    candidate_lazy::LazyCutApplyOutcome::Applied { appended_rows, .. } => {
+                        added_this_round = added_this_round.saturating_add(appended_rows);
+                        state.counters.applied_refs_total = state
+                            .counters
+                            .applied_refs_total
+                            .saturating_add(appended_rows);
                     }
+                    candidate_lazy::LazyCutApplyOutcome::Unrepresentable => {}
                 }
+            } else {
+                muts.delta
+                    .record_phase_elapsed(metrics::Phase::RootCuts, t_lazy, muts.det_clock);
             }
         }
     }
 
     if lctx.mip_policy.cuts.root_fixing.is_on() {
-        let promoted: Vec<reduced_costs::GlobalFixing> = muts
-            .root_trail
-            .kernel()
-            .entries()
-            .iter()
-            .filter_map(|e| {
-                prob.columns()
-                    .get(e.column)
-                    .filter(|c| c.integrality() == problem::column::Integrality::Integer)
-                    .map(|_| {
-                        reduced_costs::GlobalFixing::new(
-                            e.column,
-                            e.side,
-                            e.applied,
-                            lctx.ctx.objective.base_validity,
-                        )
-                    })
-            })
-            .collect();
+        let promoted = promote_root_trail_fixings(
+            prob,
+            muts.root_trail.kernel().entries(),
+            lctx.ctx.objective.base_validity,
+            lctx.ctx.objective.cutoff_validity(),
+        );
         if !promoted.is_empty() {
             // Updated entry count is informational; all promoted integer bounds are merged.
             let _ = muts.fixings.merge_fixings(&promoted);
@@ -262,4 +255,33 @@ pub(super) fn separate_and_apply_round(
         nnz_this_round,
         work_spent: round_out.work_spent,
     })
+}
+
+pub(super) fn promote_root_trail_fixings(
+    prob: &problem::Problem,
+    entries: &[milp_model::kernel::trail::TrailEntry],
+    base_validity: milp_core::space::validity::Validity,
+    cutoff_validity: milp_core::space::validity::Validity,
+) -> Vec<reduced_costs::GlobalFixing> {
+    let joined_cutoff = base_validity.join(cutoff_validity);
+    let mut seen_cutoff = false;
+    entries
+        .iter()
+        .filter_map(|e| {
+            if matches!(e.reason, kernel_trail::TrailReason::ObjectiveCutoff { .. }) {
+                seen_cutoff = true;
+            }
+            let scope_validity = if seen_cutoff {
+                joined_cutoff?
+            } else {
+                base_validity
+            };
+            prob.columns()
+                .get(e.column)
+                .filter(|c| c.integrality() == problem::column::Integrality::Integer)
+                .map(|_| {
+                    reduced_costs::GlobalFixing::new(e.column, e.side, e.applied, scope_validity)
+                })
+        })
+        .collect()
 }

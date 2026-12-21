@@ -1,7 +1,7 @@
 //! Depth-bounded discrepancy propagation-fixing pass for shift-and-propagate.
 
 use milp_core::{clock, problem};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 
 use crate::verify;
 
@@ -272,6 +272,7 @@ pub(super) fn run_prop_fixing_pass(
             Descent::Exhausted { deeper: true } => {
                 cur_trail.rollback_to(base_trail);
                 prop.rollback_to(base_prop);
+                prop.record_pending_work(walk.frame.clock_mut());
                 rollback_shift_vals(walk.work_vals, &mut walk.undo_log, 0);
                 depth_limit = depth_limit.saturating_add(1);
             }
@@ -332,11 +333,14 @@ fn run_fixing_descent(
         let mut idx = 0_usize;
         while let Some(&val) = candidates.get(idx) {
             idx = idx.saturating_add(1);
-            let t_mark = cur_trail.mark();
-            let p_mark = prop.mark();
+            let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
+            let t_mark = scope.mark();
+            let p_mark = scope.prop_mark();
             let undo_len = walk.undo_log.len();
-            match try_fix_shift_col(ctx, (spec.id, col, val), cur_trail, prop, walk) {
+            let (tr_ref, prop_ref) = scope.parts();
+            match try_fix_shift_col(ctx, (spec.id, col, val), tr_ref, prop_ref, walk) {
                 FixStep::Holds => {
+                    scope.commit();
                     if idx < candidates.len() {
                         if stack.len() < depth_limit {
                             stack.push(ShiftBacktrackFrame {
@@ -356,13 +360,11 @@ fn run_fixing_descent(
                     break;
                 }
                 FixStep::Conflict => {
-                    cur_trail.rollback_to(t_mark);
-                    prop.rollback_to(p_mark);
+                    scope.rollback_and_record(walk.frame.clock_mut());
                     rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
                 }
                 FixStep::Expired => {
-                    cur_trail.rollback_to(t_mark);
-                    prop.rollback_to(p_mark);
+                    scope.rollback_and_record(walk.frame.clock_mut());
                     rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
                     return Descent::Stopped;
                 }
@@ -388,20 +390,24 @@ fn run_fixing_descent(
             }
             cur_trail.rollback_to(top.trail_mark);
             prop.rollback_to(top.prop_mark);
+            prop.record_pending_work(walk.frame.clock_mut());
             rollback_shift_vals(walk.work_vals, &mut walk.undo_log, top.undo_len);
             let mut rest = top.remaining.iter().copied();
             while let Some(next_val) = rest.next() {
-                let t_mark = cur_trail.mark();
-                let p_mark = prop.mark();
+                let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
+                let t_mark = scope.mark();
+                let p_mark = scope.prop_mark();
                 let undo_len = walk.undo_log.len();
+                let (tr_ref, prop_ref) = scope.parts();
                 match try_fix_shift_col(
                     ctx,
                     (top.col_id, top.col_slot, next_val),
-                    cur_trail,
-                    prop,
+                    tr_ref,
+                    prop_ref,
                     walk,
                 ) {
                     FixStep::Holds => {
+                        scope.commit();
                         let tail: Vec<i64> = rest.collect();
                         if !tail.is_empty() {
                             stack.push(ShiftBacktrackFrame {
@@ -419,13 +425,11 @@ fn run_fixing_descent(
                         break;
                     }
                     FixStep::Conflict => {
-                        cur_trail.rollback_to(t_mark);
-                        prop.rollback_to(p_mark);
+                        scope.rollback_and_record(walk.frame.clock_mut());
                         rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
                     }
                     FixStep::Expired => {
-                        cur_trail.rollback_to(t_mark);
-                        prop.rollback_to(p_mark);
+                        scope.rollback_and_record(walk.frame.clock_mut());
                         rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
                         return Descent::Stopped;
                     }

@@ -13,9 +13,10 @@
 mod state;
 mod update;
 
+use milp_core::index::{self, Key as _};
+
 use crate::basis;
 use crate::crossover;
-use crate::index::{self, Key as _};
 use crate::primal::ratio;
 use crate::sparse::bitmap;
 use crate::state::{self as solver_state, partition};
@@ -336,7 +337,7 @@ impl EdgeWeights {
             }
             PricingArm::Devex => {
                 let scans =
-                    self.update_devex(basis, state, entering, (leaving_var, alpha_p), scope)?;
+                    self.update_devex(basis, state, entering, (pos, leaving_var, alpha_p), scope)?;
                 (0, 0, scans)
             }
         };
@@ -521,7 +522,8 @@ impl EdgeWeights {
 mod tests {
     use std::sync::Arc;
 
-    use crate::index::Key as _;
+    use milp_core::index::Key as _;
+
     use crate::model::{builder, fixture, row};
     use crate::primal::{acceptance, pricing, ratio, weights};
     use crate::state::partition;
@@ -746,5 +748,93 @@ mod tests {
             super::state::DevexEligibility::Allowed
         );
         assert_eq!(ew.ctrl.recall_backoff, 1);
+    }
+
+    #[test]
+    fn update_devex_uses_leaving_var_not_entering_at_pivot_position() {
+        let mut b = builder::Builder::new();
+        let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x0, 2)]), row::Range::AtMost(10))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, -1)])).unwrap();
+        let model = Arc::new(b.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
+        let mut cnt = counter::Counters::default();
+        let vars = st.partition().vars();
+        let mut pr = pricing::Pricing::new(vars, policy::PrimalPricing::Devex);
+        let mut adapter = acceptance::PricingAdapter::new(&mut pr, vars);
+        assert!(
+            bs.refactor(&mut st, &scaling, &mut cnt, &mut adapter, None, None)
+                .unwrap()
+                .is_some()
+        );
+
+        let pos0 = slot::Position::from_slot(0);
+        let entering: slot::Var = x0.into();
+        let leaving = st.partition().basic_at(pos0).unwrap();
+        bs.ftran_column(&scaling, entering).unwrap();
+        let alpha_p = bs.workspace().column().value(pos0).unwrap();
+        bs.btran_unit(pos0).unwrap();
+        bs.price_indexed_scoped(&scaling, &st, partition::scope::ColumnScope::All)
+            .unwrap();
+        // Perform the partition exchange before calling update_devex, matching iteration::step.
+        st.placement()
+            .pivot(
+                pos0,
+                entering,
+                bs.workspace().column(),
+                partition::Status::Lower,
+            )
+            .unwrap();
+        assert_eq!(st.partition().basic_at(pos0).unwrap(), entering);
+
+        // Case A: entering is in ref_set, leaving is NOT.
+        // Pre-exchange s_ref must be 1.0 (not 1.0 + alpha_p^2).
+        let ew = pr.weights_mut();
+        ew.norms.ref_set.clear();
+        ew.norms.ref_set.insert(entering.slot() as u32);
+        ew.norms.weights.values_mut().fill(1.0);
+        ew.stats.devex_resets = 0;
+        ew.update_devex(
+            &bs,
+            &st,
+            entering,
+            (pos0, leaving, alpha_p),
+            partition::scope::ColumnScope::All,
+        )
+        .unwrap();
+        assert_eq!(ew.stats.devex_resets, 0);
+        let w_leaving_a = *ew.norms.weights.get(leaving).unwrap();
+        let expected_a = (1.0 / (alpha_p * alpha_p)).max(weights::WEIGHT_FLOOR);
+        assert!(
+            (w_leaving_a - expected_a).abs() <= 1e-12,
+            "expected {expected_a}, got {w_leaving_a}"
+        );
+
+        // Case B: leaving is in ref_set, entering is NOT on a singleton column.
+        // Pre-exchange s_ref must be alpha_p^2 (not 0.0 triggering a spurious reset).
+        ew.norms.ref_set.clear();
+        ew.norms.ref_set.insert(leaving.slot() as u32);
+        ew.norms.weights.values_mut().fill(1.0);
+        if let Some(w) = ew.norms.weights.get_mut(entering) {
+            *w = alpha_p * alpha_p;
+        }
+        ew.stats.devex_resets = 0;
+        ew.update_devex(
+            &bs,
+            &st,
+            entering,
+            (pos0, leaving, alpha_p),
+            partition::scope::ColumnScope::All,
+        )
+        .unwrap();
+        assert_eq!(ew.stats.devex_resets, 0);
+        let w_leaving_b = *ew.norms.weights.get(leaving).unwrap();
+        assert!(
+            (w_leaving_b - 1.0).abs() <= 1e-12,
+            "expected 1.0, got {w_leaving_b}"
+        );
     }
 }

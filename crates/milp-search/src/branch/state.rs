@@ -304,6 +304,44 @@ impl LevelContext {
     }
 }
 
+/// Exact lexicographic rank (objective levels + tie coordinates) in original problem space,
+/// avoiding bounded `i128`/`i64` projection loss during dominance checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExactRank {
+    /// Exact original-space objective level values (minimized lexicographically).
+    pub levels: Vec<number::Rational>,
+    /// Exact original-space tie-coordinate sums (maximized lexicographically).
+    pub tie: Vec<number::Rational>,
+}
+
+impl ExactRank {
+    /// Creates an exact rank from original-space objective levels and tie-coordinate sums.
+    pub fn new(levels: Vec<number::Rational>, tie: Vec<number::Rational>) -> Self {
+        Self { levels, tie }
+    }
+
+    /// Compares two exact ranks using the solver's dominance order (smaller is better:
+    /// levels minimized, then zero-padded tie coordinates maximized).
+    pub fn cmp_rank(&self, other: &ExactRank) -> std::cmp::Ordering {
+        let level_ord = self.levels.cmp(&other.levels);
+        if level_ord != std::cmp::Ordering::Equal {
+            return level_ord;
+        }
+        let max_tie = self.tie.len().max(other.tie.len());
+        let zero = number::Rational::zero();
+        for idx in 0..max_tie {
+            let lhs = self.tie.get(idx).unwrap_or(&zero);
+            let rhs = other.tie.get(idx).unwrap_or(&zero);
+            let ord = rhs.cmp(lhs);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+
+        std::cmp::Ordering::Equal
+    }
+}
+
 /// Verified integral candidate solution with coordinates in both reduced and original spaces.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,8 +356,12 @@ pub struct IncumbentCandidate {
     pub original_rational_values: Vec<number::Rational>,
     /// Exact reduced-space objective value at the active level.
     pub active_value: number::Rational,
-    /// Full lexicographic rank (objective levels + tie coordinates) in original problem space.
-    pub rank: space::Rank,
+    /// Bounded lexicographic rank projection in original problem space, or `None` when a
+    /// positive level exceeds `i128::MAX` (or `Value::ratio` fails) or a negative tie falls
+    /// below `i64::MIN` so no optimistic fallback is ever stored.
+    pub rank: Option<space::Rank>,
+    /// Exact rational lexicographic rank (objective levels + tie coordinates) in original space.
+    pub exact_rank: ExactRank,
     /// Provenance category of this candidate (`Node`, `Heuristic`, etc.).
     pub source: lazy::Source,
 }
