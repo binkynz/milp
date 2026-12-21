@@ -1,6 +1,6 @@
 //! Dynamic orbital fixing and setwise stabilizer tracking along a branch path.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use milp_core::clock;
 
@@ -70,7 +70,7 @@ pub(super) fn propagate_orbital_group_masked(
         clock.record(clock::CounterFamily::Propagation, init_scan_ops);
     }
 
-    let mut stabilized_set: BTreeMap<u32, i64> = BTreeMap::new();
+    let mut stabilized_set: Vec<Option<i64>> = vec![None; bounds.len()];
     let mut visited_cols = vec![false; bounds.len()];
     let mut queue = Vec::new();
     let mut newly_stabilized = Vec::new();
@@ -113,13 +113,16 @@ pub(super) fn propagate_orbital_group_masked(
                 if !group.binary_cols.get(m_idx).copied().unwrap_or(false) {
                     continue;
                 }
-                if let Some(&prev) = stabilized_set.get(&member)
-                    && prev != target_val
-                {
-                    return false;
-                }
-                if stabilized_set.insert(member, target_val).is_none() {
-                    newly_stabilized.push(member);
+                if let Some(slot) = stabilized_set.get_mut(m_idx) {
+                    if let Some(prev) = *slot
+                        && prev != target_val
+                    {
+                        return false;
+                    }
+                    if slot.is_none() {
+                        *slot = Some(target_val);
+                        newly_stabilized.push(member);
+                    }
                 }
             }
         }
@@ -128,16 +131,16 @@ pub(super) fn propagate_orbital_group_masked(
         // generator `g` remains in the setwise stabilizer of stabilized assignments iff
         // for every moved pair `(c, img)`, any stabilized column `c` only maps into a column
         // fixed to the same stabilized value (and non-branch-path columns preserve bounds).
-        if let Some(&prev) = stabilized_set.get(&step.column)
-            && prev != step.branched_val
-        {
-            return false;
-        }
-        if stabilized_set
-            .insert(step.column, step.branched_val)
-            .is_none()
-        {
-            newly_stabilized.push(step.column);
+        if let Some(slot) = stabilized_set.get_mut(step.column as usize) {
+            if let Some(prev) = *slot
+                && prev != step.branched_val
+            {
+                return false;
+            }
+            if slot.is_none() {
+                *slot = Some(step.branched_val);
+                newly_stabilized.push(step.column);
+            }
         }
 
         let mask_ctx = StabilizerMaskCtx {
@@ -237,7 +240,7 @@ fn stabilize_and_fix_orbit(
 
 struct StabilizerMaskCtx<'a> {
     group: &'a factors::OrbitalGroup,
-    stabilized_set: &'a BTreeMap<u32, i64>,
+    stabilized_set: &'a [Option<i64>],
     branch_cols: &'a BTreeSet<u32>,
     bounds: &'a [(i64, i64)],
 }
@@ -267,8 +270,8 @@ fn update_stabilizer_mask(
         // moved pair must map stabilized members to the same stabilized value and preserve
         // bounds on columns outside the branch path.
         let preserves = moved.iter().all(|&(src, dst)| {
-            let val_src = ctx.stabilized_set.get(&src);
-            let val_dst = ctx.stabilized_set.get(&dst);
+            let val_src = ctx.stabilized_set.get(src as usize).copied().flatten();
+            let val_dst = ctx.stabilized_set.get(dst as usize).copied().flatten();
             if val_src.is_some() || val_dst.is_some() {
                 val_src == val_dst
             } else if !ctx.branch_cols.contains(&src) && !ctx.branch_cols.contains(&dst) {

@@ -16,7 +16,7 @@ pub mod vipr;
 #[cfg(test)]
 mod tests;
 
-pub use self::ray::{HeldLevels, Ray, RayCheck, Refusal};
+pub use self::ray::{HeldLevels, Ray, RayCheck, Refusal, is_fixed_active, is_fixed_inactive};
 
 /// Primal solution accepted together with its solver comparison rank and witness.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1279,9 +1279,9 @@ fn verify_cut_exact_and_vipr_checker(
     assert!(
         !matches!(
             cut_obj.proof().evidence,
-            cut_proof::ProofEvidence::Relaxed(_)
+            cut_proof::ProofEvidence::Relaxed(_) | cut_proof::ProofEvidence::Uncertified
         ),
-        "{context}: emitted ProofEvidence::Relaxed in CertifiedMode::Vipr: {:?}",
+        "{context}: emitted uncertified or relaxed evidence in CertifiedMode::Vipr: {:?}",
         cut_obj.proof()
     );
 

@@ -538,12 +538,16 @@ fn recedes_outside_range(
     }
 }
 
-fn is_fixed_active(lit: &column::Column, active_on: constraint::ActiveOn) -> bool {
+/// Returns `true` when indicator literal column `lit` is fixed to its active value.
+#[must_use]
+pub fn is_fixed_active(lit: &column::Column, active_on: constraint::ActiveOn) -> bool {
     let target = active_on.value();
     lit.lower() == column::Side::Finite(target) && lit.upper() == column::Side::Finite(target)
 }
 
-fn is_fixed_inactive(lit: &column::Column, active_on: constraint::ActiveOn) -> bool {
+/// Returns `true` when indicator literal column `lit` is fixed to its inactive value.
+#[must_use]
+pub fn is_fixed_inactive(lit: &column::Column, active_on: constraint::ActiveOn) -> bool {
     let target = active_on.other().value();
     lit.lower() == column::Side::Finite(target) && lit.upper() == column::Side::Finite(target)
 }

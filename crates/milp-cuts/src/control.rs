@@ -587,8 +587,6 @@ impl CutLoopController {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use milp_core::problem::{column, constraint};
     use milp_core::space::{node, validity};
     use milp_core::{clock, domain};
@@ -624,17 +622,29 @@ mod tests {
             .collect()
     }
 
+    fn slot_map<T: Copy>(
+        entries: &[(cut::SeparatorSlot, T)],
+    ) -> [Option<T>; cut::SeparatorSlot::ALL.len()] {
+        let mut out = [None; cut::SeparatorSlot::ALL.len()];
+        for &(slot, val) in entries {
+            if let Some(cell) = out.get_mut(slot.bit() as usize) {
+                *cell = Some(val);
+            }
+        }
+        out
+    }
+
     fn yield_round(
         ctrl: &mut scheduler::CutLoopController,
         count: u64,
         spent: u64,
         bound: i64,
     ) -> scheduler::CutLoopDecision {
-        let generated = BTreeMap::from([(
+        let generated = slot_map(&[(
             cut::SeparatorSlot::Gomory,
             usize::try_from(count).expect("count"),
         )]);
-        let work = BTreeMap::from([(cut::SeparatorSlot::Gomory, spent)]);
+        let work = slot_map(&[(cut::SeparatorSlot::Gomory, spent)]);
         ctrl.observe_round_families(&generated, &gomory_cuts(count), &work);
         ctrl.record_round_with_roi_work(
             usize::try_from(count).expect("count"),
@@ -680,11 +690,19 @@ mod tests {
                 let budget = ctrl.next_round_budget();
                 assert!(budget.work_remaining >= floor);
                 let alloc = ctrl.allocate_family_budgets(gomory, budget.work_remaining);
-                assert!(alloc.get(&cut::SeparatorSlot::Gomory).copied().unwrap_or(0) >= floor);
+                assert!(
+                    alloc
+                        .get(cut::SeparatorSlot::Gomory.bit() as usize)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(0)
+                        >= floor
+                );
 
                 // A funded round that yields nothing spends the grace.
-                let none = BTreeMap::from([(cut::SeparatorSlot::Gomory, 0_usize)]);
-                ctrl.observe_round_families(&none, &[], &BTreeMap::new());
+                let none = slot_map(&[(cut::SeparatorSlot::Gomory, 0_usize)]);
+                let empty_work = [None; cut::SeparatorSlot::ALL.len()];
+                ctrl.observe_round_families(&none, &[], &empty_work);
                 assert_eq!(ctrl.funding_floor(cut::SeparatorSlot::Gomory), 0);
 
                 // A yielding round that leaves the bound in tail-off unfunds the family too.
@@ -1125,10 +1143,10 @@ mod tests {
             clock::DetClock::work_units_to_sub_ticks(524_288),
             Some(number::Rational::from(10_000_i64)),
         );
-        let mut zero_gen = std::collections::BTreeMap::new();
-        zero_gen.insert(cut::SeparatorSlot::Cglp, 0);
-        micro_ctrl.observe_round_families(&zero_gen, &[], &BTreeMap::new());
-        micro_ctrl.observe_round_families(&zero_gen, &[], &BTreeMap::new());
+        let zero_gen = slot_map(&[(cut::SeparatorSlot::Cglp, 0_usize)]);
+        let empty_work = [None; cut::SeparatorSlot::ALL.len()];
+        micro_ctrl.observe_round_families(&zero_gen, &[], &empty_work);
+        micro_ctrl.observe_round_families(&zero_gen, &[], &empty_work);
         let cglp_idx = usize::try_from(cut::SeparatorSlot::Cglp.bit()).unwrap_or(0);
         assert_eq!(
             micro_ctrl
@@ -1241,7 +1259,7 @@ mod tests {
         );
         let round_budget = clock::DetClock::work_units_to_sub_ticks(15_000);
         let alloc = explore_ctrl.allocate_family_budgets(settings::FamilyMask::ALL, round_budget);
-        let total_alloc: u64 = alloc.values().copied().sum();
+        let total_alloc: u64 = alloc.iter().copied().flatten().sum();
         assert!(
             total_alloc <= round_budget,
             "exploration allocation exceeded 100% of round budget: {total_alloc} > {round_budget}"
@@ -1252,7 +1270,11 @@ mod tests {
             cut::SeparatorSlot::Mir,
             cut::SeparatorSlot::Flow,
         ] {
-            let fam = alloc.get(&slot).copied().unwrap_or(0);
+            let fam = alloc
+                .get(slot.bit() as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(0);
             assert!(
                 fam >= clock::DetClock::work_units_to_sub_ticks(1_500),
                 "family {slot:?} diluted below 1.5k WU on early round: {fam}"
@@ -1481,10 +1503,10 @@ mod tests {
             root_lp,
             None,
         );
-        let mut gen_rejected = std::collections::BTreeMap::new();
-        gen_rejected.insert(cut::SeparatorSlot::Mir, 5);
+        let gen_rejected = slot_map(&[(cut::SeparatorSlot::Mir, 5_usize)]);
+        let empty_work = [None; cut::SeparatorSlot::ALL.len()];
         for _ in 0..4 {
-            reject_ctrl.observe_round_families(&gen_rejected, &[], &BTreeMap::new());
+            reject_ctrl.observe_round_families(&gen_rejected, &[], &empty_work);
         }
         let mir_idx = usize::try_from(cut::SeparatorSlot::Mir.bit()).unwrap_or(0);
         assert_eq!(
@@ -1533,13 +1555,14 @@ mod tests {
             root_lp,
             None,
         );
-        let mut gen_map = std::collections::BTreeMap::new();
-        gen_map.insert(cut::SeparatorSlot::Mir, 2);
-        gen_map.insert(cut::SeparatorSlot::Implied, 0);
+        let gen_map = slot_map(&[
+            (cut::SeparatorSlot::Mir, 2_usize),
+            (cut::SeparatorSlot::Implied, 0_usize),
+        ]);
         let starved_mask = settings::FamilyMask::new(1_u32 << cut::SeparatorSlot::Implied.bit());
         for _ in 0..2 {
             starve_ctrl.set_starved_families(starved_mask);
-            starve_ctrl.observe_round_families(&gen_map, &[], &BTreeMap::new());
+            starve_ctrl.observe_round_families(&gen_map, &[], &empty_work);
         }
         let imp_idx = usize::try_from(cut::SeparatorSlot::Implied.bit()).unwrap_or(0);
         assert_eq!(
@@ -1560,14 +1583,15 @@ mod tests {
         );
         assert!(
             alloc
-                .get(&cut::SeparatorSlot::Implied)
+                .get(cut::SeparatorSlot::Implied.bit() as usize)
                 .copied()
+                .flatten()
                 .unwrap_or(0)
                 > 0
         );
         for _ in 0..4 {
             starve_ctrl.set_starved_families(starved_mask);
-            starve_ctrl.observe_round_families(&gen_map, &[], &BTreeMap::new());
+            starve_ctrl.observe_round_families(&gen_map, &[], &empty_work);
         }
         assert!(
             starve_ctrl
@@ -1623,13 +1647,15 @@ mod tests {
         let round_budget = clock::DetClock::work_units_to_sub_ticks(40_000);
         let sep_work = clock::DetClock::work_units_to_sub_ticks(1_000);
 
-        let mut zero_cglp = std::collections::BTreeMap::new();
-        zero_cglp.insert(cut::SeparatorSlot::Mir, 2);
-        zero_cglp.insert(cut::SeparatorSlot::Cglp, 0);
+        let zero_cglp = slot_map(&[
+            (cut::SeparatorSlot::Mir, 2_usize),
+            (cut::SeparatorSlot::Cglp, 0_usize),
+        ]);
+        let empty_work = [None; cut::SeparatorSlot::ALL.len()];
 
         // Streaks 1..3 keep Cglp funded (no permanent death at streak >= 2).
         for step in 1_u32..=3 {
-            ctrl.observe_round_families(&zero_cglp, &[], &BTreeMap::new());
+            ctrl.observe_round_families(&zero_cglp, &[], &empty_work);
             assert_eq!(
                 ctrl.state()
                     .family_track(
@@ -1654,13 +1680,18 @@ mod tests {
             );
             let alloc = ctrl.allocate_family_budgets(settings::FamilyMask::ALL, round_budget);
             assert!(
-                alloc.get(&cut::SeparatorSlot::Cglp).copied().unwrap_or(0) > 0,
+                alloc
+                    .get(cut::SeparatorSlot::Cglp.bit() as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0)
+                    > 0,
                 "Cglp must stay funded at streak {step}"
             );
         }
 
         // Streak 4 puts Cglp into cooldown; a later 0.5%+ bound gain wakes it early.
-        ctrl.observe_round_families(&zero_cglp, &[], &BTreeMap::new());
+        ctrl.observe_round_families(&zero_cglp, &[], &empty_work);
         assert_eq!(
             ctrl.state()
                 .family_track(
@@ -1684,12 +1715,17 @@ mod tests {
                 > 0
         );
         let alloc_cool = ctrl.allocate_family_budgets(settings::FamilyMask::ALL, round_budget);
-        assert_eq!(alloc_cool.get(&cut::SeparatorSlot::Cglp).copied(), Some(0));
+        assert_eq!(
+            alloc_cool
+                .get(cut::SeparatorSlot::Cglp.bit() as usize)
+                .copied()
+                .flatten(),
+            Some(0)
+        );
 
         // Simulate next round where Cglp did not run and bound jumped by >= 5e-3 (`100 -> 101`).
-        let mut only_mir = std::collections::BTreeMap::new();
-        only_mir.insert(cut::SeparatorSlot::Mir, 2);
-        ctrl.observe_round_families(&only_mir, &[], &BTreeMap::new());
+        let only_mir = slot_map(&[(cut::SeparatorSlot::Mir, 2_usize)]);
+        ctrl.observe_round_families(&only_mir, &[], &empty_work);
         let jump_b = number::Rational::from(101_i64);
         let _ = ctrl.record_round_with_roi_work(
             2,
@@ -1713,7 +1749,7 @@ mod tests {
 
         // Drive streak to 64 -> permanently retired even after a large bound jump.
         for _ in 4..64 {
-            ctrl.observe_round_families(&zero_cglp, &[], &BTreeMap::new());
+            ctrl.observe_round_families(&zero_cglp, &[], &empty_work);
         }
         assert_eq!(
             ctrl.state()
@@ -1726,7 +1762,7 @@ mod tests {
                 .zero_streak,
             64
         );
-        ctrl.observe_round_families(&only_mir, &[], &BTreeMap::new());
+        ctrl.observe_round_families(&only_mir, &[], &empty_work);
         let jump_b2 = number::Rational::from(110_i64);
         let _ = ctrl.record_round_with_roi_work(
             2,
@@ -1738,7 +1774,10 @@ mod tests {
         );
         let alloc_retired = ctrl.allocate_family_budgets(settings::FamilyMask::ALL, round_budget);
         assert_eq!(
-            alloc_retired.get(&cut::SeparatorSlot::Cglp).copied(),
+            alloc_retired
+                .get(cut::SeparatorSlot::Cglp.bit() as usize)
+                .copied()
+                .flatten(),
             Some(0)
         );
     }
@@ -1768,7 +1807,14 @@ mod tests {
                 settings::FamilyMask::ALL,
                 clock::DetClock::work_units_to_sub_ticks(10_240),
             );
-            assert!(alloc.get(&cut::SeparatorSlot::Gomory).copied().unwrap_or(0) > 0);
+            assert!(
+                alloc
+                    .get(cut::SeparatorSlot::Gomory.bit() as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0)
+                    > 0
+            );
             expected_b += 10;
             let b = number::Rational::from(expected_b);
             let dec = ctrl.record_round_with_roi_work(
@@ -1790,8 +1836,9 @@ mod tests {
         );
         assert!(
             alloc_r4
-                .get(&cut::SeparatorSlot::Gomory)
+                .get(cut::SeparatorSlot::Gomory.bit() as usize)
                 .copied()
+                .flatten()
                 .unwrap_or(0)
                 > 0
         );

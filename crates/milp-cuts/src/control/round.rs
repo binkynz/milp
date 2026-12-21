@@ -8,8 +8,6 @@
 mod phases;
 mod prep;
 
-use std::collections::BTreeMap;
-
 use milp_core::clock;
 use milp_core::problem::objective;
 use milp_core::space::node as space_node;
@@ -56,10 +54,12 @@ pub struct CutRoundOutcome {
     pub pool_hits: Vec<pool::StampedRowRef>,
     /// Total deterministic work sub-ticks consumed across pool scan, preparation, separation, and selection.
     pub work_spent: u64,
-    /// Per-family generated-cut counts (before cross-family pool selection).
-    pub generated_by_family: BTreeMap<cut::SeparatorSlot, usize>,
-    /// Per-family deterministic work charged on `DetClock`.
-    pub work_by_family: BTreeMap<cut::SeparatorSlot, u64>,
+    /// Per-family generated-cut counts (before cross-family pool selection), indexed by
+    /// [`cut::SeparatorSlot::bit`] in canonical variant order.
+    pub generated_by_family: [Option<usize>; cut::SeparatorSlot::ALL.len()],
+    /// Per-family deterministic work charged on `DetClock`, indexed by
+    /// [`cut::SeparatorSlot::bit`] in canonical variant order.
+    pub work_by_family: [Option<u64>; cut::SeparatorSlot::ALL.len()],
     /// Bitmask of configured families skipped due to structural formulation filters (not budget).
     pub structural_skipped_mask: u32,
     /// Separation execution status (`Completed` or `Cancelled`).
@@ -271,8 +271,8 @@ impl CutRound {
                 pool_refs: Vec::new(),
                 pool_hits: Vec::new(),
                 work_spent: 0,
-                generated_by_family: BTreeMap::new(),
-                work_by_family: BTreeMap::new(),
+                generated_by_family: [None; cut::SeparatorSlot::ALL.len()],
+                work_by_family: [None; cut::SeparatorSlot::ALL.len()],
                 structural_skipped_mask: 0,
                 status,
                 error: None,
@@ -337,8 +337,8 @@ impl CutRound {
             prepared.local_derived_vubs.as_ref()
         };
 
-        let mut generated_by_family: BTreeMap<cut::SeparatorSlot, usize> = BTreeMap::new();
-        let mut work_by_family: BTreeMap<cut::SeparatorSlot, u64> = BTreeMap::new();
+        let mut generated_by_family = [None; cut::SeparatorSlot::ALL.len()];
+        let mut work_by_family = [None; cut::SeparatorSlot::ALL.len()];
         let mut status = separate::SeparationStatus::Completed;
         let mut tableau_opt = tableau;
         let classified = classify_round_families(
@@ -454,15 +454,21 @@ impl CutRound {
                 int_ratio_ppm,
             );
             remaining_families = remaining_families.without(slot);
-            let initial_share = initial_budgets.get(&slot).copied().unwrap_or(0);
+            let slot_idx = slot.bit() as usize;
+            let initial_share = initial_budgets
+                .get(slot_idx)
+                .copied()
+                .flatten()
+                .unwrap_or(0);
             let redist_cap = match slot {
                 cut::SeparatorSlot::Cglp | cut::SeparatorSlot::Implied => initial_share,
                 _ => initial_share.saturating_add(initial_share / 4),
             }
             .max(controller.funding_floor(slot));
             let base_fam_sub_budget = budgets
-                .get(&slot)
+                .get(slot_idx)
                 .copied()
+                .flatten()
                 .unwrap_or(0)
                 .min(redist_cap)
                 .min(remaining_global);
@@ -535,11 +541,15 @@ impl CutRound {
             round_budget.consume_cuts(sep_out.emitted_cuts, sep_out.emitted_nnz);
             sep_work_spent = sep_work_spent.saturating_add(sep_out.work_sub_ticks);
             work_spent = work_spent.saturating_add(sep_out.work_sub_ticks);
-            work_by_family.insert(slot, sep_out.work_sub_ticks);
+            if let Some(cell) = work_by_family.get_mut(slot_idx) {
+                *cell = Some(sep_out.work_sub_ticks);
+            }
             if sep_out.emitted_cuts == 0 && sep_out.raw_work >= fam_budget {
                 starved_families = starved_families.with(slot);
             }
-            generated_by_family.insert(slot, sep_out.emitted_cuts);
+            if let Some(cell) = generated_by_family.get_mut(slot_idx) {
+                *cell = Some(sep_out.emitted_cuts);
+            }
             if sep_out.status == separate::SeparationStatus::Cancelled {
                 status = separate::SeparationStatus::Cancelled;
                 break;
@@ -679,7 +689,7 @@ mod tests {
         );
         let clock_spent = det.spent_sub_ticks().saturating_sub(t0);
         assert_eq!(clock_spent, out.work_spent);
-        let sum_fam: u64 = out.work_by_family.values().sum();
+        let sum_fam: u64 = out.work_by_family.iter().copied().flatten().sum();
         assert!(sum_fam <= out.work_spent);
         assert!(out.work_spent > sum_fam);
         let cut_rate = u64::from(det.weights().rate(clock::CounterFamily::Cut));
@@ -1203,7 +1213,7 @@ mod tests {
             &mut cut_pool,
             &mut det,
         );
-        let total_generated: usize = out.generated_by_family.values().sum();
+        let total_generated: usize = out.generated_by_family.iter().copied().flatten().sum();
         assert!(
             total_generated <= 1,
             "shared round budget must cap total emitted candidates across families to 1, got {total_generated}: {:?}",

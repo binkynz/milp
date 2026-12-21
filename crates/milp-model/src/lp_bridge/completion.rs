@@ -3,10 +3,6 @@
 
 use std::sync::{Arc, atomic::AtomicBool};
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-use num_traits::Zero as _;
-
 use milp_core::{clock, domain, problem};
 use milp_exact::{number, value};
 use milp_simplex::{model as simplex_model, policy as simplex_policy, session as simplex_session};
@@ -549,65 +545,8 @@ pub(super) fn verify_indicators_and_cardinalities_exact(
             u64::try_from(touched).unwrap_or(u64::MAX),
         );
     }
-    for (slot, ind) in km.indicators().iter().enumerate() {
-        let Some(lit_val) = values.get(ind.literal.slot()) else {
-            return false;
-        };
-        let active_target = ind.active_on.value();
-        let lit_active = lit_val.as_i128() == Some(i128::from(active_target));
-        let lit_inactive = lit_val.as_i128() == Some(i128::from(ind.active_on.other().value()));
-        if !lit_active && !lit_inactive {
-            return false;
-        }
 
-        let mut act = BigRational::zero();
-        for term in km.indicator_terms(slot) {
-            let Some(val) = values.get(term.column.slot()) else {
-                return false;
-            };
-            act += val.to_big_rational() * BigInt::from(term.coeff);
-        }
-        let (lo, hi) = ind.range.bounds();
-        let payload_holds = lo.is_none_or(|l| act >= BigRational::from_integer(BigInt::from(l)))
-            && hi.is_none_or(|u| act <= BigRational::from_integer(BigInt::from(u)));
-
-        let holds = match ind.mode {
-            problem::constraint::IndicatorMode::If => !lit_active || payload_holds,
-            problem::constraint::IndicatorMode::OnlyIf => !payload_holds || lit_active,
-            problem::constraint::IndicatorMode::Iff => lit_active == payload_holds,
-            _ => false,
-        };
-        if !holds {
-            return false;
-        }
-    }
-
-    for (slot, card) in km.cardinalities().iter().enumerate() {
-        let mut ones: i128 = 0;
-        for col in km.cardinality_columns(slot) {
-            let Some(val) = values.get(col.slot()) else {
-                return false;
-            };
-            let Some(int_v) = val.as_i128() else {
-                return false;
-            };
-            if int_v != 0 && int_v != 1 {
-                return false;
-            }
-            ones = ones.saturating_add(int_v);
-        }
-        let rhs = i128::from(card.rhs);
-        let holds = match card.sense {
-            problem::constraint::CardinalitySense::AtMost => ones <= rhs,
-            problem::constraint::CardinalitySense::AtLeast => ones >= rhs,
-            problem::constraint::CardinalitySense::Equal => ones == rhs,
-        };
-        if !holds {
-            return false;
-        }
-    }
-
-    true
+    verify::check_indicators_and_cardinalities_exact(km, values).valid
 }
 
 #[cfg(test)]

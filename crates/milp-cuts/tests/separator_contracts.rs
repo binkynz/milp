@@ -479,13 +479,16 @@ proptest! {
         prop_assert_eq!(&out1.generated_by_family, &out2.generated_by_family);
         prop_assert_eq!(&out1.work_by_family, &out2.work_by_family);
 
-        prop_assert!(
-            !out1.generated_by_family.contains_key(&disabled_slot),
+        let disabled_idx = disabled_slot.bit() as usize;
+        prop_assert_eq!(
+            out1.generated_by_family.get(disabled_idx).copied().flatten(),
+            None,
             "disabled family {} must not generate cuts",
             disabled_family
         );
-        prop_assert!(
-            !out1.work_by_family.contains_key(&disabled_slot),
+        prop_assert_eq!(
+            out1.work_by_family.get(disabled_idx).copied().flatten(),
+            None,
             "disabled family {} must not consume work",
             disabled_family
         );
@@ -519,8 +522,14 @@ proptest! {
             &zero_scale,
             &mut det,
         );
-        prop_assert!(!out_zero.generated_by_family.contains_key(&disabled_slot));
-        prop_assert!(!out_zero.work_by_family.contains_key(&disabled_slot));
+        prop_assert_eq!(
+            out_zero.generated_by_family.get(disabled_idx).copied().flatten(),
+            None
+        );
+        prop_assert_eq!(
+            out_zero.work_by_family.get(disabled_idx).copied().flatten(),
+            None
+        );
     }
 }
 

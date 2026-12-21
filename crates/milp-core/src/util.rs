@@ -65,6 +65,27 @@ pub const fn ceil_div_i128(a: i128, b: i128) -> Option<i128> {
     }
 }
 
+/// Computes the exact integer square root `floor(sqrt(n))` without overflow for all `u64` inputs.
+#[must_use]
+pub const fn integer_sqrt(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut lo = 1_u64;
+    let hi_cap = 1_u64 << 32;
+    let mut hi = if n < hi_cap { n } else { hi_cap };
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if mid <= n / mid {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    lo
+}
+
 /// Converts `v` to `u64`, mapping `NaN` and negative values to `0` and saturating values at or
 /// above `2^64` (including `+inf`) to `u64::MAX`.
 pub const fn f64_to_u64_clamped(v: f64) -> u64 {

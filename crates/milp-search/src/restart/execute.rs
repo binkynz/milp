@@ -287,17 +287,3 @@ pub(super) fn eq_row_ratio_pm(problem: &problem::Problem) -> u32 {
 
     u32::try_from(eq.saturating_mul(1_000) / total).unwrap_or(1_000)
 }
-
-pub(super) fn integer_sqrt(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = n / 2;
-    loop {
-        let next = (x + n / x) / 2;
-        if next >= x {
-            return x;
-        }
-        x = next;
-    }
-}

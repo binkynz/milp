@@ -1,7 +1,7 @@
 //! Deterministic fixed-coordinate, clairvoyant tree-estimate, and stall-EMA restart evaluation
 //! with escalated re-presolve and symmetry preservation across restarts.
 
-use milp_core::clock;
+use milp_core::{clock, util};
 use milp_exact::number;
 use milp_model::kernel::{metrics, regime};
 use milp_model::policy;
@@ -13,8 +13,8 @@ use crate::{commit, root};
 mod execute;
 mod finalize;
 mod root_restart;
+use self::execute::eq_row_ratio_pm;
 pub(crate) use self::execute::run_bounded_presolve;
-use self::execute::{eq_row_ratio_pm, integer_sqrt};
 pub(crate) use self::finalize::{
     TableRetention, TreeExit, TreeFinalizeInput, TreeRootState, finalize_early_result,
     finalize_tree_search,
@@ -297,7 +297,7 @@ pub(crate) fn evaluate_restart(
 
     let prob = &ctx.problems.problem;
     let sqrt_scale = u64::from(mip_policy.search.epoch.restart.sqrt_scale_per_mille.get());
-    let cols_sqrt = integer_sqrt(prob.columns().len() as u64).max(1);
+    let cols_sqrt = util::integer_sqrt(prob.columns().len() as u64).max(1);
     let base_min_work_sub = clock::DetClock::work_units_to_sub_ticks(
         cols_sqrt.saturating_mul(sqrt_scale).saturating_mul(8),
     );
@@ -1204,7 +1204,7 @@ mod tests {
             let bundle = state::ProblemBundle::unreduced(prob).expect("bundle");
             let ctx = state::LevelContext::new(bundle, 0, None);
 
-            let cols_sqrt = super::integer_sqrt(cols_n as u64).max(1);
+            let cols_sqrt = milp_core::util::integer_sqrt(cols_n as u64).max(1);
             let sqrt_scale = u64::from(mip.search.epoch.restart.sqrt_scale_per_mille.get());
             let base_wu = cols_sqrt.saturating_mul(sqrt_scale).saturating_mul(8);
 

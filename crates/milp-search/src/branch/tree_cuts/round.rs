@@ -6,7 +6,7 @@ use milp_cuts::control::{self as scheduler, round};
 use milp_cuts::env as separate;
 use milp_cuts::{pool, settings};
 use milp_exact::{number, value};
-use milp_model::kernel::{metrics, structure};
+use milp_model::kernel::{cut, metrics, structure};
 use milp_model::lp_bridge::{basis, session};
 use milp_model::{ablation, policy};
 use milp_simplex::solve as simplex_solve;
@@ -147,8 +147,13 @@ pub(crate) fn run_node_cut_round_with_controller(
         stats.sep_work = sep_delta;
         stats.structural_skipped_mask = round_out.structural_skipped_mask;
 
-        for &slot in round_out.generated_by_family.keys() {
-            stats.ran_family_mask |= 1_u32 << slot.bit();
+        for (slot, count) in cut::SeparatorSlot::ALL
+            .into_iter()
+            .zip(round_out.generated_by_family)
+        {
+            if count.is_some() {
+                stats.ran_family_mask |= 1_u32 << slot.bit();
+            }
         }
 
         let batch = cut_apply::collect_bounded_batch(

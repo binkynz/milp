@@ -10,7 +10,7 @@
 
 mod row;
 
-use milp_core::domain;
+use milp_core::{domain, util};
 use milp_model::policy;
 
 pub use self::row::{ColumnDomains, ImpliedBound, RowMath, ScaleResult};
@@ -265,26 +265,6 @@ pub fn side_fits(value: i128) -> bool {
         .is_ok_and(|side| side.unsigned_abs() <= domain::Bounds::LIMIT.unsigned_abs())
 }
 
-/// Deterministic integer square root `floor(sqrt(n))`.
-#[must_use]
-pub(crate) fn integer_sqrt(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut lo = 1_u64;
-    let mut hi = n.min(1_u64 << 32);
-    while lo < hi {
-        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
-        if mid.saturating_mul(mid) <= n {
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-
-    lo
-}
-
 /// Sublinear nonzeros work-scaling anchor shared between presolve rounds and probing budgets.
 #[must_use]
 pub(crate) fn effective_presolve_nnz(live_nnz: usize) -> u64 {
@@ -295,7 +275,7 @@ pub(crate) fn effective_presolve_nnz(live_nnz: usize) -> u64 {
     if nnz <= SATURATION_NNZ {
         return nnz;
     }
-    let tail = integer_sqrt(nnz).saturating_sub(integer_sqrt(SATURATION_NNZ));
+    let tail = util::integer_sqrt(nnz).saturating_sub(util::integer_sqrt(SATURATION_NNZ));
 
     SATURATION_NNZ.saturating_add(tail.saturating_mul(SUBLINEAR_SLOPE))
 }

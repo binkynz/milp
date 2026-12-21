@@ -1,7 +1,5 @@
 //! Per-round and per-family deterministic work budget allocation for [`CutLoopController`].
 
-use std::collections::BTreeMap;
-
 use milp_model::kernel::cut;
 
 use super::{
@@ -192,9 +190,9 @@ impl CutLoopController {
     /// cooldown window and productive families receive proportional headroom.
     pub fn observe_round_families(
         &mut self,
-        generated: &BTreeMap<cut::SeparatorSlot, usize>,
+        generated: &[Option<usize>; cut::SeparatorSlot::ALL.len()],
         accepted: &[cut::Cut],
-        work_by_family: &BTreeMap<cut::SeparatorSlot, u64>,
+        work_by_family: &[Option<u64>; cut::SeparatorSlot::ALL.len()],
     ) {
         let mut acc_by_slot = [0_u64; cut::SeparatorSlot::ALL.len()];
         for c in accepted {
@@ -209,12 +207,12 @@ impl CutLoopController {
             if let Some(track) = self.state.family_track_mut(slot) {
                 track.last_round_applied = acc_cnt;
             }
-            let ran = generated.contains_key(&slot);
+            let ran = generated.get(idx).copied().flatten().is_some();
             if let Some(cell) = self.scheduling.last_round_ran.get_mut(idx) {
                 *cell = ran;
             }
             if acc_cnt > 0 {
-                let spent = work_by_family.get(&slot).copied().unwrap_or(0);
+                let spent = work_by_family.get(idx).copied().flatten().unwrap_or(0);
                 if let Some(cost) = self.scheduling.family_cut_cost.get_mut(idx) {
                     *cost = spent.checked_div(acc_cnt).unwrap_or(spent);
                 }
@@ -267,7 +265,7 @@ impl CutLoopController {
         &self,
         families: settings::FamilyMask,
         total_round_work: u64,
-    ) -> BTreeMap<cut::SeparatorSlot, u64> {
+    ) -> [Option<u64>; cut::SeparatorSlot::ALL.len()] {
         self.allocate_family_budgets_in_round(families, families, total_round_work, 1_000_000)
     }
 
@@ -281,12 +279,12 @@ impl CutLoopController {
         active_in_round: settings::FamilyMask,
         total_round_work: u64,
         int_ratio_ppm: u64,
-    ) -> BTreeMap<cut::SeparatorSlot, u64> {
+    ) -> [Option<u64>; cut::SeparatorSlot::ALL.len()] {
         let active: Vec<cut::SeparatorSlot> = cut::SeparatorSlot::ALL
             .into_iter()
             .filter(|&slot| remaining.contains(slot))
             .collect();
-        let mut alloc = BTreeMap::new();
+        let mut alloc = [None; cut::SeparatorSlot::ALL.len()];
         if active.is_empty() || total_round_work == 0 {
             return alloc;
         }
@@ -436,11 +434,15 @@ impl CutLoopController {
             for (slot, budget) in raw_budgets {
                 let norm = u64::try_from(u128::from(budget).saturating_mul(total_u128) / sum_u128)
                     .unwrap_or(budget);
-                alloc.insert(slot, self.funded(slot, norm, total_round_work));
+                if let Some(cell) = alloc.get_mut(slot.bit() as usize) {
+                    *cell = Some(self.funded(slot, norm, total_round_work));
+                }
             }
         } else {
             for (slot, budget) in raw_budgets {
-                alloc.insert(slot, self.funded(slot, budget, total_round_work));
+                if let Some(cell) = alloc.get_mut(slot.bit() as usize) {
+                    *cell = Some(self.funded(slot, budget, total_round_work));
+                }
             }
         }
 

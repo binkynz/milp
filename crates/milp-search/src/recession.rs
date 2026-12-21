@@ -72,15 +72,16 @@ pub(crate) fn ray_with_held_levels(
         };
     }
     let request = session::LpRequest::from_policy(&mip_policy.lp_bridge);
-    let cone = Cone::solve(
+    let Ok(cone) = Cone::solve(
         problem,
         active_level,
         None,
         held_levels,
         (mip_policy, request, cancel),
         clock,
-    )
-    .ok()?;
+    ) else {
+        return None;
+    };
 
     cone.ray(problem, active_level, None, held_levels, clock)
 }
@@ -167,7 +168,7 @@ pub(crate) fn has_unfixed_indicators_or_families(problem: &problem::Problem) -> 
                 return true;
             }
             ind.mode().includes_only_if()
-                && is_fixed_inactive(lit, ind.active_on())
+                && proof::is_fixed_inactive(lit, ind.active_on())
                 && matches!(
                     ind.range(),
                     domain::Range::Equal(_) | domain::Range::Between(_)
@@ -209,15 +210,23 @@ impl<'a> Cone<'a> {
             .and_then(|level| problem.objectives().objective(level.objective()))
             .map(|objective| objective.terms().to_vec())
             .ok_or(clock::StopReason::Fault)?;
-        let km = cone(
+        let cone_problem = cone(
             problem,
             active_level,
             base_point,
             held_levels,
             costs.clone(),
         )
-        .and_then(|cone| model::Model::from_problem(&cone).ok())
-        .ok_or(clock::StopReason::Fault)?;
+        .map_err(|err| {
+            if let RecessionBuildError::Invariant(site) = err {
+                debug_assert!(false, "recession cone build invariant failed: {site}");
+            }
+            clock::StopReason::Fault
+        })?;
+        let km = model::Model::from_problem(&cone_problem).map_err(|_| {
+            debug_assert!(false, "recession cone kernel lowering failed");
+            clock::StopReason::Fault
+        })?;
         let lowered = direct::lower_kernel_model(&km).map_err(|_| clock::StopReason::Fault)?;
         let mut lp = Box::new(session::LpSession::from_lowered(
             Arc::new(lowered),
@@ -307,31 +316,60 @@ fn improving_ray(
         .into_iter()
         .enumerate()
         .filter(|&(_, step)| step != 0)
-        .map(|(slot, step)| Some((problem::column::Id::new(u32::try_from(slot).ok()?), step)))
+        .map(|(slot, step)| match u32::try_from(slot) {
+            Ok(idx) => Some((problem::column::Id::new(idx), step)),
+            Err(_) => {
+                debug_assert!(false, "recession ray slot exceeds u32");
+                None
+            }
+        })
         .collect::<Option<Vec<_>>>()?;
     let ray = proof::Ray::new(entries);
     let families = problem.families().listed();
     if let Some(pt) = base_point {
-        ray.check_at_rationals_with_held_levels(
-            problem,
-            pt,
-            proof::RayCheck {
-                level: active_level,
-                effects: &[],
-                families: &families,
-                held_levels,
-            },
-        )
-        .ok()?;
+        if ray
+            .check_at_rationals_with_held_levels(
+                problem,
+                pt,
+                proof::RayCheck {
+                    level: active_level,
+                    effects: &[],
+                    families: &families,
+                    held_levels,
+                },
+            )
+            .is_err()
+        {
+            return None;
+        }
     } else {
         if has_unfixed_indicators_or_families(problem) {
             return None;
         }
-        ray.check_with_held_levels(problem, active_level, &[], &families, held_levels)
-            .ok()?;
+        if ray
+            .check_with_held_levels(problem, active_level, &[], &families, held_levels)
+            .is_err()
+        {
+            return None;
+        }
     }
 
     Some(ray)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecessionBuildError {
+    UnsupportedShape,
+    Invariant(&'static str),
+}
+
+fn map_builder_error(err: problem::builder::Error, site: &'static str) -> RecessionBuildError {
+    match err {
+        problem::builder::Error::CoefficientOutOfRange
+        | problem::builder::Error::BoundOutOfRange
+        | problem::builder::Error::Overflow => RecessionBuildError::UnsupportedShape,
+        _ => RecessionBuildError::Invariant(site),
+    }
 }
 
 // The continuous recession cone of `problem`'s linear rows, fixed/anchored indicator payloads,
@@ -342,7 +380,7 @@ fn cone(
     base_point: Option<&[number::Rational]>,
     held_levels: proof::HeldLevels<'_>,
     costs: Vec<(problem::column::Id, i64)>,
-) -> Option<problem::Problem> {
+) -> Result<problem::Problem, RecessionBuildError> {
     let mut builder = problem::builder::Builder::new();
     for (col_id, column) in problem.columns().iter() {
         let mut lower = column.lower().finite().map_or(-1, |_| 0);
@@ -363,12 +401,11 @@ fn cone(
                 }
             }
         }
+        let bounds = domain::Bounds::new(lower, upper)
+            .map_err(|_| RecessionBuildError::Invariant("cone::bounds"))?;
         builder
-            .column(
-                domain::Bounds::new(lower, upper).ok()?,
-                problem::column::Integrality::Continuous,
-            )
-            .ok()?;
+            .column(bounds, problem::column::Integrality::Continuous)
+            .map_err(|err| map_builder_error(err, "cone::column"))?;
     }
     for (_, constraint) in problem.constraints().iter() {
         if let Some(linear) = constraint.as_linear() {
@@ -378,12 +415,13 @@ fn cone(
                     linear.range().recession(),
                     constraint.origin(),
                 )
-                .ok()?;
+                .map_err(|err| map_builder_error(err, "cone::linear_row"))?;
         } else if let problem::constraint::ConstraintKind::Indicator(ind) = constraint.kind() {
             if let Some(pt) = base_point {
                 let lit_val = pt
                     .get(ind.literal().slot())
-                    .and_then(number::Rational::as_i128)?;
+                    .and_then(number::Rational::as_i128)
+                    .ok_or(RecessionBuildError::UnsupportedShape)?;
                 if lit_val == i128::from(ind.active_on().value()) {
                     if ind.mode().includes_if() {
                         builder
@@ -392,29 +430,38 @@ fn cone(
                                 ind.range().recession(),
                                 constraint.origin(),
                             )
-                            .ok()?;
+                            .map_err(|err| map_builder_error(err, "cone::indicator_if_at"))?;
                     }
                 } else if lit_val == i128::from(ind.active_on().other().value()) {
                     if ind.mode().includes_only_if()
-                        && let Some(rec_range) = outside_recession_at(ind, pt)
+                        && let Some(rec_range) = outside_recession_at(ind, pt)?
                     {
                         builder
                             .add_linear_domain(ind.terms().to_vec(), rec_range, constraint.origin())
-                            .ok()?;
+                            .map_err(|err| map_builder_error(err, "cone::indicator_only_if_at"))?;
                     }
                 } else {
-                    return None;
+                    return Err(RecessionBuildError::UnsupportedShape);
                 }
-            } else if let Some(lit) = problem.columns().get(ind.literal()) {
-                if ind.mode().includes_if() && is_fixed_active(lit, ind.active_on()) {
+            } else {
+                let lit =
+                    problem
+                        .columns()
+                        .get(ind.literal())
+                        .ok_or(RecessionBuildError::Invariant(
+                            "cone::missing_indicator_lit",
+                        ))?;
+                if ind.mode().includes_if() && proof::is_fixed_active(lit, ind.active_on()) {
                     builder
                         .add_linear_domain(
                             ind.terms().to_vec(),
                             ind.range().recession(),
                             constraint.origin(),
                         )
-                        .ok()?;
-                } else if ind.mode().includes_only_if() && is_fixed_inactive(lit, ind.active_on()) {
+                        .map_err(|err| map_builder_error(err, "cone::indicator_if"))?;
+                } else if ind.mode().includes_only_if()
+                    && proof::is_fixed_inactive(lit, ind.active_on())
+                {
                     let rec_range = match ind.range() {
                         domain::Range::AtLeast(_) => domain::Range::AtMost(0),
                         domain::Range::AtMost(_) => domain::Range::AtLeast(0),
@@ -424,7 +471,7 @@ fn cone(
                     };
                     builder
                         .add_linear_domain(ind.terms().to_vec(), rec_range, constraint.origin())
-                        .ok()?;
+                        .map_err(|err| map_builder_error(err, "cone::indicator_only_if"))?;
                 }
             }
         }
@@ -436,16 +483,21 @@ fn cone(
         if !held_levels_includes(held_levels, earlier_id) {
             continue;
         }
-        let obj = problem.objectives().objective(earlier_lvl.objective())?;
+        let obj = problem
+            .objectives()
+            .objective(earlier_lvl.objective())
+            .ok_or(RecessionBuildError::Invariant("cone::missing_earlier_obj"))?;
         builder
             .add_linear_domain(
                 obj.terms().to_vec(),
                 domain::Range::AtMost(0),
                 problem::constraint::Origin::Level(earlier_id),
             )
-            .ok()?;
+            .map_err(|err| map_builder_error(err, "cone::held_level"))?;
     }
-    let objective = builder.objective(costs).ok()?;
+    let objective = builder
+        .objective(costs)
+        .map_err(|err| map_builder_error(err, "cone::objective"))?;
     builder
         .level(problem::objective::Level::new(
             objective,
@@ -455,36 +507,22 @@ fn cone(
             None,
             problem::objective::Position::Last,
         ))
-        .ok()?;
+        .map_err(|err| map_builder_error(err, "cone::level"))?;
 
-    builder.build().ok()
-}
-
-fn is_fixed_active(
-    lit: &problem::column::Column,
-    active_on: problem::constraint::ActiveOn,
-) -> bool {
-    let target = active_on.value();
-    lit.lower() == problem::column::Side::Finite(target)
-        && lit.upper() == problem::column::Side::Finite(target)
-}
-
-fn is_fixed_inactive(
-    lit: &problem::column::Column,
-    active_on: problem::constraint::ActiveOn,
-) -> bool {
-    let target = active_on.other().value();
-    lit.lower() == problem::column::Side::Finite(target)
-        && lit.upper() == problem::column::Side::Finite(target)
+    builder
+        .build()
+        .map_err(|err| map_builder_error(err, "cone::build"))
 }
 
 fn outside_recession_at(
     ind: &problem::constraint::IndicatorConstraint,
     pt: &[number::Rational],
-) -> Option<domain::Range> {
+) -> Result<Option<domain::Range>, RecessionBuildError> {
     let mut act = number::Rational::zero();
     for &(col, coeff) in ind.terms() {
-        let v = pt.get(col.slot())?;
+        let v = pt
+            .get(col.slot())
+            .ok_or(RecessionBuildError::UnsupportedShape)?;
         if coeff != 0 {
             act += number::Rational::from(i128::from(coeff)) * v;
         }
@@ -493,9 +531,9 @@ fn outside_recession_at(
     let in_lo = lo.is_none_or(|l| act >= number::Rational::from(i128::from(l)));
     let in_hi = hi.is_none_or(|u| act <= number::Rational::from(i128::from(u)));
     if in_lo && in_hi {
-        return None;
+        return Ok(None);
     }
-    Some(match ind.range() {
+    Ok(Some(match ind.range() {
         domain::Range::AtLeast(_) => domain::Range::AtMost(0),
         domain::Range::AtMost(_) => domain::Range::AtLeast(0),
         domain::Range::Equal(target) => {
@@ -512,7 +550,7 @@ fn outside_recession_at(
                 domain::Range::AtLeast(0)
             }
         }
-    })
+    }))
 }
 
 fn pure_linear_recession_settle(
@@ -601,10 +639,12 @@ fn pure_linear_recession_settle(
             let Some(entries) = lp_ray
                 .entries()
                 .iter()
-                .map(|&(var, step)| {
-                    u32::try_from(var.index())
-                        .ok()
-                        .map(|idx| (problem::column::Id::new(idx), step))
+                .map(|&(var, step)| match u32::try_from(var.index()) {
+                    Ok(idx) => Some((problem::column::Id::new(idx), step)),
+                    Err(_) => {
+                        debug_assert!(false, "recession ray variable index exceeds u32");
+                        None
+                    }
                 })
                 .collect::<Option<Vec<_>>>()
             else {

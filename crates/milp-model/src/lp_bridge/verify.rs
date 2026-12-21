@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use milp_core::clock;
 use milp_core::domain;
-use milp_core::problem::column;
+use milp_core::problem::{column, constraint};
 use milp_exact::{number, value};
 use milp_lp::verify as lp_verify;
 use milp_simplex::session::snapshot as simplex_snapshot;
@@ -562,6 +562,116 @@ pub fn verify_exact_rational_candidate(
     }
 
     Ok(())
+}
+
+/// Result and scanned operation count from exact indicator and cardinality verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndicatorCardCheck {
+    /// Whether every indicator and cardinality constraint holds exactly.
+    pub valid: bool,
+    /// Number of constraint operations visited before completion or the first failure
+    /// (`len.max(1)` per constraint visited).
+    pub visited_ops: usize,
+}
+
+/// Checks every indicator and cardinality constraint in `km` against exact rational `values`
+/// without recording clock work, returning validity and visited operation count.
+#[must_use]
+pub fn check_indicators_and_cardinalities_exact(
+    km: &model::Model,
+    values: &[number::Rational],
+) -> IndicatorCardCheck {
+    let mut visited_ops = 0_usize;
+    for (slot, ind) in km.indicators().iter().enumerate() {
+        let ind_terms = km.indicator_terms(slot);
+        visited_ops = visited_ops.saturating_add(ind_terms.len().max(1));
+        let Some(lit_val) = values.get(ind.literal.slot()) else {
+            return IndicatorCardCheck {
+                valid: false,
+                visited_ops,
+            };
+        };
+        let active_target = ind.active_on.value();
+        let lit_active = lit_val.as_i128() == Some(i128::from(active_target));
+        let lit_inactive = lit_val.as_i128() == Some(i128::from(ind.active_on.other().value()));
+        if !lit_active && !lit_inactive {
+            return IndicatorCardCheck {
+                valid: false,
+                visited_ops,
+            };
+        }
+
+        let mut act = BigRational::zero();
+        for term in ind_terms {
+            let Some(val) = values.get(term.column.slot()) else {
+                return IndicatorCardCheck {
+                    valid: false,
+                    visited_ops,
+                };
+            };
+            act += val.to_big_rational() * BigInt::from(term.coeff);
+        }
+        let (lo, hi) = ind.range.bounds();
+        let payload_holds = lo.is_none_or(|l| act >= BigRational::from_integer(BigInt::from(l)))
+            && hi.is_none_or(|u| act <= BigRational::from_integer(BigInt::from(u)));
+
+        let holds = match ind.mode {
+            constraint::IndicatorMode::If => !lit_active || payload_holds,
+            constraint::IndicatorMode::OnlyIf => !payload_holds || lit_active,
+            constraint::IndicatorMode::Iff => lit_active == payload_holds,
+            _ => false,
+        };
+        if !holds {
+            return IndicatorCardCheck {
+                valid: false,
+                visited_ops,
+            };
+        }
+    }
+
+    for (slot, card) in km.cardinalities().iter().enumerate() {
+        let cols_slice = km.cardinality_columns(slot);
+        visited_ops = visited_ops.saturating_add(cols_slice.len().max(1));
+        let mut ones: i128 = 0;
+        for col in cols_slice {
+            let Some(val) = values.get(col.slot()) else {
+                return IndicatorCardCheck {
+                    valid: false,
+                    visited_ops,
+                };
+            };
+            let Some(int_v) = val.as_i128() else {
+                return IndicatorCardCheck {
+                    valid: false,
+                    visited_ops,
+                };
+            };
+            if int_v != 0 && int_v != 1 {
+                return IndicatorCardCheck {
+                    valid: false,
+                    visited_ops,
+                };
+            }
+            ones = ones.saturating_add(int_v);
+        }
+        let rhs = i128::from(card.rhs);
+        let holds = match card.sense {
+            constraint::CardinalitySense::AtMost => ones <= rhs,
+            constraint::CardinalitySense::AtLeast => ones >= rhs,
+            constraint::CardinalitySense::Equal => ones == rhs,
+        };
+        if !holds {
+            return IndicatorCardCheck {
+                valid: false,
+                visited_ops,
+            };
+        }
+    }
+
+    IndicatorCardCheck {
+        valid: true,
+        visited_ops,
+    }
 }
 
 #[cfg(test)]

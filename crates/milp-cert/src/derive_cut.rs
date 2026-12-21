@@ -1,6 +1,7 @@
 //! Linear, Chvátal-Gomory rounded, and disjunctive split VIPR derivation rules for cutting
 //! planes.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use num_bigint::BigInt;
@@ -100,14 +101,6 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
         .map(|(&slot, v)| (slot, v.clone()))
         .collect();
 
-    let mut all_cols: BTreeMap<usize, ()> = BTreeMap::new();
-    for &c in base_terms.keys() {
-        all_cols.insert(c, ());
-    }
-    for &c in target_by_col.keys() {
-        all_cols.insert(c, ());
-    }
-
     let mut ref_terms: Vec<(S::Ref, BigRational)> = base_row_refs
         .into_iter()
         .filter(|(_, m)| !m.is_zero())
@@ -115,16 +108,51 @@ pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundT
         .collect();
     let mut rhs_acc = base_rhs / &div_rat;
 
-    for col_slot in all_cols.into_keys() {
-        let base_c = base_terms
-            .get(&col_slot)
-            .cloned()
-            .unwrap_or_else(BigRational::zero);
-        let targ_c = target_by_col
-            .get(&col_slot)
-            .cloned()
-            .unwrap_or_else(BigRational::zero);
-        let scaled_delta = (&targ_c * &div_rat) - base_c;
+    // Missing column deltas are derived from active bounds rather than stored column premises.
+    let mut base_it = base_terms.iter().peekable();
+    let mut targ_it = target_by_col.iter().peekable();
+    loop {
+        let (col_slot, base_c, targ_c) = match (base_it.peek(), targ_it.peek()) {
+            (Some(&(bk, _)), Some(&(tk, _))) => match bk.cmp(tk) {
+                Ordering::Less => {
+                    let Some((&col, bv)) = base_it.next() else {
+                        break;
+                    };
+                    (col, Some(bv), None)
+                }
+                Ordering::Greater => {
+                    let Some((&col, tv)) = targ_it.next() else {
+                        break;
+                    };
+                    (col, None, Some(tv))
+                }
+                Ordering::Equal => {
+                    let (Some((&col, bv)), Some((_, tv))) = (base_it.next(), targ_it.next()) else {
+                        break;
+                    };
+                    (col, Some(bv), Some(tv))
+                }
+            },
+            (Some(_), None) => {
+                let Some((&col, bv)) = base_it.next() else {
+                    break;
+                };
+                (col, Some(bv), None)
+            }
+            (None, Some(_)) => {
+                let Some((&col, tv)) = targ_it.next() else {
+                    break;
+                };
+                (col, None, Some(tv))
+            }
+            (None, None) => break,
+        };
+        let scaled_delta = match (targ_c, base_c) {
+            (Some(tv), Some(bv)) => (tv * &div_rat) - bv,
+            (Some(tv), None) => tv * &div_rat,
+            (None, Some(bv)) => -bv.clone(),
+            (None, None) => continue,
+        };
         if scaled_delta.is_zero() {
             continue;
         }

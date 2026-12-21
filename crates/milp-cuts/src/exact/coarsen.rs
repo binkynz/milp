@@ -1,5 +1,6 @@
 //! Proof-scaling rules applied when GCD reduction or power-of-two coarsening transforms a cut.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::domain;
@@ -196,27 +197,54 @@ pub(crate) fn is_combined_proof_certifiable(
         *entry = &*entry + &c_rat;
     }
 
-    let mut all_cols: BTreeMap<usize, ()> = BTreeMap::new();
-    for &c in base_terms.keys() {
-        all_cols.insert(c, ());
-    }
-    for &c in target_by_col.keys() {
-        all_cols.insert(c, ());
-    }
-
     let Some(mut rhs_acc) = base_rhs.checked_div(&div_rat) else {
         return false;
     };
-    for col_slot in all_cols.into_keys() {
-        let base_c = base_terms
-            .get(&col_slot)
-            .cloned()
-            .unwrap_or_else(number::Rational::zero);
-        let targ_c = target_by_col
-            .get(&col_slot)
-            .cloned()
-            .unwrap_or_else(number::Rational::zero);
-        let scaled_delta = &(&targ_c * &div_rat) - &base_c;
+    // `comb.columns` is intentionally ignored because missing column deltas are derived from active bounds.
+    let mut base_it = base_terms.iter().peekable();
+    let mut targ_it = target_by_col.iter().peekable();
+    loop {
+        let (col_slot, base_c, targ_c) = match (base_it.peek(), targ_it.peek()) {
+            (Some(&(bk, _)), Some(&(tk, _))) => match bk.cmp(tk) {
+                Ordering::Less => {
+                    let Some((&col, bv)) = base_it.next() else {
+                        break;
+                    };
+                    (col, Some(bv), None)
+                }
+                Ordering::Greater => {
+                    let Some((&col, tv)) = targ_it.next() else {
+                        break;
+                    };
+                    (col, None, Some(tv))
+                }
+                Ordering::Equal => {
+                    let (Some((&col, bv)), Some((_, tv))) = (base_it.next(), targ_it.next()) else {
+                        break;
+                    };
+                    (col, Some(bv), Some(tv))
+                }
+            },
+            (Some(_), None) => {
+                let Some((&col, bv)) = base_it.next() else {
+                    break;
+                };
+                (col, Some(bv), None)
+            }
+            (None, Some(_)) => {
+                let Some((&col, tv)) = targ_it.next() else {
+                    break;
+                };
+                (col, None, Some(tv))
+            }
+            (None, None) => break,
+        };
+        let scaled_delta = match (targ_c, base_c) {
+            (Some(tv), Some(bv)) => &(tv * &div_rat) - bv,
+            (Some(tv), None) => tv * &div_rat,
+            (None, Some(bv)) => bv.negated(),
+            (None, None) => continue,
+        };
         if scaled_delta.is_zero() {
             continue;
         }
@@ -429,5 +457,81 @@ mod tests {
                 .expect("must discover divisor=3 CG proof");
         assert_eq!(fixed.divisor, 3);
         assert_eq!(fixed.round, pf::RoundMode::IntegerRounded);
+    }
+
+    #[test]
+    fn is_combined_proof_certifiable_merges_target_only_and_empty_base_terms() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 1), (x2, 1)],
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x0, 1)],
+            0,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let sides = exact::read_col_bound_sides(&prob);
+
+        // Empty `base_terms` with target-only columns: derived purely from variable bounds.
+        let empty_rows = pf::CombinedProof::new(Vec::new(), Vec::new(), 1, pf::RoundMode::Exact);
+        assert!(super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1), (x1, -1)],
+            1,
+            &empty_rows,
+        ));
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1), (x1, -1)],
+            0,
+            &empty_rows,
+        ));
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[],
+            0,
+            &empty_rows,
+        ));
+
+        // Overlap (`x0`), base-only (`x2`), and target-only (`x1`) all in one merge.
+        let with_row = pf::CombinedProof::new(
+            vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, 1), 1)],
+            Vec::new(),
+            1,
+            pf::RoundMode::Exact,
+        );
+        // r0: x0 + x2 <= 1, plus x1 <= 1 and -x2 <= 0 gives x0 + x1 <= 2.
+        assert!(super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1), (x1, 1)],
+            2,
+            &with_row,
+        ));
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1), (x1, 1)],
+            1,
+            &with_row,
+        ));
     }
 }

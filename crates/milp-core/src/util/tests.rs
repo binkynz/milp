@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use crate::clock;
 use crate::util::{
     TimeoutWatchdog, ceil_div_i128, f64_to_i64_clamped, f64_to_u64_clamped, floor_div_i128,
-    fnv1a_64, fnv1a_64_update,
+    fnv1a_64, fnv1a_64_update, integer_sqrt,
 };
 
 fn from_i128(x: i128) -> (i128, u128) {
@@ -169,6 +169,58 @@ proptest! {
         b in -100_i128..=100,
     ) {
         assert_exact_floor_ceil(a, b);
+    }
+}
+
+#[test]
+fn integer_sqrt_exact_at_edges_and_squares() {
+    let assert_exact = |n: u64| {
+        let r = integer_sqrt(n);
+        let r128 = u128::from(r);
+        let n128 = u128::from(n);
+        assert!(r128 * r128 <= n128, "n={n}, r={r}");
+        assert!((r128 + 1) * (r128 + 1) > n128, "n={n}, r={r}");
+    };
+
+    assert_eq!(integer_sqrt(0), 0);
+    assert_eq!(integer_sqrt(1), 1);
+    assert_eq!(integer_sqrt(u64::MAX), u64::from(u32::MAX));
+
+    let max_root = u64::from(u32::MAX);
+    let max_sq = max_root * max_root;
+    for k in [
+        0_u64,
+        1,
+        2,
+        3,
+        4,
+        5,
+        7,
+        8,
+        9,
+        15,
+        16,
+        17,
+        255,
+        256,
+        257,
+        1024,
+        24_576,
+        65_535,
+        65_536,
+        max_sq - 1,
+        max_sq,
+        max_sq + 1,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        assert_exact(k);
+    }
+    for root in [2_u64, 10, 157, 1000, 65_535, 65_536, 1_000_000, max_root] {
+        let sq = root * root;
+        assert_eq!(integer_sqrt(sq - 1), root - 1);
+        assert_eq!(integer_sqrt(sq), root);
+        assert_eq!(integer_sqrt(sq + 1), root);
     }
 }
 

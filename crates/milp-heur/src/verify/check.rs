@@ -4,7 +4,7 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero as _;
 
-use milp_core::{check, clock, domain, problem};
+use milp_core::{check, clock, problem};
 use milp_exact::number;
 use milp_model::kernel::model;
 use milp_model::lp_bridge::verify as lp_verify;
@@ -14,108 +14,6 @@ use super::objective::{
     evaluate_level_objective_exact, has_continuous_columns, in_endpoint_box_i64,
 };
 use crate as heur;
-
-fn big_range_contains(range: domain::Range, value: &BigRational) -> bool {
-    let (lo, hi) = range.bounds();
-    if let Some(l) = lo
-        && value < &BigRational::from_integer(BigInt::from(l))
-    {
-        return false;
-    }
-    if let Some(u) = hi
-        && value > &BigRational::from_integer(BigInt::from(u))
-    {
-        return false;
-    }
-
-    true
-}
-
-fn verify_indicators_and_cardinalities_exact(
-    km: &model::Model,
-    values: &[number::Rational],
-    clock: &mut clock::DetClock,
-) -> bool {
-    let flush_scan = |clock: &mut clock::DetClock, ops: usize| {
-        if ops > 0 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
-            );
-        }
-    };
-    let mut scan_ops = 0_usize;
-    for (slot, ind) in km.indicators().iter().enumerate() {
-        let ind_terms = km.indicator_terms(slot);
-        scan_ops = scan_ops.saturating_add(ind_terms.len().max(1));
-        let Some(lit_val) = values.get(ind.literal.slot()) else {
-            flush_scan(clock, scan_ops);
-            return false;
-        };
-        let active_target = ind.active_on.value();
-        let lit_active = lit_val.as_i128() == Some(i128::from(active_target));
-        let lit_inactive = lit_val.as_i128() == Some(i128::from(ind.active_on.other().value()));
-        if !lit_active && !lit_inactive {
-            flush_scan(clock, scan_ops);
-            return false;
-        }
-
-        let mut act = BigRational::zero();
-        for term in ind_terms {
-            let Some(val) = values.get(term.column.slot()) else {
-                flush_scan(clock, scan_ops);
-                return false;
-            };
-            act += val.to_big_rational() * BigInt::from(term.coeff);
-        }
-        let payload_holds = big_range_contains(ind.range, &act);
-
-        let holds = match ind.mode {
-            problem::constraint::IndicatorMode::If => !lit_active || payload_holds,
-            problem::constraint::IndicatorMode::OnlyIf => !payload_holds || lit_active,
-            problem::constraint::IndicatorMode::Iff => lit_active == payload_holds,
-            _ => false,
-        };
-        if !holds {
-            flush_scan(clock, scan_ops);
-            return false;
-        }
-    }
-
-    for (slot, card) in km.cardinalities().iter().enumerate() {
-        let cols_slice = km.cardinality_columns(slot);
-        scan_ops = scan_ops.saturating_add(cols_slice.len().max(1));
-        let mut ones: i128 = 0;
-        for col in cols_slice {
-            let Some(val) = values.get(col.slot()) else {
-                flush_scan(clock, scan_ops);
-                return false;
-            };
-            let Some(int_v) = val.as_i128() else {
-                flush_scan(clock, scan_ops);
-                return false;
-            };
-            if int_v != 0 && int_v != 1 {
-                flush_scan(clock, scan_ops);
-                return false;
-            }
-            ones = ones.saturating_add(int_v);
-        }
-        let rhs = i128::from(card.rhs);
-        let holds = match card.sense {
-            problem::constraint::CardinalitySense::AtMost => ones <= rhs,
-            problem::constraint::CardinalitySense::AtLeast => ones >= rhs,
-            problem::constraint::CardinalitySense::Equal => ones == rhs,
-        };
-        if !holds {
-            flush_scan(clock, scan_ops);
-            return false;
-        }
-    }
-    flush_scan(clock, scan_ops);
-
-    true
-}
 
 /// Verifies `values` against every column bound, integrality rule, linear
 /// constraint, indicator implication, cardinality limit, and optional canonical
@@ -175,7 +73,14 @@ pub(crate) fn verify_rational_candidate_at(
         Err(other) => return Err(heur::HeurError::from(other)),
     }
 
-    if !verify_indicators_and_cardinalities_exact(km, &values, clock) {
+    let checked = lp_verify::check_indicators_and_cardinalities_exact(km, &values);
+    if checked.visited_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(checked.visited_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
+    if !checked.valid {
         return Ok(None);
     }
 

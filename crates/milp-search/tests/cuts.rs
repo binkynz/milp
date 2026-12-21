@@ -881,11 +881,11 @@ fn smooth_roi_adaptation_and_single_increment_zero_rounds() {
     let budgets =
         ctrl.allocate_family_budgets(mask, clock::DetClock::work_units_to_sub_ticks(20_000));
     assert!(
-        budgets.len() >= 2,
+        budgets.iter().copied().flatten().count() >= 2,
         "multiple families should be active at root"
     );
-    for budget in budgets.values() {
-        assert!(*budget >= scheduler::MIN_FAMILY_FLOOR_WORK);
+    for budget in budgets.into_iter().flatten() {
+        assert!(budget >= scheduler::MIN_FAMILY_FLOOR_WORK);
     }
 
     // Merging 4 simultaneous zero-cut worker epoch summaries increments zero_rounds once per epoch.
