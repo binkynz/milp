@@ -37,7 +37,10 @@ fn amortised() -> policy::SimplexPolicy {
 
 fn sparse() -> policy::SimplexPolicy {
     policy::SimplexPolicy {
-        hypersparsity: policy::Hypersparsity::Off,
+        dispatch: policy::DispatchPolicy {
+            hypersparsity: policy::Hypersparsity::Off,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     }
 }
@@ -590,7 +593,10 @@ fn unweighed_crashed_structural_start_preserves_strict_prefix_across_budgets() {
         .unwrap();
     let model = Arc::new(builder.build());
     let pol = policy::SimplexPolicy {
-        crash: policy::Crash::Triangular,
+        dispatch: policy::DispatchPolicy {
+            crash: policy::Crash::Triangular,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
 
@@ -742,7 +748,10 @@ fn a_refreshed_weight_is_the_reweighed_weight_bit_for_bit() {
         .unwrap();
     for hypersparsity in [policy::Hypersparsity::On, policy::Hypersparsity::Off] {
         let settings = policy::SimplexPolicy {
-            hypersparsity,
+            dispatch: policy::DispatchPolicy {
+                hypersparsity,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut engine = session::Session::new(Arc::new(fixture::model(&instance)), settings);

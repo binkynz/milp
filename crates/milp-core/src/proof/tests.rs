@@ -1158,4 +1158,64 @@ fn farkas_and_dual_bound_enforce_held_cap_origin_and_reach() {
         .verify(&problem),
         Ok(number::Rational::from(-2))
     );
+    // DualBoundCertificate rejects validity scope excluding the bounded level.
+    assert_eq!(
+        farkas::DualBoundCertificate::new(
+            lvl0,
+            number::Rational::from(0),
+            vec![],
+            vec![],
+            view1.at_cutoff(),
+        )
+        .verify(&problem),
+        Err(farkas::FarkasError::InvalidScope(lvl0))
+    );
+    // Held cap with Origin::Level(lvl0) that does not match level(lvl0).row() is rejected.
+    let mut b2 = builder::Builder::new();
+    let x2 = b2.add_integer(0, 10).unwrap();
+    let lvl0_2 = b2
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x2, 1)],
+            0,
+            objective::HoldRule::Exact,
+        )
+        .unwrap();
+    let lvl1_2 = b2
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x2, -1)],
+            0,
+            objective::HoldRule::Exact,
+        )
+        .unwrap();
+    let fake_hold = b2
+        .add_linear(
+            vec![(x2, 1)],
+            scalar::LinearRange::le(10),
+            constraint::Origin::Level(lvl0_2),
+        )
+        .unwrap();
+    let prob2 = b2.build().unwrap();
+    let view0_2 = objective::View::new(lvl0_2, objective::Position::Earlier);
+    assert_eq!(
+        farkas::DualBoundCertificate::new(
+            lvl1_2,
+            number::Rational::from(-2),
+            vec![(fake_hold, number::Rational::from(-1))],
+            vec![(fake_hold, 2)],
+            view0_2.after(),
+        )
+        .verify(&prob2),
+        Err(farkas::FarkasError::InvalidHeldCap(fake_hold))
+    );
+    assert_eq!(
+        farkas::FarkasCertificate::new(
+            vec![(fake_hold, one)],
+            vec![(fake_hold, -1)],
+            view0_2.after(),
+        )
+        .verify(&prob2),
+        Err(farkas::FarkasError::InvalidHeldCap(fake_hold))
+    );
 }

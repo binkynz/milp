@@ -323,7 +323,8 @@ pub fn propagate_remaining_fixpoints(
         && let Some(incumbent) = st.bounds.incumbent_bound
     {
         let prune_ties = st.ctx.objective.position == objective::Position::Last
-            && st.ctx.problems.problem.tie().entries().is_empty();
+            && st.ctx.problems.problem.tie().entries().is_empty()
+            && st.bounds.incumbent_rank.is_none();
         let follow_cap = clock::DetClock::work_units_to_sub_ticks((prop_wu / 2).max(8));
         let obj_loop_cap = follow_cap.saturating_mul(4);
         let mut obj_loop_frame = clock.push_frame_sub_ticks(obj_loop_cap);

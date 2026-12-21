@@ -275,18 +275,10 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
             let ctx = graph::DetectionContext::default();
             let g = graph::SymGraph::from_problem(&prob, ctx, &mut clk).unwrap();
             let v = verify::AutomorphismVerifier::from_problem(&prob, ctx, &mut clk).unwrap();
-            let ind_verts: Vec<usize> = g
-                .roles()
-                .iter()
-                .enumerate()
-                .filter_map(|(vi, role)| {
-                    matches!(role, graph::VertexRole::IndicatorConstraint(_)).then_some(vi)
-                })
-                .collect();
-            assert_eq!(ind_verts.len(), 2);
+            assert_eq!(g.num_verts() - g.num_cols(), 2);
             assert_ne!(
-                g.init_colors().get(ind_verts.first().copied().unwrap()),
-                g.init_colors().get(ind_verts.get(1).copied().unwrap()),
+                g.init_colors().get(g.num_cols()),
+                g.init_colors().get(g.num_cols() + 1),
                 "indicator modes must receive distinct constraint vertex colors"
             );
             let det = crate::detect_symmetries(

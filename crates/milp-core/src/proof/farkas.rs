@@ -145,13 +145,15 @@ impl DualBoundCertificate {
         let Some(obj) = problem.objectives().objective(lvl.objective()) else {
             return Err(FarkasError::UnknownLevel(self.level));
         };
-
         let cap_map = collect_cap_map(
             problem,
             &self.held_caps,
             self.validity.reach(),
             Some(self.level),
         )?;
+        if !self.validity.reach().holds_at(self.level) {
+            return Err(FarkasError::InvalidScope(self.level));
+        }
         let (row_sum, row_lower) = combine_lower_rows(problem, &self.multipliers, &cap_map)?;
 
         let mut residual: BTreeMap<column::Id, number::Rational> = BTreeMap::new();
@@ -200,6 +202,9 @@ pub enum FarkasError {
     /// Referenced lexicographic level does not exist in the problem.
     #[error("unknown lexicographic level {0:?}")]
     UnknownLevel(objective::LevelId),
+    /// Certificate validity reach does not hold at the bounded lexicographic level.
+    #[error("certificate validity reach does not hold at level {0:?}")]
+    InvalidScope(objective::LevelId),
     /// Held cap referenced a non-level constraint or exceeded certificate validity reach/level.
     #[error("held cap on constraint {0:?} is not valid for this certificate scope")]
     InvalidHeldCap(constraint::Id),
@@ -253,6 +258,14 @@ fn collect_cap_map(
         let constraint::Origin::Level(earlier) = item.origin() else {
             return Err(FarkasError::InvalidHeldCap(cid));
         };
+        let Some(level_def) = problem.objectives().level(earlier) else {
+            return Err(FarkasError::InvalidHeldCap(cid));
+        };
+        if let Some(level_row) = level_def.row()
+            && level_row != cid
+        {
+            return Err(FarkasError::InvalidHeldCap(cid));
+        }
         if !validity::Reach::After(earlier).covers(reach) {
             return Err(FarkasError::InvalidHeldCap(cid));
         }

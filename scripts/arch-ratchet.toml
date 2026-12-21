@@ -10,10 +10,6 @@ cfg_test_prod_hooks = 0
 
 # Production named structs exceeding 12 fields.
 [max_struct_fields]
-"crates/milp-heur/src/scheduler/account.rs::SchedulerConfig" = 13
-"crates/milp-simplex/src/policy.rs::SimplexPolicy" = 14
-"crates/milp/src/outcome.rs::PhaseWork" = 14
-"crates/milp/src/outcome.rs::Stats" = 13
 
 # Subsystems exceeding 500 prod LOC with zero `#[test]` or matching `tests/<subsystem>.rs`.
 [untested_subsystems]

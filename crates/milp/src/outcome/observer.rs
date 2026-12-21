@@ -71,10 +71,10 @@ pub enum ProgressEvent {
         /// Cumulative deterministic work units spent at the commit.
         work_units: u64,
         /// Estimated tree progress after the commit, in parts per million (see
-        /// [`super::Stats::tree_progress_ppm`]).
+        /// [`super::TreeProgress::ppm`]).
         tree_progress_ppm: u32,
         /// Estimated work units the tree still needs after the commit (see
-        /// [`super::Stats::tree_remaining_work_units`]).
+        /// [`super::TreeProgress::remaining_work_units`]).
         tree_remaining_work_units: Option<u64>,
     },
     /// Completed a lexicographic objective level.

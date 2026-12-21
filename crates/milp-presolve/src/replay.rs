@@ -17,9 +17,37 @@ mod indicator;
 pub(super) mod ops;
 
 use milp_core::{clock, domain, problem};
+use milp_model::policy;
 
 pub use self::ops::extract_dependency;
 use super::{clean, record, working};
+
+/// Configuration options governing replay verification.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayConfig {
+    /// Optional numeric Big-M conditioning cap applied when running indicator six-phase
+    /// shadow synchronization during contradiction confirmation (`None` disables shadow
+    /// materialization).
+    pub big_m_limit: Option<u64>,
+}
+
+impl ReplayConfig {
+    /// Returns a configuration with an explicit optional Big-M conditioning cap.
+    #[must_use]
+    pub const fn with_big_m_limit(mut self, big_m_limit: Option<u64>) -> Self {
+        self.big_m_limit = big_m_limit;
+        self
+    }
+}
+
+impl Default for ReplayConfig {
+    fn default() -> Self {
+        Self {
+            big_m_limit: Some(policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT.get()),
+        }
+    }
+}
 
 /// Exact replay verification failure diagnostic.
 #[non_exhaustive]
@@ -84,6 +112,47 @@ pub fn verify_replay(
     orig_problem: &problem::Problem,
     records: &[record::Record],
     contradiction: Option<&record::Contradiction>,
+    clock: &mut clock::DetClock,
+) -> Result<ReplayReport, ReplayError> {
+    verify_replay_with_config(
+        orig_problem,
+        records,
+        contradiction,
+        ReplayConfig::default(),
+        clock,
+    )
+}
+
+/// Replays every record in `records` against a fresh working copy of `orig_problem`
+/// under explicit [`ReplayConfig`] settings, and confirms `contradiction` when supplied.
+///
+/// See [`verify_replay`] for the exact trust boundary of each [`record::Record`] variant.
+pub fn verify_replay_with_config(
+    orig_problem: &problem::Problem,
+    records: &[record::Record],
+    contradiction: Option<&record::Contradiction>,
+    config: ReplayConfig,
+    clock: &mut clock::DetClock,
+) -> Result<ReplayReport, ReplayError> {
+    // Run replay on an unframed clock preserving worker/weights so an expired outer
+    // frame cannot silently turn a valid record into a false ReplayError::InvalidRecord.
+    let mut local_clock = clock::DetClock::new(clock.worker(), clock.weights());
+    let res = verify_replay_with_config_inner(
+        orig_problem,
+        records,
+        contradiction,
+        config,
+        &mut local_clock,
+    );
+    clock.charge_sub_ticks(local_clock.spent_sub_ticks());
+    res
+}
+
+fn verify_replay_with_config_inner(
+    orig_problem: &problem::Problem,
+    records: &[record::Record],
+    contradiction: Option<&record::Contradiction>,
+    config: ReplayConfig,
     clock: &mut clock::DetClock,
 ) -> Result<ReplayReport, ReplayError> {
     let mut ws = working::Working::from_problem(orig_problem, None, clock)?;
@@ -457,8 +526,13 @@ pub fn verify_replay(
     let mut contradiction_confirmed = false;
     let mut minimal_dependency = Vec::new();
     if let Some(c) = contradiction {
-        contradiction_confirmed =
-            contradiction::confirm_contradiction(&mut ws, orig_problem, c, clock);
+        contradiction_confirmed = contradiction::confirm_contradiction(
+            &mut ws,
+            orig_problem,
+            c,
+            config.big_m_limit,
+            clock,
+        );
         if !contradiction_confirmed {
             return Err(ReplayError::UnconfirmedContradiction(c.clone()));
         }
@@ -655,7 +729,7 @@ mod tests {
 
         // Conflicting parallel merge confirms Contradiction::Row on `into`.
         let witness = record::Contradiction::Row {
-            row: r0,
+            row: record::RowRef::Original(r0),
             least: 6,
             most: 4,
         };
@@ -664,6 +738,23 @@ mod tests {
             super::verify_replay(&prob, &merge_conflict, Some(&witness), &mut clk_ok).unwrap();
         assert!(rep.contradiction_confirmed);
         assert_eq!(rep.minimal_dependency, vec![0]);
+
+        // Fabricated least/most bounds on an Original RowMerged conflict must be rejected.
+        let fake_bounds = record::Contradiction::Row {
+            row: record::RowRef::Original(r0),
+            least: 123_456,
+            most: -987_654,
+        };
+        let mut clk_fake_bounds = test_clock();
+        assert!(matches!(
+            super::verify_replay(
+                &prob,
+                &merge_conflict,
+                Some(&fake_bounds),
+                &mut clk_fake_bounds
+            ),
+            Err(super::ReplayError::UnconfirmedContradiction(_))
+        ));
 
         // Merging non-parallel rows returns InvalidRecord without swallowing.
         let bad_merge = vec![record::Record::RowMerged {
@@ -696,7 +787,7 @@ mod tests {
         }];
         // Witnessing `absorbed` after it was retired must not match via stale span checks.
         let fake_witness = record::Contradiction::Row {
-            row: r1,
+            row: record::RowRef::Original(r1),
             least: 0,
             most: 0,
         };
@@ -1696,7 +1787,7 @@ mod tests {
         // Unjustified shrinkage must not confirm a false Contradiction::Row on a feasible model.
         let mut clk_fake = test_clock();
         let fake_row_c = record::Contradiction::Row {
-            row: r_unjust,
+            row: record::RowRef::Original(r_unjust),
             least: 10,
             most: 11,
         };
@@ -1900,5 +1991,32 @@ mod tests {
         let col_box = ws.cols.boxes.get(x.slot()).copied().expect("x box");
         assert_eq!((col_box.lower(), col_box.upper()), (0, 10));
         assert_eq!(ws.cols.eliminated.get(x.slot()).copied(), Some(false));
+    }
+
+    #[test]
+    fn verify_replay_with_expired_frame_confirms_valid_substitution_and_charges_ticks() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(-6, 6).expect("x");
+        let y = b.add_integer(0, 3).expect("y");
+        let z = b.add_integer(0, 6).expect("z");
+        let r_eq = b
+            .add_linear_domain(vec![(x, 1), (y, 2)], domain::Range::Equal(6), origin(96))
+            .expect("r_eq");
+        b.add_linear_domain(vec![(x, 1), (z, 1)], domain::Range::AtMost(5), origin(97))
+            .expect("r_ineq");
+        b.objective(vec![(x, 1), (y, 1), (z, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let recs = [record::Record::Substituted {
+            column: x,
+            row: r_eq,
+        }];
+        let mut clk = test_clock();
+        let mut frame = clk.push_frame_sub_ticks(0);
+        assert!(frame.clock_mut().is_frame_expired());
+        let rep = super::verify_replay(&prob, &recs, None, frame.clock_mut())
+            .expect("expired outer frame must not turn valid Substituted into InvalidRecord");
+        assert_eq!(rep.records_checked, 1);
+        assert!(frame.clock_mut().spent_sub_ticks() > 0);
     }
 }

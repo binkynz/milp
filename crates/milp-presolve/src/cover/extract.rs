@@ -17,23 +17,38 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::Cover
         match card.sense {
             problem::constraint::CardinalitySense::AtMost
             | problem::constraint::CardinalitySense::Equal => {
-                let Ok(rhs_usize) = usize::try_from(card.rhs) else {
-                    continue;
+                let mut literals = Vec::new();
+                let mut fixed_ones = 0_u32;
+                let mut fixed_zeros = 0_u32;
+                let mut valid = true;
+                for &s in &card.columns {
+                    if ws.is_binary(s) {
+                        literals.push((s, 1_i64));
+                    } else if ws.fixed_value(s) == Some(1) {
+                        fixed_ones = fixed_ones.saturating_add(1);
+                    } else if ws.fixed_value(s) == Some(0) {
+                        fixed_zeros = fixed_zeros.saturating_add(1);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                let eff_rhs = card.rhs.saturating_sub(fixed_ones);
+                let min_lits = if fixed_ones > 0 || fixed_zeros > 0 {
+                    2
+                } else {
+                    3
                 };
-                let literals: Vec<(u32, i64)> = card
-                    .columns
-                    .iter()
-                    .filter(|&&s| ws.is_binary(s))
-                    .map(|&s| (s, 1_i64))
-                    .collect();
-                if literals.len() >= 3 && literals.len() > rhs_usize {
+                if valid
+                    && fixed_ones <= card.rhs
+                    && eff_rhs >= 1
+                    && let Ok(rhs_usize) = usize::try_from(eff_rhs)
+                    && literals.len() >= min_lits
+                    && literals.len() > rhs_usize
+                {
                     let sense =
                         if matches!(card.sense, problem::constraint::CardinalitySense::Equal)
-                            && card.rhs == 1
-                            && card
-                                .columns
-                                .iter()
-                                .all(|&s| ws.is_binary(s) || ws.fixed_value(s) == Some(0))
+                            && eff_rhs == 1
                         {
                             super::GroupSense::ExactlyOne
                         } else {
@@ -41,7 +56,7 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::Cover
                         };
                     groups.push(super::CoveringGroup {
                         literals,
-                        budget_k: card.rhs,
+                        budget_k: eff_rhs,
                         sense,
                         source: card.orig_id,
                     });
@@ -50,22 +65,30 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::Cover
             problem::constraint::CardinalitySense::AtLeast => {
                 let mut literals = Vec::new();
                 let mut fixed_ones = 0_u32;
+                let mut fixed_zeros = 0_u32;
                 let mut valid = true;
                 for &s in &card.columns {
                     if ws.is_binary(s) {
                         literals.push((s, 0_i64));
                     } else if ws.fixed_value(s) == Some(1) {
                         fixed_ones = fixed_ones.saturating_add(1);
-                    } else if ws.fixed_value(s) != Some(0) {
+                    } else if ws.fixed_value(s) == Some(0) {
+                        fixed_zeros = fixed_zeros.saturating_add(1);
+                    } else {
                         valid = false;
                         break;
                     }
                 }
                 let eff_rhs = card.rhs.saturating_sub(fixed_ones);
+                let min_lits = if fixed_ones > 0 || fixed_zeros > 0 {
+                    2
+                } else {
+                    3
+                };
                 if valid
                     && eff_rhs >= 1
                     && let Ok(rhs_usize) = usize::try_from(eff_rhs)
-                    && literals.len() >= 3
+                    && literals.len() >= min_lits
                     && literals.len() > rhs_usize
                     && let Ok(budget_k) = u32::try_from(literals.len() - rhs_usize)
                 {
@@ -81,8 +104,9 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::Cover
     }
 
     for row in &ws.form.rows {
+        let nonzero_terms = row.terms.iter().filter(|&&(_, a)| a != 0).count();
         if let Some(group) = extract_linear_covering_group(ws, row, None)
-            && group.literals.len() >= 3
+            && nonzero_terms >= 3
         {
             groups.push(group);
         }
@@ -152,8 +176,8 @@ fn extract_linear_covering_side(
         } else {
             i128::from(a)
         };
-        if closed && eff_lo == eff_hi && overrides.is_some() {
-            if !(o.both_bounded() && b.is_fixed()) {
+        if closed && eff_lo == eff_hi {
+            if overrides.is_some() && !(o.both_bounded() && b.is_fixed()) {
                 has_new_fixing = true;
             }
             rhs_adj = rhs_adj.checked_sub(eff_a.checked_mul(i128::from(eff_lo))?)?;

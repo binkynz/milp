@@ -6,7 +6,7 @@ use milp_core::{clock, domain, exec, problem};
 use milp_exact::number;
 use milp_model::policy;
 use milp_search::{self as search, SolveDriver as _};
-use milp_sym::{self as symmetry, graph};
+use milp_sym as symmetry;
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -71,7 +71,7 @@ fn extracts_static_pairwise_binary_lex_cuts_for_parallel_arc_components_across_s
         let mut det = symmetry::detect_symmetries(
             &prob,
             policy::SymmetryPolicy::default(),
-            graph::DetectionContext::default(),
+            symmetry::DetectionContext::default(),
             None,
             &mut clk,
         )
@@ -220,7 +220,7 @@ fn composes_with_orbitopes_and_skips_symmetry_cuts_under_vipr() {
     let det = symmetry::detect_symmetries(
         &prob,
         policy::SymmetryPolicy::default(),
-        graph::DetectionContext::default(),
+        symmetry::DetectionContext::default(),
         None,
         &mut clk,
     )

@@ -45,6 +45,26 @@ pub struct NodeStepTables<'a> {
     pub cancel: Option<&'a clock::CancelToken>,
 }
 
+/// Checks whether `node_lb` is dominated by `spec.incumbent_bound`, preserving equal-bound
+/// nodes whenever `spec.incumbent_rank` is present (so downstream rank components can improve).
+pub(super) fn is_node_bound_dominated(
+    spec: &NodeRunSpec<'_>,
+    node_lb: Option<&number::Rational>,
+) -> bool {
+    let strictly_bound_dominated = matches!(
+        (node_lb, spec.incumbent_bound),
+        (Some(lb), Some(inc)) if lb > inc
+    );
+    strictly_bound_dominated
+        || (spec.incumbent_rank.is_none()
+            && eval::is_bound_dominated(
+                &spec.ctx.problems.problem,
+                spec.ctx.objective.position,
+                node_lb,
+                spec.incumbent_bound,
+            ))
+}
+
 /// Terminal or continuing state transition returned by [`run_node_step`].
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -277,9 +297,13 @@ pub(super) fn run_node_step_inner(
     }
 
     let lp_cutoff = spec.incumbent_bound.and_then(|inc| {
-        spec.ctx
-            .objective
-            .safe_lp_cutoff(&spec.ctx.problems.problem, inc)
+        if spec.incumbent_rank.is_none() {
+            spec.ctx
+                .objective
+                .safe_lp_cutoff(&spec.ctx.problems.problem, inc)
+        } else {
+            spec.ctx.objective.safe_lp_cutoff_without_ties(inc)
+        }
     });
     let mut artifacts = StepArtifacts::default();
     let resolve_start_sub = worker.runtime.clock.spent_sub_ticks();
@@ -349,6 +373,7 @@ pub(super) fn run_node_step_inner(
                         ctx: spec.ctx,
                         node,
                         incumbent_bound: spec.incumbent_bound,
+                        incumbent_rank: spec.incumbent_rank,
                         worker_id: worker.runtime.worker_id,
                     },
                     &worker.relaxation.trail,
@@ -379,6 +404,7 @@ pub(super) fn run_node_step_inner(
                         ctx: spec.ctx,
                         node,
                         incumbent_bound: spec.incumbent_bound,
+                        incumbent_rank: spec.incumbent_rank,
                         worker_id: worker.runtime.worker_id,
                     },
                     &worker.relaxation.trail,
@@ -436,12 +462,7 @@ pub(super) fn run_node_step_inner(
                 if let Some(ref polished) = polish_out.polished_lb {
                     own_lb = own_lb.max(Some(polished.clone()));
                 }
-                if eval::is_bound_dominated(
-                    &spec.ctx.problems.problem,
-                    spec.ctx.objective.position,
-                    node_lb.as_ref(),
-                    spec.incumbent_bound,
-                ) {
+                if is_node_bound_dominated(spec, node_lb.as_ref()) {
                     break NodeStepKind::ClosedDominated;
                 }
                 if let Some(inc) = spec.incumbent_bound
@@ -451,10 +472,13 @@ pub(super) fn run_node_step_inner(
                 {
                     let rc_lb = number::Rational::from_value(raw_rc.lp_bound)
                         + number::Rational::from(spec.ctx.objective.offset);
-                    let rc_cutoff = spec
-                        .ctx
-                        .objective
-                        .strict_rc_cutoff(&spec.ctx.problems.problem, inc);
+                    let rc_cutoff = if spec.incumbent_rank.is_none() {
+                        spec.ctx
+                            .objective
+                            .strict_rc_cutoff(&spec.ctx.problems.problem, inc)
+                    } else {
+                        inc.clone()
+                    };
                     let fixings = reduced_costs::ReducedCostFixer::deduce_fixings_from_raw(
                         &spec.ctx.problems.problem,
                         &worker.relaxation.trail,

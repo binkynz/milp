@@ -17,19 +17,19 @@ type DerivedImpPremiseMap = BTreeMap<DerivedVubKey, (cp::ColumnPremise, validity
 
 /// Work budget, mutable spend accumulator, and cancellation token for deriving VUB indices.
 #[non_exhaustive]
-pub struct DerivedWorkMeter<'a> {
+pub(crate) struct DerivedWorkMeter<'a> {
     /// Maximum allowed cumulative work units.
-    pub budget: u64,
+    pub(crate) budget: u64,
     /// Shared cumulative work counter incremented by derivation scans.
-    pub work: &'a mut u64,
+    pub(crate) work: &'a mut u64,
     /// Optional cooperative cancellation token.
-    pub cancel: Option<&'a clock::CancelToken>,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
 impl<'a> DerivedWorkMeter<'a> {
     /// Creates a [`DerivedWorkMeter`] from budget, shared counter, and optional cancel token.
     #[must_use]
-    pub const fn new(
+    pub(crate) const fn new(
         budget: u64,
         work: &'a mut u64,
         cancel: Option<&'a clock::CancelToken>,
@@ -81,7 +81,7 @@ impl DerivedVubIndex {
 
     /// Extracts valid two-variable VUB and VLB entries from `bases` under `meter`.
     #[must_use]
-    pub fn from_bases_budgeted(
+    pub(crate) fn from_bases_budgeted(
         problem: &problem::Problem,
         col_sides: &[exact::BoundSides],
         scope: env::SeparationScope<'_>,
@@ -233,16 +233,11 @@ impl DerivedVubIndex {
         })
     }
 
-    /// Merges static formulation [`structure::VubTable`] entries into `self.table` without
-    /// duplicating `(variable, binary, factor, offset)` records already extracted from base rows,
-    /// indexing any missing static VUB row premises in a single linear pass over `problem`.
-    pub fn merge_vub_table(&mut self, problem: &problem::Problem, vubs: &structure::VubTable) {
-        let mut work = 0_u64;
-        let _ = self.merge_vub_table_budgeted(problem, vubs, u64::MAX, &mut work, None);
-    }
-
-    /// Metered version of [`Self::merge_vub_table`] bounded by `work_budget` and `cancel`.
-    pub fn merge_vub_table_budgeted(
+    /// Metered merge of static formulation [`structure::VubTable`] entries into `self.table`
+    /// without duplicating `(variable, binary, factor, offset)` records already extracted from
+    /// base rows, indexing any missing static VUB row premises in a single linear pass over
+    /// `problem`, bounded by `work_budget` and `cancel`.
+    pub(crate) fn merge_vub_table_budgeted(
         &mut self,
         problem: &problem::Problem,
         vubs: &structure::VubTable,
@@ -401,7 +396,7 @@ impl DerivedVubIndex {
 
     /// Seeds binary-to-bound VUB/VLB entries and column-premise metadata from
     /// [`structure::ImplicationTable`] under `meter`.
-    pub fn seed_implications(
+    pub(crate) fn seed_implications(
         &mut self,
         model: env::ModelContext<'_>,
         col_sides: &[exact::BoundSides],
@@ -569,7 +564,7 @@ impl DerivedVubIndex {
 
     /// Returns `true` when either the VUB or VLB derived table contains at least one entry.
     #[must_use]
-    pub fn has_any(&self, problem: &problem::Problem) -> bool {
+    pub(crate) fn has_any(&self, problem: &problem::Problem) -> bool {
         super::iter_all_vubs(problem, &self.table).next().is_some()
             || super::iter_all_vubs(problem, &self.vlb_table)
                 .next()
@@ -721,7 +716,8 @@ mod tests {
             offset: 0,
             validity: prob.validity(),
         });
-        derived.merge_vub_table(&prob, &st.vubs);
+        let mut merge_work = 0_u64;
+        let _ = derived.merge_vub_table_budgeted(&prob, &st.vubs, u64::MAX, &mut merge_work, None);
 
         assert_eq!(derived.table.entries_of(y0).len(), 1);
         assert_eq!(derived.table.entries_of(x).len(), 2);

@@ -225,11 +225,11 @@ pub(super) fn run_fixing_order_loop(
                     pos = pos.saturating_add(1);
                 }
                 super::PushOutcome::BudgetExpired => {
-                    scope.rollback();
+                    scope.rollback_and_record(o_clk);
                     break;
                 }
                 super::PushOutcome::Conflict => {
-                    scope.rollback();
+                    scope.rollback_and_record(o_clk);
 
                     let cur_flipped = can_complement
                         && ranking::complement_literal(spec.id, side, val).is_some_and(
@@ -271,12 +271,12 @@ pub(super) fn run_fixing_order_loop(
                                         true
                                     }
                                     super::PushOutcome::BudgetExpired => {
-                                        flip_scope.rollback();
+                                        flip_scope.rollback_and_record(o_clk);
                                         prop_active = false;
                                         false
                                     }
                                     super::PushOutcome::Conflict => {
-                                        flip_scope.rollback();
+                                        flip_scope.rollback_and_record(o_clk);
                                         false
                                     }
                                 }
@@ -318,6 +318,7 @@ pub(super) fn run_fixing_order_loop(
                         }
                         state.cur_trail.rollback_to(prev.trail_mark);
                         state.prop.rollback_to(prev.prop_mark);
+                        state.prop.record_pending_work(o_clk);
                         state.guard_tracker.on_rollback(state.cur_trail.len());
                         obs.on_unwind_from(prev.pos);
                         cur_fixed = prev.fixed_before;
@@ -365,12 +366,12 @@ pub(super) fn run_fixing_order_loop(
                                     break;
                                 }
                                 super::PushOutcome::BudgetExpired => {
-                                    unwind_scope.rollback();
+                                    unwind_scope.rollback_and_record(o_clk);
                                     prop_active = false;
                                     break;
                                 }
                                 super::PushOutcome::Conflict => {
-                                    unwind_scope.rollback();
+                                    unwind_scope.rollback_and_record(o_clk);
                                 }
                             }
                         }

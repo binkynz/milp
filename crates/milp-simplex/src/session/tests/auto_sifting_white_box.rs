@@ -194,8 +194,11 @@ fn sifting_dual_sub_settles_copied_debt_once_and_preserves_cold_auto_dual_feasib
     let model = build_dual_feasible_wide_lp(200, 12_000, 0xCAFE_1234);
 
     let auto_pol = policy::SimplexPolicy {
-        method: policy::Method::Auto,
-        crash: policy::Crash::Off,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            crash: policy::Crash::Off,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     let req = solve::Request {
@@ -329,7 +332,10 @@ fn sifting_auto_cold_model_has_no_step_cliff_around_zero_primal_infeasibility() 
     // matrix: `should_sift_cold` must never suffer a sudden 16x discontinuity at a single row.
     let wide = build_wide_sifting_lp(200, 12_000, false, true, 0xAAAA_5555);
     let pol = policy::SimplexPolicy {
-        method: policy::Method::Auto,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     let d0 = session::auto::tests::should_sift_cold(&wide, &pol, (0, 2_000));
@@ -344,7 +350,10 @@ fn sifting_auto_cold_model_has_no_step_cliff_around_zero_primal_infeasibility() 
 #[test]
 fn auto_cold_upper_bound_dominates_and_avoids_dual_scan_work() {
     let pol = policy::SimplexPolicy {
-        method: policy::Method::Auto,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
 
@@ -379,7 +388,7 @@ fn auto_cold_upper_bound_dominates_and_avoids_dual_scan_work() {
     ));
 
     let mut dual_pol = pol;
-    dual_pol.method = policy::Method::Dual;
+    dual_pol.dispatch.method = policy::Method::Dual;
     let mut auto_sess = session::Session::new(Arc::clone(&non_sift), pol);
     let mut dual_sess = session::Session::new(non_sift, dual_pol);
 
@@ -425,7 +434,10 @@ fn auto_cold_upper_bound_dominates_and_avoids_dual_scan_work() {
 fn auto_cold_penalizes_nonzero_resting_bounds_smoothly() {
     let wide = build_wide_sifting_lp(200, 12_000, false, true, 0x9999_1111);
     let pol = policy::SimplexPolicy {
-        method: policy::Method::Auto,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     assert!(session::auto::tests::should_sift_cold_with_nonzero(
@@ -471,7 +483,10 @@ fn auto_cold_steered_column_applies_primal_sub_cost_model() {
     // `[0, +inf)` LPs (`init_primal = 10`) still select `Sifting`.
     let large_m_wide = build_wide_sifting_lp(2_000, 120_000, false, true, 0x3333_4444);
     let pol = policy::SimplexPolicy {
-        method: policy::Method::Auto,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     assert!(session::auto::tests::should_sift_cold_with_nonzero(
@@ -495,8 +510,11 @@ fn auto_cold_steered_column_applies_primal_sub_cost_model() {
 fn auto_hold_resume_drains_shared_copy_debt_once() {
     let model = build_wide_sifting_lp(12, 36, false, false, 0x2468_1357);
     let pol = policy::SimplexPolicy {
-        method: policy::Method::Auto,
-        warm_method: policy::WarmMethod::PreferDualOnWarm,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            warm_method: policy::WarmMethod::PreferDualOnWarm,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     let mut sess = session::Session::new(model, pol);
@@ -558,7 +576,10 @@ fn auto_cold_reads_nonzero_resting_bounds_from_domain_and_guards_wide_complement
     let wide_nonzero = Arc::new(b.build());
 
     let pol = policy::SimplexPolicy {
-        method: policy::Method::Auto,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     assert!(session::auto::exceeds_sift_upper_bound(
@@ -582,8 +603,11 @@ fn single_copy_debt_not_double_charged_across_hold_resume_load_and_auto_engine_s
     let model = build_wide_sifting_lp(12, 36, false, false, 0x1122_3344);
     let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));
     let auto_pol = policy::SimplexPolicy {
-        method: policy::Method::Auto,
-        warm_method: policy::WarmMethod::Strict,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Auto,
+            warm_method: policy::WarmMethod::Strict,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
 

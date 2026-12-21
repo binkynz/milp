@@ -42,7 +42,11 @@ pub fn separate(
             env.relaxation.col_sides,
             env.scope,
             bases,
-            crate::vub::DerivedWorkMeter::new(env.control.budget, &mut work, env.control.cancel),
+            crate::vub::derive::DerivedWorkMeter::new(
+                env.control.budget,
+                &mut work,
+                env.control.cancel,
+            ),
         ) else {
             return separate::SeparationResult::cancelled(Vec::new(), work);
         };

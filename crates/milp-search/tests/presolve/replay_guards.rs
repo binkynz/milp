@@ -30,7 +30,7 @@ fn replay_synchronizes_probing_aggregation_column_merges_and_empty_contradiction
     assert!(!rep1.contradiction_confirmed);
 
     let err1 = presolve::record::Contradiction::Row {
-        row: r_other,
+        row: presolve::record::RowRef::Original(r_other),
         least: 0,
         most: 0,
     };
@@ -71,7 +71,7 @@ fn replay_synchronizes_probing_aggregation_column_merges_and_empty_contradiction
         },
     ];
     let err2 = presolve::record::Contradiction::Row {
-        row: r_cap,
+        row: presolve::record::RowRef::Original(r_cap),
         least: 0,
         most: 2,
     };
@@ -264,7 +264,11 @@ fn replay_confirms_indicator_and_parallel_row_contradictions() {
     else {
         panic!("expected indicator contradiction, got {out1:?}");
     };
-    assert!(matches!(c1, presolve::record::Contradiction::Row { row, .. } if row == ind_id));
+    assert!(matches!(
+        c1,
+        presolve::record::Contradiction::Row { row, .. }
+            if row == presolve::record::RowRef::Original(ind_id)
+    ));
     let mut vclk1 = super::test_clock();
     let rep1 = presolve::replay::verify_replay(&prob_ind, &recs1, Some(&c1), &mut vclk1)
         .expect("promoted indicator contradiction must be confirmed by replay");

@@ -962,7 +962,10 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
     let flag = clock::CancelToken::new();
     flag.cancel();
     let crashed_settings = policy::SimplexPolicy {
-        crash: policy::Crash::Triangular,
+        dispatch: policy::DispatchPolicy {
+            crash: policy::Crash::Triangular,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     let mut crashed = session::Session::new(Arc::clone(&model), crashed_settings);

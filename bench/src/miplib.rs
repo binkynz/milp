@@ -574,7 +574,7 @@ fn evaluate_miplib_outcome(
         detail
     };
     let closure = closure_for_status(status);
-    let tree = recorder.tree.finish(stats.tree_progress_ppm, clock_work);
+    let tree = recorder.tree.finish(stats.tree.ppm, clock_work);
     let tree_estimate_error = if closure == integral::Closure::Proven {
         tree.error
     } else {

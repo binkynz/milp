@@ -26,32 +26,6 @@ pub(crate) struct RoundingSuiteOpts<'a> {
     pub(crate) active_slot: usize,
 }
 
-/// Runs relaxation rounding (or pre-LP box/lock corner rounding when `relaxation`
-/// is absent), metered on `clock`.
-pub fn run_rounding(
-    km: &model::Model,
-    st_opt: Option<&structure::Structure>,
-    relaxation: Option<&space::Relaxed>,
-    lp_policy: &policy::LpBridgePolicy,
-    stage: heur::ExecutionStage,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let opts = RoundingSuiteOpts {
-        shared_model: None,
-        stage,
-        local_boxes: None,
-        frame_budget_sub_ticks: None,
-        defer_completion: false,
-        active_slot: 0,
-    };
-    match run_rounding_in_suite(km, st_opt, relaxation, lp_policy, opts, cancel, clock)? {
-        verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
-        verify::completion_stage::RuleOutcome::PendingSkeletons(_)
-        | verify::completion_stage::RuleOutcome::None => Ok(None),
-    }
-}
-
 pub(crate) fn run_rounding_in_suite(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
@@ -191,6 +165,7 @@ pub(crate) fn run_rounding_in_suite(
                 );
                 root_trail = fresh;
                 prop.sync_root_boxes_idle(&root_trail);
+                prop.record_pending_work(clock);
                 false
             }
             propagation::PropagateOutcome::Conflict { .. } => {
@@ -643,6 +618,31 @@ mod tests {
 
     use crate as heur;
 
+    fn run_rounding(
+        km: &model::Model,
+        st_opt: Option<&milp_model::kernel::structure::Structure>,
+        relaxation: Option<&space::Relaxed>,
+        lp_policy: &policy::LpBridgePolicy,
+        stage: heur::ExecutionStage,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+        let opts = super::RoundingSuiteOpts {
+            shared_model: None,
+            stage,
+            local_boxes: None,
+            frame_budget_sub_ticks: None,
+            defer_completion: false,
+            active_slot: 0,
+        };
+        match super::run_rounding_in_suite(km, st_opt, relaxation, lp_policy, opts, cancel, clock)?
+        {
+            crate::verify::completion_stage::RuleOutcome::Candidate(c) => Ok(Some(c)),
+            crate::verify::completion_stage::RuleOutcome::PendingSkeletons(_)
+            | crate::verify::completion_stage::RuleOutcome::None => Ok(None),
+        }
+    }
+
     #[test]
     fn rounding_recovers_feasible_knapsack_from_fractional_lp() {
         let mut b = problem::builder::Builder::new();
@@ -669,7 +669,7 @@ mod tests {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
-        let res = super::run_rounding(
+        let res = run_rounding(
             &km,
             None,
             Some(&rel),
@@ -710,7 +710,7 @@ mod tests {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
-        let res = super::run_rounding(
+        let res = run_rounding(
             &km,
             None,
             Some(&rel),
@@ -869,7 +869,7 @@ mod tests {
         // Tight 12-tick Tree-stage frame (`first_call_min_surplus`): rounding must stop
         // propagation early and still complete the epigraph continuous column.
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(12));
-        let cand = super::run_rounding(
+        let cand = run_rounding(
             &km,
             Some(&st),
             Some(&rel),
@@ -989,7 +989,7 @@ mod tests {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
-        let cand = super::run_rounding(
+        let cand = run_rounding(
             &km,
             None,
             Some(&rel),
@@ -1141,5 +1141,105 @@ mod tests {
             "conflict rollback must not leave uncharged scan ops pending"
         );
         let _ = frame.finish();
+    }
+
+    #[test]
+    fn rounding_flushes_sync_root_boxes_idle_after_initial_budget_expired() {
+        let mut b = problem::builder::Builder::new();
+        let n = 16_usize;
+        let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
+        let mut tag = 0_u32;
+        let mut mk = || {
+            let out = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag));
+            tag = tag.saturating_add(1);
+            out
+        };
+        if let Some(&first) = xs.first() {
+            b.add_linear(
+                [(first, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                mk(),
+            )
+            .expect("seed");
+        }
+        for pair in xs.windows(2) {
+            if let [a, c] = *pair {
+                b.add_linear(
+                    [(a, -1_i64), (c, 1_i64)],
+                    problem::scalar::LinearRange::ge(0_i64),
+                    mk(),
+                )
+                .expect("chain");
+            }
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            xs.iter().map(|&c| (c, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let km_arc = std::sync::Arc::new(km.clone());
+        let mut setup_clk = clock::DetClock::new(
+            clock::WorkerId::new(0),
+            clock::FamilyWeights::unit_sub_ticks(),
+        );
+        let st = milp_model::kernel::structure::Structure::extract_from_model(&km, &mut setup_clk);
+
+        // Compute exact non-sync scan ops through order sorting before entering the mode loop.
+        let ncols_u64 = u64::try_from(km.num_cols()).unwrap_or(u64::MAX);
+        let obj_ops = crate::verify::objective_coeffs_ops(&km, 0).saturating_add(ncols_u64);
+        let prop_setup_ops = milp_model::kernel::propagation::Propagation::setup_ops_for(&km);
+        let trail_setup_ops = crate::verify::trail_setup_ops(&km, None);
+        let order_len = u64::try_from(km.num_cols()).unwrap_or(u64::MAX);
+        let order_sort_ops = ncols_u64.saturating_add(
+            order_len.saturating_mul(u64::from(usize::BITS - km.num_cols().leading_zeros())),
+        );
+        let pre_sync_setup_scan = obj_ops
+            .saturating_add(prop_setup_ops)
+            .saturating_add(trail_setup_ops);
+        let non_sync_scan = pre_sync_setup_scan
+            .saturating_add(trail_setup_ops)
+            .saturating_add(order_sort_ops);
+
+        // Give enough frame budget to pass setup_fits_frame, expire initial prop.propagate,
+        // and guarantee the outer clock frame is expired before mode 0 reaches line 230.
+        let budget = pre_sync_setup_scan.saturating_add(4);
+        let mut clk = clock::DetClock::new(
+            clock::WorkerId::new(0),
+            clock::FamilyWeights::unit_sub_ticks(),
+        );
+        let mut frame = clk.push_frame_sub_ticks(budget);
+        let out = super::run_rounding_in_suite(
+            &km,
+            Some(&st),
+            None,
+            &policy::LpBridgePolicy::default(),
+            super::RoundingSuiteOpts {
+                shared_model: Some(&km_arc),
+                stage: heur::ExecutionStage::Root,
+                local_boxes: None,
+                frame_budget_sub_ticks: Some(budget),
+                defer_completion: true,
+                active_slot: 0,
+            },
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        assert!(frame.is_expired());
+        let _ = frame.finish();
+        assert!(matches!(
+            out,
+            crate::verify::completion_stage::RuleOutcome::None
+        ));
+        let scan_total = clk.family_count(clock::CounterFamily::Scan);
+        let expected_min = non_sync_scan.saturating_add(ncols_u64);
+        assert!(
+            scan_total >= expected_min,
+            "sync_root_boxes_idle scan ops were dropped before mode loop exit: scan_total={scan_total}, expected>={expected_min}"
+        );
     }
 }

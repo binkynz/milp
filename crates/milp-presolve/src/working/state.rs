@@ -255,4 +255,23 @@ impl super::Working {
     pub fn col_count_live(&self) -> usize {
         self.cols.eliminated.iter().filter(|&&e| !e).count()
     }
+
+    /// Resolves linear row `r_idx` to its typed [`record::RowRef`].
+    ///
+    /// Original rows and indicator shadow rows whose parent indicator has an original id map
+    /// to [`record::RowRef::Original`]; registered synthesized linear rows map to
+    /// [`record::RowRef::Synthetic`].
+    pub(crate) fn row_ref(&self, r_idx: usize) -> Option<record::RowRef> {
+        let row = self.form.rows.get(r_idx)?;
+        if let Some(id) = row.orig_id {
+            return Some(record::RowRef::Original(id));
+        }
+        if let Some(syn_id) = self.form.row_to_synthetic.get(&r_idx).copied() {
+            return Some(record::RowRef::Synthetic(syn_id));
+        }
+        row.shadow_of_indicator
+            .and_then(|i_idx| self.form.indicators.get(i_idx))
+            .and_then(|ind| ind.orig_id)
+            .map(record::RowRef::Original)
+    }
 }

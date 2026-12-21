@@ -3,7 +3,7 @@
 use num_traits::ToPrimitive as _;
 
 use milp_core::problem::{self, column};
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, space};
 use milp_exact::number;
 use milp_model::lp_bridge::{basis, session};
 
@@ -291,6 +291,8 @@ pub struct UnsolvedRequest<'a> {
     pub node: &'a store::StoredNode,
     /// Active verified incumbent bound, if any.
     pub incumbent_bound: Option<&'a number::Rational>,
+    /// Active verified full lexicographic rank when available.
+    pub incumbent_rank: Option<&'a space::Rank>,
     /// Worker identifier recorded on paused tasks.
     pub worker_id: clock::WorkerId,
 }
@@ -305,12 +307,19 @@ pub fn resolve_unsolved_continuation(
     clock: &mut clock::DetClock,
 ) -> UnsolvedContinuation {
     let partial_lb = req.node.bound.lower.clone();
-    if eval::is_bound_dominated(
-        &req.ctx.problems.problem,
-        req.ctx.objective.position,
-        partial_lb.as_ref(),
-        req.incumbent_bound,
-    ) {
+    let strictly_bound_dominated = matches!(
+        (partial_lb.as_ref(), req.incumbent_bound),
+        (Some(lb), Some(inc)) if lb > inc
+    );
+    if strictly_bound_dominated
+        || (req.incumbent_rank.is_none()
+            && eval::is_bound_dominated(
+                &req.ctx.problems.problem,
+                req.ctx.objective.position,
+                partial_lb.as_ref(),
+                req.incumbent_bound,
+            ))
+    {
         return UnsolvedContinuation::ClosedDominated;
     }
 

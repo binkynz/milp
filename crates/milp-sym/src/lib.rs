@@ -18,7 +18,7 @@
 //!   Programming Computation 11:37-93.
 
 pub(crate) mod factors;
-pub mod graph;
+pub(crate) mod graph;
 pub(crate) mod orbitope;
 pub(crate) mod orbitope_fix;
 pub mod propagate;
@@ -31,6 +31,7 @@ use milp_core::{clock, problem};
 use milp_model::{ablation, policy};
 
 pub use factors::{BinaryLexPair, LexFactor, OrbitalDirection, OrbitalGroup, SymmetryStructure};
+pub use graph::{DetectionContext, GraphError, TieAction};
 pub use orbitope::{OrbitopalSpec, OrbitopeKind};
 pub use search::SearchStopReason;
 pub use verify::Permutation;

@@ -1124,7 +1124,10 @@ fn amortised_trajectory_is_invariant_to_hypersparsity_across_ladder() {
 
         let run_with = |hypersparsity: policy::Hypersparsity| {
             let pol = policy::SimplexPolicy {
-                hypersparsity,
+                dispatch: policy::DispatchPolicy {
+                    hypersparsity,
+                    ..policy::DispatchPolicy::default()
+                },
                 refactor: policy::RefactorPolicy {
                     trigger: policy::RefactorTrigger::Amortised,
                     ..Default::default()

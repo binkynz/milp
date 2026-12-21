@@ -1,5 +1,6 @@
 //! Borrowed state bundles backing [`super::PropagateNodeState`].
 
+use milp_core::space;
 use milp_exact::number;
 use milp_model::kernel::{conflict, metrics, propagation};
 use milp_model::lp_bridge::session;
@@ -14,6 +15,8 @@ pub struct PropagateBounds<'a> {
     pub global_fixings: &'a [reduced_costs::GlobalFixing],
     /// Active verified incumbent objective bound, if available.
     pub incumbent_bound: Option<&'a number::Rational>,
+    /// Active verified full lexicographic rank when available.
+    pub incumbent_rank: Option<&'a space::Rank>,
     /// Active solver policy bundle.
     pub mip: policy::MipPolicy,
     /// Cumulative search nodes processed so far (for symmetry orbital gate checks).

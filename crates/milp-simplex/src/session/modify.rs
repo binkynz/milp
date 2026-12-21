@@ -170,10 +170,11 @@ impl session::Session {
             return Err(objective::Error::Unknown(obj_id));
         }
         let keep_primal_feasibility = matches!(
-            self.spec.settings.method,
+            self.spec.settings.dispatch.method,
             policy::Method::Primal | policy::Method::Sifting
-        ) || (self.spec.settings.method == policy::Method::Auto
-            && self.spec.settings.warm_method == policy::WarmMethod::Strict
+        ) || (self.spec.settings.dispatch.method
+            == policy::Method::Auto
+            && self.spec.settings.dispatch.warm_method == policy::WarmMethod::Strict
             && was_optimal);
         let basis_factored =
             self.basis.inverse().status() == shared_basis::inverse::Status::Factored;
@@ -215,7 +216,7 @@ impl session::Session {
         if !self.history.trail.at(mark) {
             self.history.continuation = driver::Continuation::Fresh;
         }
-        let method = self.spec.settings.method;
+        let method = self.spec.settings.dispatch.method;
         let (problem, state, basis, engines) = (
             &self.spec.problem,
             &mut self.state,
@@ -289,6 +290,7 @@ impl session::Session {
         if let Some(primal) = &mut self.engines.primal {
             primal.set_perturbation(self.spec.settings.perturbation);
         }
+        self.history.hot.forget();
         self.history.continuation = driver::Continuation::Fresh;
     }
 
@@ -317,7 +319,11 @@ impl session::Session {
             mode,
             next.scaling.equilibration,
         );
-        let crash_mode = if cold { next.crash } else { policy::Crash::Off };
+        let crash_mode = if cold {
+            next.dispatch.crash
+        } else {
+            policy::Crash::Off
+        };
         self.rebuild_polish_session(next, crash_mode, true)?;
         if let Some(snap) = saved_snap {
             self.load(&snap)?;
@@ -426,7 +432,11 @@ impl session::Session {
             false
         };
 
-        let crash_mode = if cold { next.crash } else { policy::Crash::Off };
+        let crash_mode = if cold {
+            next.dispatch.crash
+        } else {
+            policy::Crash::Off
+        };
         self.rebuild_polish_session(next, crash_mode, new_scaling_built)?;
         if !cold {
             if scaling_changed {
@@ -507,7 +517,7 @@ impl session::Session {
         let (mut renewed, crashed) =
             state::State::renewed_with_crash(model, scaling, &self.state, crash)?;
         if matches!(
-            next.method,
+            next.dispatch.method,
             policy::Method::Primal | policy::Method::Sifting
         ) && !crashed
         {
@@ -541,14 +551,14 @@ impl session::Session {
             .state
             .footprint()
             .saturating_add(self.basis.footprint());
-        let engine_fp = match self.spec.settings.method {
+        let engine_fp = match self.spec.settings.dispatch.method {
             policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
             policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
             policy::Method::Sifting => common
                 .saturating_add(self.engines.dual().footprint())
                 .saturating_add(self.engines.primal_footprint()),
             policy::Method::Auto => {
-                if self.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm {
+                if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
                     common.saturating_add(self.engines.dual().footprint())
                 } else {
                     common
@@ -633,10 +643,11 @@ impl session::Session {
         }
 
         let keep_primal_feasibility = matches!(
-            self.spec.settings.method,
+            self.spec.settings.dispatch.method,
             policy::Method::Primal | policy::Method::Sifting
-        ) || (self.spec.settings.method == policy::Method::Auto
-            && self.spec.settings.warm_method == policy::WarmMethod::Strict
+        ) || (self.spec.settings.dispatch.method
+            == policy::Method::Auto
+            && self.spec.settings.dispatch.warm_method == policy::WarmMethod::Strict
             && was_optimal);
         let basis_factored =
             self.basis.inverse().status() == shared_basis::inverse::Status::Factored;

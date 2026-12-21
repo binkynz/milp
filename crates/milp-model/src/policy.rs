@@ -140,13 +140,13 @@ impl LpBridgePolicy {
             ScalingMode::BoxRow => simplex_policy::Scaling::BoxRow,
             ScalingMode::Equilibrated => simplex_policy::Scaling::Equilibrated,
         };
-        simplex.method = match self.method {
+        simplex.dispatch.method = match self.method {
             SimplexMethodMode::Dual => simplex_policy::Method::Dual,
             SimplexMethodMode::Primal => simplex_policy::Method::Primal,
             SimplexMethodMode::Sifting => simplex_policy::Method::Sifting,
             SimplexMethodMode::Auto => simplex_policy::Method::Auto,
         };
-        simplex.crash = match self.crash {
+        simplex.dispatch.crash = match self.crash {
             CrashMode::Off => simplex_policy::Crash::Off,
             CrashMode::Triangular => simplex_policy::Crash::Triangular,
             CrashMode::Auto => simplex_policy::Crash::Auto,
@@ -155,7 +155,7 @@ impl LpBridgePolicy {
             RefactorMode::UpdateLimit => simplex_policy::RefactorTrigger::UpdateLimit,
             RefactorMode::Amortised => simplex_policy::RefactorTrigger::Amortised,
         };
-        simplex.hypersparsity = match self.hypersparsity {
+        simplex.dispatch.hypersparsity = match self.hypersparsity {
             Switch::Off => simplex_policy::Hypersparsity::Off,
             Switch::On => simplex_policy::Hypersparsity::On,
         };

@@ -189,8 +189,8 @@ pub fn derive_exact_root_claim_cached_into_dag(
 /// Derives an exact leaf proof claim directly into `dag` using optional pre-solved basis, dual,
 /// or Farkas hints before falling back to a local exact LP solve.
 ///
-/// Steps are tagged [`dag::StepScope::Cutoff`] when `dag` has an active gridded cutoff premise,
-/// and [`dag::StepScope::Global`] otherwise.
+/// Steps are tagged with the tightest [`dag::StepScope`] required by `active` and any active
+/// gridded cutoff premise on `dag`.
 pub fn derive_exact_leaf_with_hint_into_dag(
     dag: &mut dag::ProofDag,
     problem: &problem::Problem,
@@ -213,8 +213,8 @@ pub fn derive_exact_leaf_with_hint_into_dag(
 /// Cached variant of [`derive_exact_leaf_with_hint_into_dag`] reusing a pre-lowered
 /// [`CachedLeafModel`] across repeated leaf derivations.
 ///
-/// Steps are tagged [`dag::StepScope::Cutoff`] when `dag` has an active gridded cutoff premise,
-/// and [`dag::StepScope::Global`] otherwise.
+/// Steps are tagged with the tightest [`dag::StepScope`] required by `active` and any active
+/// gridded cutoff premise on `dag`.
 pub fn derive_exact_leaf_with_hint_cached_into_dag(
     dag: &mut dag::ProofDag,
     active: &basis::NodeActiveBounds,
@@ -223,11 +223,7 @@ pub fn derive_exact_leaf_with_hint_cached_into_dag(
 ) -> Result<basis::ProvedClaim, cert::ViprError> {
     let warm_snap = dag.cached_basis().map(|c| c.snapshot.clone());
     let basis_arc = Arc::clone(dag.basis());
-    let scope = if dag.active_cutoff().is_some() {
-        dag::StepScope::Cutoff
-    } else {
-        dag::StepScope::Global
-    };
+    let scope = leaf_step_scope(dag, active);
     let (outcome, cached_out) = {
         let mut sink = dag.scoped_sink(scope);
         let input = LeafCoreInput {
@@ -246,6 +242,33 @@ pub fn derive_exact_leaf_with_hint_cached_into_dag(
         LeafOutcome::Absurd(step) => basis::ProvedClaim::Absurd(step),
         LeafOutcome::Bound { step, bound } => basis::ProvedClaim::Bound { step, bound },
     })
+}
+
+fn leaf_step_scope(dag: &dag::ProofDag, active: &basis::NodeActiveBounds) -> dag::StepScope {
+    let mut has_cutoff = dag.active_cutoff().is_some();
+    let mut deepest_node: Option<(u32, space_node::NodeId)> = None;
+    for entry in active.lower.iter().chain(active.upper.iter()) {
+        let Some(bound) = entry.as_ref() else {
+            continue;
+        };
+        match dag.step_scope(bound.step) {
+            Some(dag::StepScope::Node(nid)) => {
+                let key = bound.step.get();
+                if deepest_node.is_none_or(|(best, _)| key > best) {
+                    deepest_node = Some((key, nid));
+                }
+            }
+            Some(dag::StepScope::Cutoff) => has_cutoff = true,
+            Some(dag::StepScope::Global) | None => {}
+        }
+    }
+    if let Some((_, nid)) = deepest_node {
+        dag::StepScope::Node(nid)
+    } else if has_cutoff {
+        dag::StepScope::Cutoff
+    } else {
+        dag::StepScope::Global
+    }
 }
 
 /// Derives an exact leaf proof claim directly inside worker-local `frag` at `node_id`.

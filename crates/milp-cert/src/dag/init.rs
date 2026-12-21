@@ -310,7 +310,7 @@ impl super::ProofDag {
     /// Returns or introduces the tightest gridded cutoff assumption
     /// `c^T x <= incumbent_without_offset - grid`, strictly gated on gridded integer objectives
     /// (`objective_grid().is_some()`).
-    pub fn assume_gridded_cutoff(
+    pub(crate) fn assume_gridded_cutoff(
         &mut self,
         incumbent_with_offset: &number::Rational,
     ) -> Result<Option<(basis::ProofStepId, num_rational::BigRational)>, cert::ViprError> {
@@ -379,7 +379,7 @@ impl super::ProofDag {
 
     /// Discharges every active gridded cutoff premise `c^T x <= U - g` against `c^T x >= U` via
     /// `uns`, yielding an assumption-free objective lower bound cleanly across all stop outcomes.
-    pub fn discharge_cutoff(
+    pub(crate) fn discharge_cutoff(
         &mut self,
         mut proved: basis::ProvedClaim,
     ) -> Result<basis::ProvedClaim, cert::ViprError> {

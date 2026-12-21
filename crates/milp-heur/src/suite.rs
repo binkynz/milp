@@ -767,7 +767,7 @@ mod tests {
                 wu(100_000),
             );
         }
-        let max_lns_shift = suite.scheduler.config().max_lns_backoff_shift;
+        let max_lns_shift = suite.scheduler.config().adaptation.max_lns_backoff_shift;
         assert_eq!(
             suite.scheduler.tree_rule_cooldown_sub_ticks(
                 heur::RuleFamily::Rins,

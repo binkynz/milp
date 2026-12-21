@@ -36,7 +36,7 @@ fn open_linear_row_profile(
     Some(profile)
 }
 
-pub(crate) fn replay_columns_merged(
+pub(in super::super) fn replay_columns_merged(
     ws: &mut working::Working,
     into: problem::column::Id,
     absorbed: problem::column::Id,

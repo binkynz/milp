@@ -29,14 +29,10 @@ pub use self::numerical::{
 pub struct SimplexPolicy {
     /// Matrix scaling mode and bounded equilibration parameters.
     pub scaling: ScalingPolicy,
-    /// Dual pricing weights, ranker selection, and adaptive Devex switches.
+    /// Dual and primal pricing edge-weight strategies, ranker selection, and Devex switches.
     pub pricing: PricingPolicy,
-    /// Simplex algorithm family selector (`Dual`, `Primal`, `Sifting`, or `Auto`).
-    pub method: Method,
-    /// Warm-start preference when both primal and dual bounds are violated under [`Method::Auto`].
-    pub warm_method: WarmMethod,
-    /// Primal simplex edge-weight maintenance strategy (`Auto` crossover, exact PSE, or Devex).
-    pub primal_pricing: PrimalPricing,
+    /// Algorithm family dispatch, warm-start preference, basis crash, and hypersparsity mode.
+    pub dispatch: DispatchPolicy,
     /// Column sifting working-set seeding, purging, strategy, and diversion settings.
     pub sifting: SiftingPolicy,
     /// Routine basis refactorization trigger, cycle-guard window, and dense-bump gate.
@@ -47,14 +43,23 @@ pub struct SimplexPolicy {
     pub acceptance: AcceptancePolicy,
     /// Anti-degeneracy cost perturbation switch, stall rules, and spread settings.
     pub perturbation: PerturbationPolicy,
-    /// Initial basis crash selection strategy.
-    pub crash: Crash,
-    /// Hypersparse FTRAN/BTRAN reachability routing switch.
-    pub hypersparsity: Hypersparsity,
     /// Policy governing automatic exact bound evaluation on stopped or completed solves.
     pub bound: BoundEvaluationPolicy,
     /// Diagnostic exact-weight sampling frequency.
     pub diagnostics: Sampling,
+}
+
+/// Algorithm family dispatch, warm-start preference, initial basis crash, and hypersparsity mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DispatchPolicy {
+    /// Simplex algorithm family selector (`Dual`, `Primal`, `Sifting`, or `Auto`).
+    pub method: Method,
+    /// Warm-start preference when both primal and dual bounds are violated under [`Method::Auto`].
+    pub warm_method: WarmMethod,
+    /// Initial basis crash selection strategy.
+    pub crash: Crash,
+    /// Hypersparse FTRAN/BTRAN reachability routing switch.
+    pub hypersparsity: Hypersparsity,
 }
 
 /// Simplex algorithm family selector.
@@ -195,13 +200,16 @@ impl Default for Equilibration {
     }
 }
 
-/// Dual simplex leaving-row selection, steepest-edge weights, and adaptive Devex switches.
+/// Dual and primal simplex pricing edge-weight strategies, leaving-row selection, and Devex
+/// switches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PricingPolicy {
-    /// Steepest-edge vs. Devex pricing weight strategy.
+    /// Dual steepest-edge vs. Devex pricing weight strategy.
     pub devex: Devex,
     /// Leaving-row (CHUZR) selection data structure.
     pub chuzr: Chuzr,
+    /// Primal simplex edge-weight maintenance strategy (`Auto` crossover, exact PSE, or Devex).
+    pub primal_pricing: PrimalPricing,
     /// Minimum allowed steepest-edge or Devex pricing weight after clamping.
     pub dse_weight_floor: f64,
     /// Lower ratio threshold (`w_r / ||rho_r||^2`) for diagnosing underestimated leaving
@@ -220,6 +228,7 @@ impl Default for PricingPolicy {
         PricingPolicy {
             devex: Devex::default(),
             chuzr: Chuzr::default(),
+            primal_pricing: PrimalPricing::default(),
             dse_weight_floor: DSE_WEIGHT_FLOOR,
             weight_low: WEIGHT_LOW,
             weight_high: WEIGHT_HIGH,
@@ -522,16 +531,22 @@ mod tests {
     fn policy_defaults_match_enum_defaults() {
         let defaults = policy::SimplexPolicy::default();
         assert_eq!(policy::Perturbation::default(), defaults.perturbation.mode);
-        assert_eq!(policy::Method::default(), defaults.method);
-        assert_eq!(policy::WarmMethod::default(), defaults.warm_method);
-        assert_eq!(policy::PrimalPricing::default(), defaults.primal_pricing);
-        assert_eq!(policy::Hypersparsity::default(), defaults.hypersparsity);
+        assert_eq!(policy::Method::default(), defaults.dispatch.method);
+        assert_eq!(policy::WarmMethod::default(), defaults.dispatch.warm_method);
+        assert_eq!(
+            policy::PrimalPricing::default(),
+            defaults.pricing.primal_pricing
+        );
+        assert_eq!(
+            policy::Hypersparsity::default(),
+            defaults.dispatch.hypersparsity
+        );
         assert_eq!(policy::Sampling::default(), defaults.diagnostics);
         assert_eq!(policy::Raise::default(), defaults.perturbation.raise);
         assert_eq!(policy::Devex::default(), defaults.pricing.devex);
         assert_eq!(policy::Chuzr::default(), defaults.pricing.chuzr);
         assert_eq!(policy::Scaling::default(), defaults.scaling.mode);
-        assert_eq!(policy::Crash::default(), defaults.crash);
+        assert_eq!(policy::Crash::default(), defaults.dispatch.crash);
         assert_eq!(
             policy::RefactorTrigger::default(),
             defaults.refactor.trigger

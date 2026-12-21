@@ -402,15 +402,7 @@ impl search::LevelCoordinator for LexLevelCoordinator {
         let lvl = outcome.level;
         match outcome.status {
             search::SolveStatus::Optimal => {
-                let bound_val = outcome.best_incumbent.or(outcome.best_dual_bound);
-                let next_hold = match bound_val {
-                    Some(b) => search::HoldState::Enforced {
-                        level: lvl,
-                        bound: b,
-                    },
-                    None => search::HoldState::None,
-                };
-                self.hold_states.insert(lvl, next_hold);
+                self.hold_states.insert(lvl, outcome.hold_state);
             }
             search::SolveStatus::FeasibleStopped { .. }
             | search::SolveStatus::UnsettledStopped { .. } => match policy.unsettled_exact {
@@ -704,5 +696,71 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, search::SearchError::Verify { .. }));
         }
+    }
+
+    #[test]
+    fn lex_coordinator_advance_level_preserves_outcome_hold_state_on_optimal() {
+        let l0 = problem::objective::LevelId::new(0);
+        let l1 = problem::objective::LevelId::new(1);
+        let l2 = problem::objective::LevelId::new(2);
+        let pol = policy::LexHoldPolicy::default();
+        let mut coord = super::LexLevelCoordinator::new(l0);
+
+        let loosened = search::LevelOutcome {
+            level: l0,
+            status: search::SolveStatus::Optimal,
+            best_dual_bound: Some(number::Rational::from(10_i64)),
+            best_incumbent: Some(number::Rational::from(10_i64)),
+            hold_state: search::HoldState::Enforced {
+                level: l0,
+                bound: number::Rational::from(12_i64),
+            },
+            nodes_explored: 1,
+            work_spent_sub_ticks: 10,
+            incumbent_trail: search::IncumbentTrail::default(),
+        };
+        coord
+            .advance_level(loosened, &pol)
+            .expect("advance loosened hold");
+        assert_eq!(
+            coord.hold_state(l0),
+            search::HoldState::Enforced {
+                level: l0,
+                bound: number::Rational::from(12_i64),
+            }
+        );
+
+        let dropped = search::LevelOutcome {
+            level: l1,
+            status: search::SolveStatus::Optimal,
+            best_dual_bound: Some(number::Rational::from(5_i64)),
+            best_incumbent: Some(number::Rational::from(5_i64)),
+            hold_state: search::HoldState::DroppedUnsettled { level: l1 },
+            nodes_explored: 1,
+            work_spent_sub_ticks: 10,
+            incumbent_trail: search::IncumbentTrail::default(),
+        };
+        coord
+            .advance_level(dropped, &pol)
+            .expect("advance dropped hold");
+        assert_eq!(
+            coord.hold_state(l1),
+            search::HoldState::DroppedUnsettled { level: l1 }
+        );
+
+        let final_lvl = search::LevelOutcome {
+            level: l2,
+            status: search::SolveStatus::Optimal,
+            best_dual_bound: Some(number::Rational::from(7_i64)),
+            best_incumbent: Some(number::Rational::from(7_i64)),
+            hold_state: search::HoldState::None,
+            nodes_explored: 1,
+            work_spent_sub_ticks: 10,
+            incumbent_trail: search::IncumbentTrail::default(),
+        };
+        coord
+            .advance_level(final_lvl, &pol)
+            .expect("advance final level");
+        assert_eq!(coord.hold_state(l2), search::HoldState::None);
     }
 }

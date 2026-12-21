@@ -408,10 +408,18 @@ impl ViprRecorder {
         &mut self,
         fragments: Vec<stitch::WorkerProofFragment>,
     ) -> Result<(), ViprError> {
-        let new_node_bytes =
-            remap::stitch_epoch_fragments(&mut self.dag, &mut self.tree_nodes, fragments)?;
+        let prev_live_bytes = self.live_bytes;
+        let prev_accounted_dag_len = self.accounted_dag_len;
+        let (new_node_bytes, undo) =
+            remap::stitch_epoch_fragments_undo(&mut self.dag, &mut self.tree_nodes, fragments)?;
         self.live_bytes = self.live_bytes.saturating_add(new_node_bytes);
-        self.account_and_check_cap()
+        if let Err(err) = self.account_and_check_cap() {
+            undo.rollback(&mut self.dag, &mut self.tree_nodes);
+            self.live_bytes = prev_live_bytes;
+            self.accounted_dag_len = prev_accounted_dag_len;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Collapses the search tree iteratively up to root, discharges active gridded cutoff

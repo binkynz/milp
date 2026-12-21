@@ -253,9 +253,9 @@ impl super::HeurSuite {
                     self.scheduler.account(rule)
                 };
                 let max_shift = if is_lns_rule {
-                    self.scheduler.config().max_lns_backoff_shift
+                    self.scheduler.config().adaptation.max_lns_backoff_shift
                 } else {
-                    self.scheduler.config().max_miss_backoff_shift
+                    self.scheduler.config().adaptation.max_miss_backoff_shift
                 };
                 let shift = acc.consecutive_misses.min(max_shift);
                 let wu = clock::DetClock::work_units_to_sub_ticks;

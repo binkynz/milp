@@ -214,7 +214,6 @@ pub(super) fn populate_column_vertices(
     problem: &problem::Problem,
     frozen_cols: &[bool],
     col_obj_profiles: &[u32],
-    roles: &mut Vec<super::VertexRole>,
     sigs: &mut Vec<VertexSignature>,
     clock: &mut clock::DetClock,
 ) {
@@ -228,7 +227,6 @@ pub(super) fn populate_column_vertices(
         } else {
             None
         };
-        roles.push(super::VertexRole::Column(slot));
         sigs.push(VertexSignature::Column {
             lower,
             upper,
@@ -245,7 +243,6 @@ pub(super) fn populate_column_vertices(
 
 pub(super) struct GraphBuildOut<'a> {
     pub(super) v_cursor: &'a mut usize,
-    pub(super) roles: &'a mut Vec<super::VertexRole>,
     pub(super) sigs: &'a mut Vec<VertexSignature>,
     pub(super) edges: &'a mut EdgeListBuilder,
 }
@@ -275,7 +272,6 @@ pub(super) fn populate_linear_vertices(
         } else {
             None
         };
-        out.roles.push(super::VertexRole::LinearConstraint(c_slot));
         out.sigs.push(VertexSignature::LinearConstraint {
             lower,
             upper,
@@ -321,8 +317,6 @@ pub(super) fn populate_indicator_vertices(
         } else {
             None
         };
-        out.roles
-            .push(super::VertexRole::IndicatorConstraint(c_slot));
         out.sigs.push(VertexSignature::IndicatorConstraint {
             active_on: encode_active_on(ind.active_on()),
             mode: encode_indicator_mode(ind.mode()),
@@ -385,8 +379,6 @@ pub(super) fn populate_cardinality_vertices(
         } else {
             None
         };
-        out.roles
-            .push(super::VertexRole::CardinalityConstraint(c_slot));
         out.sigs.push(VertexSignature::CardinalityConstraint {
             sense: encode_card_sense(card.sense()),
             rhs: card.rhs(),
@@ -413,7 +405,7 @@ pub(super) fn populate_tie_vertices(
     problem: &problem::Problem,
     tie_action: super::TieAction,
     tie_coords: &[u32],
-    roles: &mut Vec<super::VertexRole>,
+    v_cursor: &mut usize,
     sigs: &mut Vec<VertexSignature>,
     edges: &mut EdgeListBuilder,
     clock: &mut clock::DetClock,
@@ -424,9 +416,9 @@ pub(super) fn populate_tie_vertices(
 
     let mut coord_to_vertex: BTreeMap<u32, usize> = BTreeMap::new();
     for &coord in tie_coords {
-        let v_idx = roles.len();
+        let v_idx = *v_cursor;
+        *v_cursor = v_cursor.saturating_add(1);
         coord_to_vertex.insert(coord, v_idx);
-        roles.push(super::VertexRole::TieCoordinate(coord));
         sigs.push(VertexSignature::TieCoordinate(coord));
     }
 

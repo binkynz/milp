@@ -278,6 +278,11 @@ impl ViprEpochSnapshot {
             );
         }
 
+        let initial_scope = match node_id {
+            Some(nid) => dag::StepScope::Node(nid),
+            None => dag::StepScope::Cutoff,
+        };
+
         FragmentBuilder {
             worker,
             basis: Arc::clone(&self.basis),
@@ -285,7 +290,7 @@ impl ViprEpochSnapshot {
             active_cutoff: self.active_cutoff.clone(),
             nodes: Vec::new(),
             tree_nodes,
-            current_scope: dag::StepScope::Global,
+            current_scope: initial_scope,
         }
     }
 }

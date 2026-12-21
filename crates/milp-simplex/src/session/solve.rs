@@ -81,7 +81,13 @@ impl super::Session {
             return Ok(false);
         }
 
-        cert.verify_with_clock(clock, cert.binding(), self.model(), &self.state)
+        cert.verify_with_clock(
+            clock,
+            cert.binding(),
+            self.model(),
+            self.scaling(),
+            &self.state,
+        )
     }
 
     /// Confirms `farkas`'s state binding and re-verifies its exact Farkas infeasibility proof under

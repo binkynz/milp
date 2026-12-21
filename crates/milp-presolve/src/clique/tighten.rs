@@ -141,7 +141,7 @@ pub(super) fn tighten_with_cliques(
         }
 
         let Some((row_progress, (clique_least, open_least, clique_most, open_most))) =
-            tighten_row_by_groups(ws, &row, &groups)?
+            tighten_row_by_groups(ws, r_idx, &row, &groups)?
         else {
             continue;
         };
@@ -299,7 +299,7 @@ pub(super) fn tighten_with_gub_links(
         else {
             continue;
         };
-        if let Some((row_progress, _)) = tighten_row_by_groups(ws, &row, &[group])? {
+        if let Some((row_progress, _)) = tighten_row_by_groups(ws, r_idx, &row, &[group])? {
             progress |= row_progress;
         }
     }
@@ -314,6 +314,7 @@ pub(super) type CliqueRowSpan = (i128, usize, i128, usize);
 /// and integer bounds; `None` when the span overflows.
 pub(super) fn tighten_row_by_groups(
     ws: &mut working::Working,
+    r_idx: usize,
     row: &working::WorkingRow,
     groups: &[CliqueRowGroup],
 ) -> Result<Option<(bool, CliqueRowSpan)>, record::Contradiction> {
@@ -338,9 +339,9 @@ pub(super) fn tighten_row_by_groups(
         && clique_least > hi
     {
         let c = record::Contradiction::Row {
-            row: row
-                .orig_id
-                .unwrap_or_else(|| problem::constraint::Id::new(0)),
+            row: ws
+                .row_ref(r_idx)
+                .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
             least: clique_least,
             most: if open_most == 0 { clique_most } else { 0 },
         };
@@ -352,9 +353,9 @@ pub(super) fn tighten_row_by_groups(
         && clique_most < lo
     {
         let c = record::Contradiction::Row {
-            row: row
-                .orig_id
-                .unwrap_or_else(|| problem::constraint::Id::new(0)),
+            row: ws
+                .row_ref(r_idx)
+                .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
             least: if open_least == 0 { clique_least } else { 0 },
             most: clique_most,
         };

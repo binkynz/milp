@@ -117,11 +117,7 @@ fn process_dirty_rows(
             let lo_bad = row_ref.lower.is_some_and(|lo| lo > 0);
             let hi_bad = row_ref.upper.is_some_and(|hi| hi < 0);
             if lo_bad || hi_bad {
-                let c = record::Contradiction::Row {
-                    row: orig_id.unwrap_or_else(|| problem::constraint::Id::new(0)),
-                    least: 0,
-                    most: 0,
-                };
+                let c = trivial::contradiction_for_row(ws, r_idx, 0, 0);
                 ws.record_contradiction(c.clone());
                 return Err(c);
             }
@@ -206,11 +202,7 @@ fn process_dirty_rows(
         let orig_id = row_ref.orig_id;
 
         if span.is_infeasible(lo_side, hi_side) {
-            let c = record::Contradiction::Row {
-                row: orig_id.unwrap_or_else(|| problem::constraint::Id::new(0)),
-                least: span.least,
-                most: span.most,
-            };
+            let c = trivial::contradiction_for_row(ws, r_idx, span.least, span.most);
             ws.record_contradiction(c.clone());
             return Err(c);
         }
@@ -310,11 +302,7 @@ fn simplify_singleton_row(
     if coeff == 0 {
         let bad = lower.is_some_and(|lo| lo > 0) || upper.is_some_and(|hi| hi < 0);
         if bad {
-            let c = record::Contradiction::Row {
-                row: witness.unwrap_or_else(|| problem::constraint::Id::new(0)),
-                least: 0,
-                most: 0,
-            };
+            let c = trivial::contradiction_for_row(ws, r_idx, 0, 0);
             ws.record_contradiction(c.clone());
             return Err(c);
         }
@@ -394,11 +382,7 @@ fn simplify_singleton_row(
 
     if let Some(span) = math::Span::over(&[(slot, coeff)], &ws.cols.boxes, &ws.cols.opens) {
         if span.is_infeasible(lower, upper) {
-            let c = record::Contradiction::Row {
-                row: witness.unwrap_or_else(|| problem::constraint::Id::new(0)),
-                least: span.least,
-                most: span.most,
-            };
+            let c = trivial::contradiction_for_row(ws, r_idx, span.least, span.most);
             ws.record_contradiction(c.clone());
             return Err(c);
         }

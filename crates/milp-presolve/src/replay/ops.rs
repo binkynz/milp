@@ -53,8 +53,10 @@ pub fn extract_dependency(
                 relevant_cons.insert(r.slot());
             }
         }
-        record::Contradiction::Row { row, .. }
-        | record::Contradiction::DisjunctiveCover { row, .. } => {
+        record::Contradiction::Row { row, .. } => {
+            insert_row_ref(row, &mut relevant_cons, &mut relevant_syn_rows);
+        }
+        record::Contradiction::DisjunctiveCover { row, .. } => {
             relevant_cons.insert(row.slot());
         }
         record::Contradiction::Cardinality { constraint, .. } => {
@@ -276,8 +278,6 @@ pub(super) fn replay_row_merged_step(
         Ok(false) => Err(replay::ReplayError::InvalidRecord { index: idx }),
         Err(err_c) => {
             if let Some(c) = contradiction {
-                let both_synthetic = matches!(into, record::RowRef::Synthetic(_))
-                    && matches!(absorbed, record::RowRef::Synthetic(_));
                 let matched = match (c, &err_c) {
                     (
                         record::Contradiction::Row { row, least, most },
@@ -287,25 +287,16 @@ pub(super) fn replay_row_merged_step(
                             ..
                         },
                     ) => {
-                        let ref_match = record::RowRef::Original(*row) == into
-                            || record::RowRef::Original(*row) == absorbed;
-                        let syn_match = both_synthetic
-                            && *row == problem::constraint::Id::new(0)
+                        (*row == into || *row == absorbed)
                             && *least == *err_least
-                            && *most == *err_most;
-                        ref_match || syn_match
+                            && *most == *err_most
                     }
                     _ => false,
                 };
                 if matched {
-                    let mut dep = extract_dependency(records, idx.saturating_add(1), c);
-                    if both_synthetic && !dep.contains(&idx) {
-                        dep.push(idx);
-                        dep.sort_unstable();
-                    }
                     return Ok(Some(replay::ReplayReport {
                         records_checked: idx.saturating_add(1),
-                        minimal_dependency: dep,
+                        minimal_dependency: extract_dependency(records, idx.saturating_add(1), c),
                         contradiction_confirmed: true,
                     }));
                 }
@@ -752,7 +743,7 @@ mod tests {
             &records,
             6,
             &record::Contradiction::Row {
-                row: r1,
+                row: record::RowRef::Original(r1),
                 least: 5,
                 most: 3,
             },
@@ -765,7 +756,7 @@ mod tests {
             &records,
             99,
             &record::Contradiction::Row {
-                row: r1,
+                row: record::RowRef::Original(r1),
                 least: 5,
                 most: 3,
             },
@@ -982,7 +973,7 @@ mod tests {
                 .is_none()
             );
             let wrong_c = record::Contradiction::Row {
-                row: r2,
+                row: record::RowRef::Original(r2),
                 least: 5,
                 most: 3,
             };
@@ -998,7 +989,7 @@ mod tests {
                 Err(super::super::ReplayError::UnconfirmedContradiction(_))
             ));
             let ok_c = record::Contradiction::Row {
-                row: r0,
+                row: record::RowRef::Original(r0),
                 least: 5,
                 most: 3,
             };
@@ -1214,7 +1205,7 @@ mod tests {
             absorbed: record::RowRef::Synthetic(1),
         }];
         let witness = record::Contradiction::Row {
-            row: problem::constraint::Id::new(0),
+            row: record::RowRef::Synthetic(0),
             least: 1,
             most: 0,
         };
@@ -1255,7 +1246,7 @@ mod tests {
             shadow_of_indicator: None,
         });
         let bad_witness = record::Contradiction::Row {
-            row: problem::constraint::Id::new(0),
+            row: record::RowRef::Synthetic(0),
             least: 9,
             most: 0,
         };
@@ -1267,6 +1258,45 @@ mod tests {
                 &recs,
                 0,
                 Some(&bad_witness),
+            ),
+            Err(super::replay::ReplayError::UnconfirmedContradiction(_))
+        ));
+
+        // Original(Id::new(0)) must NOT masquerade as a synthetic-only row contradiction.
+        let mut ws3 = working::Working::from_problem(&prob, None, &mut clk).expect("ws3");
+        let t0 = ws3.push_linear_row(working::WorkingRow {
+            terms: vec![(0, 1), (1, -1)],
+            lower: Some(1),
+            upper: Some(1),
+            live: true,
+            guard: working::Guard::Open,
+            origin: tag(1),
+            orig_id: None,
+            shadow_of_indicator: None,
+        });
+        let t1 = ws3.push_linear_row(working::WorkingRow {
+            terms: vec![(0, 1), (1, -1)],
+            lower: Some(0),
+            upper: Some(0),
+            live: true,
+            guard: working::Guard::Open,
+            origin: tag(2),
+            orig_id: None,
+            shadow_of_indicator: None,
+        });
+        let orig_masquerade = record::Contradiction::Row {
+            row: record::RowRef::Original(problem::constraint::Id::new(0)),
+            least: 1,
+            most: 0,
+        };
+        assert!(matches!(
+            super::replay_row_merged_step(
+                &mut ws3,
+                (t0, t1),
+                (record::RowRef::Synthetic(0), record::RowRef::Synthetic(1),),
+                &recs,
+                0,
+                Some(&orig_masquerade),
             ),
             Err(super::replay::ReplayError::UnconfirmedContradiction(_))
         ));

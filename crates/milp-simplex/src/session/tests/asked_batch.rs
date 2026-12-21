@@ -883,7 +883,10 @@ fn snapshot_and_restore_preserve_crossover_arms_and_statistics() {
     // Non-adaptive settings (`Devex::Off`, `Devex::Always`, `Chuzr::Ranked`,
     // `Hypersparsity::Off`) and barred accounts ignore mismatched crossover overwrites.
     let non_adaptive = policy::SimplexPolicy {
-        hypersparsity: policy::Hypersparsity::Off,
+        dispatch: policy::DispatchPolicy {
+            hypersparsity: policy::Hypersparsity::Off,
+            ..policy::DispatchPolicy::default()
+        },
         pricing: policy::PricingPolicy {
             devex: policy::Devex::Off,
             chuzr: policy::Chuzr::Ranked,

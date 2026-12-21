@@ -1,6 +1,6 @@
 //! Unreferenced column elimination and row contradiction witness helpers.
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, space};
 
 use super::super::{record, working};
 
@@ -142,16 +142,9 @@ pub(super) fn contradiction_for_row(
     least: i128,
     most: i128,
 ) -> record::Contradiction {
-    let id = ws
-        .form
-        .rows
-        .get(r_idx)
-        .and_then(|r| r.orig_id)
-        .unwrap_or_else(|| problem::constraint::Id::new(0));
+    let row = ws
+        .row_ref(r_idx)
+        .unwrap_or(record::RowRef::Synthetic(u32::MAX));
 
-    record::Contradiction::Row {
-        row: id,
-        least,
-        most,
-    }
+    record::Contradiction::Row { row, least, most }
 }

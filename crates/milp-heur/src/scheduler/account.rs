@@ -22,20 +22,7 @@ use milp_model::policy;
 
 use crate::{self as heur, submip};
 
-const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.06;
-const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.16;
-const DEFAULT_LNS_LP_SHARE_MIN: f64 = 0.08;
-const DEFAULT_LNS_LP_SHARE_MAX: f64 = 0.18;
-const DEFAULT_STD_INIT_WU: u64 = 16_384;
-const DEFAULT_LNS_INIT_WU: u64 = 262_144;
-const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.025;
-const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 2_048;
-const DEFAULT_LIVE_DIVE_MAX_WU: u64 = 32_768;
-const DEFAULT_ROI_EMA_ALPHA: f64 = 0.30;
-const DEFAULT_GAP_DECAY_RATE: f64 = 1.50;
 const DEFAULT_ROI_PRIOR: f64 = 0.20;
-const DEFAULT_MAX_MISS_BACKOFF_SHIFT: u32 = 5;
-const DEFAULT_MAX_LNS_BACKOFF_SHIFT: u32 = 3;
 
 /// Whether a heuristic invocation discovered or improved a verified incumbent.
 #[non_exhaustive]
@@ -118,76 +105,6 @@ impl RuleEligibility {
             Self::Constructive | Self::Discovery => true,
             Self::Improvement => incumbent.is_present(),
             Self::PostSearchOnly => false,
-        }
-    }
-}
-
-/// Deterministic `DetClock`-normalized parameters governing [`super::HeurScheduler`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SchedulerConfig {
-    /// Minimum LP work share accrued to Standard heuristics at near-closed gaps.
-    pub std_lp_share_min: f64,
-    /// Maximum LP work share accrued to Standard heuristics at open gaps.
-    pub std_lp_share_max: f64,
-    /// Minimum LP work share accrued to LNS sub-MIP heuristics at tight gaps.
-    pub lns_lp_share_min: f64,
-    /// Maximum LP work share accrued to LNS sub-MIP heuristics at open gaps.
-    pub lns_lp_share_max: f64,
-    /// Initial setup credit allowance for Standard rules in sub-ticks.
-    pub std_initial_credit_sub_ticks: u64,
-    /// Initial setup credit allowance for LNS rules in sub-ticks.
-    pub lns_initial_credit_sub_ticks: u64,
-    /// Fraction of node LP work accrued to live-node warm-basis diving.
-    pub live_dive_lp_share: f64,
-    /// Minimum `DetClock` budget for one live-node warm-basis dive.
-    pub live_dive_min_sub_ticks: u64,
-    /// Maximum `DetClock` budget for one live-node warm-basis dive.
-    pub live_dive_max_sub_ticks: u64,
-    /// Smoothing factor `alpha` in `(0, 1]` for empirical ROI EMA updates.
-    pub roi_ema_alpha: f64,
-    /// Exponential decay rate throttling discovery rules as relative gap closes.
-    pub gap_decay_rate: f64,
-    /// Maximum shift exponent for consecutive miss backoff on Standard rules.
-    pub max_miss_backoff_shift: u32,
-    /// Maximum shift exponent for consecutive miss backoff on LNS rules.
-    pub max_lns_backoff_shift: u32,
-}
-
-impl SchedulerConfig {
-    /// Constructs a [`SchedulerConfig`] consistent with `heur_policy`.
-    #[must_use]
-    pub fn from_heur_policy(heur_policy: &policy::HeurPolicy) -> Self {
-        let mut cfg = Self::default();
-        if heur_policy.enabled.is_off() {
-            cfg.std_initial_credit_sub_ticks = 0;
-            cfg.lns_initial_credit_sub_ticks = 0;
-            cfg.std_lp_share_min = 0.0;
-            cfg.std_lp_share_max = 0.0;
-            cfg.lns_lp_share_min = 0.0;
-            cfg.lns_lp_share_max = 0.0;
-            cfg.live_dive_lp_share = 0.0;
-        }
-        cfg
-    }
-}
-
-impl Default for SchedulerConfig {
-    fn default() -> Self {
-        let wu = clock::DetClock::work_units_to_sub_ticks;
-        Self {
-            std_lp_share_min: DEFAULT_STD_LP_SHARE_MIN,
-            std_lp_share_max: DEFAULT_STD_LP_SHARE_MAX,
-            lns_lp_share_min: DEFAULT_LNS_LP_SHARE_MIN,
-            lns_lp_share_max: DEFAULT_LNS_LP_SHARE_MAX,
-            std_initial_credit_sub_ticks: wu(DEFAULT_STD_INIT_WU),
-            lns_initial_credit_sub_ticks: wu(DEFAULT_LNS_INIT_WU),
-            live_dive_lp_share: DEFAULT_LIVE_DIVE_LP_SHARE,
-            live_dive_min_sub_ticks: wu(DEFAULT_LIVE_DIVE_MIN_WU),
-            live_dive_max_sub_ticks: wu(DEFAULT_LIVE_DIVE_MAX_WU),
-            roi_ema_alpha: DEFAULT_ROI_EMA_ALPHA,
-            gap_decay_rate: DEFAULT_GAP_DECAY_RATE,
-            max_miss_backoff_shift: DEFAULT_MAX_MISS_BACKOFF_SHIFT,
-            max_lns_backoff_shift: DEFAULT_MAX_LNS_BACKOFF_SHIFT,
         }
     }
 }

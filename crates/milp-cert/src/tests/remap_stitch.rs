@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::clock;
 use milp_core::space::node as space_node;
+use milp_core::{clock, domain};
+use milp_model::kernel::{cut, cut_proof};
 
 use crate::basis::ProofSink as _;
 use crate::{self as cert, basis, dag, emit, leaf, remap, stitch};
@@ -115,9 +116,9 @@ fn remap_rejects_forward_local_ref_and_out_of_range_global_ref() {
                 stitch::FragStep {
                     kind: stitch::FragStepKind::Assumption {
                         constraint: spec.clone(),
-                        scope: dag::StepScope::Global,
+                        scope: dag::StepScope::Cutoff,
                     },
-                    scope: dag::StepScope::Global,
+                    scope: dag::StepScope::Cutoff,
                 },
             ],
             tree_nodes: BTreeMap::new(),
@@ -391,7 +392,7 @@ fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
         tree_nodes: BTreeMap::new(),
     };
     assert!(matches!(
-        remap::stitch_epoch_fragments(&mut d, &mut tree, vec![frag_cyc]),
+        remap::stitch_epoch_fragments_undo(&mut d, &mut tree, vec![frag_cyc]),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
 
@@ -485,7 +486,7 @@ fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
         tree_nodes: BTreeMap::new(),
     };
     assert!(matches!(
-        remap::stitch_epoch_fragments(&mut d2, &mut tree2, vec![bad_non_comp]),
+        remap::stitch_epoch_fragments_undo(&mut d2, &mut tree2, vec![bad_non_comp]),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
 
@@ -506,7 +507,7 @@ fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
         tree_nodes: BTreeMap::new(),
     };
     assert!(matches!(
-        remap::stitch_epoch_fragments(&mut d2, &mut tree2, vec![bad_leak]),
+        remap::stitch_epoch_fragments_undo(&mut d2, &mut tree2, vec![bad_leak]),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
 
@@ -526,7 +527,7 @@ fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
         }],
         tree_nodes: BTreeMap::new(),
     };
-    remap::stitch_epoch_fragments(&mut d2, &mut tree2, vec![ok_unsplit])
+    remap::stitch_epoch_fragments_undo(&mut d2, &mut tree2, vec![ok_unsplit])
         .expect("global unsplit may discharge complementary cutoff assumptions");
 
     let bad_unsplit = stitch::WorkerProofFragment {
@@ -545,7 +546,7 @@ fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
         tree_nodes: BTreeMap::new(),
     };
     assert!(matches!(
-        remap::stitch_epoch_fragments(&mut d2, &mut tree2, vec![bad_unsplit]),
+        remap::stitch_epoch_fragments_undo(&mut d2, &mut tree2, vec![bad_unsplit]),
         Err(cert::ViprError::ConflictingTreeUpdate(_))
     ));
 
@@ -583,9 +584,9 @@ fn stitch_epoch_fragments_rolls_back_dag_and_tree_atomically_on_error() {
                 stitch::FragStep {
                     kind: stitch::FragStepKind::Assumption {
                         constraint: spec.clone(),
-                        scope: dag::StepScope::Global,
+                        scope: dag::StepScope::Cutoff,
                     },
-                    scope: dag::StepScope::Global,
+                    scope: dag::StepScope::Cutoff,
                 },
                 stitch::FragStep {
                     kind: stitch::FragStepKind::Linear {
@@ -808,4 +809,537 @@ fn stitch_rejects_nested_non_complementary_cutoff_unsplit_under_global_unsplit()
     ));
     assert_eq!(rec.dag().nodes().len(), before_dag_len);
     assert_eq!(rec.live_bytes(), before_live_bytes);
+}
+
+#[test]
+fn remap_rejects_global_and_mismatched_assumption_scopes_and_defaults_safe() {
+    let (prob, x0, x1, c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
+    let root = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
+    rec.record_branch(root, x0, 0, n1, n2).expect("branch root");
+    let committed = rec.dag().committed_len().expect("committed");
+
+    // 1. start_builder defaults to Cutoff (when node_id is None) and Node(nid) (when Some).
+    let snap = rec
+        .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(n1))])
+        .expect("snap");
+    let mut fb_none = snap.start_builder(clock::WorkerId::new(0), None);
+    let a_none = fb_none
+        .push_assumption(basis::ViprConstraintSpec::absurd())
+        .expect("a_none");
+    let _l_none = fb_none
+        .push_linear(
+            basis::ViprConstraintSpec::absurd(),
+            vec![(a_none, super::rat_i(1))],
+        )
+        .expect("l_none");
+    let frag_none = fb_none.finish();
+    assert_eq!(frag_none.nodes().len(), 2);
+    assert!(matches!(
+        frag_none.nodes().first().map(|s| s.scope),
+        Some(dag::StepScope::Cutoff)
+    ));
+    rec.stitch_fragments(vec![frag_none])
+        .expect("default Cutoff assumption stitches cleanly");
+    let asm_id = basis::ProofStepId::new(committed);
+    assert_eq!(rec.dag().step_scope(asm_id), Some(dag::StepScope::Cutoff));
+
+    let mut fb_node = snap.start_builder(clock::WorkerId::new(0), Some(n1));
+    fb_node
+        .push_assumption(basis::ViprConstraintSpec::absurd())
+        .expect("a_node");
+    let frag_node = fb_node.finish();
+    assert!(matches!(
+        frag_node.nodes().first().map(|s| s.scope),
+        Some(dag::StepScope::Node(id)) if id == n1
+    ));
+
+    // 2. Global-scoped FragStepKind::Assumption is rejected and rolled back.
+    let committed_after = rec.dag().committed_len().expect("committed_after");
+    let len_after_none = rec.dag().nodes().len();
+    let bytes_after_none = rec.live_bytes();
+    for (outer, inner) in [
+        (dag::StepScope::Global, dag::StepScope::Global),
+        (dag::StepScope::Cutoff, dag::StepScope::Global),
+        (dag::StepScope::Cutoff, dag::StepScope::Node(n1)),
+        (dag::StepScope::Node(n1), dag::StepScope::Node(n2)),
+    ] {
+        let bad_frag = stitch::WorkerProofFragment {
+            worker: clock::WorkerId::new(0),
+            committed_len: committed_after,
+            nodes: vec![stitch::FragStep {
+                kind: stitch::FragStepKind::Assumption {
+                    constraint: basis::ViprConstraintSpec::absurd(),
+                    scope: inner,
+                },
+                scope: outer,
+            }],
+            tree_nodes: BTreeMap::new(),
+        };
+        assert!(
+            matches!(
+                rec.stitch_fragments(vec![bad_frag]),
+                Err(cert::ViprError::ConflictingTreeUpdate(_))
+            ),
+            "expected rejection for outer={outer:?} inner={inner:?}"
+        );
+        assert_eq!(rec.dag().nodes().len(), len_after_none);
+        assert_eq!(rec.live_bytes(), bytes_after_none);
+    }
+
+    // 3. ProofDag::record_cut with StepScope::Global tags split assumptions and intermediate
+    //    arm derivations that consume them as Cutoff, while discharging the final cut step back
+    //    to Global; a subsequent Global Linear fragment step cannot reference an arm derivation.
+    let rp = cut_proof::RowPremise::problem(c0, domain::Side::Lower, 1, 1);
+    let x0_lo = cut_proof::ColumnPremise::new(x0, domain::Side::Lower, 0);
+    let x1_lo = cut_proof::ColumnPremise::new(x1, domain::Side::Lower, 0);
+    let arm0 = cut_proof::SplitArm::new(
+        1,
+        vec![
+            (cut_proof::SplitPremise::Row(rp), 1),
+            (cut_proof::SplitPremise::Assumed, 1),
+            (cut_proof::SplitPremise::Column(x0_lo), 1),
+        ],
+    );
+    let arm1 = cut_proof::SplitArm::new(
+        1,
+        vec![
+            (cut_proof::SplitPremise::Assumed, 1),
+            (cut_proof::SplitPremise::Column(x1_lo), 1),
+        ],
+    );
+    let split_cut = cut::Cut::new(
+        cut::SeparatorSlot::Mir,
+        vec![(x0, -1), (x1, -1)],
+        -1,
+        cut_proof::CutProof::split(
+            prob.validity(),
+            cut_proof::SplitProof::new(vec![(x0, 1)], 0, [arm0, arm1]),
+        ),
+    )
+    .expect("split cut");
+    let active = basis::NodeActiveBounds::from_dag(rec.dag());
+    let pre_cut_len = rec.dag().nodes().len();
+    let cut_step = rec
+        .dag_mut()
+        .record_cut(&split_cut, &active, dag::StepScope::Global)
+        .expect("record split cut");
+    assert_eq!(rec.dag().step_scope(cut_step), Some(dag::StepScope::Global));
+    let mut saw_assumption = false;
+    let mut arm_linear_steps = Vec::new();
+    for idx in pre_cut_len..rec.dag().nodes().len() {
+        let id = basis::ProofStepId::new(u32::try_from(idx).expect("idx"));
+        match rec.dag().get(id).map(|n| &n.kind) {
+            Some(basis::ProofNodeKind::Assumption { .. }) => {
+                saw_assumption = true;
+                assert_eq!(rec.dag().step_scope(id), Some(dag::StepScope::Cutoff));
+            }
+            Some(basis::ProofNodeKind::Linear { .. }) => {
+                assert_eq!(rec.dag().step_scope(id), Some(dag::StepScope::Cutoff));
+                arm_linear_steps.push(id);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_assumption, "split cut must emit assumption steps");
+    assert_eq!(
+        arm_linear_steps.len(),
+        2,
+        "both split arms must emit Cutoff-scoped intermediate Linear steps"
+    );
+
+    let arm0_derived = arm_linear_steps.first().copied().expect("arm0_derived");
+    let committed_after_cut = rec.dag().committed_len().expect("committed after cut");
+    let pre_leak_len = rec.dag().nodes().len();
+    let pre_leak_bytes = rec.live_bytes();
+    let leak_frag = stitch::WorkerProofFragment {
+        worker: clock::WorkerId::new(0),
+        committed_len: committed_after_cut,
+        nodes: vec![stitch::FragStep {
+            kind: stitch::FragStepKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(stitch::FragStepRef::Global(arm0_derived), super::rat_i(1))],
+            },
+            scope: dag::StepScope::Global,
+        }],
+        tree_nodes: BTreeMap::new(),
+    };
+    assert!(matches!(
+        rec.stitch_fragments(vec![leak_frag]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(rec.dag().nodes().len(), pre_leak_len);
+    assert_eq!(rec.live_bytes(), pre_leak_bytes);
+
+    // 4. DagScopedSink rejects Global Linear/Rounded referencing Node(_) and Global Unsplit over
+    //    undischarged Cutoff assumptions.
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let asm_a = d
+        .push_with_scope(
+            basis::ProofNodeKind::Assumption {
+                constraint: basis::ViprConstraintSpec::new(
+                    basis::ViprSense::AtMost,
+                    super::rat_i(0),
+                    Some(vec![(x0.slot(), super::rat_i(1))]),
+                ),
+            },
+            dag::StepScope::Cutoff,
+        )
+        .expect("asm_a");
+    let asm_b = d
+        .push_with_scope(
+            basis::ProofNodeKind::Assumption {
+                constraint: basis::ViprConstraintSpec::new(
+                    basis::ViprSense::AtLeast,
+                    super::rat_i(1),
+                    Some(vec![(x0.slot(), super::rat_i(1))]),
+                ),
+            },
+            dag::StepScope::Cutoff,
+        )
+        .expect("asm_b");
+    let asm_extra = d
+        .push_with_scope(
+            basis::ProofNodeKind::Assumption {
+                constraint: basis::ViprConstraintSpec::new(
+                    basis::ViprSense::AtMost,
+                    super::rat_i(0),
+                    Some(vec![(x1.slot(), super::rat_i(1))]),
+                ),
+            },
+            dag::StepScope::Cutoff,
+        )
+        .expect("asm_extra");
+    let undischarged_arm = d
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(asm_a, super::rat_i(1)), (asm_extra, super::rat_i(1))],
+            },
+            dag::StepScope::Cutoff,
+        )
+        .expect("undischarged_arm");
+    let node_local = d
+        .push_with_scope(
+            basis::ProofNodeKind::Assumption {
+                constraint: basis::ViprConstraintSpec::absurd(),
+            },
+            dag::StepScope::Node(n1),
+        )
+        .expect("node_local");
+    let mut g_sink = d.scoped_sink(dag::StepScope::Global);
+    assert!(matches!(
+        g_sink.push_linear(
+            basis::ViprConstraintSpec::absurd(),
+            vec![(node_local, super::rat_i(1))],
+        ),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert!(matches!(
+        g_sink.push_rounded(
+            basis::ViprConstraintSpec::absurd(),
+            vec![(node_local, super::rat_i(1))],
+        ),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert!(matches!(
+        g_sink.push_unsplit(
+            basis::ViprConstraintSpec::absurd(),
+            undischarged_arm,
+            asm_a,
+            asm_b,
+            asm_b,
+        ),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    let promoted_round = g_sink
+        .push_rounded(
+            basis::ViprConstraintSpec::absurd(),
+            vec![(asm_a, super::rat_i(1))],
+        )
+        .expect("cutoff rounded step promoted");
+    assert_eq!(d.step_scope(promoted_round), Some(dag::StepScope::Cutoff));
+}
+
+#[test]
+fn remap_rejects_orphan_child_on_open_parent_and_root_reparent() {
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
+    let root = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let n_fake = space_node::NodeId::new(1, 9);
+    let n_missing = space_node::NodeId::new(9, 9);
+    let spec =
+        basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, super::rat_i(1), Some(Vec::new()));
+    let empty_bounds = stitch::FragmentActiveBounds {
+        lower: vec![None; prob.columns().len()],
+        upper: vec![None; prob.columns().len()],
+    };
+
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
+    rec.record_branch(root, x0, 0, n1, n2).expect("branch root");
+    let before_dag_len = rec.dag().nodes().len();
+    let before_live_bytes = rec.live_bytes();
+    let committed = rec.dag().committed_len().expect("committed");
+    let n1_step = rec
+        .node_bounds(n1)
+        .and_then(|b| b.upper.get(x0.slot()))
+        .and_then(|o| o.as_ref())
+        .map(|ab| ab.step)
+        .expect("n1 bound step");
+
+    // 1. Orphan new node attaching to open unbranched parent n1 cannot inherit n1's scope.
+    let orphan_frag = stitch::WorkerProofFragment {
+        worker: clock::WorkerId::new(0),
+        committed_len: committed,
+        nodes: vec![stitch::FragStep {
+            kind: stitch::FragStepKind::Linear {
+                constraint: spec.clone(),
+                terms: vec![(stitch::FragStepRef::Global(n1_step), super::rat_i(1))],
+            },
+            scope: dag::StepScope::Node(n_fake),
+        }],
+        tree_nodes: BTreeMap::from([(
+            n_fake,
+            stitch::FragBranchRecord {
+                parent: Some(n1),
+                asm_step: None,
+                children: None,
+                leaf_claim: None,
+                active_bounds: empty_bounds.clone(),
+            },
+        )]),
+    };
+    assert!(matches!(
+        rec.stitch_fragments(vec![orphan_frag]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(rec.dag().nodes().len(), before_dag_len);
+    assert_eq!(rec.live_bytes(), before_live_bytes);
+    assert!(rec.node_bounds(n_fake).is_none());
+
+    // 2. Fragment cannot override root's None parent to inherit n1's scope.
+    let root_reparent_frag = stitch::WorkerProofFragment {
+        worker: clock::WorkerId::new(0),
+        committed_len: committed,
+        nodes: vec![stitch::FragStep {
+            kind: stitch::FragStepKind::Linear {
+                constraint: spec,
+                terms: vec![(stitch::FragStepRef::Global(n1_step), super::rat_i(1))],
+            },
+            scope: dag::StepScope::Node(root),
+        }],
+        tree_nodes: BTreeMap::from([(
+            root,
+            stitch::FragBranchRecord {
+                parent: Some(n1),
+                asm_step: None,
+                children: None,
+                leaf_claim: None,
+                active_bounds: empty_bounds.clone(),
+            },
+        )]),
+    };
+    assert!(matches!(
+        rec.stitch_fragments(vec![root_reparent_frag]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(rec.dag().nodes().len(), before_dag_len);
+    assert_eq!(rec.live_bytes(), before_live_bytes);
+
+    // 3. New node referencing a nonexistent parent is rejected.
+    let missing_parent_frag = stitch::WorkerProofFragment {
+        worker: clock::WorkerId::new(0),
+        committed_len: committed,
+        nodes: Vec::new(),
+        tree_nodes: BTreeMap::from([(
+            n_fake,
+            stitch::FragBranchRecord {
+                parent: Some(n_missing),
+                asm_step: None,
+                children: None,
+                leaf_claim: None,
+                active_bounds: empty_bounds,
+            },
+        )]),
+    };
+    assert!(matches!(
+        rec.stitch_fragments(vec![missing_parent_frag]),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(rec.dag().nodes().len(), before_dag_len);
+    assert!(rec.node_bounds(n_fake).is_none());
+
+    // 4. Positive: branching an existing node whose new child NodeId sorts before parent succeeds.
+    let high_parent = space_node::NodeId::new(2, 5);
+    let high_sib = space_node::NodeId::new(2, 6);
+    let low_child_a = space_node::NodeId::new(1, 1);
+    let low_child_b = space_node::NodeId::new(1, 2);
+    rec.record_branch(n1, x1, 0, high_parent, high_sib)
+        .expect("branch n1");
+    let snap = rec
+        .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(high_parent))])
+        .expect("snap");
+    let mut fb = snap.start_builder(clock::WorkerId::new(0), Some(high_parent));
+    fb.open_branch(high_parent, x0.slot(), 0, low_child_a, low_child_b)
+        .expect("open branch with smaller child ids");
+    rec.stitch_fragments(vec![fb.finish()])
+        .expect("child ids sorting before parent must merge cleanly");
+    assert!(rec.node_bounds(low_child_a).is_some());
+    assert!(rec.node_bounds(low_child_b).is_some());
+}
+
+#[test]
+fn remap_rejects_cyclic_new_fragment_parent_chain() {
+    let (prob, _x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
+    let a = space_node::NodeId::new(2, 1);
+    let b = space_node::NodeId::new(2, 2);
+    let c = space_node::NodeId::new(2, 3);
+    let d = space_node::NodeId::new(2, 4);
+    let empty_bounds = stitch::FragmentActiveBounds {
+        lower: vec![None; prob.columns().len()],
+        upper: vec![None; prob.columns().len()],
+    };
+    let spec =
+        basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, super::rat_i(1), Some(Vec::new()));
+
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
+    let before_dag_len = rec.dag().nodes().len();
+    let before_live_bytes = rec.live_bytes();
+    let before_open = rec.open_leaf_ids();
+    let committed = rec.dag().committed_len().expect("committed");
+
+    let cyclic_frag = stitch::WorkerProofFragment {
+        worker: clock::WorkerId::new(0),
+        committed_len: committed,
+        nodes: vec![
+            stitch::FragStep {
+                kind: stitch::FragStepKind::Assumption {
+                    constraint: spec.clone(),
+                    scope: dag::StepScope::Node(a),
+                },
+                scope: dag::StepScope::Node(a),
+            },
+            stitch::FragStep {
+                kind: stitch::FragStepKind::Linear {
+                    constraint: spec,
+                    terms: vec![(
+                        stitch::FragStepRef::Local(stitch::LocalStepId(0)),
+                        super::rat_i(1),
+                    )],
+                },
+                scope: dag::StepScope::Node(b),
+            },
+        ],
+        tree_nodes: BTreeMap::from([
+            (
+                a,
+                stitch::FragBranchRecord {
+                    parent: Some(b),
+                    asm_step: None,
+                    children: Some([(b, domain::Side::Upper), (c, domain::Side::Lower)]),
+                    leaf_claim: None,
+                    active_bounds: empty_bounds.clone(),
+                },
+            ),
+            (
+                b,
+                stitch::FragBranchRecord {
+                    parent: Some(a),
+                    asm_step: None,
+                    children: Some([(a, domain::Side::Upper), (d, domain::Side::Lower)]),
+                    leaf_claim: None,
+                    active_bounds: empty_bounds.clone(),
+                },
+            ),
+            (
+                c,
+                stitch::FragBranchRecord {
+                    parent: Some(a),
+                    asm_step: None,
+                    children: None,
+                    leaf_claim: None,
+                    active_bounds: empty_bounds.clone(),
+                },
+            ),
+            (
+                d,
+                stitch::FragBranchRecord {
+                    parent: Some(b),
+                    asm_step: None,
+                    children: None,
+                    leaf_claim: None,
+                    active_bounds: empty_bounds,
+                },
+            ),
+        ]),
+    };
+
+    assert!(matches!(
+        rec.stitch_fragments(vec![cyclic_frag]),
+        Err(cert::ViprError::ConflictingTreeUpdate(
+            "cyclic parent link in fragment"
+        ))
+    ));
+    assert_eq!(rec.dag().nodes().len(), before_dag_len);
+    assert_eq!(rec.live_bytes(), before_live_bytes);
+    assert_eq!(rec.open_leaf_ids(), before_open);
+    assert!(rec.node_bounds(a).is_none());
+    assert!(rec.node_bounds(b).is_none());
+    assert!(rec.node_bounds(c).is_none());
+    assert!(rec.node_bounds(d).is_none());
+}
+
+#[test]
+fn stitch_fragments_rolls_back_state_when_proof_cap_exceeded() {
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
+    let root = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let n3 = space_node::NodeId::new(1, 3);
+    let n4 = space_node::NodeId::new(1, 4);
+
+    // Measure exact live bytes before and after stitching the epoch fragment.
+    let mut probe = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("probe");
+    probe.record_branch(root, x0, 0, n1, n2).expect("branch");
+    let pre_live = probe.live_bytes();
+    let snap = probe
+        .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(n1))])
+        .expect("snap");
+    let mut fb = snap.start_builder(clock::WorkerId::new(0), Some(n1));
+    fb.open_branch(n1, x1.slot(), 0, n3, n4)
+        .expect("open branch");
+    let frag = fb.finish();
+    probe
+        .stitch_fragments(vec![frag.clone()])
+        .expect("probe stitch");
+    let post_live = probe.live_bytes();
+    assert!(post_live > pre_live);
+
+    // Build recorder whose cap fits the pre-stitch state but rejects the stitched epoch by 1 byte.
+    let cap = post_live - 1;
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, cap).expect("rec");
+    rec.record_branch(root, x0, 0, n1, n2).expect("branch");
+    let before_dag_len = rec.dag().nodes().len();
+    let before_live_bytes = rec.live_bytes();
+    let before_accounted = rec.accounted_dag_len;
+    let before_open = rec.open_leaf_ids();
+
+    assert_eq!(
+        rec.stitch_fragments(vec![frag]),
+        Err(cert::ViprError::ProofCapExceeded { cap })
+    );
+    assert_eq!(rec.dag().nodes().len(), before_dag_len);
+    assert_eq!(rec.live_bytes(), before_live_bytes);
+    assert_eq!(rec.accounted_dag_len, before_accounted);
+    assert_eq!(rec.open_leaf_ids(), before_open);
+    assert!(rec.node_bounds(n3).is_none());
+    assert!(rec.node_bounds(n4).is_none());
 }

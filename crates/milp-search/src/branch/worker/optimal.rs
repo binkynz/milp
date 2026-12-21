@@ -256,12 +256,7 @@ pub(super) fn handle_optimal_node(
                             let strict_own_lb =
                                 strict_sb.map(|sb| spec.ctx.objective.bound_from_safe(sb.value()));
                             node_lb = node_lb.max(strict_own_lb);
-                            if eval::is_bound_dominated(
-                                &spec.ctx.problems.problem,
-                                spec.ctx.objective.position,
-                                node_lb.as_ref(),
-                                spec.incumbent_bound,
-                            ) {
+                            if step::is_node_bound_dominated(spec, node_lb.as_ref()) {
                                 return Ok(step::OptimalDisposition::Finished(Box::new(
                                     super::NodeStepKind::ClosedDominated,
                                 )));
@@ -317,6 +312,7 @@ pub(super) fn handle_optimal_node(
         (false, Some(incumbent)) => {
             let tie_pruning = if spec.ctx.objective.position == objective::Position::Last
                 && spec.ctx.problems.problem.tie().entries().is_empty()
+                && spec.incumbent_rank.is_none()
             {
                 select::TiePruning::Allowed
             } else {

@@ -28,7 +28,7 @@ fn default_mip_policy_validates_and_uses_amortised_smooth_lp() {
     );
     assert_eq!(simplex.bound, simplex_policy::BoundEvaluationPolicy::Direct);
     assert_eq!(simplex.scaling.mode, simplex_policy::Scaling::Equilibrated);
-    assert_eq!(simplex.method, simplex_policy::Method::Auto);
+    assert_eq!(simplex.dispatch.method, simplex_policy::Method::Auto);
 }
 
 #[test]

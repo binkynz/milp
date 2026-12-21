@@ -2273,8 +2273,8 @@ mod tests {
             m.record_phase(metrics::Phase::NodeLp, wu(l_wu));
             let mut s = scheduler::HeurScheduler::new(cfg);
             s.refresh_credits(&m, &r_open, &hp, 0, 0, 1);
-            assert!(s.std_pool_credit_sub_ticks() > cfg.std_initial_credit_sub_ticks);
-            assert!(s.lns_pool_credit_sub_ticks() > cfg.lns_initial_credit_sub_ticks);
+            assert!(s.std_pool_credit_sub_ticks() > cfg.budget.std_initial_credit_sub_ticks);
+            assert!(s.lns_pool_credit_sub_ticks() > cfg.budget.lns_initial_credit_sub_ticks);
         }
 
         // 2. Smooth miss throttling without zeroing out past K calls.
@@ -2351,19 +2351,25 @@ mod tests {
 
         // 4. Non-default SchedulerConfig exercise across ALL 13 fields.
         let cfg_hi = scheduler::SchedulerConfig {
-            std_lp_share_min: 0.15,
-            std_lp_share_max: 0.45,
-            lns_lp_share_min: 0.25,
-            lns_lp_share_max: 0.55,
-            std_initial_credit_sub_ticks: wu(50_000),
-            lns_initial_credit_sub_ticks: wu(400_000),
-            live_dive_lp_share: 0.40,
-            live_dive_min_sub_ticks: wu(4_096),
-            live_dive_max_sub_ticks: wu(12_000),
-            roi_ema_alpha: 0.90,
-            gap_decay_rate: 4.00,
-            max_miss_backoff_shift: 1,
-            max_lns_backoff_shift: 1,
+            budget: scheduler::BudgetShareConfig {
+                std_lp_share_min: 0.15,
+                std_lp_share_max: 0.45,
+                lns_lp_share_min: 0.25,
+                lns_lp_share_max: 0.55,
+                std_initial_credit_sub_ticks: wu(50_000),
+                lns_initial_credit_sub_ticks: wu(400_000),
+            },
+            live_dive: scheduler::LiveDiveBudgetConfig {
+                lp_share: 0.40,
+                min_sub_ticks: wu(4_096),
+                max_sub_ticks: wu(12_000),
+            },
+            adaptation: scheduler::AdaptationConfig {
+                roi_ema_alpha: 0.90,
+                gap_decay_rate: 4.00,
+                max_miss_backoff_shift: 1,
+                max_lns_backoff_shift: 1,
+            },
         };
         let (_, s_def_o) = mk_sched(None, cfg);
         let (_, s_hi_o) = mk_sched(None, cfg_hi);
@@ -2379,17 +2385,19 @@ mod tests {
             .grant_live_dive_credit(wu(200_000), &r_abs, &hp)
             .expect("gd");
         assert!(
-            (cfg_hi.live_dive_min_sub_ticks..=cfg_hi.live_dive_max_sub_ticks)
+            (cfg_hi.live_dive.min_sub_ticks..=cfg_hi.live_dive.max_sub_ticks)
                 .contains(&gd.budget_sub_ticks)
         );
 
         let rule_lns = heur::RuleFamily::Rins;
         let mut s_fast = scheduler::HeurScheduler::new(cfg_hi);
         let mut s_slow = scheduler::HeurScheduler::new(scheduler::SchedulerConfig {
-            roi_ema_alpha: 0.05,
-            gap_decay_rate: 0.25,
-            max_miss_backoff_shift: 6,
-            max_lns_backoff_shift: 5,
+            adaptation: scheduler::AdaptationConfig {
+                roi_ema_alpha: 0.05,
+                gap_decay_rate: 0.25,
+                max_miss_backoff_shift: 6,
+                max_lns_backoff_shift: 5,
+            },
             ..cfg
         });
         s_fast.record_rule_outcome(

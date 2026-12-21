@@ -86,7 +86,7 @@ pub(super) fn rounding_price_sub(
     weights: clock::FamilyWeights,
 ) -> u64 {
     epoch::TreeRuleCosts::for_model(km, weights)
-        .sweep_call_sub_ticks(u64::try_from(heur::rounding::ROUNDING_MODES).unwrap_or(u64::MAX))
+        .sweep_call_sub_ticks(u64::try_from(heur::ROUNDING_MODES).unwrap_or(u64::MAX))
 }
 
 /// Pre-cut rounding share: one priced rounding call; its completion is granted separately.

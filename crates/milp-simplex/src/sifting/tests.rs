@@ -82,7 +82,10 @@ fn build_wide_lp(rows: u32, cols: u32, dual_feasible: bool, seed: u64) -> Arc<mo
 
 fn sifting_policy(strategy: policy::SiftingStrategy) -> policy::SimplexPolicy {
     let mut pol = policy::SimplexPolicy {
-        method: policy::Method::Sifting,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Sifting,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     pol.sifting.strategy = strategy;
@@ -441,7 +444,10 @@ fn primal_and_dual_sub_sifting_match_direct_simplex_on_wide_lps() {
     ] {
         let model = build_wide_lp(rows, cols, dual_feasible, seed);
         let direct_pol = policy::SimplexPolicy {
-            method: policy::Method::Dual,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Dual,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut direct = session::Session::new(Arc::clone(&model), direct_pol);
@@ -596,7 +602,10 @@ fn stall_and_rematerialize_diversion_and_lifecycle_helpers() {
     let mut direct = session::Session::new(
         Arc::clone(&model),
         policy::SimplexPolicy {
-            method: policy::Method::Dual,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Dual,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
     );

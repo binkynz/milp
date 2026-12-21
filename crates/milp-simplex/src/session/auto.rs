@@ -35,7 +35,7 @@ pub(super) fn select_engine(
     ),
     clock: &mut clock::DetClock,
 ) -> Result<session::ActiveEngine, session::InvariantError> {
-    match settings.method {
+    match settings.dispatch.method {
         policy::Method::Dual => Ok(session::ActiveEngine::Dual),
         policy::Method::Primal => Ok(session::ActiveEngine::Primal),
         policy::Method::Sifting => Ok(session::ActiveEngine::Sifting),
@@ -43,7 +43,7 @@ pub(super) fn select_engine(
             if continuation == driver::Continuation::Continuing {
                 return Ok(last_engine);
             }
-            if settings.warm_method == policy::WarmMethod::PreferDualOnWarm
+            if settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm
                 && warmth == BasisWarmth::Warm
             {
                 return Ok(session::ActiveEngine::Dual);

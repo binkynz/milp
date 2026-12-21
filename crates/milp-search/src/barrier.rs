@@ -596,7 +596,7 @@ mod tests {
         let sym_det = symmetry::detect_symmetries(
             &prob,
             mip.symmetry,
-            symmetry::graph::DetectionContext::default(),
+            symmetry::DetectionContext::default(),
             None,
             &mut sym_clk,
         )

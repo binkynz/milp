@@ -832,7 +832,10 @@ fn apply_polish_step_covers_all_ladder_rungs_and_refine_primals() {
         policy::Method::Auto,
     ] {
         let base = policy::SimplexPolicy {
-            method,
+            dispatch: policy::DispatchPolicy {
+                method,
+                ..policy::DispatchPolicy::default()
+            },
             scaling: policy::ScalingPolicy {
                 mode: policy::Scaling::Equilibrated,
                 ..policy::ScalingPolicy::default()
@@ -951,8 +954,11 @@ fn cold_polish_reposition_respects_narrowed_free_bounds_on_column_and_row() {
 
     for method in [policy::Method::Primal, policy::Method::Sifting] {
         let base = policy::SimplexPolicy {
-            method,
-            crash: policy::Crash::Off,
+            dispatch: policy::DispatchPolicy {
+                method,
+                crash: policy::Crash::Off,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut sess = session::Session::new(Arc::clone(&model), base);
@@ -1040,10 +1046,16 @@ fn replace_objective_preserves_primal_weights_and_factored_basis() {
         (policy::Method::Auto, policy::PrimalPricing::SteepestEdge),
     ] {
         let settings = policy::SimplexPolicy {
-            method,
-            warm_method: policy::WarmMethod::Strict,
-            primal_pricing: pricing,
-            crash: policy::Crash::Off,
+            dispatch: policy::DispatchPolicy {
+                method,
+                warm_method: policy::WarmMethod::Strict,
+                crash: policy::Crash::Off,
+                ..policy::DispatchPolicy::default()
+            },
+            pricing: policy::PricingPolicy {
+                primal_pricing: pricing,
+                ..policy::PricingPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut sess = session::Session::new(Arc::clone(&model), settings);
@@ -1143,8 +1155,11 @@ fn replace_objective_after_bound_or_dual_switch_stays_sound() {
     let mut sess = session::Session::new(
         Arc::clone(&model),
         policy::SimplexPolicy {
-            method: policy::Method::Primal,
-            crash: policy::Crash::Off,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Primal,
+                crash: policy::Crash::Off,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
     );
@@ -1199,13 +1214,239 @@ fn set_perturbation_seed_updates_basis_tolerances_on_dual_session() {
     let (b, _) = b.objective(fixture::terms([(x, 1)])).unwrap();
     let model = Arc::new(b.build());
     let mut policy = policy::SimplexPolicy::default();
-    policy.method = policy::Method::Dual;
+    policy.dispatch.method = policy::Method::Dual;
     let initial_seed = policy.perturbation.seed;
     let new_seed = initial_seed.wrapping_add(12345);
     let mut sess = session::Session::new(model, policy);
 
     assert_eq!(sess.basis.tolerances().perturbation.seed, initial_seed);
     sess.set_perturbation_seed(new_seed);
+    assert_eq!(sess.basis.tolerances().perturbation.seed, new_seed);
+    assert_eq!(sess.spec.settings.perturbation.seed, new_seed);
+}
+
+#[test]
+fn apply_polish_step_warm_same_scaling_invalidates_hot_hold() {
+    let mut b = builder::Builder::new();
+    let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+    let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+    b.row(fixture::terms([(x0, 1), (x1, 2)]), row::Range::AtLeast(4))
+        .unwrap();
+    let (b, _) = b.objective(fixture::terms([(x0, 3), (x1, 2)])).unwrap();
+    let model = Arc::new(b.build());
+    let base = policy::SimplexPolicy::default();
+    let mut sess = session::Session::new(model, base);
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+
+    let hold = sess.hold();
+    let mut backup = sess.begin_polish();
+    let rung = policy::Polish::LADDER[0];
+    let polish_policy = rung.apply(base);
+    assert_ne!(rung.start(), policy::PolishStart::Cold);
+    assert_eq!(polish_policy.scaling.mode, base.scaling.mode);
+    assert_ne!(
+        polish_policy.numerical.feasibility,
+        base.numerical.feasibility
+    );
+    sess.apply_polish_step(rung, &mut backup, session::PolishBasisSource::Live)
+        .unwrap();
+
+    assert_eq!(sess.resume(&hold), Err(session::hold::Error::Stale));
+    assert_eq!(sess.policy(), polish_policy);
+    assert_eq!(
+        sess.basis.tolerances().numerical.feasibility,
+        polish_policy.numerical.feasibility
+    );
+}
+
+#[test]
+fn finish_polish_target_matches_live_invalidates_hot_hold() {
+    let mut b = builder::Builder::new();
+    let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+    let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+    b.row(fixture::terms([(x0, 1), (x1, 2)]), row::Range::AtLeast(4))
+        .unwrap();
+    let (b, _) = b.objective(fixture::terms([(x0, 3), (x1, 2)])).unwrap();
+    let model = Arc::new(b.build());
+    let base = policy::SimplexPolicy::default();
+    let mut sess = session::Session::new(model, base);
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+
+    let mut backup = sess.begin_polish();
+    let rung = policy::Polish::LADDER[0];
+    let polish_policy = rung.apply(base);
+    assert_ne!(rung.start(), policy::PolishStart::Cold);
+    assert_eq!(polish_policy.scaling.mode, base.scaling.mode);
+    assert_ne!(
+        polish_policy.numerical.feasibility,
+        base.numerical.feasibility
+    );
+    sess.apply_polish_step(rung, &mut backup, session::PolishBasisSource::Live)
+        .unwrap();
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+    assert_eq!(
+        sess.basis.inverse().status(),
+        crate::basis::inverse::Status::Factored
+    );
+    assert_eq!(
+        sess.basis.tolerances().numerical.feasibility,
+        polish_policy.numerical.feasibility
+    );
+
+    let opt_snap = sess.basis(snapshot::Weights::Keep);
+    let hold = sess.hold();
+    let mut fin_clk = milp_core::clock::DetClock::new(
+        milp_core::clock::WorkerId::MAIN,
+        milp_core::clock::FamilyWeights::default(),
+    );
+    sess.finish_polish(backup, Some(&opt_snap), &mut fin_clk)
+        .unwrap();
+
+    assert_eq!(sess.policy(), base);
+    assert_eq!(
+        sess.basis.tolerances().numerical.feasibility,
+        base.numerical.feasibility
+    );
+    assert_eq!(sess.resume(&hold), Err(session::hold::Error::Stale));
+    assert_eq!(
+        sess.basis.tolerances().numerical.feasibility,
+        base.numerical.feasibility
+    );
+}
+
+#[test]
+fn finish_polish_fallback_none_rejects_polish_hold_and_preserves_base_tolerances() {
+    let mut b = builder::Builder::new();
+    let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+    let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+    b.row(fixture::terms([(x0, 1), (x1, 2)]), row::Range::AtLeast(4))
+        .unwrap();
+    let (b, _) = b.objective(fixture::terms([(x0, 3), (x1, 2)])).unwrap();
+    let model = Arc::new(b.build());
+    let base = policy::SimplexPolicy::default();
+    let mut sess = session::Session::new(model, base);
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+
+    let mut backup = sess.begin_polish();
+    let rung = policy::Polish::LADDER[0];
+    let polish_policy = rung.apply(base);
+    assert_ne!(rung.start(), policy::PolishStart::Cold);
+    assert_eq!(polish_policy.scaling.mode, base.scaling.mode);
+    assert_ne!(
+        polish_policy.numerical.feasibility,
+        base.numerical.feasibility
+    );
+    sess.apply_polish_step(rung, &mut backup, session::PolishBasisSource::Live)
+        .unwrap();
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+
+    let hold = sess.hold();
+    let mut fin_clk = milp_core::clock::DetClock::new(
+        milp_core::clock::WorkerId::MAIN,
+        milp_core::clock::FamilyWeights::default(),
+    );
+    sess.finish_polish(backup, None, &mut fin_clk).unwrap();
+
+    assert_eq!(sess.policy(), base);
+    assert_eq!(
+        sess.basis.tolerances().numerical.feasibility,
+        base.numerical.feasibility
+    );
+    assert_eq!(sess.resume(&hold), Err(session::hold::Error::Stale));
+    assert_eq!(
+        sess.basis.tolerances().numerical.feasibility,
+        base.numerical.feasibility
+    );
+}
+
+#[test]
+fn base_hold_survives_warm_same_scaling_polish_round_trip() {
+    let mut b = builder::Builder::new();
+    let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+    let x1 = b.column(fixture::bounds(0, 10)).unwrap();
+    b.row(fixture::terms([(x0, 1), (x1, 2)]), row::Range::AtLeast(4))
+        .unwrap();
+    let (b, _) = b.objective(fixture::terms([(x0, 3), (x1, 2)])).unwrap();
+    let model = Arc::new(b.build());
+    let base = policy::SimplexPolicy::default();
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+    let rung = policy::Polish::LADDER[0];
+    assert_ne!(rung.start(), policy::PolishStart::Cold);
+    assert_eq!(rung.apply(base).scaling.mode, base.scaling.mode);
+
+    for use_opt_snap in [true, false] {
+        let mut sess = session::Session::new(Arc::clone(&model), base);
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let hold = sess.hold();
+        let mut backup = sess.begin_polish();
+        sess.apply_polish_step(rung, &mut backup, session::PolishBasisSource::Live)
+            .unwrap();
+        assert!(matches!(
+            sess.solve(req).unwrap(),
+            solve::Outcome::Optimal(_)
+        ));
+        let opt_snap = use_opt_snap.then(|| sess.basis(snapshot::Weights::Keep));
+        let mut fin_clk = milp_core::clock::DetClock::new(
+            milp_core::clock::WorkerId::MAIN,
+            milp_core::clock::FamilyWeights::default(),
+        );
+        sess.finish_polish(backup, opt_snap.as_ref(), &mut fin_clk)
+            .unwrap();
+
+        assert_eq!(sess.resume(&hold), Ok(()));
+        assert_eq!(sess.policy(), base);
+        assert_eq!(
+            sess.basis.tolerances().numerical.feasibility,
+            base.numerical.feasibility
+        );
+    }
+}
+
+#[test]
+fn set_perturbation_seed_invalidates_hot_hold() {
+    let mut b = builder::Builder::new();
+    let x = b.column(fixture::bounds(0, 5)).unwrap();
+    let (b, _) = b.objective(fixture::terms([(x, 1)])).unwrap();
+    let model = Arc::new(b.build());
+    let mut policy = policy::SimplexPolicy::default();
+    policy.dispatch.method = policy::Method::Dual;
+    let initial_seed = policy.perturbation.seed;
+    let new_seed = initial_seed.wrapping_add(12345);
+    let mut sess = session::Session::new(model, policy);
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(10_000)));
+    assert!(matches!(
+        sess.solve(req).unwrap(),
+        solve::Outcome::Optimal(_)
+    ));
+
+    let hold = sess.hold();
+    sess.set_perturbation_seed(initial_seed);
+    assert!(sess.resume(&hold).is_ok());
+
+    let hold = sess.hold();
+    sess.set_perturbation_seed(new_seed);
+    assert_eq!(sess.resume(&hold), Err(session::hold::Error::Stale));
     assert_eq!(sess.basis.tolerances().perturbation.seed, new_seed);
     assert_eq!(sess.spec.settings.perturbation.seed, new_seed);
 }

@@ -190,7 +190,10 @@ fn primal_hold_footprint_excludes_dual_and_charges_once() {
     let model = Arc::new(b.build());
 
     let primal_policy = policy::SimplexPolicy {
-        method: policy::Method::Primal,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Primal,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     let mut pr_sess = session::Session::new(model, primal_policy);
@@ -219,12 +222,18 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
     let req = request(None);
     let policies = [
         policy::SimplexPolicy {
-            method: policy::Method::Dual,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Dual,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
         policy::SimplexPolicy {
-            method: policy::Method::Auto,
-            warm_method: policy::WarmMethod::PreferDualOnWarm,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Auto,
+                warm_method: policy::WarmMethod::PreferDualOnWarm,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
     ];
@@ -299,7 +308,10 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
     let mut sess = session::Session::new(
         Arc::clone(&model),
         policy::SimplexPolicy {
-            method: policy::Method::Dual,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Dual,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
     );
@@ -332,7 +344,10 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
     let mut sift_only = session::Session::new(
         model,
         policy::SimplexPolicy {
-            method: policy::Method::Sifting,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Sifting,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
     );
@@ -356,12 +371,18 @@ fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
     // reference sessions solving the same root + bound tightening without hold/resume reuse.
     for pol in [
         policy::SimplexPolicy {
-            method: policy::Method::Dual,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Dual,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
         policy::SimplexPolicy {
-            method: policy::Method::Auto,
-            warm_method: policy::WarmMethod::PreferDualOnWarm,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Auto,
+                warm_method: policy::WarmMethod::PreferDualOnWarm,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
     ] {
@@ -458,7 +479,10 @@ fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
     // Part 2: Perturbed-cost hold/resume cycles covering `HeldCosts::altered` `None -> Some`,
     // `Some -> Some`, `Some -> None` in-place slot reuse and bit-exact parity against fresh solve.
     let pert_pol = policy::SimplexPolicy {
-        method: policy::Method::Dual,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Dual,
+            ..policy::DispatchPolicy::default()
+        },
         perturbation: policy::PerturbationPolicy {
             mode: policy::Perturbation::On,
             ..policy::PerturbationPolicy::default()
@@ -602,7 +626,10 @@ fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
 fn resume_before_primal_allocation_drops_primal_footprint_and_matches_fresh_determinism() {
     let model = auto_sifting_white_box::build_wide_sifting_lp(12, 36, false, false, 0xA110_CA7E);
     let primal_pol = policy::SimplexPolicy {
-        method: policy::Method::Primal,
+        dispatch: policy::DispatchPolicy {
+            method: policy::Method::Primal,
+            ..policy::DispatchPolicy::default()
+        },
         perturbation: policy::PerturbationPolicy {
             mode: policy::Perturbation::On,
             ..policy::PerturbationPolicy::default()
@@ -702,18 +729,18 @@ fn set_method_failure_keeps_method_and_records_init_fault() {
     let mut sess = choose_three();
     let mark = sess.mark();
     let snap = sess.basis(session::snapshot::Weights::Drop);
-    assert_eq!(sess.policy().method, policy::Method::Dual);
+    assert_eq!(sess.policy().dispatch.method, policy::Method::Dual);
 
     sess.state.drop_primal_for_fault_test();
     let err = sess.set_method(policy::Method::Primal).unwrap_err();
-    assert_eq!(sess.policy().method, policy::Method::Dual);
+    assert_eq!(sess.policy().dispatch.method, policy::Method::Dual);
     assert_eq!(sess.history.init_fault, Some(err));
     assert!(matches!(
         sess.solve(request(None)),
         Err(solve::Error::Invariant(found)) if found == err
     ));
     assert_eq!(sess.set_method(policy::Method::Primal), Err(err));
-    assert_eq!(sess.policy().method, policy::Method::Dual);
+    assert_eq!(sess.policy().dispatch.method, policy::Method::Dual);
 
     sess.renew(mark, &snap).unwrap();
     assert!(sess.history.init_fault.is_none());

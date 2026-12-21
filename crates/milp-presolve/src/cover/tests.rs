@@ -881,3 +881,274 @@ fn cover_margins_return_none_on_i128_overflow_instead_of_wrapping_or_saturating(
         .is_none()
     );
 }
+
+#[test]
+fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residuals() {
+    let tag = constraint::Tag::new(1);
+    let make_clk = || clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+    // 1. Linear row y1 + y2 + y3 + y4 <= 2 with y1 = 1 fixed -> 3-lit group, budget_k = 1.
+    {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..4).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_linear_domain(
+            ys.iter().map(|&y| (y, 1_i64)).collect(),
+            domain::Range::AtMost(2),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(ys.first().copied().unwrap(), 1)])
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = make_clk();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _ = ws.fix_column(
+            u32::try_from(ys.first().unwrap().slot()).unwrap(),
+            1,
+            record::Fixing::Probed,
+            None,
+        );
+        let groups = cover::extract::extract_covering_groups(&ws);
+        assert_eq!(groups.len(), 1);
+        let g = groups.first().unwrap();
+        assert_eq!(g.literals.len(), 3);
+        assert_eq!(g.budget_k, 1);
+        assert_eq!(g.sense, cover::GroupSense::AtMost);
+    }
+
+    // 2. Linear row y1 + y2 + y3 == 1 with y1 = 0 fixed -> 2-lit residual ExactlyOne, budget_k = 1.
+    {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_linear_domain(
+            ys.iter().map(|&y| (y, 1_i64)).collect(),
+            domain::Range::Equal(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(ys.first().copied().unwrap(), 1)])
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = make_clk();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _ = ws.fix_column(
+            u32::try_from(ys.first().unwrap().slot()).unwrap(),
+            0,
+            record::Fixing::Probed,
+            None,
+        );
+        let groups = cover::extract::extract_covering_groups(&ws);
+        assert_eq!(groups.len(), 1);
+        let g = groups.first().unwrap();
+        assert_eq!(g.literals.len(), 2);
+        assert_eq!(g.budget_k, 1);
+        assert_eq!(g.sense, cover::GroupSense::ExactlyOne);
+    }
+
+    // 3. Native AtMost y1 + y2 + y3 + y4 <= 2 with y1 = 1 fixed -> 3-lit group, budget_k = 1.
+    {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..4).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_cardinality(
+            ys.clone(),
+            constraint::CardinalitySense::AtMost,
+            2,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(ys.first().copied().unwrap(), 1)])
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = make_clk();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _ = ws.fix_column(
+            u32::try_from(ys.first().unwrap().slot()).unwrap(),
+            1,
+            record::Fixing::Probed,
+            None,
+        );
+        let groups = cover::extract::extract_covering_groups(&ws);
+        assert_eq!(groups.len(), 1);
+        let g = groups.first().unwrap();
+        assert_eq!(g.literals.len(), 3);
+        assert_eq!(g.budget_k, 1);
+        assert_eq!(g.sense, cover::GroupSense::AtMost);
+    }
+
+    // 4. Native Equal y1 + y2 + y3 == 2 with y1 = 1 fixed -> 2-lit residual ExactlyOne, budget_k = 1.
+    {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_cardinality(
+            ys.clone(),
+            constraint::CardinalitySense::Equal,
+            2,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(ys.first().copied().unwrap(), 1)])
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = make_clk();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _ = ws.fix_column(
+            u32::try_from(ys.first().unwrap().slot()).unwrap(),
+            1,
+            record::Fixing::Probed,
+            None,
+        );
+        let groups = cover::extract::extract_covering_groups(&ws);
+        assert_eq!(groups.len(), 1);
+        let g = groups.first().unwrap();
+        assert_eq!(g.literals.len(), 2);
+        assert_eq!(g.budget_k, 1);
+        assert_eq!(g.sense, cover::GroupSense::ExactlyOne);
+    }
+
+    // 5. Native AtMost with non-{0,1} fixed member must be rejected.
+    {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        let z = mb.add_binary().unwrap();
+        let mut cols = ys.clone();
+        cols.push(z);
+        mb.add_cardinality(
+            cols,
+            constraint::CardinalitySense::AtMost,
+            2,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(ys.first().copied().unwrap(), 1)])
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = make_clk();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        if let Some(bx) = ws.cols.boxes.get_mut(z.slot()) {
+            *bx = domain::Bounds::new(2, 2).unwrap();
+        }
+        assert!(cover::extract::extract_covering_groups(&ws).is_empty());
+    }
+
+    // 6. Native AtLeast y1 + y2 + y3 >= 2 with y1 = 1 fixed -> 2-lit residual, budget_k = 1.
+    {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_cardinality(
+            ys.clone(),
+            constraint::CardinalitySense::AtLeast,
+            2,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(ys.first().copied().unwrap(), 1)])
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = make_clk();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _ = ws.fix_column(
+            u32::try_from(ys.first().unwrap().slot()).unwrap(),
+            1,
+            record::Fixing::Probed,
+            None,
+        );
+        let groups = cover::extract::extract_covering_groups(&ws);
+        assert_eq!(groups.len(), 1);
+        let g = groups.first().unwrap();
+        assert_eq!(g.literals.len(), 2);
+        assert_eq!(g.budget_k, 1);
+        assert_eq!(g.sense, cover::GroupSense::AtMost);
+    }
+
+    // 6b. Native AtLeast y1 + y2 + y3 >= 1 with y1 = 0 fixed -> 2-lit residual, budget_k = 1.
+    {
+        let mut mb = builder::Builder::new();
+        let ys: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_cardinality(
+            ys.clone(),
+            constraint::CardinalitySense::AtLeast,
+            1,
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.objective(vec![(ys.first().copied().unwrap(), 1)])
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = make_clk();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let _ = ws.fix_column(
+            u32::try_from(ys.first().unwrap().slot()).unwrap(),
+            0,
+            record::Fixing::Probed,
+            None,
+        );
+        let groups = cover::extract::extract_covering_groups(&ws);
+        assert_eq!(groups.len(), 1);
+        let g = groups.first().unwrap();
+        assert_eq!(g.literals.len(), 2);
+        assert_eq!(g.budget_k, 1);
+        assert_eq!(g.sense, cover::GroupSense::AtMost);
+    }
+
+    // 7. End-to-end replay: both linear covering row and native AtMost cardinality confirm
+    // DisjunctiveCover after ColumnFixed decrements budget_k from 3 -> 2.
+    for use_native in [false, true] {
+        let mut mb = builder::Builder::new();
+        let y0 = mb.add_binary().unwrap();
+        let ys: Vec<_> = (0..5).map(|_| mb.add_binary().unwrap()).collect();
+        let zs: Vec<_> = (0..5).map(|_| mb.add_integer(0, 10).unwrap()).collect();
+        let mut all_y = vec![y0];
+        all_y.extend_from_slice(&ys);
+        if use_native {
+            mb.add_cardinality(
+                all_y,
+                constraint::CardinalitySense::AtMost,
+                3,
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        } else {
+            mb.add_linear_domain(
+                all_y.into_iter().map(|y| (y, 1_i64)).collect(),
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        }
+        // Each y_i = 1 forces z_i = 10 and y_i = 0 forces z_i = 0, so with budget_k = 2
+        // (after y0 = 1), sum_{i=1..5} z_i <= 20 < 21 while every single branch stays feasible.
+        for (&yi, &zi) in ys.iter().zip(zs.iter()) {
+            mb.add_linear_domain(
+                vec![(zi, 1), (yi, -10)],
+                domain::Range::Equal(0),
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        }
+        let target = mb
+            .add_linear_domain(
+                zs.into_iter().map(|z| (z, 1_i64)).collect(),
+                domain::Range::AtLeast(21),
+                constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        mb.objective(vec![(y0, 1)]).unwrap();
+        let prob = mb.build().unwrap();
+
+        let recs = [record::Record::ColumnFixed {
+            column: y0,
+            value: 1,
+            fixing: record::Fixing::Probed,
+            witness: None,
+        }];
+        let witness = record::Contradiction::DisjunctiveCover {
+            row: target,
+            budget_k: 2,
+            reachable_bound: 20,
+        };
+        let mut clk = make_clk();
+        let rep = replay::verify_replay(&prob, &recs, Some(&witness), &mut clk)
+            .expect("verify_replay must confirm DisjunctiveCover after ColumnFixed");
+        assert!(rep.contradiction_confirmed);
+    }
+}

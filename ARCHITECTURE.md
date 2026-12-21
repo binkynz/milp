@@ -85,8 +85,8 @@ Four resolved dependency rules keep this DAG strictly acyclic and publishable wi
   `session`, `verify`).
 - **`milp-model`**: Shared `kernel` (`model::Model`, `structure::Structure`, `propagation` with
   internal `state::ActivityStore`, `conflict::ConflictStore`, `cut`, `cut_proof`, `dive`,
-  `enum_table`, `estimate`, `forecast`, `lp_cost`, `memory::MemoryLedger`, `metrics`,
-  `pseudocost`, `regime`, `space`, `trail`, `trail_scope`, `cert_policy::CertificationPolicy`),
+  `enum_table`, `estimate`, `forecast`, `lp_cost`, `metrics`,
+  `pseudocost`, `regime`, `trail`, `trail_scope`, `cert_policy::CertificationPolicy`),
   `lp_bridge`, `policy::MipPolicy`, and `ablation::AblationOverrides`.
 - **`milp-presolve`**: Exact presolve and probing reductions (Savelsbergh 1994; Achterberg et al.
   2020) including native indicator resolution, cardinality covering, equality aggregation,
@@ -178,10 +178,6 @@ All five core abstraction families execute on the live production path (checked 
 
 - **`pool::CandidatePool` (`milp-heur`)**: Top-K diverse verified incumbents separated from
   unverified seeds and hints.
-- **`MemoryLedger` (`milp-model::kernel::memory`)**: Unwired standalone deterministic logical byte
-  estimator over `Model`, `Trail`, `Conflict`, `CutPool`, `Tree`, `Heuristics`, and
-  `Certification` counting from `.len()` and fixed constants (never `Vec::capacity()` or allocator
-  stats). Currently unit-tested only and not yet called by production code or `EpochCoordinator`.
 - **`CertificationPolicy` (`milp-model::kernel::cert_policy`)**: Central capability struct
   replacing scattered VIPR-mode checks across cuts, symmetry, conflict learning, and search.
 - **Error taxonomy**: Separates user/input errors (`InvalidModel`, `InvalidOptions`), expected
@@ -218,24 +214,19 @@ All five core abstraction families execute on the live production path (checked 
    `rollback_to(mark)` on drop unless `.commit()` is called, intended for infallible single-trail
    lexical probes (probing, diving, WalkSAT). Production callers currently use explicit `TrailMark`
    / `rollback_to` and checkpoint tokens.
-4. **Boundary-only phantom space branding**: Unwired standalone primitive (`SpaceMap` / `Col<S>` /
-   `Row<S>` in `milp-model::kernel::space`) built on `milp_core::index::Key` and `index::Vec<I, T>`
-   to distinguish `Orig`, `Working`, and `SubMip` coordinates at translation boundaries without
-   monomorphizing hot search engines over space markers; currently unit-tested only.
-5. **Typestate for one-shot builders only**: Use typestate on by-value builders; keep cyclic or
+4. **Typestate for one-shot builders only**: Use typestate on by-value builders; keep cyclic or
    resumable runtime objects (`LpSession`, root stages) as encapsulated runtime enums with checked
    transitions.
-6. **Unforgeable simplex proof tokens**: `milp_simplex::bound::Safe` and
+5. **Unforgeable simplex proof tokens**: `milp_simplex::bound::Safe` and
    `milp_simplex::cert::{Farkas, Ray, Reduced, PrimalDual, Binding}` use private checked
    constructors to bind every proof to its trail mark and row-set version.
-7. **Exhaustive `EnumTable<K, V, N>` + tiny declarative macros**: Inline `[V; N]` arrays keyed by
+6. **Exhaustive `EnumTable<K, V, N>` + tiny declarative macros**: Inline `[V; N]` arrays keyed by
    finite `EnumIndex` enums guarantee canonical order and complete registration; `contract_suite!`
    and `test_model!` in `milp-testkit` eliminate repetitive test boilerplate.
-8. **Ratchets (`scripts/arch-ratchet.toml`)**: Strictly monotonic downward ceilings enforced by
+7. **Ratchets (`scripts/arch-ratchet.toml`)**: Strictly monotonic downward ceilings enforced by
    `python3 scripts/check_arch.py`. Currently `cfg_test_prod_hooks = 0`, `untested_subsystems = 0`,
-   `max_prod_lines = 0`, and `max_struct_fields = 4` (`SimplexPolicy` 14, `SchedulerConfig` 13,
-   `PhaseWork` 14, `Stats` 13). Every new prod `.rs` file must be `<= 700` LOC and every new prod
-   struct `<= 12` fields.
+   `max_prod_lines = 0`, and `max_struct_fields = 0`. Every new prod `.rs` file must be `<= 700` LOC
+   and every new prod struct `<= 12` fields.
 
 ## Formal TLA+ & Determinism Invariants
 
@@ -244,7 +235,7 @@ All five specs under `specs/` are model-checked with TLC via `./scripts/tla.sh`:
 | Spec | Enforced Invariant |
 |---|---|
 | `ClockStackPrefix` | Strict prefix determinism: algorithmic code and ROI accountants read only committed `ClockView` work, model structure, and policy — never remaining budget, `Budget::Work(L)`, or wall-clock time. Outer limits enforce via `push_stop_frame_sub_ticks`. |
-| `EpochCoordinator` | Barrier determinism: workers check only prior-barrier committed memory plus own local delta (never mid-epoch atomics) and fold deltas in canonical `WorkerId` order `1..W`. `MemoryLedger` provides an unwired standalone deterministic logical byte helper counting from `.len()` and constants. |
+| `EpochCoordinator` | Barrier determinism: workers check only prior-barrier committed memory plus own local delta (never mid-epoch atomics) and fold deltas in canonical `WorkerId` order `1..W`. |
 | `PoolExecutionLifecycle` | Re-entrant safety: `ThreadPool::execute_epoch` is non-re-entrant from workers. `SearchSubSolveRunner` runs strictly sequentially inline (`workers = 1`), enforces `submip_depth == 0`, isolates `ProofDag`, and supports override objectives, extra columns, `FeasibilityFirst`, `StopOnFirst`, warm basis hints, and `SubMipReach`/`presolve_infeasible`. |
 | `ViprTreeStitching` | Fragment merging validates node state, exact `checked_add(1)` integer disjunctions, explicit `ProofNodeKind::Axiom { line_index }` references, and scope containment regardless of arrival order or cut eviction. |
 | `LexHoldAndValidity` | Level carry-over filters clauses, cuts, and fixings identically against `hold_table.first_dropped_slot` without zeroing pool capacities. |

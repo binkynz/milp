@@ -21,6 +21,7 @@
 //!   Integer Programming. Mathematical Programming Computation 14:185-221.
 
 pub(crate) mod account;
+mod config;
 mod select;
 
 use milp_model::ablation;
@@ -31,9 +32,12 @@ use milp_model::policy;
 
 pub use self::account::{
     IncumbentOutcome, LiveDiveGrant, LnsCostPrior, PlannedTreeRule, RuleAccount, RuleEligibility,
-    RuleLane, RuleOutcomeEvent, RuleScoreContext, SchedulerConfig, SchedulerDelta,
-    SnapshotFreshness, SubMipCostSample, TreeCostModel, TreeSelectionRequest, capped_lns_useful,
+    RuleLane, RuleOutcomeEvent, RuleScoreContext, SchedulerDelta, SnapshotFreshness,
+    SubMipCostSample, TreeCostModel, TreeSelectionRequest, capped_lns_useful,
     compute_improvement_frac_and_ppm, compute_improvement_ppm, tree_lp_axis_sub_ticks,
+};
+pub use self::config::{
+    AdaptationConfig, BudgetShareConfig, LiveDiveBudgetConfig, SchedulerConfig,
 };
 use crate::{self as heur, submip};
 
@@ -79,9 +83,9 @@ impl HeurScheduler {
             live_dive_work_sub_ticks: 0,
             global_consecutive_misses: 0,
             credits: account::PoolCredits {
-                std_sub_ticks: config.std_initial_credit_sub_ticks,
-                lns_sub_ticks: config.lns_initial_credit_sub_ticks,
-                live_dive_sub_ticks: config.live_dive_min_sub_ticks,
+                std_sub_ticks: config.budget.std_initial_credit_sub_ticks,
+                lns_sub_ticks: config.budget.lns_initial_credit_sub_ticks,
+                live_dive_sub_ticks: config.live_dive.min_sub_ticks,
                 last_live_dive_lp_sub_ticks: 0,
             },
             incumbent_pool_len: 0,
@@ -159,17 +163,19 @@ impl HeurScheduler {
         let urgency_blend =
             (0.40 * w.normalized_gap + 0.30 * w.primal_urgency + 0.30 * w.primal_weight)
                 .clamp(0.0, 1.0);
-        let std_share = self.config.std_lp_share_min
-            + (self.config.std_lp_share_max - self.config.std_lp_share_min) * urgency_blend;
-        let lns_share = self.config.lns_lp_share_min
-            + (self.config.lns_lp_share_max - self.config.lns_lp_share_min) * urgency_blend;
+        let std_share = self.config.budget.std_lp_share_min
+            + (self.config.budget.std_lp_share_max - self.config.budget.std_lp_share_min)
+                * urgency_blend;
+        let lns_share = self.config.budget.lns_lp_share_min
+            + (self.config.budget.lns_lp_share_max - self.config.budget.lns_lp_share_min)
+                * urgency_blend;
 
         let std_init = account::scale_sub_ticks(
-            self.config.std_initial_credit_sub_ticks,
+            self.config.budget.std_initial_credit_sub_ticks,
             0.35 + 0.65 * w.normalized_gap,
         );
         let lns_init = account::scale_sub_ticks(
-            self.config.lns_initial_credit_sub_ticks,
+            self.config.budget.lns_initial_credit_sub_ticks,
             0.50 + 0.50 * w.normalized_gap,
         );
 
@@ -178,16 +184,17 @@ impl HeurScheduler {
         self.credits.std_sub_ticks = std_pool_cap.saturating_sub(periodic_tree_heur_sub);
         self.credits.lns_sub_ticks = lns_pool_cap.saturating_sub(tree_sub_mip_sub);
 
-        let live_share = self.config.live_dive_lp_share
+        let live_share = self.config.live_dive.lp_share
             * (0.40 + 0.50 * w.primal_urgency + 0.35 * w.primal_weight);
         let live_cap = self
             .config
-            .live_dive_min_sub_ticks
+            .live_dive
+            .min_sub_ticks
             .saturating_add(account::scale_sub_ticks(node_lp_sub, live_share));
         let workers = u64::try_from(num_workers.max(1)).unwrap_or(1);
         self.credits.live_dive_sub_ticks = (live_cap.saturating_sub(self.live_dive_work_sub_ticks)
             / workers)
-            .min(self.config.live_dive_max_sub_ticks.saturating_mul(2));
+            .min(self.config.live_dive.max_sub_ticks.saturating_mul(2));
         self.credits.last_live_dive_lp_sub_ticks = node_lp_sub;
     }
 
@@ -239,7 +246,7 @@ impl HeurScheduler {
         work_spent_sub_ticks: u64,
         lp_axis_sub_ticks: u64,
     ) {
-        let ceiling = self.config.live_dive_max_sub_ticks.saturating_mul(2);
+        let ceiling = self.config.live_dive.max_sub_ticks.saturating_mul(2);
         if work_spent_sub_ticks <= grant.budget_sub_ticks {
             let refund = grant.budget_sub_ticks.saturating_sub(work_spent_sub_ticks);
             self.credits.live_dive_sub_ticks = self
@@ -298,17 +305,27 @@ impl HeurScheduler {
                             &mut self.dive_family_account,
                             true,
                             event,
-                            self.config.roi_ema_alpha,
+                            self.config.adaptation.roi_ema_alpha,
                         );
                     }
                 }
                 if let Some(acc) = self.accounts.get_mut(r.index()) {
-                    account::apply_event_to_account(acc, is_tree, event, self.config.roi_ema_alpha);
+                    account::apply_event_to_account(
+                        acc,
+                        is_tree,
+                        event,
+                        self.config.adaptation.roi_ema_alpha,
+                    );
                 }
             }
             RuleLane::LiveDive(arm) => {
                 if let Some(acc) = self.live_dive_accounts.get_mut(arm.index()) {
-                    account::apply_event_to_account(acc, false, event, self.config.roi_ema_alpha);
+                    account::apply_event_to_account(
+                        acc,
+                        false,
+                        event,
+                        self.config.adaptation.roi_ema_alpha,
+                    );
                 }
             }
         }
@@ -642,7 +659,7 @@ mod tests {
         let g1 = sched
             .grant_live_dive_credit(wu(100_000), &r_open, &hp)
             .expect("grant live dive");
-        assert!(g1.budget_sub_ticks >= cfg.live_dive_min_sub_ticks);
+        assert!(g1.budget_sub_ticks >= cfg.live_dive.min_sub_ticks);
         let after = sched.live_dive_credit_sub_ticks();
         let spent = wu(512).min(g1.budget_sub_ticks);
         sched.record_live_dive_outcome(

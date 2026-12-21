@@ -116,8 +116,14 @@ fn map_solution(
         simplex_pivots: sol.pivots(),
         work_units,
         phases: outcome::PhaseWork {
-            root_lp: work_units,
-            node_lp_work_units: work_units,
+            root: outcome::RootPhaseWork {
+                root_lp: work_units,
+                ..outcome::RootPhaseWork::default()
+            },
+            lp: outcome::LpWorkBreakdown {
+                node_lp_work_units: work_units,
+                ..outcome::LpWorkBreakdown::default()
+            },
             ..outcome::PhaseWork::default()
         },
         ..outcome::Stats::default()

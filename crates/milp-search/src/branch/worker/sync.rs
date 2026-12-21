@@ -27,6 +27,7 @@ pub(super) fn build_propagate_state<'a>(
         bounds: explain::PropagateBounds {
             global_fixings: spec.global_fixings,
             incumbent_bound: spec.incumbent_bound,
+            incumbent_rank: spec.incumbent_rank,
             mip,
             nodes_explored,
         },

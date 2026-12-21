@@ -30,7 +30,7 @@ pub mod pool;
 pub(crate) mod pump;
 pub(crate) mod pump_lp;
 pub(crate) mod rapid_clique;
-pub mod rounding;
+pub(crate) mod rounding;
 pub(crate) mod row_eval;
 pub mod scheduler;
 pub(crate) mod set_cover;
@@ -51,6 +51,8 @@ use milp_model::ablation;
 use milp_model::kernel::{self, dive as kernel_dive, enum_table};
 use milp_model::lp_bridge;
 use milp_model::policy;
+
+pub use self::rounding::ROUNDING_MODES;
 
 /// Errors returned by primal heuristics and exact verification gates.
 #[non_exhaustive]

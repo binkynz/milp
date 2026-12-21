@@ -561,7 +561,10 @@ mod tests {
         let mut inv = inverse::Inverse::new(
             scaling,
             policy::SimplexPolicy {
-                hypersparsity: policy::Hypersparsity::Off,
+                dispatch: policy::DispatchPolicy {
+                    hypersparsity: policy::Hypersparsity::Off,
+                    ..policy::DispatchPolicy::default()
+                },
                 ..policy::SimplexPolicy::default()
             },
         );

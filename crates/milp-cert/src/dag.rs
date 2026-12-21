@@ -16,7 +16,7 @@ mod init;
 
 use std::sync::Arc;
 
-use num_traits::One as _;
+use num_traits::{One as _, Zero as _};
 
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint};
@@ -25,7 +25,7 @@ use milp_exact::number;
 use milp_format::vipr as format_vipr;
 use milp_model::kernel::cut;
 
-use crate::{self as cert, basis, derive};
+use crate::{self as cert, basis, derive, remap};
 
 /// Ownership scope of one step committed inside [`ProofDag`].
 #[non_exhaustive]
@@ -51,9 +51,78 @@ pub struct ProofDag {
 }
 
 /// Scoped [`basis::ProofSink`] adapter attaching an explicit [`StepScope`] to appended DAG steps.
-pub struct DagScopedSink<'a> {
+pub(crate) struct DagScopedSink<'a> {
     dag: &'a mut ProofDag,
     scope: StepScope,
+}
+
+impl DagScopedSink<'_> {
+    fn resolve_linear_scope(
+        &self,
+        terms: &[(basis::ProofStepId, num_rational::BigRational)],
+    ) -> Result<StepScope, cert::ViprError> {
+        if self.scope != StepScope::Global {
+            return Ok(self.scope);
+        }
+        let mut scope = StepScope::Global;
+        for (dep, mult) in terms {
+            if mult.is_zero() {
+                continue;
+            }
+            match self
+                .dag
+                .step_scope(*dep)
+                .ok_or(cert::ViprError::UnknownReference)?
+            {
+                StepScope::Global => {}
+                StepScope::Cutoff => scope = StepScope::Cutoff,
+                StepScope::Node(_) => {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "global step cannot reference node-scoped step",
+                    ));
+                }
+            }
+        }
+        Ok(scope)
+    }
+
+    fn resolve_unsplit_scope(
+        &self,
+        first_derived: basis::ProofStepId,
+        first_asm: basis::ProofStepId,
+        second_derived: basis::ProofStepId,
+        second_asm: basis::ProofStepId,
+    ) -> Result<StepScope, cert::ViprError> {
+        if self.scope != StepScope::Global {
+            return Ok(self.scope);
+        }
+        let mut all_global = true;
+        for dep in [first_derived, first_asm, second_derived, second_asm] {
+            match self
+                .dag
+                .step_scope(dep)
+                .ok_or(cert::ViprError::UnknownReference)?
+            {
+                StepScope::Global => {}
+                StepScope::Cutoff => all_global = false,
+                StepScope::Node(_) => {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "global unsplit cannot reference node-scoped step",
+                    ));
+                }
+            }
+        }
+        if !all_global {
+            remap::verify_global_unsplit_discharge(
+                self.dag,
+                first_derived,
+                first_asm,
+                second_derived,
+                second_asm,
+            )?;
+        }
+        Ok(StepScope::Global)
+    }
 }
 
 impl basis::ProofSink for DagScopedSink<'_> {
@@ -67,8 +136,13 @@ impl basis::ProofSink for DagScopedSink<'_> {
         &mut self,
         constraint: basis::ViprConstraintSpec,
     ) -> Result<Self::Ref, cert::ViprError> {
+        let scope = if self.scope == StepScope::Global {
+            StepScope::Cutoff
+        } else {
+            self.scope
+        };
         self.dag
-            .push_with_scope(basis::ProofNodeKind::Assumption { constraint }, self.scope)
+            .push_with_scope(basis::ProofNodeKind::Assumption { constraint }, scope)
     }
 
     fn push_linear(
@@ -76,10 +150,9 @@ impl basis::ProofSink for DagScopedSink<'_> {
         constraint: basis::ViprConstraintSpec,
         terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError> {
-        self.dag.push_with_scope(
-            basis::ProofNodeKind::Linear { constraint, terms },
-            self.scope,
-        )
+        let scope = self.resolve_linear_scope(&terms)?;
+        self.dag
+            .push_with_scope(basis::ProofNodeKind::Linear { constraint, terms }, scope)
     }
 
     fn push_rounded(
@@ -87,10 +160,9 @@ impl basis::ProofSink for DagScopedSink<'_> {
         constraint: basis::ViprConstraintSpec,
         terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError> {
-        self.dag.push_with_scope(
-            basis::ProofNodeKind::Rounded { constraint, terms },
-            self.scope,
-        )
+        let scope = self.resolve_linear_scope(&terms)?;
+        self.dag
+            .push_with_scope(basis::ProofNodeKind::Rounded { constraint, terms }, scope)
     }
 
     fn push_unsplit(
@@ -101,6 +173,8 @@ impl basis::ProofSink for DagScopedSink<'_> {
         second_derived: Self::Ref,
         second_asm: Self::Ref,
     ) -> Result<Self::Ref, cert::ViprError> {
+        let scope =
+            self.resolve_unsplit_scope(first_derived, first_asm, second_derived, second_asm)?;
         self.dag.push_with_scope(
             basis::ProofNodeKind::Unsplit {
                 constraint,
@@ -109,7 +183,7 @@ impl basis::ProofSink for DagScopedSink<'_> {
                 second_derived,
                 second_asm,
             },
-            self.scope,
+            scope,
         )
     }
 }
@@ -182,13 +256,13 @@ impl ProofDag {
 
     /// Returns the VIPR problem header.
     #[must_use]
-    pub fn vipr_problem(&self) -> &format_vipr::writer::Problem {
+    pub(crate) fn vipr_problem(&self) -> &format_vipr::writer::Problem {
         self.basis.vipr_problem()
     }
 
     /// Returns the number of initial `CON` constraints.
     #[must_use]
-    pub fn initial_con_count(&self) -> u64 {
+    pub(crate) fn initial_con_count(&self) -> u64 {
         self.basis.initial_con_count()
     }
 
@@ -205,13 +279,13 @@ impl ProofDag {
     }
 
     /// Returns the number of committed steps as `u32`.
-    pub fn committed_len(&self) -> Result<u32, cert::ViprError> {
+    pub(crate) fn committed_len(&self) -> Result<u32, cert::ViprError> {
         u32::try_from(self.nodes.len()).map_err(|_| cert::ViprError::CapacityOverflow)
     }
 
     /// Returns the tightest currently active gridded cutoff `(cutoff_step, unscaled_rhs)`, if any.
     #[must_use]
-    pub fn active_cutoff(&self) -> Option<(basis::ProofStepId, num_rational::BigRational)> {
+    pub(crate) fn active_cutoff(&self) -> Option<(basis::ProofStepId, num_rational::BigRational)> {
         self.cutoff_premises
             .last()
             .map(|p| (p.cutoff_step, p.unscaled_rhs.clone()))
@@ -225,7 +299,7 @@ impl ProofDag {
 
     /// Returns all nodes stored in the DAG.
     #[must_use]
-    pub fn nodes(&self) -> &[basis::ProofNode] {
+    pub(crate) fn nodes(&self) -> &[basis::ProofNode] {
         &self.nodes
     }
 
@@ -245,7 +319,7 @@ impl ProofDag {
     }
 
     /// Appends a raw [`basis::ProofNodeKind`] to the DAG and returns its immutable [`basis::ProofStepId`].
-    pub fn push(
+    pub(crate) fn push(
         &mut self,
         kind: basis::ProofNodeKind,
     ) -> Result<basis::ProofStepId, cert::ViprError> {
@@ -381,7 +455,7 @@ impl ProofDag {
 
     /// Combines two complementary branch proofs `(below_proof, below_asm)` (`x <= b`) and
     /// `(above_proof, above_asm)` (`x >= b + 1`) via a single `uns` disjunction step.
-    pub fn unsplit_branches(
+    pub(crate) fn unsplit_branches(
         &mut self,
         below_proof: &basis::ProvedClaim,
         below_asm: basis::ProofStepId,

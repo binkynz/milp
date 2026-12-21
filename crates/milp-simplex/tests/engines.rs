@@ -143,8 +143,14 @@ mod primal_continuity {
         pert: policy::Perturbation,
     ) -> policy::SimplexPolicy {
         policy::SimplexPolicy {
-            method: policy::Method::Primal,
-            primal_pricing: pricing,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Primal,
+                ..policy::DispatchPolicy::default()
+            },
+            pricing: policy::PricingPolicy {
+                primal_pricing: pricing,
+                ..policy::PricingPolicy::default()
+            },
             perturbation: policy::PerturbationPolicy {
                 mode: pert,
                 ..policy::PerturbationPolicy::default()
@@ -383,8 +389,11 @@ mod primal_continuity {
     fn method_auto_warm_dispatches_and_session_lifecycle_preserve_soundness() {
         let model = sparse_structured_lp(12, 16, 0, 0xFACE);
         let auto_policy = policy::SimplexPolicy {
-            method: policy::Method::Auto,
-            warm_method: policy::WarmMethod::Strict,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Auto,
+                warm_method: policy::WarmMethod::Strict,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut sess = session::Session::new(Arc::clone(&model), auto_policy);
@@ -489,7 +498,10 @@ mod primal_continuity {
         let model = Arc::new(b.build());
 
         let auto_policy = policy::SimplexPolicy {
-            method: policy::Method::Auto,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Auto,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut auto_sess = session::Session::new(Arc::clone(&model), auto_policy);
@@ -501,7 +513,10 @@ mod primal_continuity {
         assert!(auto_sess.iterate().unwrap().basis_weights().is_some());
 
         let primal_policy = policy::SimplexPolicy {
-            method: policy::Method::Primal,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Primal,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut pr_sess = session::Session::new(model, primal_policy);
@@ -646,7 +661,10 @@ mod sifting_continuity {
 
     fn sifting_policy(strategy: policy::SiftingStrategy) -> policy::SimplexPolicy {
         let mut pol = policy::SimplexPolicy {
-            method: policy::Method::Sifting,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Sifting,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         pol.sifting.strategy = strategy;
@@ -889,7 +907,10 @@ mod sifting_continuity {
         let wide_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(20_000)))
             .with_bound(solve::Bound::Each);
         let auto_pol = policy::SimplexPolicy {
-            method: policy::Method::Auto,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Auto,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut wide_sess = session::Session::new(Arc::clone(&wide), auto_pol);
@@ -1064,8 +1085,11 @@ mod sifting_continuity {
         let model = Arc::new(b.build());
 
         let pol = policy::SimplexPolicy {
-            method: policy::Method::Primal,
-            warm_method: policy::WarmMethod::PreferDualOnWarm,
+            dispatch: policy::DispatchPolicy {
+                method: policy::Method::Primal,
+                warm_method: policy::WarmMethod::PreferDualOnWarm,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         };
         let mut sess = session::Session::new(model, pol);
@@ -1097,7 +1121,10 @@ mod sifting_continuity {
             policy::Method::Sifting,
         ] {
             let pol = policy::SimplexPolicy {
-                method,
+                dispatch: policy::DispatchPolicy {
+                    method,
+                    ..policy::DispatchPolicy::default()
+                },
                 ..policy::SimplexPolicy::default()
             };
             let full_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(20_000)))
@@ -1162,7 +1189,10 @@ mod adversarial_edge_cases {
 
     fn policy_for(method: policy::Method) -> policy::SimplexPolicy {
         policy::SimplexPolicy {
-            method,
+            dispatch: policy::DispatchPolicy {
+                method,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         }
     }

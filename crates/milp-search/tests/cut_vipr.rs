@@ -741,7 +741,7 @@ fn gomory_tableau_vlb_substitution_ladder() {
                     let row_sides = exact::read_row_bound_sides(&prob);
                     let bases =
                         separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-                    let derived = milp_cuts::vub::DerivedVubIndex::from_bases(
+                    let derived = milp_cuts::DerivedVubIndex::from_bases(
                         &prob,
                         &col_sides,
                         prob.validity(),
@@ -867,7 +867,7 @@ fn gomory_tableau_vlb_substitution_ladder() {
                     let row_sides = exact::read_row_bound_sides(&prob);
                     let bases =
                         separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-                    let derived = milp_cuts::vub::DerivedVubIndex::from_bases(
+                    let derived = milp_cuts::DerivedVubIndex::from_bases(
                         &prob,
                         &col_sides,
                         prob.validity(),
@@ -985,7 +985,7 @@ fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
     let row_sides = exact::read_row_bound_sides(&prob);
     let point = [0.5_f64, 3.5_f64];
     let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-    let mut derived = milp_cuts::vub::DerivedVubIndex::default();
+    let mut derived = milp_cuts::DerivedVubIndex::default();
     derived
         .vlb_table
         .insert(structure::VubEntry::new(x, y, 3, 2, prob.validity()));
@@ -1067,7 +1067,7 @@ fn mir_vlb_skips_unproven_vlb_in_vipr_and_certifies_rescued_cut() {
             let vrs = exact::read_row_bound_sides(&vprob);
             let vpt = [0.5_f64, 1.0_f64, 1.0_f64];
             let vbases = separate::collect_base_inequalities(&vprob, &vrs, vprob.validity());
-            let vderived = milp_cuts::vub::DerivedVubIndex::from_bases(
+            let vderived = milp_cuts::DerivedVubIndex::from_bases(
                 &vprob,
                 &vcs,
                 vprob.validity(),

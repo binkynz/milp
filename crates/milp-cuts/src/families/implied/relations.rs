@@ -180,7 +180,7 @@ pub(super) fn collect_relations(
             env.relaxation.col_sides,
             env.scope,
             bases,
-            crate::vub::DerivedWorkMeter::new(build_budget, work, env.control.cancel),
+            crate::vub::derive::DerivedWorkMeter::new(build_budget, work, env.control.cancel),
         ) else {
             return (vubs, vlbs);
         };

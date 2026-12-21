@@ -21,7 +21,7 @@ use milp_exact::{integer, value, wide};
 use crate::bound::{self, effort, kernel, proof};
 use crate::model::{self, column, row};
 use crate::session::{self, snapshot, trail};
-use crate::{slot, state};
+use crate::{scale, slot, state};
 
 /// An exact Farkas proof that the active LP has no feasible point.
 ///
@@ -448,6 +448,7 @@ impl PrimalDual {
         clock: &mut clock::DetClock,
         expected: Binding,
         model: &model::Model,
+        scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<bool, ConfirmationError> {
         let _guard = clock.enter_dummy();
@@ -466,7 +467,9 @@ impl PrimalDual {
         {
             return Err(ConfirmationError::Stale);
         }
-        Ok(proof::Verification::primal_dual(model, state, self)?)
+        Ok(proof::Verification::primal_dual(
+            model, scaling, state, self,
+        )?)
     }
 }
 
@@ -502,7 +505,10 @@ mod tests {
         let mut solver = session::Session::new(
             model,
             policy::SimplexPolicy {
-                crash: policy::Crash::Triangular,
+                dispatch: policy::DispatchPolicy {
+                    crash: policy::Crash::Triangular,
+                    ..policy::DispatchPolicy::default()
+                },
                 ..policy::SimplexPolicy::default()
             },
         );
@@ -681,6 +687,108 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(clk.spent_sub_ticks(), before);
+    }
+
+    #[test]
+    fn verify_primal_dual_rejects_bad_primal_values_and_unordered_multipliers() {
+        let mut build = builder::Builder::new();
+        let x = build.column(fixture::bounds(0, 10)).unwrap();
+        let y = build.column(fixture::bounds(0, 10)).unwrap();
+        build
+            .row(fixture::terms([(x, 1), (y, 1)]), row::Range::AtLeast(3))
+            .unwrap();
+        build
+            .row(fixture::terms([(x, 2), (y, 1)]), row::Range::AtLeast(4))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x, 3), (y, 2)])).unwrap();
+        let mut solver =
+            session::Session::new(Arc::new(build.build()), policy::SimplexPolicy::default());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(100)));
+        let valid = match solver.solve_with_clock(req, None, &mut clk).unwrap() {
+            solve::Outcome::Optimal(view) => view.primal_dual().unwrap().unwrap(),
+            other => panic!("expected Optimal, got {other:?}"),
+        };
+        assert!(
+            solver
+                .verify_primal_dual_with_clock(&valid, &mut clk)
+                .unwrap()
+        );
+
+        let binding = valid.binding();
+        let empty_primal = cert::PrimalDual::new(
+            valid.safe_bound(),
+            valid.multipliers().to_vec(),
+            valid.reduced_costs().to_vec(),
+            Vec::new(),
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&empty_primal, &mut clk)
+                .unwrap()
+        );
+
+        let mut nan_primal = valid.primal_values().to_vec();
+        nan_primal.first_mut().unwrap().1 = f64::NAN;
+        let tampered_nan = cert::PrimalDual::new(
+            valid.safe_bound(),
+            valid.multipliers().to_vec(),
+            valid.reduced_costs().to_vec(),
+            nan_primal,
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&tampered_nan, &mut clk)
+                .unwrap()
+        );
+
+        let mut wrong_primal = valid.primal_values().to_vec();
+        wrong_primal.first_mut().unwrap().1 += 1.0;
+        let tampered_val = cert::PrimalDual::new(
+            valid.safe_bound(),
+            valid.multipliers().to_vec(),
+            valid.reduced_costs().to_vec(),
+            wrong_primal,
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&tampered_val, &mut clk)
+                .unwrap()
+        );
+
+        let mut reversed_primal = valid.primal_values().to_vec();
+        reversed_primal.reverse();
+        let tampered_order = cert::PrimalDual::new(
+            valid.safe_bound(),
+            valid.multipliers().to_vec(),
+            valid.reduced_costs().to_vec(),
+            reversed_primal,
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&tampered_order, &mut clk)
+                .unwrap()
+        );
+
+        let mut reversed_mults = valid.multipliers().to_vec();
+        assert!(reversed_mults.len() >= 2);
+        reversed_mults.reverse();
+        let tampered_mults = cert::PrimalDual::new(
+            valid.safe_bound(),
+            reversed_mults,
+            valid.reduced_costs().to_vec(),
+            valid.primal_values().to_vec(),
+            binding,
+        );
+        assert!(
+            !solver
+                .verify_primal_dual_with_clock(&tampered_mults, &mut clk)
+                .unwrap()
+        );
     }
 
     #[test]

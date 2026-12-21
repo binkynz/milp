@@ -1,6 +1,7 @@
 //! Variable upper/lower bound indexing across structure VUBs, binary implications, and 2-row
 //! bases for generalized flow cover separation.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::domain;
@@ -217,7 +218,11 @@ impl VarBoundsIndex {
                 env.relaxation.col_sides,
                 env.scope,
                 bases,
-                crate::vub::DerivedWorkMeter::new(base_vub_budget, work, env.control.cancel),
+                crate::vub::derive::DerivedWorkMeter::new(
+                    base_vub_budget,
+                    work,
+                    env.control.cancel,
+                ),
             )?;
             built.merge_vub_table_budgeted(
                 env.model.problem,
@@ -474,16 +479,71 @@ fn record_vub(
             entry.vub_cols = rec.cols;
         }
         Some((prev_0, prev_1)) => {
-            entry.validity = joined;
-            entry.vub = Some((prev_0.min(rec.lo), prev_1.min(rec.hi)));
-            entry.vub_rows.extend(rec.rows);
-            entry.vub_cols.extend(rec.cols);
+            if prefers_incomparable(
+                (prev_0, prev_1),
+                !entry.vub_rows.is_empty(),
+                (rec.lo, rec.hi),
+                !rec.rows.is_empty(),
+                rec.lit,
+                env.relaxation.point,
+                true,
+            ) {
+                entry.validity = joined;
+                entry.vub = Some((rec.lo, rec.hi));
+                entry.vub_rows = rec.rows;
+                entry.vub_cols = rec.cols;
+            }
         }
         None => {
             entry.validity = joined;
             entry.vub = Some((rec.lo, rec.hi));
             entry.vub_rows = rec.rows;
             entry.vub_cols = rec.cols;
+        }
+    }
+}
+
+fn eval_bound_at(b0: i128, b1: i128, y_star: f64) -> f64 {
+    let y = if y_star.is_finite() {
+        y_star.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (b0 as f64) * (1.0 - y) + (b1 as f64) * y
+}
+
+fn prefers_incomparable(
+    prev: (i128, i128),
+    prev_has_rows: bool,
+    cand: (i128, i128),
+    cand_has_rows: bool,
+    lit: structure::BinaryLiteral,
+    point: &[f64],
+    is_upper: bool,
+) -> bool {
+    let y_star = separate::literal_value(lit, point);
+    let prev_val = eval_bound_at(prev.0, prev.1, y_star);
+    let cand_val = eval_bound_at(cand.0, cand.1, y_star);
+    match cand_val.total_cmp(&prev_val) {
+        Ordering::Less => is_upper,
+        Ordering::Greater => !is_upper,
+        Ordering::Equal => {
+            if cand_has_rows != prev_has_rows {
+                return cand_has_rows;
+            }
+            let cand_span = cand.1.abs_diff(cand.0);
+            let prev_span = prev.1.abs_diff(prev.0);
+            match cand_span.cmp(&prev_span) {
+                Ordering::Less => is_upper,
+                Ordering::Greater => !is_upper,
+                Ordering::Equal => {
+                    if is_upper {
+                        cand.0 < prev.0
+                    } else {
+                        cand.0 > prev.0
+                    }
+                }
+            }
         }
     }
 }
@@ -528,10 +588,20 @@ fn record_vlb(
             entry.vlb_cols = rec.cols;
         }
         Some((prev_0, prev_1)) => {
-            entry.validity = joined;
-            entry.vlb = Some((prev_0.max(rec.lo), prev_1.max(rec.hi)));
-            entry.vlb_rows.extend(rec.rows);
-            entry.vlb_cols.extend(rec.cols);
+            if prefers_incomparable(
+                (prev_0, prev_1),
+                !entry.vlb_rows.is_empty(),
+                (rec.lo, rec.hi),
+                !rec.rows.is_empty(),
+                rec.lit,
+                env.relaxation.point,
+                false,
+            ) {
+                entry.validity = joined;
+                entry.vlb = Some((rec.lo, rec.hi));
+                entry.vlb_rows = rec.rows;
+                entry.vlb_cols = rec.cols;
+            }
         }
         None => {
             entry.validity = joined;
@@ -1042,5 +1112,235 @@ mod tests {
             .find(|l| l.literal.column == y_vlb_neg)
             .expect("vlb_neg link");
         assert!(!has_upper_one(&link_vlb_neg.vlb_cols, y_vlb_neg));
+    }
+
+    #[test]
+    fn flow_vub_and_vlb_keep_single_origin_premise_when_incomparable() {
+        use std::collections::BTreeMap;
+
+        use milp_model::kernel::cut_proof;
+
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().unwrap();
+        let x = b.add_continuous(0, 100).unwrap();
+        let row_a = b
+            .add_linear_domain(vec![(x, 1), (y, -10)], domain::Range::AtMost(0), tag(0))
+            .unwrap();
+        let row_b = b
+            .add_linear_domain(vec![(x, 1), (y, -4)], domain::Range::AtMost(2), tag(1))
+            .unwrap();
+        let row_c = b
+            .add_linear_domain(vec![(x, 1), (y, -6)], domain::Range::AtLeast(0), tag(2))
+            .unwrap();
+        let row_d = b
+            .add_linear_domain(vec![(x, 1), (y, -2)], domain::Range::AtLeast(2), tag(3))
+            .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let lit = structure::BinaryLiteral::new(y, structure::BinaryPolarity::One);
+        let prem = |id| {
+            vec![(
+                cut_proof::RowPremise::problem(id, domain::Side::Upper, 1, 0),
+                1_i128,
+            )]
+        };
+        let row_id = |rows: &[(cut_proof::RowPremise, i128)]| match rows.first() {
+            Some((cut_proof::RowPremise::Problem { constraint, .. }, _)) => Some(*constraint),
+            _ => None,
+        };
+
+        // End-to-end check through VarBoundsIndex::build in VIPR mode.
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let derived = crate::vub::DerivedVubIndex::from_bases(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            None,
+            &bases,
+        );
+        for &(y_val, exp_vub, exp_vub_row, exp_vlb, exp_vlb_row) in &[
+            (0.2_f64, (0, 10), row_a, (2, 4), row_d),
+            (0.8_f64, (2, 6), row_b, (0, 6), row_c),
+        ] {
+            let point = vec![y_val, 3.0_f64];
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            )
+            .with_derived_vubs(&derived)
+            .with_certified(policy::CertifiedMode::Vipr);
+            let mut work = 0_u64;
+            let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+            let link = idx
+                .links(x)
+                .iter()
+                .find(|l| l.literal == lit)
+                .expect("link for (x, y=1)");
+            assert_eq!(link.vub, Some(exp_vub));
+            assert_eq!(link.vub_rows.len(), 1);
+            assert_eq!(row_id(&link.vub_rows), Some(exp_vub_row));
+            assert_eq!(link.vlb, Some(exp_vlb));
+            assert_eq!(link.vlb_rows.len(), 1);
+            assert_eq!(row_id(&link.vlb_rows), Some(exp_vlb_row));
+        }
+
+        // Order-independence and tie-breaking check directly against record_vub / record_vlb.
+        for &(y_val, exp_vub, exp_vub_row, exp_vlb, exp_vlb_row) in &[
+            (0.2_f64, (0, 10), row_a, (2, 4), row_d),
+            (0.8_f64, (2, 6), row_b, (0, 6), row_c),
+        ] {
+            let point = vec![y_val, 3.0_f64];
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            );
+            for reversed in [false, true] {
+                let mut raw = BTreeMap::new();
+                let vubs = [(0, 10, row_a), (2, 6, row_b)];
+                let vlbs = [(0, 6, row_c), (2, 4, row_d)];
+                let vub_iter: Box<dyn Iterator<Item = &(i128, i128, constraint::Id)>> = if reversed
+                {
+                    Box::new(vubs.iter().rev())
+                } else {
+                    Box::new(vubs.iter())
+                };
+                for &(lo, hi, r) in vub_iter {
+                    super::record_vub(
+                        &mut raw,
+                        &env,
+                        super::BoundRecord {
+                            col: x,
+                            lit,
+                            lo,
+                            hi,
+                            scope: prob.validity(),
+                            rows: prem(r),
+                            cols: Vec::new(),
+                        },
+                    );
+                }
+                let vlb_iter: Box<dyn Iterator<Item = &(i128, i128, constraint::Id)>> = if reversed
+                {
+                    Box::new(vlbs.iter().rev())
+                } else {
+                    Box::new(vlbs.iter())
+                };
+                for &(lo, hi, r) in vlb_iter {
+                    super::record_vlb(
+                        &mut raw,
+                        &env,
+                        super::BoundRecord {
+                            col: x,
+                            lit,
+                            lo,
+                            hi,
+                            scope: prob.validity(),
+                            rows: prem(r),
+                            cols: Vec::new(),
+                        },
+                    );
+                }
+                let entry = raw.get(&(x, lit)).expect("entry");
+                assert_eq!(entry.vub, Some(exp_vub));
+                assert_eq!(entry.vub_rows, prem(exp_vub_row));
+                assert_eq!(entry.vlb, Some(exp_vlb));
+                assert_eq!(entry.vlb_rows, prem(exp_vlb_row));
+            }
+        }
+
+        // Exact LP evaluation tie at y = 0.5: (0, 10) vs (2, 8) both evaluate to 5.0.
+        // Order-independent span tie-break picks (2, 8) for VUB and (0, 10) for VLB.
+        let tie_point = vec![0.5_f64, 5.0_f64];
+        let tie_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &tie_point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        for reversed in [false, true] {
+            let mut raw = BTreeMap::new();
+            let pair = [(0, 10, row_a), (2, 8, row_b)];
+            let iter: Box<dyn Iterator<Item = &(i128, i128, constraint::Id)>> = if reversed {
+                Box::new(pair.iter().rev())
+            } else {
+                Box::new(pair.iter())
+            };
+            for &(lo, hi, r) in iter {
+                super::record_vub(
+                    &mut raw,
+                    &tie_env,
+                    super::BoundRecord {
+                        col: x,
+                        lit,
+                        lo,
+                        hi,
+                        scope: prob.validity(),
+                        rows: prem(r),
+                        cols: Vec::new(),
+                    },
+                );
+                super::record_vlb(
+                    &mut raw,
+                    &tie_env,
+                    super::BoundRecord {
+                        col: x,
+                        lit,
+                        lo,
+                        hi,
+                        scope: prob.validity(),
+                        rows: prem(r),
+                        cols: Vec::new(),
+                    },
+                );
+            }
+            let entry = raw.get(&(x, lit)).expect("tie entry");
+            assert_eq!(entry.vub, Some((2, 8)));
+            assert_eq!(entry.vub_rows, prem(row_b));
+            assert_eq!(entry.vlb, Some((0, 10)));
+            assert_eq!(entry.vlb_rows, prem(row_a));
+        }
+
+        // Exact LP evaluation tie prefers non-empty proof premises over empty premises.
+        let mut raw_prem = BTreeMap::new();
+        super::record_vub(
+            &mut raw_prem,
+            &tie_env,
+            super::BoundRecord {
+                col: x,
+                lit,
+                lo: 2,
+                hi: 8,
+                scope: prob.validity(),
+                rows: Vec::new(),
+                cols: Vec::new(),
+            },
+        );
+        super::record_vub(
+            &mut raw_prem,
+            &tie_env,
+            super::BoundRecord {
+                col: x,
+                lit,
+                lo: 0,
+                hi: 10,
+                scope: prob.validity(),
+                rows: prem(row_a),
+                cols: Vec::new(),
+            },
+        );
+        let entry_prem = raw_prem.get(&(x, lit)).expect("prem tie entry");
+        assert_eq!(entry_prem.vub, Some((0, 10)));
+        assert_eq!(entry_prem.vub_rows, prem(row_a));
     }
 }

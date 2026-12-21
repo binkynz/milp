@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use milp_core::clock;
-use milp_core::index::{self, Key as _};
+use milp_core::index;
 use milp_exact::value;
 
 mod evaluated;
@@ -537,11 +537,13 @@ impl Verification {
     }
 
     // Re-verifies exact weak duality from `cert`'s dyadic row multipliers against `model`,
-    // `state`'s active boxes, and the active objective, and checks that every column's exact
-    // reduced cost matches `cert.reduced_costs()`. Rejects certificates referencing deactivated,
-    // out-of-range, or duplicate rows, or multipliers/reduced costs leaning on steering sides.
+    // `state`'s active boxes, and the active objective, checks that every column's exact reduced
+    // cost matches `cert.reduced_costs()`, and checks that `cert.primal_values()` matches the
+    // verified active iterate in ascending column order. Rejects deactivated, out-of-range,
+    // duplicate, or out-of-order rows, or multipliers/reduced costs leaning on steering sides.
     pub(crate) fn primal_dual(
         model: &model::Model,
+        scaling: &scale::Scaling,
         state: &state::State,
         cert: &certificate::PrimalDual,
     ) -> Result<bool, session::InvariantError> {
@@ -549,24 +551,15 @@ impl Verification {
             return Ok(false);
         };
         let multipliers = cert.multipliers();
-        if multipliers
-            .iter()
-            .any(|&(row, _)| state.rows().deactivated(slot::Row::from(row)))
-        {
-            return Ok(false);
-        }
-        let row_count = usize::try_from(model.rows()).map_err(|_| session::InvariantError {
-            at: "verification::primal_dual",
-        })?;
-        let mut seen = vec![false; row_count];
+        let mut prev_row: Option<row::Id> = None;
         for &(row, _) in multipliers {
-            let Some(flag) = seen.get_mut(slot::Row::from(row).slot()) else {
-                return Ok(false);
-            };
-            if *flag {
+            if prev_row.is_some_and(|prev| row <= prev)
+                || row.get() >= model.rows()
+                || state.rows().deactivated(slot::Row::from(row))
+            {
                 return Ok(false);
             }
-            *flag = true;
+            prev_row = Some(row);
         }
         let objective = crate::bound::active_objective(model, state)?;
         let listed = multiplier::Multipliers::from_listed(model.rows(), multipliers)?;
@@ -597,6 +590,20 @@ impl Verification {
                 return Ok(false);
             };
             if !same_exact_value(expected_rc, rc.value()) {
+                return Ok(false);
+            }
+        }
+        let primal = cert.primal_values();
+        if primal.len() != expected_cols {
+            return Ok(false);
+        }
+        for (idx, &(col, val)) in primal.iter().enumerate() {
+            if usize::try_from(col.get()).ok() != Some(idx) || !val.is_finite() {
+                return Ok(false);
+            }
+            let var = slot::Var::from(col);
+            let expected = state.primal().value(var)? * scaling.column_factor(var);
+            if !expected.is_finite() || val.to_bits() != expected.to_bits() {
                 return Ok(false);
             }
         }

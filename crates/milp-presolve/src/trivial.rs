@@ -273,19 +273,28 @@ fn solve_tiny_integer_component(
     let Some(opt_point) = best_point else {
         let witness = comp
             .rows
-            .first()
-            .and_then(|&r| ws.form.rows.get(r).and_then(|rw| rw.orig_id))
+            .iter()
+            .find_map(|&r| {
+                ws.form
+                    .rows
+                    .get(r)
+                    .and_then(|rw| rw.orig_id)
+                    .map(record::RowRef::Original)
+            })
             .or_else(|| {
                 comp.indicators
                     .first()
                     .and_then(|&i| ws.form.indicators.get(i).and_then(|ind| ind.orig_id))
+                    .map(record::RowRef::Original)
             })
             .or_else(|| {
                 comp.cardinalities
                     .first()
                     .and_then(|&k| ws.form.cardinalities.get(k).and_then(|c| c.orig_id))
+                    .map(record::RowRef::Original)
             })
-            .unwrap_or_else(|| problem::constraint::Id::new(0));
+            .or_else(|| comp.rows.first().and_then(|&r| ws.row_ref(r)))
+            .unwrap_or(record::RowRef::Synthetic(u32::MAX));
         let c = record::Contradiction::Row {
             row: witness,
             least: 0,

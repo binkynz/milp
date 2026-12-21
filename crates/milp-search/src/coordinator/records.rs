@@ -172,7 +172,7 @@ pub(crate) fn run_bounded_symmetry(
         let det = milp_sym::detect_symmetries(
             problem,
             mip_policy.symmetry,
-            milp_sym::graph::DetectionContext::default(),
+            milp_sym::DetectionContext::default(),
             cancel,
             frame.clock_mut(),
         )?;
@@ -182,7 +182,7 @@ pub(crate) fn run_bounded_symmetry(
         Ok(milp_sym::detect_symmetries(
             problem,
             mip_policy.symmetry,
-            milp_sym::graph::DetectionContext::default(),
+            milp_sym::DetectionContext::default(),
             cancel,
             clk,
         )?)

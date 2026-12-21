@@ -52,7 +52,7 @@ impl fmt::Debug for DetectionContext<'_> {
 
 /// Exact edge label separating linear, indicator, cardinality, and tie roles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EdgeColor {
+pub(crate) enum EdgeColor {
     /// Linear row coefficient `a_ij`.
     Linear(i64),
     /// Native indicator incidence (`is_literal` marks the trigger column;
@@ -69,28 +69,12 @@ pub enum EdgeColor {
     Tie(i64),
 }
 
-/// Deterministic role descriptor for one vertex in [`SymGraph`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VertexRole {
-    /// Model column at `problem::column::Id::slot()`.
-    Column(usize),
-    /// Linear constraint vertex indexed into `Problem::constraints()`.
-    LinearConstraint(usize),
-    /// Indicator constraint vertex indexed into `Problem::constraints()`.
-    IndicatorConstraint(usize),
-    /// Cardinality constraint vertex indexed into `Problem::constraints()`.
-    CardinalityConstraint(usize),
-    /// Lexicographic tie-break coordinate vertex.
-    TieCoordinate(u32),
-}
-
 /// CSR adjacency slice plus initial color assignment for colored 1-WL search.
 #[derive(Clone, Debug)]
-pub struct SymGraph {
+pub(crate) struct SymGraph {
     num_cols: usize,
     num_verts: usize,
     num_colors: usize,
-    roles: Vec<VertexRole>,
     init_colors: Vec<u32>,
     row_offsets: Vec<usize>,
     adj_targets: Vec<u32>,
@@ -112,7 +96,7 @@ pub enum GraphError {
 
 impl SymGraph {
     /// Builds the exact colored bipartite graph from `problem` under `ctx`.
-    pub fn from_problem(
+    pub(crate) fn from_problem(
         problem: &problem::Problem,
         ctx: DetectionContext<'_>,
         clock: &mut clock::DetClock,
@@ -143,23 +127,14 @@ impl SymGraph {
         }
 
         let col_obj_profiles = build::canonical_objective_profiles(problem, clock)?;
-        let mut roles = Vec::with_capacity(num_verts);
         let mut sigs = Vec::with_capacity(num_verts);
         let mut edges = build::EdgeListBuilder::with_vertices(num_verts);
 
-        build::populate_column_vertices(
-            problem,
-            &frozen_cols,
-            &col_obj_profiles,
-            &mut roles,
-            &mut sigs,
-            clock,
-        );
+        build::populate_column_vertices(problem, &frozen_cols, &col_obj_profiles, &mut sigs, clock);
 
         let mut v_cursor = num_cols;
         let mut out = build::GraphBuildOut {
             v_cursor: &mut v_cursor,
-            roles: &mut roles,
             sigs: &mut sigs,
             edges: &mut edges,
         };
@@ -170,7 +145,7 @@ impl SymGraph {
             problem,
             ctx.tie_action,
             &tie_coords,
-            &mut roles,
+            &mut v_cursor,
             &mut sigs,
             &mut edges,
             clock,
@@ -184,7 +159,6 @@ impl SymGraph {
             num_cols,
             num_verts,
             num_colors,
-            roles,
             init_colors,
             row_offsets,
             adj_targets,
@@ -195,54 +169,42 @@ impl SymGraph {
 
     /// Number of column vertices (`0..num_cols`).
     #[must_use]
-    pub const fn num_cols(&self) -> usize {
+    pub(crate) const fn num_cols(&self) -> usize {
         self.num_cols
     }
 
     /// Total number of graph vertices.
     #[must_use]
-    pub const fn num_verts(&self) -> usize {
+    pub(crate) const fn num_verts(&self) -> usize {
         self.num_verts
     }
 
     /// Distinct initial color class count.
     #[must_use]
-    pub const fn num_colors(&self) -> usize {
+    pub(crate) const fn num_colors(&self) -> usize {
         self.num_colors
     }
 
     /// Returns whether at least one initial color cell contains two or more columns.
     #[must_use]
-    pub const fn has_symmetric_candidate_columns(&self) -> bool {
+    pub(crate) const fn has_symmetric_candidate_columns(&self) -> bool {
         self.has_non_singleton_col_cell
     }
 
     /// Initial vertex color indices in `0..num_colors`.
     #[must_use]
-    pub fn init_colors(&self) -> &[u32] {
+    pub(crate) fn init_colors(&self) -> &[u32] {
         &self.init_colors
     }
 
-    /// Vertex roles indexed by vertex id.
-    #[must_use]
-    pub fn roles(&self) -> &[VertexRole] {
-        &self.roles
-    }
-
     /// Neighbor `(target_vertex, edge_color)` slices for vertex `v`.
-    pub fn neighbors(&self, v: usize) -> Option<(&[u32], &[EdgeColor])> {
+    pub(crate) fn neighbors(&self, v: usize) -> Option<(&[u32], &[EdgeColor])> {
         let start = *self.row_offsets.get(v)?;
         let end = *self.row_offsets.get(v.checked_add(1)?)?;
         let targets = self.adj_targets.get(start..end)?;
         let colors = self.adj_colors.get(start..end)?;
 
         Some((targets, colors))
-    }
-
-    /// Returns the total edge count (counting undirected adjacency entries).
-    #[must_use]
-    pub fn num_adj_entries(&self) -> usize {
-        self.adj_targets.len()
     }
 }
 

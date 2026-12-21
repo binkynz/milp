@@ -462,7 +462,7 @@ fn solve_completion_inner(
         None => Arc::new(ob.build()),
     };
     let mut primary_pol = request.policy.to_simplex_policy();
-    primary_pol.crash = simplex_policy::Crash::Auto;
+    primary_pol.dispatch.crash = simplex_policy::Crash::Auto;
     primary_pol.bound = simplex_policy::BoundEvaluationPolicy::SteeringOnly;
 
     let solve_pivots = budget
@@ -492,7 +492,7 @@ fn solve_completion_inner(
         && !clock.is_frame_expired()
     {
         let mut strict_pol = primary_pol;
-        strict_pol.crash = simplex_policy::Crash::Off;
+        strict_pol.dispatch.crash = simplex_policy::Crash::Off;
         strict_pol.perturbation.mode = simplex_policy::Perturbation::Off;
         strict_pol.numerical.feasibility.primal = 1.0e-12;
         strict_pol.numerical.feasibility.dual = 1.0e-12;

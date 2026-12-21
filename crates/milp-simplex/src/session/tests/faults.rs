@@ -379,7 +379,10 @@ fn a_batch_charged_as_rows_is_the_appends_one_at_a_time() {
         ] {
             for hypersparsity in [policy::Hypersparsity::On, policy::Hypersparsity::Off] {
                 let settings = policy::SimplexPolicy {
-                    hypersparsity,
+                    dispatch: policy::DispatchPolicy {
+                        hypersparsity,
+                        ..policy::DispatchPolicy::default()
+                    },
                     pricing: policy::PricingPolicy {
                         devex,
                         ..policy::PricingPolicy::default()

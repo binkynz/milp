@@ -169,6 +169,13 @@ pub fn complete_on_working_lp_with_cutoff(
     let restore_sub = lp.restore_charge_sub_ticks(clk.weights());
     let mark = lp.mark();
     let saved_reduced_costs = lp.take_reduced_costs();
+    // Capture a basis fallback only if the first polish rung would rescale or rebuild.
+    let needs_fallback = simplex_policy::Polish::LADDER.first().is_some_and(|rung| {
+        let base = lp.simplex.policy();
+        rung.start() == simplex_policy::PolishStart::Cold
+            || rung.apply(base).scaling.mode != base.scaling.mode
+    });
+    let fallback_basis = needs_fallback.then(|| lp.capture_basis(basis::CaptureWeights::Include));
     let attempt = fix_and_resolve(
         lp,
         km,
@@ -183,7 +190,19 @@ pub fn complete_on_working_lp_with_cutoff(
     );
 
     lp.undo(mark)?;
-    lp.resume(&hold)?;
+    if let Err(err) = lp.resume(&hold) {
+        match (err, fallback_basis.as_ref()) {
+            (
+                session::SessionError::Hold {
+                    error: simplex_session::hold::Error::Stale,
+                },
+                Some(fallback),
+            ) => {
+                lp.load_basis_or_adapt(fallback)?;
+            }
+            (err, _) => return Err(err),
+        }
+    }
     lp.restore_reduced_costs(saved_reduced_costs);
     lp.settle_owed(clk);
     let _ = frame.finish();

@@ -188,7 +188,10 @@ fn per_level_overrides_resolve_independently_and_can_override_unsettled_to_stop(
         p2.search.lex_hold.unsettled_exact,
         mip_policy::UnsettledExactMode::DropHold
     );
-    assert_eq!(derived.simplex.method, simplex_policy::Method::Auto);
+    assert_eq!(
+        derived.simplex.dispatch.method,
+        simplex_policy::Method::Auto
+    );
 }
 
 #[test]

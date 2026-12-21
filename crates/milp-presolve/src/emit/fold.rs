@@ -40,11 +40,10 @@ pub(crate) fn first_empty_row_contradiction(
             None => None,
         };
         if rem_lo.is_some_and(|l| l > 0) || rem_hi.is_some_and(|u| u < 0) {
-            let row_id = row
-                .orig_id
-                .unwrap_or_else(|| problem::constraint::Id::new(u32::try_from(r_idx).unwrap_or(0)));
             return Ok(Some(record::Contradiction::Row {
-                row: row_id,
+                row: ws
+                    .row_ref(r_idx)
+                    .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
                 least: constant_shift,
                 most: constant_shift,
             }));

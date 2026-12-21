@@ -60,7 +60,7 @@ impl session::Session {
         ]
         .into_iter()
         .fold(0, u64::saturating_add);
-        let restored = match self.spec.settings.method {
+        let restored = match self.spec.settings.dispatch.method {
             policy::Method::Dual => {
                 common.saturating_add(self.engines.dual().pricing().footprint())
             }
@@ -69,7 +69,7 @@ impl session::Session {
                 .saturating_add(self.engines.dual().pricing().footprint())
                 .saturating_add(self.engines.primal_footprint()),
             policy::Method::Auto => {
-                if self.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm {
+                if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
                     common.saturating_add(self.engines.dual().pricing().footprint())
                 } else {
                     common
@@ -125,14 +125,14 @@ impl session::Session {
             .state
             .footprint()
             .saturating_add(self.basis.footprint());
-        let built = match self.spec.settings.method {
+        let built = match self.spec.settings.dispatch.method {
             policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
             policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
             policy::Method::Sifting => common
                 .saturating_add(self.engines.dual().footprint())
                 .saturating_add(self.engines.primal_footprint()),
             policy::Method::Auto => {
-                if self.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm {
+                if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
                     common.saturating_add(self.engines.dual().footprint())
                 } else {
                     common
@@ -153,14 +153,14 @@ impl session::Session {
             .state
             .footprint()
             .saturating_add(self.basis.footprint());
-        match self.spec.settings.method {
+        match self.spec.settings.dispatch.method {
             policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
             policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
             policy::Method::Sifting => common
                 .saturating_add(self.engines.dual().footprint())
                 .saturating_add(self.engines.primal_footprint()),
             policy::Method::Auto => {
-                if self.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm {
+                if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
                     common.saturating_add(self.engines.dual().footprint())
                 } else {
                     common
@@ -177,14 +177,14 @@ impl session::Session {
             .state
             .resumed_footprint(&self.state)
             .saturating_add(self.basis.footprint());
-        match self.spec.settings.method {
+        match self.spec.settings.dispatch.method {
             policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
             policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
             policy::Method::Sifting => common
                 .saturating_add(self.engines.dual().footprint())
                 .saturating_add(self.engines.primal_footprint()),
             policy::Method::Auto => {
-                if self.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm {
+                if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
                     common.saturating_add(self.engines.dual().footprint())
                 } else {
                     common
@@ -203,6 +203,7 @@ impl session::Session {
         let copied = self.hold_footprint();
         let hold = self.history.hot.hold(
             self.history.trail.mark(),
+            self.spec.settings,
             &self.state,
             &self.basis,
             &self.engines,
@@ -220,6 +221,9 @@ impl session::Session {
     /// not currently standing at the hold's mark.
     pub fn resume(&mut self, hold: &hold::Hold) -> Result<(), hold::Error> {
         let saved = self.history.hot.resume(*hold, &self.history.trail)?;
+        if self.spec.settings != saved.settings() {
+            return Err(hold::Error::Stale);
+        }
 
         self.history.continuation = driver::Continuation::Fresh;
         let common = self
@@ -229,14 +233,14 @@ impl session::Session {
         let saved_primal = saved
             .primal()
             .map_or(0, crate::primal::HeldPrimal::footprint);
-        let copied = match self.spec.settings.method {
+        let copied = match self.spec.settings.dispatch.method {
             policy::Method::Dual => common.saturating_add(saved.dual().footprint()),
             policy::Method::Primal => common.saturating_add(saved_primal),
             policy::Method::Sifting => common
                 .saturating_add(saved.dual().footprint())
                 .saturating_add(saved_primal),
             policy::Method::Auto => {
-                if self.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm {
+                if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
                     common.saturating_add(saved.dual().footprint())
                 } else {
                     common

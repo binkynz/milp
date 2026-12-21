@@ -36,17 +36,17 @@ fn searched_trees_report_progress_across_ladder() {
         let again = built.solve(&opts).unwrap();
         let stats = out.stats();
         assert!(out.is_optimal(), "n={n}");
-        assert_eq!(stats.tree_progress_ppm, again.stats().tree_progress_ppm);
+        assert_eq!(stats.tree.ppm, again.stats().tree.ppm);
         assert_eq!(
-            stats.tree_remaining_work_units,
-            again.stats().tree_remaining_work_units
+            stats.tree.remaining_work_units,
+            again.stats().tree.remaining_work_units
         );
-        assert!(stats.tree_progress_ppm <= 1_000_000, "n={n}");
+        assert!(stats.tree.ppm <= 1_000_000, "n={n}");
         if stats.nodes > 1 {
             // The optimality proof prunes every node still open, so the whole tree closes.
             searched += 1;
-            assert_eq!(stats.tree_progress_ppm, 1_000_000, "n={n}: {stats:?}");
-            assert_eq!(stats.tree_remaining_work_units, Some(0), "n={n}");
+            assert_eq!(stats.tree.ppm, 1_000_000, "n={n}: {stats:?}");
+            assert_eq!(stats.tree.remaining_work_units, Some(0), "n={n}");
         }
     }
     assert!(searched > 0, "ladder never branched");
@@ -63,8 +63,8 @@ fn models_solved_without_a_tree_report_no_progress() {
         .solve(&options::Options::default())
         .unwrap();
     assert!(out.is_optimal());
-    assert_eq!(out.stats().tree_progress_ppm, 0);
-    assert_eq!(out.stats().tree_remaining_work_units, None);
+    assert_eq!(out.stats().tree.ppm, 0);
+    assert_eq!(out.stats().tree.remaining_work_units, None);
 }
 
 /// Collects `(work, ppm, remaining)` from every committed epoch.
@@ -116,9 +116,9 @@ fn epoch_events_carry_the_tree_estimate_across_ladder() {
         );
         // A proof after the last commit closes the open weight, so statistics end at one.
         assert!(out.is_optimal(), "n={n}");
-        assert!(last_ppm <= out.stats().tree_progress_ppm, "n={n}");
-        assert_eq!(out.stats().tree_progress_ppm, 1_000_000, "n={n}");
-        assert_eq!(out.stats().tree_remaining_work_units, Some(0), "n={n}");
+        assert!(last_ppm <= out.stats().tree.ppm, "n={n}");
+        assert_eq!(out.stats().tree.ppm, 1_000_000, "n={n}");
+        assert_eq!(out.stats().tree.remaining_work_units, Some(0), "n={n}");
         if last_ppm == 1_000_000 {
             assert_eq!(last_remaining, Some(0), "n={n}");
         }
@@ -318,7 +318,7 @@ fn partial_multi_block_stop_never_reports_closed_tree_progress() {
         let out = built.solve(&opts).unwrap();
         if !out.is_optimal() {
             assert!(
-                out.stats().tree_progress_ppm < 1_000_000,
+                out.stats().tree.ppm < 1_000_000,
                 "budget={budget}: open multi-block MIP falsely reported closed tree_progress_ppm"
             );
         }

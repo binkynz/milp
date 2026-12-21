@@ -267,8 +267,8 @@ impl DualSub {
         clock: &mut clock::DetClock,
     ) -> Result<Option<DualSub>, session::InvariantError> {
         let mut sub_policy = *settings;
-        sub_policy.method = policy::Method::Dual;
-        sub_policy.crash = policy::Crash::Off;
+        sub_policy.dispatch.method = policy::Method::Dual;
+        sub_policy.dispatch.crash = policy::Crash::Off;
         sub_policy.bound = policy::BoundEvaluationPolicy::SteeringOnly;
 
         let total_vars = model.columns().saturating_add(model.rows()) as usize;
@@ -365,7 +365,7 @@ impl DualSub {
             clock.record(clock::CounterFamily::Scan, ops);
         }
         if self.has_feasible_primal_basis {
-            self.policy.method = policy::Method::Primal;
+            self.policy.dispatch.method = policy::Method::Primal;
         }
         self.rebuild_submodel(model, state, working_set, clock)
     }
@@ -426,7 +426,7 @@ impl DualSub {
         self.cum_pivots = self.cum_pivots.saturating_add(d_piv);
         self.cum_flips = self.cum_flips.saturating_add(d_flips);
 
-        let primal_bail = if self.policy.method == policy::Method::Primal {
+        let primal_bail = if self.policy.dispatch.method == policy::Method::Primal {
             self.primal_pivots = self.primal_pivots.saturating_add(d_piv);
             let primal_cap = u64::from(rows).saturating_mul(2).max(512);
             after.search.deferred_perturbations > 0 || self.primal_pivots > primal_cap
@@ -437,7 +437,8 @@ impl DualSub {
             .saturating_mul(4)
             .max(self.cum_pivots.saturating_mul(3))
             .max(512);
-        if (self.policy.method == policy::Method::Dual && self.cum_flips > flip_cap) || primal_bail
+        if (self.policy.dispatch.method == policy::Method::Dual && self.cum_flips > flip_cap)
+            || primal_bail
         {
             self.sub_session = None;
             return Ok(DualSubOutcome::BailOut);

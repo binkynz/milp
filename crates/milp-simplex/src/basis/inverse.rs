@@ -37,7 +37,7 @@ impl Inverse {
             factor: factor::Factor::new(
                 scaling.rows(),
                 scaling.structurals(),
-                policy.hypersparsity,
+                policy.dispatch.hypersparsity,
                 policy.refactor.trigger,
                 policy.refactor.dense_bump,
             ),

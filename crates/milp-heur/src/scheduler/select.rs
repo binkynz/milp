@@ -89,7 +89,7 @@ impl super::HeurScheduler {
         let explore_bonus = super::DEFAULT_EXPLORATION_COEFF / ((acc.calls as f64) + 1.0).sqrt();
         let shift = i32::try_from(
             acc.consecutive_misses
-                .min(self.config.max_miss_backoff_shift),
+                .min(self.config.adaptation.max_miss_backoff_shift),
         )
         .unwrap_or(5);
         let backoff = 0.5_f64.powi(shift);
@@ -129,8 +129,8 @@ impl super::HeurScheduler {
         let acc = self.tree_cooldown_account(rule);
         let base = Self::base_cooldown_sub_ticks(rule, expected_cost_sub_ticks, submip);
         let max_shift = match rule.lns_class() {
-            heur::LnsClass::Standard => self.config.max_miss_backoff_shift,
-            heur::LnsClass::Lns => self.config.max_lns_backoff_shift,
+            heur::LnsClass::Standard => self.config.adaptation.max_miss_backoff_shift,
+            heur::LnsClass::Lns => self.config.adaptation.max_lns_backoff_shift,
         };
         let shift = acc
             .consecutive_misses
@@ -201,7 +201,7 @@ impl super::HeurScheduler {
                 let gap_decay = if regime.incumbent_state().is_absent() {
                     1.0
                 } else {
-                    (-self.config.gap_decay_rate * (1.0 - w.normalized_gap)).exp()
+                    (-self.config.adaptation.gap_decay_rate * (1.0 - w.normalized_gap)).exp()
                 };
                 let pre_inc_rens_scale =
                     if rule == heur::RuleFamily::Rens && regime.incumbent_state().is_absent() {
@@ -234,8 +234,8 @@ impl super::HeurScheduler {
         let base_roi = (0.65 * acc.ema_roi + 0.35 * laplace_rate + explore_bonus) * cost_norm;
 
         let max_shift = match rule.lns_class() {
-            heur::LnsClass::Standard => self.config.max_miss_backoff_shift,
-            heur::LnsClass::Lns => self.config.max_lns_backoff_shift,
+            heur::LnsClass::Standard => self.config.adaptation.max_miss_backoff_shift,
+            heur::LnsClass::Lns => self.config.adaptation.max_lns_backoff_shift,
         };
         let shift = i32::try_from(acc.consecutive_misses.min(max_shift)).unwrap_or(5);
         let backoff = 0.5_f64.powi(shift);
@@ -418,13 +418,13 @@ impl super::HeurScheduler {
         let w = regime.steering();
         let lp_delta = node_lp_sub_ticks.saturating_sub(self.credits.last_live_dive_lp_sub_ticks);
         if lp_delta > 0 {
-            let live_share = self.config.live_dive_lp_share
+            let live_share = self.config.live_dive.lp_share
                 * (0.40 + 0.50 * w.primal_urgency + 0.35 * w.primal_weight);
             self.credits.live_dive_sub_ticks = self
                 .credits
                 .live_dive_sub_ticks
                 .saturating_add(account::scale_sub_ticks(lp_delta, live_share))
-                .min(self.config.live_dive_max_sub_ticks.saturating_mul(2));
+                .min(self.config.live_dive.max_sub_ticks.saturating_mul(2));
             self.credits.last_live_dive_lp_sub_ticks = node_lp_sub_ticks;
         }
 
@@ -432,10 +432,11 @@ impl super::HeurScheduler {
         let miss_shift = self.live_dive_account(arm).consecutive_misses.min(4);
         let min_cost = self
             .config
-            .live_dive_min_sub_ticks
+            .live_dive
+            .min_sub_ticks
             .checked_shl(miss_shift)
-            .unwrap_or(self.config.live_dive_max_sub_ticks)
-            .min(self.config.live_dive_max_sub_ticks);
+            .unwrap_or(self.config.live_dive.max_sub_ticks)
+            .min(self.config.live_dive.max_sub_ticks);
         if self.credits.live_dive_sub_ticks < min_cost {
             return None;
         }
@@ -443,7 +444,7 @@ impl super::HeurScheduler {
             self.credits.live_dive_sub_ticks,
             (0.40 + 0.40 * w.primal_urgency).clamp(0.25, 0.85),
         )
-        .clamp(min_cost, self.config.live_dive_max_sub_ticks);
+        .clamp(min_cost, self.config.live_dive.max_sub_ticks);
         let budget = self
             .scale_rule_budget(
                 heur::RuleFamily::Dive(arm),

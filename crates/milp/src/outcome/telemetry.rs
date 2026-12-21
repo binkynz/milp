@@ -140,3 +140,113 @@ impl WarmStart {
         &self.values
     }
 }
+
+/// Root-stage deterministic work-unit breakdown reported on [`PhaseWork::root`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RootPhaseWork {
+    /// Initial presolve reductions, probing, and structural analysis.
+    pub presolve: u64,
+    /// Root relaxation LP solving and held-row switching.
+    pub root_lp: u64,
+    /// Root cutting-plane separation, selection, and bound fixing.
+    pub root_cuts: u64,
+    /// Root-stage primal heuristics, pre-LP race, and feasibility pump.
+    pub root_heuristics: u64,
+}
+
+/// Search-tree deterministic work-unit breakdown reported on [`PhaseWork::tree`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreePhaseWork {
+    /// Search-tree node LP relaxations and settlement solves.
+    pub node_lp: u64,
+    /// Strong-branching probes, pseudocost scoring, and candidate selection.
+    pub strong_branching: u64,
+    /// Tree-node cutting-plane separation and pool maintenance.
+    pub tree_cuts: u64,
+    /// Domain, symmetry, and conflict clause propagation.
+    pub propagation_conflict: u64,
+    /// Tree-stage primal heuristics.
+    pub tree_heuristics: u64,
+    /// Inline large-neighborhood search and polishing sub-MIP solves.
+    pub sub_mip: u64,
+    /// Search-tree restarts, delta sync, and lexicographic handoffs.
+    pub restart_lex_handoff: u64,
+    /// Worker work outside every other phase (path rewinds, basis captures, clause merges).
+    pub node_overhead: u64,
+}
+
+/// LP work-unit attribution split between heuristics and relaxations reported on [`PhaseWork::lp`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LpWorkBreakdown {
+    /// Deterministic work units spent inside heuristic LP solves.
+    pub heur_lp_work_units: u64,
+    /// Deterministic work units spent inside root and tree relaxation LP solves.
+    pub node_lp_work_units: u64,
+}
+
+/// Per-phase deterministic work-unit breakdown reported on [`Stats::phases`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhaseWork {
+    /// Root-stage phase work-unit totals.
+    pub root: RootPhaseWork,
+    /// Search-tree phase work-unit totals.
+    pub tree: TreePhaseWork,
+    /// LP work-unit attribution split between heuristics and relaxations.
+    pub lp: LpWorkBreakdown,
+}
+
+/// Estimated progress of the latest branch-and-bound tree reported on [`Stats::tree`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeProgress {
+    /// Estimated progress of the latest branch-and-bound tree, in parts per million: its work
+    /// so far over its forecast total work, exactly `1_000_000` only once the tree closed (`0`
+    /// when no tree was searched).
+    pub ppm: u32,
+    /// Estimated work units the latest tree still needs, forecast from its tree weight, sum of
+    /// subtree gaps, and leaf frequency; `None` until the tree has measured work.
+    pub remaining_work_units: Option<u64>,
+}
+
+/// First and final incumbent attributions reported on [`Stats::incumbents`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IncumbentSummary {
+    /// Attribution of the first verified incumbent of the solve, if any.
+    pub first: Option<IncumbentAttribution>,
+    /// Attribution of the final reported incumbent of the solve, if any.
+    pub final_incumbent: Option<IncumbentAttribution>,
+}
+
+/// Aggregate deterministic search metrics reported on every [`super::Outcome`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Total branch-and-bound nodes processed across levels.
+    pub nodes: u64,
+    /// Total dual simplex LP solves executed.
+    pub lp_solves: u64,
+    /// Total dual simplex pivots performed.
+    pub simplex_pivots: u64,
+    /// Total cutting planes applied.
+    pub cuts_applied: u64,
+    /// Total conflict clauses learned.
+    pub clauses_learned: u64,
+    /// Total domain tightenings propagated outside branching decisions.
+    pub tightenings: u64,
+    /// Total global search restarts performed.
+    pub restarts: u64,
+    /// Total deterministic work units expended (`1` work unit = `1,024` sub-ticks;
+    /// `1,024` work units = `1` coarse tick).
+    pub work_units: u64,
+    /// Per-phase deterministic work-unit breakdown across all 12 canonical search phases.
+    pub phases: PhaseWork,
+    /// Estimated progress and remaining-work forecast for the latest branch-and-bound tree.
+    pub tree: TreeProgress,
+    /// Attribution of the first and final verified incumbents of the solve, if any.
+    pub incumbents: IncumbentSummary,
+}

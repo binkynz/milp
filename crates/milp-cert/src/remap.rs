@@ -9,19 +9,71 @@ use milp_core::space::node as space_node;
 
 use crate::{self as cert, basis, dag, stitch};
 
-/// Stitches completed [`stitch::WorkerProofFragment`] batches into `dag` and `tree_nodes`
-/// in ascending canonical [`milp_core::clock::WorkerId`] order (`0..W`).
+/// Verifies that a `Global`-scoped `Unsplit` step discharges complementary integer-split
+/// `Assumption` steps and leaks no undischarged non-`Global` assumptions from either branch.
+pub(crate) fn verify_global_unsplit_discharge(
+    proof_dag: &dag::ProofDag,
+    first_derived: basis::ProofStepId,
+    first_asm: basis::ProofStepId,
+    second_derived: basis::ProofStepId,
+    second_asm: basis::ProofStepId,
+) -> Result<(), cert::ViprError> {
+    unsplit_check::verify_global_unsplit_discharge(
+        proof_dag,
+        first_derived,
+        first_asm,
+        second_derived,
+        second_asm,
+    )
+}
+
+/// Rollback token restoring `dag` and `tree_nodes` if post-stitch cap accounting fails.
+pub(crate) struct StitchUndo {
+    dag_mark: usize,
+    tree_undo: BTreeMap<space_node::NodeId, Option<cert::BranchRecord>>,
+}
+
+impl StitchUndo {
+    pub(crate) fn rollback(
+        self,
+        dag: &mut dag::ProofDag,
+        tree_nodes: &mut BTreeMap<space_node::NodeId, cert::BranchRecord>,
+    ) {
+        dag.truncate(self.dag_mark);
+        for (nid, prev) in self.tree_undo {
+            match prev {
+                Some(rec) => {
+                    tree_nodes.insert(nid, rec);
+                }
+                None => {
+                    tree_nodes.remove(&nid);
+                }
+            }
+        }
+    }
+}
+
+/// Stitches completed [`stitch::WorkerProofFragment`] batches into `dag` and `tree_nodes`,
+/// in ascending canonical [`milp_core::clock::WorkerId`] order (`0..W`), returning a
+/// [`StitchUndo`] token so callers can revert committed mutations if a subsequent `proof_cap`
+/// check fails.
 ///
 /// Validates strict acyclicity (`local_dep < step_index`, `global_dep < committed_len`),
 /// merges partial open-node children consistently, and forbids conflicting worker ownership
 /// across closed leaves or branches.
-pub(crate) fn stitch_epoch_fragments(
+pub(crate) fn stitch_epoch_fragments_undo(
     dag: &mut dag::ProofDag,
     tree_nodes: &mut BTreeMap<space_node::NodeId, cert::BranchRecord>,
     mut fragments: Vec<stitch::WorkerProofFragment>,
-) -> Result<u64, cert::ViprError> {
+) -> Result<(u64, StitchUndo), cert::ViprError> {
     if fragments.is_empty() {
-        return Ok(0);
+        return Ok((
+            0,
+            StitchUndo {
+                dag_mark: dag.nodes().len(),
+                tree_undo: BTreeMap::new(),
+            },
+        ));
     }
 
     fragments.sort_by_key(stitch::WorkerProofFragment::worker);
@@ -43,6 +95,7 @@ pub(crate) fn stitch_epoch_fragments(
     let result = (|| -> Result<u64, cert::ViprError> {
         let mut new_node_bytes = 0_u64;
         for frag in fragments {
+            validate_fragment_tree_structure(tree_nodes, &frag.tree_nodes)?;
             let local_to_global = append_fragment_steps(dag, tree_nodes, &frag)?;
             new_node_bytes = new_node_bytes.saturating_add(merge_fragment_tree(
                 dag,
@@ -55,21 +108,17 @@ pub(crate) fn stitch_epoch_fragments(
         Ok(new_node_bytes)
     })();
 
-    if result.is_err() {
-        dag.truncate(dag_mark);
-        for (nid, prev) in tree_undo {
-            match prev {
-                Some(rec) => {
-                    tree_nodes.insert(nid, rec);
-                }
-                None => {
-                    tree_nodes.remove(&nid);
-                }
-            }
+    let undo = StitchUndo {
+        dag_mark,
+        tree_undo,
+    };
+    match result {
+        Ok(new_node_bytes) => Ok((new_node_bytes, undo)),
+        Err(err) => {
+            undo.rollback(dag, tree_nodes);
+            Err(err)
         }
     }
-
-    result
 }
 
 struct RemapCtx<'a> {
@@ -91,11 +140,10 @@ fn is_strict_ancestor(
         .saturating_add(ctx.frag_nodes.len())
         .saturating_add(1);
     for _ in 0..max_hops {
-        let parent = ctx
-            .tree_nodes
-            .get(&cur)
-            .and_then(|r| r.parent)
-            .or_else(|| ctx.frag_nodes.get(&cur).and_then(|r| r.parent));
+        let parent = match ctx.tree_nodes.get(&cur) {
+            Some(rec) => rec.parent,
+            None => ctx.frag_nodes.get(&cur).and_then(|r| r.parent),
+        };
         let Some(p) = parent else {
             return false;
         };
@@ -245,7 +293,17 @@ fn remap_step_kind(
     local_to_global: &[basis::ProofStepId],
 ) -> Result<basis::ProofNodeKind, cert::ViprError> {
     match kind {
-        stitch::FragStepKind::Assumption { constraint, .. } => {
+        stitch::FragStepKind::Assumption { constraint, scope } => {
+            if step_scope == dag::StepScope::Global {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "assumption step cannot have global scope",
+                ));
+            }
+            if *scope != step_scope {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "assumption inner scope does not match fragment step scope",
+                ));
+            }
             Ok(basis::ProofNodeKind::Assumption {
                 constraint: constraint.clone(),
             })
@@ -326,6 +384,138 @@ fn remap_step_kind(
     }
 }
 
+fn validate_fragment_tree_structure(
+    tree_nodes: &BTreeMap<space_node::NodeId, cert::BranchRecord>,
+    frag_nodes: &BTreeMap<space_node::NodeId, stitch::FragBranchRecord>,
+) -> Result<(), cert::ViprError> {
+    for (&nid, rec) in frag_nodes {
+        if let Some(children) = rec.children {
+            let [(c0, _), (c1, _)] = children;
+            if c0 == c1 || c0 == nid || c1 == nid {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "branch children must be distinct from each other and parent",
+                ));
+            }
+            for child in [c0, c1] {
+                if let Some(existing_child) = tree_nodes.get(&child)
+                    && existing_child.parent != Some(nid)
+                {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "branch child already exists under a different parent",
+                    ));
+                }
+                if let Some(frag_child) = frag_nodes.get(&child)
+                    && frag_child.parent != Some(nid)
+                {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "branch child has conflicting parent in fragment",
+                    ));
+                }
+            }
+        }
+
+        if let Some(existing) = tree_nodes.get(&nid) {
+            if rec.parent.is_some() && existing.parent != rec.parent {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "conflicting parent node during fragment merge",
+                ));
+            }
+            if rec.children.is_some() && (existing.leaf_claim.is_some() || rec.leaf_claim.is_some())
+            {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "node cannot have both branch children and a leaf claim",
+                ));
+            }
+            if rec.leaf_claim.is_some() && existing.children.is_some() {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "node cannot have both branch children and a leaf claim",
+                ));
+            }
+            if rec.children.is_some() && existing.children.is_some() {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "duplicate branch children during fragment merge",
+                ));
+            }
+            if rec.leaf_claim.is_some() && existing.leaf_claim.is_some() {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "duplicate leaf claim during fragment merge",
+                ));
+            }
+            continue;
+        }
+
+        if rec.children.is_some() && rec.leaf_claim.is_some() {
+            return Err(cert::ViprError::ConflictingTreeUpdate(
+                "new node cannot have both branch children and a leaf claim",
+            ));
+        }
+
+        if let Some(parent_id) = rec.parent {
+            let declared_children = if let Some(existing_parent) = tree_nodes.get(&parent_id) {
+                if existing_parent.leaf_claim.is_some() {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "new node cannot attach to a closed leaf parent",
+                    ));
+                }
+                existing_parent
+                    .children
+                    .or_else(|| frag_nodes.get(&parent_id).and_then(|p| p.children))
+            } else if let Some(frag_parent) = frag_nodes.get(&parent_id) {
+                if frag_parent.leaf_claim.is_some() {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "new node cannot attach to a closed leaf parent",
+                    ));
+                }
+                frag_parent.children
+            } else {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "new node parent does not exist in tree or fragment",
+                ));
+            };
+            match declared_children {
+                Some([(c0, _), (c1, _)]) if nid == c0 || nid == c1 => {}
+                Some(_) => {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "new node parent already has different branch children",
+                    ));
+                }
+                None => {
+                    return Err(cert::ViprError::ConflictingTreeUpdate(
+                        "new node cannot attach to an unbranched open parent",
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut verified: BTreeSet<space_node::NodeId> = BTreeSet::new();
+    let mut visiting: BTreeSet<space_node::NodeId> = BTreeSet::new();
+    for &nid in frag_nodes.keys() {
+        if tree_nodes.contains_key(&nid) || verified.contains(&nid) {
+            continue;
+        }
+        visiting.clear();
+        let mut cur = nid;
+        loop {
+            if tree_nodes.contains_key(&cur) || verified.contains(&cur) {
+                break;
+            }
+            if !visiting.insert(cur) {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "cyclic parent link in fragment",
+                ));
+            }
+            let Some(parent_id) = frag_nodes.get(&cur).and_then(|r| r.parent) else {
+                break;
+            };
+            cur = parent_id;
+        }
+        verified.extend(visiting.iter().copied());
+    }
+
+    Ok(())
+}
+
 fn merge_fragment_tree(
     dag: &dag::ProofDag,
     tree_nodes: &mut BTreeMap<space_node::NodeId, cert::BranchRecord>,
@@ -370,30 +560,7 @@ fn merge_fragment_tree(
 
     let mut new_node_bytes = 0_u64;
     for (nid, new_rec) in prepared {
-        if let Some(children) = new_rec.children {
-            let [(c0, _), (c1, _)] = children;
-            if c0 == c1 || c0 == nid || c1 == nid {
-                return Err(cert::ViprError::ConflictingTreeUpdate(
-                    "branch children must be distinct from each other and parent",
-                ));
-            }
-            for child in [c0, c1] {
-                if let Some(existing_child) = tree_nodes.get(&child)
-                    && existing_child.parent != Some(nid)
-                {
-                    return Err(cert::ViprError::ConflictingTreeUpdate(
-                        "branch child already exists under a different parent",
-                    ));
-                }
-            }
-        }
-
         if let Some(existing) = tree_nodes.get_mut(&nid) {
-            if new_rec.parent.is_some() && existing.parent != new_rec.parent {
-                return Err(cert::ViprError::ConflictingTreeUpdate(
-                    "conflicting parent node during fragment merge",
-                ));
-            }
             if new_rec.asm_step.is_some() && existing.asm_step != new_rec.asm_step {
                 return Err(cert::ViprError::ConflictingTreeUpdate(
                     "conflicting branch assumption step during fragment merge",
@@ -404,65 +571,19 @@ fn merge_fragment_tree(
                     "conflicting active column bounds during fragment merge",
                 ));
             }
-            if new_rec.children.is_some()
-                && (existing.leaf_claim.is_some() || new_rec.leaf_claim.is_some())
-            {
-                return Err(cert::ViprError::ConflictingTreeUpdate(
-                    "node cannot have both branch children and a leaf claim",
-                ));
-            }
-            if new_rec.leaf_claim.is_some() && existing.children.is_some() {
-                return Err(cert::ViprError::ConflictingTreeUpdate(
-                    "node cannot have both branch children and a leaf claim",
-                ));
-            }
             if let Some(children) = new_rec.children {
-                if existing.children.is_some() {
-                    return Err(cert::ViprError::ConflictingTreeUpdate(
-                        "duplicate branch children during fragment merge",
-                    ));
-                }
                 tree_undo
                     .entry(nid)
                     .or_insert_with(|| Some(existing.clone()));
                 existing.children = Some(children);
             }
             if let Some(claim) = new_rec.leaf_claim {
-                if existing.leaf_claim.is_some() {
-                    return Err(cert::ViprError::ConflictingTreeUpdate(
-                        "duplicate leaf claim during fragment merge",
-                    ));
-                }
                 tree_undo
                     .entry(nid)
                     .or_insert_with(|| Some(existing.clone()));
                 existing.leaf_claim = Some(claim);
             }
             continue;
-        }
-
-        if new_rec.children.is_some() && new_rec.leaf_claim.is_some() {
-            return Err(cert::ViprError::ConflictingTreeUpdate(
-                "new node cannot have both branch children and a leaf claim",
-            ));
-        }
-
-        if let Some(parent_id) = new_rec.parent
-            && let Some(existing_parent) = tree_nodes.get(&parent_id)
-        {
-            if existing_parent.leaf_claim.is_some() {
-                return Err(cert::ViprError::ConflictingTreeUpdate(
-                    "new node cannot attach to a closed leaf parent",
-                ));
-            }
-            if let Some([(c0, _), (c1, _)]) = existing_parent.children
-                && nid != c0
-                && nid != c1
-            {
-                return Err(cert::ViprError::ConflictingTreeUpdate(
-                    "new node parent already has different branch children",
-                ));
-            }
         }
 
         new_node_bytes =

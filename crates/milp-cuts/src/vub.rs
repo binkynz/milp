@@ -1,6 +1,6 @@
 //! Unified variable upper/lower bound (VUB/VLB) ranking, premise lookup, and derivation index.
 
-mod derive;
+pub(crate) mod derive;
 
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
@@ -8,12 +8,12 @@ use milp_core::space::{node as space_node, validity};
 use milp_core::util;
 use milp_model::kernel::{cut_proof as cp, structure};
 
-pub use self::derive::{DerivedVubIndex, DerivedWorkMeter};
+pub use self::derive::DerivedVubIndex;
 use crate::env;
 
 /// Sense of a variable-bound inequality relating a column to a binary variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BoundSense {
+enum BoundSense {
     /// Variable upper bound (`x <= factor * y + offset`).
     Upper,
     /// Variable lower bound (`x >= factor * y + offset`).
@@ -23,7 +23,7 @@ pub enum BoundSense {
 /// Returns all valid variable-bound entries for `col` under `sense`, ordered deterministically
 /// by ascending LP slack (breaking ties by binary column, factor magnitude, offset, and index).
 #[must_use]
-pub fn ranked_var_bounds_of_col<'a>(
+fn ranked_var_bounds_of_col<'a>(
     bounds: &'a structure::VubTable,
     col: column::Id,
     point: &[f64],
@@ -80,7 +80,7 @@ pub fn ranked_var_bounds_of_col<'a>(
 /// `col` in [`structure::VubTable`] (minimum `|factor|`, tie-breaking by offset, binary, and
 /// insertion order).
 #[must_use]
-pub fn vub_of_col<'a>(
+pub(crate) fn vub_of_col<'a>(
     vubs: &'a structure::VubTable,
     col: column::Id,
     level: objective::LevelId,
@@ -109,7 +109,7 @@ pub fn vub_of_col<'a>(
 /// Returns all valid VUB entries `variable <= factor * binary + offset` for `col` ordered
 /// deterministically by ascending LP slack `(factor * y_val + offset - x_val)`.
 #[must_use]
-pub fn ranked_vubs_of_col<'a>(
+pub(crate) fn ranked_vubs_of_col<'a>(
     vubs: &'a structure::VubTable,
     col: column::Id,
     point: &[f64],
@@ -122,7 +122,7 @@ pub fn ranked_vubs_of_col<'a>(
 /// Returns all valid VLB entries `variable >= factor * binary + offset` for `col` ordered
 /// deterministically by ascending LP slack `(x_val - (factor * y_val + offset))`.
 #[must_use]
-pub fn ranked_vlbs_of_col<'a>(
+pub(crate) fn ranked_vlbs_of_col<'a>(
     vlbs: &'a structure::VubTable,
     col: column::Id,
     point: &[f64],
@@ -132,23 +132,8 @@ pub fn ranked_vlbs_of_col<'a>(
     ranked_var_bounds_of_col(vlbs, col, point, level, lineage, BoundSense::Lower)
 }
 
-/// Finds the valid VUB entry for `col` with smallest current LP slack (breaking ties
-/// deterministically by canonical binary column, factor magnitude, offset, and insertion index).
-#[must_use]
-pub fn tightest_vub_of_col<'a>(
-    vubs: &'a structure::VubTable,
-    col: column::Id,
-    point: &[f64],
-    level: objective::LevelId,
-    lineage: Option<&space_node::Lineage>,
-) -> Option<&'a structure::VubEntry> {
-    ranked_vubs_of_col(vubs, col, point, level, lineage)
-        .into_iter()
-        .next()
-}
-
 /// Iterates all valid [`structure::VubEntry`] items registered across problem columns.
-pub fn iter_all_vubs<'a>(
+pub(crate) fn iter_all_vubs<'a>(
     problem: &'a problem::Problem,
     vubs: &'a structure::VubTable,
 ) -> impl Iterator<Item = &'a structure::VubEntry> + 'a {
@@ -160,7 +145,7 @@ pub fn iter_all_vubs<'a>(
 
 /// Searches `bases` for an exact single-row support inequality proving `x <= factor * b + offset`.
 #[must_use]
-pub fn find_vub_row_premise(
+pub(crate) fn find_vub_row_premise(
     env: &env::SeparationEnv<'_>,
     bases: &[env::BaseInequality],
     vub: structure::VubEntry,
@@ -303,7 +288,7 @@ fn scale_vub_rows_ceil(
 
 /// Divides exact single-row VUB premise weights by integer variable coefficient `divisor > 1`.
 #[must_use]
-pub fn scale_vub_rows(
+fn scale_vub_rows(
     rows: &[(cp::RowPremise, i128)],
     divisor: i128,
 ) -> Option<Vec<(cp::RowPremise, i128)>> {
@@ -380,7 +365,9 @@ mod tests {
         });
 
         let point = [6.0, 0.5, 0.4, 0.6];
-        let picked = vub::tightest_vub_of_col(&table, x, &point, objective::LevelId::new(0), None)
+        let picked = vub::ranked_vubs_of_col(&table, x, &point, objective::LevelId::new(0), None)
+            .into_iter()
+            .next()
             .expect("tightest VUB");
         assert_eq!(picked.binary, y_tight);
         assert_eq!(picked.factor, -10);

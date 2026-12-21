@@ -11,14 +11,15 @@ delegate strictly through an injected `&mut dyn submip::SubSolveRunner`.
 
 - **Crate root:** `PrimalHeuristic`, `RuleFamily` (25 rules including 8 diving arms and 7 LNS
   families), `CandidateSource`, `ExecutionStage`, `LnsClass`, `PrimalCandidate`, `HeurOutcome`,
-  `HeurRunInput`, `HeurContext`, `HeurExecResult`, `HeurError`.
+  `HeurRunInput`, `HeurContext`, `HeurExecResult`, `HeurError`, `ROUNDING_MODES`.
 - **`manager`:** `HeurManager`, `SkipReason` (prefix-safe `ClockView` ROI gating).
-- **`scheduler`:** `HeurScheduler`, `SchedulerConfig`, `SchedulerDelta`, `RuleAccount`,
+- **`scheduler`:** `HeurScheduler`, `SchedulerConfig`, `BudgetShareConfig`,
+  `LiveDiveBudgetConfig`, `AdaptationConfig`, `SchedulerDelta`, `RuleAccount`,
   `PlannedTreeRule`.
 - **`pool`:** `CandidatePool`, `PoolEntry` (ranked diverse verified incumbents).
 - **`submip`:** `SubSolveRunner`, `SubSolveRequest`, `SubMipOutcome`, `SubMipReach`,
   `SubMipSearchMode`, `SubMipExtraRow`, `SubMipExtraInput`, `WarmBasisHint`.
-- **`adapter`, `dive`, `polish`, `rounding`, `sub_presolve`, `suite`, `verify`:** heuristic
+- **`adapter`, `dive`, `polish`, `sub_presolve`, `suite`, `verify`:** heuristic
   engines, LP adaptation, sub-model presolve, suite dispatch, and exact verification gates.
 
 ## Features

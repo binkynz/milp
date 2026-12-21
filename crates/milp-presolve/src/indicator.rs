@@ -171,7 +171,8 @@ pub(super) fn apply_fixed_trigger_indicator(
         let c = record::Contradiction::Row {
             row: ind
                 .orig_id
-                .unwrap_or_else(|| problem::constraint::Id::new(0)),
+                .map(record::RowRef::Original)
+                .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
             least: span.least,
             most: span.most,
         };

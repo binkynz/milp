@@ -362,3 +362,70 @@ ENDATA
     let reparsed = mps::Mps::parse(&written).unwrap();
     assert_eq!(reparsed, parsed);
 }
+
+#[test]
+fn refuses_fixed_width_values_exceeding_twelve_characters() {
+    for value in [
+        decimal::Decimal::integer(1_234_567_890_123_i128),
+        "1.234567890123".parse::<decimal::Decimal>().unwrap(),
+    ] {
+        let sections = mps::Sections::new(
+            vec![
+                mps::Row {
+                    name: "OBJ".to_owned(),
+                    kind: mps::Kind::Free,
+                },
+                mps::Row {
+                    name: "R   1".to_owned(),
+                    kind: mps::Kind::Less,
+                },
+            ],
+            vec![mps::Column {
+                name: "A   1".to_owned(),
+                kind: raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry { row: 1, value }],
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let model = mps::Mps::new("WIDE".to_owned(), mps::Sense::Minimise, sections);
+        assert!(matches!(
+            model.text(),
+            Err(mps::Error::Unwritable { column, .. }) if column == "A   1"
+        ));
+    }
+
+    // Overlong RHS in fixed-width mode also returns Unwritable instead of malformed card.
+    let sections = mps::Sections::new(
+        vec![
+            mps::Row {
+                name: "OBJ".to_owned(),
+                kind: mps::Kind::Free,
+            },
+            mps::Row {
+                name: "R   1".to_owned(),
+                kind: mps::Kind::Less,
+            },
+        ],
+        vec![mps::Column {
+            name: "A   1".to_owned(),
+            kind: raw::RawVarKind::Continuous,
+            entries: vec![mps::Entry {
+                row: 1,
+                value: decimal::Decimal::integer(1),
+            }],
+        }],
+        vec![mps::Entry {
+            row: 1,
+            value: decimal::Decimal::integer(1_234_567_890_123_i128),
+        }],
+        Vec::new(),
+        Vec::new(),
+    );
+    let model = mps::Mps::new("WIDERHS".to_owned(), mps::Sense::Minimise, sections);
+    assert!(matches!(
+        model.text(),
+        Err(mps::Error::Unwritable { column, .. }) if column == "R   1"
+    ));
+}

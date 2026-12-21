@@ -16,7 +16,7 @@ pub(crate) mod families;
 pub mod pool;
 pub mod separator;
 pub mod settings;
-pub mod vub;
+pub(crate) mod vub;
 
 pub use control::round::{CutRound, CutRoundInput, CutRoundOutcome, TableauInput};
 pub use control::tree_policy::{TreeCutPolicy, TreeFamilyTracker};
@@ -28,6 +28,7 @@ pub use separator::{
     CutError, CutPassBudget, CutPhase, CutSeparator, CutSink, SeparatorOutcome, SeparatorView,
 };
 pub use settings::CutSettings;
+pub use vub::DerivedVubIndex;
 
 /// Low-level separation hooks intended exclusively for integration and certification tests.
 #[doc(hidden)]

@@ -114,7 +114,7 @@ impl Primal {
         Primal {
             core: engine_state::PrimalCore {
                 phase: phase::PhaseState::new(scaling.rows()),
-                pricing: pricing::Pricing::new(total_vars, settings.primal_pricing),
+                pricing: pricing::Pricing::new(total_vars, settings.pricing.primal_pricing),
                 expand: ratio::ExpandState::new(settings.numerical.feasibility.primal),
                 perturbation: perturbation::Perturbation::new(settings.perturbation),
                 debt: crate::basis::work::Debt::default(),

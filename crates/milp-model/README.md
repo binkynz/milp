@@ -16,8 +16,8 @@ acceptance check rests on exact integer or rational arithmetic.
 - **`ablation`:** `AblationOverrides`, `ComponentId`, `PresolveRuleId`, `CutFamily`,
   `HeurRuleId`, `SymmetryKind`, `ParseComponentError`.
 - **`kernel`:** `model`, `structure`, `trail`, `trail_scope`, `propagation`, `conflict`, `cut`,
-  `cut_proof`, `dive`, `enum_table`, `estimate`, `lp_cost`, `memory`, `metrics`, `pseudocost`,
-  `regime`, `space`, `cert_policy`.
+  `cut_proof`, `dive`, `enum_table`, `estimate`, `lp_cost`, `metrics`, `pseudocost`,
+  `regime`, `cert_policy`.
 - **`lp_bridge`:** `session`, `direct`, `basis`, `completion`, `completion_working`, `verify`.
 
 ## Features

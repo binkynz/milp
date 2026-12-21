@@ -74,20 +74,20 @@ impl<'m> Formatter<'m> {
 
         lines.push("RHS".to_owned());
         for entry in self.mps.rhs() {
+            let row_name = self.row(entry.row)?;
             lines.push(format!(
-                "    RHS       {:<8}  {}",
-                self.row(entry.row)?,
-                self.format_decimal(&entry.value)
+                "    RHS       {row_name:<8}  {}",
+                self.format_decimal(row_name, &entry.value)?
             ));
         }
 
         if !self.mps.ranges().is_empty() {
             lines.push("RANGES".to_owned());
             for entry in self.mps.ranges() {
+                let row_name = self.row(entry.row)?;
                 lines.push(format!(
-                    "    RNG       {:<8}  {}",
-                    self.row(entry.row)?,
-                    self.format_decimal(&entry.value)
+                    "    RNG       {row_name:<8}  {}",
+                    self.format_decimal(row_name, &entry.value)?
                 ));
             }
         }
@@ -135,10 +135,10 @@ impl<'m> Formatter<'m> {
                     column: column.name.clone(),
                     reason: "it has no entries and the file has no row to declare it on",
                 })?;
-                lines.push(self.entry(&column.name, &row.name, &decimal::Decimal::integer(0)));
+                lines.push(self.entry(&column.name, &row.name, &decimal::Decimal::integer(0))?);
             }
             for entry in &column.entries {
-                lines.push(self.entry(&column.name, self.row(entry.row)?, &entry.value));
+                lines.push(self.entry(&column.name, self.row(entry.row)?, &entry.value)?);
             }
         }
         if marker == core_raw::RawVarKind::Integer {
@@ -148,10 +148,10 @@ impl<'m> Formatter<'m> {
         Ok(())
     }
 
-    fn format_decimal(&self, value: &decimal::Decimal) -> String {
+    fn format_decimal(&self, owner: &str, value: &decimal::Decimal) -> Result<String, mps::Error> {
         let plain = value.to_string();
         if !self.fixed_width || plain.len() <= Formatter::FIXED_VALUE_WIDTH {
-            return plain;
+            return Ok(plain);
         }
         let exp = value.exponent();
         if exp != 0 {
@@ -159,35 +159,43 @@ impl<'m> Formatter<'m> {
             let abs_digits = value.abs().mantissa().to_string();
             let sci = format!("{sign}{abs_digits}e{exp}");
             if sci.len() <= Formatter::FIXED_VALUE_WIDTH {
-                return sci;
+                return Ok(sci);
             }
         }
         if let Some(frac) = plain.strip_prefix("0.") {
             let compact = format!(".{frac}");
             if compact.len() <= Formatter::FIXED_VALUE_WIDTH {
-                return compact;
+                return Ok(compact);
             }
         } else if let Some(frac) = plain.strip_prefix("-0.") {
             let compact = format!("-.{frac}");
             if compact.len() <= Formatter::FIXED_VALUE_WIDTH {
-                return compact;
+                return Ok(compact);
             }
         }
-        plain
+        Err(mps::Error::Unwritable {
+            column: owner.to_owned(),
+            reason: "value exceeds the 12-character fixed-width MPS field",
+        })
     }
 
-    fn entry(&self, column: &str, row: &str, value: &decimal::Decimal) -> String {
-        let formatted = self.format_decimal(value);
+    fn entry(
+        &self,
+        column: &str,
+        row: &str,
+        value: &decimal::Decimal,
+    ) -> Result<String, mps::Error> {
+        let formatted = self.format_decimal(column, value)?;
         // A zero pair in front keeps an entry on a row named like the marker off the marker form;
         // the reader drops the zero.
-        if row == Formatter::MARKER {
+        Ok(if row == Formatter::MARKER {
             format!(
                 "    {column:<8}  {row:<8}  {:<12}   {row:<8}  {formatted}",
                 0
             )
         } else {
             format!("    {column:<8}  {row:<8}  {formatted}")
-        }
+        })
     }
 
     fn bound(&self, bound: &mps::Bound) -> Result<String, mps::Error> {
@@ -197,7 +205,7 @@ impl<'m> Formatter<'m> {
         Ok(match (&bound.value, bound.kind) {
             (Some(value), _) => format!(
                 " {kind} BND       {column:<8}  {}",
-                self.format_decimal(value)
+                self.format_decimal(column, value)?
             ),
             // Two fields after BV read as a column and its value when they can, so the
             // column stands alone.
@@ -223,18 +231,19 @@ impl<'m> Formatter<'m> {
 
     fn push_sos(&self, sos: &mps::Sos, lines: &mut Vec<String>) -> Result<(), mps::Error> {
         let kind = sos.kind.token();
+        let owner = if sos.name.is_empty() { kind } else { &sos.name };
         let header = match (sos.name.is_empty(), &sos.priority) {
             (true, None) => format!(" {kind}"),
             (true, Some(priority)) => format!(
                 " {kind} {:<8}            {}",
                 "",
-                self.format_decimal(priority)
+                self.format_decimal(owner, priority)?
             ),
             (false, None) => format!(" {kind} {}", sos.name),
             (false, Some(priority)) => format!(
                 " {kind} {:<8}            {}",
                 sos.name,
-                self.format_decimal(priority)
+                self.format_decimal(owner, priority)?
             ),
         };
         lines.push(header);
@@ -242,7 +251,10 @@ impl<'m> Formatter<'m> {
             let column = self.column_name(entry.column)?;
             let line = match &entry.weight {
                 Some(weight) => {
-                    format!("    {column:<8}            {}", self.format_decimal(weight))
+                    format!(
+                        "    {column:<8}            {}",
+                        self.format_decimal(column, weight)?
+                    )
                 }
                 None => format!("    {column}"),
             };

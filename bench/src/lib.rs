@@ -431,10 +431,13 @@ impl BenchIncumbentTrail {
     #[must_use]
     pub fn from_stats(stats: &milp::outcome::Stats) -> Self {
         Self {
-            first_inc_source: stats.first_incumbent.map(|a| a.source.to_owned()),
-            first_inc_stage: stats.first_incumbent.map(|a| a.stage.to_owned()),
-            first_inc_work: stats.first_incumbent.map(|a| a.work_units),
-            final_inc_source: stats.final_incumbent.map(|a| a.source.to_owned()),
+            first_inc_source: stats.incumbents.first.map(|a| a.source.to_owned()),
+            first_inc_stage: stats.incumbents.first.map(|a| a.stage.to_owned()),
+            first_inc_work: stats.incumbents.first.map(|a| a.work_units),
+            final_inc_source: stats
+                .incumbents
+                .final_incumbent
+                .map(|a| a.source.to_owned()),
         }
     }
 }
@@ -484,21 +487,21 @@ impl BenchPhases {
         let p = &stats.phases;
         Self {
             phases: [
-                p.presolve,
-                p.root_lp,
-                p.root_cuts,
-                p.root_heuristics,
-                p.node_lp,
-                p.strong_branching,
-                p.tree_cuts,
-                p.propagation_conflict,
-                p.tree_heuristics,
-                p.sub_mip,
-                p.restart_lex_handoff,
-                p.node_overhead,
+                p.root.presolve,
+                p.root.root_lp,
+                p.root.root_cuts,
+                p.root.root_heuristics,
+                p.tree.node_lp,
+                p.tree.strong_branching,
+                p.tree.tree_cuts,
+                p.tree.propagation_conflict,
+                p.tree.tree_heuristics,
+                p.tree.sub_mip,
+                p.tree.restart_lex_handoff,
+                p.tree.node_overhead,
             ],
-            heur_lp_raw: p.heur_lp_work_units,
-            node_lp_raw: p.node_lp_work_units,
+            heur_lp_raw: p.lp.heur_lp_work_units,
+            node_lp_raw: p.lp.node_lp_work_units,
         }
     }
 

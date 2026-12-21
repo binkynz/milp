@@ -525,7 +525,7 @@ pub(super) fn build_derived_vub_index(
         input.relaxation.col_sides,
         input.scope,
         bases,
-        crate::vub::DerivedWorkMeter::new(vub_budget, &mut ops, input.cancel),
+        crate::vub::derive::DerivedWorkMeter::new(vub_budget, &mut ops, input.cancel),
     )?;
     let merge_rem = vub_budget.saturating_sub(ops);
     if merge_rem > 0 && !clock::CancelToken::any_cancelled(input.cancel) {
@@ -553,7 +553,7 @@ pub(super) fn build_derived_vub_index(
             input.model,
             input.relaxation.col_sides,
             input.scope,
-            crate::vub::DerivedWorkMeter::new(imp_budget, &mut imp_work, input.cancel),
+            crate::vub::derive::DerivedWorkMeter::new(imp_budget, &mut imp_work, input.cancel),
         ) {
             charge_round_work(vub_frame, clock::CounterFamily::Scan, imp_ops, work_spent);
         }

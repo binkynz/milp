@@ -1198,3 +1198,192 @@ fn pick_best_guard_skips_unranked_hub_columns() {
         None
     );
 }
+
+#[test]
+fn order_loop_flushes_pending_rollback_work_on_budget_expired_and_unwind_exits() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let x1 = b.add_binary().expect("x1");
+    let x2 = b.add_binary().expect("x2");
+    let x3 = b.add_binary().expect("x3");
+    let mut tag = 0_u32;
+    let mut mk = || {
+        let out = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag));
+        tag = tag.saturating_add(1);
+        out
+    };
+    // x0 = 0 forces x1 = 1, x2 = 1, x3 = 1, then conflicts on x2 + x3 <= 1.
+    b.add_linear(
+        [(x0, 1_i64), (x1, 1_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        mk(),
+    )
+    .expect("c0");
+    b.add_linear(
+        [(x1, -1_i64), (x2, 1_i64)],
+        problem::scalar::LinearRange::ge(0_i64),
+        mk(),
+    )
+    .expect("c1");
+    b.add_linear(
+        [(x2, -1_i64), (x3, 1_i64)],
+        problem::scalar::LinearRange::ge(0_i64),
+        mk(),
+    )
+    .expect("c2");
+    b.add_linear(
+        [(x2, 1_i64), (x3, 1_i64)],
+        problem::scalar::LinearRange::le(1_i64),
+        mk(),
+    )
+    .expect("c3");
+    // x0 = 1 also forces a conflict via x0 + x1 <= 1 and x1 >= 1 after x0 = 1 -> unwind/exit.
+    b.add_linear(
+        [(x0, 1_i64), (x1, -1_i64)],
+        problem::scalar::LinearRange::le(0_i64),
+        mk(),
+    )
+    .expect("c4");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(x0, 1_i64), (x1, 1_i64), (x2, 1_i64), (x3, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let km_arc = std::sync::Arc::new(km.clone());
+
+    // Case 1: BudgetExpired exit from `run_fixing_order_loop` must leave zero pending ops.
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::new(0),
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+    let st = milp_model::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+    let metrics = super::ranking::compute_order_metrics(&km, 0, &mut clk);
+    let mut prop =
+        milp_model::kernel::propagation::Propagation::new(std::sync::Arc::clone(&km_arc));
+    let mut cur_trail = trail::Trail::from_model(&km);
+    let mut guard_tracker = super::guard_cover::GuardCoverTracker::build(&km, &st, &mut clk);
+    let mut fix_counter = super::ranking::FixCounter {
+        stamp: vec![0; km.num_cols()],
+        generation: 0,
+    };
+    let mut ranked = vec![0, 1, 2, 3];
+    let mut pos_of_col = vec![Some(0), Some(1), Some(2), Some(3)];
+    let env = super::order_loop::OrderLoopEnv {
+        km: &km,
+        st: &st,
+        metrics: &metrics,
+        level_id: problem::objective::LevelId::new(0),
+        cfg: super::OrderConfig {
+            order: super::FixingOrder::LockScore,
+            pref: super::PrefRule::LocksThenCost,
+        },
+        order_cap: 100_000,
+        prop_budget_sub_ticks: 1,
+        backtrack_budget_sub_ticks: 1,
+        initial_prop_ok: true,
+        ncols_ops: 4,
+    };
+    let mut state = super::order_loop::OrderLoopState {
+        ranked: &mut ranked,
+        pos_of_col: &mut pos_of_col,
+        cur_trail: &mut cur_trail,
+        prop: &mut prop,
+        guard_tracker: &mut guard_tracker,
+        fix_counter: &mut fix_counter,
+    };
+    let mut obs = TestObserver::default();
+    let _ = super::order_loop::run_fixing_order_loop(&env, &mut state, &mut obs, None, &mut clk);
+    let prop_after = clk.family_count(clock::CounterFamily::Propagation);
+    let scan_after = clk.family_count(clock::CounterFamily::Scan);
+    prop.record_pending_work(&mut clk);
+    assert_eq!(
+        clk.family_count(clock::CounterFamily::Propagation),
+        prop_after,
+        "BudgetExpired exit must not leave uncharged propagation ops pending"
+    );
+    assert_eq!(
+        clk.family_count(clock::CounterFamily::Scan),
+        scan_after,
+        "BudgetExpired exit must not leave uncharged scan ops pending"
+    );
+
+    // Case 2: Conflict + stack unwind exit must also leave zero pending ops.
+    // Use pigeonhole(4, 3) where early assignments commit frames before downstream double conflicts unwind.
+    let km2 = pigeonhole_model(4, 3);
+    let mut clk2 = clock::DetClock::new(
+        clock::WorkerId::new(0),
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+    let st2 = milp_model::kernel::structure::Structure::extract_from_model(&km2, &mut clk2);
+    let metrics2 = super::ranking::compute_order_metrics(&km2, 0, &mut clk2);
+    let mut prop2 =
+        milp_model::kernel::propagation::Propagation::new(std::sync::Arc::new(km2.clone()));
+    let mut cur_trail2 = trail::Trail::from_model(&km2);
+    let mut guard_tracker2 = super::guard_cover::GuardCoverTracker::build(&km2, &st2, &mut clk2);
+    let mut fix_counter2 = super::ranking::FixCounter {
+        stamp: vec![0; km2.num_cols()],
+        generation: 0,
+    };
+    let mut ranked2 = super::ranking::rank_free_integers(
+        &km2,
+        &st2,
+        &cur_trail2,
+        &metrics2,
+        super::FixingOrder::LockScore,
+        &mut clk2,
+    );
+    let mut pos_of_col2: Vec<Option<usize>> = vec![None; km2.num_cols()];
+    for (idx, &c) in ranked2.iter().enumerate() {
+        if let Some(slot) = pos_of_col2.get_mut(c) {
+            *slot = Some(idx);
+        }
+    }
+    let env2 = super::order_loop::OrderLoopEnv {
+        km: &km2,
+        st: &st2,
+        metrics: &metrics2,
+        level_id: problem::objective::LevelId::new(0),
+        cfg: super::OrderConfig {
+            order: super::FixingOrder::LockScore,
+            pref: super::PrefRule::LocksThenCost,
+        },
+        order_cap: 1_000_000,
+        prop_budget_sub_ticks: 1_000_000,
+        backtrack_budget_sub_ticks: 1_000_000,
+        initial_prop_ok: true,
+        ncols_ops: u64::try_from(km2.num_cols()).unwrap_or(u64::MAX),
+    };
+    let mut state2 = super::order_loop::OrderLoopState {
+        ranked: &mut ranked2,
+        pos_of_col: &mut pos_of_col2,
+        cur_trail: &mut cur_trail2,
+        prop: &mut prop2,
+        guard_tracker: &mut guard_tracker2,
+        fix_counter: &mut fix_counter2,
+    };
+    let mut obs2 = TestObserver::default();
+    let res2 =
+        super::order_loop::run_fixing_order_loop(&env2, &mut state2, &mut obs2, None, &mut clk2);
+    assert!(
+        res2.backtracks >= 1,
+        "expected at least one stack unwind, got {}",
+        res2.backtracks
+    );
+    let prop_after2 = clk2.family_count(clock::CounterFamily::Propagation);
+    let scan_after2 = clk2.family_count(clock::CounterFamily::Scan);
+    prop2.record_pending_work(&mut clk2);
+    assert_eq!(
+        clk2.family_count(clock::CounterFamily::Propagation),
+        prop_after2,
+        "unwind exit must not leave uncharged propagation ops pending"
+    );
+    assert_eq!(
+        clk2.family_count(clock::CounterFamily::Scan),
+        scan_after2,
+        "unwind exit must not leave uncharged scan ops pending"
+    );
+}

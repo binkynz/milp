@@ -120,7 +120,7 @@ pub enum RenewError {
 
 impl Session {
     /// Creates a new dual simplex engine over `model` with `settings`, starting from the slack
-    /// basis or a lower-triangular crash basis according to `settings.crash`.
+    /// basis or a lower-triangular crash basis according to `settings.dispatch.crash`.
     pub fn new(model: Arc<model::Model>, settings: policy::SimplexPolicy) -> Session {
         Session::over(
             Problem::new(model, settings.scaling.mode, settings.scaling.equilibration),
@@ -170,7 +170,7 @@ impl Session {
             self.history.init_fault = Some(err);
             return Err(err);
         }
-        self.spec.settings.method = method;
+        self.spec.settings.dispatch.method = method;
         Ok(())
     }
 
@@ -380,7 +380,7 @@ impl Session {
     fn over(problem: Problem, settings: policy::SimplexPolicy) -> Session {
         let (model, scaling) = (problem.model(), problem.scaling());
         let mut init_fault: Option<InvariantError> = None;
-        let mut state = match settings.crash {
+        let mut state = match settings.dispatch.crash {
             policy::Crash::Off => state::State::slack(model, scaling),
             policy::Crash::Triangular => match state::State::try_crash(model, scaling) {
                 Ok(st) => st,
@@ -398,7 +398,7 @@ impl Session {
             },
         };
         if init_fault.is_none()
-            && settings.method == policy::Method::Primal
+            && settings.dispatch.method == policy::Method::Primal
             && let Err(err) = state.reposition_for_primal_cold(model)
         {
             init_fault = Some(err);
@@ -429,7 +429,7 @@ impl Session {
     ) -> Result<Session, InvariantError> {
         let (model, scaling) = (problem.model(), problem.scaling());
         let mut state = state::State::slack(model, scaling);
-        if settings.method == policy::Method::Primal {
+        if settings.dispatch.method == policy::Method::Primal {
             state.reposition_for_primal_cold(model)?;
         }
         let basis = shared_basis::Basis::new(scaling, settings);

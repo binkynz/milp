@@ -87,9 +87,10 @@ impl SolveDriver {
         let is_warm_dual_fast = continuation == Continuation::Fresh
             && session.last_engine == session::ActiveEngine::Dual
             && start_basis == shared_basis::StartBasis::Slack
-            && (session.spec.settings.method == policy::Method::Dual
-                || (session.spec.settings.method == policy::Method::Auto
-                    && session.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm
+            && (session.spec.settings.dispatch.method == policy::Method::Dual
+                || (session.spec.settings.dispatch.method == policy::Method::Auto
+                    && session.spec.settings.dispatch.warm_method
+                        == policy::WarmMethod::PreferDualOnWarm
                     && warmth == auto::BasisWarmth::Warm));
         if is_warm_dual_fast {
             return Self::drive_warm_dual(session, request, cancel, frame);
@@ -255,7 +256,7 @@ impl SolveDriver {
 
         if warmth == auto::BasisWarmth::Cold
             && active == session::ActiveEngine::Primal
-            && session.spec.settings.method == policy::Method::Auto
+            && session.spec.settings.dispatch.method == policy::Method::Auto
             && fresh
             && session.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
             && start_basis == shared_basis::StartBasis::Slack
@@ -329,9 +330,10 @@ impl SolveDriver {
             && (auto::exceeds_sift_upper_bound(
                 session.spec.problem.model(),
                 &session.spec.settings.sifting,
-            ) || (session.spec.settings.warm_method == policy::WarmMethod::PreferDualOnWarm
+            ) || (session.spec.settings.dispatch.warm_method
+                == policy::WarmMethod::PreferDualOnWarm
                 && warmth == auto::BasisWarmth::Warm));
-        session.spec.settings.method == policy::Method::Auto
+        session.spec.settings.dispatch.method == policy::Method::Auto
             && !skip_primal_complement
             && matches!(
                 ended,

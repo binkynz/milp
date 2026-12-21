@@ -78,7 +78,7 @@ pub(crate) fn try_solve_presolved(
     };
     let mut red_policy = input.policy;
     red_policy.scaling.mode = opts.scaling.to_simplex();
-    red_policy.method = opts.method.to_simplex();
+    red_policy.dispatch.method = opts.method.to_simplex();
     if opts.seed != 0 {
         red_policy.perturbation.seed = opts.seed;
     }

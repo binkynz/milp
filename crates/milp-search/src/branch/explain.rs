@@ -833,6 +833,7 @@ mod tests {
             bounds: explain::PropagateBounds {
                 global_fixings: &[],
                 incumbent_bound: None,
+                incumbent_rank: None,
                 mip,
                 nodes_explored: 5,
             },
@@ -1436,6 +1437,7 @@ mod tests {
                 bounds: explain::PropagateBounds {
                     global_fixings: &[],
                     incumbent_bound: None,
+                    incumbent_rank: None,
                     mip,
                     nodes_explored: 1,
                 },

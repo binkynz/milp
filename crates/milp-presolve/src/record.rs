@@ -49,7 +49,7 @@ pub enum Relation {
 pub enum RowRef {
     /// Constraint present in the original problem.
     Original(problem::constraint::Id),
-    /// Zero-based synthesized linear equality row (`BinaryEquivalent` emission order).
+    /// Zero-based index of a presolve-synthesized linear row (`orig_id` and `shadow_of_indicator` absent).
     Synthetic(u32),
 }
 
@@ -242,8 +242,8 @@ pub enum Contradiction {
     },
     /// Constraint activity span disjoint from allowed range `[lower, upper]`.
     Row {
-        /// Conflicting linear or indicator constraint.
-        row: problem::constraint::Id,
+        /// Conflicting linear, synthesized, or indicator constraint.
+        row: RowRef,
         /// Minimum reachable activity under active box bounds.
         least: i128,
         /// Maximum reachable activity under active box bounds.

@@ -34,7 +34,7 @@ impl super::ExactLpSession {
 
         let method = opts.method.to_simplex();
         let scaling = opts.scaling.to_simplex();
-        self.policy.method = method;
+        self.policy.dispatch.method = method;
         self.policy.scaling.mode = scaling;
         if opts.seed != 0 {
             self.policy.perturbation.seed = opts.seed;

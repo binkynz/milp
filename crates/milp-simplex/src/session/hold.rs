@@ -2,7 +2,7 @@
 
 use crate::basis as shared_basis;
 use crate::session::{self, engine, trail};
-use crate::{dual, primal, state};
+use crate::{dual, policy, primal, state};
 
 /// Receipt for the single hot-start slot saved by [`crate::session::Session::hold`].
 ///
@@ -55,12 +55,14 @@ pub(crate) struct Saved {
     basis: shared_basis::HeldBasis,
     dual: dual::HeldDual,
     primal: Option<primal::HeldPrimal>,
+    settings: policy::SimplexPolicy,
     last_engine: session::ActiveEngine,
     optimum: shared_basis::Optimum,
 }
 
 impl Saved {
     fn capture(
+        settings: policy::SimplexPolicy,
         state: &state::State,
         basis: &shared_basis::Basis,
         engines: &engine::EngineBank,
@@ -71,6 +73,7 @@ impl Saved {
             basis: basis.capture_hold(),
             dual: engines.dual().capture_hold(),
             primal: engines.capture_primal_hold(),
+            settings,
             last_engine,
             optimum,
         }
@@ -78,6 +81,7 @@ impl Saved {
 
     fn overwrite_from(
         &mut self,
+        settings: policy::SimplexPolicy,
         state: &state::State,
         basis: &shared_basis::Basis,
         engines: &engine::EngineBank,
@@ -87,6 +91,7 @@ impl Saved {
         basis.overwrite_hold(&mut self.basis);
         engines.dual().overwrite_hold(&mut self.dual);
         engines.overwrite_primal_hold(&mut self.primal);
+        self.settings = settings;
         self.last_engine = last_engine;
         self.optimum = optimum;
     }
@@ -105,6 +110,10 @@ impl Saved {
 
     pub(crate) fn primal(&self) -> Option<&primal::HeldPrimal> {
         self.primal.as_ref()
+    }
+
+    pub(crate) fn settings(&self) -> policy::SimplexPolicy {
+        self.settings
     }
 
     pub(crate) fn last_engine(&self) -> session::ActiveEngine {
@@ -147,6 +156,7 @@ impl Slot {
     pub(crate) fn hold(
         &mut self,
         mark: trail::Mark,
+        settings: policy::SimplexPolicy,
         state: &state::State,
         basis: &shared_basis::Basis,
         engines: &engine::EngineBank,
@@ -154,9 +164,12 @@ impl Slot {
     ) -> Hold {
         self.sequence = self.sequence.following();
         match &mut self.saved {
-            Some(saved) => saved.overwrite_from(state, basis, engines, (last_engine, optimum)),
+            Some(saved) => {
+                saved.overwrite_from(settings, state, basis, engines, (last_engine, optimum))
+            }
             slot @ None => {
                 *slot = Some(Box::new(Saved::capture(
+                    settings,
                     state,
                     basis,
                     engines,

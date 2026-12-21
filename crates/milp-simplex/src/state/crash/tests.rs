@@ -73,7 +73,10 @@ fn crash_bixby_pass_and_threshold_rejection_work_without_singletons() {
     assert!(placed.iter().any(Option::is_some));
 
     let tri_settings = policy::SimplexPolicy {
-        crash: policy::Crash::Triangular,
+        dispatch: policy::DispatchPolicy {
+            crash: policy::Crash::Triangular,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     let mut tri_engine = session::Session::new(Arc::clone(&built), tri_settings);
@@ -134,7 +137,10 @@ fn crash_triangular_handles_pre_solve_append_row() {
     let mut engine = session::Session::new(
         built,
         policy::SimplexPolicy {
-            crash: policy::Crash::Triangular,
+            dispatch: policy::DispatchPolicy {
+                crash: policy::Crash::Triangular,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
     );
@@ -183,7 +189,10 @@ fn crash_pivot_zero_fallback_preserves_tightened_bounds_and_objective() {
     let built = Arc::new(builder.build());
 
     let settings = policy::SimplexPolicy {
-        crash: policy::Crash::Triangular,
+        dispatch: policy::DispatchPolicy {
+            crash: policy::Crash::Triangular,
+            ..policy::DispatchPolicy::default()
+        },
         ..policy::SimplexPolicy::default()
     };
     let mut crashed = session::Session::new(Arc::clone(&built), settings);
@@ -195,7 +204,10 @@ fn crash_pivot_zero_fallback_preserves_tightened_bounds_and_objective() {
     let mut baseline = session::Session::new(
         built,
         policy::SimplexPolicy {
-            crash: policy::Crash::Off,
+            dispatch: policy::DispatchPolicy {
+                crash: policy::Crash::Off,
+                ..policy::DispatchPolicy::default()
+            },
             ..policy::SimplexPolicy::default()
         },
     );
@@ -289,7 +301,10 @@ fn crash_auto_places_triangular_blocks_without_steering_standins_across_ladder()
         let mut auto_eng = session::Session::new(
             Arc::clone(&built),
             policy::SimplexPolicy {
-                crash: policy::Crash::Auto,
+                dispatch: policy::DispatchPolicy {
+                    crash: policy::Crash::Auto,
+                    ..policy::DispatchPolicy::default()
+                },
                 ..policy::SimplexPolicy::default()
             },
         );

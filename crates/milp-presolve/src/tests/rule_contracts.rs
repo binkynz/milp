@@ -1709,3 +1709,302 @@ fn mixed_indicator_row_contradiction_replay_sound() {
         assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
     }
 }
+
+#[test]
+fn pure_int_gcd_infeasible_row_contradiction_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_pure_int".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+        ],
+        rows: vec![
+            oracle::RowSpec {
+                terms: vec![(0, 1)],
+                range: domain::Range::AtMost(1),
+            },
+            oracle::RowSpec {
+                terms: vec![(1, 3), (0, 3)],
+                range: domain::Range::Equal(1),
+            },
+            oracle::RowSpec {
+                terms: vec![(0, 1), (1, 1)],
+                range: domain::Range::AtLeast(1),
+            },
+        ],
+        indicators: Vec::new(),
+        cardinalities: Vec::new(),
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid pure int spec");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
+    for id in ablation::PresolveRuleId::ALL {
+        let mut ov = ablation::AblationOverrides::default();
+        ov.disable(ablation::ComponentId::Presolve(id));
+        assert_pure_int_contract(&prob, &spec, &ov, &format!("disable:{id}"));
+    }
+    for id in ablation::PresolveRuleId::ALL {
+        let ov = solo_ablation(id);
+        assert_pure_int_contract(&prob, &spec, &ov, &format!("solo:{id}"));
+    }
+}
+
+#[test]
+fn mixed_gcd_infeasible_row_contradiction_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_mixed".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![oracle::RowSpec {
+            terms: vec![(0, 1), (1, -2), (0, 1)],
+            range: domain::Range::Equal(1),
+        }],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 0,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(2, -1)],
+            range: domain::Range::AtMost(-1),
+        }],
+        cardinalities: vec![oracle::CardinalitySpec {
+            vars: vec![0, 1],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+    for id in ablation::PresolveRuleId::ALL {
+        let mut ov = ablation::AblationOverrides::default();
+        ov.disable(ablation::ComponentId::Presolve(id));
+        assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
+    }
+}
+
+#[test]
+fn mixed_row_least_gt_most_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_mixed".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![oracle::RowSpec {
+            terms: vec![(1, 2), (2, -2)],
+            range: domain::Range::Equal(1),
+        }],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 0,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(2, 1)],
+            range: domain::Range::AtMost(-1),
+        }],
+        cardinalities: vec![oracle::CardinalitySpec {
+            vars: vec![0, 1],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+}
+
+#[test]
+fn pure_int_disable_clean_column_contradiction_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_pure_int".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 2,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+        ],
+        rows: vec![
+            oracle::RowSpec {
+                terms: vec![(1, 1), (0, 3)],
+                range: domain::Range::Equal(2),
+            },
+            oracle::RowSpec {
+                terms: vec![(1, -2)],
+                range: domain::Range::AtLeast(0),
+            },
+        ],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 1,
+            active_on: problem::constraint::ActiveOn::Zero,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(2, -1)],
+            range: domain::Range::AtMost(-2),
+        }],
+        cardinalities: Vec::new(),
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid pure int spec");
+    let mut ov = ablation::AblationOverrides::default();
+    ov.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
+    assert_pure_int_contract(&prob, &spec, &ov, "disable:clean");
+}
+
+#[test]
+fn pure_int_disable_clean_clique_row_contradiction_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_pure_int".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+        ],
+        rows: vec![
+            oracle::RowSpec {
+                terms: vec![(1, 3), (2, -1), (0, 2)],
+                range: domain::Range::Equal(3),
+            },
+            oracle::RowSpec {
+                terms: vec![(0, -1)],
+                range: domain::Range::AtMost(0),
+            },
+            oracle::RowSpec {
+                terms: vec![(0, 1)],
+                range: domain::Range::AtMost(0),
+            },
+            oracle::RowSpec {
+                terms: vec![(1, -1), (0, 1), (2, -2)],
+                range: domain::Range::AtMost(-3),
+            },
+        ],
+        indicators: Vec::new(),
+        cardinalities: vec![
+            oracle::CardinalitySpec {
+                vars: vec![0, 1],
+                sense: problem::constraint::CardinalitySense::AtMost,
+                rhs: 0,
+            },
+            oracle::CardinalitySpec {
+                vars: vec![0, 1],
+                sense: problem::constraint::CardinalitySense::AtMost,
+                rhs: 0,
+            },
+        ],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid pure int spec");
+    let mut ov = ablation::AblationOverrides::default();
+    ov.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
+    assert_pure_int_contract(&prob, &spec, &ov, "disable:clean");
+}

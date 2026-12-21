@@ -1,6 +1,8 @@
 //! Translation of `milp-search` outcomes, progress events, rays, and VIPR proofs into
 //! strongly typed [`crate::outcome`] types.
 
+mod cert;
+
 #[cfg(feature = "vipr")]
 use milp_cert as mip_cert;
 use milp_core::{clock, problem, proof, scale};
@@ -8,7 +10,7 @@ use milp_exact::number;
 use milp_model::kernel::metrics as mip_metrics;
 use milp_search as mip_search;
 
-use crate::{certificate, exact, model, outcome};
+use crate::{exact, model, outcome};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TimeoutState {
@@ -145,7 +147,7 @@ pub(crate) fn translate_outcome(
         .iter()
         .map(|lvl| translate_level_outcome(lvl, senses, rescale, &level_to_objective))
         .collect();
-    let certificate = build_certificate(raw_outcome, built.num_levels(), cert_cap_bytes);
+    let certificate = cert::build_certificate(raw_outcome, built.num_levels(), cert_cap_bytes);
 
     let stop_reason = map_stop_reason(&raw_outcome.status, timeout);
 
@@ -449,31 +451,41 @@ fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
         restarts: out.metrics.restarts(),
         work_units: clock::DetClock::sub_ticks_to_work_units(out.metrics.total_phase_sub_ticks()),
         phases: outcome::PhaseWork {
-            presolve: phase_wu(mip_metrics::Phase::Presolve),
-            root_lp: phase_wu(mip_metrics::Phase::RootLp),
-            root_cuts: phase_wu(mip_metrics::Phase::RootCuts),
-            root_heuristics: phase_wu(mip_metrics::Phase::RootHeuristics),
-            node_lp: phase_wu(mip_metrics::Phase::NodeLp),
-            strong_branching: phase_wu(mip_metrics::Phase::StrongBranching),
-            tree_cuts: phase_wu(mip_metrics::Phase::TreeCuts),
-            propagation_conflict: phase_wu(mip_metrics::Phase::PropagationConflict),
-            tree_heuristics: phase_wu(mip_metrics::Phase::TreeHeuristics),
-            sub_mip: phase_wu(mip_metrics::Phase::SubMip),
-            restart_lex_handoff: phase_wu(mip_metrics::Phase::RestartLexHandoff),
-            node_overhead: phase_wu(mip_metrics::Phase::NodeOverhead),
-            heur_lp_work_units: clock::DetClock::sub_ticks_to_work_units(
-                out.metrics.heur_lp_sub_ticks(),
-            ),
-            node_lp_work_units: clock::DetClock::sub_ticks_to_work_units(
-                out.metrics.node_lp_sub_ticks(),
-            ),
+            root: outcome::RootPhaseWork {
+                presolve: phase_wu(mip_metrics::Phase::Presolve),
+                root_lp: phase_wu(mip_metrics::Phase::RootLp),
+                root_cuts: phase_wu(mip_metrics::Phase::RootCuts),
+                root_heuristics: phase_wu(mip_metrics::Phase::RootHeuristics),
+            },
+            tree: outcome::TreePhaseWork {
+                node_lp: phase_wu(mip_metrics::Phase::NodeLp),
+                strong_branching: phase_wu(mip_metrics::Phase::StrongBranching),
+                tree_cuts: phase_wu(mip_metrics::Phase::TreeCuts),
+                propagation_conflict: phase_wu(mip_metrics::Phase::PropagationConflict),
+                tree_heuristics: phase_wu(mip_metrics::Phase::TreeHeuristics),
+                sub_mip: phase_wu(mip_metrics::Phase::SubMip),
+                restart_lex_handoff: phase_wu(mip_metrics::Phase::RestartLexHandoff),
+                node_overhead: phase_wu(mip_metrics::Phase::NodeOverhead),
+            },
+            lp: outcome::LpWorkBreakdown {
+                heur_lp_work_units: clock::DetClock::sub_ticks_to_work_units(
+                    out.metrics.heur_lp_sub_ticks(),
+                ),
+                node_lp_work_units: clock::DetClock::sub_ticks_to_work_units(
+                    out.metrics.node_lp_sub_ticks(),
+                ),
+            },
         },
-        tree_progress_ppm: tree.ppm(),
-        tree_remaining_work_units: tree
-            .remaining_work_sub_ticks()
-            .map(clock::DetClock::sub_ticks_to_work_units),
-        first_incumbent: trail.first.map(translate_attribution),
-        final_incumbent: trail.last.map(translate_attribution),
+        tree: outcome::TreeProgress {
+            ppm: tree.ppm(),
+            remaining_work_units: tree
+                .remaining_work_sub_ticks()
+                .map(clock::DetClock::sub_ticks_to_work_units),
+        },
+        incumbents: outcome::IncumbentSummary {
+            first: trail.first.map(translate_attribution),
+            final_incumbent: trail.last.map(translate_attribution),
+        },
     }
 }
 
@@ -509,190 +521,6 @@ fn map_stage(stage: mip_search::DriverStage) -> outcome::DriverStage {
         mip_search::DriverStage::EpochTreeSearch => outcome::DriverStage::EpochTreeSearch,
         mip_search::DriverStage::Polish => outcome::DriverStage::Polish,
         mip_search::DriverStage::LexHoldTransition | _ => outcome::DriverStage::LexHoldTransition,
-    }
-}
-
-fn build_certificate(
-    raw: &mip_search::SolveOutcome,
-    num_levels: usize,
-    cap_bytes: Option<u64>,
-) -> Option<certificate::Certificate> {
-    let cap = cap_bytes?;
-
-    #[cfg(feature = "vipr")]
-    {
-        Some(build_certificate_from_vipr_levels(
-            &raw.witnesses.level_vipr_proofs,
-            raw.witnesses.vipr_status,
-            raw.witnesses.vipr_proof.as_ref(),
-            num_levels,
-            cap,
-        ))
-    }
-
-    #[cfg(not(feature = "vipr"))]
-    {
-        let _ = (raw, cap);
-        let level_data = (0..num_levels)
-            .map(|_| certificate::CertifiedLevelData {
-                status: Err(certificate::UncertifiedReason::FeatureDisabled),
-            })
-            .collect();
-
-        Some(certificate::Certificate::new(level_data))
-    }
-}
-
-#[cfg(feature = "vipr")]
-fn build_certificate_from_vipr_levels(
-    level_vipr_proofs: &[(
-        problem::objective::LevelId,
-        mip_search::ViprStatus,
-        Option<mip_cert::EmittedProof>,
-    )],
-    fallback_status: mip_search::ViprStatus,
-    fallback_proof: Option<&mip_cert::EmittedProof>,
-    num_levels: usize,
-    cap: u64,
-) -> certificate::Certificate {
-    let mut level_data = Vec::with_capacity(num_levels);
-    for idx in 0..num_levels {
-        let (lvl_status, emitted) =
-            match level_vipr_proofs.iter().find(|(id, _, _)| id.slot() == idx) {
-                Some((_, st, proof)) => (*st, proof.as_ref()),
-                None if level_vipr_proofs.is_empty() && idx + 1 == num_levels => {
-                    (fallback_status, fallback_proof)
-                }
-                None => (mip_search::ViprStatus::NotProven, None),
-            };
-        let level_bytes = emitted.map(|p| p.bytes.clone());
-        let status = match lvl_status {
-            mip_search::ViprStatus::Certified => {
-                if let (Some(bytes), Some(proof)) = (&level_bytes, emitted) {
-                    if !proof.proven {
-                        Err(certificate::UncertifiedReason::NotProven)
-                    } else if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
-                        Err(certificate::UncertifiedReason::BudgetCapped)
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Err(certificate::UncertifiedReason::NotProven)
-                }
-            }
-            mip_search::ViprStatus::BudgetCapped => {
-                Err(certificate::UncertifiedReason::BudgetCapped)
-            }
-            mip_search::ViprStatus::NotProven => Err(certificate::UncertifiedReason::NotProven),
-            mip_search::ViprStatus::NotRequested => {
-                Err(certificate::UncertifiedReason::NotRequested)
-            }
-            _ => Err(certificate::UncertifiedReason::Internal),
-        };
-        level_data.push(certificate::CertifiedLevelData {
-            status,
-            vipr_bytes: level_bytes,
-        });
-    }
-
-    certificate::Certificate::new(level_data, cap)
-}
-
-#[cfg(all(test, feature = "vipr"))]
-mod tests {
-    use milp_cert as mip_cert;
-    use milp_core::domain;
-    use milp_core::problem::{builder, objective};
-    use milp_model::policy;
-    use milp_search as mip_search;
-
-    #[test]
-    fn sparse_and_reordered_level_vipr_proofs_match_by_slot() {
-        let mut b = builder::Builder::new();
-        let x = b.add_binary().expect("x");
-        let lvl0 = b
-            .add_level(
-                objective::Sense::Minimize,
-                vec![(x, 1)],
-                0_i64,
-                objective::HoldRule::exact(),
-            )
-            .expect("lvl0");
-        let _ = b.add_linear_domain(
-            vec![(x, 1)],
-            domain::Range::AtLeast(1),
-            milp_core::problem::constraint::Origin::Model(
-                milp_core::problem::constraint::Tag::new(0),
-            ),
-        );
-        let prob = b.build().expect("prob");
-        let mut pol = policy::MipPolicy::default();
-        pol.cert.mode = policy::CertifiedMode::Vipr;
-        pol.kernel.conflict_clauses = policy::Switch::Off;
-        let mut rec = mip_cert::ViprRecorder::new(&prob, lvl0, &pol, 1 << 20).expect("rec");
-        let root_bounds = rec
-            .node_bounds(mip_cert::root_node_id())
-            .cloned()
-            .expect("root bounds");
-        let fallback = mip_cert::leaf::derive_exact_leaf_with_hint_into_dag(
-            rec.dag_mut(),
-            &prob,
-            &root_bounds,
-            lvl0,
-            &pol.lp_bridge,
-            None,
-            &mut milp_core::clock::DetClock::new(
-                milp_core::clock::WorkerId::MAIN,
-                pol.execution.family_weights(),
-            ),
-        )
-        .expect("leaf");
-        let emitted = rec
-            .finish_and_emit(
-                Some(&[milp_exact::number::Rational::from(1)]),
-                Some(&milp_exact::number::Rational::from(1)),
-                Some(&fallback),
-            )
-            .expect("emit");
-        assert!(emitted.proven);
-
-        // Deliberately sparse and reordered: level 2 first, level 0 absent, level 1 BudgetCapped.
-        let level_vipr_proofs = vec![
-            (
-                objective::LevelId::new(2),
-                mip_search::ViprStatus::Certified,
-                Some(emitted),
-            ),
-            (
-                objective::LevelId::new(1),
-                mip_search::ViprStatus::BudgetCapped,
-                None,
-            ),
-        ];
-
-        let cert = super::build_certificate_from_vipr_levels(
-            &level_vipr_proofs,
-            mip_search::ViprStatus::NotProven,
-            None,
-            3,
-            1 << 20,
-        );
-        assert_eq!(
-            cert.level_status(crate::model::LevelId::from_slot(0)),
-            crate::certificate::LevelCertification::Uncertified(
-                crate::certificate::UncertifiedReason::NotProven
-            )
-        );
-        assert_eq!(
-            cert.level_status(crate::model::LevelId::from_slot(1)),
-            crate::certificate::LevelCertification::Uncertified(
-                crate::certificate::UncertifiedReason::BudgetCapped
-            )
-        );
-        assert_eq!(
-            cert.level_status(crate::model::LevelId::from_slot(2)),
-            crate::certificate::LevelCertification::Certified
-        );
     }
 }
 

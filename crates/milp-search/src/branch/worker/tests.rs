@@ -666,7 +666,7 @@ fn worker_sync_symmetry_installs_propagator_after_none_init() {
     let sym_det = milp_sym::detect_symmetries(
         &prob,
         mip.symmetry,
-        milp_sym::graph::DetectionContext::default(),
+        milp_sym::DetectionContext::default(),
         None,
         &mut sym_clk,
     )
@@ -1500,4 +1500,277 @@ fn node_step_and_live_dive_cleanup_run_all_unwind_steps_and_preserve_primary_err
         crate::branch::BranchError::Session(_)
     ));
     assert_eq!(w.active_path.lp_trail_synced_len, 0);
+}
+
+#[test]
+fn run_node_step_preserves_equal_bound_node_when_incumbent_rank_is_present() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_integer(0, 1).unwrap();
+    let y0 = mb
+        .add_column(
+            milp_core::problem::column::Column::bounded(
+                1,
+                2,
+                milp_core::problem::column::Integrality::Continuous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = mb
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(y0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let _ = mb
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    assert!(prob.tie().entries().is_empty());
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    // Use `Position::Last` with empty `prob.tie()` to exercise the exact tie-pruning gate.
+    let mut ctx = state::LevelContext::new(bundle, 0, None);
+    ctx.objective.position = objective::Position::Last;
+    assert!(!ctx.objective.all_integer_objective);
+
+    let mip = policy::MipPolicy::default();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 23, 0).unwrap();
+
+    let inc_one = number::Rational::from(1_i64);
+    let lb_one = number::Rational::from(1_i64);
+    let lb_two = number::Rational::from(2_i64);
+    let inc_rank = milp_core::space::Rank::new(vec![1_i128, 5_i128], Vec::new());
+
+    let spec_with_rank = worker::NodeRunSpec {
+        ctx: &ctx,
+        global_fixings: &[],
+        incumbent_bound: Some(&inc_one),
+        incumbent_rank: Some(&inc_rank),
+        held_limits: &[],
+        topology: worker::ExecutionTopology::SingleWorker,
+        tree_cuts_enabled: policy::Switch::Off,
+        metrics: None,
+    };
+    assert!(!worker::step::is_node_bound_dominated(
+        &spec_with_rank,
+        Some(&lb_one)
+    ));
+    assert!(worker::step::is_node_bound_dominated(
+        &spec_with_rank,
+        Some(&lb_two)
+    ));
+
+    let spec_no_rank = worker::NodeRunSpec {
+        incumbent_rank: None,
+        ..spec_with_rank
+    };
+    assert!(worker::step::is_node_bound_dominated(
+        &spec_no_rank,
+        Some(&lb_one)
+    ));
+
+    let mut tables = worker::NodeStepTables {
+        clauses: None,
+        cut_pool: None,
+        cancel: None,
+    };
+    let mut w_no_rank =
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 24, 0).unwrap();
+    let mut node_with_rank = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+    node_with_rank.bound.lower = Some(lb_one.clone());
+    let res_with_rank =
+        worker::run_node_step(&spec_with_rank, &mut node_with_rank, &mut w, &mut tables).unwrap();
+    assert!(
+        matches!(
+            res_with_rank.kind,
+            worker::NodeStepKind::IntegralAccepted { .. }
+        ),
+        "equal-bound node with incumbent_rank must reach evaluation and accept, got {:?}",
+        res_with_rank.kind
+    );
+
+    let mut node_no_rank = store::StoredNode::root(space_node::NodeId::new(0, 2), 0);
+    node_no_rank.bound.lower = Some(lb_one);
+    let res_no_rank = worker::run_node_step(
+        &spec_no_rank,
+        &mut node_no_rank,
+        &mut w_no_rank,
+        &mut tables,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            res_no_rank.kind,
+            worker::NodeStepKind::ClosedDominated | worker::NodeStepKind::DomainCrossed
+        ),
+        "equal-bound node without incumbent_rank must be pruned, got {:?}",
+        res_no_rank.kind
+    );
+}
+
+#[test]
+fn unsolved_continuation_preserves_equal_bound_node_when_incumbent_rank_is_present() {
+    use crate::branch::spawn;
+
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_integer(0, 1).unwrap();
+    let y0 = mb
+        .add_column(
+            milp_core::problem::column::Column::bounded(
+                0,
+                2,
+                milp_core::problem::column::Integrality::Continuous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = mb
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(y0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let _ = mb
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    assert!(prob.tie().entries().is_empty());
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let mut ctx = state::LevelContext::new(bundle, 0, None);
+    ctx.objective.position = objective::Position::Last;
+
+    let mip = policy::MipPolicy::default();
+    let inc_one = number::Rational::from(1_i64);
+    let lb_one = number::Rational::from(1_i64);
+    let lb_two = number::Rational::from(2_i64);
+    let inc_rank = milp_core::space::Rank::new(vec![1_i128, 5_i128], Vec::new());
+
+    // Direct resolve_unsolved_continuation checks (covers both Unsolved and unverified Infeasible).
+    let mut w_direct =
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 25, 0).unwrap();
+    let mut eq_node = store::StoredNode::root(space_node::NodeId::new(0, 10), 0);
+    eq_node.bound.lower = Some(lb_one.clone());
+    let cont_with_rank = spawn::resolve_unsolved_continuation(
+        spawn::UnsolvedRequest {
+            ctx: &ctx,
+            node: &eq_node,
+            incumbent_bound: Some(&inc_one),
+            incumbent_rank: Some(&inc_rank),
+            worker_id: w_direct.runtime.worker_id,
+        },
+        &w_direct.relaxation.trail,
+        &mut w_direct.relaxation.lp,
+        &mut w_direct.runtime.node_allocator,
+        &mut w_direct.runtime.clock,
+    );
+    assert!(
+        !matches!(cont_with_rank, spawn::UnsolvedContinuation::ClosedDominated),
+        "equal-bound unsolved/unverified node with incumbent_rank must not close as ClosedDominated"
+    );
+
+    let cont_no_rank = spawn::resolve_unsolved_continuation(
+        spawn::UnsolvedRequest {
+            ctx: &ctx,
+            node: &eq_node,
+            incumbent_bound: Some(&inc_one),
+            incumbent_rank: None,
+            worker_id: w_direct.runtime.worker_id,
+        },
+        &w_direct.relaxation.trail,
+        &mut w_direct.relaxation.lp,
+        &mut w_direct.runtime.node_allocator,
+        &mut w_direct.runtime.clock,
+    );
+    assert!(matches!(
+        cont_no_rank,
+        spawn::UnsolvedContinuation::ClosedDominated
+    ));
+
+    let mut gt_node = store::StoredNode::root(space_node::NodeId::new(0, 11), 0);
+    gt_node.bound.lower = Some(lb_two);
+    let cont_strict = spawn::resolve_unsolved_continuation(
+        spawn::UnsolvedRequest {
+            ctx: &ctx,
+            node: &gt_node,
+            incumbent_bound: Some(&inc_one),
+            incumbent_rank: Some(&inc_rank),
+            worker_id: w_direct.runtime.worker_id,
+        },
+        &w_direct.relaxation.trail,
+        &mut w_direct.relaxation.lp,
+        &mut w_direct.runtime.node_allocator,
+        &mut w_direct.runtime.clock,
+    );
+    assert!(matches!(
+        cont_strict,
+        spawn::UnsolvedContinuation::ClosedDominated
+    ));
+
+    // End-to-end run_node_step with a pre-cancelled token exercises the LpOutcome::Unsolved arm.
+    let cancelled = clock::CancelToken::new();
+    cancelled.cancel();
+    let mut tables = worker::NodeStepTables {
+        clauses: None,
+        cut_pool: None,
+        cancel: Some(&cancelled),
+    };
+    let spec_with_rank = worker::NodeRunSpec {
+        ctx: &ctx,
+        global_fixings: &[],
+        incumbent_bound: Some(&inc_one),
+        incumbent_rank: Some(&inc_rank),
+        held_limits: &[],
+        topology: worker::ExecutionTopology::SingleWorker,
+        tree_cuts_enabled: policy::Switch::Off,
+        metrics: None,
+    };
+    let spec_no_rank = worker::NodeRunSpec {
+        incumbent_rank: None,
+        ..spec_with_rank
+    };
+    let mut w_rank =
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 26, 0).unwrap();
+    let mut node_rank = store::StoredNode::root(space_node::NodeId::new(0, 12), 0);
+    node_rank.bound.lower = Some(lb_one.clone());
+    let res_rank =
+        worker::run_node_step(&spec_with_rank, &mut node_rank, &mut w_rank, &mut tables).unwrap();
+    assert!(
+        matches!(
+            res_rank.kind,
+            worker::NodeStepKind::Branched { .. } | worker::NodeStepKind::Paused { .. }
+        ),
+        "equal-bound cancelled node with incumbent_rank must continue instead of closing as ClosedDominated, got {:?}",
+        res_rank.kind
+    );
+
+    let mut w_no_rank =
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 27, 0).unwrap();
+    let mut node_no_rank = store::StoredNode::root(space_node::NodeId::new(0, 13), 0);
+    node_no_rank.bound.lower = Some(lb_one);
+    let res_no_rank = worker::run_node_step(
+        &spec_no_rank,
+        &mut node_no_rank,
+        &mut w_no_rank,
+        &mut tables,
+    )
+    .unwrap();
+    assert!(
+        matches!(res_no_rank.kind, worker::NodeStepKind::ClosedDominated),
+        "equal-bound cancelled node without incumbent_rank must close as ClosedDominated, got {:?}",
+        res_no_rank.kind
+    );
 }

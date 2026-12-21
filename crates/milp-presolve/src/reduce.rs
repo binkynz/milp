@@ -292,6 +292,14 @@ fn absorb_parallel_row(
 ) -> Result<bool, record::Contradiction> {
     let k_ref = resolve_row_ref(ws, keeper_idx, keeper_id);
     let o_ref = resolve_row_ref(ws, other_idx, other_id);
+    let conflict_ref = keeper_id
+        .or(other_id)
+        .map(record::RowRef::Original)
+        .or(k_ref)
+        .or(o_ref)
+        .or_else(|| ws.row_ref(keeper_idx))
+        .or_else(|| ws.row_ref(other_idx))
+        .unwrap_or(record::RowRef::Synthetic(u32::MAX));
     let Some(k_row) = ws.form.rows.get_mut(keeper_idx) else {
         return Ok(false);
     };
@@ -309,9 +317,7 @@ fn absorb_parallel_row(
         && l > u
     {
         let c = record::Contradiction::Row {
-            row: keeper_id
-                .or(other_id)
-                .unwrap_or_else(|| problem::constraint::Id::new(0)),
+            row: conflict_ref,
             least: l,
             most: u,
         };
