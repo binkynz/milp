@@ -28,6 +28,12 @@ enum InnerPresolve {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubMipCaps {
+    budget_sub_ticks: u64,
+    stop_sub_ticks: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopPolicy {
     Full,
     StopOnFirstSafe,
@@ -73,7 +79,7 @@ impl SearchSubSolveRunner {
         extras: &submip::SubMipExtraInput<'_>,
         heur_policy: &policy::HeurPolicy,
         lp_policy: &policy::LpBridgePolicy,
-        remaining_sub_ticks: u64,
+        caps: SubMipCaps,
         inner_presolve: InnerPresolve,
         stop_policy: StopPolicy,
     ) -> policy::MipPolicy {
@@ -93,7 +99,8 @@ impl SearchSubSolveRunner {
             sub_pol.presolve.enabled = policy::Switch::Off;
         }
         sub_pol.search.budgets.level_work_limit =
-            Some(policy::DetBudget::from_sub_ticks(remaining_sub_ticks));
+            Some(policy::DetBudget::from_sub_ticks(caps.budget_sub_ticks));
+        sub_pol.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(caps.stop_sub_ticks));
         sub_pol.search.budgets.node_limit = Some(policy::PositiveU64::const_new(u64::from(
             heur_policy.submip.submip_node_limit.get(),
         )));
@@ -309,11 +316,11 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             });
         }
 
-        let remaining_sub_ticks = frame
-            .clock_mut()
-            .frame_budget_remaining_sub_ticks()
+        let budget_remaining = frame
+            .budget_remaining_sub_ticks()
             .unwrap_or(total_cap_sub_ticks);
-        if remaining_sub_ticks == 0 {
+        let stop_remaining = frame.stop_remaining_sub_ticks();
+        if budget_remaining == 0 || stop_remaining == 0 {
             let _ = frame.finish();
             return Ok(submip::SubMipOutcome {
                 reach: submip::SubMipReach::ExpiredBeforeRoot,
@@ -334,7 +341,10 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
             &extras,
             heur_policy,
             lp_policy,
-            remaining_sub_ticks,
+            SubMipCaps {
+                budget_sub_ticks: budget_remaining,
+                stop_sub_ticks: stop_remaining,
+            },
             inner_presolve,
             stop_policy,
         );
@@ -383,6 +393,19 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
         frame
             .clock_mut()
             .charge_sub_ticks(solved.telemetry.cumulative_sub_ticks);
+        let hit_outer_stop = stop_remaining < budget_remaining
+            && matches!(
+                solved.outcome.status,
+                search::SolveStatus::FeasibleStopped {
+                    reason: clock::StopReason::WorkLimit,
+                } | search::SolveStatus::UnsettledStopped {
+                    reason: clock::StopReason::WorkLimit,
+                }
+            );
+        if hit_outer_stop && !frame.is_expired() {
+            let pad = frame.stop_remaining_sub_ticks();
+            frame.clock_mut().charge_sub_ticks(pad);
+        }
         let lp_solves = solved.telemetry.metrics.lp_solves();
         let root_sub_ticks = [
             metrics::Phase::Presolve,
@@ -401,7 +424,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
 
         let (candidate, to_first_leaf_sub_ticks, presolve_infeasible) =
             match (solved.incumbent, solved.outcome.status) {
-                (Some(inc), _) => {
+                (Some(inc), _) if !frame.is_expired() => {
                     let proj_rats: Option<Vec<number::Rational>> = match postsolve_opt {
                         Some(ps) => ps.uncrush_rational(&inc.point.values),
                         None => Some(inc.point.values),
@@ -417,6 +440,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
                         .map(|_| inc.found_work_sub_ticks.saturating_sub(root_sub_ticks));
                     (verified, leaf_ticks, false)
                 }
+                (Some(_), _) => (None, None, false),
                 (None, search::SolveStatus::Infeasible) => (None, None, true),
                 (None, _) => (None, None, false),
             };

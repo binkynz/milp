@@ -214,6 +214,19 @@ impl ClockFrame<'_> {
         self.clock.frame_budget_remaining_sub_ticks()
     }
 
+    /// Returns hard-stop sub-ticks remaining until this frame's effective deadline
+    /// (`min(parent_deadline, own_budget, own_stop) - spent`), or `0` once expired.
+    ///
+    /// Unlike [`ClockFrame::budget_remaining_sub_ticks`], this includes enclosing stop caps
+    /// derived from global work limits. Callers must use this value strictly to propagate a
+    /// hard stop ceiling into an isolated child solver clock (never for algorithmic planning
+    /// decisions that must remain prefix-deterministic across global work limits).
+    #[must_use]
+    pub const fn stop_remaining_sub_ticks(&self) -> u64 {
+        self.deadline_sub_ticks
+            .saturating_sub(self.clock.spent_sub_ticks())
+    }
+
     /// Enters an isolated [`DummyClockGuard`] without disturbing this enclosing frame.
     pub fn enter_dummy(&mut self) -> DummyClockGuard<'_> {
         self.clock.enter_dummy()

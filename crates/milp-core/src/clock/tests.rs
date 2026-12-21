@@ -510,3 +510,34 @@ fn clock_and_nested_frames_saturate_cleanly_at_u64_max() {
     assert!(zero_frame.is_expired());
     assert_eq!(zero_frame.finish(), 0);
 }
+
+#[test]
+fn stop_remaining_includes_enclosing_stop_cap_while_budget_remaining_excludes_it() {
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+
+    let mut stop = clk.push_stop_frame_sub_ticks(10);
+    assert_eq!(stop.budget_remaining_sub_ticks(), None);
+    assert_eq!(stop.stop_remaining_sub_ticks(), 10);
+
+    {
+        let mut inner = stop.push_frame_sub_ticks(100);
+        assert_eq!(inner.budget_remaining_sub_ticks(), Some(100));
+        assert_eq!(inner.stop_remaining_sub_ticks(), 10);
+
+        inner.record(clock::CounterFamily::Engine, 6);
+        assert_eq!(inner.budget_remaining_sub_ticks(), Some(94));
+        assert_eq!(inner.stop_remaining_sub_ticks(), 4);
+        assert!(!inner.is_expired());
+
+        inner.record(clock::CounterFamily::Engine, 7);
+        assert_eq!(inner.budget_remaining_sub_ticks(), Some(87));
+        assert_eq!(inner.stop_remaining_sub_ticks(), 0);
+        assert!(inner.is_expired());
+    }
+
+    assert_eq!(stop.stop_remaining_sub_ticks(), 0);
+    assert!(stop.is_expired());
+}
