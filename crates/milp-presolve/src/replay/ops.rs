@@ -503,6 +503,45 @@ pub(super) fn replay_slack_fold(
     replay_slack_fold_at_row(ws, column, r_idx, clock, idx)
 }
 
+fn drop_blocking_redundant_incident_sides(
+    ws: &mut working::Working,
+    r_idx: usize,
+    col_slot: u32,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let Some(dir) = ws.form.rows.get(r_idx).and_then(|r| {
+        if !is_open_linear_row(r) {
+            return None;
+        }
+        let &(_, a_piv) = r.terms.iter().find(|&&(s, c)| s == col_slot && c != 0)?;
+        let (_, dir) = reduce::fold_direction(a_piv, r.lower, r.upper)?;
+        Some(dir)
+    }) else {
+        return false;
+    };
+    let Some(inc) = ws.inc.row_inc.get(col_slot as usize).cloned() else {
+        return false;
+    };
+    let mut dropped = false;
+    for other_idx in inc {
+        if other_idx == r_idx {
+            continue;
+        }
+        let blocks_two_sided = ws.form.rows.get(other_idx).is_some_and(|other| {
+            let other_coeff = reduce::row_coeff(&other.terms, col_slot);
+            other_coeff != 0
+                && is_open_linear_row(other)
+                && other.lower.is_some()
+                && other.upper.is_some()
+                && reduce::row_blocks_fold(other, other_coeff, dir)
+        });
+        if blocks_two_sided && clique::drop_redundant_row_side(ws, other_idx, clock) {
+            dropped = true;
+        }
+    }
+    dropped
+}
+
 pub(super) fn replay_slack_fold_at_row(
     ws: &mut working::Working,
     column: problem::column::Id,
@@ -528,6 +567,8 @@ pub(super) fn replay_slack_fold_at_row(
             Some(working::BoundUpdate::Updated)
         ) && try_apply_slack_fold(ws, r_idx, col_slot, clock))
         || (clique::drop_redundant_row_side(ws, r_idx, clock)
+            && try_apply_slack_fold(ws, r_idx, col_slot, clock))
+        || (drop_blocking_redundant_incident_sides(ws, r_idx, col_slot, clock)
             && try_apply_slack_fold(ws, r_idx, col_slot, clock))
     {
         return Ok(());

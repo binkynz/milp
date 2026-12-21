@@ -6,6 +6,8 @@
 //! [`model::BuiltModel::solve_with_ablation`] preserve exact optimal objectives, infeasibility
 //! verdicts, and exact feasibility under the original problem formulation.
 
+#[cfg(feature = "vipr")]
+use milp::certificate;
 use milp::{check, exact, model, options, outcome};
 use milp_core::domain;
 use milp_core::problem::column as core_column;
@@ -54,14 +56,39 @@ struct RowSpec {
     rhs: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndicatorSpec {
+    trigger: usize,
+    active_on: model::ActiveOn,
+    mode: model::IndicatorMode,
+    terms: Vec<(usize, i64)>,
+    sense: RowSense,
+    rhs: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CardinalitySpec {
+    vars: Vec<usize>,
+    sense: model::CardinalitySense,
+    rhs: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObjectiveSpec {
+    sense: model::Sense,
+    terms: Vec<(usize, i64)>,
+    offset: i64,
+    hold: oracle::HoldSpec,
+}
+
 #[derive(Clone, Debug)]
 struct StabilityInstance {
     name: &'static str,
-    sense: model::Sense,
     cols: Vec<ColSpec>,
     rows: Vec<RowSpec>,
-    obj_terms: Vec<(usize, i64)>,
-    obj_offset: i64,
+    indicators: Vec<IndicatorSpec>,
+    cardinalities: Vec<CardinalitySpec>,
+    objectives: Vec<ObjectiveSpec>,
     expect_infeasible: bool,
 }
 
@@ -98,7 +125,21 @@ fn sample_transform(
     let nrows = inst.rows.len();
     let col_perm = shuffle_indices(rng, ncols);
     let row_perm = shuffle_indices(rng, nrows);
-    let col_flipped = (0..ncols).map(|_| flip_vars && rng.coin(1, 2)).collect();
+
+    // Indicator triggers and cardinality members stay in {0, 1} domain; they still permute.
+    let mut keep_binary_domain = vec![false; ncols];
+    for ind in &inst.indicators {
+        keep_binary_domain[ind.trigger] = true;
+    }
+    for card in &inst.cardinalities {
+        for &v in &card.vars {
+            keep_binary_domain[v] = true;
+        }
+    }
+
+    let col_flipped = (0..ncols)
+        .map(|col| flip_vars && !keep_binary_domain[col] && rng.coin(1, 2))
+        .collect();
     let row_flipped = (0..nrows).map(|_| flip_rows && rng.coin(1, 2)).collect();
     Transform {
         col_perm,
@@ -108,7 +149,52 @@ fn sample_transform(
     }
 }
 
+fn row_sense_to_constraint(
+    expr: model::LinearExpr,
+    sense: RowSense,
+    rhs: i64,
+) -> model::LinearConstraint {
+    match sense {
+        RowSense::Le => expr.le(rhs),
+        RowSense::Ge => expr.ge(rhs),
+        RowSense::Eq => expr.eq(rhs),
+    }
+}
+
+fn row_sense_to_range(sense: RowSense, rhs: i64) -> domain::Range {
+    match sense {
+        RowSense::Le => domain::Range::AtMost(rhs),
+        RowSense::Ge => domain::Range::AtLeast(rhs),
+        RowSense::Eq => domain::Range::Equal(rhs),
+    }
+}
+
 impl StabilityInstance {
+    fn single_obj(
+        name: &'static str,
+        sense: model::Sense,
+        cols: Vec<ColSpec>,
+        rows: Vec<RowSpec>,
+        obj_terms: Vec<(usize, i64)>,
+        obj_offset: i64,
+        expect_infeasible: bool,
+    ) -> Self {
+        Self {
+            name,
+            cols,
+            rows,
+            indicators: Vec::new(),
+            cardinalities: Vec::new(),
+            objectives: vec![ObjectiveSpec {
+                sense,
+                terms: obj_terms,
+                offset: obj_offset,
+                hold: oracle::HoldSpec::Exact,
+            }],
+            expect_infeasible,
+        }
+    }
+
     fn build(&self) -> model::BuiltModel {
         let mut m = model::Model::new();
         let mut vars = Vec::with_capacity(self.cols.len());
@@ -125,17 +211,35 @@ impl StabilityInstance {
 
         for row in &self.rows {
             let expr = build_linear_expr(&vars, &row.terms, 0);
-            let c = match row.sense {
-                RowSense::Le => expr.le(row.rhs),
-                RowSense::Ge => expr.ge(row.rhs),
-                RowSense::Eq => expr.eq(row.rhs),
-            };
-            m.constrain(c).unwrap();
+            m.constrain(row_sense_to_constraint(expr, row.sense, row.rhs))
+                .unwrap();
         }
 
-        let obj = build_linear_expr(&vars, &self.obj_terms, self.obj_offset);
-        m.add_level(self.sense, obj, model::HoldRule::Exact)
-            .unwrap();
+        for ind in &self.indicators {
+            let trigger = model::Trigger::new(vars[ind.trigger], ind.active_on);
+            let expr = build_linear_expr(&vars, &ind.terms, 0);
+            let payload = row_sense_to_constraint(expr, ind.sense, ind.rhs);
+            m.indicator_with_mode(trigger, ind.mode, payload).unwrap();
+        }
+
+        for card in &self.cardinalities {
+            let members: Vec<model::Var> = card.vars.iter().map(|&idx| vars[idx]).collect();
+            m.cardinality(members, card.sense, card.rhs).unwrap();
+        }
+
+        for obj_spec in &self.objectives {
+            let obj = build_linear_expr(&vars, &obj_spec.terms, obj_spec.offset);
+            let hold = match obj_spec.hold {
+                oracle::HoldSpec::Exact => model::HoldRule::Exact,
+                oracle::HoldSpec::Absolute(tol) => model::HoldRule::Absolute(
+                    options::AbsoluteTolerance::new(exact::Rational::from_i64(tol)).unwrap(),
+                ),
+                oracle::HoldSpec::Relative(num, den) => {
+                    model::HoldRule::Relative(options::ToleranceRatio::new(num, den).unwrap())
+                }
+            };
+            m.add_level(obj_spec.sense, obj, hold).unwrap();
+        }
         m.build().unwrap()
     }
 
@@ -159,21 +263,39 @@ impl StabilityInstance {
                 .iter()
                 .map(|r| oracle::RowSpec {
                     terms: r.terms.clone(),
-                    range: match r.sense {
-                        RowSense::Le => domain::Range::AtMost(r.rhs),
-                        RowSense::Ge => domain::Range::AtLeast(r.rhs),
-                        RowSense::Eq => domain::Range::Equal(r.rhs),
-                    },
+                    range: row_sense_to_range(r.sense, r.rhs),
                 })
                 .collect(),
-            indicators: Vec::new(),
-            cardinalities: Vec::new(),
-            objectives: vec![oracle::ObjectiveSpec {
-                sense: self.sense,
-                terms: self.obj_terms.clone(),
-                offset: self.obj_offset,
-                hold: oracle::HoldSpec::Exact,
-            }],
+            indicators: self
+                .indicators
+                .iter()
+                .map(|ind| oracle::IndicatorSpec {
+                    literal: ind.trigger,
+                    active_on: ind.active_on,
+                    mode: ind.mode,
+                    terms: ind.terms.clone(),
+                    range: row_sense_to_range(ind.sense, ind.rhs),
+                })
+                .collect(),
+            cardinalities: self
+                .cardinalities
+                .iter()
+                .map(|card| oracle::CardinalitySpec {
+                    vars: card.vars.clone(),
+                    sense: card.sense,
+                    rhs: card.rhs,
+                })
+                .collect(),
+            objectives: self
+                .objectives
+                .iter()
+                .map(|obj| oracle::ObjectiveSpec {
+                    sense: obj.sense,
+                    terms: obj.terms.clone(),
+                    offset: obj.offset,
+                    hold: obj.hold.clone(),
+                })
+                .collect(),
             ties: Vec::new(),
         }
     }
@@ -202,6 +324,20 @@ impl StabilityInstance {
             })
             .collect();
 
+        let map_terms = |terms: &[(usize, i64)], r_sign: i64| -> Vec<(usize, i64)> {
+            terms
+                .iter()
+                .map(|&(old_col, coeff)| {
+                    let c_sign = if tf.col_flipped[old_col] {
+                        -1_i64
+                    } else {
+                        1_i64
+                    };
+                    (inv_col[old_col], coeff * c_sign * r_sign)
+                })
+                .collect()
+        };
+
         let rows: Vec<RowSpec> = tf
             .row_perm
             .iter()
@@ -212,51 +348,70 @@ impl StabilityInstance {
                 } else {
                     1_i64
                 };
-                let terms = row
-                    .terms
-                    .iter()
-                    .map(|&(old_col, coeff)| {
-                        let c_sign = if tf.col_flipped[old_col] {
-                            -1_i64
-                        } else {
-                            1_i64
-                        };
-                        (inv_col[old_col], coeff * c_sign * r_sign)
-                    })
-                    .collect();
                 let sense = if tf.row_flipped[old_row_idx] {
                     row.sense.negate()
                 } else {
                     row.sense
                 };
                 RowSpec {
-                    terms,
+                    terms: map_terms(&row.terms, r_sign),
                     sense,
                     rhs: row.rhs * r_sign,
                 }
             })
             .collect();
 
-        let obj_terms = self
-            .obj_terms
+        let indicators: Vec<IndicatorSpec> = self
+            .indicators
             .iter()
-            .map(|&(old_col, coeff)| {
-                let c_sign = if tf.col_flipped[old_col] {
-                    -1_i64
-                } else {
-                    1_i64
-                };
-                (inv_col[old_col], coeff * c_sign)
+            .enumerate()
+            .map(|(idx, ind)| {
+                let flip_payload =
+                    !tf.row_flipped.is_empty() && tf.row_flipped[idx % tf.row_flipped.len()];
+                let r_sign = if flip_payload { -1_i64 } else { 1_i64 };
+                IndicatorSpec {
+                    trigger: inv_col[ind.trigger],
+                    active_on: ind.active_on,
+                    mode: ind.mode,
+                    terms: map_terms(&ind.terms, r_sign),
+                    sense: if flip_payload {
+                        ind.sense.negate()
+                    } else {
+                        ind.sense
+                    },
+                    rhs: ind.rhs * r_sign,
+                }
+            })
+            .collect();
+
+        let cardinalities: Vec<CardinalitySpec> = self
+            .cardinalities
+            .iter()
+            .map(|card| CardinalitySpec {
+                vars: card.vars.iter().map(|&old_col| inv_col[old_col]).collect(),
+                sense: card.sense,
+                rhs: card.rhs,
+            })
+            .collect();
+
+        let objectives: Vec<ObjectiveSpec> = self
+            .objectives
+            .iter()
+            .map(|obj| ObjectiveSpec {
+                sense: obj.sense,
+                terms: map_terms(&obj.terms, 1),
+                offset: obj.offset,
+                hold: obj.hold.clone(),
             })
             .collect();
 
         Self {
             name: self.name,
-            sense: self.sense,
             cols,
             rows,
-            obj_terms,
-            obj_offset: self.obj_offset,
+            indicators,
+            cardinalities,
+            objectives,
             expect_infeasible: self.expect_infeasible,
         }
     }
@@ -288,10 +443,10 @@ fn unmap_solution(tf: &Transform, sol: &outcome::Solution) -> Vec<exact::Rationa
 }
 
 fn binary_knapsack_cover() -> StabilityInstance {
-    StabilityInstance {
-        name: "binary_knapsack_cover",
-        sense: model::Sense::Maximize,
-        cols: vec![
+    StabilityInstance::single_obj(
+        "binary_knapsack_cover",
+        model::Sense::Maximize,
+        vec![
             ColSpec {
                 lower: 0,
                 upper: 1,
@@ -299,7 +454,7 @@ fn binary_knapsack_cover() -> StabilityInstance {
             };
             10
         ],
-        rows: vec![
+        vec![
             RowSpec {
                 terms: vec![(0, 4), (1, 5), (2, 3), (3, 6), (4, 2), (5, 4)],
                 sense: RowSense::Le,
@@ -326,7 +481,7 @@ fn binary_knapsack_cover() -> StabilityInstance {
                 rhs: 2,
             },
         ],
-        obj_terms: vec![
+        vec![
             (0, 7),
             (1, 9),
             (2, 6),
@@ -338,16 +493,65 @@ fn binary_knapsack_cover() -> StabilityInstance {
             (8, 10),
             (9, 6),
         ],
-        obj_offset: 3,
-        expect_infeasible: false,
-    }
+        3,
+        false,
+    )
+}
+
+fn binary_cover_min() -> StabilityInstance {
+    StabilityInstance::single_obj(
+        "binary_cover_min",
+        model::Sense::Minimize,
+        vec![
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            };
+            8
+        ],
+        vec![
+            RowSpec {
+                terms: vec![(0, 1), (1, 1), (2, 1), (3, 1)],
+                sense: RowSense::Ge,
+                rhs: 2,
+            },
+            RowSpec {
+                terms: vec![(2, 1), (3, 1), (4, 1), (5, 1)],
+                sense: RowSense::Ge,
+                rhs: 2,
+            },
+            RowSpec {
+                terms: vec![(4, 1), (5, 1), (6, 1), (7, 1)],
+                sense: RowSense::Ge,
+                rhs: 2,
+            },
+            RowSpec {
+                terms: vec![(0, 1), (4, 1), (7, 1)],
+                sense: RowSense::Le,
+                rhs: 2,
+            },
+        ],
+        vec![
+            (0, 4),
+            (1, 6),
+            (2, 5),
+            (3, 3),
+            (4, 7),
+            (5, 2),
+            (6, 8),
+            (7, 4),
+        ],
+        2,
+        false,
+    )
 }
 
 fn mixed_integer_general() -> StabilityInstance {
-    StabilityInstance {
-        name: "mixed_integer_general",
-        sense: model::Sense::Minimize,
-        cols: vec![
+    StabilityInstance::single_obj(
+        "mixed_integer_general",
+        model::Sense::Minimize,
+        vec![
             ColSpec {
                 lower: 0,
                 upper: 1,
@@ -389,7 +593,7 @@ fn mixed_integer_general() -> StabilityInstance {
                 kind: ColKind::Continuous,
             },
         ],
-        rows: vec![
+        vec![
             RowSpec {
                 terms: vec![(0, 2), (3, 1), (4, -1), (6, 2)],
                 sense: RowSense::Ge,
@@ -421,7 +625,7 @@ fn mixed_integer_general() -> StabilityInstance {
                 rhs: 4,
             },
         ],
-        obj_terms: vec![
+        vec![
             (0, 5),
             (1, -2),
             (2, 4),
@@ -431,16 +635,16 @@ fn mixed_integer_general() -> StabilityInstance {
             (6, 6),
             (7, -3),
         ],
-        obj_offset: -2,
-        expect_infeasible: false,
-    }
+        -2,
+        false,
+    )
 }
 
 fn equality_implied_bounds() -> StabilityInstance {
-    StabilityInstance {
-        name: "equality_implied_bounds",
-        sense: model::Sense::Minimize,
-        cols: vec![
+    StabilityInstance::single_obj(
+        "equality_implied_bounds",
+        model::Sense::Minimize,
+        vec![
             ColSpec {
                 lower: 0,
                 upper: 1,
@@ -482,7 +686,7 @@ fn equality_implied_bounds() -> StabilityInstance {
                 kind: ColKind::Integer,
             },
         ],
-        rows: vec![
+        vec![
             RowSpec {
                 terms: vec![(4, 1), (5, 1), (6, -1)],
                 sense: RowSense::Eq,
@@ -524,7 +728,7 @@ fn equality_implied_bounds() -> StabilityInstance {
                 rhs: 8,
             },
         ],
-        obj_terms: vec![
+        vec![
             (0, 4),
             (1, 3),
             (2, 5),
@@ -534,16 +738,16 @@ fn equality_implied_bounds() -> StabilityInstance {
             (6, -1),
             (7, 3),
         ],
-        obj_offset: 0,
-        expect_infeasible: false,
-    }
+        0,
+        false,
+    )
 }
 
 fn symmetric_packing_cover() -> StabilityInstance {
-    StabilityInstance {
-        name: "symmetric_packing_cover",
-        sense: model::Sense::Minimize,
-        cols: vec![
+    StabilityInstance::single_obj(
+        "symmetric_packing_cover",
+        model::Sense::Minimize,
+        vec![
             ColSpec {
                 lower: 0,
                 upper: 1,
@@ -551,7 +755,7 @@ fn symmetric_packing_cover() -> StabilityInstance {
             };
             8
         ],
-        rows: vec![
+        vec![
             RowSpec {
                 terms: vec![(0, 1), (1, 1), (2, 1), (3, 1)],
                 sense: RowSense::Eq,
@@ -583,7 +787,7 @@ fn symmetric_packing_cover() -> StabilityInstance {
                 rhs: 1,
             },
         ],
-        obj_terms: vec![
+        vec![
             (0, 3),
             (1, 3),
             (2, 5),
@@ -593,16 +797,16 @@ fn symmetric_packing_cover() -> StabilityInstance {
             (6, 2),
             (7, 2),
         ],
-        obj_offset: 1,
-        expect_infeasible: false,
-    }
+        1,
+        false,
+    )
 }
 
 fn infeasible_parity_instance() -> StabilityInstance {
-    StabilityInstance {
-        name: "infeasible_parity",
-        sense: model::Sense::Minimize,
-        cols: vec![
+    StabilityInstance::single_obj(
+        "infeasible_parity",
+        model::Sense::Minimize,
+        vec![
             ColSpec {
                 lower: 0,
                 upper: 1,
@@ -610,7 +814,7 @@ fn infeasible_parity_instance() -> StabilityInstance {
             };
             6
         ],
-        rows: vec![
+        vec![
             RowSpec {
                 terms: vec![(0, 2), (1, 2), (2, 2), (3, 2)],
                 sense: RowSense::Eq,
@@ -637,9 +841,237 @@ fn infeasible_parity_instance() -> StabilityInstance {
                 rhs: 0,
             },
         ],
-        obj_terms: vec![(0, 1), (1, 2), (2, 3), (3, 1), (4, 1), (5, 2)],
-        obj_offset: 0,
-        expect_infeasible: true,
+        vec![(0, 1), (1, 2), (2, 3), (3, 1), (4, 1), (5, 2)],
+        0,
+        true,
+    )
+}
+
+fn indicator_activation_and_iff() -> StabilityInstance {
+    StabilityInstance {
+        name: "indicator_activation_and_iff",
+        cols: vec![
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 5,
+                kind: ColKind::Integer,
+            },
+            ColSpec {
+                lower: -1,
+                upper: 4,
+                kind: ColKind::Integer,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 5,
+                kind: ColKind::Integer,
+            },
+        ],
+        rows: vec![
+            RowSpec {
+                terms: vec![(3, 1), (4, 1), (5, 1)],
+                sense: RowSense::Ge,
+                rhs: 5,
+            },
+            RowSpec {
+                terms: vec![(0, 1), (1, 1), (2, 1)],
+                sense: RowSense::Ge,
+                rhs: 1,
+            },
+        ],
+        indicators: vec![
+            // z0 == 1 => x3 >= 3
+            IndicatorSpec {
+                trigger: 0,
+                active_on: model::ActiveOn::One,
+                mode: model::IndicatorMode::If,
+                terms: vec![(3, 1)],
+                sense: RowSense::Ge,
+                rhs: 3,
+            },
+            // z1 == 0 => x4 <= 0
+            IndicatorSpec {
+                trigger: 1,
+                active_on: model::ActiveOn::Zero,
+                mode: model::IndicatorMode::If,
+                terms: vec![(4, 1)],
+                sense: RowSense::Le,
+                rhs: 0,
+            },
+            // z2 == 1 <=> x5 >= 2
+            IndicatorSpec {
+                trigger: 2,
+                active_on: model::ActiveOn::One,
+                mode: model::IndicatorMode::Iff,
+                terms: vec![(5, 1)],
+                sense: RowSense::Ge,
+                rhs: 2,
+            },
+        ],
+        cardinalities: Vec::new(),
+        objectives: vec![ObjectiveSpec {
+            sense: model::Sense::Minimize,
+            terms: vec![(0, 4), (1, 3), (2, 5), (3, 2), (4, 1), (5, 3)],
+            offset: 1,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        expect_infeasible: false,
+    }
+}
+
+fn cardinality_knapsack() -> StabilityInstance {
+    StabilityInstance {
+        name: "cardinality_knapsack",
+        cols: vec![
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            };
+            8
+        ],
+        rows: vec![
+            RowSpec {
+                terms: vec![
+                    (0, 3),
+                    (1, 5),
+                    (2, 2),
+                    (3, 4),
+                    (4, 6),
+                    (5, 1),
+                    (6, 3),
+                    (7, 4),
+                ],
+                sense: RowSense::Ge,
+                rhs: 10,
+            },
+            RowSpec {
+                terms: vec![(0, 2), (3, 3), (4, 2), (7, 1)],
+                sense: RowSense::Le,
+                rhs: 5,
+            },
+        ],
+        indicators: Vec::new(),
+        cardinalities: vec![
+            CardinalitySpec {
+                vars: vec![0, 1, 2, 3],
+                sense: model::CardinalitySense::AtMost,
+                rhs: 2,
+            },
+            CardinalitySpec {
+                vars: vec![4, 5, 6, 7],
+                sense: model::CardinalitySense::AtLeast,
+                rhs: 2,
+            },
+            CardinalitySpec {
+                vars: vec![1, 2, 5, 6],
+                sense: model::CardinalitySense::Equal,
+                rhs: 2,
+            },
+        ],
+        objectives: vec![ObjectiveSpec {
+            sense: model::Sense::Minimize,
+            terms: vec![
+                (0, 5),
+                (1, 3),
+                (2, 4),
+                (3, 7),
+                (4, 2),
+                (5, 6),
+                (6, 4),
+                (7, 3),
+            ],
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        expect_infeasible: false,
+    }
+}
+
+fn multi_objective_lex() -> StabilityInstance {
+    StabilityInstance {
+        name: "multi_objective_lex",
+        cols: vec![
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 1,
+                kind: ColKind::Binary,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 3,
+                kind: ColKind::Integer,
+            },
+            ColSpec {
+                lower: 0,
+                upper: 3,
+                kind: ColKind::Integer,
+            },
+        ],
+        rows: vec![
+            RowSpec {
+                terms: vec![(0, 1), (1, 1), (2, 1), (3, 1)],
+                sense: RowSense::Ge,
+                rhs: 2,
+            },
+            RowSpec {
+                terms: vec![(4, 1), (5, 1), (0, -1), (1, -1)],
+                sense: RowSense::Ge,
+                rhs: 1,
+            },
+            RowSpec {
+                terms: vec![(2, 2), (3, 1), (4, 1), (5, -1)],
+                sense: RowSense::Le,
+                rhs: 4,
+            },
+        ],
+        indicators: Vec::new(),
+        cardinalities: Vec::new(),
+        objectives: vec![
+            ObjectiveSpec {
+                sense: model::Sense::Minimize,
+                terms: vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)],
+                offset: 0,
+                hold: oracle::HoldSpec::Exact,
+            },
+            ObjectiveSpec {
+                sense: model::Sense::Maximize,
+                terms: vec![(0, 3), (1, 1), (2, 4), (3, 2), (4, 2), (5, -1)],
+                offset: 2,
+                hold: oracle::HoldSpec::Exact,
+            },
+        ],
+        expect_infeasible: false,
     }
 }
 
@@ -650,6 +1082,9 @@ fn suite() -> Vec<StabilityInstance> {
         equality_implied_bounds(),
         symmetric_packing_cover(),
         infeasible_parity_instance(),
+        indicator_activation_and_iff(),
+        cardinality_knapsack(),
+        multi_objective_lex(),
     ]
 }
 
@@ -684,11 +1119,12 @@ fn solve_and_verify_baseline(inst: &StabilityInstance) -> (model::BuiltModel, ou
         let oracle_out = oracle::BruteForce::with_limit(20_000).solve(&inst.to_small_milp());
         match (&oracle_out, &out) {
             (oracle::OracleOutcome::Optimal { objectives, .. }, outcome::Outcome::Optimal(opt)) => {
-                let expected = support::to_facade_rational(&objectives[0]);
+                let expected: Vec<exact::Rational> =
+                    objectives.iter().map(support::to_facade_rational).collect();
                 assert_eq!(
-                    opt.objective(),
-                    &expected,
-                    "{}: baseline objective differs from brute-force oracle",
+                    opt.objectives(),
+                    expected.as_slice(),
+                    "{}: baseline objectives differ from brute-force oracle",
                     inst.name
                 );
             }
@@ -714,9 +1150,9 @@ fn assert_matches_baseline(
         (outcome::Outcome::Infeasible(_), outcome::Outcome::Infeasible(_)) => {}
         (outcome::Outcome::Optimal(base_opt), outcome::Outcome::Optimal(got_opt)) => {
             assert_eq!(
-                got_opt.objective(),
-                base_opt.objective(),
-                "{label}: exact objective mismatch"
+                got_opt.objectives(),
+                base_opt.objectives(),
+                "{label}: exact objective vector mismatch"
             );
             let mapped = match tf {
                 Some(t) => unmap_solution(t, out.solution().unwrap()),
@@ -727,9 +1163,9 @@ fn assert_matches_baseline(
                     panic!("{label}: solution rejected against original model: {err}")
                 });
             assert_eq!(
-                report.objectives.first(),
-                Some(base_opt.objective()),
-                "{label}: original-model evaluated objective mismatch"
+                report.objectives.as_slice(),
+                base_opt.objectives(),
+                "{label}: original-model evaluated objective vector mismatch"
             );
         }
         other => panic!("{label}: outcome status mismatch: {other:?}"),
@@ -816,6 +1252,9 @@ fn ablation_disabling_presolve_rules_preserves_optimum() {
         mixed_integer_general(),
         equality_implied_bounds(),
         infeasible_parity_instance(),
+        indicator_activation_and_iff(),
+        cardinality_knapsack(),
+        multi_objective_lex(),
     ];
 
     for inst in &selected {
@@ -848,6 +1287,9 @@ fn ablation_disabling_cut_families_preserves_optimum() {
         mixed_integer_general(),
         equality_implied_bounds(),
         infeasible_parity_instance(),
+        indicator_activation_and_iff(),
+        cardinality_knapsack(),
+        multi_objective_lex(),
     ];
 
     for inst in &selected {
@@ -879,6 +1321,9 @@ fn ablation_disabling_heuristics_preserves_optimum() {
         binary_knapsack_cover(),
         mixed_integer_general(),
         equality_implied_bounds(),
+        indicator_activation_and_iff(),
+        cardinality_knapsack(),
+        multi_objective_lex(),
     ];
 
     for inst in &selected {
@@ -944,4 +1389,52 @@ fn ablation_symmetry_effort_scaling_and_determinism() {
     assert_matches_baseline("scaled_ablation_a", &built, &baseline, &built, &out_a, None);
     assert_eq!(out_a.solution(), out_b.solution());
     assert_eq!(out_a.stats(), out_b.stats());
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_vipr_on_permuted_small_instances() {
+    let certified_suite = [
+        binary_cover_min(),
+        mixed_integer_general(),
+        equality_implied_bounds(),
+        infeasible_parity_instance(),
+    ];
+    let mut rng = support::SplitMix64::new(0xCE47_1F1E_0000_2026);
+
+    for inst in &certified_suite {
+        let (orig_built, baseline) = solve_and_verify_baseline(inst);
+
+        for seed_idx in 0..3_u64 {
+            let flip_rows = seed_idx >= 1;
+            let tf = sample_transform(&mut rng, inst, true, flip_rows);
+            let permuted = inst.transform(&tf);
+            let perm_built = permuted.build();
+            let opts = options::Options::new()
+                .with_certification(options::Certification::new())
+                .with_seed(rng.next_u64());
+            let out = perm_built
+                .solve_certified(&opts)
+                .unwrap_or_else(|e| panic!("{}_vipr_seed{seed_idx}: solve failed: {e}", inst.name));
+            let label = format!("{}_vipr_perm_seed{seed_idx}", inst.name);
+            assert_matches_baseline(&label, &orig_built, &baseline, &perm_built, &out, Some(&tf));
+
+            let cert = out
+                .certificate()
+                .unwrap_or_else(|| panic!("{label}: missing certificate"));
+            assert!(
+                cert.is_certified(),
+                "{label}: expected Certified, got reason {:?}",
+                cert.uncertified_reason()
+            );
+            cert.verify()
+                .unwrap_or_else(|e| panic!("{label}: certificate verify failed: {e}"));
+            let bytes = cert
+                .vipr_bytes()
+                .unwrap_or_else(|e| panic!("{label}: vipr_bytes failed: {e}"));
+            let text = std::str::from_utf8(bytes).expect("valid utf-8 vipr");
+            certificate::verify_vipr_str(text)
+                .unwrap_or_else(|e| panic!("{label}: verify_vipr_str failed: {e}"));
+        }
+    }
 }

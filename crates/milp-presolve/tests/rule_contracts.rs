@@ -1227,3 +1227,76 @@ fn mixed_coeff_tighten_after_clique_side_drop_and_iff_compress_replay() {
     assert_pure_int_contract(&prob7, &spec7, &no_clean, "iff_compress_order");
     assert_pure_int_contract(&prob7, &spec7, &AblationOverrides::default(), "full");
 }
+
+#[test]
+fn mixed_disable_clean_indicator_cardinality_replay_sound() {
+    let spec = SmallMilp {
+        name: "contract_mixed_disable_clean_replay".to_owned(),
+        columns: vec![
+            ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+            ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![
+            RowSpec {
+                terms: vec![(2, -1), (4, 2), (0, 3)],
+                range: domain::Range::AtMost(6),
+            },
+            RowSpec {
+                terms: vec![(4, 1), (2, -1), (3, -1)],
+                range: domain::Range::Equal(3),
+            },
+        ],
+        indicators: vec![IndicatorSpec {
+            literal: 3,
+            active_on: problem::constraint::ActiveOn::One,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(2, -2)],
+            range: domain::Range::AtMost(-1),
+        }],
+        cardinalities: vec![CardinalitySpec {
+            vars: vec![0, 1, 2, 3],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: milp_testkit::oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    let mut no_clean = AblationOverrides::default();
+    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    assert_mixed_replay_and_ablation(&prob, &no_clean, "mixed:disable:clean");
+    assert_mixed_replay_and_ablation(&prob, &AblationOverrides::default(), "mixed:full");
+}

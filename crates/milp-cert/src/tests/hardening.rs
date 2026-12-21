@@ -1,0 +1,1177 @@
+//! Negative, edge-case, multi-level stitching, proof-cap, and model-cache tests for `milp-cert`.
+
+use std::sync::Arc;
+
+use milp_core::problem::{self, builder, column, constraint, metadata, objective, scalar};
+use milp_core::space::node as space_node;
+use milp_core::{clock, domain, row_origin};
+use milp_model::kernel::cut_proof;
+
+use super::{
+    assert_vipr_accepted, binary_cover_problem, core_rat, rat_i, simple_infeasible_box_problem,
+    vipr_policy,
+};
+use crate::{self as cert, basis, dag, derive_cut, emit, leaf, stitch};
+
+/// Builds raw unreduced `min x0 + x1 s.t. coeff*x0 + coeff*x1 <= rhs, x0, x1 in {0, 1}`
+/// directly so row coefficients are not pre-divided by GCD.
+fn scaled_upper_problem(
+    coeff: i64,
+    rhs: i64,
+) -> (
+    problem::Problem,
+    column::Id,
+    column::Id,
+    constraint::Id,
+    objective::LevelId,
+) {
+    let x0 = column::Id::new(0);
+    let x1 = column::Id::new(1);
+    let bounds = domain::Bounds::new(0_i64, 1_i64).expect("bounds");
+    let cols = column::Columns::new(vec![
+        column::Column::new(bounds, column::Integrality::Integer),
+        column::Column::new(bounds, column::Integrality::Integer),
+    ]);
+    let c0 = constraint::Id::new(0);
+    let cons = constraint::Constraints::new(vec![constraint::Constraint::new(
+        constraint::ConstraintKind::Linear(constraint::LinearConstraint::new(
+            vec![(x0, coeff), (x1, coeff)],
+            domain::Range::AtMost(rhs),
+        )),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )]);
+    let lvl = objective::LevelId::new(0);
+    let objs = objective::Objectives::new(
+        vec![objective::Objective::new(vec![(x0, 1_i64), (x1, 1_i64)])],
+        vec![objective::Level::new(
+            objective::ObjectiveId::new(0),
+            0,
+            Some(1),
+            objective::HoldRule::Exact,
+            None,
+            objective::Position::Last,
+        )],
+    );
+    let prob = problem::Problem::new(
+        cols,
+        cons,
+        objs,
+        metadata::TieOrder::default(),
+        metadata::PriorityOrder::default(),
+        metadata::Annotations::default(),
+    );
+    (prob, x0, x1, c0, lvl)
+}
+
+/// Builds `min x0 + x1 s.t. x0 + x1 == 1, x0, x1 in {0, 1}`.
+fn equality_problem() -> (
+    milp_core::problem::Problem,
+    column::Id,
+    column::Id,
+    constraint::Id,
+    objective::LevelId,
+) {
+    let mut b = builder::Builder::new();
+    let x0 = b
+        .add_var(
+            scalar::Bounds::between(0_i64, 1_i64).expect("bounds"),
+            column::Integrality::Integer,
+        )
+        .expect("x0");
+    let x1 = b
+        .add_var(
+            scalar::Bounds::between(0_i64, 1_i64).expect("bounds"),
+            column::Integrality::Integer,
+        )
+        .expect("x1");
+    let c0 = b
+        .add_linear(
+            vec![(x0, 1_i64), (x1, 1_i64)],
+            scalar::LinearRange::eq(1_i64),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("c0");
+    let lvl = b
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+    let prob = b.build().expect("build");
+    (prob, x0, x1, c0, lvl)
+}
+
+/// Builds `min x0 + x1 s.t. 2*x0 + 2*x1 <= 3, x0 in {0,1}, x1 in [0,1] continuous`.
+fn mixed_scaled_problem() -> (
+    milp_core::problem::Problem,
+    column::Id,
+    column::Id,
+    constraint::Id,
+    objective::LevelId,
+) {
+    let mut b = builder::Builder::new();
+    let x0 = b
+        .add_var(
+            scalar::Bounds::between(0_i64, 1_i64).expect("bounds"),
+            column::Integrality::Integer,
+        )
+        .expect("x0");
+    let x1 = b
+        .add_var(
+            scalar::Bounds::between(0_i64, 1_i64).expect("bounds"),
+            column::Integrality::Continuous,
+        )
+        .expect("x1");
+    let c0 = b
+        .add_linear(
+            vec![(x0, 2_i64), (x1, 2_i64)],
+            scalar::LinearRange::le(3_i64),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("c0");
+    let lvl = b
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+    let prob = b.build().expect("build");
+    (prob, x0, x1, c0, lvl)
+}
+
+/// Builds raw identity-scaled `min 2*x0 + 2*x1 s.t. x0 + x1 >= 1, x0, x1 in {0, 1}`
+/// with explicit integer objective grid `2`.
+fn grid_two_problem() -> (problem::Problem, column::Id, column::Id, objective::LevelId) {
+    let x0 = column::Id::new(0);
+    let x1 = column::Id::new(1);
+    let bounds = domain::Bounds::new(0_i64, 1_i64).expect("bounds");
+    let cols = column::Columns::new(vec![
+        column::Column::new(bounds, column::Integrality::Integer),
+        column::Column::new(bounds, column::Integrality::Integer),
+    ]);
+    let cons = constraint::Constraints::new(vec![constraint::Constraint::new(
+        constraint::ConstraintKind::Linear(constraint::LinearConstraint::new(
+            vec![(x0, 1_i64), (x1, 1_i64)],
+            domain::Range::AtLeast(1_i64),
+        )),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )]);
+    let lvl = objective::LevelId::new(0);
+    let objs = objective::Objectives::new(
+        vec![objective::Objective::new(vec![(x0, 2_i64), (x1, 2_i64)])],
+        vec![objective::Level::new(
+            objective::ObjectiveId::new(0),
+            0,
+            Some(2),
+            objective::HoldRule::Exact,
+            None,
+            objective::Position::Last,
+        )],
+    );
+    let prob = problem::Problem::new(
+        cols,
+        cons,
+        objs,
+        metadata::TieOrder::default(),
+        metadata::PriorityOrder::default(),
+        metadata::Annotations::default(),
+    );
+    (prob, x0, x1, lvl)
+}
+
+fn derive_linear_spec(
+    d: &mut dag::ProofDag,
+    origin_id: Option<constraint::Id>,
+    cut_terms: &[(column::Id, i64)],
+    cut_upper: i64,
+    rounded: bool,
+    divisor: i128,
+    rows: &[(cut_proof::RowPremise, i128)],
+) -> Result<basis::ProofStepId, cert::ViprError> {
+    let basis_arc = Arc::clone(d.basis());
+    let active = basis::NodeActiveBounds::from_dag(d);
+    derive_cut::derive_linear_or_rounded_cut(
+        &basis_arc,
+        &active,
+        &derive_cut::LinearCutSpec {
+            origin_id,
+            cut_terms,
+            cut_upper,
+            rounded,
+            divisor,
+            rows,
+        },
+        d,
+    )
+}
+
+#[test]
+fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
+    let (prob, x0, x1, c0, lvl) = binary_cover_problem();
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let basis_arc = Arc::clone(d.basis());
+    let active = basis::NodeActiveBounds::from_dag(&d);
+    let rp = cut_proof::RowPremise::problem(c0, domain::Side::Lower, 1, 1);
+
+    // 1. Different column sets between arm 0 and arm 1.
+    let arm_row_only = cut_proof::SplitArm::new(1, vec![(cut_proof::SplitPremise::Row(rp), 1)]);
+    let arm_with_asm = cut_proof::SplitArm::new(
+        1,
+        vec![
+            (cut_proof::SplitPremise::Row(rp), 1),
+            (cut_proof::SplitPremise::Assumed, 1),
+        ],
+    );
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            None,
+            &[(x0, 1)],
+            0,
+            &[arm_row_only.clone(), arm_with_asm],
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(None))
+    );
+
+    // 2. Same columns, different coefficient magnitudes between arm 0 and arm 1.
+    let arm_row_double = cut_proof::SplitArm::new(1, vec![(cut_proof::SplitPremise::Row(rp), 2)]);
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            Some(c0),
+            &[(x0, 1)],
+            0,
+            &[arm_row_only.clone(), arm_row_double],
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+    );
+
+    // 3. Empty disjunction and all-zero disjunction coefficients.
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            None,
+            &[],
+            0,
+            &[arm_row_only.clone(), arm_row_only.clone()],
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(None))
+    );
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            None,
+            &[(x0, 0), (x1, 0)],
+            0,
+            &[arm_row_only.clone(), arm_row_only.clone()],
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(None))
+    );
+
+    // 4. Non-positive arm divisor and negative arm weight.
+    let bad_div_arm = cut_proof::SplitArm::new(0, vec![(cut_proof::SplitPremise::Row(rp), 1)]);
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            None,
+            &[(x0, 1)],
+            0,
+            &[bad_div_arm, arm_row_only.clone()],
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(None))
+    );
+    let neg_div_arm = cut_proof::SplitArm::new(-3, vec![(cut_proof::SplitPremise::Row(rp), 1)]);
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            None,
+            &[(x0, 1)],
+            0,
+            &[neg_div_arm, arm_row_only.clone()],
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(None))
+    );
+    let neg_weight_arm = cut_proof::SplitArm::new(1, vec![(cut_proof::SplitPremise::Row(rp), -1)]);
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            None,
+            &[(x0, 1)],
+            0,
+            &[arm_row_only, neg_weight_arm],
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(None))
+    );
+
+    // 5. Continuous column in disjunction is rejected.
+    let (mprob, _mx0, mx1, mc0, mlvl) = mixed_scaled_problem();
+    let mut md = dag::ProofDag::from_problem(&mprob, mlvl).expect("mixed dag");
+    let mb = Arc::clone(md.basis());
+    let ma = basis::NodeActiveBounds::from_dag(&md);
+    let mrp = cut_proof::RowPremise::problem(mc0, domain::Side::Upper, 1, 1);
+    let marm = cut_proof::SplitArm::new(1, vec![(cut_proof::SplitPremise::Row(mrp), 1)]);
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &mb,
+            &ma,
+            None,
+            &[(mx1, 1)],
+            0,
+            &[marm.clone(), marm],
+            &mut md,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(None))
+    );
+}
+
+#[test]
+fn derive_cut_rejects_rank2_cut_premises_in_linear_and_split_rules() {
+    let (prob, x0, x1, c0, lvl) = binary_cover_problem();
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let cut_premise =
+        cut_proof::RowPremise::cut(row_origin::RowRef::Pool(row_origin::PoolRef::new(0)), 1);
+
+    // Linear/rounded cut rejects RowPremise::Cut.
+    assert_eq!(
+        derive_linear_spec(
+            &mut d,
+            Some(c0),
+            &[(x0, -1), (x1, -1)],
+            -1,
+            false,
+            1,
+            &[(cut_premise, 1)],
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+    );
+
+    // Split cut rejects SplitPremise::Row(RowPremise::Cut).
+    let basis_arc = Arc::clone(d.basis());
+    let active = basis::NodeActiveBounds::from_dag(&d);
+    let rank2_arm =
+        cut_proof::SplitArm::new(1, vec![(cut_proof::SplitPremise::Row(cut_premise), 1)]);
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_arc,
+            &active,
+            Some(c0),
+            &[(x0, 1)],
+            0,
+            &[rank2_arm.clone(), rank2_arm],
+            &mut d,
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+    );
+}
+
+#[test]
+fn derive_cut_rejects_invalid_and_undersized_cg_divisors_and_verifies_valid_gcd_divisor() {
+    // 1. 2000*x0 + 2000*x1 <= 3000 with row GCD factor 1000 and CG divisor 2 -> x0 + x1 <= 1.
+    let (prob, x0, x1, c0, lvl) = scaled_upper_problem(2000, 3000);
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let rp_gcd = cut_proof::RowPremise::problem(c0, domain::Side::Upper, 1000, 1);
+
+    // Non-positive cut divisors.
+    for bad_div in [0_i128, -2_i128] {
+        assert_eq!(
+            derive_linear_spec(
+                &mut d,
+                Some(c0),
+                &[(x0, 1), (x1, 1)],
+                1,
+                true,
+                bad_div,
+                &[(rp_gcd, 1)],
+            ),
+            Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+        );
+    }
+
+    // Non-positive row premise divisor.
+    for bad_row_div in [0_i64, -5_i64] {
+        let bad_rp = cut_proof::RowPremise::problem(c0, domain::Side::Upper, bad_row_div, 1);
+        assert_eq!(
+            derive_linear_spec(
+                &mut d,
+                Some(c0),
+                &[(x0, 1), (x1, 1)],
+                1,
+                true,
+                2,
+                &[(bad_rp, 1)],
+            ),
+            Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+        );
+    }
+
+    // Negative row weight.
+    assert_eq!(
+        derive_linear_spec(
+            &mut d,
+            Some(c0),
+            &[(x0, 1), (x1, 1)],
+            1,
+            true,
+            2,
+            &[(rp_gcd, -1)],
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+    );
+
+    // Undersized CG divisor (1 instead of 2) cannot certify x0 + x1 <= 1.
+    assert_eq!(
+        derive_linear_spec(
+            &mut d,
+            Some(c0),
+            &[(x0, 1), (x1, 1)],
+            1,
+            true,
+            1,
+            &[(rp_gcd, 1)],
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(c0)))
+    );
+
+    // Valid GCD-divisor CG cut (row_div=1000, divisor=2) must emit a checker-accepted proof.
+    let valid_step = derive_linear_spec(
+        &mut d,
+        Some(c0),
+        &[(x0, 1), (x1, 1)],
+        1,
+        true,
+        2,
+        &[(rp_gcd, 1)],
+    )
+    .expect("valid GCD CG cut");
+    assert!(matches!(
+        d.get(valid_step).map(|n| &n.kind),
+        Some(basis::ProofNodeKind::Rounded { constraint, .. }) if constraint.rhs == rat_i(1)
+    ));
+    let obj_step = d
+        .push(basis::ProofNodeKind::Linear {
+            constraint: basis::ViprConstraintSpec::objective_at_least(rat_i(0)),
+            terms: vec![
+                (
+                    d.basis()
+                        .axioms
+                        .col_lower
+                        .first()
+                        .and_then(|o| o.as_ref())
+                        .expect("x0 lb")
+                        .step,
+                    rat_i(1),
+                ),
+                (
+                    d.basis()
+                        .axioms
+                        .col_lower
+                        .get(1)
+                        .and_then(|o| o.as_ref())
+                        .expect("x1 lb")
+                        .step,
+                    rat_i(1),
+                ),
+            ],
+        })
+        .expect("obj bound");
+    let claim = basis::ProvedClaim::Bound {
+        step: obj_step,
+        bound: rat_i(0),
+    };
+    let bytes = emit::emit_vipr_bytes(&d, Some(&claim), None, 1 << 20).expect("emit");
+    assert_vipr_accepted(&bytes);
+
+    // Also test composite GCD divisor 7000 on 7000*x0 + 7000*x1 <= 10000 -> x0 + x1 <= 1.
+    let (cprob, cx0, cx1, cc0, clvl) = scaled_upper_problem(7000, 10000);
+    let mut cd = dag::ProofDag::from_problem(&cprob, clvl).expect("composite dag");
+    let rp_raw = cut_proof::RowPremise::problem(cc0, domain::Side::Upper, 1, 1);
+    assert_eq!(
+        derive_linear_spec(
+            &mut cd,
+            Some(cc0),
+            &[(cx0, 1), (cx1, 1)],
+            1,
+            true,
+            1000,
+            &[(rp_raw, 1)],
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(cc0)))
+    );
+    let c_step = derive_linear_spec(
+        &mut cd,
+        Some(cc0),
+        &[(cx0, 1), (cx1, 1)],
+        1,
+        true,
+        7000,
+        &[(rp_raw, 1)],
+    )
+    .expect("composite divisor 7000 CG cut");
+    // Strengthen contradiction: combine x0 + x1 <= 1 with x0 >= 0, x1 >= 0 (valid cut step check).
+    assert!(matches!(
+        cd.get(c_step).map(|n| &n.kind),
+        Some(basis::ProofNodeKind::Rounded { constraint, .. }) if constraint.rhs == rat_i(1)
+    ));
+    // Emit infeasible VIPR proof whose contradiction strictly depends on the GCD-divisor CG cut
+    // from unreduced `7000*x0 + 7000*x1 <= 10000` combined with `x0 + x1 >= 2`.
+    let (iprob, ix0, ix1, ic0, ilvl) = {
+        let ix0 = column::Id::new(0);
+        let ix1 = column::Id::new(1);
+        let bounds = domain::Bounds::new(0_i64, 1_i64).expect("bounds");
+        let cols = column::Columns::new(vec![
+            column::Column::new(bounds, column::Integrality::Integer),
+            column::Column::new(bounds, column::Integrality::Integer),
+        ]);
+        let ic0 = constraint::Id::new(0);
+        let cons = constraint::Constraints::new(vec![
+            constraint::Constraint::new(
+                constraint::ConstraintKind::Linear(constraint::LinearConstraint::new(
+                    vec![(ix0, 7000_i64), (ix1, 7000_i64)],
+                    domain::Range::AtMost(10000_i64),
+                )),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            ),
+            constraint::Constraint::new(
+                constraint::ConstraintKind::Linear(constraint::LinearConstraint::new(
+                    vec![(ix0, 1_i64), (ix1, 1_i64)],
+                    domain::Range::AtLeast(2_i64),
+                )),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            ),
+        ]);
+        let ilvl = objective::LevelId::new(0);
+        let objs = objective::Objectives::new(
+            vec![objective::Objective::new(vec![(ix0, 1_i64), (ix1, 1_i64)])],
+            vec![objective::Level::new(
+                objective::ObjectiveId::new(0),
+                0,
+                Some(1),
+                objective::HoldRule::Exact,
+                None,
+                objective::Position::Last,
+            )],
+        );
+        let prob = problem::Problem::new(
+            cols,
+            cons,
+            objs,
+            metadata::TieOrder::default(),
+            metadata::PriorityOrder::default(),
+            metadata::Annotations::default(),
+        );
+        (prob, ix0, ix1, ic0, ilvl)
+    };
+    let mut id = dag::ProofDag::from_problem(&iprob, ilvl).expect("infeas dag");
+    let irp = cut_proof::RowPremise::problem(ic0, domain::Side::Upper, 1, 1);
+    let i_cut_step = derive_linear_spec(
+        &mut id,
+        Some(ic0),
+        &[(ix0, 1), (ix1, 1)],
+        1,
+        true,
+        7000,
+        &[(irp, 1)],
+    )
+    .expect("cg cut for infeasibility");
+    let (c1_step, _) = id
+        .basis()
+        .pick_row_axiom_for_side(1, domain::Side::Lower)
+        .expect("c1 lower");
+    let absurd_step = id
+        .push(basis::ProofNodeKind::Linear {
+            constraint: basis::ViprConstraintSpec::absurd(),
+            terms: vec![(c1_step, rat_i(1)), (i_cut_step, rat_i(-1))],
+        })
+        .expect("absurd from cg cut");
+    let i_bytes = emit::emit_vipr_bytes(
+        &id,
+        Some(&basis::ProvedClaim::Absurd(absurd_step)),
+        None,
+        1 << 20,
+    )
+    .expect("emit infeas cg proof");
+    assert_vipr_accepted(&i_bytes);
+
+    // 2. Rounding cut involving a continuous variable must be rejected.
+    let (mprob, mx0, mx1, mc0, mlvl) = mixed_scaled_problem();
+    let mut md = dag::ProofDag::from_problem(&mprob, mlvl).expect("mixed dag");
+    let mrp = cut_proof::RowPremise::problem(mc0, domain::Side::Upper, 1, 1);
+    assert_eq!(
+        derive_linear_spec(
+            &mut md,
+            Some(mc0),
+            &[(mx0, 1), (mx1, 1)],
+            1,
+            true,
+            2,
+            &[(mrp, 1)],
+        ),
+        Err(cert::ViprError::UnsupportedCutProof(Some(mc0)))
+    );
+}
+
+#[test]
+fn derive_cut_rejects_wrong_side_row_premises_and_accepts_equality_both_sides() {
+    // AtLeast-only row rejects Side::Upper.
+    let (prob_ge, x0, x1, c_ge, lvl_ge) = binary_cover_problem();
+    let mut d_ge = dag::ProofDag::from_problem(&prob_ge, lvl_ge).expect("dag ge");
+    let wrong_upper = cut_proof::RowPremise::problem(c_ge, domain::Side::Upper, 1, 1);
+    assert_eq!(
+        derive_linear_spec(
+            &mut d_ge,
+            Some(c_ge),
+            &[(x0, 1), (x1, 1)],
+            1,
+            false,
+            1,
+            &[(wrong_upper, 1)],
+        ),
+        Err(cert::ViprError::UnknownReference)
+    );
+    let basis_ge = Arc::clone(d_ge.basis());
+    let active_ge = basis::NodeActiveBounds::from_dag(&d_ge);
+    let bad_arm_ge =
+        cut_proof::SplitArm::new(1, vec![(cut_proof::SplitPremise::Row(wrong_upper), 1)]);
+    assert_eq!(
+        derive_cut::derive_split_cut(
+            &basis_ge,
+            &active_ge,
+            Some(c_ge),
+            &[(x0, 1)],
+            0,
+            &[bad_arm_ge.clone(), bad_arm_ge],
+            &mut d_ge,
+        ),
+        Err(cert::ViprError::UnknownReference)
+    );
+
+    // AtMost-only row rejects Side::Lower.
+    let (prob_le, lx0, lx1, c_le, lvl_le) = scaled_upper_problem(2, 3);
+    let mut d_le = dag::ProofDag::from_problem(&prob_le, lvl_le).expect("dag le");
+    let wrong_lower = cut_proof::RowPremise::problem(c_le, domain::Side::Lower, 1, 1);
+    assert_eq!(
+        derive_linear_spec(
+            &mut d_le,
+            Some(c_le),
+            &[(lx0, -1), (lx1, -1)],
+            -1,
+            false,
+            1,
+            &[(wrong_lower, 1)],
+        ),
+        Err(cert::ViprError::UnknownReference)
+    );
+
+    // Equality row supports both Side::Lower and Side::Upper cleanly.
+    let (prob_eq, ex0, ex1, c_eq, lvl_eq) = equality_problem();
+    let mut d_eq = dag::ProofDag::from_problem(&prob_eq, lvl_eq).expect("dag eq");
+    let eq_lo = cut_proof::RowPremise::problem(c_eq, domain::Side::Lower, 1, 1);
+    let eq_hi = cut_proof::RowPremise::problem(c_eq, domain::Side::Upper, 1, 1);
+    let s_lo = derive_linear_spec(
+        &mut d_eq,
+        Some(c_eq),
+        &[(ex0, -1), (ex1, -1)],
+        -1,
+        false,
+        1,
+        &[(eq_lo, 1)],
+    )
+    .expect("eq lower side");
+    let s_hi = derive_linear_spec(
+        &mut d_eq,
+        Some(c_eq),
+        &[(ex0, 1), (ex1, 1)],
+        1,
+        false,
+        1,
+        &[(eq_hi, 1)],
+    )
+    .expect("eq upper side");
+    let obj_bound = d_eq
+        .push(basis::ProofNodeKind::Linear {
+            constraint: basis::ViprConstraintSpec::objective_at_least(rat_i(1)),
+            terms: vec![(s_lo, rat_i(-1))],
+        })
+        .expect("obj from eq lower");
+    assert!(d_eq.get(s_hi).is_some());
+    let bytes = emit::emit_vipr_bytes(
+        &d_eq,
+        Some(&basis::ProvedClaim::Bound {
+            step: obj_bound,
+            bound: rat_i(1),
+        }),
+        None,
+        1 << 20,
+    )
+    .expect("emit eq");
+    assert_vipr_accepted(&bytes);
+}
+
+#[test]
+fn multi_epoch_multi_level_stitch_verifies_and_is_order_independent() {
+    let (prob, x0, x1, _c0, lvl) = binary_cover_problem();
+    let pol = vipr_policy();
+    let lp_pol = pol.lp_bridge;
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let n3 = space_node::NodeId::new(1, 3);
+    let n4 = space_node::NodeId::new(1, 4);
+
+    let run_with_order = |reverse_epoch2: bool| -> Vec<u8> {
+        let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("recorder");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+
+        // Epoch 1: worker 0 splits root into (n1: x0<=0, n2: x0>=1).
+        let snap1 = rec
+            .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+            .expect("snap1");
+        let mut f0 = snap1.start_builder(clock::WorkerId::new(0), Some(r_id));
+        f0.open_branch(r_id, x0.slot(), 0, n1, n2)
+            .expect("open root");
+        rec.stitch_fragments(vec![f0.finish()]).expect("stitch e1");
+
+        // Epoch 2: worker 1 splits n1 on x1 and closes n3/n4; worker 2 closes n2.
+        let snap2 = rec
+            .snapshot_for_nodes(&[
+                (clock::WorkerId::new(1), Some(n1)),
+                (clock::WorkerId::new(2), Some(n2)),
+            ])
+            .expect("snap2");
+        let mut f1 = snap2.start_builder(clock::WorkerId::new(1), Some(n1));
+        f1.open_branch(n1, x1.slot(), 0, n3, n4).expect("open n1");
+        let c3 = leaf::derive_exact_leaf_with_hint_into_fragment(
+            &mut f1, &prob, n3, lvl, &lp_pol, None, &mut clk,
+        )
+        .expect("leaf n3");
+        f1.set_leaf_claim(n3, c3).expect("claim n3");
+        let c4 = leaf::derive_exact_leaf_with_hint_into_fragment(
+            &mut f1, &prob, n4, lvl, &lp_pol, None, &mut clk,
+        )
+        .expect("leaf n4");
+        f1.set_leaf_claim(n4, c4).expect("claim n4");
+
+        let mut f2 = snap2.start_builder(clock::WorkerId::new(2), Some(n2));
+        let c2 = leaf::derive_exact_leaf_with_hint_into_fragment(
+            &mut f2, &prob, n2, lvl, &lp_pol, None, &mut clk,
+        )
+        .expect("leaf n2");
+        f2.set_leaf_claim(n2, c2).expect("claim n2");
+
+        let batch = if reverse_epoch2 {
+            vec![f2.finish(), f1.finish()]
+        } else {
+            vec![f1.finish(), f2.finish()]
+        };
+        rec.stitch_fragments(batch).expect("stitch e2");
+
+        let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
+        let inc_obj = core_rat(1, 1);
+        let emitted = rec
+            .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
+            .expect("emit");
+        assert!(emitted.proven);
+        assert_vipr_accepted(&emitted.bytes);
+        emitted.bytes
+    };
+
+    let bytes_fwd = run_with_order(false);
+    let bytes_rev = run_with_order(true);
+    assert_eq!(bytes_fwd, bytes_rev);
+}
+
+#[test]
+fn stitch_rejects_stale_prefix_and_partial_tree_reports_unproven() {
+    let (prob, x0, x1, _c0, lvl) = binary_cover_problem();
+    let pol = vipr_policy();
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+
+    // Build a snapshot from a recorder with extra committed steps and try stitching it into a
+    // fresh recorder with fewer committed steps -> UnknownReference.
+    let mut longer = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("longer");
+    longer.record_branch(r_id, x0, 0, n1, n2).expect("branch");
+    let snap_longer = longer
+        .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+        .expect("snap longer");
+    let stale_frag = snap_longer
+        .start_builder(clock::WorkerId::new(0), Some(r_id))
+        .finish();
+    let mut shorter = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("shorter");
+    assert_eq!(
+        shorter.stitch_fragments(vec![stale_frag]),
+        Err(cert::ViprError::UnknownReference)
+    );
+
+    // Out-of-range global ref inside a fragment leaf claim -> UnknownReference.
+    let snap_short = shorter
+        .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+        .expect("snap short");
+    let mut bad_frag = snap_short.start_builder(clock::WorkerId::new(0), Some(r_id));
+    bad_frag
+        .set_leaf_claim(
+            r_id,
+            stitch::FragProvedClaim::Absurd(stitch::FragStepRef::Global(basis::ProofStepId::new(
+                999,
+            ))),
+        )
+        .expect("set bad global ref");
+    assert_eq!(
+        shorter.stitch_fragments(vec![bad_frag.finish()]),
+        Err(cert::ViprError::UnknownReference)
+    );
+
+    // Partially open multi-level tree reports proven == false instead of fabricating a claim.
+    let mut partial = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("partial");
+    partial.record_branch(r_id, x0, 0, n1, n2).expect("branch");
+    let n3 = space_node::NodeId::new(0, 3);
+    let n4 = space_node::NodeId::new(0, 4);
+    partial
+        .record_branch(n1, x1, 0, n3, n4)
+        .expect("sub-branch");
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+    let n3_bounds = partial.node_bounds(n3).cloned().expect("n3 bounds");
+    let c3 = leaf::derive_exact_leaf_with_hint_into_dag(
+        partial.dag_mut(),
+        &prob,
+        &n3_bounds,
+        lvl,
+        &pol.lp_bridge,
+        None,
+        &mut clk,
+    )
+    .expect("leaf n3");
+    partial.record_leaf(n3, c3).expect("record n3");
+    let emitted = partial.finish_and_emit(None, None, None).expect("emit");
+    assert!(!emitted.proven);
+}
+
+#[test]
+fn gridded_cutoff_with_grid_gt_one_verifies_end_to_end() {
+    let (prob, _x0, _x1, lvl) = grid_two_problem();
+    let pol = vipr_policy();
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("recorder");
+    assert_eq!(rec.dag().objective_grid(), Some(2));
+
+    let inc_obj = core_rat(2, 1);
+    let (cutoff_step, rhs) = rec
+        .assume_gridded_cutoff(&inc_obj)
+        .expect("cutoff")
+        .expect("gridded cutoff created");
+    assert_eq!(rhs, rat_i(0));
+    assert_eq!(
+        rec.dag().step_scope(cutoff_step),
+        Some(dag::StepScope::Cutoff)
+    );
+
+    // With cutoff 2*x0 + 2*x1 <= 0 and constraint x0 + x1 >= 1, root is immediately infeasible.
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+    let root_bounds = rec
+        .node_bounds(cert::root_node_id())
+        .cloned()
+        .expect("root bounds");
+    let claim = leaf::derive_exact_leaf_with_hint_into_dag(
+        rec.dag_mut(),
+        &prob,
+        &root_bounds,
+        lvl,
+        &pol.lp_bridge,
+        None,
+        &mut clk,
+    )
+    .expect("leaf under cutoff");
+    rec.record_leaf(cert::root_node_id(), claim)
+        .expect("record root");
+
+    let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
+    let emitted = rec
+        .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
+        .expect("emit with grid=2 discharge");
+    assert!(emitted.proven);
+    assert_vipr_accepted(&emitted.bytes);
+}
+
+#[test]
+fn live_bytes_and_proof_cap_enforced_across_stitch_cutoff_leaf_and_collapse() {
+    let (prob, x0, _x1, lvl) = grid_two_problem();
+    let pol = vipr_policy();
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+
+    // 1. Cap tightly above initial live_bytes rejects stitch_fragments cleanly.
+    let base = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("base");
+    let tight_cap = base.live_bytes().saturating_add(16);
+    let mut rec_stitch = cert::ViprRecorder::new(&prob, lvl, &pol, tight_cap).expect("rec_stitch");
+    let snap = rec_stitch
+        .snapshot_for_nodes(&[(clock::WorkerId::new(0), Some(r_id))])
+        .expect("snap");
+    let mut frag = snap.start_builder(clock::WorkerId::new(0), Some(r_id));
+    frag.open_branch(r_id, x0.slot(), 0, n1, n2)
+        .expect("open branch");
+    assert_eq!(
+        rec_stitch.stitch_fragments(vec![frag.finish()]),
+        Err(cert::ViprError::ProofCapExceeded { cap: tight_cap })
+    );
+
+    // 2. Cap tightly above initial live_bytes rejects assume_gridded_cutoff.
+    let mut rec_cut = cert::ViprRecorder::new(&prob, lvl, &pol, tight_cap).expect("rec_cut");
+    assert_eq!(
+        rec_cut.assume_gridded_cutoff(&core_rat(2, 1)),
+        Err(cert::ViprError::ProofCapExceeded { cap: tight_cap })
+    );
+
+    // 3. Recording a valid branch grows live_bytes, and a cap below that blocks record_leaf.
+    let mut rec_leaf = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec_leaf");
+    let initial_bytes = rec_leaf.live_bytes();
+    rec_leaf.record_branch(r_id, x0, 0, n1, n2).expect("branch");
+    let after_branch_bytes = rec_leaf.live_bytes();
+    assert!(after_branch_bytes > initial_bytes);
+
+    let mut rec_emit_cap =
+        cert::ViprRecorder::new(&prob, lvl, &pol, after_branch_bytes.saturating_add(16))
+            .expect("rec_emit_cap");
+    rec_emit_cap
+        .record_branch(r_id, x0, 0, n1, n2)
+        .expect("branch fits");
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+    let b1 = rec_emit_cap.node_bounds(n1).cloned().expect("b1");
+    let b2 = rec_emit_cap.node_bounds(n2).cloned().expect("b2");
+    let c1 = leaf::derive_exact_leaf_with_hint_into_dag(
+        rec_emit_cap.dag_mut(),
+        &prob,
+        &b1,
+        lvl,
+        &pol.lp_bridge,
+        None,
+        &mut clk,
+    )
+    .expect("c1");
+    let c2 = leaf::derive_exact_leaf_with_hint_into_dag(
+        rec_emit_cap.dag_mut(),
+        &prob,
+        &b2,
+        lvl,
+        &pol.lp_bridge,
+        None,
+        &mut clk,
+    )
+    .expect("c2");
+    // Leaf accounting pushes live_bytes past cap on record_leaf.
+    let res1 = rec_emit_cap.record_leaf(n1, c1);
+    let res2 = rec_emit_cap.record_leaf(n2, c2);
+    assert!(
+        matches!(
+            (res1, res2),
+            (Err(cert::ViprError::ProofCapExceeded { .. }), _)
+                | (_, Err(cert::ViprError::ProofCapExceeded { .. }))
+        ),
+        "expected ProofCapExceeded when leaf steps exceed proof_cap"
+    );
+
+    // 4. Cap equal to live_bytes after recording both leaves rejects tree collapse during
+    //    finish_and_emit when unsplit_branches appends proof steps.
+    let mut rec_measure = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec_measure");
+    rec_measure
+        .record_branch(r_id, x0, 0, n1, n2)
+        .expect("branch");
+    for nid in [n1, n2] {
+        let b = rec_measure.node_bounds(nid).cloned().expect("bounds");
+        let c = leaf::derive_exact_leaf_with_hint_into_dag(
+            rec_measure.dag_mut(),
+            &prob,
+            &b,
+            lvl,
+            &pol.lp_bridge,
+            None,
+            &mut clk,
+        )
+        .expect("leaf");
+        rec_measure.record_leaf(nid, c).expect("record leaf");
+    }
+    let exact_leaf_cap = rec_measure.live_bytes();
+
+    let mut rec_collapse =
+        cert::ViprRecorder::new(&prob, lvl, &pol, exact_leaf_cap).expect("rec_collapse");
+    rec_collapse
+        .record_branch(r_id, x0, 0, n1, n2)
+        .expect("branch fits");
+    for nid in [n1, n2] {
+        let b = rec_collapse.node_bounds(nid).cloned().expect("bounds");
+        let c = leaf::derive_exact_leaf_with_hint_into_dag(
+            rec_collapse.dag_mut(),
+            &prob,
+            &b,
+            lvl,
+            &pol.lp_bridge,
+            None,
+            &mut clk,
+        )
+        .expect("leaf");
+        rec_collapse.record_leaf(nid, c).expect("leaf fits");
+    }
+    let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
+    let inc_obj = core_rat(2, 1);
+    assert_eq!(
+        rec_collapse.finish_and_emit(Some(&inc_vals), Some(&inc_obj), None),
+        Err(cert::ViprError::ProofCapExceeded {
+            cap: exact_leaf_cap
+        })
+    );
+}
+
+#[test]
+fn cached_leaf_model_reuses_identical_problem_and_rebuilds_on_switch() {
+    let (prob_a, x0_a, _x1_a, _c0_a, lvl_a) = binary_cover_problem();
+    let (prob_b, _x0_b, _c0_b, _c1_b, lvl_b) = simple_infeasible_box_problem();
+    // Same shape as prob_a (2 binary vars, 1 linear >= constraint), different RHS and objective.
+    let (prob_same_shape, _sx0, _sx1, _sc0, lvl_s) = {
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .add_var(
+                scalar::Bounds::between(0_i64, 1_i64).expect("bounds"),
+                column::Integrality::Integer,
+            )
+            .expect("x0");
+        let x1 = b
+            .add_var(
+                scalar::Bounds::between(0_i64, 1_i64).expect("bounds"),
+                column::Integrality::Integer,
+            )
+            .expect("x1");
+        let c0 = b
+            .add_linear(
+                vec![(x0, 1_i64), (x1, 1_i64)],
+                scalar::LinearRange::ge(2_i64),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("c0");
+        let lvl = b
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 3_i64), (x1, 5_i64)],
+                0_i64,
+                objective::HoldRule::Exact,
+            )
+            .expect("lvl");
+        (b.build().expect("build"), x0, x1, c0, lvl)
+    };
+
+    let pol = vipr_policy();
+    let cached_a = leaf::CachedLeafModel::from_problem(&prob_a).expect("cached_a");
+    assert!(cached_a.matches_problem(&prob_a));
+    assert!(!cached_a.matches_problem(&prob_b));
+    assert!(!cached_a.matches_problem(&prob_same_shape));
+
+    // 1. Reusing cached_a across consecutive leaves is deterministic and produces verified VIPR bytes.
+    let run_two_leaves = |cache: Option<&leaf::CachedLeafModel>| -> Vec<u8> {
+        let mut rec = cert::ViprRecorder::new(&prob_a, lvl_a, &pol, 1 << 20).expect("rec");
+        let r_id = cert::root_node_id();
+        let n_lo = space_node::NodeId::new(0, 1);
+        let n_hi = space_node::NodeId::new(0, 2);
+        rec.record_branch(r_id, x0_a, 0, n_lo, n_hi)
+            .expect("branch");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+
+        for nid in [n_lo, n_hi] {
+            let bounds = rec.node_bounds(nid).cloned().expect("bounds");
+            let claim = leaf::derive_exact_leaf_with_hint_cached_into_dag(
+                rec.dag_mut(),
+                &prob_a,
+                &bounds,
+                lvl_a,
+                &pol.lp_bridge,
+                None,
+                cache,
+                &mut clk,
+            )
+            .expect("leaf");
+            rec.record_leaf(nid, claim).expect("record leaf");
+        }
+        let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
+        let inc_obj = core_rat(1, 1);
+        let emitted = rec
+            .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
+            .expect("emit");
+        assert!(emitted.proven);
+        assert_vipr_accepted(&emitted.bytes);
+        emitted.bytes
+    };
+    // Repeated runs reusing cached_a produce byte-for-byte identical verified certificates.
+    // Note: an uncached run (`None`) creates a fresh simplex model lineage per leaf, so the
+    // second leaf cold-starts (different but equally valid VIPR proof).
+    assert_eq!(
+        run_two_leaves(Some(&cached_a)),
+        run_two_leaves(Some(&cached_a))
+    );
+    let _uncached_bytes = run_two_leaves(None);
+
+    // 2. Passing stale cached_a for prob_b (different dimensions) cleanly rebuilds and proves infeasibility.
+    let mut rec_b = cert::ViprRecorder::new(&prob_b, lvl_b, &pol, 1 << 20).expect("rec_b");
+    let mut clk_b = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+    let claim_b = leaf::derive_exact_root_claim_cached_into_dag(
+        rec_b.dag_mut(),
+        &prob_b,
+        lvl_b,
+        &pol.lp_bridge,
+        None,
+        Some(&cached_a),
+        &mut clk_b,
+    )
+    .expect("root claim for prob_b with stale cache");
+    assert!(matches!(claim_b, basis::ProvedClaim::Absurd(_)));
+    let emitted_b = rec_b
+        .finish_and_emit(None, None, Some(&claim_b))
+        .expect("emit prob_b");
+    assert!(emitted_b.proven);
+    assert_vipr_accepted(&emitted_b.bytes);
+
+    // 3. Passing stale cached_a for prob_same_shape (same dimensions, different obj/RHS) cleanly
+    //    rebuilds and proves exact objective bound 8 (not prob_a's 1).
+    let mut rec_s = cert::ViprRecorder::new(&prob_same_shape, lvl_s, &pol, 1 << 20).expect("rec_s");
+    let mut clk_s = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+    let claim_s = leaf::derive_exact_root_claim_cached_into_dag(
+        rec_s.dag_mut(),
+        &prob_same_shape,
+        lvl_s,
+        &pol.lp_bridge,
+        None,
+        Some(&cached_a),
+        &mut clk_s,
+    )
+    .expect("root claim for prob_same_shape with stale cache");
+    assert!(
+        claim_s.step().index()
+            >= usize::try_from(rec_s.dag().initial_con_count()).expect("con count fits")
+    );
+    match &claim_s {
+        basis::ProvedClaim::Bound { bound, .. } => assert_eq!(*bound, rat_i(8)),
+        other => panic!("expected Bound(8) for prob_same_shape, got {other:?}"),
+    }
+    let inc_vals_s = [core_rat(1, 1), core_rat(1, 1)];
+    let inc_obj_s = core_rat(8, 1);
+    let emitted_s = rec_s
+        .finish_and_emit(Some(&inc_vals_s), Some(&inc_obj_s), Some(&claim_s))
+        .expect("emit prob_same_shape");
+    assert!(emitted_s.proven);
+    assert_vipr_accepted(&emitted_s.bytes);
+}

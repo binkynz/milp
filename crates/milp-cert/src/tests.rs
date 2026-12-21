@@ -19,6 +19,8 @@ use milp_model::policy;
 
 use crate::{self as cert, basis, dag, derive, derive_cut, emit, leaf, stitch};
 
+mod hardening;
+
 fn vipr_policy() -> policy::MipPolicy {
     let mut pol = policy::MipPolicy::default();
     pol.cert.mode = policy::CertifiedMode::Vipr;

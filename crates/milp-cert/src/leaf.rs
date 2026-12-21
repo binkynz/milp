@@ -18,6 +18,7 @@ use crate::{self as cert, basis, dag, derive, stitch};
 /// Pre-lowered kernel and direct LP models reused across repeated leaf certifications.
 #[derive(Clone, Debug)]
 pub struct CachedLeafModel {
+    source: problem::Problem,
     km: kernel_model::Model,
     lowered: direct::LoweredModel,
 }
@@ -29,7 +30,17 @@ impl CachedLeafModel {
             .map_err(|err| cert::ViprError::Lp(err.to_string()))?;
         let lowered =
             direct::lower_kernel_model(&km).map_err(|err| cert::ViprError::Lp(err.to_string()))?;
-        Ok(Self { km, lowered })
+        Ok(Self {
+            source: problem.clone(),
+            km,
+            lowered,
+        })
+    }
+
+    /// Returns `true` when this cached lowering was built from an identical [`problem::Problem`].
+    #[must_use]
+    pub fn matches_problem(&self, problem: &problem::Problem) -> bool {
+        self.source == *problem
     }
 
     /// Borrows the pre-lowered kernel model.
@@ -360,8 +371,8 @@ fn derive_leaf_core<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
 
     let owned_model;
     let model_ref = match input.cached_model {
-        Some(cached) => cached,
-        None => {
+        Some(cached) if cached.matches_problem(problem) => cached,
+        Some(_) | None => {
             owned_model = CachedLeafModel::from_problem(problem)?;
             &owned_model
         }
