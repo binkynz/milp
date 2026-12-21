@@ -2568,7 +2568,7 @@ pub(super) mod cut {
             };
             let solve_elapsed = solve_start.elapsed();
             done.store(true, Ordering::Relaxed);
-            let _ = tripper.join();
+            tripper.join().expect("cancel tripper thread panicked");
             last_cancelled = cancelled;
             let pivots = engine.counters().pivots;
             if cancelled && pivots >= 64 {

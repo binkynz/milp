@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use milp::exec;
 use milp::{certificate, check, lazy, model, options, outcome};
 
+#[cfg(feature = "vipr")]
 use crate::support;
 
 struct DummyLazy {
@@ -106,32 +107,29 @@ fn certified_single_and_multi_level_emit_and_verify_vipr_and_reject_tamper() {
     );
     cert.verify().expect("VIPR proof must verify");
 
-    let vipr_path = support::unique_temp_path("single_opt", "vipr");
-    cert.write_vipr(&vipr_path).unwrap();
-    certificate::verify_vipr(&vipr_path).unwrap();
+    let vipr_file = support::TempFile::create("single_opt", "vipr");
+    cert.write_vipr(vipr_file.path()).unwrap();
+    certificate::verify_vipr(vipr_file.path()).unwrap();
 
-    let orig_text = fs::read_to_string(&vipr_path).unwrap();
+    let orig_text = fs::read_to_string(vipr_file.path()).unwrap();
     assert!(orig_text.contains("VER 1.0"));
     certificate::verify_vipr_str(&orig_text).unwrap();
 
-    // Tamper the claimed optimal objective/RTP bound and verify verifier rejects it
-    let tampered = orig_text.replace("RTP ", "RTP 999999 ");
-    let final_tampered = if tampered == orig_text {
-        format!("{orig_text}\n# corrupted")
-    } else {
-        tampered
-    };
-    if final_tampered != orig_text && final_tampered.contains("RTP 999999") {
-        assert!(matches!(
-            certificate::verify_vipr_str(&final_tampered),
-            Err(certificate::CertificateError::VerificationFailed { .. })
-        ));
-    }
+    // Tamper the claimed optimal objective/RTP bound unconditionally and verify verifier rejects it
+    assert!(
+        orig_text.contains("RTP "),
+        "expected VIPR document to contain an RTP claim:\n{orig_text}"
+    );
+    let final_tampered = orig_text.replace("RTP ", "RTP 999999 ");
+    assert_ne!(final_tampered, orig_text);
+    assert!(matches!(
+        certificate::verify_vipr_str(&final_tampered),
+        Err(certificate::CertificateError::VerificationFailed { .. })
+    ));
     assert!(matches!(
         certificate::verify_vipr_str("VER 9.9\nbad vipr document\n"),
         Err(certificate::CertificateError::VerificationFailed { .. })
     ));
-    let _ = fs::remove_file(&vipr_path);
 
     // 2. Certified infeasible MILP emits certified infeasibility VIPR proof
     let mut inf_m = model::Model::new();
@@ -163,36 +161,197 @@ fn certified_single_and_multi_level_emit_and_verify_vipr_and_reject_tamper() {
     check::check_outcome(&built_lex, &out_lex).unwrap();
 
     let lex_cert = out_lex.certificate().unwrap();
+    assert!(lex_cert.is_certified());
+    assert_eq!(
+        lex_cert.level_status(lex_l0),
+        certificate::LevelCertification::Certified
+    );
     assert_eq!(
         lex_cert.level_status(lex_l1),
         certificate::LevelCertification::Certified
     );
     assert!(matches!(
-        lex_cert.level_status(lex_l0),
-        certificate::LevelCertification::Certified
-            | certificate::LevelCertification::Uncertified(
-                certificate::UncertifiedReason::NotProven
-            )
-    ));
-    assert!(matches!(
         lex_cert.vipr_bytes(),
         Err(certificate::CertificateError::MultiLevelRequiresDirectory)
     ));
-    if lex_cert.is_certified() {
-        let dir_path = support::unique_temp_path("lex_vipr_dir", "dir");
-        lex_cert.write_dir(&dir_path).unwrap();
-        let manifest = fs::read_to_string(dir_path.join("manifest.txt")).unwrap();
-        assert!(manifest.contains("VIPR-DIR 1.0"));
-        certificate::verify_vipr(dir_path.join("level-0.vipr")).unwrap();
-        certificate::verify_vipr(dir_path.join("level-1.vipr")).unwrap();
-        let _ = fs::remove_dir_all(&dir_path);
-    } else {
-        let dir_path = support::unique_temp_path("lex_vipr_dir_uncert", "dir");
-        assert!(matches!(
-            lex_cert.write_dir(&dir_path),
-            Err(certificate::CertificateError::Uncertified(_))
-        ));
-    }
+    let dir = support::TempDir::create("lex_vipr_dir");
+    lex_cert.write_dir(dir.path()).unwrap();
+    let manifest = fs::read_to_string(dir.path().join("manifest.txt")).unwrap();
+    assert!(manifest.contains("VIPR-DIR 1.0"));
+    certificate::verify_vipr(dir.path().join("level-0.vipr")).unwrap();
+    certificate::verify_vipr(dir.path().join("level-1.vipr")).unwrap();
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_write_to_and_sha256_hex_round_trip() {
+    use sha2::Digest as _;
+
+    let mut m = model::Model::new();
+    let x = m.int_var(0..=4).unwrap();
+    let y = m.int_var(0..=4).unwrap();
+    m.constrain(milp::constraint!(2 * x + y >= 4)).unwrap();
+    m.minimize(3 * x + 2 * y).unwrap();
+    let built = m.build().unwrap();
+
+    let out = built.solve_certified(&options::Options::new()).unwrap();
+    assert!(out.is_optimal());
+    check::check_outcome(&built, &out).unwrap();
+
+    let cert = out.certificate().expect("certificate attached");
+    assert!(cert.is_certified());
+    let mut streamed = Vec::new();
+    cert.write_to(&mut streamed).unwrap();
+    assert_eq!(streamed.as_slice(), cert.vipr_bytes().unwrap());
+
+    let expected_hex = format!("{:x}", sha2::Sha256::digest(&streamed));
+    assert_eq!(cert.sha256_hex().unwrap(), expected_hex);
+
+    let text = std::str::from_utf8(&streamed).unwrap();
+    certificate::verify_vipr_str(text).unwrap();
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_work_limit_stop_reports_uncertified_not_proven() {
+    // 10-binary knapsack-style instance with minimal work budget stops before proving optimality.
+    let mut m = model::Model::new();
+    let xs: Vec<model::Var> = (0..10).map(|_| m.bin_var().unwrap()).collect();
+    let sum: model::LinearExpr = xs.iter().copied().collect();
+    m.constrain(sum.ge(5)).unwrap();
+    let cost: model::LinearExpr = xs
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(2 * i + 3).unwrap()))
+        .collect();
+    let l0 = m.minimize(cost).unwrap();
+    let built = m.build().unwrap();
+
+    let opts = options::Options::new()
+        .with_emphasis(options::Emphasis::SearchOnly)
+        .with_limits(options::Limits::work(milp::work_units!(1)));
+    let out = built.solve_certified(&opts).unwrap();
+    assert!(
+        !out.is_optimal() && !out.is_infeasible(),
+        "expected work-limited non-proven outcome, got {out:?}"
+    );
+    let cert = out.certificate().expect("certificate attached");
+    assert!(!cert.is_certified());
+    assert_eq!(
+        cert.level_status(l0),
+        certificate::LevelCertification::Uncertified(certificate::UncertifiedReason::NotProven)
+    );
+    assert!(matches!(
+        cert.verify(),
+        Err(certificate::CertificateError::Uncertified(
+            certificate::UncertifiedReason::NotProven
+        ))
+    ));
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn certified_two_level_drop_hold_and_hold_rule_report_honest_status() {
+    // Level 0 hits a tight work limit with UnsettledPolicy::DropHold, letting level 1 run.
+    let mut m = model::Model::new();
+    let xs: Vec<model::Var> = (0..8).map(|_| m.bin_var().unwrap()).collect();
+    let sum: model::LinearExpr = xs.iter().copied().collect();
+    m.constrain(sum.ge(4)).unwrap();
+    let cost0: model::LinearExpr = xs
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(2 * i + 3).unwrap()))
+        .collect();
+    let l0 = m.minimize(cost0).unwrap();
+    let l1 = m
+        .add_level(
+            model::Sense::Minimize,
+            xs[0] + xs[1],
+            model::HoldRule::Exact,
+        )
+        .unwrap();
+    let built = m.build().unwrap();
+
+    let opts = options::Options::new()
+        .with_emphasis(options::Emphasis::SearchOnly)
+        .with_unsettled(options::UnsettledPolicy::DropHold)
+        .with_level_override(
+            l0,
+            options::LevelOptions::new()
+                .with_limits(options::Limits::work(milp::work_units!(1)))
+                .with_unsettled(options::UnsettledPolicy::DropHold),
+        );
+    let out = built.solve_certified(&opts).unwrap();
+    let cert = out.certificate().expect("certificate attached");
+    assert_eq!(
+        cert.level_status(l0),
+        certificate::LevelCertification::Uncertified(certificate::UncertifiedReason::NotProven)
+    );
+    assert!(!cert.is_certified());
+    let dir = support::TempDir::create("lex_drop_hold");
+    let out_dir = dir.path().join("out");
+    assert!(matches!(
+        cert.write_dir(&out_dir),
+        Err(certificate::CertificateError::Uncertified(
+            certificate::UncertifiedReason::NotProven
+        ))
+    ));
+    assert!(!out_dir.exists());
+    let l1_outcome = out.levels().get(1).expect("level 1 outcome");
+    assert_eq!(l1_outcome.status, outcome::LevelStatus::Optimal);
+    assert_eq!(
+        cert.level_status(l1),
+        certificate::LevelCertification::Certified
+    );
+    // Absolute HoldRule(1) on level 0 with full solve: slack permits (p=0, q=1) with rl0=1 and
+    // rl1=0, strictly improving level 1 over HoldRule::Exact which forces (p=1, q=0) with rl1=1.
+    let mut m_abs = model::Model::new();
+    let p = m_abs.bin_var().unwrap();
+    let q = m_abs.bin_var().unwrap();
+    m_abs.constrain((p + q).eq(1)).unwrap();
+    let al0 = m_abs
+        .add_level(
+            model::Sense::Minimize,
+            q,
+            model::HoldRule::Absolute(
+                options::AbsoluteTolerance::new(milp::exact::Rational::from(1_i64)).unwrap(),
+            ),
+        )
+        .unwrap();
+    let al1 = m_abs
+        .add_level(model::Sense::Minimize, p, model::HoldRule::Exact)
+        .unwrap();
+    let built_abs = m_abs.build().unwrap();
+    let out_abs = built_abs.solve_certified(&options::Options::new()).unwrap();
+    check::check_outcome(&built_abs, &out_abs).unwrap();
+    let outcome::Outcome::Optimal(opt_abs) = out_abs else {
+        panic!("expected Optimal, got {out_abs:?}");
+    };
+    assert_eq!(
+        opt_abs.objectives(),
+        &[
+            milp::exact::Rational::from(1_i64),
+            milp::exact::Rational::from(0_i64),
+        ]
+    );
+    assert_eq!(opt_abs.get(p).unwrap(), &milp::exact::Rational::from(0_i64));
+    assert_eq!(opt_abs.get(q).unwrap(), &milp::exact::Rational::from(1_i64));
+    assert_eq!(
+        opt_abs.levels().first().map(|l| &l.hold),
+        Some(&outcome::LevelHold::Enforced(milp::exact::Rational::from(
+            0_i64
+        )))
+    );
+    let cert_abs = opt_abs.certificate().expect("certificate attached");
+    assert!(cert_abs.is_certified());
+    assert_eq!(
+        cert_abs.level_status(al0),
+        certificate::LevelCertification::Certified
+    );
+    assert_eq!(
+        cert_abs.level_status(al1),
+        certificate::LevelCertification::Certified
+    );
 }
 
 #[cfg(feature = "vipr")]

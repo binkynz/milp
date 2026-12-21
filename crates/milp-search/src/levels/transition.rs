@@ -251,17 +251,23 @@ pub(super) fn advance_blocks_to_next_level(
                 }
             }
         } else {
-            if !face_fixings.is_empty()
-                && let holds_apply::HoldApplyOutcome::Applied(rebuilt) =
-                    holds_apply::apply_exact_holds_and_face_fixings(
-                        &block.working.base_problem,
-                        &[],
-                        &face_fixings,
-                        next_lvl_id,
-                        &mut trans_clk,
-                    )?
-            {
-                block.working.base_problem = *rebuilt;
+            if !face_fixings.is_empty() {
+                match holds_apply::apply_exact_holds_and_face_fixings(
+                    &block.working.base_problem,
+                    &[],
+                    &face_fixings,
+                    next_lvl_id,
+                    &mut trans_clk,
+                )? {
+                    holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
+                        block.working.base_problem = *rebuilt;
+                    }
+                    holds_apply::HoldApplyOutcome::Infeasible => {
+                        pending_infeasible = true;
+                        next_blocks.push(block);
+                        continue;
+                    }
+                }
             }
             let consistent = block.working.tighten_holds_with_fixings(
                 &block.local_exact_holds,
@@ -293,4 +299,162 @@ pub(super) fn advance_blocks_to_next_level(
         pending_infeasible,
         trans_sub,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, objective};
+    use milp_core::{clock, domain, problem};
+    use milp_exact::number;
+    use milp_heur as heur;
+    use milp_model::kernel::metrics;
+    use milp_model::policy;
+
+    use super::{ActiveBlock, LevelAccumulators, TransitionContext, TransitionTables};
+    use crate::holds;
+
+    #[test]
+    fn non_split_base_problem_infeasible_sets_pending_infeasible() {
+        // Base problem enforces x + y >= 2 (binary), while working current_problem omits that
+        // constraint so only the base_problem check in the non-split branch detects infeasibility.
+        let mut base_b = builder::Builder::new();
+        let x = base_b.add_binary().expect("x");
+        let y = base_b.add_binary().expect("y");
+        base_b
+            .add_linear_domain(
+                vec![(x, 1), (y, 1)],
+                domain::Range::AtLeast(2),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("c0");
+        let l0 = base_b
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x, 1), (y, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("l0");
+        let _l1 = base_b
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("l1");
+        let base_prob = base_b.build().expect("base_prob");
+
+        let mut cur_b = builder::Builder::new();
+        let cx = cur_b.add_binary().expect("cx");
+        let cy = cur_b.add_binary().expect("cy");
+        let cobj0 = cur_b.objective(vec![(cx, 1), (cy, 1)]).expect("cobj0");
+        let _ = cur_b
+            .level(objective::Level::new(
+                cobj0,
+                0,
+                None,
+                objective::HoldRule::exact(),
+                None,
+                objective::Position::Earlier,
+            ))
+            .expect("cl0");
+        let cobj1 = cur_b.objective(vec![(cx, 1)]).expect("cobj1");
+        let _ = cur_b
+            .level(objective::Level::new(
+                cobj1,
+                0,
+                None,
+                objective::HoldRule::exact(),
+                None,
+                objective::Position::Last,
+            ))
+            .expect("cl1");
+        let cur_prob = cur_b.build().expect("cur_prob");
+
+        let mut mip = policy::MipPolicy::default();
+        mip.search.lex_hold.persistent_working_clone = policy::Switch::On;
+        mip.search.epoch.component_decomposition = policy::Switch::Off;
+
+        let mut working = holds::LexWorkingClone::new(base_prob.clone(), &mip);
+        working.current_problem = cur_prob;
+
+        let block = ActiveBlock {
+            orig_col_map: None,
+            working,
+            warm_starts: Vec::new(),
+            local_exact_holds: vec![(l0, number::Rational::zero())],
+            last_postsolve: None,
+            last_reduced_costs: None,
+            last_reading: Some(number::Rational::zero()),
+            cached_reduced: None,
+            resumable: None,
+            settled_optimal: true,
+        };
+
+        let level_defs: Vec<_> = base_prob
+            .objectives()
+            .levels()
+            .map(|(id, lvl)| (id, *lvl))
+            .collect();
+        let (_, lvl_def) = *level_defs.first().expect("l0 def");
+        let mut hold_table = holds::HoldTable::new(level_defs.len(), 1);
+        let reading = number::Rational::zero();
+        let kind = hold_table
+            .install_level(
+                0,
+                lvl_def.rule(),
+                holds::Combination::Sum,
+                true,
+                &[Some(reading.clone())],
+                &mip.search.lex_hold,
+            )
+            .expect("install hold");
+
+        let mut fixed_parent_cols = vec![None; 2];
+        let mut all_fixed_obj_offsets = vec![0_i128; 2];
+        let mut acc = LevelAccumulators {
+            cumulative_sub_ticks: 0,
+            cumulative_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
+            total_metrics: metrics::Metrics::new(),
+            total_heur: heur::scheduler::HeurScheduler::from_heur_policy(&mip.heur),
+            final_ray: None,
+            final_opt: None,
+            final_vipr_status: crate::ViprStatus::NotRequested,
+            #[cfg(feature = "vipr")]
+            final_vipr_proof: None,
+            #[cfg(feature = "vipr")]
+            level_vipr_proofs: Vec::new(),
+        };
+
+        let out = super::advance_blocks_to_next_level(
+            &TransitionContext {
+                problem: &base_prob,
+                level_defs: &level_defs,
+                mip_policy: &mip,
+                level_overrides: &[],
+                lvl_idx: 0,
+                lvl_id: l0,
+                lvl_def,
+                fixed_offset_here: 0,
+                level_all_optimal: true,
+                kind,
+                comb_inc: Some(&reading),
+            },
+            TransitionTables {
+                blocks: vec![block],
+                fixed_parent_cols: &mut fixed_parent_cols,
+                all_fixed_obj_offsets: &mut all_fixed_obj_offsets,
+                hold_table: &hold_table,
+            },
+            &mut acc,
+        )
+        .expect("transition succeeds");
+
+        assert!(
+            out.pending_infeasible,
+            "non-split branch must set pending_infeasible when base_problem + face_fixings is infeasible"
+        );
+        assert_eq!(out.blocks.len(), 1);
+    }
 }

@@ -111,6 +111,38 @@ mod mps_tests {
 
     use milp_format::mps;
 
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn create_new(tag: &str, ext: &str, bytes: &[u8]) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "milp-format-hardening-{tag}-{}-{stamp}-{seq}.{ext}",
+                std::process::id()
+            ));
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let temp = Self(path);
+            file.write_all(bytes).unwrap();
+            temp
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn mps_rejects_truncated_gzip_duplicate_rows_and_duplicate_entries() {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -120,16 +152,8 @@ mod mps_tests {
         let mut gz = encoder.finish().unwrap();
         gz.truncate(gz.len() / 2);
 
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = env::temp_dir().join(format!(
-            "milp-format-hardening-trunc-{}-{stamp}.mps.gz",
-            std::process::id()
-        ));
-        fs::write(&path, &gz).unwrap();
-        let gz_err = mps::Mps::read(&path);
-        let _ = fs::remove_file(&path);
+        let path = TempFile::create_new("trunc", "mps.gz", &gz);
+        let gz_err = mps::Mps::read(&path.0);
         assert!(gz_err.is_err(), "expected truncated gzip MPS to fail");
 
         let dup_row = "\

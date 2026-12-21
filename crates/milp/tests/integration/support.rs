@@ -3,10 +3,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -109,10 +110,76 @@ pub fn assert_outcome_valid(label: &str, built: &model::BuiltModel, out: &outcom
     }
 }
 
-/// Returns a unique temporary file path in `std::env::temp_dir()`.
+/// Returns a unique temporary file path in `std::env::temp_dir()`, panicking on collision.
 pub fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{prefix}_{}_{seq}.{ext}", std::process::id()))
+    let pid = std::process::id();
+    let name = if ext.is_empty() {
+        format!("{prefix}_{pid}_{stamp}_{seq}")
+    } else {
+        format!("{prefix}_{pid}_{stamp}_{seq}.{ext}")
+    };
+    let path = std::env::temp_dir().join(name);
+    assert!(
+        !path.exists(),
+        "unique temporary path unexpectedly exists: {}",
+        path.display()
+    );
+    path
+}
+
+/// RAII guard for a uniquely created temporary file removed on drop.
+pub struct TempFile(PathBuf);
+
+impl TempFile {
+    /// Atomically creates a new empty temporary file, panicking on collision.
+    pub fn create(prefix: &str, ext: &str) -> Self {
+        let path = unique_temp_path(prefix, ext);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("failed to create temp file {}: {e}", path.display()));
+        Self(path)
+    }
+
+    /// Returns the path of the temporary file.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// RAII guard for a uniquely created temporary directory removed recursively on drop.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    /// Atomically creates a new temporary directory, panicking on collision.
+    pub fn create(prefix: &str) -> Self {
+        let path = unique_temp_path(prefix, "");
+        fs::create_dir(&path)
+            .unwrap_or_else(|e| panic!("failed to create temp dir {}: {e}", path.display()));
+        Self(path)
+    }
+
+    /// Returns the path of the temporary directory.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Returns the committed fuzz corpus directory for `target`.

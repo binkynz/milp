@@ -635,4 +635,184 @@ mod tests {
         let bounded = super::fix_tie_chunk_lower_bound(&rescaled, &[(x0, 3)], &inc).expect("bound");
         assert_eq!(bounded.rescale(), rescaled.rescale());
     }
+
+    #[test]
+    fn multi_coordinate_tie_pass_interrupted_preserves_improvement_and_face_fixings() {
+        // Two independent tie coordinates plus a face-fixed column `z` held at 0.
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let z = b.add_binary().expect("z");
+        let y0 = b.add_binary().expect("y0");
+        b.add_linear_domain(
+            vec![(x0, 1), (z, 1)],
+            domain::Range::AtMost(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("c0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            Vec::<(problem::column::Id, i64)>::new(),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            x0,
+            2,
+        ))
+        .expect("t0");
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(0),
+            z,
+            5,
+        ))
+        .expect("t1");
+        b.tie(problem::metadata::TieEntry::new(
+            problem::metadata::TieCoordinate::new(1),
+            y0,
+            1,
+        ))
+        .expect("t2");
+        let prob = b.build().expect("prob");
+
+        let mut base_mip = policy::MipPolicy::default();
+        base_mip.search.lex_hold.optimal_face_tie_resolution = policy::Switch::On;
+        let execution = exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("w1"));
+        let face_fixings = [(z, domain::Side::Upper, 0)];
+        let start = crate::test_support::incumbent(
+            heur::PrimalCandidate {
+                values: vec![
+                    number::Rational::zero(),
+                    number::Rational::zero(),
+                    number::Rational::zero(),
+                ],
+                objective: number::Rational::zero(),
+                source: heur::CandidateSource::Rounding,
+                rule: None,
+            },
+            vec![number::Rational::zero()],
+        );
+
+        // First measure work consumed through coordinate 0 on a 1-coordinate twin.
+        let mut b_one = problem::builder::Builder::new();
+        let ox0 = b_one.add_binary().expect("ox0");
+        let oz = b_one.add_binary().expect("oz");
+        let _oy0 = b_one.add_binary().expect("oy0");
+        b_one
+            .add_linear_domain(
+                vec![(ox0, 1), (oz, 1)],
+                domain::Range::AtMost(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("oc0");
+        b_one
+            .add_level(
+                problem::objective::Sense::Minimize,
+                Vec::<(problem::column::Id, i64)>::new(),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("oobj");
+        b_one
+            .tie(problem::metadata::TieEntry::new(
+                problem::metadata::TieCoordinate::new(0),
+                ox0,
+                2,
+            ))
+            .expect("ot0");
+        b_one
+            .tie(problem::metadata::TieEntry::new(
+                problem::metadata::TieCoordinate::new(0),
+                oz,
+                5,
+            ))
+            .expect("ot1");
+        let prob_one = b_one.build().expect("prob_one");
+
+        let mut ticks_one = 0_u64;
+        let mut stats_one = clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]);
+        let mut metrics_one = metrics::Metrics::new();
+        let mut heur_one = heur::scheduler::HeurScheduler::from_heur_policy(&base_mip.heur);
+        let (win_one, stop_one) = super::resolve_optimal_face_ties(super::TiePassRequest {
+            base_problem: &prob_one,
+            exact_holds: &[],
+            face_fixings: &[(oz, domain::Side::Upper, 0)],
+            current_incumbent: start.clone(),
+            mip_policy: &base_mip,
+            execution: &execution,
+            cancel: None,
+            cumulative_sub_ticks: &mut ticks_one,
+            cumulative_stats: &mut stats_one,
+            metrics_acc: &mut metrics_one,
+            heur_acc: &mut heur_one,
+        })
+        .expect("coord 0 baseline");
+        assert_eq!(stop_one, None);
+        assert_eq!(win_one.point.values.first(), Some(&number::Rational::one()));
+        assert_eq!(win_one.point.values.get(1), Some(&number::Rational::zero()));
+
+        // WorkLimit right at coord 0's completion ticks interrupts before coord 1 finishes,
+        // preserving the improved coord-0 incumbent and exact face fixing z == 0.
+        let mut limited_mip = base_mip;
+        limited_mip.execution.work_limit =
+            Some(policy::DetBudget::from_sub_ticks(ticks_one.max(1)));
+        let mut cum_ticks = 0_u64;
+        let mut cum_stats = clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]);
+        let mut metrics_acc = metrics::Metrics::new();
+        let mut heur_acc = heur::scheduler::HeurScheduler::from_heur_policy(&limited_mip.heur);
+        let (winner, stop) = super::resolve_optimal_face_ties(super::TiePassRequest {
+            base_problem: &prob,
+            exact_holds: &[],
+            face_fixings: &face_fixings,
+            current_incumbent: start.clone(),
+            mip_policy: &limited_mip,
+            execution: &execution,
+            cancel: None,
+            cumulative_sub_ticks: &mut cum_ticks,
+            cumulative_stats: &mut cum_stats,
+            metrics_acc: &mut metrics_acc,
+            heur_acc: &mut heur_acc,
+        })
+        .expect("interrupted tie pass");
+        assert_eq!(stop, Some(clock::StopReason::WorkLimit));
+        assert_eq!(winner.point.values.first(), Some(&number::Rational::one()));
+        assert_eq!(winner.point.values.get(1), Some(&number::Rational::zero()));
+        assert_eq!(winner.point.values.get(2), Some(&number::Rational::zero()));
+
+        // Pre-cancelled token immediately returns Cancelled without violating face_fixings.
+        let cancel = clock::CancelToken::new();
+        cancel.cancel();
+        let mut cum_ticks_c = 0_u64;
+        let mut cum_stats_c = clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]);
+        let mut metrics_c = metrics::Metrics::new();
+        let mut heur_c = heur::scheduler::HeurScheduler::from_heur_policy(&base_mip.heur);
+        let (winner_c, stop_c) = super::resolve_optimal_face_ties(super::TiePassRequest {
+            base_problem: &prob,
+            exact_holds: &[],
+            face_fixings: &face_fixings,
+            current_incumbent: start,
+            mip_policy: &base_mip,
+            execution: &execution,
+            cancel: Some(&cancel),
+            cumulative_sub_ticks: &mut cum_ticks_c,
+            cumulative_stats: &mut cum_stats_c,
+            metrics_acc: &mut metrics_c,
+            heur_acc: &mut heur_c,
+        })
+        .expect("cancelled tie pass");
+        assert_eq!(stop_c, Some(clock::StopReason::Cancelled));
+        assert_eq!(
+            winner_c.point.values.first(),
+            Some(&number::Rational::zero())
+        );
+        assert_eq!(
+            winner_c.point.values.get(1),
+            Some(&number::Rational::zero())
+        );
+        assert_eq!(
+            winner_c.point.values.get(2),
+            Some(&number::Rational::zero())
+        );
+    }
 }

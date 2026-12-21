@@ -61,23 +61,29 @@ fn round_trips_gzipped_mps_file() {
     assert_eq!(mps::Mps::read(&path).unwrap(), original);
 }
 
-struct TempDir(std::path::PathBuf);
+fn unique_temp_path(tag: &str, ext: Option<&str>) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = match ext {
+        Some(ext) => format!("milp-format-{tag}-{pid}-{stamp}-{seq}.{ext}"),
+        None => format!("milp-format-{tag}-{pid}-{stamp}-{seq}"),
+    };
+    std::env::temp_dir().join(name)
+}
+
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
 
 impl TempDir {
-    fn create(tag: &str) -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "milp-format-{tag}-{}-{stamp}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
+    pub(crate) fn create(tag: &str) -> Self {
+        let path = unique_temp_path(tag, None);
+        fs::create_dir(&path).unwrap();
         Self(path)
     }
 }
