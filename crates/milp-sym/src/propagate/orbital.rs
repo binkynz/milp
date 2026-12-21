@@ -369,4 +369,165 @@ mod tests {
         let fixed_cols2: Vec<u32> = fixings2.iter().map(|f| f.column).collect();
         assert_eq!(fixed_cols2, vec![1, 2, 3]);
     }
+
+    #[test]
+    fn orbital_fixing_uses_true_bfs_order_on_non_monotone_chain_and_rejects_conflicts() {
+        let mut builder = problem::builder::Builder::new();
+        for _ in 0..4 {
+            builder.add_binary().unwrap();
+        }
+        let prob = builder.build().unwrap();
+        // Non-monotone chain: 0 <-> 3 <-> 1 <-> 2.
+        let gens = vec![
+            verify::Permutation {
+                support: vec![(0, 3), (3, 0)],
+            },
+            verify::Permutation {
+                support: vec![(1, 3), (3, 1)],
+            },
+            verify::Permutation {
+                support: vec![(1, 2), (2, 1)],
+            },
+        ];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let structure = factors::compile_structure(&prob, &gens, &mut clk);
+        let group = structure.orbital_group.as_ref().unwrap();
+
+        // BFS from 0 traverses 0 -> 3 -> 1 -> 2, NOT sorted [0, 1, 2, 3].
+        let mut bounds = vec![(0_i64, 1_i64); 4];
+        let mut fixings = Vec::new();
+        let path = [BranchDecision {
+            column: 0,
+            branched_val: 0,
+            sibling_explored: true,
+        }];
+        assert!(propagate_orbital_group(
+            group,
+            &mut bounds,
+            &path,
+            &mut fixings,
+            &mut clk,
+        ));
+        assert_eq!(bounds, vec![(0, 0); 4]);
+        let bfs_order: Vec<u32> = fixings.iter().map(|f| f.column).collect();
+        assert_eq!(bfs_order, vec![0, 3, 1, 2]);
+        assert_ne!(bfs_order, vec![0, 1, 2, 3]);
+
+        // Stabilizing 0 without sibling explored, then branching 3 with sibling explored,
+        // fixes the remaining orbit in BFS order [3, 1, 2] without touching column 0.
+        let mut bounds_stab = vec![(0_i64, 1_i64); 4];
+        let mut fixings_stab = Vec::new();
+        let path_stab = [
+            BranchDecision {
+                column: 0,
+                branched_val: 1,
+                sibling_explored: false,
+            },
+            BranchDecision {
+                column: 3,
+                branched_val: 0,
+                sibling_explored: true,
+            },
+        ];
+        assert!(propagate_orbital_group(
+            group,
+            &mut bounds_stab,
+            &path_stab,
+            &mut fixings_stab,
+            &mut clk,
+        ));
+        assert_eq!(bounds_stab, vec![(0, 1), (0, 0), (0, 0), (0, 0)]);
+        let stab_order: Vec<u32> = fixings_stab.iter().map(|f| f.column).collect();
+        assert_eq!(stab_order, vec![3, 1, 2]);
+
+        // Conflicting stabilized value (sibling_explored = true against prior stabilized_set = Some(1)).
+        let mut bounds_conflict = vec![(0_i64, 1_i64); 4];
+        let mut fixings_conflict = Vec::new();
+        let path_conflict = [
+            BranchDecision {
+                column: 0,
+                branched_val: 1,
+                sibling_explored: false,
+            },
+            BranchDecision {
+                column: 0,
+                branched_val: 0,
+                sibling_explored: true,
+            },
+        ];
+        assert!(!propagate_orbital_group(
+            group,
+            &mut bounds_conflict,
+            &path_conflict,
+            &mut fixings_conflict,
+            &mut clk,
+        ));
+
+        // Conflicting stabilized value (both steps sibling_explored = false).
+        let mut bounds_conflict2 = vec![(0_i64, 1_i64); 4];
+        let mut fixings_conflict2 = Vec::new();
+        let path_conflict2 = [
+            BranchDecision {
+                column: 0,
+                branched_val: 1,
+                sibling_explored: false,
+            },
+            BranchDecision {
+                column: 0,
+                branched_val: 0,
+                sibling_explored: false,
+            },
+        ];
+        assert!(!propagate_orbital_group(
+            group,
+            &mut bounds_conflict2,
+            &path_conflict2,
+            &mut fixings_conflict2,
+            &mut clk,
+        ));
+
+        // Orbit-fixed conflict: step 0 fixes orbit {0, 3, 1, 2} to 1, step 1 demands 2 = 0.
+        let mut bounds_conflict3 = vec![(0_i64, 1_i64); 4];
+        let mut fixings_conflict3 = Vec::new();
+        let path_conflict3 = [
+            BranchDecision {
+                column: 0,
+                branched_val: 1,
+                sibling_explored: true,
+            },
+            BranchDecision {
+                column: 2,
+                branched_val: 0,
+                sibling_explored: true,
+            },
+        ];
+        assert!(!propagate_orbital_group(
+            group,
+            &mut bounds_conflict3,
+            &path_conflict3,
+            &mut fixings_conflict3,
+            &mut clk,
+        ));
+
+        // Differing bounds on non-branch columns disable touching generators cleanly:
+        // with col 3 fixed to (1, 1) and branching on col 2, both (0, 3) and (1, 3) are
+        // disabled while (1, 2) remains active and fixes [2, 1] to 0.
+        let mut bounds_asym = vec![(0, 1), (0, 1), (0, 1), (1, 1)];
+        let mut fixings_asym = Vec::new();
+        let path_asym = [BranchDecision {
+            column: 2,
+            branched_val: 0,
+            sibling_explored: true,
+        }];
+        assert!(propagate_orbital_group(
+            group,
+            &mut bounds_asym,
+            &path_asym,
+            &mut fixings_asym,
+            &mut clk,
+        ));
+        assert_eq!(bounds_asym, vec![(0, 1), (0, 0), (0, 0), (1, 1)]);
+        let asym_fixed: Vec<u32> = fixings_asym.iter().map(|f| f.column).collect();
+        assert_eq!(asym_fixed, vec![2, 1]);
+    }
 }

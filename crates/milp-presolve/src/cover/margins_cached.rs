@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use super::margins::{self, merge_override};
+use super::margins;
+use super::{SortedBounds, sorted_bounds_get};
 use crate::{disjunctive_eval, math, working};
 
 #[derive(Clone, Copy)]
@@ -18,52 +19,87 @@ pub(super) struct CachedCoverRow {
     pub(super) dirty: bool,
 }
 
+/// Strictly ascending `(col_slot, effects)` lookup table indexed by column slot.
+pub(super) type ColSwitchEffects = Vec<(u32, Vec<ColSwitchEffect>)>;
+
 pub(super) struct CachedMarginCtx<'a> {
-    pub(super) col_effects: &'a BTreeMap<u32, Vec<ColSwitchEffect>>,
+    pub(super) col_effects: &'a [(u32, Vec<ColSwitchEffect>)],
     pub(super) surviving_pos: &'a [Option<usize>],
     pub(super) surviving_len: usize,
     pub(super) budget_k: usize,
-    pub(super) overrides: &'a BTreeMap<u32, (i64, i64)>,
+    pub(super) overrides: &'a [(u32, (i64, i64))],
 }
 
-pub(super) type SwitchBoundOverride = Option<(i64, i64)>;
+#[inline]
+fn col_effects_get(
+    col_effects: &[(u32, Vec<ColSwitchEffect>)],
+    col: u32,
+) -> Option<&[ColSwitchEffect]> {
+    let idx = col_effects.binary_search_by_key(&col, |e| e.0).ok()?;
+    col_effects.get(idx).map(|(_, list)| list.as_slice())
+}
 
 pub(super) fn build_col_switch_effects(
     ws: &working::Working,
     active_switches: &[(usize, u32, i64)],
-    off_maps: &[BTreeMap<u32, (i64, i64)>],
-    on_maps: &[BTreeMap<u32, (i64, i64)>],
-) -> (BTreeMap<u32, Vec<ColSwitchEffect>>, Vec<usize>, usize) {
-    let mut per_col_switch: BTreeMap<(u32, usize), (SwitchBoundOverride, SwitchBoundOverride)> =
-        BTreeMap::new();
+    off_maps: &[SortedBounds],
+    on_maps: &[SortedBounds],
+) -> (ColSwitchEffects, Vec<usize>, usize) {
+    let mut raw: Vec<(u32, usize, bool, (i64, i64))> = Vec::new();
     let mut ops = 0_usize;
 
     for &(s_idx, _, _) in active_switches {
         if let Some(off_m) = off_maps.get(s_idx) {
-            for (&col, &bounds) in off_m {
+            for &(col, bounds) in off_m {
                 ops = ops.saturating_add(1);
-                per_col_switch.entry((col, s_idx)).or_insert((None, None)).0 = Some(bounds);
+                raw.push((col, s_idx, false, bounds));
             }
         }
         if let Some(on_m) = on_maps.get(s_idx) {
-            for (&col, &bounds) in on_m {
+            for &(col, bounds) in on_m {
                 ops = ops.saturating_add(1);
-                per_col_switch.entry((col, s_idx)).or_insert((None, None)).1 = Some(bounds);
+                raw.push((col, s_idx, true, bounds));
             }
         }
     }
+    raw.sort_unstable_by_key(|&(col, s_idx, is_on, _)| (col, s_idx, is_on));
 
-    let mut col_effects: BTreeMap<u32, Vec<ColSwitchEffect>> = BTreeMap::new();
-    let mut candidate_rows = Vec::new();
-    for ((col, switch_slot), (off_bounds, on_bounds)) in per_col_switch {
-        col_effects.entry(col).or_default().push(ColSwitchEffect {
-            switch_slot,
-            off_bounds,
-            on_bounds,
-        });
+    let mut col_effects: ColSwitchEffects = Vec::new();
+    for (col, switch_slot, is_on, bounds) in raw {
+        let effects = match col_effects.last_mut() {
+            Some((last_col, list)) if *last_col == col => list,
+            _ => {
+                col_effects.push((col, Vec::new()));
+                match col_effects.last_mut() {
+                    Some((_, list)) => list,
+                    None => continue,
+                }
+            }
+        };
+        let entry = match effects.last_mut() {
+            Some(last) if last.switch_slot == switch_slot => last,
+            _ => {
+                effects.push(ColSwitchEffect {
+                    switch_slot,
+                    off_bounds: None,
+                    on_bounds: None,
+                });
+                match effects.last_mut() {
+                    Some(last) => last,
+                    None => continue,
+                }
+            }
+        };
+        if is_on {
+            entry.on_bounds = Some(bounds);
+        } else {
+            entry.off_bounds = Some(bounds);
+        }
     }
-    for &col in col_effects.keys() {
-        if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
+
+    let mut candidate_rows = Vec::new();
+    for (col, _) in &col_effects {
+        if let Some(r_inc) = ws.inc.row_inc.get(*col as usize) {
             ops = ops.saturating_add(r_inc.len());
             candidate_rows.extend_from_slice(r_inc);
         }
@@ -77,8 +113,8 @@ pub(super) fn build_col_switch_effects(
 pub(super) fn build_cached_cover_row(
     ws: &working::Working,
     row: &working::WorkingRow,
-    col_effects: &BTreeMap<u32, Vec<ColSwitchEffect>>,
-    overrides: &BTreeMap<u32, (i64, i64)>,
+    col_effects: &[(u32, Vec<ColSwitchEffect>)],
+    overrides: &[(u32, (i64, i64))],
 ) -> Option<CachedCoverRow> {
     let mut least = 0_i128;
     let mut most = 0_i128;
@@ -95,7 +131,7 @@ pub(super) fn build_cached_cover_row(
             continue;
         };
         let (eff_lo, eff_hi, lo_open, hi_open) =
-            effective_col_box(b, o, overrides.get(&col).copied());
+            effective_col_box(b, o, sorted_bounds_get(overrides, col));
         let coeff = i128::from(a);
         if a > 0 {
             if lo_open {
@@ -120,7 +156,7 @@ pub(super) fn build_cached_cover_row(
                 most = most.checked_add(coeff.checked_mul(i128::from(eff_lo))?)?;
             }
         }
-        if col_effects.contains_key(&col) {
+        if col_effects_get(col_effects, col).is_some() {
             affected_terms.push((col, a));
         }
     }
@@ -194,10 +230,10 @@ pub(super) fn compute_cover_margins_cached(
         let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
-        let (eff_lo, eff_hi, _, _) = effective_col_box(b, o, ctx.overrides.get(&col).copied());
+        let (eff_lo, eff_hi, _, _) = effective_col_box(b, o, sorted_bounds_get(ctx.overrides, col));
         let global_extreme = margins::term_bound(a, (eff_lo, eff_hi), goal);
 
-        let Some(effects) = ctx.col_effects.get(&col) else {
+        let Some(effects) = col_effects_get(ctx.col_effects, col) else {
             continue;
         };
         tight_off_list.clear();
@@ -258,6 +294,23 @@ pub(super) fn compute_cover_margins_cached(
     )
 }
 
+fn merge_override(map: &mut BTreeMap<u32, (i64, i64)>, col: u32, lo: i64, hi: i64) -> bool {
+    if lo > hi {
+        return false;
+    }
+    match map.get_mut(&col) {
+        Some((cur_lo, cur_hi)) => {
+            *cur_lo = (*cur_lo).max(lo);
+            *cur_hi = (*cur_hi).min(hi);
+            *cur_lo <= *cur_hi
+        }
+        None => {
+            map.insert(col, (lo, hi));
+            true
+        }
+    }
+}
+
 pub(super) fn merge_override_and_touch(
     ws: &working::Working,
     map: &mut BTreeMap<u32, (i64, i64)>,
@@ -309,20 +362,20 @@ pub(super) fn merge_override_and_touch(
 pub(super) fn collect_candidate_rows(
     ws: &working::Working,
     active_switches: &[(usize, u32, i64)],
-    off_maps: &[BTreeMap<u32, (i64, i64)>],
-    on_maps: &[BTreeMap<u32, (i64, i64)>],
+    off_maps: &[SortedBounds],
+    on_maps: &[SortedBounds],
 ) -> Vec<usize> {
     let mut candidate_rows = Vec::new();
     for &(s_idx, _, _) in active_switches {
         if let Some(off_m) = off_maps.get(s_idx) {
-            for &col in off_m.keys() {
+            for &(col, _) in off_m {
                 if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
                     candidate_rows.extend_from_slice(r_inc);
                 }
             }
         }
         if let Some(on_m) = on_maps.get(s_idx) {
-            for &col in on_m.keys() {
+            for &(col, _) in on_m {
                 if let Some(r_inc) = ws.inc.row_inc.get(col as usize) {
                     candidate_rows.extend_from_slice(r_inc);
                 }

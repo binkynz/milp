@@ -672,3 +672,454 @@ pub(super) fn replay_bound_substituted_at_row(
     }
     Err(replay::ReplayError::InvalidRecord { index: idx })
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use milp_core::{clock, domain, problem};
+    use milp_testkit::proptest_config;
+
+    use super::{
+        extract_dependency, replay_bound_substituted, replay_coefficient_tightened,
+        replay_equality_substitution, replay_row_merged_step, replay_slack_fold,
+    };
+    use crate::{record, working};
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform())
+    }
+
+    fn tag(i: u32) -> problem::constraint::Origin {
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(i))
+    }
+
+    fn eval_row_holds(row: &working::WorkingRow, x: &[i64]) -> bool {
+        let sum: i128 = row
+            .terms
+            .iter()
+            .map(|&(s, c)| i128::from(c) * i128::from(x.get(s as usize).copied().expect("x")))
+            .sum();
+        row.lower.is_none_or(|lo| sum >= lo) && row.upper.is_none_or(|hi| sum <= hi)
+    }
+
+    fn ws_feasible(ws: &working::Working, x: &[i64]) -> bool {
+        for (i, &val) in x.iter().enumerate() {
+            if ws.cols.eliminated.get(i).copied().expect("eliminated") {
+                continue;
+            }
+            let bx = ws.cols.boxes.get(i).copied().expect("box");
+            if val < bx.lower() || val > bx.upper() {
+                return false;
+            }
+        }
+        ws.form
+            .rows
+            .iter()
+            .filter(|r| r.live)
+            .all(|r| eval_row_holds(r, x))
+    }
+
+    #[test]
+    fn extract_dependency_traces_transitive_and_synthetic_records_respecting_limit() {
+        let c0 = problem::column::Id::new(0);
+        let c1 = problem::column::Id::new(1);
+        let c2 = problem::column::Id::new(2);
+        let c3 = problem::column::Id::new(3);
+        let r0 = problem::constraint::Id::new(0);
+        let r1 = problem::constraint::Id::new(1);
+        let r2 = problem::constraint::Id::new(2);
+        let r9 = problem::constraint::Id::new(9);
+
+        let records = vec![
+            // 0: unrelated fixing on c3
+            record::Record::ColumnFixed {
+                column: c3,
+                value: 0,
+                fixing: record::Fixing::SingletonRow,
+                witness: Some(r9),
+            },
+            // 1: binary equiv creates synthetic row 0 tying c0 <-> c1
+            record::Record::BinaryEquivalent {
+                target: c0,
+                source: c1,
+                relation: record::Relation::Equal,
+            },
+            // 2: unrelated bound tighten
+            record::Record::BoundTightened {
+                column: c3,
+                lower: Some(0),
+                upper: Some(1),
+                fixing: record::Fixing::Activity,
+            },
+            // 3: synthetic row merge connects r0 and synthetic row 0
+            record::Record::SyntheticRowMerged {
+                into: record::RowRef::Original(r0),
+                absorbed: record::RowRef::Synthetic(0),
+            },
+            // 4: substitution links c2 with r0
+            record::Record::Substituted {
+                column: c2,
+                row: r0,
+            },
+            // 5: row merge ties r1 into r0
+            record::Record::RowMerged {
+                into: r1,
+                absorbed: r0,
+            },
+            // 6: post-limit record that must be excluded when limit_idx == 6
+            record::Record::RowRemoved { row: r1 },
+        ];
+
+        let dep = extract_dependency(
+            &records,
+            6,
+            &record::Contradiction::Row {
+                row: r1,
+                least: 5,
+                most: 3,
+            },
+        );
+        // Expected backward chain: 5 (r1,r0) -> 4 (c2,r0) -> 3 (r0,syn0) -> 1 (syn0,c0,c1).
+        assert_eq!(dep, vec![1, 3, 4, 5]);
+
+        // Clamping beyond len includes record 6 as well.
+        let dep_all = extract_dependency(
+            &records,
+            99,
+            &record::Contradiction::Row {
+                row: r1,
+                least: 5,
+                most: 3,
+            },
+        );
+        assert_eq!(dep_all, vec![1, 3, 4, 5, 6]);
+
+        // ProbeBothInfeasible pulls column and both witness rows.
+        let dep_probe = extract_dependency(
+            &records,
+            6,
+            &record::Contradiction::ProbeBothInfeasible {
+                column: c3,
+                low_witness: Some(r2),
+                high_witness: Some(r9),
+            },
+        );
+        assert_eq!(dep_probe, vec![0, 2]);
+    }
+
+    #[test]
+    fn replay_equality_substitution_and_rejections() {
+        let mut b = problem::builder::Builder::new();
+        // `x` is implied-free: for all y in [0, 3], x = 6 - 2y lies in [0, 6] inside [-6, 6].
+        let x = b.add_integer(-6, 6).expect("x");
+        let y = b.add_integer(0, 3).expect("y");
+        let z = b.add_integer(0, 6).expect("z");
+        let r_eq = b
+            .add_linear_domain(vec![(x, 1), (y, 2)], domain::Range::Equal(6), tag(0))
+            .expect("eq");
+        let r_ineq = b
+            .add_linear_domain(vec![(x, 1), (z, 1)], domain::Range::AtMost(5), tag(1))
+            .expect("ineq");
+        b.objective(vec![(x, 3), (y, 1), (z, 2)]).expect("obj");
+        let prob = b.build().expect("prob");
+        let mut clk = test_clock();
+
+        // Wrong expected_denom rejected.
+        let mut ws_bad_denom = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        assert!(
+            replay_equality_substitution(&mut ws_bad_denom, x, r_eq, Some(2), &mut clk, 0).is_err()
+        );
+
+        // Inequality row rejected.
+        assert!(
+            replay_equality_substitution(&mut ws_bad_denom, x, r_ineq, None, &mut clk, 1).is_err()
+        );
+
+        // Column absent from equality row rejected.
+        assert!(
+            replay_equality_substitution(&mut ws_bad_denom, z, r_eq, None, &mut clk, 2).is_err()
+        );
+
+        // Valid substitution eliminates x and preserves row feasibility on all (y, z) pairs.
+        let ws_before = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut ws_after = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        replay_equality_substitution(&mut ws_after, x, r_eq, Some(1), &mut clk, 3)
+            .expect("valid equality substitution");
+        assert!(
+            ws_after
+                .cols
+                .eliminated
+                .get(x.slot())
+                .copied()
+                .expect("eliminated")
+        );
+        assert!(!ws_after.form.rows.get(r_eq.slot()).expect("r_eq").live);
+        for yv in 0..=3_i64 {
+            for zv in 0..=6_i64 {
+                let xv = 6 - 2 * yv;
+                let before_ok = ws_feasible(&ws_before, &[xv, yv, zv]);
+                let after_ok = ws_feasible(&ws_after, &[xv, yv, zv]);
+                assert_eq!(before_ok, after_ok, "mismatch at (x={xv}, y={yv}, z={zv})");
+            }
+        }
+    }
+
+    #[test]
+    fn replay_slack_fold_bound_substituted_and_row_merged_round_trips() {
+        // 1. Slack fold: min 0*s + y s.t. y + s <= 5, s >= 0 continuous, y in [0, 5] integer.
+        {
+            let mut b = problem::builder::Builder::new();
+            let y = b.add_integer(0, 5).expect("y");
+            let s = b.add_continuous(0, 5).expect("s");
+            let r0 = b
+                .add_linear_domain(vec![(y, 1), (s, 1)], domain::Range::AtMost(5), tag(0))
+                .expect("r0");
+            b.objective(vec![(y, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+
+            // Integer column `y` must be rejected by slack fold.
+            assert!(replay_slack_fold(&mut ws, y, r0, &mut clk, 0).is_err());
+            // Continuous implied-free slack `s` succeeds and eliminates `s`.
+            replay_slack_fold(&mut ws, s, r0, &mut clk, 1).expect("slack fold ok");
+            assert!(
+                ws.cols
+                    .eliminated
+                    .get(s.slot())
+                    .copied()
+                    .expect("eliminated")
+            );
+        }
+
+        // 2. Bound substitution: zero-cost degree-1 bounded `x in [1, 4]` in `x + y == 6`
+        // eliminates `x` and leaves residual bounds `2 <= y <= 5`.
+        {
+            let mut b = problem::builder::Builder::new();
+            let x = b.add_integer(1, 4).expect("x");
+            let y = b.add_integer(0, 10).expect("y");
+            let z = b.add_integer(0, 10).expect("z");
+            let r_eq = b
+                .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::Equal(6), tag(0))
+                .expect("eq");
+            let r_ineq = b
+                .add_linear_domain(vec![(y, 2)], domain::Range::AtMost(6), tag(1))
+                .expect("ineq");
+            let r_deg = b
+                .add_linear_domain(vec![(z, 1), (y, 1)], domain::Range::Equal(5), tag(2))
+                .expect("deg_eq");
+            let _r_deg2 = b
+                .add_linear_domain(vec![(z, 1), (y, -1)], domain::Range::AtMost(3), tag(3))
+                .expect("deg_ineq");
+            b.objective(vec![(y, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+            // Inequality row rejected.
+            assert!(replay_bound_substituted(&mut ws, y, r_ineq, &mut clk, 0).is_err());
+            // Non-zero-cost column `y` rejected.
+            assert!(replay_bound_substituted(&mut ws, y, r_eq, &mut clk, 1).is_err());
+            // Degree > 1 bounded column `z` rejected.
+            assert!(replay_bound_substituted(&mut ws, z, r_deg, &mut clk, 2).is_err());
+            // Valid bound substitution eliminates `x` and tightens residual row to `2 <= y <= 5`.
+            replay_bound_substituted(&mut ws, x, r_eq, &mut clk, 3).expect("bound subst ok");
+            assert!(
+                ws.cols
+                    .eliminated
+                    .get(x.slot())
+                    .copied()
+                    .expect("eliminated")
+            );
+            let eq_row = ws.form.rows.get(r_eq.slot()).expect("r_eq");
+            assert_eq!(eq_row.lower, Some(2));
+            assert_eq!(eq_row.upper, Some(5));
+        }
+
+        // 3. Row merge: parallel feasible merge + infeasible contradiction confirmation.
+        {
+            let mut b = problem::builder::Builder::new();
+            let x = b.add_integer(0, 5).expect("x");
+            let y = b.add_integer(0, 5).expect("y");
+            let r0 = b
+                .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(4), tag(0))
+                .expect("r0");
+            let r1 = b
+                .add_linear_domain(vec![(x, 2), (y, 2)], domain::Range::AtMost(6), tag(1))
+                .expect("r1");
+            let r2 = b
+                .add_linear_domain(vec![(x, 1), (y, -1)], domain::Range::AtMost(2), tag(2))
+                .expect("r2");
+            let r3 = b
+                .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtLeast(5), tag(3))
+                .expect("r3");
+            b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+
+            // Non-parallel rows rejected.
+            assert!(
+                replay_row_merged_step(
+                    &mut ws,
+                    (r0.slot(), r2.slot()),
+                    (record::RowRef::Original(r0), record::RowRef::Original(r2)),
+                    &[],
+                    0,
+                    None,
+                )
+                .is_err()
+            );
+
+            // Parallel merge tightens upper bound on r0 from 4 to 3.
+            assert!(
+                replay_row_merged_step(
+                    &mut ws,
+                    (r0.slot(), r1.slot()),
+                    (record::RowRef::Original(r0), record::RowRef::Original(r1)),
+                    &[],
+                    1,
+                    None,
+                )
+                .expect("parallel merge")
+                .is_none()
+            );
+            assert_eq!(ws.form.rows.get(r0.slot()).expect("r0").upper, Some(3));
+            assert!(!ws.form.rows.get(r1.slot()).expect("r1").live);
+
+            // Infeasible parallel merge confirms matching Row contradiction, rejects mismatched one.
+            let mut ws_bad = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+            assert!(
+                replay_row_merged_step(
+                    &mut ws_bad,
+                    (r0.slot(), r1.slot()),
+                    (record::RowRef::Original(r0), record::RowRef::Original(r1)),
+                    &[],
+                    1,
+                    None,
+                )
+                .expect("parallel merge")
+                .is_none()
+            );
+            let wrong_c = record::Contradiction::Row {
+                row: r2,
+                least: 5,
+                most: 3,
+            };
+            assert!(matches!(
+                replay_row_merged_step(
+                    &mut ws_bad,
+                    (r0.slot(), r3.slot()),
+                    (record::RowRef::Original(r0), record::RowRef::Original(r3)),
+                    &[],
+                    2,
+                    Some(&wrong_c),
+                ),
+                Err(super::super::ReplayError::UnconfirmedContradiction(_))
+            ));
+            let ok_c = record::Contradiction::Row {
+                row: r0,
+                least: 5,
+                most: 3,
+            };
+            let report = replay_row_merged_step(
+                &mut ws,
+                (r0.slot(), r3.slot()),
+                (record::RowRef::Original(r0), record::RowRef::Original(r3)),
+                &[],
+                2,
+                Some(&ok_c),
+            )
+            .expect("confirmed")
+            .expect("report");
+            assert!(report.contradiction_confirmed);
+        }
+
+        // 4. Coefficient tightening on a binary variable: 3*x + 2*y <= 3 -> 2*x + 2*y <= 2.
+        {
+            let mut b = problem::builder::Builder::new();
+            let x = b.add_binary().expect("x");
+            let y = b.add_binary().expect("y");
+            let r0 = b
+                .add_linear_domain(vec![(x, 3), (y, 2)], domain::Range::AtMost(3), tag(0))
+                .expect("r0");
+            b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+
+            // Invalid zero or unchanged coeff rejected.
+            assert!(!replay_coefficient_tightened(
+                &mut ws,
+                r0.slot(),
+                0,
+                0,
+                &mut clk
+            ));
+            assert!(!replay_coefficient_tightened(
+                &mut ws,
+                r0.slot(),
+                0,
+                3,
+                &mut clk
+            ));
+            // Valid tightening reduces x coeff 3 -> 2 and rhs 3 -> 2.
+            assert!(replay_coefficient_tightened(
+                &mut ws,
+                r0.slot(),
+                0,
+                2,
+                &mut clk
+            ));
+            let r0_row = ws.form.rows.get(r0.slot()).expect("r0");
+            assert_eq!(r0_row.upper, Some(2));
+            assert_eq!(r0_row.terms.first().copied(), Some((0, 2)));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(proptest_config(32))]
+
+        #[test]
+        fn equality_substitution_preserves_integer_feasible_set(
+            b_coeff in -3_i64..=3,
+            rhs in 0_i64..=8,
+            c_coeff in -3_i64..=3,
+            d_coeff in -3_i64..=3,
+            upper in 0_i64..=12,
+        ) {
+            prop_assume!(b_coeff != 0);
+            prop_assume!(c_coeff != 0 || d_coeff != 0);
+            let mut b = problem::builder::Builder::new();
+            // Wide bounds on `x` guarantee `x = rhs - b_coeff * y` is implied-free for all y in [0, 4].
+            let x = b.add_integer(-16, 24).expect("x");
+            let y = b.add_integer(0, 4).expect("y");
+            let r_eq = b
+                .add_linear_domain(vec![(x, 1), (y, b_coeff)], domain::Range::Equal(rhs), tag(0))
+                .expect("eq");
+            let mut row_terms = Vec::new();
+            if c_coeff != 0 {
+                row_terms.push((x, c_coeff));
+            }
+            if d_coeff != 0 {
+                row_terms.push((y, d_coeff));
+            }
+            b.add_linear_domain(row_terms, domain::Range::AtMost(upper), tag(1))
+                .expect("ineq");
+            b.objective(vec![(x, 1), (y, 1)]).expect("obj");
+            let prob = b.build().expect("prob");
+            let mut clk = test_clock();
+            let ws_before = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+            let mut ws_after = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+
+            if replay_equality_substitution(&mut ws_after, x, r_eq, Some(1), &mut clk, 0).is_ok() {
+                for yv in 0..=4_i64 {
+                    let xv = rhs - b_coeff * yv;
+                    let before_ok = ws_feasible(&ws_before, &[xv, yv]);
+                    let after_ok = ws_feasible(&ws_after, &[xv, yv]);
+                    prop_assert_eq!(before_ok, after_ok, "mismatch at (x={}, y={})", xv, yv);
+                }
+            }
+        }
+    }
+}

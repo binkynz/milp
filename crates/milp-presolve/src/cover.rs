@@ -31,6 +31,40 @@ pub(crate) use self::conditional::{ProbeRefutationContext, check_conditional_cov
 pub(crate) use self::extract::extract_covering_groups;
 pub(crate) use self::refute::run_cardinality_covering_refutations;
 
+/// Strictly ascending `(col_slot, (lower, upper))` entries with unique column keys.
+pub(super) type SortedBounds = Vec<(u32, (i64, i64))>;
+
+/// Builds a strictly ascending, duplicate-free [`SortedBounds`] from arbitrary entries.
+///
+/// When duplicate column keys occur, the last entry wins to match `BTreeMap::insert`.
+pub(super) fn sorted_bounds_from_iter(
+    iter: impl IntoIterator<Item = (u32, (i64, i64))>,
+) -> SortedBounds {
+    let mut out: SortedBounds = iter.into_iter().collect();
+    out.sort_by_key(|&(col, _)| col);
+    let has_dups = out
+        .windows(2)
+        .any(|w| w.first().map(|e| e.0) == w.get(1).map(|e| e.0));
+    if !has_dups {
+        return out;
+    }
+    let mut deduped: SortedBounds = Vec::with_capacity(out.len());
+    for entry in out {
+        match deduped.last_mut() {
+            Some(last) if last.0 == entry.0 => *last = entry,
+            _ => deduped.push(entry),
+        }
+    }
+    deduped
+}
+
+/// Binary-searches a strictly ascending `(col_slot, (lower, upper))` slice for `col`.
+#[inline]
+pub(super) fn sorted_bounds_get(bounds: &[(u32, (i64, i64))], col: u32) -> Option<(i64, i64)> {
+    let idx = bounds.binary_search_by_key(&col, |&(c, _)| c).ok()?;
+    bounds.get(idx).map(|&(_, pair)| pair)
+}
+
 /// Cardinality sense of a [`CoveringGroup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum GroupSense {

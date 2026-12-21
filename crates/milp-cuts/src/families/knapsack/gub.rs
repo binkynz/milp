@@ -651,3 +651,334 @@ fn lift_gub_cover(
         window.rhs,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use milp_core::domain;
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, problem};
+    use milp_model::kernel::{cut, cut_proof as cp, model, structure};
+    use milp_testkit::proptest_config;
+
+    use super::{build_gub_groups, separate_gub_knapsack};
+    use crate::env as separate;
+    use crate::families::knapsack;
+    use crate::{exact, settings};
+
+    fn build_gub_problem(
+        weights: &[i64],
+        capacity: i64,
+        cliques: &[Vec<usize>],
+    ) -> (problem::Problem, constraint::Id, Vec<constraint::Id>) {
+        let mut b = builder::Builder::new();
+        let vars: Vec<_> = (0..weights.len())
+            .map(|_| b.add_binary().expect("bin"))
+            .collect();
+        let k_terms: Vec<_> = vars.iter().copied().zip(weights.iter().copied()).collect();
+        let k_row = b
+            .add_linear_domain(
+                k_terms,
+                domain::Range::AtMost(capacity),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("knapsack row");
+        let mut c_rows = Vec::with_capacity(cliques.len());
+        for (i, group) in cliques.iter().enumerate() {
+            let terms: Vec<_> = group
+                .iter()
+                .map(|&idx| (*vars.get(idx).expect("var"), 1_i64))
+                .collect();
+            let cid = b
+                .add_linear_domain(
+                    terms,
+                    domain::Range::AtMost(1),
+                    constraint::Origin::Model(constraint::Tag::new(
+                        u32::try_from(i + 1).expect("tag"),
+                    )),
+                )
+                .expect("clique row");
+            c_rows.push(cid);
+        }
+        b.objective(vars.iter().map(|&v| (v, 1)).collect())
+            .expect("obj");
+        (b.build().expect("prob"), k_row, c_rows)
+    }
+
+    fn prepare_env_data(
+        prob: &problem::Problem,
+    ) -> (
+        structure::Structure,
+        Vec<exact::BoundSides>,
+        Vec<exact::BoundSides>,
+        Vec<separate::BaseInequality>,
+    ) {
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let km = model::Model::from_problem(prob).expect("model");
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let col_sides = exact::read_col_bound_sides(prob);
+        let row_sides = exact::read_row_bound_sides(prob);
+        let bases = separate::collect_base_inequalities(prob, &row_sides, prob.validity());
+        (st, col_sides, row_sides, bases)
+    }
+
+    fn binary_knapsack_from_row(
+        prob: &problem::Problem,
+        k_row: constraint::Id,
+        weights: &[i64],
+        capacity: i64,
+    ) -> (
+        knapsack::BinaryKnapsack,
+        Vec<(structure::BinaryLiteral, i128)>,
+    ) {
+        let w_lits: Vec<_> = weights
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| {
+                let col = problem::column::Id::new(u32::try_from(i).expect("slot"));
+                (
+                    structure::BinaryLiteral::new(col, structure::BinaryPolarity::One),
+                    i128::from(w),
+                )
+            })
+            .collect();
+        let data = knapsack::BinaryKnapsack {
+            weights: w_lits.clone(),
+            capacity: i128::from(capacity),
+            row_premises: vec![(
+                cp::RowPremise::problem(k_row, domain::Side::Upper, 1, capacity),
+                1,
+            )],
+            bound_premises: Vec::new(),
+            validity: prob.validity(),
+        };
+        (data, w_lits)
+    }
+
+    fn feasible_assignments(
+        weights: &[i64],
+        capacity: i64,
+        cliques: &[Vec<usize>],
+    ) -> Vec<Vec<i128>> {
+        let n = weights.len();
+        let mut out = Vec::new();
+        for mask in 0..(1_usize << n) {
+            let x: Vec<i128> = (0..n).map(|i| i128::from(((mask >> i) & 1) != 0)).collect();
+            let k_sum: i128 = x
+                .iter()
+                .zip(weights.iter())
+                .map(|(&xi, &wi)| xi * i128::from(wi))
+                .sum();
+            if k_sum > i128::from(capacity) {
+                continue;
+            }
+            let cliques_ok = cliques.iter().all(|g| {
+                g.iter()
+                    .map(|&idx| x.get(idx).copied().expect("x"))
+                    .sum::<i128>()
+                    <= 1
+            });
+            if cliques_ok {
+                out.push(x);
+            }
+        }
+        out
+    }
+
+    fn cut_lp_violation(c: &cut::Cut, point: &[f64]) -> f64 {
+        let lhs: f64 = c
+            .terms()
+            .iter()
+            .map(|&(col, coeff)| (coeff as f64) * point.get(col.slot()).copied().expect("point"))
+            .sum();
+        lhs - (c.upper() as f64)
+    }
+
+    #[test]
+    fn gub_knapsack_emits_valid_violated_cut_with_f1_down_lifting_and_handles_edges() {
+        // 3x0 + 4x1 + 3x2 + 4x3 + 2x4 <= 5
+        // GUB cliques: x0 + x1 <= 1, x2 + x3 <= 1; singleton x4 fixed at LP = 1.0 (F1 path).
+        let weights = [3_i64, 4, 3, 4, 2];
+        let capacity = 5_i64;
+        let cliques = vec![vec![0, 1], vec![2, 3]];
+        let (prob, k_row, _c_rows) = build_gub_problem(&weights, capacity, &cliques);
+        let (st, col_sides, row_sides, bases) = prepare_env_data(&prob);
+        let (k_data, w_lits) = binary_knapsack_from_row(&prob, k_row, &weights, capacity);
+        let point = vec![0.4, 0.5, 0.4, 0.5, 1.0];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(
+            settings::CutSettings::default(),
+            64_000,
+            None,
+        ));
+
+        let run = || {
+            let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+            let mut work = 0_u64;
+            let mut emitted = Vec::new();
+            separate_gub_knapsack(
+                &env,
+                &mut lookup,
+                &k_data,
+                &w_lits,
+                i128::from(capacity),
+                &mut work,
+                &mut |cand| {
+                    if let Some(c) = cand {
+                        emitted.push(c);
+                    }
+                },
+            );
+            emitted
+        };
+
+        let cuts1 = run();
+        let cuts2 = run();
+        assert!(!cuts1.is_empty(), "expected at least one GUB knapsack cut");
+        assert_eq!(cuts1, cuts2, "GUB separation must be deterministic");
+
+        let feas = feasible_assignments(&weights, capacity, &cliques);
+        assert!(!feas.is_empty());
+        let mut saw_violated = false;
+        for c in &cuts1 {
+            for x in &feas {
+                assert!(
+                    c.satisfies_exact(x),
+                    "GUB cut {c:?} cut off feasible assignment {x:?}"
+                );
+            }
+            if cut_lp_violation(c, &point) > 1e-6 {
+                saw_violated = true;
+            }
+        }
+        assert!(saw_violated, "expected a GUB cut violated by LP point");
+
+        // Edge: negative capacity emits nothing.
+        let mut neg_cuts = Vec::new();
+        let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+        let mut work = 0_u64;
+        separate_gub_knapsack(
+            &env,
+            &mut lookup,
+            &k_data,
+            &w_lits,
+            -1,
+            &mut work,
+            &mut |cand| {
+                if let Some(c) = cand {
+                    neg_cuts.push(c);
+                }
+            },
+        );
+        assert!(neg_cuts.is_empty());
+
+        // Edge: zero budget emits nothing.
+        let zero_env = env.with_control(separate::PassControl::new(
+            settings::CutSettings::default(),
+            0,
+            None,
+        ));
+        let mut zero_cuts = Vec::new();
+        let mut lookup0 = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+        let mut work0 = 0_u64;
+        separate_gub_knapsack(
+            &zero_env,
+            &mut lookup0,
+            &k_data,
+            &w_lits,
+            i128::from(capacity),
+            &mut work0,
+            &mut |cand| {
+                if let Some(c) = cand {
+                    zero_cuts.push(c);
+                }
+            },
+        );
+        assert!(zero_cuts.is_empty());
+
+        // Edge: problem with no cliques returns None from build_gub_groups.
+        let (no_clq_prob, no_clq_row, _) = build_gub_problem(&weights, capacity, &[]);
+        let (no_clq_st, no_clq_cs, no_clq_rs, _) = prepare_env_data(&no_clq_prob);
+        let (no_clq_data, no_clq_wlits) =
+            binary_knapsack_from_row(&no_clq_prob, no_clq_row, &weights, capacity);
+        let no_clq_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&no_clq_prob, &no_clq_st),
+            separate::RelaxationState::new(&no_clq_cs, &no_clq_rs, &point),
+            separate::SeparationScope::root(no_clq_prob.validity(), objective::LevelId::new(0)),
+        );
+        assert!(build_gub_groups(&no_clq_env, no_clq_data.validity, &no_clq_wlits).is_none());
+    }
+
+    proptest! {
+        #![proptest_config(proptest_config(32))]
+
+        #[test]
+        fn gub_knapsack_cuts_are_valid_against_brute_force_and_deterministic(
+            w0 in 2_i64..=9,
+            w1 in 2_i64..=9,
+            w2 in 2_i64..=9,
+            w3 in 2_i64..=9,
+            w4 in 1_i64..=7,
+            w5 in 1_i64..=7,
+            capacity in 3_i64..=14,
+            pts in prop::array::uniform6(0_u8..=10),
+        ) {
+            let weights = [w0, w1, w2, w3, w4, w5];
+            let cliques = vec![vec![0, 1], vec![2, 3]];
+            let (prob, k_row, _) = build_gub_problem(&weights, capacity, &cliques);
+            let (st, col_sides, row_sides, bases) = prepare_env_data(&prob);
+            let (k_data, w_lits) = binary_knapsack_from_row(&prob, k_row, &weights, capacity);
+            let point: Vec<f64> = pts.iter().map(|&p| f64::from(p) / 10.0).collect();
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            )
+            .with_control(separate::PassControl::new(
+                settings::CutSettings::default(),
+                64_000,
+                None,
+            ));
+
+            let run = || {
+                let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+                let mut work = 0_u64;
+                let mut out = Vec::new();
+                separate_gub_knapsack(
+                    &env,
+                    &mut lookup,
+                    &k_data,
+                    &w_lits,
+                    i128::from(capacity),
+                    &mut work,
+                    &mut |cand| {
+                        if let Some(c) = cand {
+                            out.push(c);
+                        }
+                    },
+                );
+                out
+            };
+            let cuts1 = run();
+            let cuts2 = run();
+            prop_assert_eq!(&cuts1, &cuts2);
+
+            let feas = feasible_assignments(&weights, capacity, &cliques);
+            for c in &cuts1 {
+                for x in &feas {
+                    prop_assert!(
+                        c.satisfies_exact(x),
+                        "GUB cut {:?} cut off feasible assignment {:?}",
+                        c,
+                        x
+                    );
+                }
+            }
+        }
+    }
+}

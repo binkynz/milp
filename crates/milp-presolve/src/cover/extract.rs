@@ -1,10 +1,8 @@
 //! Extraction of cardinality covering groups from native cardinalities and linear rows.
 
-use std::collections::BTreeMap;
-
 use milp_core::{domain, problem};
 
-use super::{CoveringGroup, GroupSense};
+use super::{CoveringGroup, GroupSense, sorted_bounds_get};
 use crate::working;
 
 /// Collects all cardinality switch budgets `sum_{i} y_i <= K` (`K >= 1`) from BOTH
@@ -105,7 +103,7 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGrou
 pub(super) fn extract_linear_covering_group(
     ws: &working::Working,
     row: &working::WorkingRow,
-    overrides: Option<&BTreeMap<u32, (i64, i64)>>,
+    overrides: Option<&[(u32, (i64, i64))]>,
 ) -> Option<CoveringGroup> {
     if !row.live || row.terms.len() < 2 || row.shadow_of_indicator.is_some() {
         return None;
@@ -118,7 +116,7 @@ pub(super) fn extract_linear_covering_group(
 fn extract_linear_covering_side(
     ws: &working::Working,
     row: &working::WorkingRow,
-    overrides: Option<&BTreeMap<u32, (i64, i64)>>,
+    overrides: Option<&[(u32, (i64, i64))]>,
     side: domain::Side,
 ) -> Option<CoveringGroup> {
     let (raw_rhs, negate) = match side {
@@ -141,7 +139,7 @@ fn extract_linear_covering_side(
         let idx = s as usize;
         let b = ws.cols.boxes.get(idx)?;
         let o = ws.cols.opens.get(idx)?;
-        let ov_b = overrides.and_then(|mp| mp.get(&s)).copied();
+        let ov_b = overrides.and_then(|mp| sorted_bounds_get(mp, s));
         let (eff_lo, eff_hi, closed) = match ov_b {
             Some((ol, oh)) => {
                 let lo = if o.lower_open { ol } else { b.lower().max(ol) };

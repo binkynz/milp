@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use milp_core::problem::{builder, constraint, objective};
 use milp_core::{check, clock, domain, space};
 use milp_exact::number;
@@ -62,11 +60,8 @@ fn compute_cover_margins_uses_weakest_len_minus_k_bound_not_kth() {
     let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
 
     let active_switches = vec![(0, 10, 0), (1, 11, 0), (2, 12, 0), (3, 13, 0)];
-    let make_map = |x43_hi: i64, x95_lo: i64| -> BTreeMap<u32, (i64, i64)> {
-        let mut mp = BTreeMap::new();
-        mp.insert(0, (0, x43_hi));
-        mp.insert(1, (x95_lo, 20));
-        mp
+    let make_map = |x43_hi: i64, x95_lo: i64| -> super::SortedBounds {
+        super::sorted_bounds_from_iter([(0, (0, x43_hi)), (1, (x95_lo, 20))])
     };
     let off_maps = vec![
         make_map(17, 5),
@@ -74,7 +69,7 @@ fn compute_cover_margins_uses_weakest_len_minus_k_bound_not_kth() {
         make_map(6, 10),
         make_map(6, 10),
     ];
-    let on_maps = vec![BTreeMap::new(); 4];
+    let on_maps = vec![Vec::new(); 4];
     let table = super::margins::CoverSwitchTable {
         budget_k: 3,
         active_switches: &active_switches,

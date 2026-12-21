@@ -5,7 +5,9 @@ use std::collections::{BTreeSet, VecDeque};
 use milp_core::{clock, domain, problem};
 use milp_model::{ablation, policy};
 
-use super::{apply_ablation_policy, detect_symmetries, factors, graph, propagate, search, verify};
+use super::{
+    apply_ablation_policy, detect_symmetries, factors, graph, orbitope, propagate, search, verify,
+};
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -535,4 +537,425 @@ fn orbitope_with_disjoint_block_emits_decoupled_generators() {
             "unexpected coupled direct-product generator: {g:?}"
         );
     }
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = usize::try_from(self.next_u64() % u64::try_from(i + 1).unwrap()).unwrap();
+            slice.swap(i, j);
+        }
+    }
+}
+
+fn eval_linear_terms(terms: &[(problem::column::Id, i64)], x: &[i64]) -> i128 {
+    terms
+        .iter()
+        .map(|&(c, coeff)| i128::from(coeff) * i128::from(x.get(c.slot()).copied().unwrap()))
+        .sum()
+}
+
+fn range_holds(val: i128, range: domain::Range) -> bool {
+    let (lo, hi) = range.bounds();
+    lo.is_none_or(|l| val >= i128::from(l)) && hi.is_none_or(|h| val <= i128::from(h))
+}
+
+fn is_feasible_binary(prob: &problem::Problem, x: &[i64]) -> bool {
+    for (idx, (_, col)) in prob.columns().iter().enumerate() {
+        let v = x.get(idx).copied().unwrap();
+        if let Some(lo) = col.lower().finite()
+            && v < lo
+        {
+            return false;
+        }
+        if let Some(hi) = col.upper().finite()
+            && v > hi
+        {
+            return false;
+        }
+    }
+    for (_, con) in prob.constraints().iter() {
+        let ok = match con.kind() {
+            problem::constraint::ConstraintKind::Linear(row) => {
+                range_holds(eval_linear_terms(row.terms(), x), row.range())
+            }
+            problem::constraint::ConstraintKind::Indicator(ind) => {
+                let lit = x.get(ind.literal().slot()).copied().unwrap();
+                let active = match ind.active_on() {
+                    problem::constraint::ActiveOn::Zero => lit == 0,
+                    problem::constraint::ActiveOn::One => lit == 1,
+                };
+                let holds = range_holds(eval_linear_terms(ind.terms(), x), ind.range());
+                match ind.mode() {
+                    problem::constraint::IndicatorMode::If => !active || holds,
+                    problem::constraint::IndicatorMode::OnlyIf => !holds || active,
+                    problem::constraint::IndicatorMode::Iff => active == holds,
+                    _ => false,
+                }
+            }
+            problem::constraint::ConstraintKind::Cardinality(card) => {
+                let sum: i128 = card
+                    .columns()
+                    .iter()
+                    .map(|c| i128::from(x.get(c.slot()).copied().unwrap()))
+                    .sum();
+                let rhs = i128::from(card.rhs());
+                match card.sense() {
+                    problem::constraint::CardinalitySense::AtMost => sum <= rhs,
+                    problem::constraint::CardinalitySense::AtLeast => sum >= rhs,
+                    problem::constraint::CardinalitySense::Equal => sum == rhs,
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn eval_objectives(prob: &problem::Problem, x: &[i64]) -> Vec<i128> {
+    prob.objectives()
+        .objectives()
+        .iter()
+        .map(|obj| eval_linear_terms(obj.terms(), x))
+        .collect()
+}
+
+fn permute_assignment(perm: &verify::Permutation, x: &[i64]) -> Vec<i64> {
+    let mut px = vec![0_i64; x.len()];
+    for (col, &val) in x.iter().enumerate() {
+        let img = perm.image_of(u32::try_from(col).unwrap()) as usize;
+        if let Some(slot) = px.get_mut(img) {
+            *slot = val;
+        }
+    }
+    px
+}
+
+fn assert_perm_preserves_feasible_and_obj(
+    prob: &problem::Problem,
+    perm: &verify::Permutation,
+    label: &str,
+) {
+    let n = prob.columns().len();
+    assert!(n <= 8, "exhaustive check expects <= 8 binary cols");
+    for mask in 0..(1_usize << n) {
+        let x: Vec<i64> = (0..n).map(|i| i64::from(((mask >> i) & 1) != 0)).collect();
+        let px = permute_assignment(perm, &x);
+        assert_eq!(
+            is_feasible_binary(prob, &x),
+            is_feasible_binary(prob, &px),
+            "{label}: feasibility changed under {perm:?} for x={x:?}"
+        );
+        assert_eq!(
+            eval_objectives(prob, &x),
+            eval_objectives(prob, &px),
+            "{label}: objective changed under {perm:?} for x={x:?}"
+        );
+    }
+}
+
+fn all_col_perms(k: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut cur: Vec<usize> = (0..k).collect();
+    fn recurse(k: usize, start: usize, cur: &mut [usize], out: &mut Vec<Vec<usize>>) {
+        if start == k {
+            out.push(cur.to_vec());
+            return;
+        }
+        for i in start..k {
+            cur.swap(start, i);
+            recurse(k, start + 1, cur, out);
+            cur.swap(start, i);
+        }
+    }
+    recurse(k, 0, &mut cur, &mut out);
+    out
+}
+
+#[test]
+fn detected_generators_and_orbitope_actions_preserve_all_binary_assignments() {
+    // 2x3 packing/partitioning orbitope + objective.
+    let mut b = problem::builder::Builder::new();
+    let cols: Vec<_> = (0..6).map(|_| b.add_binary().unwrap()).collect();
+    let [c0, c1, c2, c3, c4, c5]: [_; 6] = cols.try_into().unwrap();
+    b.add_linear_domain(
+        vec![(c0, 1), (c1, 1), (c2, 1)],
+        domain::Range::Equal(1),
+        tag(0),
+    )
+    .unwrap();
+    b.add_linear_domain(
+        vec![(c3, 1), (c4, 1), (c5, 1)],
+        domain::Range::AtMost(1),
+        tag(1),
+    )
+    .unwrap();
+    for (c, (ca, cb)) in [(c0, c3), (c1, c4), (c2, c5)].into_iter().enumerate() {
+        b.add_linear_domain(vec![(ca, 1), (cb, 1)], domain::Range::AtMost(1), tag(2 + c))
+            .unwrap();
+    }
+    b.objective(vec![(c0, 2), (c1, 2), (c2, 2), (c3, 5), (c4, 5), (c5, 5)])
+        .unwrap();
+    let prob = b.build().unwrap();
+    let mut clk = test_clock();
+    let det = detect_symmetries(
+        &prob,
+        policy::SymmetryPolicy::default(),
+        graph::DetectionContext::default(),
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    let verifier = verify::AutomorphismVerifier::from_problem(
+        &prob,
+        graph::DetectionContext::default(),
+        &mut clk,
+    )
+    .unwrap();
+
+    assert_eq!(det.propagator.orbitopes.len(), 1);
+    let spec = det.propagator.orbitopes.first().unwrap();
+    assert_eq!(spec.rows, 2);
+    assert_eq!(spec.cols, 3);
+    assert_eq!(spec.kind, orbitope::OrbitopeKind::Packing);
+    assert_eq!(spec.partitioning_rows, 1);
+    assert_eq!(spec.staircase_rows, 2);
+
+    for g in &det.generators {
+        assert!(verifier.verify(g, &mut clk));
+        assert_perm_preserves_feasible_and_obj(&prob, g, "detected_gen");
+    }
+
+    // Every S_3 column permutation of the extracted orbitope matrix must be verified & sound.
+    for col_perm in all_col_perms(spec.cols) {
+        let mut dense: Vec<u32> = (0..prob.columns().len())
+            .map(|i| u32::try_from(i).unwrap())
+            .collect();
+        for row in &spec.matrix {
+            for (c_idx, &col) in row.iter().enumerate() {
+                let src_idx = col_perm.get(c_idx).copied().unwrap();
+                let img = row.get(src_idx).copied().unwrap();
+                *dense.get_mut(col as usize).unwrap() = img;
+            }
+        }
+        let perm = verify::Permutation::from_dense(&dense);
+        assert!(verifier.verify(&perm, &mut clk), "orbitope perm rejected");
+        assert_perm_preserves_feasible_and_obj(&prob, &perm, "orbitope_col_perm");
+    }
+
+    // SplitMix64 random permutations: verifier must never accept a non-preserving permutation.
+    let mut rng = SplitMix64::new(0x51A7_BEEF_1234_9876);
+    for trial in 0..80 {
+        let mut dense: Vec<u32> = (0..prob.columns().len())
+            .map(|i| u32::try_from(i).unwrap())
+            .collect();
+        rng.shuffle(&mut dense);
+        let perm = verify::Permutation::from_dense(&dense);
+        if verifier.verify(&perm, &mut clk) {
+            assert_perm_preserves_feasible_and_obj(&prob, &perm, &format!("rand_trial_{trial}"));
+        }
+    }
+}
+
+#[test]
+fn verifier_rejects_malformed_and_non_preserving_permutations() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    let x2 = b.add_binary().unwrap();
+    let x3 = b.add_binary().unwrap();
+    b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(1), tag(0))
+        .unwrap();
+    b.add_indicator_domain(
+        x0,
+        problem::constraint::ActiveOn::One,
+        problem::constraint::IndicatorMode::If,
+        vec![(x2, 1)],
+        domain::Range::AtMost(0),
+        tag(1),
+    )
+    .unwrap();
+    b.add_indicator_domain(
+        x1,
+        problem::constraint::ActiveOn::Zero,
+        problem::constraint::IndicatorMode::If,
+        vec![(x3, 1)],
+        domain::Range::AtMost(0),
+        tag(2),
+    )
+    .unwrap();
+    b.add_cardinality(
+        vec![x0, x2],
+        problem::constraint::CardinalitySense::AtMost,
+        1,
+        tag(3),
+    )
+    .unwrap();
+    b.add_cardinality(
+        vec![x1, x3],
+        problem::constraint::CardinalitySense::AtLeast,
+        1,
+        tag(4),
+    )
+    .unwrap();
+    b.objective(vec![(x0, 1), (x1, 2), (x2, 3), (x3, 3)])
+        .unwrap();
+    let prob = b.build().unwrap();
+    let mut clk = test_clock();
+    let verifier = verify::AutomorphismVerifier::from_problem(
+        &prob,
+        graph::DetectionContext::default(),
+        &mut clk,
+    )
+    .unwrap();
+
+    // Malformed supports.
+    let malformed = [
+        verify::Permutation {
+            support: vec![(1, 0), (0, 1)], // unsorted
+        },
+        verify::Permutation {
+            support: vec![(0, 1), (1, 1)], // duplicate image
+        },
+        verify::Permutation {
+            support: vec![(0, 99), (99, 0)], // out of range
+        },
+        verify::Permutation {
+            support: vec![(0, 1)], // non-closed support
+        },
+        verify::Permutation {
+            support: vec![(0, 1), (1, 0)], // objective / indicator / cardinality mismatch
+        },
+        verify::Permutation {
+            support: vec![(0, 1), (1, 0), (2, 3), (3, 2)], // active_on / card sense / obj mismatch
+        },
+    ];
+    for bad in &malformed {
+        assert!(!verifier.verify(bad, &mut clk), "must reject {bad:?}");
+    }
+
+    // Tie coordinate mismatch under TieAction::Permuting.
+    let mut tb = problem::builder::Builder::new();
+    let t0 = tb.add_binary().unwrap();
+    let t1 = tb.add_binary().unwrap();
+    tb.add_linear_domain(vec![(t0, 1), (t1, 1)], domain::Range::Equal(1), tag(0))
+        .unwrap();
+    tb.tie(problem::metadata::TieEntry::new(
+        problem::metadata::TieCoordinate::new(0),
+        t0,
+        1,
+    ))
+    .unwrap();
+    tb.tie(problem::metadata::TieEntry::new(
+        problem::metadata::TieCoordinate::new(0),
+        t1,
+        2,
+    ))
+    .unwrap();
+    let tprob = tb.build().unwrap();
+    let swap = verify::Permutation::from_dense(&[1, 0]);
+    let v_perm = verify::AutomorphismVerifier::from_problem(
+        &tprob,
+        graph::DetectionContext {
+            hold_lowering: None,
+            tie_action: graph::TieAction::Permuting,
+        },
+        &mut clk,
+    )
+    .unwrap();
+    assert!(!v_perm.verify(&swap, &mut clk));
+    let v_ign = verify::AutomorphismVerifier::from_problem(
+        &tprob,
+        graph::DetectionContext {
+            hold_lowering: None,
+            tie_action: graph::TieAction::Ignore,
+        },
+        &mut clk,
+    )
+    .unwrap();
+    assert!(v_ign.verify(&swap, &mut clk));
+    let v_fix = verify::AutomorphismVerifier::from_problem(
+        &tprob,
+        graph::DetectionContext {
+            hold_lowering: None,
+            tie_action: graph::TieAction::Fixing,
+        },
+        &mut clk,
+    )
+    .unwrap();
+    assert!(!v_fix.verify(&swap, &mut clk));
+}
+
+#[test]
+fn verify_orbit_symmetric_action_distinguishes_full_symmetric_from_proper_subgroups() {
+    let swap = |a: u32, b: u32| verify::Permutation {
+        support: if a < b {
+            vec![(a, b), (b, a)]
+        } else {
+            vec![(b, a), (a, b)]
+        },
+    };
+    let cycle3 = |a: u32, b: u32, c: u32| verify::Permutation {
+        support: {
+            let mut s = vec![(a, b), (b, c), (c, a)];
+            s.sort_unstable();
+            s
+        },
+    };
+    let cycle4 = verify::Permutation {
+        support: vec![(0, 1), (1, 2), (2, 3), (3, 0)],
+    };
+
+    assert!(!orbitope::verify_orbit_symmetric_action(&[], &[0]));
+    assert!(orbitope::verify_orbit_symmetric_action(
+        &[swap(0, 1)],
+        &[0, 1]
+    ));
+    assert!(!orbitope::verify_orbit_symmetric_action(&[], &[0, 1]));
+
+    // S_3 via adjacent swaps and via single swap + 3-cycle.
+    assert!(orbitope::verify_orbit_symmetric_action(
+        &[swap(0, 1), swap(1, 2)],
+        &[0, 1, 2]
+    ));
+    assert!(orbitope::verify_orbit_symmetric_action(
+        &[swap(0, 1), cycle3(0, 1, 2)],
+        &[0, 1, 2]
+    ));
+    // A_3 / C_3 has no transposition: must return false.
+    assert!(!orbitope::verify_orbit_symmetric_action(
+        &[cycle3(0, 1, 2)],
+        &[0, 1, 2]
+    ));
+
+    // S_4 via swap + 4-cycle passes; C_4 and disconnected swaps fail.
+    assert!(orbitope::verify_orbit_symmetric_action(
+        &[swap(0, 1), cycle4.clone()],
+        &[0, 1, 2, 3]
+    ));
+    assert!(!orbitope::verify_orbit_symmetric_action(
+        &[cycle4],
+        &[0, 1, 2, 3]
+    ));
+    assert!(!orbitope::verify_orbit_symmetric_action(
+        &[swap(0, 1), swap(2, 3)],
+        &[0, 1, 2, 3]
+    ));
 }

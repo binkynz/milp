@@ -1,9 +1,8 @@
 //! Exact `i128` activity-margin evaluation across cardinality-cover switch scenarios.
 
-use std::collections::BTreeMap;
-
 use milp_core::problem;
 
+use super::{SortedBounds, sorted_bounds_get};
 use crate::{record, working};
 
 #[derive(Clone, Copy)]
@@ -15,8 +14,8 @@ pub(super) enum SideGoal {
 pub(super) struct CoverSwitchTable<'a> {
     pub(super) budget_k: usize,
     pub(super) active_switches: &'a [(usize, u32, i64)],
-    pub(super) off_maps: &'a [BTreeMap<u32, (i64, i64)>],
-    pub(super) on_maps: &'a [BTreeMap<u32, (i64, i64)>],
+    pub(super) off_maps: &'a [SortedBounds],
+    pub(super) on_maps: &'a [SortedBounds],
     pub(super) cover_source: Option<problem::constraint::Id>,
 }
 
@@ -34,7 +33,7 @@ pub(super) fn compute_cover_margins(
     ws: &working::Working,
     row: &working::WorkingRow,
     table: &CoverSwitchTable<'_>,
-    overrides: Option<&BTreeMap<u32, (i64, i64)>>,
+    overrides: Option<&[(u32, (i64, i64))]>,
     goal: SideGoal,
 ) -> Option<CoverMarginSummary> {
     let budget_k = table.budget_k;
@@ -53,7 +52,7 @@ pub(super) fn compute_cover_margins(
         let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
-        let ov_b = overrides.and_then(|mp| mp.get(&col)).copied();
+        let ov_b = overrides.and_then(|mp| sorted_bounds_get(mp, col));
         let (eff_lo, eff_hi, lo_open, hi_open) = match ov_b {
             Some((ol, oh)) => (
                 if o.lower_open { ol } else { b.lower().max(ol) },
@@ -77,14 +76,12 @@ pub(super) fn compute_cover_margins(
         for (pos, &(s_idx, _, _)) in active_switches.iter().enumerate() {
             let off_b = off_maps
                 .get(s_idx)
-                .and_then(|mp| mp.get(&col))
-                .copied()
+                .and_then(|mp| sorted_bounds_get(mp, col))
                 .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
                 .unwrap_or((eff_lo, eff_hi));
             let on_b = on_maps
                 .get(s_idx)
-                .and_then(|mp| mp.get(&col))
-                .copied()
+                .and_then(|mp| sorted_bounds_get(mp, col))
                 .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
                 .unwrap_or((eff_lo, eff_hi));
 
@@ -213,28 +210,6 @@ pub(super) fn check_switch_forcing_bounds(
     };
 
     (is_violated(reach_off, goal), is_violated(reach_on, goal))
-}
-
-pub(super) fn merge_override(
-    map: &mut BTreeMap<u32, (i64, i64)>,
-    col: u32,
-    lo: i64,
-    hi: i64,
-) -> bool {
-    if lo > hi {
-        return false;
-    }
-    match map.get_mut(&col) {
-        Some((cur_lo, cur_hi)) => {
-            *cur_lo = (*cur_lo).max(lo);
-            *cur_hi = (*cur_hi).min(hi);
-            *cur_lo <= *cur_hi
-        }
-        None => {
-            map.insert(col, (lo, hi));
-            true
-        }
-    }
 }
 
 pub(super) fn evaluate_cover_side(

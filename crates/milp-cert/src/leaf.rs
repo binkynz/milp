@@ -79,13 +79,9 @@ enum LeafOutcome<R> {
 
 struct LeafCoreInput<'a, B> {
     basis_ref: &'a basis::ProblemBasis,
-    problem: &'a problem::Problem,
     active: &'a B,
-    active_level: objective::LevelId,
-    lp_policy: &'a policy::LpBridgePolicy,
-    hint: Option<basis::LeafHint<'a>>,
+    req: LeafDerivRequest<'a>,
     warm_state: Option<&'a lp_basis::BasisState>,
-    cached_model: Option<&'a CachedLeafModel>,
 }
 
 /// Derives an exact root LP claim (crossed-box contradiction, cached-basis dual bound, or fresh
@@ -163,15 +159,18 @@ pub fn derive_exact_root_claim_cached_into_dag(
 
     let (outcome, cached_out) = {
         let mut sink = dag.scoped_sink(scope);
-        let input = LeafCoreInput {
-            basis_ref: &basis_arc,
+        let req = LeafDerivRequest {
             problem,
-            active: &active,
             active_level,
             lp_policy,
             hint: None,
-            warm_state: warm_snapshot.as_ref(),
             cached_model,
+        };
+        let input = LeafCoreInput {
+            basis_ref: &basis_arc,
+            active: &active,
+            req,
+            warm_state: warm_snapshot.as_ref(),
         };
         derive_leaf_core(&input, &mut sink, clock)?
     };
@@ -231,13 +230,9 @@ pub fn derive_exact_leaf_with_hint_cached_into_dag(
         let mut sink = dag.scoped_sink(scope);
         let input = LeafCoreInput {
             basis_ref: &basis_arc,
-            problem: req.problem,
             active,
-            active_level: req.active_level,
-            lp_policy: req.lp_policy,
-            hint: req.hint,
+            req: *req,
             warm_state: warm_snap.as_ref(),
-            cached_model: req.cached_model,
         };
         derive_leaf_core(&input, &mut sink, clock)?
     };
@@ -287,13 +282,9 @@ pub fn derive_exact_leaf_with_hint_cached_into_fragment(
     frag.set_scope(dag::StepScope::Node(node_id));
     let input = LeafCoreInput {
         basis_ref: &basis_arc,
-        problem: req.problem,
         active: &active,
-        active_level: req.active_level,
-        lp_policy: req.lp_policy,
-        hint: req.hint,
+        req: *req,
         warm_state: None,
-        cached_model: req.cached_model,
     };
     // Worker fragments do not share mutable DAG basis caches across threads.
     let (outcome, _worker_basis) = derive_leaf_core(&input, frag, clock)?;
@@ -338,14 +329,14 @@ fn derive_leaf_core<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     clock: &mut clock::DetClock,
 ) -> Result<(LeafOutcome<S::Ref>, Option<basis::CachedLpBasis>), cert::ViprError> {
     let basis_ref = input.basis_ref;
-    let problem = input.problem;
+    let problem = input.req.problem;
     let active = input.active;
 
     if let Some(step) = derive::derive_any_crossed_bound_with(active, sink)? {
         return Ok((LeafOutcome::Absurd(step), None));
     }
 
-    if let Some(leaf_hint) = input.hint {
+    if let Some(leaf_hint) = input.req.hint {
         match leaf_hint {
             basis::LeafHint::Farkas(mults) => {
                 let step = derive::derive_farkas_with(basis_ref, problem, active, mults, sink)?;
@@ -369,7 +360,7 @@ fn derive_leaf_core<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     }
 
     let owned_model;
-    let model_ref = match input.cached_model {
+    let model_ref = match input.req.cached_model {
         Some(cached) if cached.matches_problem(problem) => cached,
         Some(_) | None => {
             owned_model = CachedLeafModel::from_problem(problem)?;
@@ -382,8 +373,8 @@ fn derive_leaf_core<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
     let leaf_req = direct::LeafSolveRequest::new(
         km,
         lowered,
-        input.active_level,
-        input.lp_policy,
+        input.req.active_level,
+        input.req.lp_policy,
         &tightenings,
         input.warm_state,
     );

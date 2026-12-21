@@ -382,11 +382,14 @@ pub(crate) fn certifiable_combined_proof(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use milp_core::domain;
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::space::{node, validity};
-    use milp_model::kernel::cut_proof as pf;
+    use milp_model::kernel::{cut_proof as pf, structure};
     use milp_model::policy;
+    use milp_testkit::proptest_config;
 
     use crate::exact;
 
@@ -410,6 +413,142 @@ mod tests {
                 .expect("non-VIPR mode preserves uncertified proof");
             assert!(matches!(kept.evidence, pf::ProofEvidence::Uncertified));
         }
+    }
+
+    #[test]
+    fn update_proof_for_coarsening_handles_combined_split_relaxed_and_overflow() {
+        let global = structure::global_validity();
+        let comb_proof = pf::CutProof::combined(
+            global,
+            pf::CombinedProof::new(Vec::new(), Vec::new(), 1, pf::RoundMode::Exact),
+        );
+        // No-op returns identical proof.
+        assert_eq!(
+            super::update_proof_for_coarsening(
+                &comb_proof,
+                1,
+                false,
+                true,
+                &[],
+                &[],
+                policy::CertifiedMode::Vipr,
+            ),
+            Some(comb_proof.clone())
+        );
+        // Exact divisor scales combined proof divisor in place.
+        let scaled = super::update_proof_for_coarsening(
+            &comb_proof,
+            3,
+            true,
+            true,
+            &[],
+            &[],
+            policy::CertifiedMode::Vipr,
+        )
+        .expect("scaled");
+        assert!(matches!(
+            scaled.evidence,
+            pf::ProofEvidence::Combined(ref c)
+                if c.divisor == 3 && c.round == pf::RoundMode::IntegerRounded
+        ));
+        // Overflow in divisor multiplication returns None.
+        let near_max = pf::CutProof::combined(
+            global,
+            pf::CombinedProof::new(Vec::new(), Vec::new(), i128::MAX / 2, pf::RoundMode::Exact),
+        );
+        assert!(
+            super::update_proof_for_coarsening(
+                &near_max,
+                3,
+                false,
+                true,
+                &[],
+                &[],
+                policy::CertifiedMode::Vipr,
+            )
+            .is_none()
+        );
+        // Non-integer scaling falls back to Relaxed in non-VIPR mode and None in VIPR mode.
+        assert!(
+            super::update_proof_for_coarsening(
+                &comb_proof,
+                2,
+                false,
+                false,
+                &[],
+                &[],
+                policy::CertifiedMode::Vipr,
+            )
+            .is_none()
+        );
+        let relaxed = super::update_proof_for_coarsening(
+            &comb_proof,
+            2,
+            false,
+            false,
+            &[],
+            &[],
+            policy::CertifiedMode::Checked,
+        )
+        .expect("relaxed");
+        assert!(matches!(relaxed.evidence, pf::ProofEvidence::Relaxed(_)));
+
+        // Split proof scales all arm divisors when unrounded and integer-scaled.
+        let split_proof = pf::CutProof::split(
+            global,
+            pf::SplitProof::new(
+                Vec::new(),
+                0,
+                [
+                    pf::SplitArm::new(2, Vec::new()),
+                    pf::SplitArm::new(5, Vec::new()),
+                ],
+            ),
+        );
+        let split_scaled = super::update_proof_for_coarsening(
+            &split_proof,
+            3,
+            false,
+            true,
+            &[],
+            &[],
+            policy::CertifiedMode::Vipr,
+        )
+        .expect("split scaled");
+        match split_scaled.evidence {
+            pf::ProofEvidence::Split(s) => {
+                assert_eq!(s.arms[0].divisor, 6);
+                assert_eq!(s.arms[1].divisor, 15);
+            }
+            other => panic!("expected Split, got {other:?}"),
+        }
+        // Rounded step on split proof is rejected in VIPR and wrapped in Checked.
+        assert!(
+            super::update_proof_for_coarsening(
+                &split_proof,
+                2,
+                true,
+                true,
+                &[],
+                &[],
+                policy::CertifiedMode::Vipr,
+            )
+            .is_none()
+        );
+        let split_relaxed = super::update_proof_for_coarsening(
+            &split_proof,
+            2,
+            true,
+            true,
+            &[],
+            &[],
+            policy::CertifiedMode::Checked,
+        )
+        .expect("split relaxed");
+        assert!(matches!(
+            split_relaxed.evidence,
+            pf::ProofEvidence::Relaxed(_)
+        ));
     }
 
     #[test]
@@ -533,5 +672,186 @@ mod tests {
             1,
             &with_row,
         ));
+        // Negative weight, non-positive divisor, non-positive row_div, and Cut premise rejected.
+        let neg_w = pf::CombinedProof::new(
+            vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, 1), -1)],
+            Vec::new(),
+            1,
+            pf::RoundMode::Exact,
+        );
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1)],
+            1,
+            &neg_w,
+        ));
+        let bad_div = pf::CombinedProof::new(
+            vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, 1), 1)],
+            Vec::new(),
+            0,
+            pf::RoundMode::Exact,
+        );
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1)],
+            1,
+            &bad_div,
+        ));
+        let bad_row_div = pf::CombinedProof::new(
+            vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 0, 1), 1)],
+            Vec::new(),
+            1,
+            pf::RoundMode::Exact,
+        );
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1)],
+            1,
+            &bad_row_div,
+        ));
+        let cut_premise = pf::CombinedProof::new(
+            vec![(
+                pf::RowPremise::cut(
+                    milp_core::row_origin::RowRef::Pool(milp_core::row_origin::PoolRef::new(0)),
+                    1,
+                ),
+                1,
+            )],
+            Vec::new(),
+            1,
+            pf::RoundMode::Exact,
+        );
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1)],
+            1,
+            &cut_premise,
+        ));
+        // `upper == i128::MAX` with rounding must safely return false instead of overflowing.
+        let round_max = pf::CombinedProof::new(
+            vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, 1), 1)],
+            Vec::new(),
+            2,
+            pf::RoundMode::IntegerRounded,
+        );
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1), (x1, 1)],
+            i128::MAX,
+            &round_max,
+        ));
+    }
+
+    #[test]
+    fn is_combined_proof_certifiable_rejects_rounded_cut_on_continuous_variable() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let y0 = b.add_continuous(0, 1).expect("y0");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 2), (y0, 2)],
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.objective(vec![(x0, 1), (y0, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+        let sides = exact::read_col_bound_sides(&prob);
+        let rounded = pf::CombinedProof::new(
+            vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, 3), 1)],
+            Vec::new(),
+            2,
+            pf::RoundMode::IntegerRounded,
+        );
+        assert!(!super::is_combined_proof_certifiable(
+            &prob,
+            &sides,
+            prob.validity(),
+            &[(x0, 1), (y0, 1)],
+            1,
+            &rounded,
+        ));
+        assert!(
+            super::certifiable_combined_proof(
+                &prob,
+                &sides,
+                prob.validity(),
+                &[(x0, 1), (y0, 1)],
+                1,
+                &rounded,
+            )
+            .is_none()
+        );
+    }
+
+    proptest! {
+        #![proptest_config(proptest_config(32))]
+
+        #[test]
+        fn cg_rounded_combined_proof_is_exact_on_single_binary_row(
+            coeffs in prop::collection::vec(1_i64..=12, 2..=5),
+            rhs in 1_i64..=40,
+            div in 1_i64..=7,
+        ) {
+            let mut b = builder::Builder::new();
+            let vars: Vec<_> = (0..coeffs.len()).map(|_| b.add_binary().expect("bin")).collect();
+            let row_terms: Vec<_> = vars.iter().copied().zip(coeffs.iter().copied()).collect();
+            let r0 = b
+                .add_linear_domain(
+                    row_terms,
+                    domain::Range::AtMost(rhs),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .expect("r0");
+            b.objective(vars.iter().map(|&v| (v, 1)).collect()).expect("obj");
+            let prob = b.build().expect("prob");
+            let sides = exact::read_col_bound_sides(&prob);
+
+            // Exact CG cut: sum floor(a_j / d) * x_j <= floor(rhs / d)
+            // (since x_j >= 0, lowering a_j/d to floor(a_j/d) uses -x_j <= 0).
+            let cut_terms: Vec<_> = vars
+                .iter()
+                .copied()
+                .zip(coeffs.iter().copied())
+                .filter_map(|(v, a)| {
+                    let q = i128::from(a).div_euclid(i128::from(div));
+                    (q != 0).then_some((v, q))
+                })
+                .collect();
+            prop_assume!(!cut_terms.is_empty());
+            let cg_rhs = i128::from(rhs).div_euclid(i128::from(div));
+            let comb = pf::CombinedProof::new(
+                vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, rhs), 1)],
+                Vec::new(),
+                i128::from(div),
+                pf::RoundMode::IntegerRounded,
+            );
+            prop_assert!(super::is_combined_proof_certifiable(
+                &prob,
+                &sides,
+                prob.validity(),
+                &cut_terms,
+                cg_rhs,
+                &comb,
+            ));
+            prop_assert!(!super::is_combined_proof_certifiable(
+                &prob,
+                &sides,
+                prob.validity(),
+                &cut_terms,
+                cg_rhs - 1,
+                &comb,
+            ));
+        }
     }
 }

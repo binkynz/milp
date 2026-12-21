@@ -1,13 +1,14 @@
 //! Generalized conditional cardinality-covering refutation and switch fixing pass.
 
-use std::collections::BTreeMap;
-
 use milp_core::{clock, domain, problem};
 use milp_model::{kernel, policy};
 
 use super::margins::{CoverSwitchTable, SideGoal, evaluate_cover_side};
 use super::margins_cached::collect_candidate_rows;
-use super::{CoveringGroup, GroupSense, ProbeCost, prober};
+use super::{
+    CoveringGroup, GroupSense, ProbeCost, SortedBounds, prober, sorted_bounds_from_iter,
+    sorted_bounds_get,
+};
 use crate::{disjunctive, record, working};
 
 /// Evaluates generalized conditional cardinality covering refutations (`sum y_s <= K`, `K >= 1`)
@@ -68,8 +69,8 @@ pub(crate) fn run_cardinality_covering_refutations(
         if group.sense == GroupSense::ExactlyOne {
             prober.begin_group(&group.literals);
         }
-        let mut off_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
-        let mut on_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
+        let mut off_maps: Vec<SortedBounds> = vec![Vec::new(); k];
+        let mut on_maps: Vec<SortedBounds> = vec![Vec::new(); k];
         let mut non_group_on_counts: Vec<usize> = vec![0; k];
         let mut active_switches = Vec::with_capacity(k);
         let mut complete = true;
@@ -217,18 +218,20 @@ pub(crate) fn run_cardinality_covering_refutations(
                     disjunctive::BranchOutcome::Feasible { changes: c_off },
                     disjunctive::BranchOutcome::Feasible { changes: c_on },
                 ) => {
-                    let mut map_off = BTreeMap::new();
-                    for ch in c_off {
-                        map_off.insert(ch.col, (ch.lower, ch.upper));
-                    }
-                    let mut map_on = BTreeMap::new();
+                    let map_off = sorted_bounds_from_iter(
+                        c_off.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
+                    );
                     let mut non_group_on = 0_usize;
-                    for ch in c_on {
-                        if group.sense == GroupSense::ExactlyOne && !prober.is_group_col(ch.col) {
-                            non_group_on = non_group_on.saturating_add(1);
+                    if group.sense == GroupSense::ExactlyOne {
+                        for ch in &c_on {
+                            if !prober.is_group_col(ch.col) {
+                                non_group_on = non_group_on.saturating_add(1);
+                            }
                         }
-                        map_on.insert(ch.col, (ch.lower, ch.upper));
                     }
+                    let map_on = sorted_bounds_from_iter(
+                        c_on.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
+                    );
                     if let Some(dst) = off_maps.get_mut(s_idx) {
                         *dst = map_off;
                     }
@@ -350,7 +353,7 @@ fn harvest_exactly_one_bounds(
     ws: &mut working::Working,
     prober: &prober::SwitchProber,
     active_switches: &[(usize, u32, i64)],
-    on_maps: &[BTreeMap<u32, (i64, i64)>],
+    on_maps: &[SortedBounds],
     non_group_on_counts: &[usize],
     witness: Option<problem::constraint::Id>,
     clock: &mut clock::DetClock,
@@ -371,7 +374,7 @@ fn harvest_exactly_one_bounds(
 
     let mut progress = false;
     let mut ops = 0_usize;
-    for (&col, &(base_lo, base_hi)) in base_map {
+    for &(col, (base_lo, base_hi)) in base_map {
         if prober.is_group_col(col) {
             continue;
         }
@@ -389,7 +392,8 @@ fn harvest_exactly_one_bounds(
                 continue;
             }
             ops = ops.saturating_add(1);
-            let Some(&(lo, hi)) = on_maps.get(s_idx).and_then(|mp| mp.get(&col)) else {
+            let Some((lo, hi)) = on_maps.get(s_idx).and_then(|mp| sorted_bounds_get(mp, col))
+            else {
                 present_in_all = false;
                 break;
             };

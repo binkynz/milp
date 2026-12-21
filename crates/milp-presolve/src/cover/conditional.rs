@@ -9,7 +9,9 @@ use super::margins::{build_rank_of_pos, is_violated};
 use super::margins_cached::{
     CachedCoverRow, merge_override_and_touch, span_always_satisfies, span_is_violated,
 };
-use super::{CoveringGroup, extract, margins, margins_cached, prober};
+use super::{
+    CoveringGroup, SortedBounds, extract, margins, margins_cached, prober, sorted_bounds_from_iter,
+};
 use crate::{disjunctive, record, working};
 
 /// Probe branch state inspected against conditional cardinality covering groups.
@@ -38,12 +40,12 @@ pub(crate) fn check_conditional_covering_refutation(
     let probe_col = probe_ctx.probe_col;
     let probe_val = probe_ctx.probe_val;
     let changes = probe_ctx.changes;
-    let mut overrides: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
-    overrides.insert(probe_col, (probe_val, probe_val));
+    let mut raw_overrides: Vec<(u32, (i64, i64))> = Vec::with_capacity(changes.len() + 1);
+    raw_overrides.push((probe_col, (probe_val, probe_val)));
     let mut candidate_rows = Vec::new();
 
     for ch in changes {
-        overrides.insert(ch.col, (ch.lower, ch.upper));
+        raw_overrides.push((ch.col, (ch.lower, ch.upper)));
         if ch.col == probe_col {
             continue;
         }
@@ -66,6 +68,7 @@ pub(crate) fn check_conditional_covering_refutation(
     }
     candidate_rows.sort_unstable();
     candidate_rows.dedup();
+    let overrides = sorted_bounds_from_iter(raw_overrides);
 
     let mut prober: Option<prober::SwitchProber> = None;
 
@@ -111,7 +114,7 @@ pub(super) fn evaluate_covering_group_conditional(
     prober: &mut prober::SwitchProber,
     implications: &kernel::structure::ImplicationTable,
     group: &CoveringGroup,
-    overrides: &BTreeMap<u32, (i64, i64)>,
+    overrides: &[(u32, (i64, i64))],
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> GroupEvalOutcome {
@@ -121,8 +124,8 @@ pub(super) fn evaluate_covering_group_conditional(
         return GroupEvalOutcome::NoRefutation;
     }
 
-    let mut off_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
-    let mut on_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
+    let mut off_maps: Vec<SortedBounds> = vec![Vec::new(); k];
+    let mut on_maps: Vec<SortedBounds> = vec![Vec::new(); k];
     let mut active_switches = Vec::with_capacity(k);
 
     for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
@@ -162,14 +165,12 @@ pub(super) fn evaluate_covering_group_conditional(
                 disjunctive::BranchOutcome::Feasible { changes: c_off },
                 disjunctive::BranchOutcome::Feasible { changes: c_on },
             ) => {
-                let mut map_off = BTreeMap::new();
-                for ch in c_off {
-                    map_off.insert(ch.col, (ch.lower, ch.upper));
-                }
-                let mut map_on = BTreeMap::new();
-                for ch in c_on {
-                    map_on.insert(ch.col, (ch.lower, ch.upper));
-                }
+                let map_off = sorted_bounds_from_iter(
+                    c_off.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
+                );
+                let map_on = sorted_bounds_from_iter(
+                    c_on.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
+                );
                 if let Some(dst) = off_maps.get_mut(s_idx) {
                     *dst = map_off;
                 }
@@ -192,7 +193,8 @@ pub(super) fn evaluate_covering_group_conditional(
         u64::try_from(setup_ops.div_ceil(8).max(1)).unwrap_or(1),
     );
 
-    let mut local_overrides = overrides.clone();
+    let mut local_overrides: BTreeMap<u32, (i64, i64)> = overrides.iter().copied().collect();
+    let mut frozen_overrides: SortedBounds = overrides.to_vec();
     let mut surviving = active_switches;
     let mut surviving_pos: Vec<Option<usize>> = vec![None; k];
     for (pos, &(s_idx, _, _)) in surviving.iter().enumerate() {
@@ -233,7 +235,7 @@ pub(super) fn evaluate_covering_group_conditional(
                     u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
                 );
                 if let Some(built) =
-                    margins_cached::build_cached_cover_row(ws, row, &col_effects, &local_overrides)
+                    margins_cached::build_cached_cover_row(ws, row, &col_effects, &frozen_overrides)
                 {
                     entry.insert(built);
                 }
@@ -268,7 +270,7 @@ pub(super) fn evaluate_covering_group_conditional(
                             surviving_pos: &surviving_pos,
                             surviving_len: surviving.len(),
                             budget_k: budget_rem,
-                            overrides: &local_overrides,
+                            overrides: &frozen_overrides,
                         },
                         goal,
                     );
@@ -293,7 +295,7 @@ pub(super) fn evaluate_covering_group_conditional(
                         ws,
                         row,
                         &switch_table,
-                        Some(&local_overrides),
+                        Some(&frozen_overrides),
                         goal,
                     )
                 };
@@ -357,7 +359,7 @@ pub(super) fn evaluate_covering_group_conditional(
                     return GroupEvalOutcome::Refuted(group.source);
                 }
                 if let Some(mp) = on_maps.get(s_idx) {
-                    for (&m_col, &(m_lo, m_hi)) in mp {
+                    for &(m_col, (m_lo, m_hi)) in mp {
                         if !merge_override_and_touch(
                             ws,
                             &mut local_overrides,
@@ -381,7 +383,7 @@ pub(super) fn evaluate_covering_group_conditional(
                     return GroupEvalOutcome::Refuted(group.source);
                 }
                 if let Some(mp) = off_maps.get(s_idx) {
-                    for (&m_col, &(m_lo, m_hi)) in mp {
+                    for &(m_col, (m_lo, m_hi)) in mp {
                         if !merge_override_and_touch(
                             ws,
                             &mut local_overrides,
@@ -397,6 +399,8 @@ pub(super) fn evaluate_covering_group_conditional(
                 next_surviving.push((s_idx, col, trig));
             }
         }
+
+        frozen_overrides = local_overrides.iter().map(|(&c, &b)| (c, b)).collect();
 
         surviving_pos.fill(None);
         for (new_pos, &(s_idx, _, _)) in next_surviving.iter().enumerate() {
