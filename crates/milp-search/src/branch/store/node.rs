@@ -5,7 +5,7 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 use milp_model::lp_bridge::basis;
 
-use crate::branch::{self, trail};
+use crate::branch::trail;
 
 /// Deterministic epoch-local search-tree node identifier allocator.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,67 +193,6 @@ impl StoredNode {
         )
         .with_basis(Some(basis_state))
     }
-
-    /// Converts this stored node into the public [`branch::NodeRecord`] summary view.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub fn to_node_record(&self) -> branch::NodeRecord {
-        branch::NodeRecord {
-            id: self.id,
-            lineage: self.tree.lineage.clone(),
-            depth: self.tree.depth,
-            dual_bound: self
-                .bound
-                .lower
-                .clone()
-                .unwrap_or_else(number::Rational::zero),
-            estimate_bound: self.bound.estimate.clone(),
-            pending_bound_changes: self
-                .payload
-                .deltas
-                .iter()
-                .map(|d| branch::DomainBoundChange::new(d.column, d.side, d.value))
-                .collect(),
-        }
-    }
-
-    /// Wraps a [`branch::NodeRecord`] into a [`StoredNode`].
-    #[expect(dead_code, reason = "retained node record conversion helper")]
-    #[must_use]
-    pub fn from_node_record(rec: branch::NodeRecord, generation: u64) -> Self {
-        let deltas = rec
-            .pending_bound_changes
-            .into_iter()
-            .map(|c| trail::PendingBoundDelta::new(c.col, c.side, c.bound, trail::BoxOrigin::Exact))
-            .collect();
-
-        Self {
-            id: rec.id,
-            tree: NodeTreeMeta {
-                depth: rec.depth,
-                generation,
-                lineage: rec.lineage,
-                parent: None,
-                last_branch_col: None,
-            },
-            bound: NodeBoundMeta {
-                lower: Some(rec.dual_bound),
-                estimate: rec.estimate_bound,
-                parent_lp_obj: None,
-            },
-            payload: NodePayload {
-                deltas,
-                basis: None,
-                branch_lp_value: None,
-                completion_basis: None,
-            },
-            proj_bits: 0,
-            dfs_seq: 0,
-        }
-    }
 }
 
 /// Execution kind for a chunked paused worker task.
@@ -262,9 +201,6 @@ impl StoredNode {
 pub enum PausedTaskKind {
     /// Node LP relaxation interrupted by chunk work or pivot slice limits.
     NodeLp,
-    /// Strong-branching probe interrupted at budget ceiling.
-    #[expect(dead_code, reason = "reserved paused task variant")]
-    Probe,
 }
 
 /// Resumable checkpoint descriptor for an interrupted node relaxation step.

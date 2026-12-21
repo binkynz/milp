@@ -1,13 +1,10 @@
-//! Candidate ranking and reliability strong-branching selection implementing both standalone
-//! [`branch::BranchSelector`] and LP-assisted probing selection.
-
-use std::sync::atomic::AtomicBool;
+//! Candidate ranking and reliability strong-branching selection for LP-assisted probing.
 
 use milp_core::clock;
 use milp_core::problem::column;
 use milp_core::space::node as space_node;
 use milp_exact::number;
-use milp_model::kernel::{metrics, pseudocost as kpc, regime};
+use milp_model::kernel::{metrics, regime};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
@@ -18,11 +15,7 @@ mod lp_select;
 mod probe_eval;
 mod scoring;
 
-use self::probe_eval::{
-    CandidateSelectionEnv, build_branch_step, collect_eligible_candidates,
-    compute_effective_reliability_threshold, regime_adjusted_scoring,
-};
-use self::scoring::select_near_best_candidate;
+use self::probe_eval::compute_effective_reliability_threshold;
 
 pub(super) const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 =
     clock::DetClock::work_units_to_sub_ticks(4_096);
@@ -181,14 +174,6 @@ impl LpSelectContext {
         self
     }
 
-    /// Attaches a parent hot-start hold captured before strong-branching probes run.
-    #[expect(dead_code, reason = "retained select context builder")]
-    #[must_use]
-    pub const fn with_lp_hold(mut self, lp_hold: Option<session::LpHold>) -> Self {
-        self.lp_hold = lp_hold;
-        self
-    }
-
     /// Attaches active objective metadata so strong-branch probe estimates snap to the objective lattice.
     #[must_use]
     pub const fn with_objective(mut self, objective: state::ObjectiveState) -> Self {
@@ -239,16 +224,6 @@ impl ReliabilitySelector {
             active_workers: 1,
             total_integer_cols: None,
         }
-    }
-
-    /// Borrows the per-node strong-branching [`strong_cache::NodeProbeCache`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub const fn probe_cache(&self) -> &strong_cache::NodeProbeCache {
-        &self.probe_cache
     }
 
     /// Computes the continuous `S / L` reliability threshold in observations per direction.
@@ -383,97 +358,6 @@ impl ReliabilitySelector {
     pub fn take_pending(&mut self) -> pseudocost::PendingPseudocostUpdates {
         std::mem::take(&mut self.pending)
     }
-
-    /// Advances node counter by one step (updating strong-branching zero-gain cooldown).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    pub fn step_node(&mut self) {
-        self.table.step_node();
-    }
-
-    /// Selects the highest-scoring candidate using reliability strong-branching probes on `lp` and `trail`,
-    /// applying forced bound deductions directly onto `trail` and `lp`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    pub fn select_with_lp(
-        &mut self,
-        input: branch::BranchInput<'_>,
-        lp_ctx: LpSelectContext,
-        lp: &mut session::LpSession,
-        trail: &mut trail::BranchTrail,
-        cancel: Option<&AtomicBool>,
-        clock: &mut clock::DetClock,
-    ) -> Result<LpSelectOutcome, branch::BranchError> {
-        let mut rt = LpSelectRuntime {
-            lp,
-            trail,
-            learn_ctx: None,
-            dominance: None,
-            proof_bounds: StrongBranchProofBounds::default(),
-        };
-
-        self.select_with_lp_with_learning(input, lp_ctx, &mut rt, cancel, clock)
-    }
-}
-
-impl branch::BranchSelector for ReliabilitySelector {
-    fn select_branch(
-        &mut self,
-        input: branch::BranchInput<'_>,
-        clock: &mut clock::DetClock,
-    ) -> Result<branch::BranchDecision, branch::BranchError> {
-        if input.candidates.is_empty() {
-            return Err(branch::BranchError::EmptyCandidateSet);
-        }
-        clock.record(
-            clock::CounterFamily::Node,
-            u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
-        );
-
-        let eligible = collect_eligible_candidates(&input);
-        let eff_scoring = regime_adjusted_scoring(&input.policy.scoring, &self.search_regime);
-        let inc_presence = if self.search_regime.incumbent_state().is_present() {
-            IncumbentPresence::Present
-        } else {
-            IncumbentPresence::Absent
-        };
-        let Some(winner) = select_near_best_candidate(
-            &eligible,
-            &[],
-            CandidateSelectionEnv {
-                table: &self.table,
-                steering: &self.steering,
-                scoring: &eff_scoring,
-                inc_presence,
-                primal_urgency: self.search_regime.steering().primal_urgency,
-                pseudo_cap: None,
-                lock_table: None,
-            },
-        ) else {
-            return Err(branch::BranchError::EmptyCandidateSet);
-        };
-        let score_ppm = pseudocost::float_to_clamped_ppm(winner.raw_score);
-
-        let bounds = kpc::split_bounds_around_lp(
-            winner.cand.lp_value,
-            winner.cand.current_bounds.lower(),
-            winner.cand.current_bounds.upper(),
-        );
-        let step = build_branch_step(
-            winner.cand,
-            score_ppm,
-            winner.origin,
-            bounds,
-            (number::Rational::zero(), number::Rational::zero()),
-            Vec::new(),
-        );
-
-        Ok(branch::BranchDecision::Branch(Box::new(step)))
-    }
 }
 
 impl ReliabilitySelector {
@@ -578,9 +462,86 @@ mod tests {
         conditioned_cached_arm_gain, score_unprobed_conditioned, select_near_best_candidate,
         select_near_best_from_ranked,
     };
-    use crate::branch::{
-        self, BranchSelector as _, probe, pseudocost, select, state, strong_cache,
-    };
+    use crate::branch::{self, probe, pseudocost, select, state, strong_cache, test_helpers};
+
+    impl select::ReliabilitySelector {
+        fn select_branch(
+            &mut self,
+            input: branch::BranchInput<'_>,
+            clock: &mut clock::DetClock,
+        ) -> Result<Box<branch::BranchStep>, branch::BranchError> {
+            if input.candidates.is_empty() {
+                return Err(branch::BranchError::EmptyCandidateSet);
+            }
+            clock.record(
+                clock::CounterFamily::Node,
+                u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
+            );
+
+            let eligible = super::probe_eval::collect_eligible_candidates(&input);
+            let eff_scoring = super::probe_eval::regime_adjusted_scoring(
+                &input.policy.scoring,
+                &self.search_regime,
+            );
+            let inc_presence = if self.search_regime.incumbent_state().is_present() {
+                super::IncumbentPresence::Present
+            } else {
+                super::IncumbentPresence::Absent
+            };
+            let Some(winner) = select_near_best_candidate(
+                &eligible,
+                &[],
+                CandidateSelectionEnv {
+                    table: &self.table,
+                    steering: &self.steering,
+                    scoring: &eff_scoring,
+                    inc_presence,
+                    primal_urgency: self.search_regime.steering().primal_urgency,
+                    pseudo_cap: None,
+                    lock_table: None,
+                },
+            ) else {
+                return Err(branch::BranchError::EmptyCandidateSet);
+            };
+            let score_ppm = pseudocost::float_to_clamped_ppm(winner.raw_score);
+
+            let bounds = milp_model::kernel::pseudocost::split_bounds_around_lp(
+                winner.cand.lp_value,
+                winner.cand.current_bounds.lower(),
+                winner.cand.current_bounds.upper(),
+            );
+            let step = super::probe_eval::build_branch_step(
+                winner.cand,
+                score_ppm,
+                winner.origin,
+                bounds,
+                (number::Rational::zero(), number::Rational::zero()),
+                Vec::new(),
+            );
+
+            Ok(Box::new(step))
+        }
+
+        fn select_with_lp(
+            &mut self,
+            input: branch::BranchInput<'_>,
+            lp_ctx: select::LpSelectContext,
+            lp: &mut milp_model::lp_bridge::session::LpSession,
+            trail: &mut crate::branch::trail::BranchTrail,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+            clock: &mut clock::DetClock,
+        ) -> Result<select::LpSelectOutcome, branch::BranchError> {
+            let mut rt = super::LpSelectRuntime {
+                lp,
+                trail,
+                learn_ctx: None,
+                dominance: None,
+                proof_bounds: super::StrongBranchProofBounds::default(),
+            };
+
+            self.select_with_lp_with_learning(input, lp_ctx, &mut rt, cancel, clock)
+        }
+    }
 
     fn probe_arm_estimate(
         arm: &probe::ProbeArmOutcome,
@@ -588,7 +549,8 @@ mod tests {
         obj_offset: i128,
     ) -> number::Rational {
         strong_cache::CachedArmOutcome::from_probe_arm(arm)
-            .model_bound_estimate(objective, obj_offset)
+            .model_bound_opt(objective, obj_offset)
+            .unwrap_or_else(number::Rational::zero)
     }
 
     fn compute_sb_budget(
@@ -695,7 +657,7 @@ mod tests {
             },
         ];
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let decision = sel
+        let step = sel
             .select_branch(
                 branch::BranchInput {
                     node_id: space_node::NodeId::new(0, 0),
@@ -707,10 +669,6 @@ mod tests {
                 &mut clk,
             )
             .unwrap();
-
-        let branch::BranchDecision::Branch(step) = decision else {
-            panic!("expected branch step");
-        };
         // Priority 0 beats priority 2, and column 0 beats column 1 on equal scores.
         assert_eq!(step.selected_col, column::Id::new(0));
     }
@@ -718,8 +676,6 @@ mod tests {
     #[test]
     fn select_with_lp_probes_and_applies_forced_fixing_when_one_arm_fathoms() {
         use milp_model::lp_bridge::session;
-
-        use crate::branch::trail;
 
         let mut mb = milp_core::problem::builder::Builder::new();
         let x0 = mb.add_binary().unwrap();
@@ -766,7 +722,7 @@ mod tests {
             other => panic!("unexpected LP outcome {other:?}"),
         };
 
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = test_helpers::trail_from_problem(&prob).unwrap();
         let mut sel = select::ReliabilitySelector::new(5);
         let pol = policy::BranchPolicy::default();
         let metrics = milp_model::kernel::metrics::Metrics::new();
@@ -857,7 +813,7 @@ mod tests {
             },
         ];
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let decision = selector
+        let step = selector
             .select_branch(
                 branch::BranchInput {
                     node_id: space_node::NodeId::new(0, 0),
@@ -869,17 +825,12 @@ mod tests {
                 &mut clk,
             )
             .unwrap();
-        let branch::BranchDecision::Branch(step) = decision else {
-            panic!("expected branch step");
-        };
         assert_eq!(step.selected_col, c1);
     }
 
     #[test]
     fn lookahead_cap_limits_strong_branching_probes() {
         use milp_model::lp_bridge::session;
-
-        use crate::branch::trail;
 
         let mut mb = milp_core::problem::builder::Builder::new();
         let x0 = mb.add_binary().unwrap();
@@ -920,8 +871,8 @@ mod tests {
             .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk2)
             .unwrap();
 
-        let mut tr1 = trail::BranchTrail::from_problem(&prob).unwrap();
-        let mut tr2 = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr1 = test_helpers::trail_from_problem(&prob).unwrap();
+        let mut tr2 = test_helpers::trail_from_problem(&prob).unwrap();
         let mut sel1 = select::ReliabilitySelector::new(1);
         let mut sel2 = select::ReliabilitySelector::new(1);
         let metrics = milp_model::kernel::metrics::Metrics::new();
@@ -1224,8 +1175,6 @@ mod tests {
     fn zero_gain_probes_trigger_sb_cooldown_and_batch_multiple_forced_fixings() {
         use milp_model::lp_bridge::session;
 
-        use crate::branch::trail;
-
         let mut mb = milp_core::problem::builder::Builder::new();
         let x0 = mb.add_binary().unwrap();
         let x1 = mb.add_binary().unwrap();
@@ -1260,7 +1209,7 @@ mod tests {
             other => panic!("unexpected LP outcome {other:?}"),
         };
 
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = test_helpers::trail_from_problem(&prob).unwrap();
         let mut sel = select::ReliabilitySelector::new(3);
         let pol = policy::BranchPolicy::default();
         let metrics = milp_model::kernel::metrics::Metrics::new();
@@ -1486,7 +1435,7 @@ mod tests {
         assert_eq!(streak8.work_cap, select::MIN_SB_WORK_CAP_SUB_TICKS);
 
         // Reset trail and LP back to initial optimal state before cooldown/backoff checks.
-        let mut tr_cd = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr_cd = test_helpers::trail_from_problem(&prob).unwrap();
         let mut lp_cd = session::LpSession::from_problem(&prob, lp_pol).unwrap();
         let _ = lp_cd
             .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
@@ -1597,7 +1546,7 @@ mod tests {
         {
             if sel_cd.table().in_cooldown() {
                 for _ in 0..128 {
-                    sel_cd.step_node();
+                    sel_cd.table_mut().step_node();
                 }
                 assert!(!sel_cd.table().in_cooldown());
             }
@@ -1620,11 +1569,11 @@ mod tests {
         }
         assert!(sel_cd.table().in_cooldown());
         for _ in 0..64 {
-            sel_cd.step_node();
+            sel_cd.table_mut().step_node();
         }
         assert!(sel_cd.table().in_cooldown());
         for _ in 0..64 {
-            sel_cd.step_node();
+            sel_cd.table_mut().step_node();
         }
         assert!(!sel_cd.table().in_cooldown());
     }
@@ -1632,8 +1581,6 @@ mod tests {
     #[test]
     fn forced_fixing_stops_probing_immediately_without_stale_probes() {
         use milp_model::lp_bridge::session;
-
-        use crate::branch::trail;
 
         let mut mb = milp_core::problem::builder::Builder::new();
         let x0 = mb.add_binary().unwrap();
@@ -1680,7 +1627,7 @@ mod tests {
             panic!("expected Optimal");
         };
 
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = test_helpers::trail_from_problem(&prob).unwrap();
         let mut sel = select::ReliabilitySelector::new(11);
         let pol = policy::BranchPolicy::default();
         let metrics = milp_model::kernel::metrics::Metrics::new();
@@ -2061,8 +2008,6 @@ mod tests {
         use milp_core::problem::{builder, constraint, objective};
         use milp_model::lp_bridge::session;
 
-        use crate::branch::trail;
-
         let mut mb = builder::Builder::new();
         let x0 = mb.add_binary().unwrap();
         let x1 = mb.add_binary().unwrap();
@@ -2101,7 +2046,7 @@ mod tests {
             panic!("expected Optimal");
         };
 
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = test_helpers::trail_from_problem(&prob).unwrap();
         let mut sel = select::ReliabilitySelector::new(9);
         let pol = policy::BranchPolicy::default();
         let metrics = milp_model::kernel::metrics::Metrics::new();
@@ -2168,9 +2113,8 @@ mod tests {
             .unwrap();
         assert!(matches!(out_cached, select::LpSelectOutcome::Branch(_)));
         assert_eq!(lp.counters().pivots, pivots_before);
-        assert_eq!(sel.probe_cache().stats().hits_refined, 1);
         assert!(sel.take_pending().sb_rounds.is_empty());
-        assert!(sel.probe_cache().is_empty());
+        assert!(sel.probe_cache.entries.is_empty());
 
         // When TightenedResolve mutates trail_len (`0 -> 1`), pass 1 MUST miss cleanly so stale
         // Optimal probes from before the fixing are re-probed rather than served blindly.
@@ -2199,7 +2143,12 @@ mod tests {
             out_tight,
             select::LpSelectOutcome::TightenedResolve(_)
         ));
-        assert_eq!(sel2.probe_cache().len(), 2);
+        assert_eq!(sel2.probe_cache.entries.len(), 2);
+        let _ = sel2.take_pending();
+        let x2_obs_before = sel2
+            .table()
+            .entry(x2)
+            .map_or(0, |e| e.down_obs.saturating_add(e.up_obs));
         let out_after_fix = sel2
             .select_with_lp(
                 branch::BranchInput {
@@ -2217,9 +2166,13 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(out_after_fix, select::LpSelectOutcome::Branch(_)));
-        assert_eq!(sel2.probe_cache().stats().hits_refined, 0);
-        assert!(sel2.probe_cache().stats().misses >= 1);
-        assert!(sel2.probe_cache().is_empty());
+        assert!(!sel2.take_pending().sb_rounds.is_empty());
+        let x2_obs_after = sel2
+            .table()
+            .entry(x2)
+            .map_or(0, |e| e.down_obs.saturating_add(e.up_obs));
+        assert!(x2_obs_after > x2_obs_before);
+        assert!(sel2.probe_cache.entries.is_empty());
 
         // CleanFrontier restart resetting epoch back to 1 clears prior epoch's stale cache.
         sel2.probe_cache.insert(
@@ -2245,7 +2198,7 @@ mod tests {
                 last_access_seq: 0,
             },
         );
-        let mut tr_fresh = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr_fresh = test_helpers::trail_from_problem(&prob).unwrap();
         let _ = sel2
             .select_with_lp(
                 branch::BranchInput {
@@ -2262,7 +2215,7 @@ mod tests {
                 &mut clk,
             )
             .unwrap();
-        assert!(sel2.probe_cache().is_empty());
+        assert!(sel2.probe_cache.entries.is_empty());
     }
 
     #[test]
@@ -2329,7 +2282,7 @@ mod tests {
         .unwrap();
         assert_eq!(lock_win.cand.col, column::Id::new(1));
 
-        // Large-scale gains via `BranchSelector::select_branch` must NOT compress against cap=100 (Finding 3).
+        // Large-scale gains via `ReliabilitySelector::select_branch` must NOT compress against cap=100.
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let mut big_sel = select::ReliabilitySelector::new(6);
         big_sel.record_observation_f64(column::Id::new(0), branch::BranchDirection::Down, 10_000.0);
@@ -2344,7 +2297,7 @@ mod tests {
             make_test_cand(column::Id::new(0), 0.5, 1_000_000, 1_000_000),
             make_test_cand(column::Id::new(1), 0.5, 0, 0),
         ];
-        let branch::BranchDecision::Branch(big_step) = big_sel
+        let big_step = big_sel
             .select_branch(
                 branch::BranchInput {
                     node_id: space_node::NodeId::new(0, 0),
@@ -2355,13 +2308,10 @@ mod tests {
                 },
                 &mut clk,
             )
-            .unwrap()
-        else {
-            panic!("expected Branch");
-        };
+            .unwrap();
         assert_eq!(big_step.selected_col, column::Id::new(1));
 
-        // Pre-incumbent `Fathomed` arm must strictly beat high finite `Optimal` gain (> 2*cap) (Finding 3).
+        // Pre-incumbent `Fathomed` arm must strictly beat high finite `Optimal` gain (> 2*cap).
         let cap = sel.pseudo_cutoff_cap(1.0, None);
         assert_eq!(sel.pseudo_cutoff_cap(10.0, Some(20)), None);
         let mk_probe = |col, down, up| probe::StrongProbeOutcome {
@@ -2488,7 +2438,7 @@ mod tests {
         small_sel.record_observation_f64(c_hi.col, branch::BranchDirection::Up, 4.5e-5);
         small_sel.record_observation_f64(c_lo.col, branch::BranchDirection::Down, 1e-6);
         small_sel.record_observation_f64(c_lo.col, branch::BranchDirection::Up, 1e-6);
-        let branch::BranchDecision::Branch(small_step) = small_sel
+        let small_step = small_sel
             .select_branch(
                 branch::BranchInput {
                     node_id: space_node::NodeId::new(0, 0),
@@ -2499,10 +2449,7 @@ mod tests {
                 },
                 &mut clk,
             )
-            .unwrap()
-        else {
-            panic!("expected Branch");
-        };
+            .unwrap();
         assert_eq!(small_step.selected_col, column::Id::new(0));
 
         // HybridBranchMode::Pseudocost stays pure: ignores fractionality and inference nudges.
@@ -2515,7 +2462,7 @@ mod tests {
         pure_sel.record_observation_f64(pure_hi.col, branch::BranchDirection::Up, 1.0);
         pure_sel.record_observation_f64(pure_lo.col, branch::BranchDirection::Down, 1.0);
         pure_sel.record_observation_f64(pure_lo.col, branch::BranchDirection::Up, 1.0);
-        let branch::BranchDecision::Branch(pure_step) = pure_sel
+        let pure_step = pure_sel
             .select_branch(
                 branch::BranchInput {
                     node_id: space_node::NodeId::new(0, 0),
@@ -2526,10 +2473,7 @@ mod tests {
                 },
                 &mut clk,
             )
-            .unwrap()
-        else {
-            panic!("expected Branch");
-        };
+            .unwrap();
         assert_eq!(pure_step.selected_col, column::Id::new(0));
     }
 
@@ -2537,8 +2481,6 @@ mod tests {
     fn select_with_lp_preserves_l_vs_2l_prefix_determinism() {
         use milp_core::problem::{builder, constraint, objective};
         use milp_model::lp_bridge::session;
-
-        use crate::branch::trail;
 
         let mut mb = builder::Builder::new();
         let x0 = mb.add_binary().unwrap();
@@ -2575,7 +2517,7 @@ mod tests {
             else {
                 panic!("expected Optimal");
             };
-            let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+            let mut tr = test_helpers::trail_from_problem(&prob).unwrap();
             let mut sel = select::ReliabilitySelector::new(42);
             let cands = vec![
                 make_test_cand(x0, 0.5, 100, 200),
@@ -2723,7 +2665,7 @@ mod tests {
             milp_model::kernel::regime::RegimeConfig::default(),
         );
         sel.sync_regime(r_tight);
-        let branch::BranchDecision::Branch(step_tight) = sel
+        let step_tight = sel
             .select_branch(
                 branch::BranchInput {
                     node_id: space_node::NodeId::new(0, 1),
@@ -2734,10 +2676,7 @@ mod tests {
                 },
                 &mut clk,
             )
-            .unwrap()
-        else {
-            panic!("expected Branch");
-        };
+            .unwrap();
         assert_eq!(step_tight.selected_col, c_conf.col);
 
         // Wide gap with equal conflict vs inference policy weights -> higher primal_weight -> favors inference-heavy candidate 1.
@@ -2753,7 +2692,7 @@ mod tests {
             milp_model::kernel::regime::RegimeConfig::default(),
         );
         sel.sync_regime(r_wide);
-        let branch::BranchDecision::Branch(step_wide) = sel
+        let step_wide = sel
             .select_branch(
                 branch::BranchInput {
                     node_id: space_node::NodeId::new(0, 2),
@@ -2764,10 +2703,7 @@ mod tests {
                 },
                 &mut clk,
             )
-            .unwrap()
-        else {
-            panic!("expected Branch");
-        };
+            .unwrap();
         assert_eq!(step_wide.selected_col, c_infer.col);
     }
 
@@ -2775,8 +2711,6 @@ mod tests {
     fn exact_sb_dominance_tie_pruning_and_disjunctive_lifting_across_ladder() {
         use milp_core::problem::objective;
         use milp_model::lp_bridge::session;
-
-        use crate::branch::trail;
 
         // Helper proving fractional/lattice dominance and TiePruning without LP noise.
         let mut mb_grid = milp_core::problem::builder::Builder::new();
@@ -2889,7 +2823,7 @@ mod tests {
         else {
             panic!("expected Optimal");
         };
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = test_helpers::trail_from_problem(&prob).unwrap();
         let mut sel_sb = select::ReliabilitySelector::new(7);
         let pol = policy::BranchPolicy::default();
         let metrics = milp_model::kernel::metrics::Metrics::new();
@@ -2952,7 +2886,7 @@ mod tests {
             .unwrap();
         let p_single = mb_single.build().unwrap();
         let mut lp_single = session::LpSession::from_problem(&p_single, lp_pol).unwrap();
-        let mut tr_single = trail::BranchTrail::from_problem(&p_single).unwrap();
+        let mut tr_single = test_helpers::trail_from_problem(&p_single).unwrap();
         let mut sel_single = select::ReliabilitySelector::new(7);
         let inc_single = number::Rational::new(7, 2).unwrap();
         let mut rt_single = select::LpSelectRuntime {
@@ -3043,7 +2977,7 @@ mod tests {
             else {
                 panic!("expected Optimal");
             };
-            let mut tr_l = trail::BranchTrail::from_problem(&p_l).unwrap();
+            let mut tr_l = test_helpers::trail_from_problem(&p_l).unwrap();
             let mut sel_l = select::ReliabilitySelector::new(7);
             let mut pol_l = policy::BranchPolicy::default();
             pol_l.probe.lookahead_cap = policy::PositiveCount::const_new(1);
@@ -3129,7 +3063,7 @@ mod tests {
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let extracted_struct = structure::Structure::extract_from_model(&km, &mut clk);
 
-            let mut trail = crate::branch::trail::BranchTrail::from_problem(&prob).unwrap();
+            let mut trail = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
             let _ = trail
                 .tighten(
                     *cols.first().unwrap(),

@@ -68,6 +68,9 @@ PUB_USE_SUPER_RE = re.compile(r"\bpub\s+use\s+super::")
 TRYBUILD_COMPILE_FAIL_RE = re.compile(r'\.compile_fail\(\s*"([^"]+)"\s*\)')
 SKILL_TABLE_RE = re.compile(r"\.agents/skills/([A-Za-z0-9_-]+)/SKILL\.md")
 TEST_ATTR_RE = re.compile(r"#\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\]")
+ATTR_START_RE = re.compile(r"#\s*!?\s*\[")
+DEAD_CODE_LINT_HEAD_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:allow|expect)\s*\(")
+DEAD_CODE_KW_RE = re.compile(r"\bdead_code\b")
 IMPL_KW_RE = re.compile(r"\bimpl\b")
 FOR_KW_RE = re.compile(r"\bfor\b")
 USE_STMT_RE = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?use\s+[^;]*;")
@@ -967,6 +970,68 @@ def check_live_trait_dispatch() -> list[str]:
     return errors
 
 
+def find_dead_code_suppressions(prod_clean: str) -> list[tuple[int, str]]:
+    """Return `(line_no, snippet)` for `allow`/`expect` `dead_code` attributes in `prod_clean`."""
+    hits: list[tuple[int, str]] = []
+    pos = 0
+    while True:
+        attr_match = ATTR_START_RE.search(prod_clean, pos)
+        if attr_match is None:
+            break
+        open_bracket = attr_match.end() - 1
+        close_bracket = find_matching_delim(prod_clean, open_bracket, "[", "]")
+        if close_bracket == -1:
+            break
+        attr_body = prod_clean[open_bracket + 1 : close_bracket]
+        body_pos = 0
+        while True:
+            head = DEAD_CODE_LINT_HEAD_RE.search(attr_body, body_pos)
+            if head is None:
+                break
+            open_paren = head.end() - 1
+            close_paren = find_matching_delim(attr_body, open_paren, "(", ")")
+            if close_paren == -1:
+                break
+            args = attr_body[open_paren + 1 : close_paren]
+            if DEAD_CODE_KW_RE.search(args):
+                abs_start = open_bracket + 1 + head.start()
+                abs_end = open_bracket + 1 + close_paren + 1
+                line_no = prod_clean.count("\n", 0, abs_start) + 1
+                snippet = WS_RE.sub(" ", prod_clean[abs_start:abs_end]).strip()
+                hits.append((line_no, snippet))
+            body_pos = close_paren + 1
+        pos = close_bracket + 1
+    return hits
+
+
+def check_no_prod_dead_code() -> list[str]:
+    """Forbid `allow(dead_code)` and `expect(dead_code)` suppressions in production `crates/*/src/`."""
+    errors: list[str] = []
+    crates_root = WORKSPACE_ROOT / "crates"
+    if not crates_root.is_dir():
+        return errors
+
+    for crate_dir in sorted(crates_root.iterdir()):
+        src_dir = crate_dir / "src"
+        if not crate_dir.is_dir() or not src_dir.is_dir():
+            continue
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            if is_test_filename(rs_file):
+                continue
+            clean = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+            prod_clean, _ = mask_cfg_test_mods(clean)
+            for line_no, snippet in find_dead_code_suppressions(prod_clean):
+                rel = rs_file.relative_to(WORKSPACE_ROOT)
+                errors.append(
+                    f"{rel}:{line_no}: forbidden production `dead_code` suppression `{snippet}`\n"
+                    f"  fix: delete the dead item, update tests to call the live API, or move "
+                    f"test-only helpers into `#[cfg(test)] mod tests`, `tests.rs`, `*_tests.rs`, "
+                    f"or a `tests/` subdirectory."
+                )
+
+    return errors
+
+
 def check_boundary_sync() -> list[str]:
     """Verify `scripts/ci.sh`, `.github/workflows/ci.yml`, and `flake.nix` share 13-crate boundary checks."""
     targets = [
@@ -1166,6 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(check_skills_sync())
     errors.extend(check_boundary_sync())
     errors.extend(check_live_trait_dispatch())
+    errors.extend(check_no_prod_dead_code())
 
     if errors:
         for err in errors:

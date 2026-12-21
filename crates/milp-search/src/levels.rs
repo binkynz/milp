@@ -51,34 +51,6 @@ pub(super) enum InitialBlocks {
     },
 }
 
-/// Orchestrates all declared lexicographic objective levels on `problem` applying independent
-/// per-level [`policy::MipPolicy`] overrides keyed by [`problem::objective::LevelId`] without
-/// cross-level squashing.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub(crate) fn solve_all_levels_with_overrides(
-    problem: &problem::Problem,
-    mip_policy: &policy::MipPolicy,
-    level_overrides: &[(problem::objective::LevelId, policy::MipPolicy)],
-    execution: &exec::Execution,
-    warm_starts: &[Vec<number::Rational>],
-    cancel: Option<&clock::CancelToken>,
-    observer: &mut dyn search::SearchObserver,
-) -> Result<search::SolveOutcome, search::SearchError> {
-    solve_all_levels_with_ablation(
-        problem,
-        mip_policy,
-        level_overrides,
-        &ablation::AblationOverrides::default(),
-        execution,
-        warm_starts,
-        cancel,
-        observer,
-    )
-}
-
 /// Orchestrates all declared lexicographic objective levels honoring per-component
 /// [`ablation::AblationOverrides`].
 #[expect(clippy::too_many_arguments, reason = "internal orchestrator boundary")]
@@ -453,6 +425,27 @@ mod tests {
 
     use crate as search;
 
+    fn solve_all_levels_with_overrides(
+        problem: &milp_core::problem::Problem,
+        mip_policy: &policy::MipPolicy,
+        level_overrides: &[(milp_core::problem::objective::LevelId, policy::MipPolicy)],
+        execution: &exec::Execution,
+        warm_starts: &[Vec<number::Rational>],
+        cancel: Option<&milp_core::clock::CancelToken>,
+        observer: &mut dyn search::SearchObserver,
+    ) -> Result<search::SolveOutcome, search::SearchError> {
+        super::solve_all_levels_with_ablation(
+            problem,
+            mip_policy,
+            level_overrides,
+            &milp_model::ablation::AblationOverrides::default(),
+            execution,
+            warm_starts,
+            cancel,
+            observer,
+        )
+    }
+
     fn solve_all_levels(
         problem: &milp_core::problem::Problem,
         mip_policy: &policy::MipPolicy,
@@ -461,7 +454,7 @@ mod tests {
         cancel: Option<&milp_core::clock::CancelToken>,
         observer: &mut dyn search::SearchObserver,
     ) -> Result<search::SolveOutcome, search::SearchError> {
-        super::solve_all_levels_with_overrides(
+        solve_all_levels_with_overrides(
             problem,
             mip_policy,
             &[],
@@ -1380,7 +1373,7 @@ mod tests {
         let overrides = vec![(l0, pol_l0), (l1, pol_l1), (l2, pol_l2)];
         let execution = exec::Execution::Inline;
         let mut obs = NoopObserver;
-        let out = super::solve_all_levels_with_overrides(
+        let out = solve_all_levels_with_overrides(
             &prob,
             &base,
             &overrides,
@@ -1473,7 +1466,7 @@ mod tests {
         let overrides = vec![(l0, pol_l0), (l1, pol_l1)];
         let execution = exec::Execution::Inline;
         let mut obs = NoopObserver;
-        let out = super::solve_all_levels_with_overrides(
+        let out = solve_all_levels_with_overrides(
             &prob,
             &base,
             &overrides,

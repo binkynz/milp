@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
+use milp_core::clock;
 use milp_core::problem::column;
-use milp_core::{clock, row_origin};
 use milp_cuts::control as scheduler;
-use milp_model::kernel::{cut, metrics, propagation};
+use milp_model::kernel::{metrics, propagation};
 use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
 use milp_sym::propagate as sym_prop;
@@ -96,10 +96,6 @@ pub struct PendingWorkerOutput {
     pub learned_clauses: Vec<learn::LearnedClauseRecord>,
     /// Newly deduced global reduced-cost fixings awaiting barrier merge.
     pub global_fixings: Vec<reduced_costs::GlobalFixing>,
-    /// Newly minted globally valid cutting planes awaiting cut-pool admission.
-    pub emitted_cuts: Vec<cut::Cut>,
-    /// Pool row references activated locally during this epoch.
-    pub applied_cut_refs: Vec<row_origin::RowRef>,
     /// Cursor of `pseudocosts.conflict_bumps` already folded into worker-local conflict scores.
     pub conflict_bumps_synced: usize,
 }
@@ -116,9 +112,6 @@ pub struct WorkerEpochDelta {
     pub learned_clauses: Vec<learn::LearnedClauseRecord>,
     /// Global domain fixings deduced during this epoch.
     pub global_fixings: Vec<reduced_costs::GlobalFixing>,
-    /// Globally valid cuts minted during this epoch.
-    #[expect(dead_code, reason = "retained epoch-delta cut field")]
-    pub emitted_cuts: Vec<cut::Cut>,
 }
 
 /// Complete worker execution state organized cleanly into four cohesive lifecycle groups.
@@ -137,27 +130,6 @@ pub struct WorkerState {
 }
 
 impl WorkerState {
-    /// Initializes a [`WorkerState`] for `ctx` and `mip` bound to `worker_id`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    pub fn from_context(
-        ctx: &state::LevelContext,
-        mip: policy::MipPolicy,
-        worker_id: clock::WorkerId,
-        seed: u64,
-        epoch: u32,
-    ) -> Result<Self, branch::BranchError> {
-        let lowered = Arc::new(
-            direct::lower_kernel_model(&ctx.problems.kernel_model).map_err(|err| {
-                branch::BranchError::Session(session::SessionError::Direct { error: err })
-            })?,
-        );
-
-        Self::from_context_with_lowered(ctx, lowered, mip, worker_id, seed, epoch)
-    }
-
     /// Initializes a [`WorkerState`] reusing a shared pre-lowered [`direct::LoweredModel`].
     pub fn from_context_with_lowered(
         ctx: &state::LevelContext,
@@ -274,7 +246,6 @@ impl WorkerState {
         let ps_sel = self.policies.branch_selector.take_pending();
         let mut ps_out = std::mem::take(&mut self.pending.pseudocosts);
         ps_out.merge_from(ps_sel);
-        self.pending.applied_cut_refs.clear();
         self.pending.conflict_bumps_synced = 0;
 
         WorkerEpochDelta {
@@ -282,7 +253,6 @@ impl WorkerState {
             pseudocosts: ps_out,
             learned_clauses: std::mem::take(&mut self.pending.learned_clauses),
             global_fixings: std::mem::take(&mut self.pending.global_fixings),
-            emitted_cuts: std::mem::take(&mut self.pending.emitted_cuts),
         }
     }
 }

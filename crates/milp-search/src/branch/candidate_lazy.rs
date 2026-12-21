@@ -37,9 +37,6 @@ pub enum LazyCutApplyOutcome {
         applied_refs: Vec<row_origin::RowRef>,
         /// Cuts newly emitted cleanly for epoch synchronization.
         newly_minted_cuts: Vec<cut::Cut>,
-        /// Number of inequality rows generated prior to filtering.
-        #[expect(dead_code, reason = "diagnostic field retained on outcome")]
-        generated_count: u64,
     },
     /// At least one crushed lazy row proved the subproblem infeasible or was rejected.
     ProvedInfeasible,
@@ -168,36 +165,6 @@ impl LazyEvaluator {
             spent_units: meter.spent(),
             reported_entries: meter.reported(),
         }
-    }
-
-    /// Requests exact owned-column completion across registered families, charging the reported
-    /// [`lazy::Meter`] work to `clock` as [`clock::CounterFamily::Polish`] units.
-    #[expect(dead_code, reason = "retained lazy-family completion helper")]
-    #[must_use]
-    pub fn complete_owned_columns(
-        prob: &problem::Problem,
-        partial_original: &space::Point,
-        clock: &mut clock::DetClock,
-    ) -> Option<space::Point> {
-        if prob.families().is_empty() {
-            return Some(partial_original.clone());
-        }
-        let mut meter = lazy::Meter::new();
-        let mut current = partial_original.clone();
-        for family in prob.families().listed() {
-            if family.owned().is_empty() {
-                continue;
-            }
-            if let Some(next) = family.complete(&current, &mut meter) {
-                current = next;
-            } else {
-                charge_meter(clock, clock::CounterFamily::Polish, &meter);
-                return None;
-            }
-        }
-        charge_meter(clock, clock::CounterFamily::Polish, &meter);
-
-        Some(current)
     }
 
     /// Projects an original-space [`constraint::LinearConstraint`] onto presolved coordinates
@@ -368,7 +335,6 @@ pub fn apply_lazy_rows_to_lp(
     Ok(LazyCutApplyOutcome::Applied {
         applied_refs,
         newly_minted_cuts,
-        generated_count,
     })
 }
 
@@ -605,8 +571,14 @@ mod tests {
         let ctx = state::LevelContext::new(bundle, 0, None);
         let mip = policy::MipPolicy::default();
 
-        let mut w =
-            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 7, 0).unwrap();
+        let mut w = crate::branch::test_helpers::worker_from_context(
+            &ctx,
+            mip,
+            clock::WorkerId::MAIN,
+            7,
+            0,
+        )
+        .unwrap();
         let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
         let mut cpool = pool::CutPool::with_capacity(64);
         let root_id = space_node::NodeId::new(0, 0);

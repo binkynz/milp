@@ -164,22 +164,6 @@ impl CachedArmOutcome {
             None => raw_sb.clone() + number::Rational::from(obj_offset),
         })
     }
-
-    /// Converts any stored rational safe bound into model objective space using `objective`
-    /// and `obj_offset`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub fn model_bound_estimate(
-        &self,
-        objective: Option<&state::ObjectiveState>,
-        obj_offset: i128,
-    ) -> number::Rational {
-        self.model_bound_opt(objective, obj_offset)
-            .unwrap_or_else(number::Rational::zero)
-    }
 }
 
 /// Cached two-arm strong-branching probe entry for one `(NodeKey, column::Id)`.
@@ -305,30 +289,15 @@ pub struct CachedProbeHit {
     pub probe_stamp: LpChangeStamp,
 }
 
-/// Deterministic hit/miss/eviction counters exposed by [`NodeProbeCache`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NodeProbeCacheStats {
-    /// Exact-stamp cache hits.
-    pub hits_exact: u64,
-    /// Node-local refined cache hits when cuts, trail bounds, and cutoff are unchanged.
-    pub hits_refined: u64,
-    /// Cache misses (absent, split mismatch, cutoff/cut/trail change, or stale drift).
-    pub misses: u64,
-    /// Single-entry LRU evictions performed at capacity.
-    pub evictions: u64,
-}
-
 /// Bounded per-node strong-branching probe cache using deterministic `BTreeMap` indexing and
 /// single-entry least-recently-used eviction.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeProbeCache {
     max_entries: usize,
-    entries: BTreeMap<(NodeKey, column::Id), CachedProbeEntry>,
+    pub(super) entries: BTreeMap<(NodeKey, column::Id), CachedProbeEntry>,
     lru_order: BTreeSet<(u64, NodeKey, column::Id)>,
     access_seq: u64,
-    stats: NodeProbeCacheStats,
 }
 
 impl Default for NodeProbeCache {
@@ -346,38 +315,7 @@ impl NodeProbeCache {
             entries: BTreeMap::new(),
             lru_order: BTreeSet::new(),
             access_seq: 0,
-            stats: NodeProbeCacheStats::default(),
         }
-    }
-
-    /// Number of cached `(NodeKey, column::Id)` probe records.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` when zero entries are cached.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Cumulative deterministic cache telemetry.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub const fn stats(&self) -> NodeProbeCacheStats {
-        self.stats
     }
 
     /// Inserts or updates a probe record for `(node_key, col)`, evicting only the single oldest
@@ -398,12 +336,8 @@ impl NodeProbeCache {
     /// refined hits across cut rounds or local fixings without stale cutoff/bound drift.
     pub fn lookup(&mut self, req: CacheLookupRequest) -> Option<CachedProbeHit> {
         let key = (req.node_key, req.col);
-        let Some(entry) = self.entries.get(&key).cloned() else {
-            self.stats.misses = self.stats.misses.saturating_add(1);
-            return None;
-        };
+        let entry = self.entries.get(&key).cloned()?;
         if entry.floor_val != req.floor_val || entry.ceil_val != req.ceil_val {
-            self.stats.misses = self.stats.misses.saturating_add(1);
             return None;
         }
 
@@ -414,19 +348,10 @@ impl NodeProbeCache {
             let u_gain = refined_arm_gain(&entry.up, entry.up_gain, req.parent_obj);
             (CacheLookupKind::NodeLocalRefined, d_gain, u_gain)
         } else {
-            self.stats.misses = self.stats.misses.saturating_add(1);
             return None;
         };
 
         self.touch_lru(key, entry.last_access_seq);
-        match kind {
-            CacheLookupKind::ExactStamp => {
-                self.stats.hits_exact = self.stats.hits_exact.saturating_add(1);
-            }
-            CacheLookupKind::NodeLocalRefined => {
-                self.stats.hits_refined = self.stats.hits_refined.saturating_add(1);
-            }
-        }
 
         Some(CachedProbeHit {
             kind,
@@ -460,31 +385,6 @@ impl NodeProbeCache {
         let up_est = entry.up.model_bound_opt(objective, obj_offset);
 
         Some((down_est, up_est))
-    }
-
-    /// Reads conservative cached child dual bounds for `(node_key, col)` matching `(floor_val, ceil_val)`
-    /// without mutating LRU state or requiring an exact LP-stamp match.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub fn peek_child_bounds(
-        &self,
-        node_key: NodeKey,
-        col: column::Id,
-        floor_val: i64,
-        ceil_val: i64,
-        objective: Option<&state::ObjectiveState>,
-        obj_offset: i128,
-    ) -> Option<(number::Rational, number::Rational)> {
-        let (down_opt, up_opt) =
-            self.peek_child_bounds_opt(node_key, col, floor_val, ceil_val, objective, obj_offset)?;
-
-        Some((
-            down_opt.unwrap_or_else(number::Rational::zero),
-            up_opt.unwrap_or_else(number::Rational::zero),
-        ))
     }
 
     /// Evicts all entries belonging to `node_key`.
@@ -540,9 +440,7 @@ impl NodeProbeCache {
             let Some((_, nk, col)) = self.lru_order.pop_first() else {
                 break;
             };
-            if self.entries.remove(&(nk, col)).is_some() {
-                self.stats.evictions = self.stats.evictions.saturating_add(1);
-            }
+            let _ = self.entries.remove(&(nk, col));
         }
     }
 }
@@ -737,10 +635,10 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            cache.peek_child_bounds(node, c0, 0, 1, None, 0),
+            cache.peek_child_bounds_opt(node, c0, 0, 1, None, 0),
             Some((
-                number::Rational::from(12_i64),
-                number::Rational::from(15_i64)
+                Some(number::Rational::from(12_i64)),
+                Some(number::Rational::from(15_i64))
             ))
         );
     }
@@ -776,11 +674,10 @@ mod tests {
                 column::Id::new(u32::try_from(cap).unwrap_or(0)),
                 make_entry(1.0, 2.0, 3.0, stamp),
             );
-            assert_eq!(cache.len(), cap);
-            assert_eq!(cache.stats().evictions, 1);
+            assert_eq!(cache.entries.len(), cap);
             assert!(
                 cache
-                    .peek_child_bounds(node, column::Id::new(1), 0, 1, None, 0)
+                    .peek_child_bounds_opt(node, column::Id::new(1), 0, 1, None, 0)
                     .is_none()
             );
         }
@@ -794,14 +691,14 @@ mod tests {
         gen_cache.insert(n1, column::Id::new(0), make_entry(1.0, 2.0, 3.0, stamp));
         gen_cache.insert(n2, column::Id::new(0), make_entry(1.0, 2.0, 3.0, stamp));
         gen_cache.evict_generations_before(2);
-        assert_eq!(gen_cache.len(), 1);
+        assert_eq!(gen_cache.entries.len(), 1);
         assert!(
             gen_cache
-                .peek_child_bounds(n2, column::Id::new(0), 0, 1, None, 0)
+                .peek_child_bounds_opt(n2, column::Id::new(0), 0, 1, None, 0)
                 .is_some()
         );
         gen_cache.evict_node(n2);
-        assert!(gen_cache.is_empty());
+        assert!(gen_cache.entries.is_empty());
     }
 
     #[test]

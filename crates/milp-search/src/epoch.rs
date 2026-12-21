@@ -252,14 +252,14 @@ pub(crate) struct EpochPlan {
     pub(crate) assignments: Vec<WorkerEpochAssignment>,
 }
 
-/// Incumbent, dual bound, and pool count read by [`plan_epoch`].
+/// Incumbent, dual bound, and pool count read by [`plan_epoch_with_tracker`].
 pub(crate) struct EpochPlanBounds<'a> {
     pub(crate) best_incumbent: Option<&'a search::IncumbentRecord>,
     pub(crate) best_dual_bound: Option<&'a number::Rational>,
     pub(crate) incumbent_pool_len: usize,
 }
 
-/// Regime estimate, metrics, scheduler, and snapshot freshness read by [`plan_epoch`].
+/// Regime estimate, metrics, scheduler, and snapshot freshness read by [`plan_epoch_with_tracker`].
 pub(crate) struct EpochPlanTelemetry<'a> {
     pub(crate) search_regime: regime::SearchRegime,
     pub(crate) search_metrics: &'a metrics::Metrics,
@@ -267,7 +267,7 @@ pub(crate) struct EpochPlanTelemetry<'a> {
     pub(crate) has_fresh_tree_frac_snapshot: bool,
 }
 
-/// Bundled deterministic coordinator state consumed by [`plan_epoch`].
+/// Bundled deterministic coordinator state consumed by [`plan_epoch_with_tracker`].
 pub(crate) struct EpochPlanInput<'a> {
     pub(crate) epoch_index: u64,
     pub(crate) num_workers: usize,
@@ -327,17 +327,6 @@ fn is_tree_node_eligible(
     .with_regime(Some(input.telemetry.search_regime));
 
     milp_cuts::control::CutLoopController::is_node_eligible(&elig_in, tracker).is_eligible()
-}
-
-/// Plans one epoch purely from deterministic coordinator state using an empty
-/// [`milp_cuts::control::tree_policy::TreeFamilyTracker`] when no persistent worker tracker is available.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
-    let tracker = milp_cuts::control::tree_policy::TreeFamilyTracker::new();
-    plan_epoch_with_tracker(input, &tracker)
 }
 
 /// Plans one epoch purely from deterministic coordinator state using the persistent
@@ -750,7 +739,7 @@ mod tests {
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let mut paused = Vec::new();
         let sched = refreshed_scheduler(m, base_sched, None, None, 0, 1, mip_policy);
-        let plan = super::plan_epoch(super::EpochPlanInput {
+        let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1030,7 +1019,7 @@ mod tests {
 
         // With 0 NodeLp work, no tree heuristic is due even on epoch > 0.
         let s0 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
-        let plan_zero = super::plan_epoch(super::EpochPlanInput {
+        let plan_zero = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1073,7 +1062,7 @@ mod tests {
         );
         let lb = number::Rational::from(100_i128);
         let s1 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 1, &mip_policy);
-        let plan_lns = super::plan_epoch(super::EpochPlanInput {
+        let plan_lns = plan_epoch(super::EpochPlanInput {
             epoch_index: 2,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1121,7 +1110,7 @@ mod tests {
         }
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
         let s2 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 1, &mip_policy);
-        let plan_cooled = super::plan_epoch(super::EpochPlanInput {
+        let plan_cooled = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1168,7 +1157,7 @@ mod tests {
         let s1 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
         let expected_rem_lns = s1.lns_pool_credit_sub_ticks();
 
-        let plan = super::plan_epoch(super::EpochPlanInput {
+        let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1199,7 +1188,7 @@ mod tests {
         );
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 11), 0));
         let s2 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
-        let plan_capped = super::plan_epoch(super::EpochPlanInput {
+        let plan_capped = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1269,7 +1258,7 @@ mod tests {
         let lb = number::Rational::from(100_i128);
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 20), 0));
         let s1 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 1, &mip_policy);
-        let plan = super::plan_epoch(super::EpochPlanInput {
+        let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1330,7 +1319,7 @@ mod tests {
 
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let s0 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
-        let plan_before = super::plan_epoch(super::EpochPlanInput {
+        let plan_before = plan_epoch(super::EpochPlanInput {
             epoch_index: 2,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1358,7 +1347,7 @@ mod tests {
         m.record_phase(metrics::Phase::NodeLp, wu(500_000));
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         let s1 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
-        let plan_fire = super::plan_epoch(super::EpochPlanInput {
+        let plan_fire = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1385,7 +1374,7 @@ mod tests {
         sched.mark_deferred_root_fired();
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
         let s2 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
-        let plan_after = super::plan_epoch(super::EpochPlanInput {
+        let plan_after = plan_epoch(super::EpochPlanInput {
             epoch_index: 4,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1432,7 +1421,7 @@ mod tests {
         );
         let lb = number::Rational::from(100_i128);
         let sched = refreshed_scheduler(&m, &base_sched, Some(&inc), Some(&lb), 1, 1, &mip_policy);
-        let plan = super::plan_epoch(super::EpochPlanInput {
+        let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
             frontier: &mut frontier,
@@ -1494,7 +1483,7 @@ mod tests {
         );
         // Without a fresh tree relaxation snapshot, tree Rens is skipped to avoid duplicating Stage 4.
         let s_stale = refreshed_scheduler(&m, &sched, None, None, 0, 2, &mip_policy);
-        let plan_stale = super::plan_epoch(super::EpochPlanInput {
+        let plan_stale = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 2,
             frontier: &mut frontier,
@@ -1534,7 +1523,7 @@ mod tests {
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 20), 0));
         let s_allowed = refreshed_scheduler(&m, &sched, None, None, 0, 2, &mip_policy);
-        let plan_allowed = super::plan_epoch(super::EpochPlanInput {
+        let plan_allowed = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 2,
             frontier: &mut frontier,
@@ -1570,7 +1559,7 @@ mod tests {
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 30), 0));
         let s_cooled = refreshed_scheduler(&m, &sched, None, None, 0, 2, &mip_policy);
-        let plan_cooled = super::plan_epoch(super::EpochPlanInput {
+        let plan_cooled = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 2,
             frontier: &mut frontier,
@@ -1618,7 +1607,7 @@ mod tests {
         // Multi-worker planning must give Worker 0 a Standard rule on NodeBatch AND
         // trailing Worker 3 an LNS HeuristicRule without Worker 0 stealing LNS.
         let sched = refreshed_scheduler(&m, &base_sched, None, None, 0, 4, &mip_policy);
-        let plan = super::plan_epoch(super::EpochPlanInput {
+        let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 4,
             frontier: &mut frontier,
@@ -1657,7 +1646,7 @@ mod tests {
         let mut deep_node = store::StoredNode::root(space_node::NodeId::new(0, 10), 0);
         deep_node.tree.depth = 3;
         single_frontier.push(deep_node);
-        let plan_one = super::plan_epoch(super::EpochPlanInput {
+        let plan_one = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 4,
             frontier: &mut single_frontier,
@@ -1711,7 +1700,7 @@ mod tests {
         m.record_phase(metrics::Phase::NodeLp, wu(64_000));
 
         let sched = refreshed_scheduler(&m, &base_sched, None, None, 0, 4, &mip_policy);
-        let plan = super::plan_epoch(super::EpochPlanInput {
+        let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 4,
             frontier: &mut frontier,
@@ -1895,7 +1884,7 @@ mod tests {
 
         // Initial Nominal-gap attempt must select Rins with at least one useful call.
         let s0 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 2, &mip_policy);
-        let plan_initial = super::plan_epoch(super::EpochPlanInput {
+        let plan_initial = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 2,
             frontier: &mut frontier,
@@ -1940,7 +1929,7 @@ mod tests {
 
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         let s1 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 2, &mip_policy);
-        let plan_after_miss = super::plan_epoch(super::EpochPlanInput {
+        let plan_after_miss = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 2,
             frontier: &mut frontier,
@@ -1982,7 +1971,7 @@ mod tests {
         m.record_phase(metrics::Phase::NodeLp, wu(236_000));
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
         let s2 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 2, &mip_policy);
-        let plan_high_lp = super::plan_epoch(super::EpochPlanInput {
+        let plan_high_lp = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 2,
             frontier: &mut frontier,
@@ -2050,7 +2039,7 @@ mod tests {
         let mut p2 = Vec::new();
 
         let s1 = refreshed_scheduler(&m, &base_sched, None, None, 0, 1, &mip_policy);
-        let plan1 = super::plan_epoch(super::EpochPlanInput {
+        let plan1 = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
             frontier: &mut f1,
@@ -2079,7 +2068,7 @@ mod tests {
         high_limit_policy.execution.work_limit =
             Some(policy::DetBudget::from_sub_ticks(wu(10_000_000)));
         let s2 = refreshed_scheduler(&m, &base_sched, None, None, 0, 1, &high_limit_policy);
-        let plan2 = super::plan_epoch(super::EpochPlanInput {
+        let plan2 = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
             frontier: &mut f2,
@@ -2099,6 +2088,11 @@ mod tests {
             rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(plan1.assignments, plan2.assignments);
+    }
+
+    fn plan_epoch(input: super::EpochPlanInput<'_>) -> super::EpochPlan {
+        let tracker = milp_cuts::control::tree_policy::TreeFamilyTracker::new();
+        super::plan_epoch_with_tracker(input, &tracker)
     }
 
     #[test]
@@ -2136,7 +2130,7 @@ mod tests {
             node.bound.lower = Some(lb.clone());
             frontier.push(node);
             let mut paused = Vec::new();
-            let plan = super::plan_epoch(super::EpochPlanInput {
+            let plan = plan_epoch(super::EpochPlanInput {
                 epoch_index: 2,
                 num_workers: 1,
                 frontier: &mut frontier,
@@ -2217,7 +2211,7 @@ mod tests {
             let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
             frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
             let mut paused = Vec::new();
-            let plan = super::plan_epoch(super::EpochPlanInput {
+            let plan = plan_epoch(super::EpochPlanInput {
                 epoch_index: 2,
                 num_workers: 2,
                 frontier: &mut frontier,

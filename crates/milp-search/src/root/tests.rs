@@ -126,10 +126,11 @@ fn minimal_root_init_skips_heavy_stage4_and_small_gap_tapers_stage4() {
     init_policy.search.budgets.root_stage_cap = Some(policy::DetBudget::from_ticks(1));
 
     let mut obs = NoopObserver;
-    let out = super::super::levels::solve_all_levels_with_overrides(
+    let out = super::super::levels::solve_all_levels_with_ablation(
         &prob,
         &init_policy,
         &[],
+        &milp_model::ablation::AblationOverrides::default(),
         &exec::Execution::Inline,
         &[],
         None,
@@ -464,10 +465,11 @@ fn stage4_pass0_runs_when_positive_gap_is_below_one_percent() {
         number::Rational::from(1_i64),
     ]];
     let mut obs = NoopObserver;
-    let out = super::super::levels::solve_all_levels_with_overrides(
+    let out = super::super::levels::solve_all_levels_with_ablation(
         &prob,
         &mip_policy,
         &[],
+        &milp_model::ablation::AblationOverrides::default(),
         &exec::Execution::Inline,
         &warm,
         None,

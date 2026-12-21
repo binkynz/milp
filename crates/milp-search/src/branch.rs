@@ -34,6 +34,8 @@ mod validity_guard;
 pub mod worker;
 
 #[cfg(test)]
+pub(super) mod test_helpers;
+#[cfg(test)]
 mod tree_cuts_tests;
 
 use thiserror::Error;
@@ -152,12 +154,6 @@ pub enum PruneReason {
     Infeasible,
     /// Exact dual bound exceeded active incumbent cutoff.
     ObjectiveCutoff,
-    /// Relaxation point proved integral and incumbent feasibility checks finished.
-    #[expect(dead_code, reason = "reserved branching contract variant")]
-    IntegralIncumbent,
-    /// Global bound fixings closed the active node domain.
-    #[expect(dead_code, reason = "reserved branching contract variant")]
-    GlobalFixing,
 }
 
 /// Complete domain delta and estimated dual bound attached to one spawned child node.
@@ -176,7 +172,7 @@ pub struct ChildBranchSpec {
     pub child_node_id: Option<space_node::NodeId>,
 }
 
-/// Fractional branching variable candidate passed into [`BranchSelector::select_branch`].
+/// Fractional branching variable candidate passed into branch selection.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct BranchCandidate {
@@ -210,33 +206,6 @@ pub struct BranchStep {
     pub up: ChildBranchSpec,
 }
 
-/// Outcome returned by [`BranchSelector::select_branch`].
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub enum BranchDecision {
-    /// Split node into two disjoint child branches.
-    Branch(Box<BranchStep>),
-    /// Fathom current node immediately due to infeasibility or dominance.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "reserved branching contract variant")
-    )]
-    PruneNode {
-        /// Exact pruning diagnosis.
-        reason: PruneReason,
-    },
-    /// Current relaxation candidate contains no remaining fractional integer variables.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "reserved branching contract variant")
-    )]
-    IntegralRelaxation,
-}
-
 /// Per-variable branching pseudocost arithmetic means, accumulators, and observation counts.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -258,29 +227,6 @@ pub struct PseudocostEntry {
 }
 
 impl PseudocostEntry {
-    /// Builds a [`PseudocostEntry`] directly from directional means and observation counts.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub const fn from_means(
-        down_mean_ppm: u64,
-        up_mean_ppm: u64,
-        down_obs: u32,
-        up_obs: u32,
-    ) -> Self {
-        Self {
-            down_ema_ppm: down_mean_ppm,
-            up_ema_ppm: up_mean_ppm,
-            down_sum_ppm: (down_mean_ppm as u128).saturating_mul(down_obs as u128),
-            up_sum_ppm: (up_mean_ppm as u128).saturating_mul(up_obs as u128),
-            down_obs,
-            up_obs,
-            total_probe_work_sub_ticks: 0,
-        }
-    }
-
     /// Returns `true` when both branching directions satisfy `min_observations`.
     #[must_use]
     pub const fn is_reliable(self, min_observations: u32) -> bool {
@@ -308,31 +254,6 @@ impl PseudocostEntry {
             .total_probe_work_sub_ticks
             .saturating_add(probe_work_sub_ticks);
     }
-
-    /// Deterministically merges a peer worker's observation stats within the forgetting cap.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    pub fn merge_peer(&mut self, peer: Self) {
-        pseudocost::merge_capped_ppm_side(
-            &mut self.down_ema_ppm,
-            &mut self.down_sum_ppm,
-            &mut self.down_obs,
-            peer.down_sum_ppm,
-            peer.down_obs,
-        );
-        pseudocost::merge_capped_ppm_side(
-            &mut self.up_ema_ppm,
-            &mut self.up_sum_ppm,
-            &mut self.up_obs,
-            peer.up_sum_ppm,
-            peer.up_obs,
-        );
-        self.total_probe_work_sub_ticks = self
-            .total_probe_work_sub_ticks
-            .saturating_add(peer.total_probe_work_sub_ticks);
-    }
 }
 
 /// Deterministic ordered pseudocost table supporting smooth zero-gain SB backoff,
@@ -340,7 +261,6 @@ impl PseudocostEntry {
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PseudocostTable {
-    seed: u64,
     entries: Vec<Option<PseudocostEntry>>,
     global_down_sum_ppm: u128,
     global_up_sum_ppm: u128,
@@ -367,11 +287,10 @@ fn ensure_pseudocost_slot(
 }
 
 impl PseudocostTable {
-    /// Creates an empty pseudocost table anchored to deterministic seed `seed`.
+    /// Creates an empty pseudocost table (seed retained on signature for deterministic callers).
     #[must_use]
-    pub fn new(seed: u64) -> Self {
+    pub fn new(_seed: u64) -> Self {
         Self {
-            seed,
             entries: Vec::new(),
             global_down_sum_ppm: 0,
             global_up_sum_ppm: 0,
@@ -380,13 +299,6 @@ impl PseudocostTable {
             consecutive_sb_zero_gain: 0,
             sb_cooldown_remaining_nodes: 0,
         }
-    }
-
-    /// Returns the deterministic perturbation/tie-break seed.
-    #[expect(dead_code, reason = "retained branching contract accessor")]
-    #[must_use]
-    pub const fn seed(&self) -> u64 {
-        self.seed
     }
 
     /// Carries the table onto a re-presolved column space: entries follow `remap`, those it drops
@@ -415,7 +327,6 @@ impl PseudocostTable {
             }
         }
         Self {
-            seed: self.seed,
             entries,
             global_down_sum_ppm: self.global_down_sum_ppm,
             global_up_sum_ppm: self.global_up_sum_ppm,
@@ -450,16 +361,6 @@ impl PseudocostTable {
             u64::try_from(self.global_up_sum_ppm / u128::from(self.global_up_obs))
                 .unwrap_or(u64::MAX)
         })
-    }
-
-    /// Global directional `(down_mean_ppm, up_mean_ppm)` priors across all observed columns.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub fn global_directional_means_ppm(&self) -> (Option<u64>, Option<u64>) {
-        (self.global_down_mean_ppm(), self.global_up_mean_ppm())
     }
 
     /// Records a directional unit bound gain sample for `col` with asymptotic forgetting.
@@ -548,50 +449,6 @@ impl PseudocostTable {
     pub fn step_node(&mut self) {
         self.sb_cooldown_remaining_nodes = self.sb_cooldown_remaining_nodes.saturating_sub(1);
     }
-
-    /// Merges a peer worker's pseudocost table cleanly without hash nondeterminism.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    pub fn merge_peer(&mut self, peer: &Self) {
-        if peer.entries.len() > self.entries.len() {
-            self.entries.resize(peer.entries.len(), None);
-        }
-        for (dst_opt, src_opt) in self.entries.iter_mut().zip(peer.entries.iter()) {
-            let Some(&peer_entry) = src_opt.as_ref() else {
-                continue;
-            };
-            let entry = dst_opt.get_or_insert_with(PseudocostEntry::default);
-            let old_d_sum = entry.down_sum_ppm;
-            let old_d_obs = entry.down_obs;
-            let old_u_sum = entry.up_sum_ppm;
-            let old_u_obs = entry.up_obs;
-            entry.merge_peer(peer_entry);
-            self.global_down_sum_ppm = self
-                .global_down_sum_ppm
-                .saturating_sub(old_d_sum)
-                .saturating_add(entry.down_sum_ppm);
-            self.global_down_obs = self
-                .global_down_obs
-                .saturating_sub(u64::from(old_d_obs))
-                .saturating_add(u64::from(entry.down_obs));
-            self.global_up_sum_ppm = self
-                .global_up_sum_ppm
-                .saturating_sub(old_u_sum)
-                .saturating_add(entry.up_sum_ppm);
-            self.global_up_obs = self
-                .global_up_obs
-                .saturating_sub(u64::from(old_u_obs))
-                .saturating_add(u64::from(entry.up_obs));
-        }
-        self.consecutive_sb_zero_gain = self
-            .consecutive_sb_zero_gain
-            .max(peer.consecutive_sb_zero_gain);
-        self.sb_cooldown_remaining_nodes = self
-            .sb_cooldown_remaining_nodes
-            .max(peer.sb_cooldown_remaining_nodes);
-    }
 }
 
 impl milp_model::kernel::pseudocost::PseudocostView for PseudocostTable {
@@ -610,29 +467,7 @@ impl milp_model::kernel::pseudocost::PseudocostView for PseudocostTable {
     }
 }
 
-/// Queued branch-and-bound node record holding exact domain deltas and dual bounds.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub struct NodeRecord {
-    /// Deterministic tree node identifier.
-    pub id: space_node::NodeId,
-    /// Ancestry lineage anchoring subtree-local validity.
-    pub lineage: space_node::Lineage,
-    /// Depth below root (`0` at root).
-    pub depth: u32,
-    /// Exact proved dual lower bound inherited from parent relaxation.
-    pub dual_bound: number::Rational,
-    /// Heuristic plunge objective estimate (used strictly for selection ordering).
-    pub estimate_bound: number::Rational,
-    /// Ordered domain tightenings accrued from parent to this node.
-    pub pending_bound_changes: Vec<DomainBoundChange>,
-}
-
-/// Read-only branching selection context passed into [`BranchSelector::select_branch`].
+/// Read-only branching selection context passed into branch selectors.
 #[non_exhaustive]
 #[derive(Clone, Copy)]
 pub struct BranchInput<'a> {
@@ -648,41 +483,6 @@ pub struct BranchInput<'a> {
     pub metrics: &'a milp_model::kernel::metrics::Metrics,
 }
 
-/// Interface for deterministic variable branching selection.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub trait BranchSelector: Send {
-    /// Selects a branching step or fathoming decision deterministically while billing [`clock::DetClock`].
-    fn select_branch(
-        &mut self,
-        input: BranchInput<'_>,
-        clock: &mut clock::DetClock,
-    ) -> Result<BranchDecision, BranchError>;
-}
-
-/// Interface for deterministic node selection queues tracking dual lower bound guarantees.
-#[expect(dead_code, reason = "retained internal node-queue contract trait")]
-pub trait NodeQueue: Send {
-    /// Enqueues an open node record.
-    fn push(&mut self, node: NodeRecord);
-
-    /// Pops the next node to explore according to [`policy::NodeSelectionPolicy`].
-    fn pop(&mut self) -> Option<NodeRecord>;
-
-    /// Best (minimum) exact dual lower bound remaining across all queued open nodes.
-    fn best_dual_bound(&self) -> Option<number::Rational>;
-
-    /// Number of open nodes waiting in queue.
-    fn len(&self) -> usize;
-
-    /// Returns `true` when queue contains zero open nodes.
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -695,23 +495,47 @@ mod tests {
     use milp_model::kernel::{conflict, structure, trail as kernel_trail};
     use milp_model::policy;
 
-    use crate::branch::{self, learn, reduced_costs, state, store, worker};
+    use crate::branch::{
+        self, learn, pseudocost, reduced_costs, state, store, test_helpers, worker,
+    };
 
     #[test]
     fn pseudocost_ema_backoff_and_deterministic_merge_behave_smoothly() {
         let scoring = policy::BranchScoringPolicy::default();
         let backoff = policy::SbBackoffPolicy::default();
         let mut t1 = branch::PseudocostTable::new(42);
-        let mut t2 = branch::PseudocostTable::new(42);
         let col = column::Id::new(3);
         let col2 = column::Id::new(4);
 
-        t1.record_observation(col, branch::BranchDirection::Down, 500_000, 120, scoring);
-        t1.record_observation(col, branch::BranchDirection::Up, 1_500_000, 120, scoring);
-        t2.record_observation(col, branch::BranchDirection::Down, 900_000, 80, scoring);
-        t2.record_observation(col2, branch::BranchDirection::Down, 100_000, 40, scoring);
+        let mut d1 = pseudocost::PendingPseudocostUpdates::new();
+        d1.observations.push(pseudocost::PseudocostObservation {
+            col,
+            dir: branch::BranchDirection::Down,
+            unit_gain_ppm: 500_000,
+            probe_work_sub_ticks: 120,
+        });
+        d1.observations.push(pseudocost::PseudocostObservation {
+            col,
+            dir: branch::BranchDirection::Up,
+            unit_gain_ppm: 1_500_000,
+            probe_work_sub_ticks: 120,
+        });
+        let mut d2 = pseudocost::PendingPseudocostUpdates::new();
+        d2.observations.push(pseudocost::PseudocostObservation {
+            col,
+            dir: branch::BranchDirection::Down,
+            unit_gain_ppm: 900_000,
+            probe_work_sub_ticks: 80,
+        });
+        d2.observations.push(pseudocost::PseudocostObservation {
+            col: col2,
+            dir: branch::BranchDirection::Down,
+            unit_gain_ppm: 100_000,
+            probe_work_sub_ticks: 40,
+        });
 
-        t1.merge_peer(&t2);
+        d1.merge_from(d2);
+        d1.flush_into(&mut t1, scoring, backoff);
         let entry = t1.entry(col).unwrap();
         assert_eq!(entry.down_obs, 2);
         assert_eq!(entry.up_obs, 1);
@@ -766,7 +590,7 @@ mod tests {
 
         let run_once = || {
             let mut w =
-                worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 99, 0).unwrap();
+                test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 99, 0).unwrap();
             let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
             let mut cpool = pool::CutPool::with_capacity(128);
             let root_id = space_node::NodeId::new(0, 0);
@@ -864,19 +688,25 @@ mod tests {
         assert_eq!(ticks_a, ticks_b);
         assert_eq!(d_a.learned_clauses, d_b.learned_clauses);
         assert!(!d_a.learned_clauses.is_empty());
-        assert!(
-            matches!(
-                (&r_a.kind, &r_b.kind),
-                (
-                    worker::NodeStepKind::Branched { step: sa, children: ca },
-                    worker::NodeStepKind::Branched { step: sb, children: cb },
-                ) if ca.len() == 2
-                    && sa == sb
-                    && ca.iter().map(store::StoredNode::to_node_record).collect::<Vec<_>>()
-                        == cb.iter().map(store::StoredNode::to_node_record).collect::<Vec<_>>()
-            ),
-            "expected identical branch decisions and child records across replays"
-        );
+        let (
+            worker::NodeStepKind::Branched { children: ca },
+            worker::NodeStepKind::Branched { children: cb },
+        ) = (&r_a.kind, &r_b.kind)
+        else {
+            panic!(
+                "expected branched outcomes across replays, got {:?} vs {:?}",
+                r_a.kind, r_b.kind
+            );
+        };
+        assert_eq!(ca.len(), 2);
+        assert_eq!(cb.len(), 2);
+        for (a, b) in ca.iter().zip(cb.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.tree, b.tree);
+            assert_eq!(a.bound, b.bound);
+            assert_eq!(a.payload.deltas, b.payload.deltas);
+            assert_eq!(a.payload.branch_lp_value, b.payload.branch_lp_value);
+        }
 
         let mut peer_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
         let mut replay_clk =

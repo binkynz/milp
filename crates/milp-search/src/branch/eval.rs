@@ -3,16 +3,16 @@
 
 use std::sync::atomic::AtomicBool;
 
-use milp_core::problem::{self, column, objective};
+use milp_core::problem::{self, objective};
 use milp_core::space::validity;
 use milp_core::{clock, domain, row_origin};
 use milp_cuts::{control as scheduler, control::tree_policy, exact, pool};
 use milp_exact::number;
 use milp_model::kernel::{cert_policy, cut, metrics};
-use milp_model::lp_bridge::{basis, completion, session};
+use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
-use crate::branch::{self, candidate, candidate_lazy, state, store, trail, tree_cuts};
+use crate::branch::{self, candidate_lazy, state, store, trail, tree_cuts};
 
 mod candidates;
 mod integral;
@@ -64,79 +64,6 @@ pub fn node_validity(ctx: &state::LevelContext, node: &store::StoredNode) -> val
 }
 
 /// Returns total LP primal integrality gap scaled in parts-per-million (`0` when integral).
-#[expect(dead_code, reason = "retained branching evaluation helper")]
-#[must_use]
-pub fn compute_fractionality_ppm(prob: &problem::Problem, primals: &[f64]) -> u64 {
-    let mut sum_frac = 0.0_f64;
-    for (col_id, col_def) in prob.columns().iter() {
-        if col_def.integrality() != column::Integrality::Integer {
-            continue;
-        }
-        let Some(&val) = primals.get(col_id.slot()) else {
-            continue;
-        };
-        if !val.is_finite() {
-            continue;
-        }
-        let frac = (val - val.round()).abs();
-        if frac > branch::INTEGRALITY_EPS {
-            sum_frac += frac;
-        }
-    }
-    let scaled = (sum_frac * 1_000_000.0).min((u64::MAX / 4) as f64);
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "scaled >= 0.0 is explicitly clamped below u64::MAX / 4"
-    )]
-    {
-        scaled.round() as u64
-    }
-}
-
-/// Builds a [`scheduler::WorkerRoundSummary`] recording cuts, nonzeros, and work after a cut round.
-#[expect(dead_code, reason = "retained branching evaluation helper")]
-#[must_use]
-pub const fn build_worker_round_summary(
-    cuts_applied: usize,
-    nnz_applied: usize,
-    work_spent: u64,
-    rounds_completed: u32,
-) -> scheduler::WorkerRoundSummary {
-    scheduler::WorkerRoundSummary::new(cuts_applied, nnz_applied, work_spent, rounds_completed)
-}
-
-/// Evaluates whether a candidate rejection closes an integral relaxation leaf permanently.
-#[expect(dead_code, reason = "retained branching evaluation helper")]
-#[must_use]
-pub fn is_exact_integral_rejection(
-    certified: policy::CertifiedMode,
-    rejection: Option<&candidate::RejectionReason>,
-) -> bool {
-    let exact_rejected = matches!(
-        rejection,
-        Some(
-            candidate::RejectionReason::Completion(completion::CompletionStatus::Infeasible)
-                | candidate::RejectionReason::ProblemViolation(_)
-                | candidate::RejectionReason::Cutoff
-                | candidate::RejectionReason::HeldLevelViolated { .. }
-                | candidate::RejectionReason::LazyViolated { .. }
-        )
-    );
-    exact_rejected
-        && (!cert_policy::CertificationPolicy::from_mode(certified).emit_vipr_certificate
-            || matches!(
-                rejection,
-                Some(
-                    candidate::RejectionReason::Completion(
-                        completion::CompletionStatus::Infeasible
-                    ) | candidate::RejectionReason::Cutoff
-                        | candidate::RejectionReason::ProblemViolation(_)
-                )
-            ))
-}
-
-/// Mutable worker outputs accumulated across optional in-tree relaxation cut separation.
 #[non_exhaustive]
 pub struct RelaxSolveTargets<'a> {
     /// Optional synchronized cut pool.
@@ -149,7 +76,7 @@ pub struct RelaxSolveTargets<'a> {
     pub applied_cut_refs: &'a mut Vec<row_origin::RowRef>,
 }
 
-/// Immutable request parameters for [`solve_relaxation_with_optional_cuts`].
+/// Immutable request parameters for [`solve_relaxation_with_tree_cuts_and_basis`].
 #[non_exhaustive]
 #[derive(Clone, Copy)]
 pub struct RelaxSolveRequest<'a> {
@@ -167,54 +94,6 @@ pub struct RelaxSolveRequest<'a> {
     pub lp_cutoff: Option<i64>,
     /// Cooperative cancellation flag.
     pub cancel: Option<&'a AtomicBool>,
-}
-
-/// Solves the current LP relaxation and conditionally triggers one in-tree cut/lazy separation round.
-#[expect(dead_code, reason = "retained branching evaluation helper")]
-pub fn solve_relaxation_with_optional_cuts(
-    req: RelaxSolveRequest<'_>,
-    trail: &trail::BranchTrail,
-    lp: &mut session::LpSession,
-    targets: RelaxSolveTargets<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<session::LpOutcome, branch::BranchError> {
-    let mut tree_cuts = tree_cuts::TreeCutController::default();
-    let mut cut_scheduler = scheduler::CutSchedulerState::new(req.mip.cuts.strategy);
-
-    solve_relaxation_with_tree_cuts(
-        req,
-        trail,
-        lp,
-        targets,
-        &mut tree_cuts,
-        &mut cut_scheduler,
-        clock,
-    )
-}
-
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub(crate) fn solve_relaxation_with_tree_cuts(
-    req: RelaxSolveRequest<'_>,
-    trail: &trail::BranchTrail,
-    lp: &mut session::LpSession,
-    targets: RelaxSolveTargets<'_>,
-    tree_cuts: &mut tree_cuts::TreeCutController,
-    cut_scheduler: &mut scheduler::CutSchedulerState,
-    clock: &mut clock::DetClock,
-) -> Result<session::LpOutcome, branch::BranchError> {
-    let (outcome, _) = solve_relaxation_with_tree_cuts_and_basis(
-        req,
-        trail,
-        lp,
-        targets,
-        (tree_cuts, cut_scheduler),
-        clock,
-    )?;
-
-    Ok(outcome)
 }
 
 pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(

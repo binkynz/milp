@@ -8,7 +8,7 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 
 use crate::branch::eval::{self, integral};
-use crate::branch::{state, store};
+use crate::branch::{state, store, trail};
 
 /// Mixed model with `n` independent blocks `x_i + 2 y_i >= 3`, `x_i` binary, `y_i` in
 /// `[0, 10]`, minimizing `2 x_i + y_i`: the LP optimum `x_i = 0, y_i = 3/2` is integral on
@@ -65,8 +65,6 @@ fn run_integral_node_with(
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
-    use crate::branch::trail;
-
     let prob = Arc::clone(prob);
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
@@ -81,7 +79,7 @@ fn run_integral_node_with(
         other => panic!("expected optimal node LP, got {other:?}"),
     };
     let node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
-    let br_trail = trail::BranchTrail::from_problem(&prob).unwrap();
+    let br_trail = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
     let mut alloc = store::NodeAllocator::new(0, 2);
     let req = eval::IntegralNodeRequest {
         ctx: &ctx,
@@ -266,8 +264,6 @@ fn integral_node_early_cutoff_and_pure_int_fastpath() {
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
-    use crate::branch::trail;
-
     let mut pure_dom_ticks = Vec::new();
     let mut mixed_dom_ticks = Vec::new();
 
@@ -320,7 +316,7 @@ fn integral_node_early_cutoff_and_pure_int_fastpath() {
             other => panic!("n={n}: expected optimal pure LP, got {other:?}"),
         };
         let pure_node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
-        let pure_trail = trail::BranchTrail::from_problem(&pure_prob).unwrap();
+        let pure_trail = crate::branch::test_helpers::trail_from_problem(&pure_prob).unwrap();
         let mut alloc = store::NodeAllocator::new(0, 2);
 
         // Improving pure-int node produces exact proven incumbent with 0 LP resolves.
@@ -513,7 +509,7 @@ fn integral_node_early_cutoff_and_pure_int_fastpath() {
             other => panic!("n={n}: expected optimal mixed LP, got {other:?}"),
         };
         let mix_node = store::StoredNode::root(space_node::NodeId::new(0, 2), 0);
-        let mix_trail = trail::BranchTrail::from_problem(&mix_prob).unwrap();
+        let mix_trail = crate::branch::test_helpers::trail_from_problem(&mix_prob).unwrap();
 
         // Improving mixed-int node accepts exact rational incumbent cleanly.
         let mix_acc = eval::evaluate_integral_node(
@@ -699,8 +695,6 @@ fn integral_node_rounded_unfixed_held_limits_and_rank_ties_guard() {
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
-    use crate::branch::trail;
-
     // 1. Rounded near-integer primal on an unfixed binary [0, 1] must return `Rejected`
     //    (allowing branching to `x = 0`), never `CutoffRejected`.
     let mut mb_round = builder::Builder::new();
@@ -726,7 +720,7 @@ fn integral_node_rounded_unfixed_held_limits_and_rank_ties_guard() {
         session::LpSession::from_kernel_model(&round_ctx.problems.kernel_model, lp_pol).unwrap();
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     let round_node = store::StoredNode::root(space_node::NodeId::new(0, 10), 0);
-    let round_trail = trail::BranchTrail::from_problem(&round_prob).unwrap();
+    let round_trail = crate::branch::test_helpers::trail_from_problem(&round_prob).unwrap();
     let mut alloc = store::NodeAllocator::new(0, 2);
     let inc_5 = number::Rational::from(5_i128);
     let node_lb_0 = number::Rational::from(0_i128);
@@ -787,7 +781,7 @@ fn integral_node_rounded_unfixed_held_limits_and_rank_ties_guard() {
     let mut multi_lp =
         session::LpSession::from_kernel_model(&multi_ctx.problems.kernel_model, lp_pol).unwrap();
     let multi_node = store::StoredNode::root(space_node::NodeId::new(0, 11), 0);
-    let mut multi_trail = trail::BranchTrail::from_problem(&multi_prob).unwrap();
+    let mut multi_trail = crate::branch::test_helpers::trail_from_problem(&multi_prob).unwrap();
     for &(cid, val) in &[(z0, 1_i64), (z1, 1_i64)] {
         multi_trail
             .tighten(
@@ -875,7 +869,7 @@ fn integral_node_rounded_unfixed_held_limits_and_rank_ties_guard() {
         milp_simplex::bound::Tightened::Applied,
     );
     let tie_node = store::StoredNode::root(space_node::NodeId::new(0, 12), 0);
-    let mut tie_trail = trail::BranchTrail::from_problem(&tie_prob).unwrap();
+    let mut tie_trail = crate::branch::test_helpers::trail_from_problem(&tie_prob).unwrap();
     tie_trail
         .tighten(
             bx,
@@ -924,8 +918,6 @@ fn fallback_branch_rejected_integral_picks_largest_tiny_fractionality() {
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
-    use crate::branch::trail;
-
     let mut mb = builder::Builder::new();
     let x0 = mb.add_binary().unwrap();
     let x1 = mb.add_binary().unwrap();
@@ -953,7 +945,7 @@ fn fallback_branch_rejected_integral_picks_largest_tiny_fractionality() {
         .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
         .unwrap();
     let node = store::StoredNode::root(space_node::NodeId::new(0, 20), 0);
-    let br_trail = trail::BranchTrail::from_problem(&prob).unwrap();
+    let br_trail = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
     let mut alloc = store::NodeAllocator::new(0, 2);
     let req = eval::IntegralNodeRequest {
         ctx: &ctx,

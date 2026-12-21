@@ -13,28 +13,6 @@ use super::{
 use crate::branch::{state, store, trail};
 
 impl ConflictAnalyzer {
-    /// Resolves `conflict_lits` along `trail`, inserts valid clauses into `clauses`, and records
-    /// metrics, pseudocost bumps, and exported delta clauses into `targets`.
-    #[expect(dead_code, reason = "retained conflict analyzer entry point")]
-    pub fn record_conflict(
-        spec: (&state::LevelContext, &store::StoredNode, policy::MipPolicy),
-        conflict_lits: &[kernel_trail::Literal],
-        branch_trail: &trail::BranchTrail,
-        clauses: &mut conflict::ConflictStore,
-        targets: ConflictRecordingTargets<'_>,
-        clock: &mut clock::DetClock,
-    ) {
-        Self::record_conflict_with_scope(
-            spec,
-            conflict_lits,
-            None,
-            branch_trail,
-            clauses,
-            targets,
-            clock,
-        );
-    }
-
     /// Resolves `conflict_lits` after narrowing `base_validity` by `scope_validity` (when `Some`),
     /// dropping the nogood silently if the scopes are incompatible along the node lineage.
     pub(crate) fn record_conflict_with_scope(

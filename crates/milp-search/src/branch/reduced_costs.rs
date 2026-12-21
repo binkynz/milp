@@ -113,28 +113,6 @@ impl GlobalFixingTable {
         updated
     }
 
-    /// Removes level-local fixings that no longer apply once advancing to `active_level`.
-    #[expect(dead_code, reason = "retained level-fixing maintenance helper")]
-    pub fn retain_for_level(&mut self, active_level: objective::LevelId) {
-        for pair in &mut self.entries {
-            for slot in pair {
-                if let Some(f) = slot
-                    && !f.validity.reach().holds_at(active_level)
-                {
-                    *slot = None;
-                    self.count = self.count.saturating_sub(1);
-                }
-            }
-        }
-        while self
-            .entries
-            .last()
-            .is_some_and(|pair| pair.iter().all(Option::is_none))
-        {
-            let _ = self.entries.pop();
-        }
-    }
-
     /// Returns all active fixings valid at `(active_level, lineage)` in canonical column order.
     #[must_use]
     pub fn active_slice(
@@ -159,13 +137,6 @@ impl GlobalFixingTable {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.count
-    }
-
-    /// Returns `true` when empty.
-    #[expect(dead_code, reason = "retained fixing-table query")]
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.count == 0
     }
 }
 
@@ -303,13 +274,6 @@ impl SafeReducedCostTable {
         })
     }
 
-    /// Returns the unrounded exact root LP dual lower bound (including objective offset).
-    #[expect(dead_code, reason = "retained reduced-cost table accessor")]
-    #[must_use]
-    pub const fn raw_lp_lb(&self) -> &number::Rational {
-        &self.raw_lp_lb
-    }
-
     /// Validity scope of this reduced-cost table.
     #[must_use]
     pub const fn validity(&self) -> validity::Validity {
@@ -399,62 +363,6 @@ impl SafeReducedCostTable {
 pub struct ReducedCostFixer;
 
 impl ReducedCostFixer {
-    /// Extracts reduced-cost bound tightenings from an optimal relaxation iterate.
-    ///
-    /// Returns [`GlobalFixing`] candidates valid in `scope_validity` (`Global` at root depth 0
-    /// when `has_exact_bound` is `true`, otherwise node-scoped), charging work onto `clock`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub fn deduce_fixings(
-        prob: &problem::Problem,
-        trail: &trail::BranchTrail,
-        reduced_costs: &[f64],
-        lp_lower_bound: &number::Rational,
-        incumbent_cutoff: &number::Rational,
-        scope_validity: validity::Validity,
-        clock: &mut clock::DetClock,
-    ) -> Vec<GlobalFixing> {
-        let Some(safe_gap) = verify::compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
-            return Vec::new();
-        };
-        let num_cols = prob.columns().len();
-        clock.record(
-            clock::CounterFamily::Propagation,
-            u64::try_from(num_cols.max(1)).unwrap_or(u64::MAX),
-        );
-
-        let mut out = Vec::new();
-        for (col_id, _) in prob.columns().iter() {
-            let Some(&rc) = reduced_costs.get(col_id.slot()) else {
-                continue;
-            };
-            if !rc.is_finite() {
-                continue;
-            }
-            let (anchor_side, mag_rc) = if rc > 0.0 {
-                (domain::Side::Lower, rc)
-            } else {
-                (domain::Side::Upper, -rc)
-            };
-            if let Some(fixing) = try_rc_bound_fixing(
-                col_id,
-                prob,
-                trail,
-                anchor_side,
-                safe_gap,
-                mag_rc,
-                scope_validity,
-            ) {
-                out.push(fixing);
-            }
-        }
-
-        out
-    }
-
     /// Extracts conservative integer bound tightenings from a verified [`verify::RawReducedCostBundle`].
     #[must_use]
     pub fn deduce_fixings_from_raw(
@@ -562,12 +470,60 @@ fn promote_reach(
 mod tests {
     use milp_core::clock;
     use milp_core::domain;
-    use milp_core::problem::{builder, column, objective};
+    use milp_core::problem::{self, builder, column, objective};
+    use milp_core::space::validity;
     use milp_exact::{number, value};
     use milp_model::kernel::structure;
     use milp_model::lp_bridge::verify;
 
-    use crate::branch::{reduced_costs, trail};
+    use crate::branch::{reduced_costs, test_helpers, trail};
+
+    fn deduce_fixings(
+        prob: &problem::Problem,
+        trail: &trail::BranchTrail,
+        reduced_costs_slice: &[f64],
+        lp_lower_bound: &number::Rational,
+        incumbent_cutoff: &number::Rational,
+        scope_validity: validity::Validity,
+        clock: &mut clock::DetClock,
+    ) -> Vec<reduced_costs::GlobalFixing> {
+        let Some(safe_gap) = verify::compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
+            return Vec::new();
+        };
+        let num_cols = prob.columns().len();
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(num_cols.max(1)).unwrap_or(u64::MAX),
+        );
+
+        let mut out = Vec::new();
+        for (col_id, _) in prob.columns().iter() {
+            let Some(&rc) = reduced_costs_slice.get(col_id.slot()) else {
+                continue;
+            };
+            if !rc.is_finite() {
+                continue;
+            }
+            let (anchor_side, mag_rc) = if rc > 0.0 {
+                (domain::Side::Lower, rc)
+            } else {
+                (domain::Side::Upper, -rc)
+            };
+            if let Some(fixing) = super::try_rc_bound_fixing(
+                col_id,
+                prob,
+                trail,
+                anchor_side,
+                safe_gap,
+                mag_rc,
+                scope_validity,
+            ) {
+                out.push(fixing);
+            }
+        }
+
+        out
+    }
 
     #[test]
     fn reduced_cost_fixer_deduces_and_merges_valid_global_bounds() {
@@ -584,13 +540,13 @@ mod tests {
             .unwrap();
         let prob = mb.build().unwrap();
 
-        let tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let tr = test_helpers::trail_from_problem(&prob).unwrap();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let lb = number::Rational::from(10_i128);
         let inc = number::Rational::from(12_i128);
         // x0 has rc=5.0 -> delta <= floor(2/5) = 0 -> x0 <= 0!
         // x1 has rc=1.5 -> delta <= floor(2/1.5) = 1 -> x1 <= 1!
-        let fixings = reduced_costs::ReducedCostFixer::deduce_fixings(
+        let fixings = deduce_fixings(
             &prob,
             &tr,
             &[5.0, 1.5],
@@ -703,7 +659,7 @@ mod tests {
             .unwrap();
         let prob = mb.build().unwrap();
 
-        let tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let tr = test_helpers::trail_from_problem(&prob).unwrap();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let lb = number::Rational::from(10_i128);
         // Gap = 2.000001:
@@ -711,7 +667,7 @@ mod tests {
         // - x1 (rc=2.0): x1 = 1 has obj = 12.0 < 12.000001, so delta >= 1.
         // - x2 (rc=1e-7): simplex dual noise below REDUCED_COST_ZERO_TOL must NOT fix anything.
         let inc = number::Rational::new(2_000_001, 1_000_000).unwrap() + lb.clone();
-        let fixings = reduced_costs::ReducedCostFixer::deduce_fixings(
+        let fixings = deduce_fixings(
             &prob,
             &tr,
             &[1.0, 2.0, 1e-7],
@@ -732,7 +688,7 @@ mod tests {
         // Negative rational gap must return empty immediately.
         let lower_inc = number::Rational::from(9_i128);
         assert!(
-            reduced_costs::ReducedCostFixer::deduce_fixings(
+            deduce_fixings(
                 &prob,
                 &tr,
                 &[5.0, 5.0, 5.0],
@@ -1045,7 +1001,7 @@ mod tests {
             column::Integrality::Integer,
             column::Integrality::Continuous,
         ];
-        let tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let tr = test_helpers::trail_from_problem(&prob).unwrap();
 
         // LP optimal objective = 1 + 100 = 101; nonbasic rc: x1=10, x2=2, xc=5.
         // Cutoff = 105 -> gap = 4: x1 (rc=10, delta=0 < 1) fixes x1<=0; x2 (rc=2, delta=2 < 10) fixes x2<=2.

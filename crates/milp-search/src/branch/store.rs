@@ -25,7 +25,6 @@ use self::state::{
     DfsKey, EstimateKey, ExactBoundOrd, FrontierIndices, LowerKey, MemoryDfsGuard, OpenTreeStats,
     PlungeTracker, ProjectionKey, SelectionState,
 };
-use crate::branch;
 
 /// Default open-node watermark above which selection temporarily switches to DFS plunging.
 pub const DEFAULT_MEMORY_SWITCH_NODES: usize = 16_384;
@@ -109,27 +108,6 @@ impl FrontierQueue {
     /// projection weighting and stall-sensitive plunge tolerances.
     pub(crate) const fn sync_regime(&mut self, search_regime: regime::SearchRegime) {
         self.selection.regime = Some(search_regime);
-    }
-
-    /// Configures deterministic open-node memory hysteresis watermarks `(switch_at, resume_at)`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub const fn with_memory_watermarks(mut self, switch_at: usize, resume_at: usize) -> Self {
-        self.memory = self.memory.with_watermarks(switch_at, resume_at);
-        self
-    }
-
-    /// Returns whether memory-pressure DFS plunging mode is currently active.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub const fn is_memory_dfs_active(&self) -> bool {
-        self.memory.active
     }
 
     /// Returns the number of open nodes waiting in the queue.
@@ -370,24 +348,6 @@ impl FrontierQueue {
     }
 }
 
-impl branch::NodeQueue for FrontierQueue {
-    fn push(&mut self, node: branch::NodeRecord) {
-        FrontierQueue::push(self, StoredNode::from_node_record(node, 0));
-    }
-
-    fn pop(&mut self) -> Option<branch::NodeRecord> {
-        FrontierQueue::pop_next(self).map(|n| n.to_node_record())
-    }
-
-    fn best_dual_bound(&self) -> Option<number::Rational> {
-        FrontierQueue::min_dual_bound(self)
-    }
-
-    fn len(&self) -> usize {
-        FrontierQueue::len(self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use milp_core::space::node as space_node;
@@ -450,15 +410,17 @@ mod tests {
     #[test]
     fn frontier_queue_conserves_min_bound_and_switches_to_dfs_under_memory_pressure() {
         let pol = policy::NodeSelectionPolicy::default();
-        let mut q = store::FrontierQueue::new(pol).with_memory_watermarks(3, 1);
+        let mut q = store::FrontierQueue::new(pol);
+        q.memory.switch_limit = 3;
+        q.memory.resume_limit = 1;
         q.push(sample_node(1, 1, 10, 12));
         q.push(sample_node(2, 3, 25, 30));
-        assert!(!q.is_memory_dfs_active());
+        assert!(!q.memory.active);
         assert_eq!(q.min_dual_bound(), Some(number::Rational::from(10_i128)));
 
         // Pushing a 3rd node hits switch_at = 3 -> activates DFS!
         q.push(sample_node(3, 5, 18, 20));
-        assert!(q.is_memory_dfs_active());
+        assert!(q.memory.active);
 
         // Deepest node (depth=5) must pop first under DFS pressure, NOT smallest lower bound (lb=10).
         let first = q.pop_next().unwrap();
@@ -468,7 +430,7 @@ mod tests {
         // Drain to 1 node -> hits resume_at = 1 -> exits memory DFS.
         let second = q.pop_next().unwrap();
         assert_eq!(second.tree.depth, 3);
-        assert!(!q.is_memory_dfs_active());
+        assert!(!q.memory.active);
     }
 
     #[test]
@@ -847,14 +809,16 @@ mod tests {
     #[test]
     fn dfs_key_prefers_stronger_estimate_and_lower_at_equal_depth() {
         let pol = policy::NodeSelectionPolicy::default();
-        let mut q = store::FrontierQueue::new(pol).with_memory_watermarks(3, 1);
+        let mut q = store::FrontierQueue::new(pol);
+        q.memory.switch_limit = 3;
+        q.memory.resume_limit = 1;
 
         // Push three equal-depth nodes: memory DFS activates at 3 nodes.
         // id 1: est=50, lb=10; id 2: est=30, lb=20; id 3: est=30, lb=15.
         q.push(sample_node(1, 4, 10, 50));
         q.push(sample_node(2, 4, 20, 30));
         q.push(sample_node(3, 4, 15, 30));
-        assert!(q.is_memory_dfs_active());
+        assert!(q.memory.active);
 
         // Must pop id 3 first (est 30, lb 15), then id 2 (est 30, lb 20), then id 1 (est 50).
         assert_eq!(q.pop_next().unwrap().id.sequence(), 3);

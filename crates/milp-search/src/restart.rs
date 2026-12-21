@@ -1711,25 +1711,29 @@ mod tests {
                 sched.global_consecutive_misses(),
                 milp_model::kernel::regime::RegimeConfig::default(),
             );
-            let plan = epoch::plan_epoch(epoch::EpochPlanInput {
-                epoch_index: 1,
-                num_workers: runner.num_workers(),
-                frontier: &mut coord.tree.frontier,
-                paused_tasks: &mut paused,
-                bounds: epoch::EpochPlanBounds {
-                    best_incumbent: None,
-                    best_dual_bound: coord.primal_dual.best_dual_bound.as_ref(),
-                    incumbent_pool_len: coord.primal_dual.incumbent_kernel_pool.len(),
+            let tracker = milp_cuts::control::tree_policy::TreeFamilyTracker::new();
+            let plan = epoch::plan_epoch_with_tracker(
+                epoch::EpochPlanInput {
+                    epoch_index: 1,
+                    num_workers: runner.num_workers(),
+                    frontier: &mut coord.tree.frontier,
+                    paused_tasks: &mut paused,
+                    bounds: epoch::EpochPlanBounds {
+                        best_incumbent: None,
+                        best_dual_bound: coord.primal_dual.best_dual_bound.as_ref(),
+                        incumbent_pool_len: coord.primal_dual.incumbent_kernel_pool.len(),
+                    },
+                    telemetry: epoch::EpochPlanTelemetry {
+                        search_regime: reg,
+                        search_metrics: &global_metrics,
+                        heur_scheduler: &sched,
+                        has_fresh_tree_frac_snapshot: false,
+                    },
+                    mip_policy: &mip,
+                    rule_costs: epoch::TreeRuleCosts::default(),
                 },
-                telemetry: epoch::EpochPlanTelemetry {
-                    search_regime: reg,
-                    search_metrics: &global_metrics,
-                    heur_scheduler: &sched,
-                    has_fresh_tree_frac_snapshot: false,
-                },
-                mip_policy: &mip,
-                rule_costs: epoch::TreeRuleCosts::default(),
-            });
+                &tracker,
+            );
             assert_eq!(plan.assignments.len(), 2);
             let view = runner
                 .build_epoch_view(barrier::EpochViewInput {

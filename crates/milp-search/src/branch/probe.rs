@@ -43,18 +43,6 @@ pub enum ProbeArmOutcome {
     },
 }
 
-impl ProbeArmOutcome {
-    /// Returns `true` when this arm proved node/arm infeasibility or cutoff fathom.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub const fn is_fathomed(&self) -> bool {
-        matches!(self, Self::Infeasible { .. } | Self::Cutoff { .. })
-    }
-}
-
 /// Complete symmetric two-arm strong-branching probe result for one candidate column.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
@@ -77,29 +65,6 @@ pub struct StrongProbeOutcome {
     pub work_sub_ticks: u64,
 }
 
-impl StrongProbeOutcome {
-    /// Returns `true` if both branching arms proved infeasible/cutoff, closing the parent node.
-    #[expect(dead_code, reason = "retained probe outcome helper")]
-    #[must_use]
-    pub const fn both_fathomed(&self) -> bool {
-        self.down.is_fathomed() && self.up.is_fathomed()
-    }
-
-    /// If exactly one arm is fathomed, returns the surviving forced `(side, bound)` tightening.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub const fn single_forced_fixing(&self) -> Option<(domain::Side, i64)> {
-        match (self.down.is_fathomed(), self.up.is_fathomed()) {
-            (true, false) => Some((domain::Side::Lower, self.ceil_val)),
-            (false, true) => Some((domain::Side::Upper, self.floor_val)),
-            _ => None,
-        }
-    }
-}
-
 const PROBE_WORK_CHECK_PIVOTS: u32 = 32;
 
 /// Optional worker learning targets passed into strong-branching probe arms so
@@ -116,7 +81,7 @@ pub(crate) struct ProbeLearnContext<'a> {
     pub(crate) learned_clauses: &'a mut Vec<learn::LearnedClauseRecord>,
 }
 
-/// Parameter bundle passed into [`probe_candidate`] for symmetric two-arm probing.
+/// Parameter bundle passed into [`probe_candidate_with_learning`] for symmetric two-arm probing.
 #[non_exhaustive]
 #[derive(Clone, Copy)]
 pub struct ProbeRequest<'a> {
@@ -136,39 +101,6 @@ pub struct ProbeRequest<'a> {
     pub arm_work_cap_sub_ticks: Option<u64>,
     /// Optional hot-start hold captured at the parent LP optimum before probing.
     pub lp_hold: Option<session::LpHold>,
-}
-
-impl<'a> ProbeRequest<'a> {
-    /// Attaches an optional per-arm deterministic work ceiling in sub-ticks.
-    #[expect(dead_code, reason = "retained probe request builder")]
-    #[must_use]
-    pub const fn with_arm_work_cap_sub_ticks(mut self, cap_sub_ticks: Option<u64>) -> Self {
-        self.arm_work_cap_sub_ticks = cap_sub_ticks;
-        self
-    }
-
-    /// Attaches a parent hot-start hold restored before solving each probe arm.
-    #[expect(dead_code, reason = "retained probe request builder")]
-    #[must_use]
-    pub const fn with_lp_hold(mut self, lp_hold: Option<session::LpHold>) -> Self {
-        self.lp_hold = lp_hold;
-        self
-    }
-}
-
-/// Executes a symmetric two-arm strong-branching probe using `lp` and `trail`,
-/// rewinding both reversible trails cleanly before returning.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub fn probe_candidate(
-    lp: &mut session::LpSession,
-    trail: &mut trail::BranchTrail,
-    req: ProbeRequest<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<StrongProbeOutcome, branch::BranchError> {
-    probe_candidate_with_learning(lp, trail, req, None, None, clock)
 }
 
 pub(crate) fn probe_candidate_with_learning(
@@ -449,7 +381,7 @@ mod tests {
     use milp_model::lp_bridge::{basis, session};
     use milp_model::policy;
 
-    use crate::branch::{self, probe, trail};
+    use crate::branch::{self, probe};
 
     #[test]
     fn strong_branching_probe_restores_lp_and_trail_and_detects_infeasible_arm() {
@@ -490,7 +422,7 @@ mod tests {
             other => panic!("expected optimal root LP, got {other:?}"),
         };
 
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
         let cand = branch::BranchCandidate {
             col: x1,
             lp_value: 0.5,
@@ -501,7 +433,7 @@ mod tests {
         };
         let probe_pol = policy::BranchProbePolicy::default();
         let score_pol = policy::BranchScoringPolicy::default();
-        let out = probe::probe_candidate(
+        let out = probe::probe_candidate_with_learning(
             &mut lp,
             &mut tr,
             probe::ProbeRequest {
@@ -514,12 +446,21 @@ mod tests {
                 arm_work_cap_sub_ticks: None,
                 lp_hold: None,
             },
+            None,
+            None,
             &mut clk,
         )
         .unwrap();
 
-        assert!(out.down.is_fathomed());
-        assert_eq!(out.single_forced_fixing(), Some((domain::Side::Lower, 1)));
+        let is_fathomed = |arm: &probe::ProbeArmOutcome| {
+            matches!(
+                arm,
+                probe::ProbeArmOutcome::Infeasible { .. } | probe::ProbeArmOutcome::Cutoff { .. }
+            )
+        };
+        assert!(is_fathomed(&out.down));
+        assert!(!is_fathomed(&out.up));
+        assert_eq!(out.ceil_val, 1);
         if let probe::ProbeArmOutcome::Optimal { safe_bound, .. } = &out.up {
             assert!(
                 safe_bound.is_some(),
@@ -581,7 +522,7 @@ mod tests {
         let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
         let hold = lp.hold();
 
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
         let cand = branch::BranchCandidate {
             col: x1,
             lp_value: 0.5,
@@ -592,7 +533,7 @@ mod tests {
         };
         let probe_pol = policy::BranchProbePolicy::default();
         let score_pol = policy::BranchScoringPolicy::default();
-        let _ = probe::probe_candidate(
+        let _ = probe::probe_candidate_with_learning(
             &mut lp,
             &mut tr,
             probe::ProbeRequest {
@@ -605,6 +546,8 @@ mod tests {
                 arm_work_cap_sub_ticks: None,
                 lp_hold: Some(hold),
             },
+            None,
+            None,
             &mut clk,
         )
         .unwrap();
@@ -668,7 +611,7 @@ mod tests {
             other => panic!("expected optimal root LP, got {other:?}"),
         };
 
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
         let cand = branch::BranchCandidate {
             col: x1,
             lp_value: 0.5,
@@ -709,7 +652,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(out.down.is_fathomed());
+        assert!(matches!(
+            out.down,
+            probe::ProbeArmOutcome::Infeasible { .. } | probe::ProbeArmOutcome::Cutoff { .. }
+        ));
         assert_eq!(tr.bounds(x1), Some(domain::Bounds::new(0, 1).unwrap()));
         assert_eq!(
             lp.column_bounds(x1),

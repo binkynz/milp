@@ -881,7 +881,7 @@ mod tests {
         let mut lp =
             session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).expect("lp");
         let root_trail =
-            crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).expect("trail");
+            crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).expect("trail");
         let mut cut_pool = pool::CutPool::with_capacity(16);
 
         // Slack cut `x0 + x1 <= 2` (will be Basic at optimal point [0.5, 0.0]) and

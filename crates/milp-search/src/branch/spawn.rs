@@ -41,16 +41,6 @@ pub struct SpawnContext<'a> {
     pub(crate) up_proved_lower: Option<&'a number::Rational>,
 }
 
-impl<'a> SpawnContext<'a> {
-    /// Attaches a full-precision [`pseudocost::SteeringTable`] for child bound estimation.
-    #[expect(dead_code, reason = "retained spawn context builder")]
-    #[must_use]
-    pub const fn with_steering(mut self, steering: Option<&'a pseudocost::SteeringTable>) -> Self {
-        self.steering = steering;
-        self
-    }
-}
-
 /// Derives two child [`store::StoredNode`] instances (`plunge_child`, `other_child`) from a
 /// selected [`branch::BranchStep`], inheriting conservative lower bounds and accumulating
 /// parent domain deltas alongside warm-start basis state.
@@ -203,16 +193,6 @@ pub fn tie_branch_children(
     clock.record(clock::CounterFamily::Scan, scanned);
 
     None
-}
-
-/// Computes preferred plunge direction given candidate and pseudocost entry.
-#[expect(dead_code, reason = "retained plunge direction helper")]
-#[must_use]
-pub fn choose_plunge_direction(
-    cand: Option<&branch::BranchCandidate>,
-    table: &branch::PseudocostTable,
-) -> branch::BranchDirection {
-    choose_plunge_direction_with_steering(cand, table, None)
 }
 
 /// Computes preferred plunge direction using full-precision [`pseudocost::SteeringTable`] records

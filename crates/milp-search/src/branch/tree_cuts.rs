@@ -7,11 +7,11 @@ use milp_core::{clock, row_origin};
 use milp_cuts::control::{self as scheduler, tree_policy};
 use milp_cuts::pool;
 use milp_exact::number;
-use milp_model::kernel::{cut, metrics, regime};
+use milp_model::kernel::{cut, regime};
 use milp_model::lp_bridge::session;
 use milp_model::{ablation, policy};
 
-use crate::branch::{self, eval, state, store, trail};
+use crate::branch::{eval, state, store};
 
 mod controller;
 mod round;
@@ -390,7 +390,7 @@ pub struct NodeCutRoundRequest<'a> {
     pub cancel: Option<&'a AtomicBool>,
 }
 
-/// Output produced by [`run_node_cut_round`].
+/// Output produced by node separation and lazy-cut passes.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct NodeCutRoundResult {
@@ -402,52 +402,6 @@ pub struct NodeCutRoundResult {
     pub applied_cut_refs: Vec<row_origin::RowRef>,
     /// Count of accepted structural cuts applied during this round.
     pub cuts_applied_count: u64,
-}
-
-/// Executes one cutting-plane and fractional-lazy separation pass on `lp`, returning a resolved
-/// LP outcome when any violated inequalities were appended.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub fn run_node_cut_round(
-    req: NodeCutRoundRequest<'_>,
-    trail: &trail::BranchTrail,
-    lp: &mut session::LpSession,
-    cut_pool: &mut pool::CutPool,
-    metrics_delta: &mut metrics::MetricsDelta,
-    clock: &mut clock::DetClock,
-) -> Result<NodeCutRoundResult, branch::BranchError> {
-    let prob = &req.ctx.problems.problem;
-    let initial_rows = prob.constraints().linear_count().max(1);
-    let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
-    let mut controller = scheduler::CutLoopController::new(
-        req.cuts_policy,
-        scheduler::ContextMode::TreeNode {
-            depth: req.node.tree.depth,
-        },
-        initial_rows,
-        prob.columns().len().max(1),
-        MIN_TREE_CUT_WORK_SUB_TICKS,
-        None,
-    )
-    .with_lp_baseline(initial_rows, initial_nnz);
-    if cut_pool.total_accepted() > 0 {
-        controller.seed_from_pool_history(cut_pool.accepted_by_slot());
-    }
-    let budget = controller.next_round_budget();
-    let mut runtime = NodeCutRoundRuntime {
-        cut_pool,
-        controller: &mut controller,
-        budget,
-        metrics_delta,
-        clock,
-        rc_raw_cutoff: None,
-        ablation: None,
-    };
-    let (res, _, _) = run_node_cut_round_with_controller(req, trail, lp, &mut runtime)?;
-
-    Ok(res)
 }
 
 #[cfg(test)]
@@ -464,7 +418,7 @@ mod tests {
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
-    use crate::branch::{eval, state, store, trail, tree_cuts};
+    use crate::branch::{eval, state, store, tree_cuts};
 
     #[test]
     fn active_vs_dormant_pool_work_scales_with_active_not_total_pool() {
@@ -489,7 +443,8 @@ mod tests {
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
         let ctx = state::LevelContext::new(bundle, 0, None);
         let mip = policy::MipPolicy::default();
-        let tr = trail::BranchTrail::from_problem(&ctx.problems.problem).expect("trail");
+        let tr =
+            crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).expect("trail");
 
         let proof = cut_proof::CutProof::combined(
             prob.validity(),
@@ -547,7 +502,7 @@ mod tests {
             let mut node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
             node.tree.depth = 1;
 
-            let _ = eval::solve_relaxation_with_tree_cuts(
+            let _ = crate::branch::test_helpers::solve_relaxation_with_tree_cuts(
                 eval::RelaxSolveRequest {
                     ctx: &ctx,
                     node: &node,
@@ -628,7 +583,8 @@ mod tests {
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
         let ctx = state::LevelContext::new(bundle, 0, None);
         let mip = policy::MipPolicy::default();
-        let tr = trail::BranchTrail::from_problem(&ctx.problems.problem).expect("trail");
+        let tr =
+            crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).expect("trail");
         let mut lp =
             session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).expect("lp");
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
@@ -676,7 +632,7 @@ mod tests {
         let expected_nnz_cap = (prob.constraints().linear_count().max(1) + prob.columns().len())
             .saturating_mul(cuts_policy.budget.nnz_mult.get() as usize);
         let mut md = metrics::MetricsDelta::default();
-        let res = tree_cuts::run_node_cut_round(
+        let res = crate::branch::test_helpers::run_node_cut_round(
             tree_cuts::NodeCutRoundRequest {
                 ctx: &ctx,
                 node: &node,

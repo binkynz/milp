@@ -83,9 +83,6 @@ pub enum NodeStepKind {
     },
     /// Fractional LP relaxation selected a branching variable and spawned open children.
     Branched {
-        /// Selected branching step summary.
-        #[cfg_attr(not(test), expect(dead_code, reason = "test compatibility field"))]
-        step: Box<branch::BranchStep>,
         /// Child nodes ordered by preferred plunge direction.
         children: Vec<store::StoredNode>,
     },
@@ -106,9 +103,6 @@ pub struct NodeStepResult {
     pub kind: NodeStepKind,
     /// Newly generated globally valid cuts from this step.
     pub emitted_cuts: Vec<cut::Cut>,
-    /// Pool row references activated during this step.
-    #[expect(dead_code, reason = "retained step diagnostic field")]
-    pub applied_cut_refs: Vec<row_origin::RowRef>,
     /// Optimal LP primal iterate from this node when branching continued.
     pub last_primals: Option<Vec<f64>>,
 }
@@ -197,7 +191,6 @@ pub(super) fn run_node_step_inner(
             return Ok(NodeStepResult {
                 kind,
                 emitted_cuts: Vec::new(),
-                applied_cut_refs: Vec::new(),
                 last_primals: None,
             });
         }
@@ -230,7 +223,6 @@ pub(super) fn run_node_step_inner(
         return Ok(NodeStepResult {
             kind,
             emitted_cuts: Vec::new(),
-            applied_cut_refs: Vec::new(),
             last_primals: None,
         });
     }
@@ -341,8 +333,8 @@ pub(super) fn run_node_step_inner(
                     &mut worker.runtime.clock,
                 ) {
                     spawn::UnsolvedContinuation::ClosedDominated => NodeStepKind::ClosedDominated,
-                    spawn::UnsolvedContinuation::Branched { step, children } => {
-                        NodeStepKind::Branched { step, children }
+                    spawn::UnsolvedContinuation::Branched { children } => {
+                        NodeStepKind::Branched { children }
                     }
                     spawn::UnsolvedContinuation::Paused { task, updated_node } => {
                         NodeStepKind::Paused {
@@ -371,8 +363,8 @@ pub(super) fn run_node_step_inner(
                     &mut worker.runtime.clock,
                 ) {
                     spawn::UnsolvedContinuation::ClosedDominated => NodeStepKind::ClosedDominated,
-                    spawn::UnsolvedContinuation::Branched { step, children } => {
-                        NodeStepKind::Branched { step, children }
+                    spawn::UnsolvedContinuation::Branched { children } => {
+                        NodeStepKind::Branched { children }
                     }
                     spawn::UnsolvedContinuation::Paused { task, updated_node } => {
                         NodeStepKind::Paused {
@@ -619,19 +611,10 @@ pub(super) fn run_node_step_inner(
 
     worker.pending.metrics.nodes_processed =
         worker.pending.metrics.nodes_processed.saturating_add(1);
-    worker
-        .pending
-        .emitted_cuts
-        .extend(artifacts.emitted_cuts.clone());
-    worker
-        .pending
-        .applied_cut_refs
-        .extend(artifacts.applied_cut_refs.iter().copied());
 
     Ok(NodeStepResult {
         kind,
         emitted_cuts: artifacts.emitted_cuts,
-        applied_cut_refs: artifacts.applied_cut_refs,
         last_primals: artifacts.last_primals,
     })
 }

@@ -9,7 +9,19 @@ use milp_model::kernel::conflict;
 use milp_model::policy;
 
 use crate::branch::dive_runner::NodeDiveRunner;
-use crate::branch::{state, store, worker};
+use crate::branch::{state, store, test_helpers, trail, worker};
+
+fn all_finite_bounds(tr: &trail::BranchTrail) -> Vec<(i64, i64)> {
+    tr.kernel()
+        .boxes()
+        .iter()
+        .map(|cb| {
+            let lo = cb.lower.finite().unwrap_or(-domain::BOUND_LIMIT);
+            let hi = cb.upper.finite().unwrap_or(domain::BOUND_LIMIT);
+            (lo, hi)
+        })
+        .collect()
+}
 
 #[test]
 fn plunge_side_follows_inference_only_after_an_incumbent_across_ladder() {
@@ -75,7 +87,7 @@ fn worker_resolves_sb_forced_fixings_to_close_root_optimum() {
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut cpool = pool::CutPool::with_capacity(64);
     let root_id = space_node::NodeId::new(0, 0);
@@ -131,7 +143,7 @@ fn worker_pauses_cleanly_when_cancelled_during_strong_branching() {
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut cpool = pool::CutPool::with_capacity(64);
     let root_id = space_node::NodeId::new(0, 0);
@@ -218,7 +230,7 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
     let mip = policy::MipPolicy::default();
 
     let mut inc_w =
-        worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
     let mut inc_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut inc_pool = pool::CutPool::with_capacity(64);
 
@@ -279,10 +291,10 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
         .copied()
         .unwrap_or(0);
     let inc_child0_prop_ticks = prop_after_child0.saturating_sub(prop_before_child0);
-    let inc_child0_boxes = inc_w.relaxation.trail.all_finite_bounds();
+    let inc_child0_boxes = all_finite_bounds(&inc_w.relaxation.trail);
 
     let mut fresh_w =
-        worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
     let mut fresh_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut fresh_pool = pool::CutPool::with_capacity(64);
     let mut fresh_tables = worker::NodeStepTables {
@@ -300,7 +312,7 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
     if matches!(child0_res.kind, worker::NodeStepKind::Branched { .. }) {
         assert_eq!(
             inc_child0_boxes,
-            fresh_w.relaxation.trail.all_finite_bounds()
+            all_finite_bounds(&fresh_w.relaxation.trail)
         );
     }
     let fresh_child0_prop_ticks = fresh_w
@@ -347,7 +359,7 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
         let inc_gc0_prop = prop_after_gc0.saturating_sub(prop_before_gc0);
 
         let mut fresh_gc_w =
-            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+            test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
         let mut fgc_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
         let mut fgc_pool = pool::CutPool::with_capacity(64);
         let mut fgc_tables = worker::NodeStepTables {
@@ -364,8 +376,8 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
         );
         if matches!(gc0_res.kind, worker::NodeStepKind::Branched { .. }) {
             assert_eq!(
-                inc_w.relaxation.trail.all_finite_bounds(),
-                fresh_gc_w.relaxation.trail.all_finite_bounds()
+                all_finite_bounds(&inc_w.relaxation.trail),
+                all_finite_bounds(&fresh_gc_w.relaxation.trail)
             );
         }
         let fresh_gc0_prop = fresh_gc_w
@@ -389,7 +401,7 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
         worker::run_node_step(&spec, &mut sib, &mut inc_w, &mut tables).unwrap()
     };
     let mut fresh_sib_w =
-        worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
     let mut fsib_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut fsib_pool = pool::CutPool::with_capacity(64);
     let mut fsib_tables = worker::NodeStepTables {
@@ -406,8 +418,8 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
     );
     if matches!(sib_res.kind, worker::NodeStepKind::Branched { .. }) {
         assert_eq!(
-            inc_w.relaxation.trail.all_finite_bounds(),
-            fresh_sib_w.relaxation.trail.all_finite_bounds()
+            all_finite_bounds(&inc_w.relaxation.trail),
+            all_finite_bounds(&fresh_sib_w.relaxation.trail)
         );
     }
 }
@@ -471,7 +483,7 @@ fn worker_records_child_lp_pseudocost_observation_and_inference_gains() {
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mut mip = policy::MipPolicy::default();
     mip.branch.probe.max_pivots = policy::PositiveCount::const_new(4);
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 7, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 7, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut cpool = pool::CutPool::with_capacity(64);
     let spec = worker::NodeRunSpec {
@@ -494,10 +506,13 @@ fn worker_records_child_lp_pseudocost_observation_and_inference_gains() {
         };
         worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap()
     };
-    let worker::NodeStepKind::Branched { step, children } = root_res.kind else {
+    let worker::NodeStepKind::Branched { children } = root_res.kind else {
         panic!("expected root to branch");
     };
-    let branch_col = step.selected_col;
+    let branch_col = children
+        .first()
+        .and_then(|c| c.tree.last_branch_col)
+        .expect("branch col");
     let _ = w.flush_epoch_output();
 
     // Execute child node with known parent_lp_obj; settling Optimal must push a real
@@ -589,7 +604,7 @@ fn worker_objective_cutoff_tightens_vub_chain_and_prunes_dominated_node() {
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut cpool = pool::CutPool::with_capacity(64);
     let nid = space_node::NodeId::new(0, 1);
@@ -643,7 +658,7 @@ fn worker_sync_symmetry_installs_propagator_after_none_init() {
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
 
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     assert!(w.relaxation.sym_prop.is_none());
 
     let mut sym_clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
@@ -724,7 +739,7 @@ fn live_node_dive_finds_incumbent_and_restores_trail_and_warm_lp() {
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 11, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 11, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut cpool = pool::CutPool::with_capacity(32);
     let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
@@ -748,7 +763,7 @@ fn live_node_dive_finds_incumbent_and_restores_trail_and_warm_lp() {
         panic!("expected fractional root to branch");
     };
     let primals = step.last_primals.expect("branching primals");
-    let bounds_before = w.relaxation.trail.all_finite_bounds();
+    let bounds_before = all_finite_bounds(&w.relaxation.trail);
     let trail_len_before = w.relaxation.trail.kernel().len();
     let lp_bounds_before: Vec<_> = ctx
         .problems
@@ -777,7 +792,7 @@ fn live_node_dive_finds_incumbent_and_restores_trail_and_warm_lp() {
         dive_res.candidate.is_some(),
         "warm-basis live-node dive must find a verified incumbent"
     );
-    assert_eq!(w.relaxation.trail.all_finite_bounds(), bounds_before);
+    assert_eq!(all_finite_bounds(&w.relaxation.trail), bounds_before);
     assert_eq!(w.relaxation.trail.kernel().len(), trail_len_before);
     let lp_bounds_after: Vec<_> = ctx
         .problems
@@ -830,7 +845,7 @@ fn live_node_dive_verifies_mixed_integer_completion_with_reserve() {
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 13, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 13, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
     let spec = worker::NodeRunSpec {
@@ -902,7 +917,7 @@ fn live_node_dive_replays_global_fixings_and_deltas_cleanly_after_lp_rebuild() {
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
     let root_spec = worker::NodeRunSpec {
@@ -1016,7 +1031,7 @@ fn live_node_dive_prefix_determinism_under_l_and_2l_budgets() {
     let run_with_budget = |budget_wu: u64| {
         let ctx = build();
         let mut w =
-            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 19, 0).unwrap();
+            test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 19, 0).unwrap();
         let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
         let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
         let spec = worker::NodeRunSpec {
@@ -1150,7 +1165,7 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
     assert_eq!(first_b.primary_side, domain::Side::Upper);
 
     // Also verify `run_live_node_dive` threads `root_point` into Linesearch cleanly end-to-end.
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let node = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
     let out = w
         .run_live_node_dive(worker::LiveNodeDiveRequest {
@@ -1207,7 +1222,7 @@ fn active_path_caches_frames_and_bounds_rollback_work_across_budget_expired_plun
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
 
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut tables = worker::NodeStepTables {
         clauses: Some(&mut clauses),
@@ -1263,7 +1278,7 @@ fn active_path_caches_frames_and_bounds_rollback_work_across_budget_expired_plun
     assert!(!w.relaxation.propagator.has_pending_work());
 
     let mut fresh_w =
-        worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut fresh_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let mut fresh_tables = worker::NodeStepTables {
         clauses: Some(&mut fresh_clauses),
@@ -1277,8 +1292,8 @@ fn active_path_caches_frames_and_bounds_rollback_work_across_budget_expired_plun
         std::mem::discriminant(&fresh_res.kind)
     );
     assert_eq!(
-        w.relaxation.trail.all_finite_bounds(),
-        fresh_w.relaxation.trail.all_finite_bounds()
+        all_finite_bounds(&w.relaxation.trail),
+        all_finite_bounds(&fresh_w.relaxation.trail)
     );
 }
 
@@ -1311,7 +1326,7 @@ fn closed_node_immediately_prunes_below_clauses_and_keeps_global_clauses() {
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let mut w = worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
     let level0 = objective::LevelId::new(0);
     let global = structure::global_validity();

@@ -197,41 +197,114 @@ pub(crate) fn update_capped_ppm_side(
     *mean = u64::try_from(*sum / u128::from((*obs).max(1))).unwrap_or(u64::MAX);
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-pub(crate) fn merge_capped_ppm_side(
-    mean: &mut u64,
-    sum: &mut u128,
-    obs: &mut u32,
-    peer_sum: u128,
-    peer_obs: u32,
-) {
-    if peer_obs == 0 {
-        return;
-    }
-    let cap = EFFECTIVE_SAMPLE_CAP;
-    let combined_sum = sum.saturating_add(peer_sum);
-    let combined_obs = obs.saturating_add(peer_obs);
-    if combined_obs <= cap {
-        *sum = combined_sum;
-        *obs = combined_obs;
-    } else {
-        *sum = combined_sum.saturating_mul(u128::from(cap)) / u128::from(combined_obs);
-        *obs = cap;
-    }
-    *mean = u64::try_from(*sum / u128::from((*obs).max(1))).unwrap_or(u64::MAX);
-}
-
 #[cfg(test)]
 mod tests {
     use milp_core::domain;
     use milp_core::problem::{column, metadata};
     use milp_model::policy;
 
-    use super::scoring::{score_candidate, score_candidate_ppm};
     use crate::branch::{self, pseudocost};
+
+    fn entry_from_means(
+        down_mean_ppm: u64,
+        up_mean_ppm: u64,
+        down_obs: u32,
+        up_obs: u32,
+    ) -> branch::PseudocostEntry {
+        branch::PseudocostEntry {
+            down_ema_ppm: down_mean_ppm,
+            up_ema_ppm: up_mean_ppm,
+            down_sum_ppm: u128::from(down_mean_ppm).saturating_mul(u128::from(down_obs)),
+            up_sum_ppm: u128::from(up_mean_ppm).saturating_mul(u128::from(up_obs)),
+            down_obs,
+            up_obs,
+            total_probe_work_sub_ticks: 0,
+        }
+    }
+
+    fn score_candidate(
+        cand: &branch::BranchCandidate,
+        entry: Option<&branch::PseudocostEntry>,
+        global_priors_ppm: (Option<u64>, Option<u64>),
+        steering: Option<&pseudocost::SteeringTable>,
+        scoring: &policy::BranchScoringPolicy,
+    ) -> (f64, branch::BranchScoreOrigin) {
+        let down_frac = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Down);
+        let up_frac = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Up);
+        let floor = pseudocost::GLOBAL_FALLBACK_FLOOR;
+
+        let global_down = steering
+            .and_then(|st| st.global_mean(branch::BranchDirection::Down))
+            .filter(|&(_, cnt)| global_priors_ppm.0.is_none() || cnt > 0)
+            .map(|(m, _)| m.max(floor))
+            .or_else(|| {
+                global_priors_ppm
+                    .0
+                    .map(|p| ((p as f64) / pseudocost::PPM_SCALE).max(floor))
+            })
+            .unwrap_or_else(|| 1.0_f64.max(floor));
+        let global_up = steering
+            .and_then(|st| st.global_mean(branch::BranchDirection::Up))
+            .filter(|&(_, cnt)| global_priors_ppm.1.is_none() || cnt > 0)
+            .map(|(m, _)| m.max(floor))
+            .or_else(|| {
+                global_priors_ppm
+                    .1
+                    .map(|p| ((p as f64) / pseudocost::PPM_SCALE).max(floor))
+            })
+            .unwrap_or_else(|| 1.0_f64.max(floor));
+
+        let down_obs_mean = steering
+            .and_then(|st| st.side_mean(cand.col, branch::BranchDirection::Down))
+            .filter(|&(_, cnt)| cnt > 0)
+            .map(|(m, _)| m)
+            .or_else(|| {
+                entry
+                    .filter(|e| e.down_obs > 0)
+                    .map(|e| (e.down_ema_ppm as f64) / pseudocost::PPM_SCALE)
+            });
+        let up_obs_mean = steering
+            .and_then(|st| st.side_mean(cand.col, branch::BranchDirection::Up))
+            .filter(|&(_, cnt)| cnt > 0)
+            .map(|(m, _)| m)
+            .or_else(|| {
+                entry
+                    .filter(|e| e.up_obs > 0)
+                    .map(|e| (e.up_ema_ppm as f64) / pseudocost::PPM_SCALE)
+            });
+
+        let (down_psi, up_psi, origin) = match (down_obs_mean, up_obs_mean) {
+            (Some(d), Some(u)) => (d, u, branch::BranchScoreOrigin::PseudocostEstimate),
+            (Some(d), None) => (d, global_up, branch::BranchScoreOrigin::PseudocostEstimate),
+            (None, Some(u)) => (
+                global_down,
+                u,
+                branch::BranchScoreOrigin::PseudocostEstimate,
+            ),
+            (None, None) => (
+                global_down,
+                global_up,
+                branch::BranchScoreOrigin::ConflictInferenceHybrid,
+            ),
+        };
+
+        let d_gain = down_psi * down_frac;
+        let u_gain = up_psi * up_frac;
+        let total = pseudocost::score_from_gains(cand, d_gain, u_gain, steering, scoring);
+
+        (total, origin)
+    }
+
+    fn score_candidate_ppm(
+        cand: &branch::BranchCandidate,
+        entry: Option<&branch::PseudocostEntry>,
+        global_priors_ppm: (Option<u64>, Option<u64>),
+        scoring: &policy::BranchScoringPolicy,
+    ) -> (u64, branch::BranchScoreOrigin) {
+        let (score, origin) = score_candidate(cand, entry, global_priors_ppm, None, scoring);
+
+        (pseudocost::float_to_clamped_ppm(score), origin)
+    }
 
     fn global_fallback_mean(table: &branch::PseudocostTable, dir: branch::BranchDirection) -> f64 {
         let observed = match dir {
@@ -293,7 +366,7 @@ mod tests {
             inference_gain_ppm: 0,
             priority_class: metadata::PriorityClass::new(0),
         };
-        let entry = branch::PseudocostEntry::from_means(1_000, 5_000, 4, 4);
+        let entry = entry_from_means(1_000, 5_000, 4, 4);
         assert_eq!(
             pseudocost::preferred_direction(&cand, Some(&entry)),
             branch::BranchDirection::Down
@@ -367,7 +440,7 @@ mod tests {
         assert!(mid_infer_score < mid_score * 1.0001);
 
         // Pure product score: observed 1.0 unit gain at 0.5 yields 0.5 * 0.5 = 0.25 (250,000 PPM).
-        let obs_entry = branch::PseudocostEntry::from_means(1_000_000, 1_000_000, 1, 1);
+        let obs_entry = entry_from_means(1_000_000, 1_000_000, 1, 1);
         let (obs_score, obs_origin) =
             score_candidate(&cand_mid, Some(&obs_entry), (None, None), None, &scoring);
         assert_eq!(obs_origin, branch::BranchScoreOrigin::PseudocostEstimate);
@@ -398,8 +471,8 @@ mod tests {
         assert!(sc_b > 1e-12);
 
         // Sub-unit symmetric gains (0.1 * 0.1 = 0.01) beat lopsided (0.5 * 1e-6 = 5e-7).
-        let balanced_small = branch::PseudocostEntry::from_means(200_000, 200_000, 2, 2);
-        let lopsided_zero = branch::PseudocostEntry::from_means(1_000_000, 0, 2, 2);
+        let balanced_small = entry_from_means(200_000, 200_000, 2, 2);
+        let lopsided_zero = entry_from_means(1_000_000, 0, 2, 2);
         let (bal_score, _) = score_candidate(
             &cand_mid,
             Some(&balanced_small),
@@ -419,7 +492,7 @@ mod tests {
             "balanced small gains ({bal_score}) must beat lopsided zero gain ({lop_score})"
         );
 
-        let one_sided = branch::PseudocostEntry::from_means(200_000, 0, 2, 0);
+        let one_sided = entry_from_means(200_000, 0, 2, 0);
         let (with_global, _) = score_candidate_ppm(
             &cand_mid,
             Some(&one_sided),
@@ -444,14 +517,15 @@ mod tests {
             st.step_conflict_decay();
         }
         st.bump_conflict(c1, 1.0);
-        assert!((st.conflict_norm(c1) - 1.0).abs() < 1e-12);
-        assert!(st.conflict_norm(c0) < 1.0);
+        assert!((st.conflict_norm_of(st.column(c1)) - 1.0).abs() < 1e-12);
+        assert!(st.conflict_norm_of(st.column(c0)) < 1.0);
         st.record_closure(c0);
-        assert!(st.closure_bonus(c0) > 0.0 && st.closure_bonus(c0) < 1.0);
+        let c0_bonus = pseudocost::SteeringTable::closure_bonus_of(st.column(c0));
+        assert!(c0_bonus > 0.0 && c0_bonus < 1.0);
         st.record_inference(c0, 4.0);
         st.record_inference(c1, 2.0);
-        assert!((st.inference_norm(c0) - 1.0).abs() < 1e-12);
-        assert!((st.inference_norm(c1) - 0.5).abs() < 1e-12);
+        assert!((st.inference_norm_of(st.column(c0)) - 1.0).abs() < 1e-12);
+        assert!((st.inference_norm_of(st.column(c1)) - 0.5).abs() < 1e-12);
 
         // Multiplicative + additive auxiliary tie-break preserves ordering both for large bases
         // (`base >= 1e3`) and for zero-gain bases (`base = 1e-12`).
@@ -639,14 +713,14 @@ mod tests {
         let (s_mid, _) = score_candidate(
             &cand_mid,
             None,
-            table.global_directional_means_ppm(),
+            (table.global_down_mean_ppm(), table.global_up_mean_ppm()),
             Some(&steering),
             &scoring,
         );
         let (s_near, _) = score_candidate(
             &cand_near,
             None,
-            table.global_directional_means_ppm(),
+            (table.global_down_mean_ppm(), table.global_up_mean_ppm()),
             Some(&steering),
             &scoring,
         );
@@ -872,20 +946,20 @@ mod tests {
         // Normal updates + rescale on `>= RESCALE_LIMIT` preserve ratios and fresh-column updates.
         st.bump_conflict(c0, 2.0);
         st.bump_conflict(c0, 2.0);
-        assert!((st.conflict_norm(c0) - 1.0).abs() < 1e-12);
+        assert!((st.conflict_norm_of(st.column(c0)) - 1.0).abs() < 1e-12);
         st.bump_conflict(c1, 5e99);
         st.bump_conflict(c1, 6e99);
         assert!(st.has_conflicts());
-        assert!((st.conflict_norm(c1) - 1.0).abs() < 1e-12);
-        assert!(st.conflict_norm(c0) < 1e-12);
+        assert!((st.conflict_norm_of(st.column(c1)) - 1.0).abs() < 1e-12);
+        assert!(st.conflict_norm_of(st.column(c0)) < 1e-12);
 
         st.record_inference(c0, 3.0);
         st.record_inference(c0, 1.0);
-        assert!((st.inference_norm(c0) - 1.0).abs() < 1e-12);
+        assert!((st.inference_norm_of(st.column(c0)) - 1.0).abs() < 1e-12);
         st.record_inference(c2, 5e99);
         st.record_inference(c2, 6e99);
         assert!(st.has_inferences());
-        assert!((st.inference_norm(c2) - 1.0).abs() < 1e-12);
-        assert!(st.inference_norm(c0) < 1e-12);
+        assert!((st.inference_norm_of(st.column(c2)) - 1.0).abs() < 1e-12);
+        assert!(st.inference_norm_of(st.column(c0)) < 1e-12);
     }
 }

@@ -7,7 +7,7 @@ use milp_core::problem::{builder, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 use milp_exact::number;
 
-use crate::branch::{eval, state, store, trail, tree_cuts};
+use crate::branch::{eval, state, store};
 
 #[test]
 fn bound_dominance_checks_at_most_and_strictly_better_incumbent() {
@@ -152,7 +152,7 @@ fn post_cut_lp_resolve_respects_remaining_frame_budget() {
         mip.cuts.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
         let mut lp =
             session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
-        let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+        let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let session::LpOutcome::Optimal { primal, .. } = lp
             .solve(
@@ -186,7 +186,7 @@ fn post_cut_lp_resolve_respects_remaining_frame_budget() {
         let mut unframed_pool = pool::CutPool::with_capacity(64);
         let mut unframed_metrics = kernel_metrics::MetricsDelta::new();
         let before_unframed = clk.spent_sub_ticks();
-        let unframed_res = tree_cuts::run_node_cut_round(
+        let unframed_res = crate::branch::test_helpers::run_node_cut_round(
             eval::NodeCutRoundRequest {
                 ctx: &ctx,
                 node: &node,
@@ -216,7 +216,7 @@ fn post_cut_lp_resolve_respects_remaining_frame_budget() {
         let mut framed_metrics = kernel_metrics::MetricsDelta::new();
         let frame_cap = (total_unframed_sub / 2).max(1);
         let mut frame = clk.push_frame_sub_ticks(frame_cap);
-        let framed_res = tree_cuts::run_node_cut_round(
+        let framed_res = crate::branch::test_helpers::run_node_cut_round(
             eval::NodeCutRoundRequest {
                 ctx: &ctx,
                 node: &node,
@@ -294,7 +294,7 @@ fn collect_fractional_candidates_basic_matches_dense_across_width_ladder() {
         )
         .unwrap();
         let prob = Arc::new(b.build().unwrap());
-        let tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let tr = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
         let lp_pol = policy::LpBridgePolicy::default();
         let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
         let req = session::LpRequest::from_policy(&lp_pol);

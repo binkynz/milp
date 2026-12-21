@@ -43,21 +43,6 @@ pub fn compute_unit_gain_f64(
     }
 }
 
-/// Converts a parent-to-child objective gain `(child_obj - parent_obj).max(0)` and LP fractional
-/// displacement into parts-per-million unit pseudocost gain.
-#[expect(dead_code, reason = "retained pseudocost scoring helper")]
-#[must_use]
-pub fn compute_unit_gain_ppm(
-    lp_value: f64,
-    parent_obj: f64,
-    child_obj: f64,
-    dir: branch::BranchDirection,
-) -> u64 {
-    let unit = compute_unit_gain_f64(lp_value, parent_obj, child_obj, dir);
-
-    float_to_clamped_ppm(unit)
-}
-
 /// Pre-resolved global `(down_prior, up_prior)` unit pseudocost priors using [`SteeringTable`]
 /// first when populated and falling back to [`branch::PseudocostTable`] or `1.0`.
 #[inline]
@@ -162,86 +147,6 @@ pub fn estimate(
     (per_unit * distance).max(0.0)
 }
 
-/// Computes full-precision `f64` branching score `d.max(1e-6) * u.max(1e-6)` plus additive
-/// normalized auxiliary tie-breaking from conflict, closure, inference, and fractionality.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-#[must_use]
-pub fn score_candidate(
-    cand: &branch::BranchCandidate,
-    entry: Option<&branch::PseudocostEntry>,
-    global_priors_ppm: (Option<u64>, Option<u64>),
-    steering: Option<&SteeringTable>,
-    scoring: &policy::BranchScoringPolicy,
-) -> (f64, branch::BranchScoreOrigin) {
-    let down_frac = fractional_step(cand.lp_value, branch::BranchDirection::Down);
-    let up_frac = fractional_step(cand.lp_value, branch::BranchDirection::Up);
-    let floor = GLOBAL_FALLBACK_FLOOR;
-
-    let global_down = steering
-        .and_then(|st| st.global_mean(branch::BranchDirection::Down))
-        .filter(|&(_, cnt)| global_priors_ppm.0.is_none() || cnt > 0)
-        .map(|(m, _)| m.max(floor))
-        .or_else(|| {
-            global_priors_ppm
-                .0
-                .map(|p| ((p as f64) / PPM_SCALE).max(floor))
-        })
-        .unwrap_or_else(|| 1.0_f64.max(floor));
-    let global_up = steering
-        .and_then(|st| st.global_mean(branch::BranchDirection::Up))
-        .filter(|&(_, cnt)| global_priors_ppm.1.is_none() || cnt > 0)
-        .map(|(m, _)| m.max(floor))
-        .or_else(|| {
-            global_priors_ppm
-                .1
-                .map(|p| ((p as f64) / PPM_SCALE).max(floor))
-        })
-        .unwrap_or_else(|| 1.0_f64.max(floor));
-
-    let down_obs_mean = steering
-        .and_then(|st| st.side_mean(cand.col, branch::BranchDirection::Down))
-        .filter(|&(_, cnt)| cnt > 0)
-        .map(|(m, _)| m)
-        .or_else(|| {
-            entry
-                .filter(|e| e.down_obs > 0)
-                .map(|e| (e.down_ema_ppm as f64) / PPM_SCALE)
-        });
-    let up_obs_mean = steering
-        .and_then(|st| st.side_mean(cand.col, branch::BranchDirection::Up))
-        .filter(|&(_, cnt)| cnt > 0)
-        .map(|(m, _)| m)
-        .or_else(|| {
-            entry
-                .filter(|e| e.up_obs > 0)
-                .map(|e| (e.up_ema_ppm as f64) / PPM_SCALE)
-        });
-
-    let (down_psi, up_psi, origin) = match (down_obs_mean, up_obs_mean) {
-        (Some(d), Some(u)) => (d, u, branch::BranchScoreOrigin::PseudocostEstimate),
-        (Some(d), None) => (d, global_up, branch::BranchScoreOrigin::PseudocostEstimate),
-        (None, Some(u)) => (
-            global_down,
-            u,
-            branch::BranchScoreOrigin::PseudocostEstimate,
-        ),
-        (None, None) => (
-            global_down,
-            global_up,
-            branch::BranchScoreOrigin::ConflictInferenceHybrid,
-        ),
-    };
-
-    let d_gain = down_psi * down_frac;
-    let u_gain = up_psi * up_frac;
-    let total = score_from_gains(cand, d_gain, u_gain, steering, scoring);
-
-    (total, origin)
-}
-
 /// Computes full-precision product score `d.max(1e-6) * u.max(1e-6)` plus additive normalized
 /// auxiliary tie-break from explicit `(down_gain, up_gain)` estimates using a pre-fetched column
 /// steering record when available.
@@ -312,24 +217,6 @@ pub fn score_from_gains(
     let steering_with_col = steering.map(|st| (st, st.column(cand.col)));
 
     score_from_gains_with_col(cand, down_gain, up_gain, steering_with_col, scoring)
-}
-
-/// Computes canonical product score in parts-per-million using observed directional means
-/// (falling back per unobserved side to `global_priors_ppm`), preserving external compatibility.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test compatibility entry point")
-)]
-#[must_use]
-pub fn score_candidate_ppm(
-    cand: &branch::BranchCandidate,
-    entry: Option<&branch::PseudocostEntry>,
-    global_priors_ppm: (Option<u64>, Option<u64>),
-    scoring: &policy::BranchScoringPolicy,
-) -> (u64, branch::BranchScoreOrigin) {
-    let (score, origin) = score_candidate(cand, entry, global_priors_ppm, None, scoring);
-
-    (float_to_clamped_ppm(score), origin)
 }
 
 /// Chooses the preferred plunge child direction (`Down` or `Up`) for candidate `cand`.

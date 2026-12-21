@@ -2,7 +2,7 @@
 //! normalized disjunctive conflict clauses for 1-UIP resolution.
 
 use milp_core::domain;
-use milp_core::problem::{self, column, constraint};
+use milp_core::problem::{column, constraint};
 use milp_model::kernel::{model, structure, trail as kernel_trail};
 
 use crate::branch::{trail, validity_guard};
@@ -594,23 +594,6 @@ fn compute_row_extrema(
     }
 
     Some((min_act, free_min, max_act, free_max))
-}
-
-/// Finds the dense zero-based linear constraint index matching canonical constraint identifier `cid`.
-#[expect(dead_code, reason = "retained conflict explanation helper")]
-#[must_use]
-pub fn find_linear_row_slot(prob: &problem::Problem, cid: constraint::Id) -> Option<usize> {
-    let mut slot = 0_usize;
-    for (id, con) in prob.constraints().iter() {
-        if con.as_linear().is_some() {
-            if id == cid {
-                return Some(slot);
-            }
-            slot = slot.saturating_add(1);
-        }
-    }
-
-    None
 }
 
 #[cfg(test)]

@@ -271,8 +271,6 @@ pub enum UnsolvedContinuation {
     ClosedDominated,
     /// Fallback branching selected an unfixed column to split the node immediately.
     Branched {
-        /// Fallback branching step summary.
-        step: Box<branch::BranchStep>,
         /// Child nodes ordered by canonical fallback direction.
         children: Vec<store::StoredNode>,
     },
@@ -331,11 +329,7 @@ pub fn resolve_unsolved_continuation(
         allocator,
         clock,
     ) {
-        let step = fallback_branch_step(&children, partial_lb);
-        return UnsolvedContinuation::Branched {
-            step: Box::new(step),
-            children,
-        };
+        return UnsolvedContinuation::Branched { children };
     }
 
     let updated = req.node.clone().with_basis(Some(parent_basis));

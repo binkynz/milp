@@ -38,7 +38,7 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
-    let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+    let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
     let mut cpool = pool::CutPool::with_capacity(64);
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     let mut metrics_delta = milp_model::kernel::metrics::MetricsDelta::default();
@@ -62,7 +62,7 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
     // First two zero-yield nodes run separation and trigger per-family cooldown (1 node) while
     // keeping `cuts_active == true` (within work-share budget) and caching static bases.
     for _ in 0..2 {
-        let _ = eval::solve_relaxation_with_tree_cuts(
+        let _ = crate::branch::test_helpers::solve_relaxation_with_tree_cuts(
             req,
             &tr,
             &mut lp,
@@ -89,7 +89,7 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
         .get(milp_model::kernel::metrics::Phase::TreeCuts.index())
         .copied()
         .unwrap_or(0);
-    let _ = eval::solve_relaxation_with_tree_cuts(
+    let _ = crate::branch::test_helpers::solve_relaxation_with_tree_cuts(
         req,
         &tr,
         &mut lp,
@@ -112,7 +112,7 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
     assert_eq!(cut_sched.rounds_completed(), 2);
     assert_eq!(tree_cuts_before_cd, tree_cuts_after_cd);
 
-    let _ = eval::solve_relaxation_with_tree_cuts(
+    let _ = crate::branch::test_helpers::solve_relaxation_with_tree_cuts(
         req,
         &tr,
         &mut lp,
@@ -133,7 +133,7 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
     // cumulative tree cuts exceed the share allowance.
     tree_cuts.cum_tree_cuts_sub = clock::DetClock::work_units_to_sub_ticks(32_768);
     let rounds_before_gate = cut_sched.rounds_completed();
-    let _ = eval::solve_relaxation_with_tree_cuts(
+    let _ = crate::branch::test_helpers::solve_relaxation_with_tree_cuts(
         req,
         &tr,
         &mut lp,
@@ -154,7 +154,7 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
     // Resetting `cut_sched` clears `tree_cuts` cleanly for a new search phase.
     cut_sched = scheduler::CutSchedulerState::new(mip.cuts.strategy);
     tree_cuts.sync_reset_if_cleared(&cut_sched);
-    let _ = eval::solve_relaxation_with_tree_cuts(
+    let _ = crate::branch::test_helpers::solve_relaxation_with_tree_cuts(
         req,
         &tr,
         &mut lp,
@@ -203,7 +203,7 @@ fn tree_cut_round_passes_live_tableau_to_separate_gomory_cuts() {
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
-    let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+    let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
     let mut cpool = pool::CutPool::with_capacity(64);
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     let session::LpOutcome::Optimal { primal, .. } = lp
@@ -223,7 +223,7 @@ fn tree_cut_round_passes_live_tableau_to_separate_gomory_cuts() {
     let mut cuts_policy = mip.cuts;
     cuts_policy.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
     let mut metrics_delta = milp_model::kernel::metrics::MetricsDelta::default();
-    let res = crate::branch::tree_cuts::run_node_cut_round(
+    let res = crate::branch::test_helpers::run_node_cut_round(
         eval::NodeCutRoundRequest {
             ctx: &ctx,
             node: &node,
@@ -274,7 +274,7 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
-    let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+    let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
     let mut cpool = pool::CutPool::with_capacity(64);
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     let mut metrics_delta = milp_model::kernel::metrics::MetricsDelta::default();
@@ -416,7 +416,7 @@ fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shall
     let mut mip = policy::MipPolicy::default();
     mip.cuts.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
-    let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+    let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
     let mut cpool = pool::CutPool::with_capacity(64);
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     let mut metrics_delta = milp_model::kernel::metrics::MetricsDelta::default();
@@ -440,7 +440,7 @@ fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shall
         lp_cutoff: None,
         cancel: None,
     };
-    let _ = eval::solve_relaxation_with_tree_cuts(
+    let _ = crate::branch::test_helpers::solve_relaxation_with_tree_cuts(
         deep_req,
         &tr,
         &mut lp,
@@ -517,7 +517,7 @@ fn tree_cut_controller_advances_global_bound_avoids_nnz_ratchet_and_respects_all
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+    let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
     let mut cpool = pool::CutPool::with_capacity(32);
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
@@ -668,7 +668,7 @@ fn dominated_and_disabled_nodes_pay_zero_tree_cut_scan_ticks() {
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
     let ctx = state::LevelContext::new(bundle, 0, None);
     let mip = policy::MipPolicy::default();
-    let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+    let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
     // Append dynamic cut rows onto the LP session so `dynamic_cut_footprint().2 > 0`.
     let _ = lp

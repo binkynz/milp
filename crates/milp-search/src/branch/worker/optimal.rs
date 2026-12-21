@@ -181,7 +181,7 @@ pub(super) fn handle_optimal_node(
                     )
                 };
                 let kind = match split {
-                    Some((step, children)) => NodeStepKind::Branched { step, children },
+                    Some((_, children)) => NodeStepKind::Branched { children },
                     None => learning::build_paused_step_kind(
                         node,
                         worker,
@@ -285,16 +285,15 @@ pub(super) fn handle_optimal_node(
                         objective_approx,
                         cancel: tables.cancel,
                     };
-                    let kind = if let Some((step, children)) =
-                        eval::fallback_branch_rejected_integral(
-                            fb_req,
-                            active_primals,
-                            &worker.relaxation.trail,
-                            &mut worker.relaxation.lp,
-                            &mut worker.runtime.node_allocator,
-                            &mut worker.runtime.clock,
-                        ) {
-                        NodeStepKind::Branched { step, children }
+                    let kind = if let Some((_, children)) = eval::fallback_branch_rejected_integral(
+                        fb_req,
+                        active_primals,
+                        &worker.relaxation.trail,
+                        &mut worker.relaxation.lp,
+                        &mut worker.runtime.node_allocator,
+                        &mut worker.runtime.clock,
+                    ) {
+                        NodeStepKind::Branched { children }
                     } else {
                         NodeStepKind::IntegralRejected {
                             closure_proof: eval::LeafClosureProof::Unproved,
@@ -470,7 +469,6 @@ pub(super) fn handle_optimal_node(
             second = second.with_branch_lp_value(branch_lp_value);
             Ok(OptimalDisposition::Finished(Box::new(
                 NodeStepKind::Branched {
-                    step,
                     children: vec![first, second],
                 },
             )))

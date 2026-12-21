@@ -2,7 +2,7 @@
 //! exact-vs-steering origin metadata, symmetry taint bits, and pending bound delta records.
 
 use milp_core::domain;
-use milp_core::problem::{self, column, objective};
+use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::{model, trail as kernel_trail};
 use milp_model::lp_bridge::session;
@@ -18,47 +18,6 @@ pub enum BoxOrigin {
     Exact,
     /// Steering-only bound introduced on a free variable side or non-certified reduction.
     Steered,
-}
-
-/// Origin category for global or search-node bound tightenings applied to the trail.
-#[non_exhaustive]
-#[expect(dead_code, reason = "retained fixing-origin contract enum")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FixingOrigin {
-    /// Root relaxation or branching-node reduced-cost domain tightening.
-    ReducedCost,
-    /// Global unary conflict clause.
-    GlobalClause,
-    /// Static orbitopal or lexicographic symmetry breaking.
-    SymmetryOrder,
-    /// Dynamic orbital symmetry stabilization along the search path.
-    SymmetryDynamic,
-}
-
-impl FixingOrigin {
-    /// Returns whether this origin introduces subtree/orbital symmetry taint.
-    #[expect(dead_code, reason = "retained fixing-origin helper")]
-    #[must_use]
-    pub const fn is_symmetry_tainted(self) -> bool {
-        matches!(self, Self::SymmetryOrder | Self::SymmetryDynamic)
-    }
-
-    /// Maps into [`kernel_trail::TrailReason`] for unified conflict analysis.
-    #[expect(dead_code, reason = "retained fixing-origin helper")]
-    #[must_use]
-    pub const fn to_trail_reason(
-        self,
-        active_level: objective::LevelId,
-    ) -> kernel_trail::TrailReason {
-        match self {
-            Self::ReducedCost => kernel_trail::TrailReason::ObjectiveCutoff {
-                level: active_level,
-            },
-            Self::GlobalClause | Self::SymmetryOrder | Self::SymmetryDynamic => {
-                kernel_trail::TrailReason::Decision
-            }
-        }
-    }
 }
 
 /// Serializable domain delta applied when descending from a parent node to a child node.
@@ -102,14 +61,6 @@ impl PendingBoundDelta {
     #[must_use]
     pub const fn with_depth(mut self, depth: u32) -> Self {
         self.depth = Some(depth);
-        self
-    }
-
-    /// Records whether the sibling subtree opposite this decision delta has been closed.
-    #[expect(dead_code, reason = "retained bound-delta builder")]
-    #[must_use]
-    pub const fn with_sibling_explored(mut self, sibling_explored: bool) -> Self {
-        self.sibling_explored = sibling_explored;
         self
     }
 
@@ -209,14 +160,12 @@ pub struct BranchTrail {
     inner: kernel_trail::Trail,
     col_meta: Vec<ColSideMeta>,
     meta_undo: Vec<MetaUndo>,
-    #[expect(dead_code, reason = "retained root validity anchor on trail")]
-    base_validity: validity::Validity,
 }
 
 impl BranchTrail {
     /// Initializes a root trail from a lowered canonical [`model::Model`].
     #[must_use]
-    pub fn from_model(km: &model::Model, base_validity: validity::Validity) -> Self {
+    pub fn from_model(km: &model::Model, _base_validity: validity::Validity) -> Self {
         let col_meta = km
             .columns()
             .iter()
@@ -249,19 +198,7 @@ impl BranchTrail {
             inner: kernel_trail::Trail::from_model(km),
             col_meta,
             meta_undo: Vec::new(),
-            base_validity,
         }
-    }
-
-    /// Initializes a root trail directly from a [`problem::Problem`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    pub fn from_problem(prob: &problem::Problem) -> Result<Self, model::ModelError> {
-        let km = model::Model::from_problem(prob)?;
-
-        Ok(Self::from_model(&km, prob.validity()))
     }
 
     /// Borrows the underlying [`kernel_trail::Trail`].
@@ -274,13 +211,6 @@ impl BranchTrail {
     #[must_use]
     pub fn kernel_mut(&mut self) -> &mut kernel_trail::Trail {
         &mut self.inner
-    }
-
-    /// Returns the root [`validity::Validity`] anchored to this trail.
-    #[expect(dead_code, reason = "retained trail validity accessor")]
-    #[must_use]
-    pub const fn base_validity(&self) -> validity::Validity {
-        self.base_validity
     }
 
     /// Current decision level depth (`0` at root).
@@ -307,24 +237,6 @@ impl BranchTrail {
         let cbox = self.inner.box_of(column)?;
 
         domain::Bounds::steered(cbox.lower, cbox.upper).ok()
-    }
-
-    /// Returns all active intervals as finite `(lower, upper)` pairs in column slot order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    #[must_use]
-    pub fn all_finite_bounds(&self) -> Vec<(i64, i64)> {
-        self.inner
-            .boxes()
-            .iter()
-            .map(|cb| {
-                let lo = cb.lower.finite().unwrap_or(-domain::BOUND_LIMIT);
-                let hi = cb.upper.finite().unwrap_or(domain::BOUND_LIMIT);
-                (lo, hi)
-            })
-            .collect()
     }
 
     /// Returns whether `(column, side)` carries [`BoxOrigin::Steered`] or [`BoxOrigin::Exact`].
@@ -552,7 +464,7 @@ mod tests {
         .unwrap();
         let prob = mb.build().unwrap();
 
-        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
         assert_eq!(
             tr.origin_of(x0, domain::Side::Lower),
             trail::BoxOrigin::Exact

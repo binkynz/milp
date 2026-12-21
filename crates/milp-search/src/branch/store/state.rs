@@ -112,20 +112,6 @@ impl Default for MemoryDfsGuard {
 }
 
 impl MemoryDfsGuard {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test compatibility entry point")
-    )]
-    pub(super) const fn with_watermarks(mut self, switch_at: usize, resume_at: usize) -> Self {
-        self.switch_limit = if switch_at < 2 { 2 } else { switch_at };
-        self.resume_limit = if resume_at >= self.switch_limit {
-            self.switch_limit.saturating_sub(1)
-        } else {
-            resume_at
-        };
-        self
-    }
-
     pub(super) fn update(&mut self, open_len: usize) {
         if open_len >= self.switch_limit {
             self.active = true;
