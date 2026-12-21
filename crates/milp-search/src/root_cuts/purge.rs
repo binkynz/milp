@@ -272,12 +272,11 @@ pub(super) fn resolve_after_purge(
         ));
     }
     let t_before = det_clock.spent_sub_ticks();
-    let req = root_lp_request(
-        mip_policy,
-        ctx.problems.problem.constraints().len(),
-        search::remaining_work_sub_ticks(mip_policy, global_clock),
-    );
-    let outcome = lp.solve(req, cancel, det_clock)?;
+    let rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+    let req = root_lp_request(mip_policy, ctx.problems.problem.constraints().len(), None);
+    let outcome = search::with_optional_stop_frame(det_clock, rem, |active_clk| {
+        lp.solve(req, cancel, active_clk)
+    })?;
     delta.lp_solves = delta.lp_solves.saturating_add(1);
     delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
     let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_before);
@@ -397,4 +396,251 @@ pub(crate) fn polish_root_lp_dual_bound(
         global_clock.merge_deltas([d]);
     }
     pol.apply_monotone(root_lb);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+    use milp_core::domain;
+    use milp_core::problem::{builder, column, constraint, objective};
+    use milp_cuts::control as scheduler;
+    use milp_cuts::pool;
+    use milp_model::kernel::{cert_policy, metrics};
+    use milp_model::lp_bridge::session;
+    use milp_model::policy;
+
+    use super::super::{phase, prepare, resolve_step};
+    use crate::branch::{reduced_costs, state, store, trail};
+
+    fn sample_cut_loop_fixture(
+        work_limit: Option<u64>,
+    ) -> (
+        state::LevelContext,
+        policy::MipPolicy,
+        session::LpSession,
+        trail::BranchTrail,
+        pool::CutPool,
+        reduced_costs::GlobalFixingTable,
+        clock::GlobalClock,
+        clock::DetClock,
+        metrics::MetricsDelta,
+        store::NodeAllocator,
+        super::super::ResumableRootCutLoopState,
+    ) {
+        let mut mb = builder::Builder::new();
+        let x = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).expect("x"))
+            .expect("x");
+        let y = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).expect("y"))
+            .expect("y");
+        mb.add_linear_domain(
+            vec![(x, 2), (y, 3)],
+            domain::Range::AtLeast(5),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("r");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1), (y, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mut mip = policy::MipPolicy::default();
+        mip.execution.work_limit = work_limit.map(policy::DetBudget::from_sub_ticks);
+        let lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+        let cut_pool = pool::CutPool::with_capacity(8);
+        let fixings = reduced_costs::GlobalFixingTable::new();
+        let global_clock = clock::GlobalClock::new(mip.execution.family_weights());
+        let det_clock = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let delta = metrics::MetricsDelta::new();
+        let mut node_allocator = store::NodeAllocator::new(0, 1);
+        let root_node = store::StoredNode::root(node_allocator.next_id(), 0);
+        let st = super::super::ResumableRootCutLoopState {
+            root_node,
+            last_primals: None,
+            controller: scheduler::CutLoopController::new(
+                mip.cuts,
+                scheduler::ContextMode::Root,
+                1,
+                2,
+                1_000,
+                None,
+            ),
+            counters: phase::RootCutCounters {
+                max_rounds: 4,
+                rounds_done: 0,
+                applied_refs_total: 0,
+                lazy_rounds_done: 0,
+            },
+            sync_phase: phase::RootCutSyncPhase::Steady,
+            best_reduced_costs: None,
+            ledger: phase::AppliedCutLedger::default(),
+        };
+        (
+            ctx,
+            mip,
+            lp,
+            root_trail,
+            cut_pool,
+            fixings,
+            global_clock,
+            det_clock,
+            delta,
+            node_allocator,
+            st,
+        )
+    }
+
+    #[test]
+    fn root_cuts_lp_steps_prefix_determinism_and_zero_post_stop_work() {
+        // 1) `ensure_lp_primals_step` with zero remaining budget performs zero LP work.
+        let (
+            ctx,
+            mip,
+            mut lp,
+            mut root_trail,
+            mut cut_pool,
+            mut fixings,
+            mut global_clock,
+            mut det_clock,
+            mut delta,
+            mut node_allocator,
+            mut st,
+        ) = sample_cut_loop_fixture(Some(1));
+        let mut seed_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        seed_clk.record(clock::CounterFamily::Scan, 1);
+        global_clock.merge_deltas([seed_clk.take_delta()]);
+        let lctx = super::super::CutLoopCtx {
+            ctx: &ctx,
+            mip_policy: &mip,
+            cert_pol: cert_policy::CertificationPolicy::from_policy(mip.cert),
+            initial_incumbent: None,
+            exact_held: &[],
+            has_frac_lazy: false,
+            initial_nnz: 2,
+            max_lp_seed: 100,
+            cancel: None,
+        };
+        let mut muts = super::super::CutLoopMut {
+            lp: &mut lp,
+            root_trail: &mut root_trail,
+            cut_pool: &mut cut_pool,
+            fixings: &mut fixings,
+            global_clock: &mut global_clock,
+            det_clock: &mut det_clock,
+            delta: &mut delta,
+            node_allocator: &mut node_allocator,
+        };
+        let flow0 = prepare::ensure_lp_primals_step(&lctx, &mut muts, &mut st).expect("step0");
+        assert!(matches!(
+            flow0,
+            prepare::StepFlow::Return(super::super::RootCutLoopOutcome::Stopped {
+                reason: clock::StopReason::WorkLimit,
+                ..
+            })
+        ));
+        assert_eq!(muts.delta.lp_solves, 0);
+        assert_eq!(muts.det_clock.spent_sub_ticks(), 0);
+
+        // 2) `L1 < L2 < Unlimited` prefix determinism across `ensure_lp_primals_step`,
+        //    `resolve_after_cuts_step`, and `resolve_after_purge`.
+        let run_step_suite = |limit: Option<u64>| {
+            let (
+                ctx,
+                mip,
+                mut lp,
+                mut root_trail,
+                mut cut_pool,
+                mut fixings,
+                mut global_clock,
+                mut det_clock,
+                mut delta,
+                mut node_allocator,
+                mut st,
+            ) = sample_cut_loop_fixture(limit);
+            let lctx = super::super::CutLoopCtx {
+                ctx: &ctx,
+                mip_policy: &mip,
+                cert_pol: cert_policy::CertificationPolicy::from_policy(mip.cert),
+                initial_incumbent: None,
+                exact_held: &[],
+                has_frac_lazy: false,
+                initial_nnz: 2,
+                max_lp_seed: 100,
+                cancel: None,
+            };
+            let mut muts = super::super::CutLoopMut {
+                lp: &mut lp,
+                root_trail: &mut root_trail,
+                cut_pool: &mut cut_pool,
+                fixings: &mut fixings,
+                global_clock: &mut global_clock,
+                det_clock: &mut det_clock,
+                delta: &mut delta,
+                node_allocator: &mut node_allocator,
+            };
+            let f1 = prepare::ensure_lp_primals_step(&lctx, &mut muts, &mut st).expect("f1");
+            if !matches!(f1, prepare::StepFlow::Continue) {
+                return (
+                    false,
+                    matches!(
+                        f1,
+                        prepare::StepFlow::Return(super::super::RootCutLoopOutcome::Stopped {
+                            reason: clock::StopReason::WorkLimit,
+                            ..
+                        })
+                    ),
+                    None,
+                    None,
+                    muts.delta.lp_solves,
+                    muts.delta.simplex_pivots,
+                    muts.global_clock.cumulative_sub_ticks(),
+                );
+            }
+            let f2 = resolve_step::resolve_after_cuts_step(&lctx, &mut muts, &mut st, 1, 2, 1)
+                .expect("f2");
+            assert!(matches!(f2, prepare::StepFlow::Continue));
+            let f3 = super::resolve_after_purge(
+                super::PurgeResolveEnv {
+                    ctx: lctx.ctx,
+                    mip_policy: lctx.mip_policy,
+                    initial_incumbent: lctx.initial_incumbent,
+                    has_frac_lazy: lctx.has_frac_lazy,
+                },
+                muts.lp,
+                &mut st.root_node,
+                (muts.det_clock, muts.global_clock, muts.delta, lctx.cancel),
+            )
+            .expect("f3");
+            assert!(matches!(f3, super::PurgeResolveResult::Resolved { .. }));
+            (
+                true,
+                false,
+                st.last_primals.clone(),
+                st.root_node.bound.lower.clone(),
+                muts.delta.lp_solves,
+                muts.delta.simplex_pivots,
+                muts.global_clock.cumulative_sub_ticks(),
+            )
+        };
+
+        let unlim = run_step_suite(None);
+        assert!(unlim.0);
+        let l2 = unlim.6.saturating_mul(2).max(1);
+        let bounded = run_step_suite(Some(l2));
+        assert_eq!(bounded, unlim);
+
+        let tight = run_step_suite(Some(1));
+        assert!(!tight.0);
+        assert!(tight.1);
+    }
 }

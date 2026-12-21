@@ -25,7 +25,7 @@ pub(crate) fn run_bounded_presolve(
     let (global_clock, pre_clk) = clocks;
     let t_pre = pre_clk.spent_sub_ticks();
     let out = if let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock) {
-        let mut frame = pre_clk.push_frame_sub_ticks(rem);
+        let mut frame = pre_clk.push_stop_frame_sub_ticks(rem);
         let res = presolve::Presolve::run_with_ablation(
             problem,
             presolve_pol,

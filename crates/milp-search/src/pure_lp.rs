@@ -136,14 +136,11 @@ pub(crate) fn solve_pure_lp_with_held_levels(
         ));
     }
 
-    // The LP is the whole solve: bound it and its exact verification together by the root-stage
-    // and global work budgets only, not by the per-node work cap.
-    let remaining = search::remaining_work_sub_ticks(mip_policy, global_clock);
-    let mut req =
-        root_cuts::purge::root_lp_request(mip_policy, problem.constraints().len(), remaining);
+    // The LP is the whole solve: keep the planning budget strictly policy-derived (root-stage cap
+    // only, never global remaining work) and enforce global/level limits via stop-only frames.
+    let mut req = root_cuts::purge::root_lp_request(mip_policy, problem.constraints().len(), None);
     let allowance = helpers::Allowance {
-        cap: (mip_policy.search.budgets.root_stage_cap.is_some() || remaining.is_some())
-            .then_some(req.work),
+        cap: mip_policy.search.budgets.root_stage_cap.map(|_| req.work),
         start: global_clock.cumulative_sub_ticks(),
     };
     // Simplex pivots are bounded by the work allowance; the per-node pivot cap does not apply.
@@ -247,10 +244,12 @@ fn run_lp(
     let weights = dispatch.mip_policy.execution.family_weights();
     let mut work_clock = clock::DetClock::new(clock::WorkerId::MAIN, weights);
     let cancel = dispatch.cancel;
-    let outcome = lp.solve(req, cancel, &mut work_clock)?;
-    let delta = work_clock.take_delta();
-    let spent = delta.sub_ticks();
-    global_clock.merge_deltas([delta]);
+    let before = global_clock.cumulative_sub_ticks();
+    let outcome =
+        helpers::run_in_stop_frame(dispatch.mip_policy, global_clock, &mut work_clock, |clk| {
+            lp.solve(req, cancel, clk)
+        })?;
+    let spent = global_clock.cumulative_sub_ticks().saturating_sub(before);
     global_metrics.record_phase(metrics::Phase::RootLp, spent);
     global_metrics.record_node_lp(spent);
 
@@ -269,7 +268,7 @@ fn settle(
         problem,
         active_level,
         held_levels,
-        lowered,
+        lowered: _,
         mip_policy,
         cancel,
         allowance,
@@ -297,91 +296,35 @@ fn settle(
                 ));
             }
 
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                let dual =
+                    safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+                return Ok(helpers::stopped_result(
+                    active_level,
+                    reason,
+                    dual,
+                    saved_basis,
+                    global_clock.level_sub_ticks(),
+                ));
+            }
+
             // Detect primal unboundedness when an unboxed LP landed against a steering side without
             // a valid finite safe dual bound. Never declare `Unbounded` without certifying exact
             // primal feasibility (either directly at the current vertex, via zero-objective LP, or
             // via ray-shifted feasibility).
             if safe_bound.is_none()
                 && !problem.boxed()
-                && let Some((ray, ray_vc)) = ray::detect_unbounded_ray_with_confirmation(
-                    problem,
-                    active_level,
-                    held_levels,
-                    lowered,
-                    mip_policy,
-                    cancel,
-                    &mut work_clock,
-                )?
-            {
-                let mut current_feasible = false;
-                if lp.last_vertex_confirmation()
-                    == simplex_solve::solution::VertexConfirmation::Confirmed
-                    && ray_vc == simplex_solve::solution::VertexConfirmation::Confirmed
-                {
-                    let bundle = state::ProblemBundle::unreduced(Arc::clone(problem))?;
-                    if let completion::CompletionStatus::OptimalExact { values } =
-                        milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
-                            lp,
-                            &bundle.kernel_model,
-                            allowance.left(global_clock),
-                            cancel,
-                            &mut work_clock,
-                        )
-                    {
-                        let ctx = state::LevelContext::new(bundle, active_level.slot(), None);
-                        let eval_req = candidate::EvalRequest {
-                            ctx: &ctx,
-                            lp_policy: &mip_policy.lp_bridge,
-                            incumbent_bound: None,
-                            incumbent_rank: None,
-                            incumbent_exact_rank: None,
-                            held_limits: &[],
-                            cutoff_rule: candidate::CutoffRule::AtMost,
-                            source: space::lazy::Source::Node,
-                        };
-                        let check_res = candidate::CandidateEvaluator::evaluate(
-                            eval_req,
-                            candidate::CandidatePoint::ReducedRational(values),
-                            cancel,
-                            &mut work_clock,
-                        );
-                        if let Some(ref inc) = check_res.incumbent {
-                            let families = problem.families().listed();
-                            current_feasible = ray
-                                .check_at_rationals_with_held_levels(
-                                    problem,
-                                    &inc.candidate.rational_values,
-                                    proof::RayCheck {
-                                        level: active_level,
-                                        effects: &[],
-                                        families: &families,
-                                        held_levels,
-                                    },
-                                )
-                                .is_ok();
-                        }
-                    }
-                }
-                if current_feasible {
-                    let rd = work_clock.take_delta();
-                    global_clock.merge_deltas([rd]);
-                    return Ok(feasibility::unbounded_pure_lp_result(
-                        active_level,
-                        ray,
-                        saved_basis,
-                        global_clock.level_sub_ticks(),
-                    ));
-                }
-                let feas = feasibility::prove_primal_feasibility(
+                && let Some(res) = helpers::try_settle_unbounded_ray(
                     dispatch,
-                    saved_basis,
-                    ray,
+                    lp,
+                    &saved_basis,
                     &mut work_clock,
                     global_clock,
-                )?;
-                let rd = work_clock.take_delta();
-                global_clock.merge_deltas([rd]);
-                return Ok(feas);
+                )?
+            {
+                return Ok(res);
             }
 
             if lp.last_vertex_confirmation()
@@ -389,8 +332,6 @@ fn settle(
             {
                 let dual =
                     safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
-                let rd = work_clock.take_delta();
-                global_clock.merge_deltas([rd]);
                 let stop = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
                 return Ok(helpers::stopped_result(
                     active_level,
@@ -404,18 +345,40 @@ fn settle(
             // The floating-point iterate is rarely exactly feasible, so verify the exact vertex of
             // the optimal basis first and fall back to the iterate only if that fails.
             let bundle = state::ProblemBundle::unreduced(Arc::clone(problem))?;
-            let point = match milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
-                lp,
-                &bundle.kernel_model,
-                allowance.left(global_clock),
-                cancel,
+            let cert_work = allowance.left(global_clock);
+            let cert_status = helpers::run_in_stop_frame(
+                mip_policy,
+                global_clock,
                 &mut work_clock,
-            ) {
+                |active_clk| {
+                    milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
+                        lp,
+                        &bundle.kernel_model,
+                        cert_work,
+                        cancel,
+                        active_clk,
+                    )
+                },
+            );
+            let point = match cert_status {
                 completion::CompletionStatus::OptimalExact { values } => {
                     candidate::CandidatePoint::ReducedRational(values)
                 }
                 completion::CompletionStatus::Infeasible
                 | completion::CompletionStatus::Undecided => {
+                    if let clock::CheckOutcome::Stop(reason) =
+                        search::check_budget(mip_policy, global_clock, cancel)
+                    {
+                        let dual = safe_bound
+                            .map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+                        return Ok(helpers::stopped_result(
+                            active_level,
+                            reason,
+                            dual,
+                            saved_basis,
+                            global_clock.level_sub_ticks(),
+                        ));
+                    }
                     candidate::CandidatePoint::OriginalRational(helpers::verify_or_convert_primals(
                         problem, &primal,
                     )?)
@@ -432,30 +395,50 @@ fn settle(
                 cutoff_rule: candidate::CutoffRule::AtMost,
                 source: space::lazy::Source::Node,
             };
-            let check_res =
-                candidate::CandidateEvaluator::evaluate(eval_req, point, cancel, &mut work_clock);
-            let eval_delta = work_clock.take_delta();
-            global_clock.merge_deltas([eval_delta]);
+            let check_res = helpers::run_in_stop_frame(
+                mip_policy,
+                global_clock,
+                &mut work_clock,
+                |active_clk| {
+                    candidate::CandidateEvaluator::evaluate(eval_req, point, cancel, active_clk)
+                },
+            );
 
             let safe_rat =
                 safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                return Ok(helpers::stopped_result(
+                    active_level,
+                    reason,
+                    safe_rat,
+                    saved_basis,
+                    global_clock.level_sub_ticks(),
+                ));
+            }
             // A dyadic safe bound cannot reach a non-dyadic optimum and is missing when an
             // unboxed column or steered row blocks it; the exact duals of the basis then bound the
             // level, and never close optimality without a proven dual bound reaching the vertex.
             let polish_work = allowance.left(global_clock);
             let exact_dual = || {
-                lp.exact_dual_polish(
-                    &ctx.problems.kernel_model,
-                    polish_work,
+                helpers::run_in_stop_frame(
+                    mip_policy,
+                    global_clock,
                     &mut work_clock,
-                    cancel,
+                    |active_clk| {
+                        lp.exact_dual_polish(
+                            &ctx.problems.kernel_model,
+                            polish_work,
+                            active_clk,
+                            cancel,
+                        )
+                    },
                 )
                 .map(|raw| ctx.objective.snap_rational_to_lattice(&raw))
             };
             let Some(inc_state) = check_res.incumbent else {
                 let dual = helpers::strongest_dual(safe_rat, None, exact_dual);
-                let polish_delta = work_clock.take_delta();
-                global_clock.merge_deltas([polish_delta]);
                 let stop = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
                 return Ok(helpers::stopped_result(
                     active_level,
@@ -469,8 +452,6 @@ fn settle(
             let exact_obj = inc_state.candidate.active_value.clone();
             let dual = helpers::strongest_dual(safe_rat, Some(&exact_obj), exact_dual);
             let verified_dual_gap = dual.as_ref().is_some_and(|b| b >= &exact_obj);
-            let polish_delta = work_clock.take_delta();
-            global_clock.merge_deltas([polish_delta]);
 
             let point_candidate = heur::PrimalCandidate {
                 values: inc_state.candidate.original_rational_values.clone(),
@@ -546,31 +527,42 @@ fn settle(
             verified: false, ..
         } => {
             if !problem.boxed() {
-                let ray_res = search::recession::ray_with_held_levels(
-                    problem,
-                    active_level,
-                    held_levels,
+                let ray_res = match helpers::run_in_stop_frame_checked(
                     mip_policy,
-                    cancel,
+                    global_clock,
                     &mut work_clock,
-                );
-                let rd = work_clock.take_delta();
-                global_clock.merge_deltas([rd]);
-                if let Some(ray) = ray_res? {
-                    let feas = feasibility::prove_primal_feasibility(
+                    cancel,
+                    |active_clk| {
+                        search::recession::ray_with_held_levels(
+                            problem,
+                            active_level,
+                            held_levels,
+                            mip_policy,
+                            cancel,
+                            active_clk,
+                        )
+                    },
+                ) {
+                    Ok(res) => res?,
+                    Err(reason) => {
+                        return Ok(helpers::stopped_result(
+                            active_level,
+                            reason,
+                            None,
+                            saved_basis,
+                            global_clock.level_sub_ticks(),
+                        ));
+                    }
+                };
+                if let Some(ray) = ray_res {
+                    return feasibility::prove_primal_feasibility(
                         dispatch,
                         saved_basis,
                         ray,
                         &mut work_clock,
                         global_clock,
                     );
-                    let rd = work_clock.take_delta();
-                    global_clock.merge_deltas([rd]);
-                    return feas;
                 }
-            } else {
-                let rd = work_clock.take_delta();
-                global_clock.merge_deltas([rd]);
             }
             Ok(helpers::stopped_result(
                 active_level,
@@ -770,5 +762,118 @@ mod tests {
         };
         let clk = clock::GlobalClock::with_historical(weights, u64::MAX / 2, Default::default());
         assert!(!uncapped.exhausted(&clk));
+    }
+
+    #[test]
+    fn pure_lp_prefix_determinism_across_stop_limits() {
+        let prob = free_column_lp();
+        let level = prob.objectives().levels().next().unwrap().0;
+
+        let run_with_limit = |limit: Option<u64>| {
+            let mut mip_policy = policy::MipPolicy::default();
+            mip_policy.execution.work_limit = limit.map(policy::DetBudget::from_sub_ticks);
+            let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+            let mut global_metrics = metrics::Metrics::new();
+            let res = solve_pure_lp(
+                &prob,
+                level,
+                &mip_policy,
+                None,
+                None,
+                &mut global_clock,
+                &mut global_metrics,
+            )
+            .unwrap();
+            (res, global_clock.cumulative_sub_ticks())
+        };
+
+        let (res_unlim, spent_unlim) = run_with_limit(None);
+        assert_eq!(res_unlim.outcome.status, search::SolveStatus::Optimal);
+        let l2 = spent_unlim.saturating_mul(2).max(1);
+        let (res_l2, spent_l2) = run_with_limit(Some(l2));
+        assert_eq!(res_l2.outcome.status, search::SolveStatus::Optimal);
+        assert_eq!(
+            res_l2.outcome.best_dual_bound,
+            res_unlim.outcome.best_dual_bound
+        );
+        assert_eq!(
+            res_l2.outcome.best_incumbent,
+            res_unlim.outcome.best_incumbent
+        );
+        assert_eq!(spent_l2, spent_unlim);
+
+        let (res_l1, _spent_l1) = run_with_limit(Some(1));
+        assert_eq!(
+            res_l1.outcome.status,
+            search::SolveStatus::UnsettledStopped {
+                reason: clock::StopReason::WorkLimit
+            }
+        );
+    }
+
+    #[test]
+    fn pure_lp_unbounded_prefix_determinism_across_stop_limits() {
+        let mut mb = builder::Builder::new();
+        let x = mb
+            .add_column(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x, 1)],
+            domain::Range::AtLeast(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let obj = mb.objective(vec![(x, -1)]).unwrap();
+        mb.level(objective::Level::new(
+            obj,
+            0_i128,
+            None,
+            objective::HoldRule::exact(),
+            None,
+            objective::Position::Last,
+        ))
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let level = prob.objectives().levels().next().unwrap().0;
+
+        let run_with_limit = |limit: Option<u64>| {
+            let mut mip_policy = policy::MipPolicy::default();
+            mip_policy.execution.work_limit = limit.map(policy::DetBudget::from_sub_ticks);
+            let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+            let mut global_metrics = metrics::Metrics::new();
+            let res = solve_pure_lp(
+                &prob,
+                level,
+                &mip_policy,
+                None,
+                None,
+                &mut global_clock,
+                &mut global_metrics,
+            )
+            .unwrap();
+            (res, global_clock.cumulative_sub_ticks())
+        };
+
+        let (res_unlim, spent_unlim) = run_with_limit(None);
+        assert_eq!(res_unlim.outcome.status, search::SolveStatus::Unbounded);
+        let l2 = spent_unlim.saturating_mul(2).max(1);
+        let (res_l2, spent_l2) = run_with_limit(Some(l2));
+        assert_eq!(res_l2.outcome.status, search::SolveStatus::Unbounded);
+        assert_eq!(spent_l2, spent_unlim);
+
+        let (res_l1, _spent_l1) = run_with_limit(Some(1));
+        assert_eq!(
+            res_l1.outcome.status,
+            search::SolveStatus::UnsettledStopped {
+                reason: clock::StopReason::WorkLimit
+            }
+        );
     }
 }

@@ -168,7 +168,7 @@ pub(crate) fn run_bounded_symmetry(
     clk: &mut clock::DetClock,
 ) -> Result<milp_sym::SymmetryDetection, crate::SearchError> {
     if let Some(cap) = remaining_cap {
-        let mut frame = clk.push_frame_sub_ticks(cap.max(1));
+        let mut frame = clk.push_stop_frame_sub_ticks(cap.max(1));
         let det = milp_sym::detect_symmetries(
             problem,
             mip_policy.symmetry,

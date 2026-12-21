@@ -372,18 +372,7 @@ pub(super) fn run_parallel_rounds(
                 });
             }
             let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-            let settle_cap = mip_policy
-                .search
-                .budgets
-                .root_stage_cap
-                .map(|c| {
-                    global_rem.map_or(c, |rem| {
-                        policy::DetBudget::from_sub_ticks(rem.max(1).min(c.sub_ticks()))
-                    })
-                })
-                .unwrap_or_else(|| {
-                    policy::DetBudget::from_sub_ticks(global_rem.unwrap_or(u64::MAX / 4).max(1))
-                });
+            let settle_cap = settle_cap_from_policy(mip_policy.search.budgets.root_stage_cap);
             let decision = search::with_optional_stop_frame(det_clock, global_rem, |active_clk| {
                 completion_working::settle_primary_or_adopt_aux(
                     primary_lp,
@@ -620,6 +609,22 @@ fn settle_primary_infeasible_outcome(verified: bool) -> Option<super::ParRootOut
     verified.then_some(super::ParRootOutcome::Infeasible)
 }
 
+/// Planning budget for `settle_primary_or_adopt_aux`, derived purely from policy so outer
+/// global work limits never enter the simplex planning frame (only the stop frame).
+pub(super) fn settle_cap_from_policy(
+    root_stage_cap: Option<policy::DetBudget>,
+) -> policy::DetBudget {
+    root_stage_cap
+        .map(|c| {
+            if c.sub_ticks() == 0 {
+                policy::DetBudget::from_sub_ticks(1)
+            } else {
+                c
+            }
+        })
+        .unwrap_or_else(|| policy::DetBudget::from_sub_ticks(u64::MAX / 4))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -723,5 +728,87 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(root_lp_ticks, global.cumulative_sub_ticks());
         assert!(root_lp_ticks > 0);
+    }
+
+    #[test]
+    fn settle_cap_ignores_global_remaining_and_preserves_prefix_determinism() {
+        use std::sync::Arc;
+
+        use milp_core::clock;
+        use milp_core::domain;
+        use milp_core::problem::{builder, column, constraint, objective};
+        use milp_model::lp_bridge::{completion_working, direct, session};
+        use milp_model::policy;
+
+        use crate as search;
+        use crate::branch::state;
+
+        // `settle_cap_from_policy` depends only on `root_stage_cap`, never on global remaining.
+        let unlim_cap = super::settle_cap_from_policy(None);
+        assert_eq!(unlim_cap, policy::DetBudget::from_sub_ticks(u64::MAX / 4));
+        let stage_cap = policy::DetBudget::from_ticks(512);
+        assert_eq!(super::settle_cap_from_policy(Some(stage_cap)), stage_cap);
+
+        let mut mb = builder::Builder::new();
+        let x = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).expect("x"))
+            .expect("x");
+        let y = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).expect("y"))
+            .expect("y");
+        mb.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("r");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 2), (y, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lo"));
+
+        let run_settle = |global_rem: Option<u64>| {
+            let pol = policy::MipPolicy::default();
+            let mut lp = session::LpSession::from_lowered(Arc::clone(&lowered), pol.lp_bridge);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+            let settle_cap = super::settle_cap_from_policy(pol.search.budgets.root_stage_cap);
+            let dec = search::with_optional_stop_frame(&mut clk, global_rem, |active_clk| {
+                completion_working::settle_primary_or_adopt_aux(
+                    &mut lp,
+                    policy::PositiveCount::const_new(64),
+                    settle_cap,
+                    None,
+                    pol.lp_bridge.aux_settle_adopt_settled,
+                    None,
+                    active_clk,
+                )
+            })
+            .expect("settle");
+            (dec, clk.spent_sub_ticks())
+        };
+
+        let (dec_unlim, spent_unlim) = run_settle(None);
+        assert!(matches!(
+            dec_unlim,
+            completion_working::SettleDecision::PrimaryOptimal { .. }
+        ));
+        let l2 = spent_unlim.saturating_mul(2).max(1);
+        let (dec_l2, spent_l2) = run_settle(Some(l2));
+        assert_eq!(dec_l2, dec_unlim);
+        assert_eq!(spent_l2, spent_unlim);
+
+        let (dec_l1, _spent_l1) = run_settle(Some(1));
+        assert!(matches!(
+            dec_l1,
+            completion_working::SettleDecision::Unsolved(milp_simplex::solve::Cause::Budget)
+        ));
     }
 }

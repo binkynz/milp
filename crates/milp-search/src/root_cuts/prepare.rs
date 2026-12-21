@@ -132,11 +132,25 @@ pub(super) fn ensure_lp_primals_step(
     }
 
     let prob = &lctx.ctx.problems.problem;
+    if let clock::CheckOutcome::Stop(reason) = purge::flush_clock_and_check(
+        muts.det_clock,
+        muts.global_clock,
+        lctx.mip_policy,
+        lctx.cancel,
+    ) {
+        let best_dual_bound = state.root_node.bound.lower.clone();
+        return Ok(StepFlow::Return(super::RootCutLoopOutcome::Stopped {
+            reason,
+            best_dual_bound,
+            state: None,
+        }));
+    }
     let t_init = muts.det_clock.spent_sub_ticks();
-    let rem_init =
-        search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock).map(|r| r.max(1));
-    let req = purge::root_lp_request(lctx.mip_policy, prob.constraints().len(), rem_init);
-    let out = muts.lp.solve(req, lctx.cancel, muts.det_clock)?;
+    let rem_init = search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock);
+    let req = purge::root_lp_request(lctx.mip_policy, prob.constraints().len(), None);
+    let out = search::with_optional_stop_frame(muts.det_clock, rem_init, |active_clk| {
+        muts.lp.solve(req, lctx.cancel, active_clk)
+    })?;
     muts.delta.lp_solves = muts.delta.lp_solves.saturating_add(1);
     muts.delta.simplex_pivots = muts
         .delta

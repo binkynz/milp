@@ -88,27 +88,48 @@ pub(super) fn prove_primal_feasibility(
         .map_or(active_level, |(id, _)| id);
     let zero_lowered = Arc::new(direct::lower_problem(&zero_prob)?);
     let mut zero_lp = session::LpSession::from_lowered(zero_lowered, mip_policy.lp_bridge);
-    let mut req = root_cuts::purge::root_lp_request(
-        mip_policy,
-        zero_prob.constraints().len(),
-        Some(allowance.left(global_clock).sub_ticks()),
-    );
+    let plan_rem = allowance
+        .cap
+        .map(|_| allowance.left(global_clock).sub_ticks());
+    let mut req =
+        root_cuts::purge::root_lp_request(mip_policy, zero_prob.constraints().len(), plan_rem);
     req.pivots = policy::PositiveCount::const_new(u32::MAX);
     req.bound_mode = policy::BoundEvalMode::Direct;
 
-    let mut out = zero_lp.solve(req, cancel, work_clock)?;
+    let mut out = helpers::run_in_stop_frame(mip_policy, global_clock, work_clock, |active_clk| {
+        zero_lp.solve(req, cancel, active_clk)
+    })?;
+    if let clock::CheckOutcome::Stop(reason) =
+        search::check_budget(mip_policy, global_clock, cancel)
+    {
+        return Ok(helpers::stopped_result(
+            active_level,
+            reason,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        ));
+    }
     if matches!(out, session::LpOutcome::Optimal { .. })
         && (zero_lp.last_vertex_confirmation()
             != simplex_solve::solution::VertexConfirmation::Confirmed
             || {
                 let bundle = state::ProblemBundle::unreduced(Arc::clone(&zero_prob))?;
+                let cert_work = allowance.left(global_clock);
                 !matches!(
-                    milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
-                        &zero_lp,
-                        &bundle.kernel_model,
-                        allowance.left(global_clock),
-                        cancel,
+                    helpers::run_in_stop_frame(
+                        mip_policy,
+                        global_clock,
                         work_clock,
+                        |active_clk| {
+                            milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
+                                &zero_lp,
+                                &bundle.kernel_model,
+                                cert_work,
+                                cancel,
+                                active_clk,
+                            )
+                        },
                     ),
                     completion::CompletionStatus::OptimalExact { .. }
                 )
@@ -129,8 +150,22 @@ pub(super) fn prove_primal_feasibility(
             }
             req.work =
                 policy::DetBudget::from_sub_ticks(allowance.left(global_clock).sub_ticks().max(1));
-            let next_out = zero_lp.solve(req, cancel, work_clock)?;
+            let next_out =
+                helpers::run_in_stop_frame(mip_policy, global_clock, work_clock, |active_clk| {
+                    zero_lp.solve(req, cancel, active_clk)
+                })?;
             out = next_out;
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                return Ok(helpers::stopped_result(
+                    active_level,
+                    reason,
+                    None,
+                    saved_basis,
+                    global_clock.level_sub_ticks(),
+                ));
+            }
             if matches!(out, session::LpOutcome::Infeasible { verified: true, .. }) {
                 break;
             }
@@ -141,6 +176,17 @@ pub(super) fn prove_primal_feasibility(
                 break;
             }
         }
+    }
+    if let clock::CheckOutcome::Stop(reason) =
+        search::check_budget(mip_policy, global_clock, cancel)
+    {
+        return Ok(helpers::stopped_result(
+            active_level,
+            reason,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        ));
     }
     match out {
         session::LpOutcome::Infeasible { verified: true, .. } => Ok(super::PureLpResult {
@@ -165,15 +211,29 @@ pub(super) fn prove_primal_feasibility(
                 == simplex_solve::solution::VertexConfirmation::Confirmed =>
         {
             let bundle = state::ProblemBundle::unreduced(Arc::clone(&zero_prob))?;
-            if let completion::CompletionStatus::OptimalExact { values } =
-                milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
-                    &zero_lp,
-                    &bundle.kernel_model,
-                    allowance.left(global_clock),
-                    cancel,
-                    work_clock,
-                )
+            let cert_work = allowance.left(global_clock);
+            let cert_status =
+                helpers::run_in_stop_frame(mip_policy, global_clock, work_clock, |active_clk| {
+                    milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
+                        &zero_lp,
+                        &bundle.kernel_model,
+                        cert_work,
+                        cancel,
+                        active_clk,
+                    )
+                });
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
             {
+                return Ok(helpers::stopped_result(
+                    active_level,
+                    reason,
+                    None,
+                    saved_basis,
+                    global_clock.level_sub_ticks(),
+                ));
+            }
+            if let completion::CompletionStatus::OptimalExact { values } = cert_status {
                 let ctx = state::LevelContext::new(bundle, zero_level.slot(), None);
                 let eval_req = candidate::EvalRequest {
                     ctx: &ctx,
@@ -185,12 +245,30 @@ pub(super) fn prove_primal_feasibility(
                     cutoff_rule: candidate::CutoffRule::AtMost,
                     source: space::lazy::Source::Node,
                 };
-                let check_res = candidate::CandidateEvaluator::evaluate(
-                    eval_req,
-                    candidate::CandidatePoint::ReducedRational(values),
-                    cancel,
+                let check_res = helpers::run_in_stop_frame(
+                    mip_policy,
+                    global_clock,
                     work_clock,
+                    |active_clk| {
+                        candidate::CandidateEvaluator::evaluate(
+                            eval_req,
+                            candidate::CandidatePoint::ReducedRational(values),
+                            cancel,
+                            active_clk,
+                        )
+                    },
                 );
+                if let clock::CheckOutcome::Stop(reason) =
+                    search::check_budget(mip_policy, global_clock, cancel)
+                {
+                    return Ok(helpers::stopped_result(
+                        active_level,
+                        reason,
+                        None,
+                        saved_basis,
+                        global_clock.level_sub_ticks(),
+                    ));
+                }
                 if let Some(ref inc) = check_res.incumbent {
                     let families = problem.families().listed();
                     if ray
@@ -237,6 +315,16 @@ pub(super) fn prove_primal_feasibility(
         } => Ok(helpers::stopped_result(
             active_level,
             clock::StopReason::Cancelled,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        )),
+        session::LpOutcome::Unsolved {
+            cause: simplex_solve::Cause::Budget,
+            ..
+        } => Ok(helpers::stopped_result(
+            active_level,
+            clock::StopReason::WorkLimit,
             None,
             saved_basis,
             global_clock.level_sub_ticks(),
@@ -361,15 +449,28 @@ fn prove_feasibility_along_ray(
     let rel_prob = Arc::new(builder.build().map_err(map_build_err)?);
     let rel_lowered = Arc::new(direct::lower_problem(&rel_prob)?);
     let mut rel_lp = session::LpSession::from_lowered(rel_lowered, mip_policy.lp_bridge);
-    let mut req = root_cuts::purge::root_lp_request(
-        mip_policy,
-        rel_prob.constraints().len(),
-        Some(allowance.left(global_clock).sub_ticks()),
-    );
+    let plan_rem = allowance
+        .cap
+        .map(|_| allowance.left(global_clock).sub_ticks());
+    let mut req =
+        root_cuts::purge::root_lp_request(mip_policy, rel_prob.constraints().len(), plan_rem);
     req.pivots = policy::PositiveCount::const_new(u32::MAX);
     req.bound_mode = policy::BoundEvalMode::Direct;
 
-    let out = rel_lp.solve(req, cancel, work_clock)?;
+    let out = helpers::run_in_stop_frame(mip_policy, global_clock, work_clock, |active_clk| {
+        rel_lp.solve(req, cancel, active_clk)
+    })?;
+    if let clock::CheckOutcome::Stop(reason) =
+        search::check_budget(mip_policy, global_clock, cancel)
+    {
+        return Ok(Some(helpers::stopped_result(
+            active_level,
+            reason,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        )));
+    }
     match out {
         session::LpOutcome::Infeasible { verified: true, .. } => Ok(Some(super::PureLpResult {
             outcome: search::LevelOutcome {
@@ -393,14 +494,29 @@ fn prove_feasibility_along_ray(
                 == simplex_solve::solution::VertexConfirmation::Confirmed =>
         {
             let bundle = state::ProblemBundle::unreduced(rel_prob)?;
-            if let completion::CompletionStatus::OptimalExact { values } =
-                milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
-                    &rel_lp,
-                    &bundle.kernel_model,
-                    allowance.left(global_clock),
-                    cancel,
-                    work_clock,
-                )
+            let cert_work = allowance.left(global_clock);
+            let cert_status =
+                helpers::run_in_stop_frame(mip_policy, global_clock, work_clock, |active_clk| {
+                    milp_model::lp_bridge::completion_working::certify_lp_vertex_within(
+                        &rel_lp,
+                        &bundle.kernel_model,
+                        cert_work,
+                        cancel,
+                        active_clk,
+                    )
+                });
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                return Ok(Some(helpers::stopped_result(
+                    active_level,
+                    reason,
+                    None,
+                    saved_basis,
+                    global_clock.level_sub_ticks(),
+                )));
+            }
+            if let completion::CompletionStatus::OptimalExact { values } = cert_status
                 && shifted_point_feasible(problem, &values, &ray_steps)
             {
                 return Ok(Some(unbounded_pure_lp_result(
@@ -412,6 +528,26 @@ fn prove_feasibility_along_ray(
             }
             Ok(None)
         }
+        session::LpOutcome::Unsolved {
+            cause: simplex_solve::Cause::Cancelled,
+            ..
+        } => Ok(Some(helpers::stopped_result(
+            active_level,
+            clock::StopReason::Cancelled,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        ))),
+        session::LpOutcome::Unsolved {
+            cause: simplex_solve::Cause::Budget,
+            ..
+        } => Ok(Some(helpers::stopped_result(
+            active_level,
+            clock::StopReason::WorkLimit,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        ))),
         _ => Ok(None),
     }
 }
