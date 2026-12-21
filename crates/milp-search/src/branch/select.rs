@@ -1,42 +1,53 @@
 //! Candidate ranking and reliability strong-branching selection implementing both standalone
 //! [`branch::BranchSelector`] and LP-assisted probing selection.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
-use milp_core::domain;
-use milp_core::problem::{column, metadata};
+use milp_core::problem::column;
 use milp_core::space::node as space_node;
 use milp_exact::number;
-use milp_model::kernel::{metrics, pseudocost as kpc, regime, structure};
+use milp_model::kernel::{metrics, pseudocost as kpc, regime};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
 use crate::branch::{self, probe, pseudocost, state, strong_cache, trail};
 
-const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(4_096);
-const MIN_SB_WORK_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(2_048);
-const SB_WARMUP_FLOOR_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(16_384);
-const DEFAULT_PROBE_MIN_PIVOTS: u32 = 32;
-const SB_PROBE_LOOKAHEAD_MULT: usize = 4;
-const SB_HARD_WORK_MULT: u64 = 3;
-const DEPTH_HALF_LIFE: u64 = 8;
-const WORKER_HEADROOM_MIN_DEPTH: u32 = 2;
-const PPM_SCALE: u64 = 1_000_000;
-const MIN_SHARE_PPM: u64 = 100_000;
-const MIN_SB_SCALE_PPM: u64 = 100_000;
-const RAMP_RATIO_LO_PPM: u64 = 150_000;
-const RAMP_RATIO_HI_PPM: u64 = 600_000;
-const RAMP_SOFT_FLOOR_OBS: u32 = 1;
-const RAMP_WARMUP_CAP_MULT: u32 = 1;
-const NEAR_BEST_ALPHA: f64 = 0.98;
-const NEAR_BEST_REL_EPS: f64 = 1e-6;
-const TIE_WEIGHT_INFER: f64 = 0.40;
-const TIE_WEIGHT_CONFLICT: f64 = 0.35;
-const TIE_WEIGHT_LOCK: f64 = 0.25;
-const PSEUDO_CUTOFF_MULT: f64 = 100.0;
-const PRE_INCUMBENT_FRAC_NUDGE: f64 = 0.05;
-const PRE_INCUMBENT_ABS_NUDGE: f64 = 1e-13;
+mod budget;
+mod lp_select;
+mod probe_eval;
+mod scoring;
+
+use self::probe_eval::{
+    CandidateSelectionEnv, build_branch_step, collect_eligible_candidates,
+    compute_effective_reliability_threshold, regime_adjusted_scoring,
+};
+use self::scoring::select_near_best_candidate;
+
+pub(super) const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 =
+    clock::DetClock::work_units_to_sub_ticks(4_096);
+pub(super) const MIN_SB_WORK_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(2_048);
+pub(super) const SB_WARMUP_FLOOR_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(16_384);
+pub(super) const DEFAULT_PROBE_MIN_PIVOTS: u32 = 32;
+pub(super) const SB_PROBE_LOOKAHEAD_MULT: usize = 4;
+pub(super) const SB_HARD_WORK_MULT: u64 = 3;
+pub(super) const DEPTH_HALF_LIFE: u64 = 8;
+pub(super) const WORKER_HEADROOM_MIN_DEPTH: u32 = 2;
+pub(super) const PPM_SCALE: u64 = 1_000_000;
+pub(super) const MIN_SHARE_PPM: u64 = 100_000;
+pub(super) const MIN_SB_SCALE_PPM: u64 = 100_000;
+pub(super) const RAMP_RATIO_LO_PPM: u64 = 150_000;
+pub(super) const RAMP_RATIO_HI_PPM: u64 = 600_000;
+pub(super) const RAMP_SOFT_FLOOR_OBS: u32 = 1;
+pub(super) const RAMP_WARMUP_CAP_MULT: u32 = 1;
+pub(super) const NEAR_BEST_ALPHA: f64 = 0.98;
+pub(super) const NEAR_BEST_REL_EPS: f64 = 1e-6;
+pub(super) const TIE_WEIGHT_INFER: f64 = 0.40;
+pub(super) const TIE_WEIGHT_CONFLICT: f64 = 0.35;
+pub(super) const TIE_WEIGHT_LOCK: f64 = 0.25;
+pub(super) const PSEUDO_CUTOFF_MULT: f64 = 100.0;
+pub(super) const PRE_INCUMBENT_FRAC_NUDGE: f64 = 0.05;
+pub(super) const PRE_INCUMBENT_ABS_NUDGE: f64 = 1e-13;
 
 /// Whether a verified primal incumbent cutoff is available during branch selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -394,502 +405,6 @@ impl ReliabilitySelector {
 
         self.select_with_lp_with_learning(input, lp_ctx, &mut rt, cancel, clock)
     }
-
-    pub(crate) fn select_with_lp_with_learning(
-        &mut self,
-        input: branch::BranchInput<'_>,
-        lp_ctx: LpSelectContext,
-        rt: &mut LpSelectRuntime<'_>,
-        cancel: Option<&AtomicBool>,
-        clock: &mut clock::DetClock,
-    ) -> Result<LpSelectOutcome, branch::BranchError> {
-        let lp = &mut *rt.lp;
-        let trail = &mut *rt.trail;
-        if input.candidates.is_empty() {
-            return Err(branch::BranchError::EmptyCandidateSet);
-        }
-
-        let eligible = collect_eligible_candidates(&input);
-        let in_cooldown = self.table.in_cooldown();
-        if in_cooldown {
-            self.table.step_node();
-            self.pending.cooldown_steps = self.pending.cooldown_steps.saturating_add(1);
-        }
-        let suppress_sb_for_cooldown = in_cooldown && input.depth > 0;
-        let min_obs = self.effective_reliability_threshold(
-            input.metrics,
-            input.policy.scoring.reliability_threshold.get(),
-        );
-        let inc_presence =
-            if lp_ctx.cutoff.is_some() || self.search_regime.incumbent_state().is_present() {
-                IncumbentPresence::Present
-            } else {
-                lp_ctx.incumbent_presence()
-            };
-        let eff_scoring = regime_adjusted_scoring(&input.policy.scoring, &self.search_regime);
-        let primal_urgency = self.search_regime.steering().primal_urgency;
-        let pseudo_cap = self.pseudo_cutoff_cap(lp_ctx.parent_obj, lp_ctx.cutoff);
-
-        let global_priors = pseudocost::resolved_global_priors(&self.table, Some(&self.steering));
-        let mut ranked_all: Vec<RankedCandidate<'_>> = eligible
-            .iter()
-            .copied()
-            .map(|c| {
-                let entry = self.table.entry(c.col);
-                let st_col = self.steering.column(c.col);
-                let reliability = match entry {
-                    Some(e) if e.is_reliable(min_obs) => CandidateReliability::Reliable,
-                    Some(e) if e.down_obs > 0 && e.up_obs > 0 => {
-                        CandidateReliability::PartiallyObserved
-                    }
-                    _ => CandidateReliability::Uninitialized,
-                };
-                let (s, origin) = score_unprobed_conditioned(
-                    c,
-                    entry,
-                    st_col,
-                    UnprobedScoreEnv {
-                        global_priors,
-                        steering: &self.steering,
-                        scoring: &eff_scoring,
-                        inc_presence,
-                        primal_urgency,
-                        pseudo_cap,
-                    },
-                );
-                RankedCandidate {
-                    cand: c,
-                    score: s,
-                    origin,
-                    reliability,
-                }
-            })
-            .collect();
-        ranked_all.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.cand.col.cmp(&b.cand.col))
-        });
-        let lookahead_window = usize::try_from(input.policy.probe.lookahead_cap.get())
-            .unwrap_or(8)
-            .saturating_mul(2)
-            .clamp(1, ranked_all.len().max(1));
-        let top_unreliable_frac_ppm =
-            compute_top_unreliable_frac_ppm(&ranked_all, lookahead_window);
-        let ranked_unreliable: Vec<&branch::BranchCandidate> = ranked_all
-            .iter()
-            .filter(|r| r.reliability.is_unreliable())
-            .map(|r| r.cand)
-            .collect();
-
-        // Eligibility sweep (priority filter, collect, col sort) touches every input candidate;
-        // the reliability pass looks up and scores every eligible candidate, mirroring the
-        // per-candidate node charge of `select_branch`.
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
-        );
-        clock.record(
-            clock::CounterFamily::Node,
-            u64::try_from(eligible.len()).unwrap_or(u64::MAX),
-        );
-
-        let total_integer_cols = match self.total_integer_cols {
-            Some(count) => count,
-            None => {
-                let integrality = &lp.lowered().col_integrality;
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(integrality.len()).unwrap_or(u64::MAX),
-                );
-                integrality
-                    .iter()
-                    .filter(|&&k| k == column::Integrality::Integer)
-                    .count()
-            }
-        };
-        let budget = compute_sb_budget_with_context(
-            &input,
-            SbBudgetContext {
-                resolve_pass: lp_ctx.resolve_pass,
-                was_in_cooldown: suppress_sb_for_cooldown,
-                total_eligible: eligible.len(),
-                unreliable_count: ranked_unreliable.len(),
-                total_integer_cols,
-                zero_gain_streak: self.zero_gain_streak,
-                active_workers: self.active_workers,
-                top_unreliable_frac_ppm,
-            },
-        );
-
-        let node_gen = if let Some(lc) = rt.learn_ctx.as_ref() {
-            lc.spec.1.tree.generation
-        } else {
-            self.resolve_fallback_generation(input.node_id, input.depth, lp_ctx.resolve_pass)
-        };
-        self.probe_cache.evict_generations_before(node_gen);
-        let node_key = strong_cache::NodeKey::new(node_gen, input.node_id);
-        let lp_stamp = strong_cache::LpChangeStamp::new(
-            lp.dynamic_cut_count(),
-            trail.kernel().len(),
-            lp_ctx.cutoff,
-            lp_ctx.resolve_pass,
-        );
-
-        let mut extra_fixings: Vec<branch::DomainBoundChange> = Vec::new();
-        let mut probed_scores: Vec<EvaluatedProbe> = Vec::new();
-        let mut live_sb_improved = false;
-        let mut fails = 0_usize;
-        let mut probes_done = 0_usize;
-        let mut best_probe_score: Option<f64> = None;
-
-        let mut active_hold = lp_ctx.lp_hold;
-        let effective_probe_policy =
-            adaptive_probe_policy(input.policy.probe, input.depth, self.zero_gain_streak);
-
-        if budget.allow_sb {
-            let hard_cap = budget.work_cap.saturating_mul(SB_HARD_WORK_MULT);
-            let mut sb_frame = clock.push_frame_sub_ticks(hard_cap);
-            for cand in ranked_unreliable {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err(branch::BranchError::Stopped {
-                        reason: clock::StopReason::Cancelled,
-                    });
-                }
-                let Some(cur_b) = trail.bounds(cand.col) else {
-                    continue;
-                };
-                if cur_b.is_fixed() {
-                    continue;
-                }
-                let elapsed = sb_frame.elapsed_sub_ticks();
-                if elapsed >= budget.work_cap
-                    || sb_frame.is_expired()
-                    || probes_done >= budget.max_probes
-                    || fails >= budget.eff_lookahead
-                {
-                    break;
-                }
-
-                let (floor_val, ceil_val) =
-                    kpc::split_bounds_around_lp(cand.lp_value, cur_b.lower(), cur_b.upper());
-                sb_frame.clock_mut().record(clock::CounterFamily::Scan, 1);
-                let eval_ctx = ProbeEvalContext {
-                    parent_obj: lp_ctx.parent_obj,
-                    pseudo_cap,
-                    inc_presence,
-                    primal_urgency,
-                    scoring: &eff_scoring,
-                };
-                let (mut evaluated, from_cache) = if let Some(hit) =
-                    self.probe_cache
-                        .lookup(strong_cache::CacheLookupRequest::new(
-                            node_key,
-                            cand.col,
-                            floor_val,
-                            ceil_val,
-                            lp_ctx.parent_obj,
-                            lp_stamp,
-                        )) {
-                    (
-                        evaluate_probe_arms(
-                            cand,
-                            (hit.floor_val, hit.ceil_val),
-                            (&hit.down, &hit.up),
-                            (Some(hit.down_gain), Some(hit.up_gain)),
-                            (&self.table, &self.steering),
-                            eval_ctx,
-                        ),
-                        true,
-                    )
-                } else {
-                    let hold = *active_hold.get_or_insert_with(|| lp.hold());
-                    let probe_out = probe::probe_candidate_with_learning(
-                        lp,
-                        trail,
-                        probe::ProbeRequest {
-                            candidate: cand,
-                            parent_obj: lp_ctx.parent_obj,
-                            cutoff: lp_ctx.cutoff,
-                            probe_policy: &effective_probe_policy,
-                            scoring_policy: &input.policy.scoring,
-                            cancel,
-                            arm_work_cap_sub_ticks: None,
-                            lp_hold: Some(hold),
-                        },
-                        rt.learn_ctx.as_mut(),
-                        Some((&self.table, &self.steering)),
-                        sb_frame.clock_mut(),
-                    )?;
-                    probes_done = probes_done.saturating_add(1);
-                    let cache_entry = strong_cache::CachedProbeEntry::from_outcome(
-                        &probe_out,
-                        lp_ctx.parent_obj,
-                        lp_stamp,
-                    );
-                    self.probe_cache.insert(node_key, cand.col, cache_entry);
-                    self.record_probe_observations(
-                        cand,
-                        lp_ctx.parent_obj,
-                        &probe_out,
-                        &input.policy.scoring,
-                    );
-                    let down = strong_cache::CachedArmOutcome::from_probe_arm(&probe_out.down);
-                    let up = strong_cache::CachedArmOutcome::from_probe_arm(&probe_out.up);
-                    (
-                        evaluate_probe_arms(
-                            cand,
-                            (probe_out.floor_val, probe_out.ceil_val),
-                            (&down, &up),
-                            (None, None),
-                            (&self.table, &self.steering),
-                            eval_ctx,
-                        ),
-                        false,
-                    )
-                };
-
-                apply_arm_dominance_and_lift(
-                    &mut evaluated,
-                    &lp_ctx,
-                    rt.dominance,
-                    &mut rt.proof_bounds,
-                );
-
-                if evaluated.down.is_fathomed() && evaluated.up.is_fathomed() {
-                    let reason = if matches!(
-                        evaluated.down,
-                        strong_cache::CachedArmOutcome::Fathomed {
-                            safe_bound: Some(_)
-                        }
-                    ) || matches!(
-                        evaluated.up,
-                        strong_cache::CachedArmOutcome::Fathomed {
-                            safe_bound: Some(_)
-                        }
-                    ) {
-                        branch::PruneReason::ObjectiveCutoff
-                    } else {
-                        branch::PruneReason::Infeasible
-                    };
-                    self.record_sb_closure(cand.col, input.policy.sb_backoff);
-                    self.probe_cache.evict_node(node_key);
-                    return Ok(LpSelectOutcome::PruneNode { reason });
-                }
-
-                if let Some(dom) = rt.dominance
-                    && rt
-                        .proof_bounds
-                        .lifted_node_lb
-                        .as_ref()
-                        .is_some_and(|lb| dom.dominates(lb))
-                {
-                    self.record_sb_closure(cand.col, input.policy.sb_backoff);
-                    self.probe_cache.evict_node(node_key);
-                    return Ok(LpSelectOutcome::PruneNode {
-                        reason: branch::PruneReason::ObjectiveCutoff,
-                    });
-                }
-
-                if let Some((forced_side, forced_val)) = evaluated.single_forced_fixing() {
-                    live_sb_improved = true;
-                    self.steering.record_closure(cand.col);
-                    self.steering_delta.closures.push(cand.col);
-                    self.record_inference_bump(cand.col, 1.0);
-                    let res = trail.tighten(
-                        cand.col,
-                        forced_side,
-                        forced_val,
-                        milp_model::kernel::trail::TrailReason::Decision,
-                        trail::BoxOrigin::Exact,
-                        false,
-                    );
-                    let conflict_or_cross =
-                        matches!(res, Ok(milp_model::kernel::trail::TightenOutcome::Conflict))
-                            || lp
-                                .column_bounds(cand.col)
-                                .is_some_and(|lp_b| match forced_side {
-                                    domain::Side::Lower => forced_val > lp_b.upper(),
-                                    domain::Side::Upper => forced_val < lp_b.lower(),
-                                });
-                    if conflict_or_cross {
-                        self.zero_gain_streak = 0;
-                        self.table.note_sb_round_outcome(
-                            branch::SbRoundOutcome::ImprovedBoundOrCutoff,
-                            input.policy.sb_backoff,
-                        );
-                        self.pending
-                            .sb_rounds
-                            .push(branch::SbRoundOutcome::ImprovedBoundOrCutoff);
-                        self.probe_cache.evict_node(node_key);
-                        return Ok(LpSelectOutcome::PruneNode {
-                            reason: branch::PruneReason::Infeasible,
-                        });
-                    }
-                    if let Some(hold) = active_hold {
-                        lp.resume(&hold).map_err(branch::BranchError::Session)?;
-                    }
-                    let _ = lp
-                        .tighten_column(cand.col, forced_side, forced_val)
-                        .map_err(branch::BranchError::Session)?;
-                    extra_fixings.push(branch::DomainBoundChange::new(
-                        cand.col,
-                        forced_side,
-                        forced_val,
-                    ));
-                    probed_scores.push(evaluated);
-                    break;
-                }
-
-                if !from_cache
-                    && (cached_arm_is_productive(&evaluated.down, lp_ctx.parent_obj)
-                        || cached_arm_is_productive(&evaluated.up, lp_ctx.parent_obj))
-                {
-                    live_sb_improved = true;
-                }
-                let both_unsolved = matches!(
-                    evaluated.down,
-                    strong_cache::CachedArmOutcome::Unsolved { .. }
-                ) && matches!(
-                    evaluated.up,
-                    strong_cache::CachedArmOutcome::Unsolved { .. }
-                );
-                if both_unsolved {
-                    fails = fails.saturating_add(1);
-                } else {
-                    let sc = evaluated.conditioned_score;
-                    let improved = match best_probe_score {
-                        None => true,
-                        Some(prev) => {
-                            if prev == 0.0 {
-                                sc > prev + 1e-15
-                            } else {
-                                sc > prev * (1.0 + 1e-6)
-                            }
-                        }
-                    };
-                    if improved {
-                        best_probe_score = Some(sc);
-                        fails = 0;
-                    } else {
-                        fails = fails.saturating_add(1);
-                    }
-                }
-                probed_scores.push(evaluated);
-            }
-            let _ = sb_frame.finish();
-
-            // Cache-only re-entries (`probes_done == 0` and no forced fixing) solved no LP probe
-            // and must not emit phantom ZeroGain cooldown rounds.
-            if probes_done > 0 || !extra_fixings.is_empty() {
-                let any_productive = live_sb_improved || !extra_fixings.is_empty();
-                let outcome = if any_productive {
-                    self.zero_gain_streak = 0;
-                    branch::SbRoundOutcome::ImprovedBoundOrCutoff
-                } else {
-                    self.zero_gain_streak = self.zero_gain_streak.saturating_add(1);
-                    branch::SbRoundOutcome::ZeroGain
-                };
-                self.table
-                    .note_sb_round_outcome(outcome, input.policy.sb_backoff);
-                self.pending.sb_rounds.push(outcome);
-            }
-        }
-
-        if !extra_fixings.is_empty() {
-            return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));
-        }
-
-        if lp_ctx.lp_hold.is_none()
-            && probes_done > 0
-            && let Some(hold) = active_hold
-        {
-            lp.resume(&hold).map_err(branch::BranchError::Session)?;
-        }
-
-        let lock_table = rt
-            .learn_ctx
-            .as_ref()
-            .map(|lc| &lc.spec.0.problems.structure.locks);
-        // Final selection pass: one open-bound check plus a probe lookup or pseudocost score
-        // per eligible candidate.
-        clock.record(
-            clock::CounterFamily::Node,
-            u64::try_from(eligible.len()).unwrap_or(u64::MAX),
-        );
-
-        let sel_env = CandidateSelectionEnv {
-            table: &self.table,
-            steering: &self.steering,
-            scoring: &eff_scoring,
-            inc_presence,
-            primal_urgency,
-            pseudo_cap,
-            lock_table,
-        };
-        let winner = if probes_done == 0 {
-            select_near_best_from_ranked(&ranked_all, &probed_scores, trail, sel_env)
-        } else {
-            let open_eligible: Vec<&branch::BranchCandidate> = eligible
-                .iter()
-                .copied()
-                .filter(|c| trail.bounds(c.col).is_some_and(|b| !b.is_fixed()))
-                .collect();
-            select_near_best_candidate(&open_eligible, &probed_scores, sel_env)
-        };
-        let Some(winner) = winner else {
-            return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));
-        };
-        let score_ppm = pseudocost::float_to_clamped_ppm(winner.raw_score);
-
-        let cur_bounds = trail
-            .bounds(winner.cand.col)
-            .unwrap_or(winner.cand.current_bounds);
-        let (floor_val, ceil_val) = kpc::split_bounds_around_lp(
-            winner.cand.lp_value,
-            cur_bounds.lower(),
-            cur_bounds.upper(),
-        );
-
-        let (down_opt, up_opt) =
-            if let Some(ep) = winner.probe_idx.and_then(|i| probed_scores.get(i)) {
-                (
-                    ep.down
-                        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
-                    ep.up
-                        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
-                )
-            } else if let Some((cached_d, cached_u)) = self.probe_cache.peek_child_bounds_opt(
-                node_key,
-                winner.cand.col,
-                floor_val,
-                ceil_val,
-                lp_ctx.objective.as_ref(),
-                lp_ctx.obj_offset,
-            ) {
-                (cached_d, cached_u)
-            } else {
-                (None, None)
-            };
-        rt.proof_bounds.down_proved_lb = down_opt.clone();
-        rt.proof_bounds.up_proved_lb = up_opt.clone();
-        let (down_est, up_est) = (
-            down_opt.unwrap_or_else(number::Rational::zero),
-            up_opt.unwrap_or_else(number::Rational::zero),
-        );
-
-        self.probe_cache.evict_node(node_key);
-        let step = build_branch_step(
-            winner.cand,
-            score_ppm,
-            winner.origin,
-            (floor_val, ceil_val),
-            (down_est, up_est),
-            extra_fixings,
-        );
-
-        Ok(LpSelectOutcome::Branch(Box::new(step)))
-    }
 }
 
 impl branch::BranchSelector for ReliabilitySelector {
@@ -1028,995 +543,6 @@ impl ReliabilitySelector {
     }
 }
 
-struct EvaluatedProbe {
-    col: column::Id,
-    floor_val: i64,
-    ceil_val: i64,
-    down: strong_cache::CachedArmOutcome,
-    up: strong_cache::CachedArmOutcome,
-    conditioned_score: f64,
-}
-
-fn promote_dominated_arm(
-    arm: &mut strong_cache::CachedArmOutcome,
-    bound: Option<&number::Rational>,
-    dominance: Option<DominanceTarget<'_>>,
-) {
-    if !arm.is_fathomed()
-        && let Some(dom) = dominance
-        && let Some(lb) = bound
-        && dom.dominates(lb)
-    {
-        *arm = strong_cache::CachedArmOutcome::Fathomed {
-            safe_bound: arm.raw_safe_bound().cloned(),
-        };
-    }
-}
-
-fn disjunctive_node_bound(
-    down: &strong_cache::CachedArmOutcome,
-    up: &strong_cache::CachedArmOutcome,
-    down_lb: Option<&number::Rational>,
-    up_lb: Option<&number::Rational>,
-) -> Option<number::Rational> {
-    match (
-        down.is_exact_infeasible(),
-        up.is_exact_infeasible(),
-        down_lb,
-        up_lb,
-    ) {
-        (true, false, _, Some(u)) => Some(u.clone()),
-        (false, true, Some(d), _) => Some(d.clone()),
-        (false, false, Some(d), Some(u)) => Some(d.min(u).clone()),
-        _ => None,
-    }
-}
-
-fn update_max_bound(slot: &mut Option<number::Rational>, candidate: number::Rational) {
-    match slot {
-        Some(existing) if *existing >= candidate => {}
-        _ => *slot = Some(candidate),
-    }
-}
-
-fn apply_arm_dominance_and_lift(
-    evaluated: &mut EvaluatedProbe,
-    lp_ctx: &LpSelectContext,
-    dominance: Option<DominanceTarget<'_>>,
-    proof_bounds: &mut StrongBranchProofBounds,
-) {
-    let down_lb = evaluated
-        .down
-        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset);
-    let up_lb = evaluated
-        .up
-        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset);
-    promote_dominated_arm(&mut evaluated.down, down_lb.as_ref(), dominance);
-    promote_dominated_arm(&mut evaluated.up, up_lb.as_ref(), dominance);
-    if let Some(disj_lb) = disjunctive_node_bound(
-        &evaluated.down,
-        &evaluated.up,
-        down_lb.as_ref(),
-        up_lb.as_ref(),
-    ) {
-        update_max_bound(&mut proof_bounds.lifted_node_lb, disj_lb);
-    }
-}
-
-impl EvaluatedProbe {
-    const fn single_forced_fixing(&self) -> Option<(domain::Side, i64)> {
-        match (self.down.is_fathomed(), self.up.is_fathomed()) {
-            (true, false) => Some((domain::Side::Lower, self.ceil_val)),
-            (false, true) => Some((domain::Side::Upper, self.floor_val)),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ProbeEvalContext<'a> {
-    parent_obj: f64,
-    pseudo_cap: Option<f64>,
-    inc_presence: IncumbentPresence,
-    primal_urgency: f64,
-    scoring: &'a policy::BranchScoringPolicy,
-}
-
-struct CandidateSelectionEnv<'a> {
-    table: &'a branch::PseudocostTable,
-    steering: &'a pseudocost::SteeringTable,
-    scoring: &'a policy::BranchScoringPolicy,
-    inc_presence: IncumbentPresence,
-    primal_urgency: f64,
-    pseudo_cap: Option<f64>,
-    lock_table: Option<&'a structure::LockTable>,
-}
-
-#[derive(Clone, Copy)]
-struct UnprobedScoreEnv<'a> {
-    global_priors: (f64, f64),
-    steering: &'a pseudocost::SteeringTable,
-    scoring: &'a policy::BranchScoringPolicy,
-    inc_presence: IncumbentPresence,
-    primal_urgency: f64,
-    pseudo_cap: Option<f64>,
-}
-
-fn regime_adjusted_scoring(
-    base: &policy::BranchScoringPolicy,
-    search_regime: &regime::SearchRegime,
-) -> policy::BranchScoringPolicy {
-    if matches!(base.mode, policy::HybridBranchMode::Pseudocost)
-        || search_regime.incumbent_state().is_absent()
-    {
-        return *base;
-    }
-    let w = search_regime.steering();
-    let scale_pm = |pm: policy::PerMille, factor: f64| -> policy::PerMille {
-        let scaled = (f64::from(pm.get()) * factor)
-            .round()
-            .clamp(0.0, f64::from(policy::PerMille::MAX));
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "scaled is explicitly clamped to [0, PerMille::MAX]"
-        )]
-        let raw = scaled as u32;
-        policy::PerMille::const_clamped(raw)
-    };
-    let mut adj = *base;
-    adj.conflict_weight_per_mille =
-        scale_pm(base.conflict_weight_per_mille, 0.75 + 0.50 * w.dual_weight);
-    adj.inference_weight_per_mille = scale_pm(
-        base.inference_weight_per_mille,
-        0.75 + 0.50 * w.primal_weight,
-    );
-    adj
-}
-
-struct SelectedCandidate<'a> {
-    cand: &'a branch::BranchCandidate,
-    raw_score: f64,
-    tie_score: f64,
-    origin: branch::BranchScoreOrigin,
-    probe_idx: Option<usize>,
-}
-
-fn collect_eligible_candidates<'a>(
-    input: &'a branch::BranchInput<'a>,
-) -> Vec<&'a branch::BranchCandidate> {
-    let mut eligible: Vec<&branch::BranchCandidate> =
-        if input.policy.scoring.honor_priority_orders.is_on() {
-            let top_priority = input
-                .candidates
-                .iter()
-                .map(|c| c.priority_class)
-                .min()
-                .unwrap_or_else(|| metadata::PriorityClass::new(0));
-            input
-                .candidates
-                .iter()
-                .filter(|c| c.priority_class == top_priority)
-                .collect()
-        } else {
-            input.candidates.iter().collect()
-        };
-    eligible.sort_by_key(|c| c.col);
-    eligible
-}
-
-fn build_branch_step(
-    selected: &branch::BranchCandidate,
-    score_ppm: u64,
-    score_origin: branch::BranchScoreOrigin,
-    bounds: (i64, i64),
-    estimates: (number::Rational, number::Rational),
-    extra_fixings: Vec<branch::DomainBoundChange>,
-) -> branch::BranchStep {
-    branch::BranchStep {
-        selected_col: selected.col,
-        score_ppm,
-        score_origin,
-        down: branch::ChildBranchSpec {
-            direction: branch::BranchDirection::Down,
-            branching_change: branch::DomainBoundChange::new(
-                selected.col,
-                domain::Side::Upper,
-                bounds.0,
-            ),
-            extra_fixings: extra_fixings.clone(),
-            dual_bound_estimate: estimates.0,
-            child_node_id: None,
-        },
-        up: branch::ChildBranchSpec {
-            direction: branch::BranchDirection::Up,
-            branching_change: branch::DomainBoundChange::new(
-                selected.col,
-                domain::Side::Lower,
-                bounds.1,
-            ),
-            extra_fixings,
-            dual_bound_estimate: estimates.1,
-            child_node_id: None,
-        },
-    }
-}
-
-fn compute_top_unreliable_frac_ppm(ranked_all: &[RankedCandidate<'_>], window: usize) -> u64 {
-    let slice_len = window.min(ranked_all.len());
-    if slice_len == 0 {
-        return 0;
-    }
-    let mut score_sum = 0_u64;
-    for r in ranked_all.iter().take(slice_len) {
-        if r.reliability.is_unreliable() {
-            score_sum = score_sum.saturating_add(1);
-        }
-        if r.reliability.is_uninitialized() {
-            score_sum = score_sum.saturating_add(1);
-        }
-    }
-    let denom = u64::try_from(slice_len.saturating_mul(2)).unwrap_or(1);
-
-    (score_sum.saturating_mul(PPM_SCALE) / denom).min(PPM_SCALE)
-}
-
-fn compute_effective_reliability_threshold(
-    metrics: &metrics::Metrics,
-    policy_threshold: u32,
-) -> u32 {
-    let hi_obs = policy_threshold
-        .max(1)
-        .saturating_mul(RAMP_WARMUP_CAP_MULT)
-        .min(pseudocost::EFFECTIVE_SAMPLE_CAP);
-    let lo_obs = RAMP_SOFT_FLOOR_OBS.clamp(1, hi_obs);
-    if hi_obs == lo_obs {
-        return lo_obs;
-    }
-
-    let sb_sub = metrics.phase_sub_ticks(metrics::Phase::StrongBranching);
-    let lo_work = SB_WARMUP_FLOOR_SUB_TICKS;
-    // Subtract `lo_work` before dividing so the threshold never suffers a step cliff at `sb_sub == lo_work`.
-    let excess_sb = sb_sub.saturating_sub(lo_work);
-    let root_lp_sub = metrics.phase_sub_ticks(metrics::Phase::RootLp);
-    let node_lp_sub = metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-    let eff_lp = node_lp_sub
-        .saturating_add(root_lp_sub.min(node_lp_sub))
-        .saturating_add(lo_work)
-        .max(1);
-    let ratio_ppm = u64::try_from(
-        (u128::from(excess_sb).saturating_mul(u128::from(PPM_SCALE))) / u128::from(eff_lp),
-    )
-    .unwrap_or(u64::MAX);
-
-    if ratio_ppm <= RAMP_RATIO_LO_PPM {
-        return hi_obs;
-    }
-    if ratio_ppm >= RAMP_RATIO_HI_PPM {
-        return lo_obs;
-    }
-
-    let span_ratio = RAMP_RATIO_HI_PPM.saturating_sub(RAMP_RATIO_LO_PPM);
-    let excess_ratio = ratio_ppm.saturating_sub(RAMP_RATIO_LO_PPM);
-    let span_obs = u64::from(hi_obs.saturating_sub(lo_obs));
-    let reduction = (span_obs
-        .saturating_mul(excess_ratio)
-        .saturating_add(span_ratio / 2))
-        / span_ratio;
-
-    hi_obs
-        .saturating_sub(u32::try_from(reduction).unwrap_or(hi_obs))
-        .max(lo_obs)
-}
-
-fn evaluate_probe_arms(
-    cand: &branch::BranchCandidate,
-    split: (i64, i64),
-    arms: (
-        &strong_cache::CachedArmOutcome,
-        &strong_cache::CachedArmOutcome,
-    ),
-    overrides: (Option<f64>, Option<f64>),
-    tables: (&branch::PseudocostTable, &pseudocost::SteeringTable),
-    ctx: ProbeEvalContext<'_>,
-) -> EvaluatedProbe {
-    let d_gain = conditioned_cached_arm_gain(
-        arms.0,
-        overrides.0,
-        cand,
-        branch::BranchDirection::Down,
-        tables,
-        ctx,
-    );
-    let u_gain = conditioned_cached_arm_gain(
-        arms.1,
-        overrides.1,
-        cand,
-        branch::BranchDirection::Up,
-        tables,
-        ctx,
-    );
-    let st_col = tables.1.column(cand.col);
-    let base_score = pseudocost::score_from_gains_with_col(
-        cand,
-        d_gain,
-        u_gain,
-        Some((tables.1, st_col)),
-        ctx.scoring,
-    );
-    let conditioned_score = apply_pre_incumbent_nudge(
-        base_score,
-        cand,
-        Some((tables.1, st_col)),
-        ctx.scoring.mode,
-        ctx.inc_presence,
-        ctx.primal_urgency,
-    );
-
-    EvaluatedProbe {
-        col: cand.col,
-        floor_val: split.0,
-        ceil_val: split.1,
-        down: arms.0.clone(),
-        up: arms.1.clone(),
-        conditioned_score,
-    }
-}
-
-/// Smoothly saturates gains above `cap` onto `[cap, 2 * cap)` while keeping `[0, cap]` exact and
-/// preserving strict monotonicity for all finite gains (`C^1`-continuous at `gain == cap`).
-fn condition_pre_incumbent_gain(gain: f64, pseudo_cap: Option<f64>) -> f64 {
-    let finite = if gain.is_finite() && gain >= 0.0 {
-        gain
-    } else {
-        0.0
-    };
-    match pseudo_cap {
-        Some(cap) if cap.is_finite() && cap > 0.0 && finite > cap => cap * (2.0 - cap / finite),
-        _ => finite,
-    }
-}
-
-fn conditioned_cached_arm_gain(
-    arm: &strong_cache::CachedArmOutcome,
-    override_gain: Option<f64>,
-    cand: &branch::BranchCandidate,
-    dir: branch::BranchDirection,
-    tables: (&branch::PseudocostTable, &pseudocost::SteeringTable),
-    ctx: ProbeEvalContext<'_>,
-) -> f64 {
-    let step = pseudocost::fractional_step(cand.lp_value, dir);
-    match arm {
-        strong_cache::CachedArmOutcome::Optimal {
-            objective_approx, ..
-        } => {
-            let raw = if let Some(g) = override_gain
-                && g.is_finite()
-                && g >= 0.0
-            {
-                g
-            } else if objective_approx.is_finite() && ctx.parent_obj.is_finite() {
-                (*objective_approx - ctx.parent_obj).max(0.0)
-            } else {
-                0.0
-            };
-            condition_pre_incumbent_gain(raw, ctx.pseudo_cap)
-        }
-        // Fathomed arms prove cutoff/infeasibility directly; assign the strict supremum `2 * cap`
-        // above any finite `Optimal` arm (`cap * (2 - cap / gain) < 2 * cap`).
-        strong_cache::CachedArmOutcome::Fathomed { .. } => {
-            ctx.pseudo_cap.map_or(1_000.0 * step, |cap| 2.0 * cap)
-        }
-        strong_cache::CachedArmOutcome::Unsolved { .. } => {
-            let est = pseudocost::estimate(tables.0, Some(tables.1), cand.col, dir, step);
-            condition_pre_incumbent_gain(est, ctx.pseudo_cap)
-        }
-    }
-}
-
-fn score_unprobed_conditioned(
-    cand: &branch::BranchCandidate,
-    entry: Option<&branch::PseudocostEntry>,
-    st_col: Option<&pseudocost::SteeringColumn>,
-    env: UnprobedScoreEnv<'_>,
-) -> (f64, branch::BranchScoreOrigin) {
-    let has_own = entry.is_some_and(|e| e.down_obs > 0 || e.up_obs > 0)
-        || pseudocost::SteeringTable::side_mean_of(st_col, branch::BranchDirection::Down).is_some()
-        || pseudocost::SteeringTable::side_mean_of(st_col, branch::BranchDirection::Up).is_some();
-    let origin = if has_own {
-        branch::BranchScoreOrigin::PseudocostEstimate
-    } else {
-        branch::BranchScoreOrigin::ConflictInferenceHybrid
-    };
-    let d_step = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Down);
-    let u_step = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Up);
-    let d_raw = pseudocost::estimate_with_entries(
-        entry,
-        st_col,
-        env.global_priors.0,
-        branch::BranchDirection::Down,
-        d_step,
-    );
-    let u_raw = pseudocost::estimate_with_entries(
-        entry,
-        st_col,
-        env.global_priors.1,
-        branch::BranchDirection::Up,
-        u_step,
-    );
-    if env.pseudo_cap.is_none() {
-        let s = pseudocost::score_from_gains_with_col(
-            cand,
-            d_raw,
-            u_raw,
-            Some((env.steering, st_col)),
-            env.scoring,
-        );
-        return (s, origin);
-    }
-    let d_cond = condition_pre_incumbent_gain(d_raw, env.pseudo_cap);
-    let u_cond = condition_pre_incumbent_gain(u_raw, env.pseudo_cap);
-    let base = pseudocost::score_from_gains_with_col(
-        cand,
-        d_cond,
-        u_cond,
-        Some((env.steering, st_col)),
-        env.scoring,
-    );
-    let score = apply_pre_incumbent_nudge(
-        base,
-        cand,
-        Some((env.steering, st_col)),
-        env.scoring.mode,
-        env.inc_presence,
-        env.primal_urgency,
-    );
-
-    (score, origin)
-}
-
-fn apply_pre_incumbent_nudge(
-    base_score: f64,
-    cand: &branch::BranchCandidate,
-    steering: Option<(
-        &pseudocost::SteeringTable,
-        Option<&pseudocost::SteeringColumn>,
-    )>,
-    scoring_mode: policy::HybridBranchMode,
-    inc_presence: IncumbentPresence,
-    primal_urgency: f64,
-) -> f64 {
-    if !base_score.is_finite() || base_score < 0.0 {
-        return 0.0;
-    }
-    if matches!(scoring_mode, policy::HybridBranchMode::Pseudocost) {
-        return base_score;
-    }
-    match inc_presence {
-        IncumbentPresence::Present => base_score,
-        IncumbentPresence::Absent => {
-            let d_frac = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Down);
-            let u_frac = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Up);
-            let frac_bal = (d_frac.min(u_frac) / 0.5).clamp(0.0, 1.0);
-            let cand_infer = (cand.inference_gain_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
-            let infer_norm = match steering {
-                Some((st, st_col)) if st.has_inferences() => {
-                    st.inference_norm_of(st_col).max(cand_infer)
-                }
-                _ => cand_infer,
-            };
-            let urgency = if primal_urgency.is_finite() {
-                primal_urgency.clamp(0.1, 1.0)
-            } else {
-                1.0
-            };
-            let rel_nudge = PRE_INCUMBENT_FRAC_NUDGE * urgency * frac_bal;
-            let abs_nudge = PRE_INCUMBENT_ABS_NUDGE * urgency * (frac_bal + 0.5 * infer_norm);
-            base_score * (1.0 + rel_nudge) + abs_nudge
-        }
-    }
-}
-
-fn lock_impact_raw(col: column::Id, lock_table: Option<&structure::LockTable>) -> u64 {
-    let (d, u) = lock_table
-        .map(|t| t.get(col))
-        .map_or((0, 0), |lc| (lc.down, lc.up));
-
-    u64::from(d)
-        .saturating_add(u64::from(u))
-        .saturating_add(u64::from(d.min(u)).saturating_mul(2))
-}
-
-fn near_best_band_threshold(best_raw: f64, mode: policy::HybridBranchMode) -> f64 {
-    match mode {
-        policy::HybridBranchMode::ReliabilityConflictInference => {
-            (NEAR_BEST_ALPHA * best_raw * (1.0 - NEAR_BEST_REL_EPS)).max(0.0)
-        }
-        policy::HybridBranchMode::Pseudocost => best_raw,
-        _ => best_raw,
-    }
-}
-
-fn is_preferred_candidate(cand: &SelectedCandidate<'_>, current: &SelectedCandidate<'_>) -> bool {
-    cand.tie_score
-        .total_cmp(&current.tie_score)
-        .then_with(|| cand.raw_score.total_cmp(&current.raw_score))
-        .then_with(|| current.cand.col.cmp(&cand.cand.col))
-        != std::cmp::Ordering::Less
-}
-
-fn lookup_first_probe(probe_order: &[(column::Id, usize)], col: column::Id) -> Option<usize> {
-    let pos = probe_order.partition_point(|&(k, _)| k < col);
-    probe_order
-        .get(pos)
-        .and_then(|&(k, idx)| (k == col).then_some(idx))
-}
-
-fn compute_max_lock_over_open(
-    ranked_all: &[RankedCandidate<'_>],
-    trail: &trail::BranchTrail,
-    env: &CandidateSelectionEnv<'_>,
-) -> u64 {
-    let mut max_lock = 0_u64;
-    if let Some(lt) = env.lock_table
-        && !matches!(env.scoring.mode, policy::HybridBranchMode::Pseudocost)
-    {
-        for r in ranked_all {
-            let lock_raw = lock_impact_raw(r.cand.col, Some(lt));
-            if lock_raw > max_lock && trail.bounds(r.cand.col).is_some_and(|b| !b.is_fixed()) {
-                max_lock = lock_raw;
-            }
-        }
-    }
-    max_lock
-}
-
-fn select_from_ranked_unprobed<'a>(
-    ranked_all: &[RankedCandidate<'a>],
-    trail: &trail::BranchTrail,
-    env: &CandidateSelectionEnv<'_>,
-) -> Option<SelectedCandidate<'a>> {
-    let max_lock = compute_max_lock_over_open(ranked_all, trail, env);
-    let mut band_threshold: Option<f64> = None;
-    let mut best: Option<SelectedCandidate<'a>> = None;
-
-    for r in ranked_all {
-        if let Some(thresh) = band_threshold
-            && r.score.total_cmp(&thresh) == std::cmp::Ordering::Less
-        {
-            break;
-        }
-        if !trail.bounds(r.cand.col).is_some_and(|b| !b.is_fixed()) {
-            continue;
-        }
-        let thresh = *band_threshold
-            .get_or_insert_with(|| near_best_band_threshold(r.score, env.scoring.mode));
-        if r.score.total_cmp(&thresh) == std::cmp::Ordering::Less {
-            break;
-        }
-        let st_col = env.steering.column(r.cand.col);
-        let tie_score = compute_near_best_tie_score(r.cand, st_col, env, max_lock);
-        let cand = SelectedCandidate {
-            cand: r.cand,
-            raw_score: r.score,
-            tie_score,
-            origin: r.origin,
-            probe_idx: None,
-        };
-        if best
-            .as_ref()
-            .is_none_or(|cur| is_preferred_candidate(&cand, cur))
-        {
-            best = Some(cand);
-        }
-    }
-
-    best
-}
-
-fn select_from_ranked_with_cached_probes<'a>(
-    ranked_all: &[RankedCandidate<'a>],
-    probed_scores: &[EvaluatedProbe],
-    trail: &trail::BranchTrail,
-    env: &CandidateSelectionEnv<'_>,
-) -> Option<SelectedCandidate<'a>> {
-    let mut probe_order: Vec<(column::Id, usize)> = probed_scores
-        .iter()
-        .enumerate()
-        .map(|(idx, ep)| (ep.col, idx))
-        .collect();
-    probe_order.sort_by_key(|&(col, _)| col);
-
-    let max_lock = compute_max_lock_over_open(ranked_all, trail, env);
-    let mut best_raw: Option<f64> = None;
-    for r in ranked_all {
-        let probe_idx = lookup_first_probe(&probe_order, r.cand.col);
-        let raw_score = probe_idx
-            .and_then(|i| probed_scores.get(i))
-            .map_or(r.score, |ep| ep.conditioned_score);
-        if best_raw.is_none_or(|cur| raw_score.total_cmp(&cur) == std::cmp::Ordering::Greater)
-            && trail.bounds(r.cand.col).is_some_and(|b| !b.is_fixed())
-        {
-            best_raw = Some(raw_score);
-        }
-    }
-    let thresh = near_best_band_threshold(best_raw?, env.scoring.mode);
-
-    let mut best: Option<SelectedCandidate<'a>> = None;
-    for r in ranked_all {
-        let probe_idx = lookup_first_probe(&probe_order, r.cand.col);
-        let (raw_score, origin) = if let Some(ep) = probe_idx.and_then(|i| probed_scores.get(i)) {
-            (
-                ep.conditioned_score,
-                branch::BranchScoreOrigin::StrongBranchProbe,
-            )
-        } else {
-            (r.score, r.origin)
-        };
-        if raw_score.total_cmp(&thresh) == std::cmp::Ordering::Less {
-            continue;
-        }
-        if !trail.bounds(r.cand.col).is_some_and(|b| !b.is_fixed()) {
-            continue;
-        }
-        let st_col = env.steering.column(r.cand.col);
-        let tie_score = compute_near_best_tie_score(r.cand, st_col, env, max_lock);
-        let cand = SelectedCandidate {
-            cand: r.cand,
-            raw_score,
-            tie_score,
-            origin,
-            probe_idx,
-        };
-        if best
-            .as_ref()
-            .is_none_or(|cur| is_preferred_candidate(&cand, cur))
-        {
-            best = Some(cand);
-        }
-    }
-
-    best
-}
-
-/// Selects the near-best open candidate directly from `ranked_all` when no live SB probes mutated
-/// `table` or `steering`, avoiding `open_eligible`/`evaluated` allocations and duplicate scoring.
-fn select_near_best_from_ranked<'a>(
-    ranked_all: &[RankedCandidate<'a>],
-    probed_scores: &[EvaluatedProbe],
-    trail: &trail::BranchTrail,
-    env: CandidateSelectionEnv<'_>,
-) -> Option<SelectedCandidate<'a>> {
-    if ranked_all.is_empty() {
-        return None;
-    }
-    if probed_scores.is_empty() {
-        select_from_ranked_unprobed(ranked_all, trail, &env)
-    } else {
-        select_from_ranked_with_cached_probes(ranked_all, probed_scores, trail, &env)
-    }
-}
-
-fn select_near_best_candidate<'a>(
-    candidates: &[&'a branch::BranchCandidate],
-    probed_scores: &[EvaluatedProbe],
-    env: CandidateSelectionEnv<'_>,
-) -> Option<SelectedCandidate<'a>> {
-    if candidates.is_empty() {
-        return None;
-    }
-    let global_priors = pseudocost::resolved_global_priors(env.table, Some(env.steering));
-    let mut probe_cursor = FirstIndexCursor::new(probed_scores.iter().map(|ep| ep.col));
-    let mut max_lock = 0_u64;
-    for &c in candidates {
-        max_lock = max_lock.max(lock_impact_raw(c.col, env.lock_table));
-    }
-
-    let mut evaluated: Vec<SelectedCandidate<'a>> = Vec::with_capacity(candidates.len());
-    for &c in candidates {
-        let probe_idx = probe_cursor.seek(c.col);
-        let st_col = env.steering.column(c.col);
-        let (raw_score, origin) = if let Some(ep) = probe_idx.and_then(|i| probed_scores.get(i)) {
-            (
-                ep.conditioned_score,
-                branch::BranchScoreOrigin::StrongBranchProbe,
-            )
-        } else {
-            score_unprobed_conditioned(
-                c,
-                env.table.entry(c.col),
-                st_col,
-                UnprobedScoreEnv {
-                    global_priors,
-                    steering: env.steering,
-                    scoring: env.scoring,
-                    inc_presence: env.inc_presence,
-                    primal_urgency: env.primal_urgency,
-                    pseudo_cap: env.pseudo_cap,
-                },
-            )
-        };
-
-        let tie_score = compute_near_best_tie_score(c, st_col, &env, max_lock);
-        evaluated.push(SelectedCandidate {
-            cand: c,
-            raw_score,
-            tie_score,
-            origin,
-            probe_idx,
-        });
-    }
-
-    let best_raw = evaluated
-        .iter()
-        .map(|s| s.raw_score)
-        .max_by(f64::total_cmp)?;
-
-    let band_threshold = near_best_band_threshold(best_raw, env.scoring.mode);
-
-    evaluated
-        .into_iter()
-        .filter(|s| s.raw_score.total_cmp(&band_threshold) != std::cmp::Ordering::Less)
-        .max_by(|a, b| {
-            a.tie_score
-                .total_cmp(&b.tie_score)
-                .then_with(|| a.raw_score.total_cmp(&b.raw_score))
-                .then_with(|| b.cand.col.cmp(&a.cand.col))
-        })
-}
-
-fn compute_near_best_tie_score(
-    cand: &branch::BranchCandidate,
-    st_col: Option<&pseudocost::SteeringColumn>,
-    env: &CandidateSelectionEnv<'_>,
-    max_lock: u64,
-) -> f64 {
-    if matches!(env.scoring.mode, policy::HybridBranchMode::Pseudocost) {
-        return 0.0;
-    }
-    let cand_infer = (cand.inference_gain_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
-    let infer_norm = if env.steering.has_inferences() {
-        env.steering.inference_norm_of(st_col).max(cand_infer)
-    } else {
-        cand_infer
-    };
-    let cand_conflict = (cand.conflict_score_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
-    let conflict_norm = if env.steering.has_conflicts() {
-        env.steering.conflict_norm_of(st_col).max(cand_conflict)
-    } else {
-        cand_conflict
-    };
-    let lock_raw = lock_impact_raw(cand.col, env.lock_table);
-    let lock_norm = if max_lock > 0 {
-        (lock_raw as f64 / max_lock as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let (tie_infer, tie_conflict) = match env.inc_presence {
-        IncumbentPresence::Absent => (TIE_WEIGHT_INFER, TIE_WEIGHT_CONFLICT),
-        IncumbentPresence::Present => {
-            let w_inf = f64::from(env.scoring.inference_weight_per_mille.get());
-            let w_conf = f64::from(env.scoring.conflict_weight_per_mille.get());
-            let w_sum = w_inf + w_conf;
-            if w_sum > 0.0 {
-                let share = TIE_WEIGHT_INFER + TIE_WEIGHT_CONFLICT;
-                (share * (w_inf / w_sum), share * (w_conf / w_sum))
-            } else {
-                (TIE_WEIGHT_INFER, TIE_WEIGHT_CONFLICT)
-            }
-        }
-    };
-
-    tie_infer * infer_norm + tie_conflict * conflict_norm + TIE_WEIGHT_LOCK * lock_norm
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SbBudget {
-    allow_sb: bool,
-    eff_lookahead: usize,
-    max_probes: usize,
-    work_cap: u64,
-}
-
-/// Merge cursor answering "first position of `key` in an insertion-ordered key list" for a
-/// sequence of non-decreasing query keys, in `O(P log P)` setup plus `O(P + Q)` total queries
-/// instead of `O(P)` per query from a linear `find`.
-///
-/// Positions are stably sorted by key, so among equal keys the earliest inserted position is
-/// returned, which is exactly the element a front-to-back `find` would yield.
-struct FirstIndexCursor<K> {
-    order: Vec<(K, usize)>,
-    pos: usize,
-}
-
-impl<K: Ord + Copy> FirstIndexCursor<K> {
-    fn new(keys: impl Iterator<Item = K>) -> Self {
-        let mut order: Vec<(K, usize)> = keys.enumerate().map(|(idx, key)| (key, idx)).collect();
-        order.sort_by_key(|&(key, _)| key);
-        Self { order, pos: 0 }
-    }
-
-    /// Returns the first inserted position whose key equals `key`; successive calls must pass
-    /// non-decreasing keys.
-    fn seek(&mut self, key: K) -> Option<usize> {
-        while let Some(&(k, _)) = self.order.get(self.pos) {
-            if k >= key {
-                break;
-            }
-            self.pos = self.pos.saturating_add(1);
-        }
-        self.order
-            .get(self.pos)
-            .and_then(|&(k, idx)| (k == key).then_some(idx))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SbBudgetContext {
-    resolve_pass: usize,
-    was_in_cooldown: bool,
-    total_eligible: usize,
-    unreliable_count: usize,
-    total_integer_cols: usize,
-    zero_gain_streak: u32,
-    active_workers: usize,
-    top_unreliable_frac_ppm: u64,
-}
-
-fn compute_sb_budget_with_context(
-    input: &branch::BranchInput<'_>,
-    ctx: SbBudgetContext,
-) -> SbBudget {
-    let sb_sub = input
-        .metrics
-        .phase_sub_ticks(metrics::Phase::StrongBranching);
-    let root_lp_sub = input.metrics.phase_sub_ticks(metrics::Phase::RootLp);
-    let node_lp_sub = input.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-    let effective_lp_sub = node_lp_sub
-        .saturating_add(root_lp_sub.min(node_lp_sub))
-        .saturating_add(SB_WARMUP_FLOOR_SUB_TICKS);
-    // No share cliff: an SB share above target shrinks probes and work smoothly via `share_ppm`.
-    let mut allow_sb = (ctx.total_eligible > 1 || (input.depth == 0 && ctx.total_eligible == 1))
-        && ctx.resolve_pass < 2
-        && input.policy.probe.max_pivots.get() > 0
-        && !ctx.was_in_cooldown;
-
-    let depth_ppm = PPM_SCALE.saturating_mul(DEPTH_HALF_LIFE)
-        / DEPTH_HALF_LIFE.saturating_add(u64::from(input.depth));
-    let reliable_count = ctx.total_eligible.saturating_sub(ctx.unreliable_count);
-    let rel_denom = ctx.total_integer_cols.max(ctx.total_eligible).max(1);
-    let rel_scale_ppm = PPM_SCALE.saturating_sub(
-        750_000_u64.saturating_mul(u64::try_from(reliable_count).unwrap_or(u64::MAX))
-            / u64::try_from(rel_denom).unwrap_or(1),
-    );
-    let target_sb_sub = (effective_lp_sub / 4).max(1);
-    // Below the root, the other workers' in-flight probes (each within the base cap) count
-    // toward the share, so concurrent SB throttles on the same continuous scale.
-    let workers = u64::try_from(ctx.active_workers.max(1)).unwrap_or(1);
-    let in_flight_sub = if input.depth >= WORKER_HEADROOM_MIN_DEPTH {
-        DEFAULT_SB_WORK_CAP_SUB_TICKS.saturating_mul(workers.saturating_sub(1))
-    } else {
-        0
-    };
-    let projected_sb_sub = sb_sub.saturating_add(in_flight_sub);
-    let share_ppm = if projected_sb_sub <= target_sb_sub {
-        PPM_SCALE
-    } else {
-        (target_sb_sub.saturating_mul(PPM_SCALE) / projected_sb_sub).clamp(MIN_SHARE_PPM, PPM_SCALE)
-    };
-    let combined_scale_ppm =
-        ((u128::from(depth_ppm) * u128::from(rel_scale_ppm) * u128::from(share_ppm))
-            / (u128::from(PPM_SCALE) * u128::from(PPM_SCALE)))
-        .clamp(u128::from(MIN_SB_SCALE_PPM), u128::from(PPM_SCALE));
-    let combined_u64 = u64::try_from(combined_scale_ppm).unwrap_or(PPM_SCALE);
-
-    let base_work = DEFAULT_SB_WORK_CAP_SUB_TICKS;
-    let min_work = MIN_SB_WORK_CAP_SUB_TICKS;
-    let scaled_work =
-        u64::try_from((u128::from(base_work) * u128::from(share_ppm)) / u128::from(PPM_SCALE))
-            .unwrap_or(base_work)
-            .clamp(min_work, base_work);
-    let streak_shift = ctx.zero_gain_streak.min(8);
-    let work_cap = if input.policy.sb_backoff.enabled.is_on() && streak_shift > 0 {
-        let backoff_work = (base_work >> streak_shift).clamp(min_work, base_work);
-        scaled_work.min(backoff_work)
-    } else {
-        scaled_work
-    };
-
-    let lookahead_cap = usize::try_from(input.policy.probe.lookahead_cap.get()).unwrap_or(8);
-    // Patience scales smoothly in [0.5, 1.0] with the top-ranked unreliable/uninitialized fraction.
-    let patience_ppm = 500_000_u64.saturating_add(ctx.top_unreliable_frac_ppm.min(PPM_SCALE) / 2);
-    let lookahead_scale_ppm = ((u128::from(combined_u64) * u128::from(patience_ppm))
-        / u128::from(PPM_SCALE))
-    .clamp(u128::from(MIN_SB_SCALE_PPM), u128::from(PPM_SCALE));
-    let eff_lookahead = scale_nonzero(
-        lookahead_cap,
-        u64::try_from(lookahead_scale_ppm).unwrap_or(PPM_SCALE),
-    )
-    .min(lookahead_cap);
-    let scaled_probes = scale_nonzero(
-        lookahead_cap.saturating_mul(SB_PROBE_LOOKAHEAD_MULT),
-        combined_u64,
-    );
-    let max_probes = if ctx.resolve_pass >= 1 {
-        (scaled_probes / 2).max(1)
-    } else {
-        scaled_probes
-    };
-    if eff_lookahead == 0 || max_probes == 0 {
-        allow_sb = false;
-    }
-
-    SbBudget {
-        allow_sb,
-        eff_lookahead,
-        max_probes,
-        work_cap,
-    }
-}
-
-fn adaptive_probe_policy(
-    probe_policy: policy::BranchProbePolicy,
-    depth: u32,
-    zero_gain_streak: u32,
-) -> policy::BranchProbePolicy {
-    let mut decayed = decay_probe_policy(probe_policy, zero_gain_streak);
-    let base = decayed.base_pivots.get();
-    let max = decayed.max_pivots.get().max(base);
-    let depth_ppm = PPM_SCALE.saturating_mul(DEPTH_HALF_LIFE)
-        / DEPTH_HALF_LIFE.saturating_add(u64::from(depth));
-    let span = u64::from(max.saturating_sub(base));
-    let bonus = u32::try_from(span.saturating_mul(depth_ppm) / PPM_SCALE).unwrap_or(0);
-    let adaptive = base.saturating_add(bonus).min(max);
-    decayed.base_pivots = policy::PositiveCount::const_new(adaptive.max(1));
-
-    decayed
-}
-
-fn decay_probe_policy(
-    mut probe_policy: policy::BranchProbePolicy,
-    zero_gain_streak: u32,
-) -> policy::BranchProbePolicy {
-    let streak_shift = zero_gain_streak.min(8);
-    if streak_shift > 0 {
-        let base_floor = DEFAULT_PROBE_MIN_PIVOTS
-            .min(probe_policy.base_pivots.get())
-            .min(probe_policy.max_pivots.get());
-        let decayed_base = (probe_policy.base_pivots.get() >> streak_shift).max(base_floor);
-        let max_floor = decayed_base
-            .saturating_mul(2)
-            .min(probe_policy.max_pivots.get())
-            .max(decayed_base.min(probe_policy.max_pivots.get()));
-        let decayed_max = (probe_policy.max_pivots.get() >> streak_shift).max(max_floor);
-        probe_policy.base_pivots = policy::PositiveCount::const_new(decayed_base);
-        probe_policy.max_pivots = policy::PositiveCount::const_new(decayed_max);
-    }
-
-    probe_policy
-}
-
-fn scale_nonzero(base: usize, scale_ppm: u64) -> usize {
-    if base == 0 {
-        return 0;
-    }
-    let scaled = (u128::from(u64::try_from(base).unwrap_or(u64::MAX))
-        .saturating_mul(u128::from(scale_ppm))
-        .saturating_add(u128::from(PPM_SCALE / 2)))
-        / u128::from(PPM_SCALE);
-
-    usize::try_from(scaled).unwrap_or(usize::MAX).max(1)
-}
-
-fn cached_arm_is_productive(arm: &strong_cache::CachedArmOutcome, parent_obj: f64) -> bool {
-    let gain_eps = 1.0e-9_f64.max(parent_obj.abs() * 1.0e-6);
-    match arm {
-        strong_cache::CachedArmOutcome::Fathomed { .. } => true,
-        strong_cache::CachedArmOutcome::Optimal { gain, .. } => *gain > gain_eps,
-        strong_cache::CachedArmOutcome::Unsolved { .. } => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use milp_core::clock;
@@ -2027,6 +553,18 @@ mod tests {
     use milp_model::kernel::structure;
     use milp_model::policy;
 
+    use super::budget::{
+        FirstIndexCursor, SbBudget, SbBudgetContext, adaptive_probe_policy,
+        cached_arm_is_productive, compute_sb_budget_with_context, decay_probe_policy,
+    };
+    use super::probe_eval::{
+        CandidateSelectionEnv, EvaluatedProbe, ProbeEvalContext, UnprobedScoreEnv,
+        apply_arm_dominance_and_lift, evaluate_probe_arms,
+    };
+    use super::scoring::{
+        conditioned_cached_arm_gain, score_unprobed_conditioned, select_near_best_candidate,
+        select_near_best_from_ranked,
+    };
     use crate::branch::{
         self, BranchSelector as _, probe, pseudocost, select, state, strong_cache,
     };
@@ -2046,7 +584,7 @@ mod tests {
         was_in_cooldown: bool,
         total_eligible: usize,
         unreliable_count: usize,
-    ) -> super::SbBudget {
+    ) -> SbBudget {
         compute_sb_budget_with_streak(
             input,
             resolve_pass,
@@ -2064,7 +602,7 @@ mod tests {
         total_eligible: usize,
         unreliable_count: usize,
         zero_gain_streak: u32,
-    ) -> super::SbBudget {
+    ) -> SbBudget {
         let top_unreliable_frac_ppm = if unreliable_count == 0 {
             0
         } else {
@@ -2074,9 +612,9 @@ mod tests {
                 / u64::try_from(total_eligible.max(1)).unwrap_or(1))
             .min(super::PPM_SCALE)
         };
-        super::compute_sb_budget_with_context(
+        compute_sb_budget_with_context(
             input,
-            super::SbBudgetContext {
+            SbBudgetContext {
                 resolve_pass,
                 was_in_cooldown,
                 total_eligible,
@@ -2090,7 +628,7 @@ mod tests {
     }
 
     fn arm_is_productive(arm: &probe::ProbeArmOutcome, parent_obj: f64) -> bool {
-        super::cached_arm_is_productive(
+        cached_arm_is_productive(
             &strong_cache::CachedArmOutcome::from_probe_arm(arm),
             parent_obj,
         )
@@ -2104,7 +642,7 @@ mod tests {
             let mut queries: Vec<u32> = (0..4 * k).collect();
             queries.extend(keys.iter().copied());
             queries.sort_unstable();
-            let mut cursor = select::FirstIndexCursor::new(keys.iter().copied());
+            let mut cursor = FirstIndexCursor::new(keys.iter().copied());
             for q in queries {
                 let naive = keys.iter().position(|&key| key == q);
                 assert_eq!(cursor.seek(q), naive, "k={k} q={q}");
@@ -3183,9 +1721,9 @@ mod tests {
     #[test]
     fn adaptive_probe_policy_uses_max_pivots_at_shallow_depths() {
         let def = policy::BranchProbePolicy::default();
-        let root = select::adaptive_probe_policy(def, 0, 0);
-        let mid = select::adaptive_probe_policy(def, 8, 0);
-        let deep = select::adaptive_probe_policy(def, 64, 0);
+        let root = adaptive_probe_policy(def, 0, 0);
+        let mid = adaptive_probe_policy(def, 8, 0);
+        let deep = adaptive_probe_policy(def, 64, 0);
         assert_eq!(root.base_pivots, def.max_pivots);
         assert!(mid.base_pivots.get() < root.base_pivots.get());
         assert!(deep.base_pivots.get() < mid.base_pivots.get());
@@ -3196,7 +1734,7 @@ mod tests {
     fn decayed_probe_policy_never_drops_below_min_pivots_or_collapses_max_pivots() {
         let def = policy::BranchProbePolicy::default();
         for streak in [0, 1, 2, 5, 8, 16] {
-            let decayed = select::decay_probe_policy(def, streak);
+            let decayed = decay_probe_policy(def, streak);
             assert!(
                 decayed.base_pivots.get() >= select::DEFAULT_PROBE_MIN_PIVOTS,
                 "streak {streak} decayed base_pivots to {}",
@@ -3287,9 +1825,9 @@ mod tests {
 
         // Only 2 of 4 fractional candidates unreliable: scaling over 100 total integer columns keeps
         // full probe budget compared to scaling over 4 fractional columns.
-        let small_denom = select::compute_sb_budget_with_context(
+        let small_denom = compute_sb_budget_with_context(
             &input,
-            select::SbBudgetContext {
+            SbBudgetContext {
                 resolve_pass: 0,
                 was_in_cooldown: false,
                 total_eligible: 4,
@@ -3300,9 +1838,9 @@ mod tests {
                 top_unreliable_frac_ppm: 0,
             },
         );
-        let wide_denom = select::compute_sb_budget_with_context(
+        let wide_denom = compute_sb_budget_with_context(
             &input,
-            select::SbBudgetContext {
+            SbBudgetContext {
                 resolve_pass: 0,
                 was_in_cooldown: false,
                 total_eligible: 4,
@@ -3315,9 +1853,9 @@ mod tests {
         );
         assert!(wide_denom.max_probes > small_denom.max_probes);
 
-        let multi_worker = select::compute_sb_budget_with_context(
+        let multi_worker = compute_sb_budget_with_context(
             &input,
-            select::SbBudgetContext {
+            SbBudgetContext {
                 resolve_pass: 0,
                 was_in_cooldown: false,
                 total_eligible: 4,
@@ -3361,9 +1899,9 @@ mod tests {
                 candidates: &cands,
                 metrics: &m,
             };
-            select::compute_sb_budget_with_context(
+            compute_sb_budget_with_context(
                 &input,
-                select::SbBudgetContext {
+                SbBudgetContext {
                     resolve_pass: 0,
                     was_in_cooldown: false,
                     total_eligible: 4,
@@ -3489,7 +2027,7 @@ mod tests {
             candidates: &cands,
             metrics: &metrics,
         };
-        let mk_ctx = |frac| select::SbBudgetContext {
+        let mk_ctx = |frac| SbBudgetContext {
             resolve_pass: 0,
             was_in_cooldown: false,
             total_eligible: 16,
@@ -3499,8 +2037,8 @@ mod tests {
             active_workers: 1,
             top_unreliable_frac_ppm: frac,
         };
-        let sparse = select::compute_sb_budget_with_context(&input, mk_ctx(1_000_000));
-        let seasoned = select::compute_sb_budget_with_context(&input, mk_ctx(0));
+        let sparse = compute_sb_budget_with_context(&input, mk_ctx(1_000_000));
+        let seasoned = compute_sb_budget_with_context(&input, mk_ctx(0));
         assert!(sparse.eff_lookahead > seasoned.eff_lookahead);
         assert!(seasoned.eff_lookahead >= 1);
     }
@@ -3762,10 +2300,10 @@ mod tests {
             );
         }
         let cand_refs: Vec<&branch::BranchCandidate> = candidates.iter().collect();
-        let lock_win = select::select_near_best_candidate(
+        let lock_win = select_near_best_candidate(
             &cand_refs,
             &[],
-            select::CandidateSelectionEnv {
+            CandidateSelectionEnv {
                 table: sel.table(),
                 steering: sel.steering(),
                 scoring: &pol.scoring,
@@ -3828,7 +2366,7 @@ mod tests {
             safe_bound: None,
             gain: g,
         };
-        let ctx_absent = select::ProbeEvalContext {
+        let ctx_absent = ProbeEvalContext {
             parent_obj: 1.0,
             pseudo_cap: cap,
             inc_presence: select::IncumbentPresence::Absent,
@@ -3842,7 +2380,7 @@ mod tests {
         let f_down = strong_cache::CachedArmOutcome::from_probe_arm(&fathomed_arm);
         let opt_400 = strong_cache::CachedArmOutcome::from_probe_arm(&mk_opt(400.0));
         let opt_200 = strong_cache::CachedArmOutcome::from_probe_arm(&mk_opt(200.0));
-        let ev_fathomed = select::evaluate_probe_arms(
+        let ev_fathomed = evaluate_probe_arms(
             candidates.first().unwrap(),
             (0, 1),
             (&f_down, &opt_200),
@@ -3850,7 +2388,7 @@ mod tests {
             tables,
             ctx_absent,
         );
-        let ev_400 = select::evaluate_probe_arms(
+        let ev_400 = evaluate_probe_arms(
             candidates.get(1).unwrap(),
             (0, 1),
             (&opt_400, &opt_200),
@@ -3863,7 +2401,7 @@ mod tests {
         // Symmetric smooth pseudo-cutoff: (1000, 1000) > (500, 500) unprobed, big-M (1e9, 0.01) < balanced (5, 5).
         let p_big_m = mk_probe(column::Id::new(0), mk_opt(1e9), mk_opt(0.01));
         let p_bal = mk_probe(column::Id::new(1), mk_opt(5.0), mk_opt(5.0));
-        let ev_big_m = select::evaluate_probe_arms(
+        let ev_big_m = evaluate_probe_arms(
             candidates.first().unwrap(),
             (0, 1),
             (
@@ -3874,7 +2412,7 @@ mod tests {
             tables,
             ctx_absent,
         );
-        let ev_bal = select::evaluate_probe_arms(
+        let ev_bal = evaluate_probe_arms(
             candidates.get(1).unwrap(),
             (0, 1),
             (
@@ -3905,7 +2443,7 @@ mod tests {
             pol.scoring,
         );
         let opt_1000 = strong_cache::CachedArmOutcome::from_probe_arm(&mk_opt(1000.0));
-        let probed_eval = select::evaluate_probe_arms(
+        let probed_eval = evaluate_probe_arms(
             &c_probed,
             (0, 1),
             (&opt_1000, &opt_1000),
@@ -3913,10 +2451,10 @@ mod tests {
             (sym_sel.table(), sym_sel.steering()),
             ctx_absent,
         );
-        let winner = select::select_near_best_candidate(
+        let winner = select_near_best_candidate(
             &[&c_probed, &c_unprobed],
             &[probed_eval],
-            select::CandidateSelectionEnv {
+            CandidateSelectionEnv {
                 table: sym_sel.table(),
                 steering: sym_sel.steering(),
                 scoring: &pol.scoring,
@@ -4101,14 +2639,14 @@ mod tests {
         let unsolved = strong_cache::CachedArmOutcome::Unsolved {
             partial_bound: None,
         };
-        let ctx_present = select::ProbeEvalContext {
+        let ctx_present = ProbeEvalContext {
             parent_obj: 10.0,
             pseudo_cap: None,
             inc_presence: select::IncumbentPresence::Present,
             primal_urgency: 0.5,
             scoring: &pol.scoring,
         };
-        let gain_zero = select::conditioned_cached_arm_gain(
+        let gain_zero = conditioned_cached_arm_gain(
             &unsolved,
             None,
             &cand,
@@ -4127,7 +2665,7 @@ mod tests {
         let mut small_steering = pseudocost::SteeringTable::new();
         small_steering.observe_per_unit(other, branch::BranchDirection::Down, 0.25);
 
-        let gain_steering = select::conditioned_cached_arm_gain(
+        let gain_steering = conditioned_cached_arm_gain(
             &unsolved,
             None,
             &cand,
@@ -4259,7 +2797,7 @@ mod tests {
             safe_bound: Some(number::Rational::from(4_i64)),
             gain: 4.0,
         };
-        let mut ev_allowed = select::EvaluatedProbe {
+        let mut ev_allowed = EvaluatedProbe {
             col: cand.col,
             floor_val: 0,
             ceil_val: 1,
@@ -4268,7 +2806,7 @@ mod tests {
             conditioned_score: 1.0,
         };
         let inc_4 = number::Rational::from(4_i64);
-        select::apply_arm_dominance_and_lift(
+        apply_arm_dominance_and_lift(
             &mut ev_allowed,
             &lp_ctx,
             Some(select::DominanceTarget {
@@ -4281,7 +2819,7 @@ mod tests {
         assert!(ev_allowed.up.is_fathomed());
         assert_eq!(proof_bounds.lifted_node_lb, Some(inc_4.clone()));
 
-        let mut ev_forbidden = select::EvaluatedProbe {
+        let mut ev_forbidden = EvaluatedProbe {
             col: cand.col,
             floor_val: 0,
             ceil_val: 1,
@@ -4290,7 +2828,7 @@ mod tests {
             conditioned_score: 1.0,
         };
         let mut pb_forbid = select::StrongBranchProofBounds::default();
-        select::apply_arm_dominance_and_lift(
+        apply_arm_dominance_and_lift(
             &mut ev_forbidden,
             &lp_ctx,
             Some(select::DominanceTarget {
@@ -4643,11 +3181,11 @@ mod tests {
                             .map(|c| {
                                 let entry = sel.table().entry(c.col);
                                 let st_col = sel.steering().column(c.col);
-                                let (score, origin) = select::score_unprobed_conditioned(
+                                let (score, origin) = score_unprobed_conditioned(
                                     c,
                                     entry,
                                     st_col,
-                                    select::UnprobedScoreEnv {
+                                    UnprobedScoreEnv {
                                         global_priors,
                                         steering: sel.steering(),
                                         scoring: &pol.scoring,
@@ -4675,7 +3213,7 @@ mod tests {
                             .collect();
 
                         // Case A: no cached probes (`probed_scores` empty).
-                        let env_a = select::CandidateSelectionEnv {
+                        let env_a = CandidateSelectionEnv {
                             table: sel.table(),
                             steering: sel.steering(),
                             scoring: &pol.scoring,
@@ -4684,7 +3222,7 @@ mod tests {
                             pseudo_cap,
                             lock_table: Some(&extracted_struct.locks),
                         };
-                        let env_b = select::CandidateSelectionEnv {
+                        let env_b = CandidateSelectionEnv {
                             table: sel.table(),
                             steering: sel.steering(),
                             scoring: &pol.scoring,
@@ -4694,10 +3232,9 @@ mod tests {
                             lock_table: Some(&extracted_struct.locks),
                         };
                         let fast_empty =
-                            select::select_near_best_from_ranked(&ranked_all, &[], &trail, env_a)
-                                .unwrap();
+                            select_near_best_from_ranked(&ranked_all, &[], &trail, env_a).unwrap();
                         let ref_empty =
-                            select::select_near_best_candidate(&open_eligible, &[], env_b).unwrap();
+                            select_near_best_candidate(&open_eligible, &[], env_b).unwrap();
                         assert_eq!(fast_empty.cand.col, ref_empty.cand.col);
                         assert_eq!(
                             fast_empty.raw_score.to_bits(),
@@ -4711,7 +3248,7 @@ mod tests {
                         assert_eq!(fast_empty.probe_idx, ref_empty.probe_idx);
 
                         // Case B: cached probes lift col[4] and drop col[1].
-                        let eval_ctx = select::ProbeEvalContext {
+                        let eval_ctx = ProbeEvalContext {
                             parent_obj: 1.0,
                             pseudo_cap,
                             inc_presence,
@@ -4719,7 +3256,7 @@ mod tests {
                             scoring: &pol.scoring,
                         };
                         let cached_probes = vec![
-                            select::evaluate_probe_arms(
+                            evaluate_probe_arms(
                                 candidates.get(4).unwrap(),
                                 (0, 1),
                                 (&opt_arm(15.0), &opt_arm(15.0)),
@@ -4727,7 +3264,7 @@ mod tests {
                                 (sel.table(), sel.steering()),
                                 eval_ctx,
                             ),
-                            select::evaluate_probe_arms(
+                            evaluate_probe_arms(
                                 candidates.get(1).unwrap(),
                                 (0, 1),
                                 (&opt_arm(0.1), &opt_arm(0.1)),
@@ -4736,7 +3273,7 @@ mod tests {
                                 eval_ctx,
                             ),
                         ];
-                        let env_ca = select::CandidateSelectionEnv {
+                        let env_ca = CandidateSelectionEnv {
                             table: sel.table(),
                             steering: sel.steering(),
                             scoring: &pol.scoring,
@@ -4745,7 +3282,7 @@ mod tests {
                             pseudo_cap,
                             lock_table: Some(&extracted_struct.locks),
                         };
-                        let env_cb = select::CandidateSelectionEnv {
+                        let env_cb = CandidateSelectionEnv {
                             table: sel.table(),
                             steering: sel.steering(),
                             scoring: &pol.scoring,
@@ -4754,19 +3291,16 @@ mod tests {
                             pseudo_cap,
                             lock_table: Some(&extracted_struct.locks),
                         };
-                        let fast_cached = select::select_near_best_from_ranked(
+                        let fast_cached = select_near_best_from_ranked(
                             &ranked_all,
                             &cached_probes,
                             &trail,
                             env_ca,
                         )
                         .unwrap();
-                        let ref_cached = select::select_near_best_candidate(
-                            &open_eligible,
-                            &cached_probes,
-                            env_cb,
-                        )
-                        .unwrap();
+                        let ref_cached =
+                            select_near_best_candidate(&open_eligible, &cached_probes, env_cb)
+                                .unwrap();
                         assert_eq!(fast_cached.cand.col, ref_cached.cand.col);
                         assert_eq!(
                             fast_cached.raw_score.to_bits(),

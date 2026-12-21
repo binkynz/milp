@@ -31,12 +31,21 @@ mod seed;
 #[cfg(test)]
 mod tests;
 
-use breakout::*;
-use guard::*;
-use pass::*;
-use rows::*;
-use scoring::*;
-use seed::*;
+use breakout::{BreakoutTarget, run_breakout_repair};
+use guard::{GuardGraph, RunMemo, build_guard_graph_and_prios, implied_partner_target};
+use pass::{
+    FailedCompletion, InLoopCompletion, WalkPassContext, WalkPassOutcome, complete_walk_skeleton,
+    remaining_search_budget, run_walk_sat_pass_with_completion, walk_sat_completion_cap_sub,
+};
+use rows::{
+    CutoffRow, EqZeroTable, GuardRule, HubCover, IdleRule, ImpliedGuardEdge, JumpScores,
+    JumpScratch, ScoreView, StampSet,
+};
+use scoring::{
+    charge_dense_scan, charge_scan_backlog, column_touches, compute_best_jump_with_scratch,
+    evaluate_i64_obj, linear_row_saving,
+};
+use seed::{choose_best_seed, collect_eq_zeros, collect_mixed_int_columns, gather_ind_neighbors};
 
 pub(super) const JUMP_LARGEST_VIOL: i128 = 1_i128 << 50;
 pub(super) const JUMP_LARGEST_COEFF: i128 = 1_i128 << 40;

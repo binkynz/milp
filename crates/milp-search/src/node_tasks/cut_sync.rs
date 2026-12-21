@@ -9,10 +9,13 @@ use milp_core::{clock, domain, row_origin};
 use milp_cuts::pool;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
+#[cfg(feature = "vipr")]
 use milp_model::policy;
 
 use super::{EpochSharedView, WorkerSlot};
-use crate::branch::{state, store};
+#[cfg(feature = "vipr")]
+use crate::branch::state;
+use crate::branch::store;
 use crate::{self as search};
 
 pub(super) fn sync_worker_pool_cuts_for_node(

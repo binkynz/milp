@@ -8,7 +8,7 @@ use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::{self as heur, scheduler, verify as heur_verify};
 use milp_model::kernel::{lp_cost, metrics};
-use milp_model::lp_bridge::{basis, direct, session, verify};
+use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 
 use crate::branch::{eval, reduced_costs, state, store, trail};
@@ -24,65 +24,32 @@ mod schedule;
 mod tests;
 mod types;
 
-use budgets::*;
-use heur_pass::*;
-use parallel::*;
-pub(crate) use schedule::lp_role_setup_sub_ticks;
-use schedule::*;
-pub(crate) use types::{
-    RootModelState, RootPrimalDual, RootStageResume, RootStageSchedule, RootTreeHandoff,
+use budgets::{
+    apply_before_lp_fixings_to_trail, compute_stage4_budgets, effective_root_stage_cap_sub,
+    effective_stage4_phase_cap, is_better_incumbent, merge_best_bound,
+    merge_best_incumbent_for_ctx, parallel_stage4_per_role_comp, pre_cut_heur_cap_sub,
+    record_verified_incumbent, rel_gap_ratio, resume_point_lb, root_completion_cap_sub,
+    root_heur_regime, root_lp_reference_sub, rounding_price_sub, should_dispatch_parallel_stage4,
+    smooth_gap_scale_from_ratio, stage4_completion_cap_sub,
 };
-
-/// Persistent LP session, trail, and cut-loop state across `RootCuts` quantum slices.
-pub(crate) struct ResumableRootCutSession {
-    pub(crate) primary_lp: session::LpSession,
-    pub(crate) root_trail: trail::BranchTrail,
-    pub(crate) cut_loop_state: Option<Box<root_cuts::ResumableRootCutLoopState>>,
-}
-
-/// Sub-stage checkpoint captured when [`run_root_stage`] stops mid-Node 0.
-pub(crate) enum RootResumePoint {
-    /// Stopped after `BeforeLpGate` (or during `ParRoot`): skip `BeforeLpGate` and
-    /// warm-start `ParRoot` from saved `lowered`, `root_basis`, and `root_lb`.
-    ParRoot {
-        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
-        lowered: Option<Arc<direct::LoweredModel>>,
-        root_basis: Option<basis::BasisState>,
-        root_lb: Option<number::Rational>,
-        root_heur_spent: u64,
-    },
-    /// Stopped during `RootCuts`: skip `BeforeLpGate`, `ParRoot`, and pre-cut check;
-    /// warm-start `RootCuts` from saved LP and cut-loop controller state.
-    RootCuts {
-        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
-        lowered: Arc<direct::LoweredModel>,
-        lp_primals: Option<Vec<f64>>,
-        steering_primals: Option<Vec<f64>>,
-        root_basis: Option<basis::BasisState>,
-        root_lb: Option<number::Rational>,
-        root_rc_raw: Option<verify::RawReducedCostBundle>,
-        root_heur_spent: u64,
-        cut_session: Option<Box<ResumableRootCutSession>>,
-    },
-    /// `RootCuts` completed; stopped entering or mid-way through Stage 4 heuristics.
-    Stage4 {
-        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
-        lowered: Arc<direct::LoweredModel>,
-        final_root_node: Box<store::StoredNode>,
-        final_primals: Option<Vec<f64>>,
-        root_basis: Option<basis::BasisState>,
-        root_lb: Option<number::Rational>,
-        root_rc_raw: Option<verify::RawReducedCostBundle>,
-        zero_root_flags: bool,
-        root_heur_spent: u64,
-        stage4_completed_mask: u8,
-        stage_used: u64,
-        stage4_comp_used: u64,
-        parallel_pass_done: bool,
-        /// Root LP the stage-4 heuristics complete skeletons on.
-        primary_lp: Option<Box<session::LpSession>>,
-    },
-}
+use heur_pass::{
+    RootHeurPassContext, RootIncumbentTargets, build_safe_reduced_cost_table, run_root_heur_pass,
+    try_certify_unbounded_at_incumbent,
+};
+use parallel::{
+    Stage4ParallelContext, Stage4Relaxation, Stage4WorkPlan, delta_root_heur_spent,
+    run_parallel_stage4_workers,
+};
+pub(crate) use schedule::lp_role_setup_sub_ticks;
+use schedule::{
+    IncumbentPresence, LnsRoleCost, Stage4ConcurrentRoleInput, Stage4PassKind, Stage4ShareInput,
+    Stage4WorkerRole, lns_useful_need_sub_ticks, stage4_concurrent_roles, stage4_pass0_rules,
+    stage4_role_order, stage4_role_rules, stage4_role_share, stage4_worker_role_indices,
+};
+pub(crate) use types::{
+    ResumableRootCutSession, RootModelState, RootPrimalDual, RootResumePoint, RootStageResume,
+    RootStageSchedule, RootTreeHandoff,
+};
 
 /// Suspended Node 0 state returned on [`RootStageOutcome::Stopped`] for cross-slice resume.
 pub(crate) struct SuspendedRootStage {

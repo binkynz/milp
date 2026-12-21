@@ -6,12 +6,13 @@ use milp_core::{domain, problem, proof};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::lp_cost;
-use milp_model::lp_bridge::{basis, direct, session};
+use milp_model::lp_bridge::{basis, direct, session, verify};
 use milp_model::policy;
 
 use super::{RootCutSchedule, SuspendedRootStage};
 use crate as search;
-use crate::branch::reduced_costs;
+use crate::branch::{reduced_costs, store, trail};
+use crate::root_cuts;
 
 /// Lowered model, basis, primal point, and reduced costs prepared by Node 0.
 pub(crate) struct RootModelState {
@@ -52,4 +53,55 @@ pub(crate) struct RootStageSchedule {
     /// Outer cap of the pre-LP gate: the caller's root stage cap, which a root-init slice's
     /// stage-4 sentinel cap must not replace, since a resumed slice never re-enters the gate.
     pub(crate) pre_lp_cap: Option<policy::DetBudget>,
+}
+
+/// Persistent LP session, trail, and cut-loop state across `RootCuts` quantum slices.
+pub(crate) struct ResumableRootCutSession {
+    pub(crate) primary_lp: session::LpSession,
+    pub(crate) root_trail: trail::BranchTrail,
+    pub(crate) cut_loop_state: Option<Box<root_cuts::ResumableRootCutLoopState>>,
+}
+
+/// Sub-stage checkpoint captured when [`super::run_root_stage`] stops mid-Node 0.
+pub(crate) enum RootResumePoint {
+    /// Stopped after `BeforeLpGate` (or during `ParRoot`): skip `BeforeLpGate` and
+    /// warm-start `ParRoot` from saved `lowered`, `root_basis`, and `root_lb`.
+    ParRoot {
+        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+        lowered: Option<Arc<direct::LoweredModel>>,
+        root_basis: Option<basis::BasisState>,
+        root_lb: Option<number::Rational>,
+        root_heur_spent: u64,
+    },
+    /// Stopped during `RootCuts`: skip `BeforeLpGate`, `ParRoot`, and pre-cut check;
+    /// warm-start `RootCuts` from saved LP and cut-loop controller state.
+    RootCuts {
+        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+        lowered: Arc<direct::LoweredModel>,
+        lp_primals: Option<Vec<f64>>,
+        steering_primals: Option<Vec<f64>>,
+        root_basis: Option<basis::BasisState>,
+        root_lb: Option<number::Rational>,
+        root_rc_raw: Option<verify::RawReducedCostBundle>,
+        root_heur_spent: u64,
+        cut_session: Option<Box<ResumableRootCutSession>>,
+    },
+    /// `RootCuts` completed; stopped entering or mid-way through Stage 4 heuristics.
+    Stage4 {
+        before_lp_fixings: Vec<(problem::column::Id, bool, i64)>,
+        lowered: Arc<direct::LoweredModel>,
+        final_root_node: Box<store::StoredNode>,
+        final_primals: Option<Vec<f64>>,
+        root_basis: Option<basis::BasisState>,
+        root_lb: Option<number::Rational>,
+        root_rc_raw: Option<verify::RawReducedCostBundle>,
+        zero_root_flags: bool,
+        root_heur_spent: u64,
+        stage4_completed_mask: u8,
+        stage_used: u64,
+        stage4_comp_used: u64,
+        parallel_pass_done: bool,
+        /// Root LP the stage-4 heuristics complete skeletons on.
+        primary_lp: Option<Box<session::LpSession>>,
+    },
 }

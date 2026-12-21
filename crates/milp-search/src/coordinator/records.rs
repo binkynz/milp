@@ -11,6 +11,7 @@ use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, conflict, metrics};
 use milp_model::lp_bridge::basis;
+#[cfg(feature = "vipr")]
 use milp_model::policy;
 use milp_presolve::postsolve;
 

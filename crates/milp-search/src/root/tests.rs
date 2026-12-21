@@ -5,6 +5,8 @@ use milp_heur as heur;
 use milp_model::kernel::{lp_cost, metrics};
 use milp_model::policy;
 
+use super::budgets::Stage4Budgets;
+use super::schedule::{CUTOFF_JUMP_RULES, DIVE_FRACTIONAL_RULES, stage4_rens_cap};
 use crate as search;
 use crate::epoch;
 
@@ -153,7 +155,7 @@ fn compute_stage4_budgets_track_the_root_lp_without_floor_or_ceiling() {
         wu(8_900_000),
         wu(64_000_000),
     ];
-    let mut prev: Option<(u64, super::Stage4Budgets)> = None;
+    let mut prev: Option<(u64, Stage4Budgets)> = None;
     for root_lp in ladder {
         let b = super::compute_stage4_budgets(root_lp, None);
         assert_eq!(b.w_ref, root_lp);
@@ -479,7 +481,7 @@ fn stage4_pass0_groups_rounding_and_constructive_rules_first() {
     );
     // The LP-guided shift runs in the fractional dive role, ahead of the dive.
     assert_eq!(
-        super::DIVE_FRACTIONAL_RULES.first(),
+        DIVE_FRACTIONAL_RULES.first(),
         Some(&heur::RuleFamily::Shift)
     );
     // Without an incumbent, fix-and-propagate, implication-graph, and rapid constructive
@@ -499,10 +501,10 @@ fn stage4_pass0_groups_rounding_and_constructive_rules_first() {
     let wu = clock::DetClock::work_units_to_sub_ticks;
     let w_ref = wu(1_048_576);
     let phase_cap = wu(10_000_000);
-    assert_eq!(super::stage4_rens_cap(phase_cap, w_ref, false), w_ref / 4);
+    assert_eq!(stage4_rens_cap(phase_cap, w_ref, false), w_ref / 4);
     // Without an incumbent RENS takes half the phase, however large.
     for phase in [wu(2_000_000), phase_cap, wu(64_000_000)] {
-        assert_eq!(super::stage4_rens_cap(phase, w_ref, true), phase / 2);
+        assert_eq!(stage4_rens_cap(phase, w_ref, true), phase / 2);
     }
 }
 
@@ -961,7 +963,7 @@ fn stage4_role_shares_are_independent_of_worker_count_and_cover_every_role_once(
         present.first().map(|r| r.kind),
         Some(super::Stage4PassKind::LnsRens)
     );
-    assert!(present.iter().any(|r| r.rules == super::CUTOFF_JUMP_RULES));
+    assert!(present.iter().any(|r| r.rules == CUTOFF_JUMP_RULES));
 }
 
 #[test]

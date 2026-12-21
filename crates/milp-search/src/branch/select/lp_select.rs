@@ -1,0 +1,526 @@
+//! LP-assisted strong-branching selection loop with probing, caching, dominance, and learning.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use milp_core::clock;
+use milp_core::domain;
+use milp_core::problem::column;
+use milp_exact::number;
+use milp_model::kernel::pseudocost as kpc;
+
+use super::budget::{
+    SbBudgetContext, adaptive_probe_policy, cached_arm_is_productive,
+    compute_sb_budget_with_context,
+};
+use super::probe_eval::{
+    CandidateSelectionEnv, EvaluatedProbe, ProbeEvalContext, UnprobedScoreEnv,
+    apply_arm_dominance_and_lift, build_branch_step, collect_eligible_candidates,
+    compute_top_unreliable_frac_ppm, evaluate_probe_arms, regime_adjusted_scoring,
+};
+use super::scoring::{
+    score_unprobed_conditioned, select_near_best_candidate, select_near_best_from_ranked,
+};
+use super::{
+    CandidateReliability, IncumbentPresence, LpSelectContext, LpSelectOutcome, LpSelectRuntime,
+    RankedCandidate, ReliabilitySelector, SB_HARD_WORK_MULT,
+};
+use crate::branch::{self, probe, pseudocost, strong_cache, trail};
+
+impl ReliabilitySelector {
+    pub(crate) fn select_with_lp_with_learning(
+        &mut self,
+        input: branch::BranchInput<'_>,
+        lp_ctx: LpSelectContext,
+        rt: &mut LpSelectRuntime<'_>,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<LpSelectOutcome, branch::BranchError> {
+        let lp = &mut *rt.lp;
+        let trail = &mut *rt.trail;
+        if input.candidates.is_empty() {
+            return Err(branch::BranchError::EmptyCandidateSet);
+        }
+
+        let eligible = collect_eligible_candidates(&input);
+        let in_cooldown = self.table.in_cooldown();
+        if in_cooldown {
+            self.table.step_node();
+            self.pending.cooldown_steps = self.pending.cooldown_steps.saturating_add(1);
+        }
+        let suppress_sb_for_cooldown = in_cooldown && input.depth > 0;
+        let min_obs = self.effective_reliability_threshold(
+            input.metrics,
+            input.policy.scoring.reliability_threshold.get(),
+        );
+        let inc_presence =
+            if lp_ctx.cutoff.is_some() || self.search_regime.incumbent_state().is_present() {
+                IncumbentPresence::Present
+            } else {
+                lp_ctx.incumbent_presence()
+            };
+        let eff_scoring = regime_adjusted_scoring(&input.policy.scoring, &self.search_regime);
+        let primal_urgency = self.search_regime.steering().primal_urgency;
+        let pseudo_cap = self.pseudo_cutoff_cap(lp_ctx.parent_obj, lp_ctx.cutoff);
+
+        let global_priors = pseudocost::resolved_global_priors(&self.table, Some(&self.steering));
+        let mut ranked_all: Vec<RankedCandidate<'_>> = eligible
+            .iter()
+            .copied()
+            .map(|c| {
+                let entry = self.table.entry(c.col);
+                let st_col = self.steering.column(c.col);
+                let reliability = match entry {
+                    Some(e) if e.is_reliable(min_obs) => CandidateReliability::Reliable,
+                    Some(e) if e.down_obs > 0 && e.up_obs > 0 => {
+                        CandidateReliability::PartiallyObserved
+                    }
+                    _ => CandidateReliability::Uninitialized,
+                };
+                let (s, origin) = score_unprobed_conditioned(
+                    c,
+                    entry,
+                    st_col,
+                    UnprobedScoreEnv {
+                        global_priors,
+                        steering: &self.steering,
+                        scoring: &eff_scoring,
+                        inc_presence,
+                        primal_urgency,
+                        pseudo_cap,
+                    },
+                );
+                RankedCandidate {
+                    cand: c,
+                    score: s,
+                    origin,
+                    reliability,
+                }
+            })
+            .collect();
+        ranked_all.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.cand.col.cmp(&b.cand.col))
+        });
+        let lookahead_window = usize::try_from(input.policy.probe.lookahead_cap.get())
+            .unwrap_or(8)
+            .saturating_mul(2)
+            .clamp(1, ranked_all.len().max(1));
+        let top_unreliable_frac_ppm =
+            compute_top_unreliable_frac_ppm(&ranked_all, lookahead_window);
+        let ranked_unreliable: Vec<&branch::BranchCandidate> = ranked_all
+            .iter()
+            .filter(|r| r.reliability.is_unreliable())
+            .map(|r| r.cand)
+            .collect();
+
+        // Eligibility sweep (priority filter, collect, col sort) touches every input candidate;
+        // the reliability pass looks up and scores every eligible candidate, mirroring the
+        // per-candidate node charge of `select_branch`.
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
+        );
+        clock.record(
+            clock::CounterFamily::Node,
+            u64::try_from(eligible.len()).unwrap_or(u64::MAX),
+        );
+
+        let total_integer_cols = match self.total_integer_cols {
+            Some(count) => count,
+            None => {
+                let integrality = &lp.lowered().col_integrality;
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(integrality.len()).unwrap_or(u64::MAX),
+                );
+                integrality
+                    .iter()
+                    .filter(|&&k| k == column::Integrality::Integer)
+                    .count()
+            }
+        };
+        let budget = compute_sb_budget_with_context(
+            &input,
+            SbBudgetContext {
+                resolve_pass: lp_ctx.resolve_pass,
+                was_in_cooldown: suppress_sb_for_cooldown,
+                total_eligible: eligible.len(),
+                unreliable_count: ranked_unreliable.len(),
+                total_integer_cols,
+                zero_gain_streak: self.zero_gain_streak,
+                active_workers: self.active_workers,
+                top_unreliable_frac_ppm,
+            },
+        );
+
+        let node_gen = if let Some(lc) = rt.learn_ctx.as_ref() {
+            lc.spec.1.tree.generation
+        } else {
+            self.resolve_fallback_generation(input.node_id, input.depth, lp_ctx.resolve_pass)
+        };
+        self.probe_cache.evict_generations_before(node_gen);
+        let node_key = strong_cache::NodeKey::new(node_gen, input.node_id);
+        let lp_stamp = strong_cache::LpChangeStamp::new(
+            lp.dynamic_cut_count(),
+            trail.kernel().len(),
+            lp_ctx.cutoff,
+            lp_ctx.resolve_pass,
+        );
+
+        let mut extra_fixings: Vec<branch::DomainBoundChange> = Vec::new();
+        let mut probed_scores: Vec<EvaluatedProbe> = Vec::new();
+        let mut live_sb_improved = false;
+        let mut fails = 0_usize;
+        let mut probes_done = 0_usize;
+        let mut best_probe_score: Option<f64> = None;
+
+        let mut active_hold = lp_ctx.lp_hold;
+        let effective_probe_policy =
+            adaptive_probe_policy(input.policy.probe, input.depth, self.zero_gain_streak);
+
+        if budget.allow_sb {
+            let hard_cap = budget.work_cap.saturating_mul(SB_HARD_WORK_MULT);
+            let mut sb_frame = clock.push_frame_sub_ticks(hard_cap);
+            for cand in ranked_unreliable {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(branch::BranchError::Stopped {
+                        reason: clock::StopReason::Cancelled,
+                    });
+                }
+                let Some(cur_b) = trail.bounds(cand.col) else {
+                    continue;
+                };
+                if cur_b.is_fixed() {
+                    continue;
+                }
+                let elapsed = sb_frame.elapsed_sub_ticks();
+                if elapsed >= budget.work_cap
+                    || sb_frame.is_expired()
+                    || probes_done >= budget.max_probes
+                    || fails >= budget.eff_lookahead
+                {
+                    break;
+                }
+
+                let (floor_val, ceil_val) =
+                    kpc::split_bounds_around_lp(cand.lp_value, cur_b.lower(), cur_b.upper());
+                sb_frame.clock_mut().record(clock::CounterFamily::Scan, 1);
+                let eval_ctx = ProbeEvalContext {
+                    parent_obj: lp_ctx.parent_obj,
+                    pseudo_cap,
+                    inc_presence,
+                    primal_urgency,
+                    scoring: &eff_scoring,
+                };
+                let (mut evaluated, from_cache) = if let Some(hit) =
+                    self.probe_cache
+                        .lookup(strong_cache::CacheLookupRequest::new(
+                            node_key,
+                            cand.col,
+                            floor_val,
+                            ceil_val,
+                            lp_ctx.parent_obj,
+                            lp_stamp,
+                        )) {
+                    (
+                        evaluate_probe_arms(
+                            cand,
+                            (hit.floor_val, hit.ceil_val),
+                            (&hit.down, &hit.up),
+                            (Some(hit.down_gain), Some(hit.up_gain)),
+                            (&self.table, &self.steering),
+                            eval_ctx,
+                        ),
+                        true,
+                    )
+                } else {
+                    let hold = *active_hold.get_or_insert_with(|| lp.hold());
+                    let probe_out = probe::probe_candidate_with_learning(
+                        lp,
+                        trail,
+                        probe::ProbeRequest {
+                            candidate: cand,
+                            parent_obj: lp_ctx.parent_obj,
+                            cutoff: lp_ctx.cutoff,
+                            probe_policy: &effective_probe_policy,
+                            scoring_policy: &input.policy.scoring,
+                            cancel,
+                            arm_work_cap_sub_ticks: None,
+                            lp_hold: Some(hold),
+                        },
+                        rt.learn_ctx.as_mut(),
+                        Some((&self.table, &self.steering)),
+                        sb_frame.clock_mut(),
+                    )?;
+                    probes_done = probes_done.saturating_add(1);
+                    let cache_entry = strong_cache::CachedProbeEntry::from_outcome(
+                        &probe_out,
+                        lp_ctx.parent_obj,
+                        lp_stamp,
+                    );
+                    self.probe_cache.insert(node_key, cand.col, cache_entry);
+                    self.record_probe_observations(
+                        cand,
+                        lp_ctx.parent_obj,
+                        &probe_out,
+                        &input.policy.scoring,
+                    );
+                    let down = strong_cache::CachedArmOutcome::from_probe_arm(&probe_out.down);
+                    let up = strong_cache::CachedArmOutcome::from_probe_arm(&probe_out.up);
+                    (
+                        evaluate_probe_arms(
+                            cand,
+                            (probe_out.floor_val, probe_out.ceil_val),
+                            (&down, &up),
+                            (None, None),
+                            (&self.table, &self.steering),
+                            eval_ctx,
+                        ),
+                        false,
+                    )
+                };
+
+                apply_arm_dominance_and_lift(
+                    &mut evaluated,
+                    &lp_ctx,
+                    rt.dominance,
+                    &mut rt.proof_bounds,
+                );
+
+                if evaluated.down.is_fathomed() && evaluated.up.is_fathomed() {
+                    let reason = if matches!(
+                        evaluated.down,
+                        strong_cache::CachedArmOutcome::Fathomed {
+                            safe_bound: Some(_)
+                        }
+                    ) || matches!(
+                        evaluated.up,
+                        strong_cache::CachedArmOutcome::Fathomed {
+                            safe_bound: Some(_)
+                        }
+                    ) {
+                        branch::PruneReason::ObjectiveCutoff
+                    } else {
+                        branch::PruneReason::Infeasible
+                    };
+                    self.record_sb_closure(cand.col, input.policy.sb_backoff);
+                    self.probe_cache.evict_node(node_key);
+                    return Ok(LpSelectOutcome::PruneNode { reason });
+                }
+
+                if let Some(dom) = rt.dominance
+                    && rt
+                        .proof_bounds
+                        .lifted_node_lb
+                        .as_ref()
+                        .is_some_and(|lb| dom.dominates(lb))
+                {
+                    self.record_sb_closure(cand.col, input.policy.sb_backoff);
+                    self.probe_cache.evict_node(node_key);
+                    return Ok(LpSelectOutcome::PruneNode {
+                        reason: branch::PruneReason::ObjectiveCutoff,
+                    });
+                }
+
+                if let Some((forced_side, forced_val)) = evaluated.single_forced_fixing() {
+                    live_sb_improved = true;
+                    self.steering.record_closure(cand.col);
+                    self.steering_delta.closures.push(cand.col);
+                    self.record_inference_bump(cand.col, 1.0);
+                    let res = trail.tighten(
+                        cand.col,
+                        forced_side,
+                        forced_val,
+                        milp_model::kernel::trail::TrailReason::Decision,
+                        trail::BoxOrigin::Exact,
+                        false,
+                    );
+                    let conflict_or_cross =
+                        matches!(res, Ok(milp_model::kernel::trail::TightenOutcome::Conflict))
+                            || lp
+                                .column_bounds(cand.col)
+                                .is_some_and(|lp_b| match forced_side {
+                                    domain::Side::Lower => forced_val > lp_b.upper(),
+                                    domain::Side::Upper => forced_val < lp_b.lower(),
+                                });
+                    if conflict_or_cross {
+                        self.zero_gain_streak = 0;
+                        self.table.note_sb_round_outcome(
+                            branch::SbRoundOutcome::ImprovedBoundOrCutoff,
+                            input.policy.sb_backoff,
+                        );
+                        self.pending
+                            .sb_rounds
+                            .push(branch::SbRoundOutcome::ImprovedBoundOrCutoff);
+                        self.probe_cache.evict_node(node_key);
+                        return Ok(LpSelectOutcome::PruneNode {
+                            reason: branch::PruneReason::Infeasible,
+                        });
+                    }
+                    if let Some(hold) = active_hold {
+                        lp.resume(&hold).map_err(branch::BranchError::Session)?;
+                    }
+                    let _ = lp
+                        .tighten_column(cand.col, forced_side, forced_val)
+                        .map_err(branch::BranchError::Session)?;
+                    extra_fixings.push(branch::DomainBoundChange::new(
+                        cand.col,
+                        forced_side,
+                        forced_val,
+                    ));
+                    probed_scores.push(evaluated);
+                    break;
+                }
+
+                if !from_cache
+                    && (cached_arm_is_productive(&evaluated.down, lp_ctx.parent_obj)
+                        || cached_arm_is_productive(&evaluated.up, lp_ctx.parent_obj))
+                {
+                    live_sb_improved = true;
+                }
+                let both_unsolved = matches!(
+                    evaluated.down,
+                    strong_cache::CachedArmOutcome::Unsolved { .. }
+                ) && matches!(
+                    evaluated.up,
+                    strong_cache::CachedArmOutcome::Unsolved { .. }
+                );
+                if both_unsolved {
+                    fails = fails.saturating_add(1);
+                } else {
+                    let sc = evaluated.conditioned_score;
+                    let improved = match best_probe_score {
+                        None => true,
+                        Some(prev) => {
+                            if prev == 0.0 {
+                                sc > prev + 1e-15
+                            } else {
+                                sc > prev * (1.0 + 1e-6)
+                            }
+                        }
+                    };
+                    if improved {
+                        best_probe_score = Some(sc);
+                        fails = 0;
+                    } else {
+                        fails = fails.saturating_add(1);
+                    }
+                }
+                probed_scores.push(evaluated);
+            }
+            let _ = sb_frame.finish();
+
+            // Cache-only re-entries (`probes_done == 0` and no forced fixing) solved no LP probe
+            // and must not emit phantom ZeroGain cooldown rounds.
+            if probes_done > 0 || !extra_fixings.is_empty() {
+                let any_productive = live_sb_improved || !extra_fixings.is_empty();
+                let outcome = if any_productive {
+                    self.zero_gain_streak = 0;
+                    branch::SbRoundOutcome::ImprovedBoundOrCutoff
+                } else {
+                    self.zero_gain_streak = self.zero_gain_streak.saturating_add(1);
+                    branch::SbRoundOutcome::ZeroGain
+                };
+                self.table
+                    .note_sb_round_outcome(outcome, input.policy.sb_backoff);
+                self.pending.sb_rounds.push(outcome);
+            }
+        }
+
+        if !extra_fixings.is_empty() {
+            return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));
+        }
+
+        if lp_ctx.lp_hold.is_none()
+            && probes_done > 0
+            && let Some(hold) = active_hold
+        {
+            lp.resume(&hold).map_err(branch::BranchError::Session)?;
+        }
+
+        let lock_table = rt
+            .learn_ctx
+            .as_ref()
+            .map(|lc| &lc.spec.0.problems.structure.locks);
+        // Final selection pass: one open-bound check plus a probe lookup or pseudocost score
+        // per eligible candidate.
+        clock.record(
+            clock::CounterFamily::Node,
+            u64::try_from(eligible.len()).unwrap_or(u64::MAX),
+        );
+
+        let sel_env = CandidateSelectionEnv {
+            table: &self.table,
+            steering: &self.steering,
+            scoring: &eff_scoring,
+            inc_presence,
+            primal_urgency,
+            pseudo_cap,
+            lock_table,
+        };
+        let winner = if probes_done == 0 {
+            select_near_best_from_ranked(&ranked_all, &probed_scores, trail, sel_env)
+        } else {
+            let open_eligible: Vec<&branch::BranchCandidate> = eligible
+                .iter()
+                .copied()
+                .filter(|c| trail.bounds(c.col).is_some_and(|b| !b.is_fixed()))
+                .collect();
+            select_near_best_candidate(&open_eligible, &probed_scores, sel_env)
+        };
+        let Some(winner) = winner else {
+            return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));
+        };
+        let score_ppm = pseudocost::float_to_clamped_ppm(winner.raw_score);
+
+        let cur_bounds = trail
+            .bounds(winner.cand.col)
+            .unwrap_or(winner.cand.current_bounds);
+        let (floor_val, ceil_val) = kpc::split_bounds_around_lp(
+            winner.cand.lp_value,
+            cur_bounds.lower(),
+            cur_bounds.upper(),
+        );
+
+        let (down_opt, up_opt) =
+            if let Some(ep) = winner.probe_idx.and_then(|i| probed_scores.get(i)) {
+                (
+                    ep.down
+                        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
+                    ep.up
+                        .model_bound_opt(lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
+                )
+            } else if let Some((cached_d, cached_u)) = self.probe_cache.peek_child_bounds_opt(
+                node_key,
+                winner.cand.col,
+                floor_val,
+                ceil_val,
+                lp_ctx.objective.as_ref(),
+                lp_ctx.obj_offset,
+            ) {
+                (cached_d, cached_u)
+            } else {
+                (None, None)
+            };
+        rt.proof_bounds.down_proved_lb = down_opt.clone();
+        rt.proof_bounds.up_proved_lb = up_opt.clone();
+        let (down_est, up_est) = (
+            down_opt.unwrap_or_else(number::Rational::zero),
+            up_opt.unwrap_or_else(number::Rational::zero),
+        );
+
+        self.probe_cache.evict_node(node_key);
+        let step = build_branch_step(
+            winner.cand,
+            score_ppm,
+            winner.origin,
+            (floor_val, ceil_val),
+            (down_est, up_est),
+            extra_fixings,
+        );
+
+        Ok(LpSelectOutcome::Branch(Box::new(step)))
+    }
+}

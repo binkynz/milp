@@ -249,8 +249,15 @@ pub(super) fn build_interior_session(
                 statuses.push(simplex_snapshot::Status::Lower);
             }
         }
-        if let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(&interior_model, &statuses) {
-            let _ = int_simplex.load(&snap);
+        if let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(&interior_model, &statuses)
+            && int_simplex.load(&snap).is_err()
+        {
+            // The synthesized basis snapshot is only an optional warm-start hint;
+            // rebuild a fresh session so a rejected restore never leaves partial state.
+            int_simplex = simplex_session::Session::new(
+                Arc::clone(&interior_model),
+                projection_simplex_policy(lp_policy, false),
+            );
         }
     }
 

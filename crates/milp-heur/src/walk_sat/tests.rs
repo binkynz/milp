@@ -2,6 +2,9 @@ use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure};
 use milp_model::policy;
 
+use super::breakout::run_breakout_repair_with_rows;
+use super::pass::{EscapeWork, verify_then_complete};
+use super::scoring::{exact_interval_ceil, exact_interval_floor};
 use crate::{row_eval, verify};
 
 fn run_walk_sat(
@@ -1047,7 +1050,7 @@ fn breakout_repair_terminates_cleanly_on_continuous_zero_cost_and_untracked_over
             idle_sweeps: super::JUMP_IDLE_SWEEPS,
             cancel: None,
         };
-        let res = super::run_breakout_repair_with_rows(&target, &mut values, &mut inc, &mut frame);
+        let res = run_breakout_repair_with_rows(&target, &mut values, &mut inc, &mut frame);
         let _ = frame.finish();
         assert!(res.is_none());
         assert!(
@@ -1761,10 +1764,9 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let improved =
-            super::verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
-                .expect("ok")
-                .expect("feasible point");
+        let improved = verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
+            .expect("ok")
+            .expect("feasible point");
         let _ = f.finish();
         assert_eq!(
             improved.objective,
@@ -1775,7 +1777,7 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame_sub_ticks(1);
-        let direct = super::verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
+        let direct = verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
             .expect("ok")
             .expect("certified without completion");
         let _ = f.finish();
@@ -1790,10 +1792,9 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let completed =
-            super::verify_then_complete(&km, &short, &lp_pol, target, None, f.clock_mut())
-                .expect("ok")
-                .expect("LP completion repairs the continuous part");
+        let completed = verify_then_complete(&km, &short, &lp_pol, target, None, f.clock_mut())
+            .expect("ok")
+            .expect("LP completion repairs the continuous part");
         let _ = f.finish();
         assert_eq!(
             completed.objective,
@@ -2033,7 +2034,7 @@ fn failed_completion_policy_ends_or_continues_the_pass_across_ladder() {
 #[test]
 fn failed_guard_searches_cost_at_most_the_walk_moves() {
     for &unit in &[1_u64, 64, 1_024, 1 << 20] {
-        let mut work = super::EscapeWork::default();
+        let mut work = EscapeWork::default();
         assert!(work.guard_affordable());
         work.add_failed_guard(unit);
         assert!(!work.guard_affordable(), "unit={unit}");
@@ -2082,20 +2083,12 @@ fn exact_interval_floor_and_ceil_match_euclid_reference() {
             } else {
                 ref_floor + 1
             };
-            assert_eq!(
-                super::exact_interval_floor(n, d),
-                Some(ref_floor),
-                "floor {n}/{d}"
-            );
-            assert_eq!(
-                super::exact_interval_ceil(n, d),
-                Some(ref_ceil),
-                "ceil {n}/{d}"
-            );
+            assert_eq!(exact_interval_floor(n, d), Some(ref_floor), "floor {n}/{d}");
+            assert_eq!(exact_interval_ceil(n, d), Some(ref_ceil), "ceil {n}/{d}");
         }
-        assert_eq!(super::exact_interval_floor(n, 0), None);
-        assert_eq!(super::exact_interval_ceil(n, 0), None);
-        assert_eq!(super::exact_interval_floor(n, -1), None);
-        assert_eq!(super::exact_interval_ceil(n, -1), None);
+        assert_eq!(exact_interval_floor(n, 0), None);
+        assert_eq!(exact_interval_ceil(n, 0), None);
+        assert_eq!(exact_interval_floor(n, -1), None);
+        assert_eq!(exact_interval_ceil(n, -1), None);
     }
 }
