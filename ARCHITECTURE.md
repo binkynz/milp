@@ -28,7 +28,7 @@ Published crates (13, lockstep version, exact `=` internal pins):
                      └────────┬──────────┘
                               ▼
                         milp-search      Re-entrant B&C, `SearchSubSolveRunner`,
-                                         `BranchSelector`, `NodeQueue`, `SearchObserver`,
+                                         `ReliabilitySelector`, `FrontierQueue`, `SearchObserver`,
                                          `holds` / `levels` / `tie_passes`
                               │
                               ▼
@@ -169,10 +169,10 @@ All five core abstraction families execute on the live production path (checked 
    and `execute(ctx, clock)`. `HeurContext` bundles `HeurRunInput`, `pool::CandidatePool`,
    `kernel::structure::Structure`, and optional shared LP/control artifacts. `HeurManager` and
    `HeurScheduler` manage heuristic budgets using `EnumTable<K, V, N>`.
-5. **`BranchSelector` / `NodeQueue` / `SearchObserver` / `SolveDriver` / `LevelCoordinator`
-   (`milp-search`)**: Deterministic branching, dual-bound-tracking open-node queues, coarse
-   progress observation, top-level solve orchestration (`KernelSearchDriver`), and lexicographic
-   hold transitions (`LexLevelCoordinator`).
+5. **`ReliabilitySelector` / `FrontierQueue` / `SearchObserver` / `KernelSearchDriver` /
+   `LexLevelCoordinator` (`milp-search`)**: Deterministic branching, dual-bound-tracking open-node
+   queues, coarse progress observation, top-level solve orchestration, and lexicographic hold
+   transitions.
 
 ## Shared Infrastructure & 3-Layer Config
 
