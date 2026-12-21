@@ -151,7 +151,7 @@ impl Rational {
             )));
         }
 
-        let g = rational::gcd_biguint_ref_with_scratch(&n_abs, &d_abs, scratch);
+        let g = rational::gcd::gcd_biguint_ref_with_scratch(&n_abs, &d_abs, scratch);
         Ok(finish_reduced_bigint_parts(n_abs, d_abs, &g, negative))
     }
 

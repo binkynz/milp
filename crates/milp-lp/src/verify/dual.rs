@@ -285,14 +285,64 @@ fn compute_at_y_big(
         let row = ctx.rows.get(r_idx)?;
         for &(c_idx, coeff) in row.terms {
             let acc = at_y.get_mut(c_idx)?;
-            *acc += y * coeff;
+            super::add_mul_i64(acc, y, coeff);
         }
     }
 
     Some(at_y)
 }
 
-fn verify_duals_big(
+#[inline]
+pub(super) fn sub_from_scaled_den(
+    c: i64,
+    y_den: &num_bigint::BigInt,
+    prod: num_bigint::BigInt,
+) -> num_bigint::BigInt {
+    match c {
+        0 => -prod,
+        1 => y_den - prod,
+        -1 => -(y_den + prod),
+        _ => num_bigint::BigInt::from(c) * y_den - prod,
+    }
+}
+
+/// Returns the sign of `c * y_den - prod`.
+///
+/// Precondition: `y_den > 0`.
+#[inline]
+pub(super) fn sign_of_scaled_den_sub(
+    c: i64,
+    y_den: &num_bigint::BigInt,
+    prod: &num_bigint::BigInt,
+) -> super::SignClass {
+    debug_assert!(y_den.is_positive());
+    match c {
+        0 => match super::SignClass::of_big(prod) {
+            super::SignClass::Zero => super::SignClass::Zero,
+            super::SignClass::Positive => super::SignClass::Negative,
+            super::SignClass::Negative => super::SignClass::Positive,
+        },
+        1 => match y_den.cmp(prod) {
+            std::cmp::Ordering::Greater => super::SignClass::Positive,
+            std::cmp::Ordering::Equal => super::SignClass::Zero,
+            std::cmp::Ordering::Less => super::SignClass::Negative,
+        },
+        -1 => {
+            if !prod.is_negative() {
+                super::SignClass::Negative
+            } else {
+                match prod.magnitude().cmp(y_den.magnitude()) {
+                    std::cmp::Ordering::Greater => super::SignClass::Positive,
+                    std::cmp::Ordering::Equal => super::SignClass::Zero,
+                    std::cmp::Ordering::Less => super::SignClass::Negative,
+                }
+            }
+        }
+        _ => super::SignClass::of_big(&(num_bigint::BigInt::from(c) * y_den - prod)),
+    }
+}
+
+pub(super) fn verify_duals_big(
     ctx: &super::EvalContext<'_>,
     y_n_nums: &[num_bigint::BigInt],
     y_den: &num_bigint::BigInt,
@@ -310,10 +360,8 @@ fn verify_duals_big(
             {
                 let sign = if at_y_slot.is_zero() {
                     super::SignClass::of_i128(i128::from(c))
-                } else if c == 0 {
-                    super::SignClass::of_big(&(-at_y_slot))
                 } else {
-                    super::SignClass::of_big(&(num_bigint::BigInt::from(c) * y_den - at_y_slot))
+                    sign_of_scaled_den_sub(c, y_den, at_y_slot)
                 };
                 if !rc_sign_ok(col, status, sign) {
                     return None;
@@ -338,11 +386,7 @@ fn verify_duals_big(
                     }
                 } else {
                     let prod = std::mem::take(at_y_slot);
-                    *at_y_slot = if c == 0 {
-                        -prod
-                    } else {
-                        num_bigint::BigInt::from(c) * y_den - prod
-                    };
+                    *at_y_slot = sub_from_scaled_den(c, y_den, prod);
                     if !rc_sign_ok(col, status, super::SignClass::of_big(at_y_slot)) {
                         return None;
                     }
@@ -408,11 +452,7 @@ fn verify_duals_and_bound_big(
         .zip(&mut at_y)
     {
         let prod = std::mem::take(at_y_slot);
-        *at_y_slot = if c == 0 {
-            -prod
-        } else {
-            num_bigint::BigInt::from(c) * y_den - prod
-        };
+        *at_y_slot = sub_from_scaled_den(c, y_den, prod);
         if !rc_sign_ok(col, status, super::SignClass::of_big(at_y_slot)) {
             return None;
         }
@@ -430,7 +470,7 @@ fn verify_duals_and_bound_big(
         } else {
             row.box_upper
         };
-        obj_num += y * side;
+        super::add_mul_i64(&mut obj_num, y, side);
     }
     for (col, rc) in ctx.cols.iter().zip(&at_y) {
         if rc.is_zero() {
@@ -441,7 +481,7 @@ fn verify_duals_and_bound_big(
         } else {
             col.upper
         };
-        obj_num += rc * side;
+        super::add_mul_i64(&mut obj_num, rc, side);
     }
 
     let mut scratch = rational::GcdScratch::new();

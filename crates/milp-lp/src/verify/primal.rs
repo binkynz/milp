@@ -272,7 +272,7 @@ impl NbAcc {
     }
 }
 
-fn verify_primals_big(
+pub(super) fn verify_primals_big(
     ctx: &super::EvalContext<'_>,
     nonbasic_vals: &[i64],
     x_b_nums: &[num_bigint::BigInt],
@@ -311,7 +311,7 @@ fn verify_primals_big(
             } else {
                 let x_num = x_b_nums.get(usize::try_from(b_slot).ok()?)?;
                 if !x_num.is_zero() {
-                    basic_acc += x_num * coeff;
+                    super::add_mul_i64(&mut basic_acc, x_num, coeff);
                 }
             }
         }
@@ -339,7 +339,7 @@ fn verify_primals_big(
         } else {
             let x_num = x_b_nums.get(usize::try_from(b_slot).ok()?)?;
             if !x_num.is_zero() {
-                obj_num += x_num * c;
+                super::add_mul_i64(&mut obj_num, x_num, c);
             }
         }
     }
@@ -458,7 +458,7 @@ fn verify_orig_primals_i128(
     Some(true)
 }
 
-fn verify_orig_primals_big(
+pub(super) fn verify_orig_primals_big(
     prime_bounds: &[(Option<i64>, Option<i64>)],
     rows: &[crate::MirrorRow],
     primals: &[num_bigint::BigInt],
@@ -487,7 +487,7 @@ fn verify_orig_primals_big(
                 return false;
             };
             if coeff != 0 && !x.is_zero() {
-                act += x * coeff;
+                super::add_mul_i64(&mut act, x, coeff);
             }
         }
         if !range_admits_big(range, &act, den) {

@@ -91,7 +91,7 @@ pub const fn gcd_i128(a: i128, b: i128) -> u128 {
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 #[must_use]
 pub fn gcd_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint::BigInt {
-    num_bigint::BigInt::from(crate::rational::gcd_biguint_ref(
+    num_bigint::BigInt::from(crate::rational::gcd::gcd_biguint_ref(
         a.magnitude(),
         b.magnitude(),
     ))
@@ -113,7 +113,7 @@ pub fn lcm_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint:
     if b_mag.is_one() {
         return num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, a_mag.clone());
     }
-    let g = crate::rational::gcd_biguint_ref(a_mag, b_mag);
+    let g = crate::rational::gcd::gcd_biguint_ref(a_mag, b_mag);
     if g.is_zero() {
         num_bigint::BigInt::zero()
     } else {

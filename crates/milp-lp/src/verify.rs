@@ -321,6 +321,17 @@ pub(crate) const fn nonbasic_row_side(
     }
 }
 
+/// Accumulates `x * coeff` into `acc` without allocating a temporary `BigInt` for `0`, `1`, or `-1`.
+#[inline]
+pub(super) fn add_mul_i64(acc: &mut num_bigint::BigInt, x: &num_bigint::BigInt, coeff: i64) {
+    match coeff {
+        0 => {}
+        1 => *acc += x,
+        -1 => *acc -= x,
+        _ => *acc += x * coeff,
+    }
+}
+
 /// Negates `nums` and `den` when `den < 0` so the shared denominator becomes non-negative.
 pub fn normalize_positive_den(nums: &mut [num_bigint::BigInt], den: &mut num_bigint::BigInt) {
     if den.is_negative() {

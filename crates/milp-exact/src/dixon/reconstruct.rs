@@ -376,7 +376,7 @@ fn lehmer_cofactors(
     r0: &num_bigint::BigInt,
     r1: &num_bigint::BigInt,
     bound: &num_bigint::BigInt,
-) -> Option<rational::LehmerMatrix> {
+) -> Option<rational::gcd::LehmerMatrix> {
     let bits = r0.bits();
     if bits <= 64 {
         return None;
@@ -435,5 +435,5 @@ fn lehmer_cofactors(
         steps += 1;
     }
 
-    (steps > 0).then_some(rational::LehmerMatrix { a, b, c, d, even })
+    (steps > 0).then_some(rational::gcd::LehmerMatrix { a, b, c, d, even })
 }
