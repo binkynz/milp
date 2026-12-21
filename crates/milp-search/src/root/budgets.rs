@@ -2,10 +2,11 @@
 
 use milp_core::{clock, domain, problem};
 use milp_exact::number;
-use milp_heur::scheduler;
+use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{metrics, regime};
 use milp_model::policy;
 
+use super::schedule::Stage4WorkerRole;
 use super::*;
 use crate::branch::{state, trail};
 use crate::{self as search, commit, epoch};

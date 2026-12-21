@@ -380,7 +380,6 @@ pub(crate) fn polish_root_lp_dual_bound(
             ctx,
             certified: mip_policy.cert.mode,
             incumbent,
-            raw_lp_bound: None,
             current_lb: root_lb.as_ref(),
             cancel: cancel_atomic,
         },

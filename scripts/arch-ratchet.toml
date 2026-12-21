@@ -7,9 +7,6 @@ cfg_test_prod_hooks = 0
 
 # Production files exceeding 700 lines (excluding `#[cfg(test)] mod ...` and `*_tests.rs`).
 [max_prod_lines]
-"crates/milp-search/src/levels.rs" = 1064
-"crates/milp-search/src/root.rs" = 2072
-"crates/milp-search/src/root_cuts.rs" = 1122
 
 # Production named structs exceeding 12 fields.
 [max_struct_fields]

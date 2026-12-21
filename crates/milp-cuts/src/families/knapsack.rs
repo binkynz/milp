@@ -19,8 +19,7 @@ use milp_core::space::validity;
 use milp_exact::integer;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
-use self::lift::lift_cover;
-use self::lift::{build_knapsack_cut, dp_insert, dp_up_lift};
+use self::lift::{build_knapsack_cut, dp_insert, dp_up_lift, lift_cover};
 use crate::env as separate;
 use crate::exact;
 use crate::families::knapsack::gub as knapsack_gub;

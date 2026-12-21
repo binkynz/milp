@@ -39,7 +39,6 @@ pub(crate) struct DualPolishRequest<'a> {
     pub(crate) ctx: &'a state::LevelContext,
     pub(crate) certified: policy::CertifiedMode,
     pub(crate) incumbent: Option<&'a number::Rational>,
-    pub(crate) raw_lp_bound: Option<&'a number::Rational>,
     pub(crate) current_lb: Option<&'a number::Rational>,
     pub(crate) cancel: Option<&'a AtomicBool>,
 }
@@ -68,7 +67,6 @@ pub(crate) fn polish_optimal_dual_bound(
     req: DualPolishRequest<'_>,
     clock: &mut clock::DetClock,
 ) -> DualPolishOutcome {
-    let _ = req.raw_lp_bound;
     if !should_polish_dual_bound(req.certified, req.incumbent, req.current_lb) {
         return DualPolishOutcome {
             polished_lb: None,

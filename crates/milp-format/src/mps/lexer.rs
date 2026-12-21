@@ -10,12 +10,12 @@ use milp_exact::decimal;
 pub(super) use self::name_map::NameMap;
 use crate::mps;
 
-pub(in crate::mps) enum ColumnCard<'a> {
+pub(super) enum ColumnCard<'a> {
     Marker(core_raw::RawVarKind),
     Entries { column: &'a str },
 }
 
-pub(in crate::mps) enum SosCard<'a> {
+pub(super) enum SosCard<'a> {
     Set {
         kind: mps::SosKind,
         name: &'a str,
@@ -30,7 +30,7 @@ pub(in crate::mps) enum SosCard<'a> {
 // The section a line belongs to, from the header line that opened it. NAME and a one-line
 // OBJSENSE open no data section, so they leave the reader at the start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::mps) enum Section {
+pub(super) enum Section {
     Start,
     Sense,
     ObjName,
@@ -45,7 +45,7 @@ pub(in crate::mps) enum Section {
 }
 
 impl Section {
-    pub(in crate::mps) fn parse(keyword: &str) -> Option<Section> {
+    pub(super) fn parse(keyword: &str) -> Option<Section> {
         match keyword {
             "NAME" => Some(Section::Start),
             "OBJSENSE" => Some(Section::Sense),
@@ -64,15 +64,12 @@ impl Section {
 
     // Sections the reader knows and refuses, since nonlinear objectives and constraints have no
     // representation in exact linear/MILP IR.
-    pub(in crate::mps) fn refused(keyword: &str) -> bool {
+    pub(super) fn refused(keyword: &str) -> bool {
         matches!(keyword, "QUADOBJ" | "QSECTION" | "QMATRIX" | "QCMATRIX")
     }
 }
 
-pub(in crate::mps) fn fixed_row(
-    number: usize,
-    line: &str,
-) -> Result<(mps::Kind, &str), mps::Error> {
+pub(super) fn fixed_row(number: usize, line: &str) -> Result<(mps::Kind, &str), mps::Error> {
     let malformed = |reason| mps::Error::Malformed {
         line: number,
         reason,
@@ -98,7 +95,7 @@ pub(in crate::mps) fn fixed_row(
     Ok((kind, name))
 }
 
-pub(in crate::mps) fn fixed_column<'a>(
+pub(super) fn fixed_column<'a>(
     number: usize,
     line: &'a str,
     rows: &NameMap<'a>,
@@ -141,7 +138,7 @@ pub(in crate::mps) fn fixed_column<'a>(
     Ok(ColumnCard::Entries { column: name })
 }
 
-pub(in crate::mps) fn fixed_entries<'a>(
+pub(super) fn fixed_entries<'a>(
     number: usize,
     line: &'a str,
     rows: &NameMap<'a>,
@@ -162,7 +159,7 @@ pub(in crate::mps) fn fixed_entries<'a>(
     pairs(number, rows, (row1, val1), (row2, val2), out, malformed)
 }
 
-pub(in crate::mps) fn fixed_bound<'a>(
+pub(super) fn fixed_bound<'a>(
     number: usize,
     line: &'a str,
     columns: &NameMap<'a>,
@@ -229,7 +226,7 @@ pub(in crate::mps) fn fixed_bound<'a>(
     })
 }
 
-pub(in crate::mps) enum ResolvedSosCard<'a> {
+pub(super) enum ResolvedSosCard<'a> {
     Set {
         kind: mps::SosKind,
         name: &'a str,
@@ -241,7 +238,7 @@ pub(in crate::mps) enum ResolvedSosCard<'a> {
     },
 }
 
-pub(in crate::mps) fn free_indicator<'a>(
+pub(super) fn free_indicator<'a>(
     number: usize,
     tokens: &[&'a str],
     rows: &NameMap<'a>,
@@ -279,7 +276,7 @@ pub(in crate::mps) fn free_indicator<'a>(
     })
 }
 
-pub(in crate::mps) fn fixed_indicator<'a>(
+pub(super) fn fixed_indicator<'a>(
     number: usize,
     line: &'a str,
     rows: &NameMap<'a>,
@@ -334,7 +331,7 @@ pub(in crate::mps) fn fixed_indicator<'a>(
     })
 }
 
-pub(in crate::mps) fn fixed_sos_resolved<'a>(
+pub(super) fn fixed_sos_resolved<'a>(
     number: usize,
     line: &'a str,
     columns: &NameMap<'a>,
@@ -362,7 +359,7 @@ pub(in crate::mps) fn fixed_sos_resolved<'a>(
     }
 }
 
-pub(in crate::mps) fn free_sos<'a>(
+pub(super) fn free_sos<'a>(
     number: usize,
     line: &'a str,
     tokens: &[&'a str],
@@ -453,10 +450,7 @@ pub(in crate::mps) fn free_sos<'a>(
     Ok(ResolvedSosCard::Member { column, weight })
 }
 
-pub(in crate::mps) fn fixed_sos<'a>(
-    number: usize,
-    line: &'a str,
-) -> Result<SosCard<'a>, mps::Error> {
+pub(super) fn fixed_sos<'a>(number: usize, line: &'a str) -> Result<SosCard<'a>, mps::Error> {
     let malformed = |reason| mps::Error::Malformed {
         line: number,
         reason,
@@ -520,7 +514,7 @@ fn fixed_optional_decimal(
     Ok(None)
 }
 
-pub(in crate::mps) fn parse_trigger(
+pub(super) fn parse_trigger(
     number: usize,
     value: &decimal::Decimal,
 ) -> Result<constraint::ActiveOn, mps::Error> {
@@ -537,11 +531,11 @@ pub(in crate::mps) fn parse_trigger(
     })
 }
 
-pub(in crate::mps) fn fixed_field(line: &str, start: usize, end: usize) -> &str {
+pub(super) fn fixed_field(line: &str, start: usize, end: usize) -> &str {
     line.get(start..end.min(line.len())).map_or("", str::trim)
 }
 
-pub(in crate::mps) fn is_blank(line: &str, start: usize, end: usize) -> bool {
+pub(super) fn is_blank(line: &str, start: usize, end: usize) -> bool {
     line.get(start..end.min(line.len()))
         .unwrap_or("")
         .bytes()

@@ -224,6 +224,8 @@ pub(super) fn reapply_trail_fixings_to_lp(
             continue;
         };
         let cur = lp.column_bounds(col);
+        // `Tightened::Empty` leaves the LP interval unmodified without skipping later trail
+        // columns; callers immediately re-solve the LP after compaction to handle infeasibility.
         if let Some(lo) = final_box.lower.finite()
             && cur.is_none_or(|b| lo > b.lower())
         {

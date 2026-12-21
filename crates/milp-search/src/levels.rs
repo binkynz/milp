@@ -3,32 +3,28 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, exec, problem, space};
-use milp_cuts::pool;
+use milp_core::{clock, exec, problem};
 use milp_exact::number;
 use milp_heur as heur;
-use milp_model::kernel::{conflict, estimate, metrics};
+use milp_model::kernel::metrics;
 use milp_model::{ablation, policy};
 use milp_presolve::postsolve;
 
-use self::decompose::{
-    SplitAction, SplitContext, build_initial_blocks, can_auto_split_from,
-    collect_split_face_fixings, policy_for_level, problem_nnz, try_split_block_after_level,
-};
-use self::project::set_local_hold;
-use self::reassemble::{
-    collect_parent_tie_fixings, combine_with_fixed_offset, level_incumbent_trail,
-    map_fixings_to_working, merge_transition_clock, parent_ray, reassemble_parent_incumbent,
-};
+use self::decompose::{build_initial_blocks, policy_for_level};
+use self::finalize::{FinalizeContext, finalize_levels_outcome};
+use self::loop_step::{LevelAccumulators, LevelRunContext, run_level_block_passes};
+use self::reassemble::{combine_with_fixed_offset, level_incumbent_trail};
+use self::transition::{TransitionContext, TransitionTables, advance_blocks_to_next_level};
 use crate as search;
 use crate::branch::reduced_costs;
-use crate::{
-    commit, coordinator, holds, holds_apply, level_events, restart, tie_passes, vipr_bridge,
-};
+use crate::{coordinator, holds, level_events, vipr_bridge};
 
 mod decompose;
+mod finalize;
+mod loop_step;
 mod project;
 mod reassemble;
+mod transition;
 
 /// Decomposed or full-problem block tracked across all objective levels.
 pub(super) struct ActiveBlock {
@@ -42,12 +38,6 @@ pub(super) struct ActiveBlock {
     cached_reduced: Option<coordinator::CachedReducedState>,
     resumable: Option<coordinator::ResumableBlockState>,
     settled_optimal: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockPass {
-    RootInit,
-    TreeQuantum(Option<u64>),
 }
 
 pub(super) enum InitialBlocks {
@@ -125,15 +115,14 @@ pub(crate) fn solve_all_levels_with_ablation(
     }
 
     let num_levels = level_defs.len();
-    let global_lex_pol = &mip_policy.search.lex_hold;
     let first_policy = policy_for_level(mip_policy, level_overrides, first_id);
 
     let (
         mut blocks,
         mut fixed_parent_cols,
         mut all_fixed_obj_offsets,
-        mut cumulative_sub_ticks,
-        mut cumulative_stats,
+        cumulative_sub_ticks,
+        cumulative_stats,
     ) = match build_initial_blocks(problem, &level_defs, first_policy, warm_starts) {
         InitialBlocks::Infeasible => {
             return Ok(level_events::infeasible_outcome(first_id, 0, 0));
@@ -164,15 +153,21 @@ pub(crate) fn solve_all_levels_with_ablation(
     total_heur.set_ablation_overrides(ablation_ov.clone());
     let mut lex_coordinator = holds::LexLevelCoordinator::new(first_id);
 
+    let mut acc = LevelAccumulators {
+        cumulative_sub_ticks,
+        cumulative_stats,
+        total_metrics,
+        total_heur,
+        final_ray: None,
+        final_opt: None,
+        final_vipr_status: crate::ViprStatus::NotRequested,
+        #[cfg(feature = "vipr")]
+        final_vipr_proof: None,
+        #[cfg(feature = "vipr")]
+        level_vipr_proofs: Vec::with_capacity(num_levels),
+    };
     let mut final_status = search::SolveStatus::Optimal;
     let mut first_unsettled_reason: Option<clock::StopReason> = None;
-    let mut final_ray = None;
-    let mut final_opt = None;
-    let mut final_vipr_status = crate::ViprStatus::NotRequested;
-    #[cfg(feature = "vipr")]
-    let mut final_vipr_proof = None;
-    #[cfg(feature = "vipr")]
-    let mut level_vipr_proofs = Vec::with_capacity(num_levels);
     let mut pending_infeasible_next_level = false;
 
     for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
@@ -227,385 +222,36 @@ pub(crate) fn solve_all_levels_with_ablation(
         });
 
         let num_blocks = blocks.len();
-        let mut block_readings: Vec<Option<number::Rational>> = vec![None; num_blocks];
-        let mut block_duals: Vec<Option<number::Rational>> = vec![None; num_blocks];
-        let mut level_all_optimal = true;
-        let mut level_infeasible = false;
-        let mut level_unbounded = false;
-        let mut level_inf_or_unb = false;
-        let mut level_stop_reason: Option<clock::StopReason> = None;
-        let mut level_nodes = 0_u64;
-        let mut level_work = if lvl_idx == 0 {
-            initial_prep_sub_ticks
-        } else {
-            0_u64
-        };
-
         let fixed_offset_here = all_fixed_obj_offsets.get(lvl_idx).copied().unwrap_or(0);
-        let mut level_events =
-            level_events::LevelEvents::new(lvl_id, fixed_offset_here, num_blocks);
-        level_events.settle_fixed(observer, cumulative_sub_ticks);
         let single_unmapped_parent = num_blocks == 1
             && blocks.first().is_some_and(|b| b.orig_col_map.is_none())
             && fixed_parent_cols.iter().all(Option::is_none);
 
-        let level_start_sub_ticks = cumulative_sub_ticks;
-        let level_cap_sub = level_policy
-            .search
-            .budgets
-            .level_work_limit
-            .map(|lim| level_start_sub_ticks.saturating_add(lim.sub_ticks()));
-        let exec_cap_sub = match (
-            mip_policy.execution.work_limit,
-            level_policy.execution.work_limit,
-        ) {
-            (Some(a), Some(b)) => Some(a.sub_ticks().min(b.sub_ticks())),
-            (Some(a), None) => Some(a.sub_ticks()),
-            (None, Some(b)) => Some(b.sub_ticks()),
-            (None, None) => None,
-        };
-        let hard_cap_sub = match (exec_cap_sub, level_cap_sub) {
-            (Some(e), Some(l)) => Some(e.min(l)),
-            (Some(e), None) => Some(e),
-            (None, Some(l)) => Some(l),
-            (None, None) => None,
-        };
+        let pass_res = run_level_block_passes(
+            &LevelRunContext {
+                mip_policy,
+                level_policy,
+                execution,
+                cancel,
+                lvl_idx,
+                lvl_id,
+                fixed_offset_here,
+                initial_prep_sub_ticks,
+                single_unmapped_parent,
+            },
+            &mut blocks,
+            &mut acc,
+            observer,
+        )?;
+        let mut level_work = pass_res.level_work;
 
-        for block in &mut blocks {
-            block.settled_optimal = false;
-            block.last_reading = None;
-            block.last_postsolve = None;
-            block.last_reduced_costs = None;
-            block.cached_reduced = None;
-            block.resumable = None;
-        }
-
-        // Fixed work-limit-independent RootInit + geometric tree quantum schedule across decoupled
-        // blocks ensures strict L / 2*L / Unlimited prefix determinism without starving later blocks.
-        const MULTI_BLOCK_PASSES: [BlockPass; 11] = [
-            BlockPass::RootInit,
-            BlockPass::TreeQuantum(Some(4)),
-            BlockPass::TreeQuantum(Some(8)),
-            BlockPass::TreeQuantum(Some(16)),
-            BlockPass::TreeQuantum(Some(32)),
-            BlockPass::TreeQuantum(Some(64)),
-            BlockPass::TreeQuantum(Some(128)),
-            BlockPass::TreeQuantum(Some(256)),
-            BlockPass::TreeQuantum(Some(512)),
-            BlockPass::TreeQuantum(Some(1_024)),
-            BlockPass::TreeQuantum(None),
-        ];
-        const SINGLE_BLOCK_PASSES: [BlockPass; 1] = [BlockPass::TreeQuantum(None)];
-        let passes: &[BlockPass] = if num_blocks > 1 {
-            &MULTI_BLOCK_PASSES
-        } else {
-            &SINGLE_BLOCK_PASSES
-        };
-
-        let mut closed_tree_progress: Option<estimate::TreeProgress> = None;
-        let mut block_unbounded = vec![false; num_blocks];
-        let mut block_inf_or_unb = vec![false; num_blocks];
-
-        for &pass in passes {
-            let mut fatal_stop = false;
-
-            for b_idx in 0..num_blocks {
-                let Some(block) = blocks.get_mut(b_idx) else {
-                    continue;
-                };
-                if block.settled_optimal
-                    || block_unbounded.get(b_idx).copied().unwrap_or(false)
-                    || block_inf_or_unb.get(b_idx).copied().unwrap_or(false)
-                {
-                    continue;
-                }
-
-                if clock::CancelToken::any_cancelled(cancel) {
-                    level_stop_reason = Some(clock::StopReason::Cancelled);
-                    fatal_stop = true;
-                    break;
-                }
-                let hard_reached_before =
-                    search::execution_limit_reached(mip_policy, cumulative_sub_ticks)
-                        || search::execution_limit_reached(level_policy, cumulative_sub_ticks)
-                        || level_cap_sub.is_some_and(|cap| cumulative_sub_ticks >= cap);
-                if hard_reached_before {
-                    level_stop_reason = level_stop_reason.or(Some(clock::StopReason::WorkLimit));
-                    fatal_stop = true;
-                    break;
-                }
-
-                let (phase_mode, slice_policy, hard_hit_possible) = match pass {
-                    BlockPass::RootInit => {
-                        let mut p = *level_policy;
-                        p.execution.work_limit =
-                            exec_cap_sub.map(policy::DetBudget::from_sub_ticks);
-                        p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
-                            policy::DetBudget::from_sub_ticks(
-                                cap.saturating_sub(cumulative_sub_ticks).max(1),
-                            )
-                        });
-                        (
-                            coordinator::SolvePhaseMode::RootInit,
-                            p,
-                            hard_cap_sub.is_some(),
-                        )
-                    }
-                    BlockPass::TreeQuantum(Some(q_ticks)) => {
-                        let block_nnz = problem_nnz(&block.working.current_problem);
-                        let base_quantum_sub = policy::DetBudget::from_ticks(q_ticks).sub_ticks();
-                        let quantum_sub =
-                            base_quantum_sub.max(clock::DetClock::work_units_to_sub_ticks(
-                                block_nnz.saturating_mul(q_ticks),
-                            ));
-                        let target_sub = cumulative_sub_ticks.saturating_add(quantum_sub);
-                        let hit_possible = hard_cap_sub.is_some_and(|cap| target_sub >= cap);
-                        let exec_bounded =
-                            exec_cap_sub.map_or(target_sub, |cap| target_sub.min(cap));
-                        let mut p = *level_policy;
-                        p.execution.work_limit =
-                            Some(policy::DetBudget::from_sub_ticks(exec_bounded));
-                        p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
-                            policy::DetBudget::from_sub_ticks(
-                                cap.saturating_sub(cumulative_sub_ticks).max(1),
-                            )
-                        });
-                        (coordinator::SolvePhaseMode::TreeQuantum, p, hit_possible)
-                    }
-                    BlockPass::TreeQuantum(None) => {
-                        let mut p = *level_policy;
-                        p.execution.work_limit =
-                            exec_cap_sub.map(policy::DetBudget::from_sub_ticks);
-                        p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
-                            policy::DetBudget::from_sub_ticks(
-                                cap.saturating_sub(cumulative_sub_ticks).max(1),
-                            )
-                        });
-                        (coordinator::SolvePhaseMode::Full, p, hard_cap_sub.is_some())
-                    }
-                };
-
-                let held_limits: Vec<space::hold::Hold> = block
-                    .local_exact_holds
-                    .iter()
-                    .map(|&(id, ref lim)| {
-                        holds::rational_to_core_value(lim)
-                            .map(|val| space::hold::Hold::new(id, val))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let exact_held: Vec<number::Rational> = block
-                    .local_exact_holds
-                    .iter()
-                    .map(|(_, lim)| lim.clone())
-                    .collect();
-
-                let input = coordinator::SingleLevelInput {
-                    clone_state: block.working.clone(),
-                    active_level: lvl_id,
-                    held_limits,
-                    exact_held,
-                    warm_start_points: block.warm_starts.clone(),
-                    historical_sub_ticks: cumulative_sub_ticks,
-                    historical_stats: cumulative_stats,
-                };
-
-                let controlled = coordinator::solve_single_level_with_control(
-                    input,
-                    coordinator::SliceControl {
-                        mode: phase_mode,
-                        cached_reduced: block.cached_reduced.take(),
-                        table_retention: restart::TableRetention::PreserveWorkingSpace,
-                        resumable: block.resumable.take(),
-                    },
-                    &slice_policy,
-                    execution,
-                    cancel,
-                    &mut level_events.scope(&mut *observer, b_idx),
-                )?;
-                block.resumable = controlled.resumable;
-                let res = controlled.result;
-                let hard_reached =
-                    search::execution_limit_reached(mip_policy, res.telemetry.cumulative_sub_ticks)
-                        || search::execution_limit_reached(
-                            level_policy,
-                            res.telemetry.cumulative_sub_ticks,
-                        )
-                        || level_cap_sub
-                            .is_some_and(|cap| res.telemetry.cumulative_sub_ticks >= cap);
-                let stopped_by_hard_limit = matches!(
-                    res.outcome.status,
-                    search::SolveStatus::FeasibleStopped {
-                        reason: clock::StopReason::WorkLimit
-                    } | search::SolveStatus::UnsettledStopped {
-                        reason: clock::StopReason::WorkLimit
-                    }
-                ) && hard_reached;
-                if stopped_by_hard_limit {
-                    level_events.record_bound_quiet(b_idx, res.outcome.best_dual_bound.as_ref());
-                } else {
-                    level_events.record_bound(
-                        b_idx,
-                        res.outcome.best_dual_bound.as_ref(),
-                        observer,
-                        res.telemetry.cumulative_sub_ticks,
-                    );
-                }
-                cumulative_sub_ticks = res.telemetry.cumulative_sub_ticks;
-                cumulative_stats = res.telemetry.cumulative_stats;
-                let delta = metrics::MetricsDelta {
-                    phase_sub_ticks: *res.telemetry.metrics.all_phase_sub_ticks(),
-                    heur_lp_sub_ticks: res.telemetry.metrics.heur_lp_sub_ticks(),
-                    node_lp_sub_ticks: res.telemetry.metrics.node_lp_sub_ticks(),
-                    nodes_processed: res.telemetry.metrics.nodes_processed(),
-                    lp_solves: res.telemetry.metrics.lp_solves(),
-                    simplex_pivots: res.telemetry.metrics.simplex_pivots(),
-                    cuts_applied: res.telemetry.metrics.cuts_applied(),
-                    clauses_learned: res.telemetry.metrics.clauses_learned(),
-                    tightenings: res.telemetry.metrics.tightenings(),
-                    restarts: res.telemetry.metrics.restarts(),
-                };
-                total_metrics.merge_delta(&delta);
-                let tp = res.telemetry.metrics.tree_progress();
-                if tp.is_closed() {
-                    closed_tree_progress = Some(tp);
-                } else {
-                    total_metrics.record_tree_progress(tp);
-                }
-                total_heur.merge_delta(&res.heur_delta);
-                level_nodes = level_nodes.saturating_add(res.outcome.nodes_explored);
-                level_work = level_work.saturating_add(res.outcome.work_spent_sub_ticks);
-
-                block.working.carried_basis = res.carryover.final_basis;
-                block.working.carried_cuts = res.carryover.surviving_cuts;
-                block.working.carried_clauses = res.carryover.surviving_clauses;
-                block.working.carried_fixings = res.carryover.surviving_fixings;
-                block.working.carried_pseudocosts = res.carryover.surviving_pseudocosts;
-                block.cached_reduced = res.carryover.cached_reduced;
-                if res.incumbent.is_some() {
-                    block.working.carried_incumbent = res.incumbent;
-                }
-                if single_unmapped_parent && res.optimality.is_some() {
-                    final_opt = res.optimality;
-                }
-                final_vipr_status =
-                    vipr_bridge::combine_vipr_status(final_vipr_status, res.cert.vipr_status);
-                #[cfg(feature = "vipr")]
-                {
-                    if res.cert.vipr_proof.is_some() {
-                        final_vipr_proof = res.cert.vipr_proof.clone();
-                    }
-                    vipr_bridge::record_level_vipr(
-                        &mut level_vipr_proofs,
-                        lvl_id,
-                        res.cert.vipr_status,
-                        res.cert.vipr_proof,
-                    );
-                }
-
-                if let Some(ref inc) = res.outcome.best_incumbent
-                    && let Some(slot) = block_readings.get_mut(b_idx)
-                    && slot.as_ref().is_none_or(|old| inc < old)
-                {
-                    *slot = Some(inc.clone());
-                    block.last_reading = Some(inc.clone());
-                }
-                if res.carryover.root_postsolve.is_some() {
-                    block.last_postsolve = res.carryover.root_postsolve;
-                }
-                if res.carryover.root_reduced_costs.is_some() {
-                    block.last_reduced_costs = res.carryover.root_reduced_costs;
-                }
-                if let Some(ref db) = res.outcome.best_dual_bound
-                    && let Some(slot) = block_duals.get_mut(b_idx)
-                    && slot.as_ref().is_none_or(|old| db > old)
-                {
-                    *slot = Some(db.clone());
-                }
-
-                match res.outcome.status {
-                    search::SolveStatus::Optimal => {
-                        block.settled_optimal = true;
-                    }
-                    search::SolveStatus::Infeasible => {
-                        level_infeasible = true;
-                        fatal_stop = true;
-                        break;
-                    }
-                    search::SolveStatus::Unbounded => {
-                        level_unbounded = true;
-                        if let Some(slot) = block_unbounded.get_mut(b_idx) {
-                            *slot = true;
-                        }
-                        if final_ray.is_none() || level_inf_or_unb {
-                            final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
-                        }
-                    }
-                    search::SolveStatus::InfeasibleOrUnbounded => {
-                        level_inf_or_unb = true;
-                        if let Some(slot) = block_inf_or_unb.get_mut(b_idx) {
-                            *slot = true;
-                        }
-                        if final_ray.is_none() {
-                            final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
-                        }
-                    }
-                    search::SolveStatus::FeasibleStopped { reason }
-                    | search::SolveStatus::UnsettledStopped { reason } => {
-                        let hard_reached =
-                            search::execution_limit_reached(mip_policy, cumulative_sub_ticks)
-                                || search::execution_limit_reached(
-                                    level_policy,
-                                    cumulative_sub_ticks,
-                                )
-                                || level_cap_sub.is_some_and(|cap| cumulative_sub_ticks >= cap);
-                        let continue_next_slice = match pass {
-                            BlockPass::RootInit => {
-                                matches!(reason, clock::StopReason::WorkLimit) && !hard_reached
-                            }
-                            BlockPass::TreeQuantum(Some(_)) => {
-                                matches!(reason, clock::StopReason::WorkLimit)
-                                    && !hard_hit_possible
-                                    && !hard_reached
-                            }
-                            BlockPass::TreeQuantum(None) => false,
-                        };
-                        if !continue_next_slice {
-                            level_stop_reason = Some(reason);
-                            fatal_stop = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if fatal_stop
-                || blocks.iter().enumerate().all(|(i, b)| {
-                    b.settled_optimal
-                        || block_unbounded.get(i).copied().unwrap_or(false)
-                        || block_inf_or_unb.get(i).copied().unwrap_or(false)
-                })
-            {
-                break;
-            }
-        }
-
-        if level_infeasible
-            || level_unbounded
-            || level_inf_or_unb
-            || !blocks.iter().all(|b| b.settled_optimal)
-        {
-            level_all_optimal = false;
-        }
-        if (level_all_optimal || level_infeasible)
-            && let Some(tp) = closed_tree_progress
-        {
-            total_metrics.record_tree_progress(tp);
-        }
-
-        let comb_inc =
-            combine_with_fixed_offset(fixed_offset_here, &block_readings, blocks.is_empty());
+        let comb_inc = combine_with_fixed_offset(
+            fixed_offset_here,
+            &pass_res.block_readings,
+            blocks.is_empty(),
+        );
         let comb_dual =
-            combine_with_fixed_offset(fixed_offset_here, &block_duals, blocks.is_empty());
+            combine_with_fixed_offset(fixed_offset_here, &pass_res.block_duals, blocks.is_empty());
         let level_trail = level_incumbent_trail(
             &blocks,
             level_outcomes
@@ -613,14 +259,14 @@ pub(crate) fn solve_all_levels_with_ablation(
                 .and_then(|l: &search::LevelOutcome| l.incumbent_trail.last),
         );
 
-        if level_infeasible {
+        if pass_res.level_infeasible {
             let lo = search::LevelOutcome {
                 level: lvl_id,
                 status: search::SolveStatus::Infeasible,
                 best_dual_bound: None,
                 best_incumbent: None,
                 hold_state: search::HoldState::None,
-                nodes_explored: level_nodes,
+                nodes_explored: pass_res.level_nodes,
                 work_spent_sub_ticks: level_work,
                 incumbent_trail: search::IncumbentTrail::default(),
             };
@@ -631,25 +277,27 @@ pub(crate) fn solve_all_levels_with_ablation(
             final_status = search::SolveStatus::Infeasible;
             break;
         }
-        if level_unbounded || level_inf_or_unb {
+        if pass_res.level_unbounded || pass_res.level_inf_or_unb {
             let all_blocks_known_feasible = (0..num_blocks).all(|i| {
                 blocks
                     .get(i)
                     .is_some_and(|b| b.settled_optimal || b.working.carried_incumbent.is_some())
-                    || block_unbounded.get(i).copied().unwrap_or(false)
-                    || block_readings.get(i).is_some_and(Option::is_some)
+                    || pass_res.block_unbounded.get(i).copied().unwrap_or(false)
+                    || pass_res.block_readings.get(i).is_some_and(Option::is_some)
             });
-            let st = if level_unbounded && all_blocks_known_feasible {
+            let st = if pass_res.level_unbounded && all_blocks_known_feasible {
                 search::SolveStatus::Unbounded
-            } else if level_stop_reason.is_some()
-                && (final_ray.is_none()
+            } else if pass_res.level_stop_reason.is_some()
+                && (acc.final_ray.is_none()
                     || blocks.iter().any(|b| {
                         search::recession::has_unfixed_indicators_or_families(
                             &b.working.current_problem,
                         )
                     }))
             {
-                let reason = level_stop_reason.unwrap_or(clock::StopReason::WorkLimit);
+                let reason = pass_res
+                    .level_stop_reason
+                    .unwrap_or(clock::StopReason::WorkLimit);
                 search::SolveStatus::UnsettledStopped { reason }
             } else {
                 search::SolveStatus::InfeasibleOrUnbounded
@@ -660,7 +308,7 @@ pub(crate) fn solve_all_levels_with_ablation(
                 best_dual_bound: comb_dual,
                 best_incumbent: comb_inc,
                 hold_state: search::HoldState::None,
-                nodes_explored: level_nodes,
+                nodes_explored: pass_res.level_nodes,
                 work_spent_sub_ticks: level_work,
                 incumbent_trail: level_trail,
             };
@@ -672,10 +320,12 @@ pub(crate) fn solve_all_levels_with_ablation(
             break;
         }
 
-        let level_status = if level_all_optimal {
+        let level_status = if pass_res.level_all_optimal {
             search::SolveStatus::Optimal
         } else {
-            let reason = level_stop_reason.unwrap_or(clock::StopReason::WorkLimit);
+            let reason = pass_res
+                .level_stop_reason
+                .unwrap_or(clock::StopReason::WorkLimit);
             if first_unsettled_reason.is_none() {
                 first_unsettled_reason = Some(reason);
             }
@@ -687,23 +337,23 @@ pub(crate) fn solve_all_levels_with_ablation(
             }
         };
 
-        let global_stopped = search::execution_limit_reached(mip_policy, cumulative_sub_ticks)
-            || search::execution_limit_reached(level_policy, cumulative_sub_ticks)
+        let global_stopped = search::execution_limit_reached(mip_policy, acc.cumulative_sub_ticks)
+            || search::execution_limit_reached(level_policy, acc.cumulative_sub_ticks)
             || matches!(
-                level_stop_reason,
+                pass_res.level_stop_reason,
                 Some(clock::StopReason::Cancelled | clock::StopReason::MemoryLimit)
             );
         let mut hold_state_reported = search::HoldState::None;
         let advance_to_next = !is_last
             && !global_stopped
-            && (level_all_optimal
+            && (pass_res.level_all_optimal
                 || lex_pol.unsettled_exact == policy::UnsettledExactMode::DropHold);
         if advance_to_next {
             let kind = hold_table.install_level(
                 lvl_idx,
                 lvl_def.rule(),
                 holds::Combination::Sum,
-                level_all_optimal,
+                pass_res.level_all_optimal,
                 std::slice::from_ref(&comb_inc),
                 lex_pol,
             )?;
@@ -719,228 +369,33 @@ pub(crate) fn solve_all_levels_with_ablation(
                 holds::HoldKind::Dropped => search::HoldState::DroppedUnsettled { level: lvl_id },
             };
 
-            if !blocks.is_empty() {
-                let next_lvl_idx = lvl_idx + 1;
-                let next_lvl_id = level_defs.get(next_lvl_idx).map_or(
-                    problem::objective::LevelId::new(u32::try_from(next_lvl_idx).unwrap_or(0)),
-                    |(id, _)| *id,
-                );
-                let next_level_policy = policy_for_level(mip_policy, level_overrides, next_lvl_id);
-                let next_lex_pol = &next_level_policy.search.lex_hold;
-                let installed_parent_lim = hold_table
-                    .exact_holds_for_component(0, next_lvl_idx)
-                    .into_iter()
-                    .find(|(id, _)| *id == lvl_id)
-                    .map(|(_, lim)| lim);
-                let mut trans_clk = clock::DetClock::new(
-                    clock::WorkerId::MAIN,
-                    next_level_policy.execution.family_weights(),
-                );
-                let can_split_next = !hold_table.has_dropped()
-                    && can_auto_split_from(problem, &level_defs, next_level_policy, next_lvl_idx);
-                let single_block_mode = blocks.len() == 1;
-                let mut next_blocks = Vec::with_capacity(blocks.len());
-
-                for mut block in blocks {
-                    if let Some(resumable) = block.resumable.take() {
-                        resumable
-                            .extract_working_tables(&mut block.working, &mut block.cached_reduced);
-                    }
-                    let level_postsolve = block
-                        .cached_reduced
-                        .as_ref()
-                        .map(|cached| Arc::clone(&cached.ctx.problems.postsolve))
-                        .or_else(|| block.last_postsolve.clone());
-                    let postsolve_is_identity =
-                        level_postsolve.as_ref().is_none_or(|ps| ps.is_identity());
-                    block.cached_reduced = None;
-                    let next_limit = if single_block_mode {
-                        installed_parent_lim
-                            .as_ref()
-                            .map(|lim| lim - &number::Rational::from(fixed_offset_here))
-                    } else if !matches!(kind, holds::HoldKind::Dropped) && block.settled_optimal {
-                        block.last_reading.clone()
-                    } else {
-                        None
-                    };
-                    if let Some(ref block_lim) = next_limit {
-                        set_local_hold(&mut block.local_exact_holds, lvl_id, block_lim.clone());
-                    }
-
-                    let exact_hold_satisfied = level_all_optimal
-                        && !hold_table.has_dropped()
-                        && block.settled_optimal
-                        && if single_block_mode {
-                            matches!(lvl_def.rule(), problem::objective::HoldRule::Exact)
-                                || matches!(
-                                    (&installed_parent_lim, &comb_inc),
-                                    (Some(lim), Some(opt)) if lim <= opt
-                                )
-                        } else {
-                            true
-                        };
-
-                    let face_fixings = if !hold_table.has_dropped()
-                        && let Some(ref reading) = block.last_reading
-                        && block.settled_optimal
-                    {
-                        holds_apply::extract_optimal_face_fixings(
-                            holds_apply::FaceExtractionInput {
-                                problem: &block.working.current_problem,
-                                active_level: lvl_id,
-                                exact_hold_satisfied,
-                                postsolve: block.last_postsolve.as_deref(),
-                                safe_rc: block.last_reduced_costs.as_ref(),
-                                incumbent: reading,
-                            },
-                        )
-                    } else {
-                        Vec::new()
-                    };
-
-                    if !postsolve_is_identity {
-                        let ps_ref = level_postsolve.as_deref();
-                        if !ps_ref.is_some_and(coordinator::is_column_identity) {
-                            block.working.carried_basis = None;
-                        }
-                        block.working.carried_pseudocosts = block
-                            .working
-                            .carried_pseudocosts
-                            .take()
-                            .and_then(|pending| {
-                                let ps = ps_ref?;
-                                if ps.is_identity() {
-                                    Some(pending)
-                                } else {
-                                    coordinator::remap_pending_pseudocosts(pending, |col| {
-                                        ps.unmerged_original_column(col)
-                                    })
-                                }
-                            });
-                        block.working.carried_fixings =
-                            map_fixings_to_working(&block.working.carried_fixings, ps_ref);
-                        block.working.carried_clauses =
-                            conflict::ConflictStore::from_policy(&next_level_policy.kernel);
-                        block.working.carried_cuts = pool::CutPool::with_capacity(
-                            usize::try_from(next_level_policy.cuts.pool_capacity.get())
-                                .unwrap_or(4_096),
-                        );
-                    }
-                    block
-                        .working
-                        .filter_for_next_level(next_lvl_id, &hold_table, next_lex_pol);
-
-                    if can_split_next {
-                        // Apply ONLY face fixings and prior column tightenings onto the hold-free
-                        // `base_problem` before splitting so dense objective hold rows never couple
-                        // independent components; lower `local_exact_holds` onto children afterward.
-                        let split_fixings = collect_split_face_fixings(
-                            &block.working.base_problem,
-                            &block.working.current_problem,
-                            &face_fixings,
-                        );
-                        let base_ok = match holds_apply::apply_exact_holds_and_face_fixings(
-                            &block.working.base_problem,
-                            &[],
-                            &split_fixings,
-                            next_lvl_id,
-                            &mut trans_clk,
-                        )? {
-                            holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
-                                block.working.base_problem = *rebuilt;
-                                true
-                            }
-                            holds_apply::HoldApplyOutcome::Infeasible => false,
-                        };
-                        if !base_ok {
-                            pending_infeasible_next_level = true;
-                            next_blocks.push(block);
-                            continue;
-                        }
-
-                        let split_ctx = SplitContext {
-                            lvl_id,
-                            next_lvl_idx,
-                            exact_hold_satisfied,
-                            mip_policy: next_level_policy,
-                        };
-                        match try_split_block_after_level(
-                            block,
-                            &split_ctx,
-                            &mut fixed_parent_cols,
-                            &mut all_fixed_obj_offsets,
-                            &mut trans_clk,
-                        ) {
-                            SplitAction::Infeasible => {
-                                pending_infeasible_next_level = true;
-                            }
-                            SplitAction::Unsplit(mut unsplit_block) => {
-                                let consistent = unsplit_block.working.tighten_holds_with_fixings(
-                                    &unsplit_block.local_exact_holds,
-                                    &face_fixings,
-                                    next_lvl_id,
-                                    next_lex_pol,
-                                    &mut trans_clk,
-                                )?;
-                                if !consistent {
-                                    pending_infeasible_next_level = true;
-                                }
-                                next_blocks.push(*unsplit_block);
-                            }
-                            SplitAction::Children(children) => {
-                                for mut child in children {
-                                    let consistent = child.working.tighten_holds_with_fixings(
-                                        &child.local_exact_holds,
-                                        &[],
-                                        next_lvl_id,
-                                        next_lex_pol,
-                                        &mut trans_clk,
-                                    )?;
-                                    if !consistent {
-                                        pending_infeasible_next_level = true;
-                                    }
-                                    next_blocks.push(child);
-                                }
-                            }
-                        }
-                    } else {
-                        if !face_fixings.is_empty()
-                            && let holds_apply::HoldApplyOutcome::Applied(rebuilt) =
-                                holds_apply::apply_exact_holds_and_face_fixings(
-                                    &block.working.base_problem,
-                                    &[],
-                                    &face_fixings,
-                                    next_lvl_id,
-                                    &mut trans_clk,
-                                )?
-                        {
-                            block.working.base_problem = *rebuilt;
-                        }
-                        let consistent = block.working.tighten_holds_with_fixings(
-                            &block.local_exact_holds,
-                            &face_fixings,
-                            next_lvl_id,
-                            next_lex_pol,
-                            &mut trans_clk,
-                        )?;
-                        if !consistent {
-                            pending_infeasible_next_level = true;
-                        }
-                        next_blocks.push(block);
-                    }
-                }
-                blocks = next_blocks;
-                let trans_sub = merge_transition_clock(
-                    next_level_policy,
-                    &mut cumulative_sub_ticks,
-                    &mut cumulative_stats,
-                    trans_clk.take_delta(),
-                );
-                if trans_sub > 0 {
-                    total_metrics.record_phase(metrics::Phase::RestartLexHandoff, trans_sub);
-                    level_work = level_work.saturating_add(trans_sub);
-                }
+            let transition = advance_blocks_to_next_level(
+                &TransitionContext {
+                    problem,
+                    level_defs: &level_defs,
+                    mip_policy,
+                    level_overrides,
+                    lvl_idx,
+                    lvl_id,
+                    lvl_def,
+                    fixed_offset_here,
+                    level_all_optimal: pass_res.level_all_optimal,
+                    kind,
+                    comb_inc: comb_inc.as_ref(),
+                },
+                TransitionTables {
+                    blocks,
+                    fixed_parent_cols: &mut fixed_parent_cols,
+                    all_fixed_obj_offsets: &mut all_fixed_obj_offsets,
+                    hold_table: &hold_table,
+                },
+                &mut acc,
+            )?;
+            blocks = transition.blocks;
+            if transition.pending_infeasible {
+                pending_infeasible_next_level = true;
             }
+            level_work = level_work.saturating_add(transition.trans_sub);
         }
 
         let lo = search::LevelOutcome {
@@ -949,11 +404,13 @@ pub(crate) fn solve_all_levels_with_ablation(
             best_dual_bound: comb_dual,
             best_incumbent: comb_inc,
             hold_state: hold_state_reported,
-            nodes_explored: level_nodes,
+            nodes_explored: pass_res.level_nodes,
             work_spent_sub_ticks: level_work,
             incumbent_trail: level_trail,
         };
-        if level_all_optimal || lex_pol.unsettled_exact == policy::UnsettledExactMode::DropHold {
+        if pass_res.level_all_optimal
+            || lex_pol.unsettled_exact == policy::UnsettledExactMode::DropHold
+        {
             search::LevelCoordinator::advance_level(&mut lex_coordinator, lo.clone(), lex_pol)?;
         }
         observer.on_event(&search::SearchEvent::LexLevelSettled {
@@ -961,7 +418,7 @@ pub(crate) fn solve_all_levels_with_ablation(
         });
         level_outcomes.push(lo);
 
-        if !level_all_optimal
+        if !pass_res.level_all_optimal
             && (lex_pol.unsettled_exact == policy::UnsettledExactMode::Stop || global_stopped)
         {
             final_status = level_status;
@@ -969,97 +426,22 @@ pub(crate) fn solve_all_levels_with_ablation(
         }
     }
 
-    let mut assembled_incumbent = reassemble_parent_incumbent(
-        problem,
+    finalize_levels_outcome(
+        FinalizeContext {
+            problem,
+            level_defs: &level_defs,
+            mip_policy,
+            execution,
+            cancel,
+            final_status,
+            first_unsettled_reason,
+        },
         &blocks,
         &fixed_parent_cols,
-        global_lex_pol.fail_closed_cancel_reassembly.is_on(),
-        level_outcomes
-            .last()
-            .map(|l: &search::LevelOutcome| l.incumbent_trail)
-            .unwrap_or_default(),
-    );
-
-    if final_status == search::SolveStatus::Optimal
-        && let Some(unsettled_reason) = first_unsettled_reason
-    {
-        final_status = if assembled_incumbent.is_some() {
-            search::SolveStatus::FeasibleStopped {
-                reason: unsettled_reason,
-            }
-        } else {
-            search::SolveStatus::UnsettledStopped {
-                reason: unsettled_reason,
-            }
-        };
-        final_opt = None;
-    }
-
-    if final_status == search::SolveStatus::Optimal
-        && let Some(inc) = assembled_incumbent.take()
-    {
-        let last_lvl_id = level_defs
-            .last()
-            .map_or_else(|| problem::objective::LevelId::new(0), |(id, _)| *id);
-        let exact_all = hold_table.exact_holds_for_component(0, num_levels);
-        let tie_fixings = collect_parent_tie_fixings(
-            &blocks,
-            &fixed_parent_cols,
-            last_lvl_id,
-            !hold_table.has_dropped(),
-        );
-        let (tied_inc, tie_stop) =
-            tie_passes::resolve_optimal_face_ties(tie_passes::TiePassRequest {
-                base_problem: problem,
-                exact_holds: &exact_all,
-                face_fixings: &tie_fixings,
-                current_incumbent: inc,
-                mip_policy,
-                execution,
-                cancel,
-                cumulative_sub_ticks: &mut cumulative_sub_ticks,
-                cumulative_stats: &mut cumulative_stats,
-                metrics_acc: &mut total_metrics,
-                heur_acc: &mut total_heur,
-            })?;
-        assembled_incumbent = Some(tied_inc);
-        if let Some(reason) = tie_stop {
-            final_status = search::SolveStatus::FeasibleStopped { reason };
-            final_opt = None;
-        } else if final_opt.is_none() || !problem.tie().entries().is_empty() {
-            final_opt = assembled_incumbent
-                .as_ref()
-                .and_then(|rec| commit::build_opt_witness(problem, rec, last_lvl_id));
-        }
-    }
-
-    // Strict anytime contract: NEVER report Optimal or FeasibleStopped without a verified incumbent.
-    final_status = match final_status {
-        search::SolveStatus::FeasibleStopped { reason } if assembled_incumbent.is_none() => {
-            search::SolveStatus::UnsettledStopped { reason }
-        }
-        search::SolveStatus::Optimal if assembled_incumbent.is_none() => {
-            search::SolveStatus::Infeasible
-        }
-        other => other,
-    };
-
-    Ok(search::SolveOutcome {
-        status: final_status,
-        incumbent: assembled_incumbent,
-        levels: level_outcomes,
-        metrics: total_metrics,
-        heuristics: total_heur,
-        witnesses: search::SolveWitnesses {
-            optimality: final_opt,
-            infeasibility_ray: final_ray,
-            vipr_status: final_vipr_status,
-            #[cfg(feature = "vipr")]
-            vipr_proof: final_vipr_proof,
-            #[cfg(feature = "vipr")]
-            level_vipr_proofs,
-        },
-    })
+        &hold_table,
+        level_outcomes,
+        acc,
+    )
 }
 
 #[cfg(test)]

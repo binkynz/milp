@@ -1,42 +1,63 @@
 //! Coordinated Node 0 cutting-plane loop with regime-aware tail-off and safe deferred purge.
 
-use std::collections::BTreeSet;
-
-use milp_core::{clock, problem, row_origin, space};
+use milp_core::{clock, space};
 use milp_cuts::control::{self as scheduler, round};
-use milp_cuts::env as separate;
-use milp_cuts::pool::{self, select as pool_select};
+use milp_cuts::pool;
 use milp_cuts::settings;
 use milp_exact::number;
-use milp_model::kernel::{cert_policy, metrics, trail as kernel_trail};
+use milp_model::kernel::{cert_policy, metrics};
 use milp_model::lp_bridge::{basis, session, verify};
+use milp_model::policy;
 
-use self::aging::{
-    compute_regime_round_cap, deactivate_stale_cuts_and_age_pool,
-    deactivate_stale_cuts_and_age_pool_with_age, measured_root_lp_sub_ticks,
-    reapply_trail_fixings_to_lp, resync_ledger, update_cut_slack_streaks,
-};
+use self::aging::{compute_regime_round_cap, measured_root_lp_sub_ticks};
+use self::prepare::{StepFlow, deferred_purge_step, ensure_lp_primals_step};
 use self::purge::{
-    ExitPurgeOutcome, PurgeResolveEnv, PurgeResolveResult, flush_clock_and_check,
-    handle_cutoff_outcome, handle_unsolved_outcome, purge_basic_and_slack_root_cuts_at_exit,
-    resolve_after_purge,
+    ExitPurgeOutcome, PurgeResolveEnv, flush_clock_and_check,
+    purge_basic_and_slack_root_cuts_at_exit,
 };
-use crate::branch::{candidate_lazy, eval, reduced_costs, store, trail};
-use crate::{self as search, cut_apply, node_tasks};
+use self::resolve_step::resolve_after_cuts_step;
+use self::separate_step::{SepRoundOutcome, SepRoundParams, separate_and_apply_round};
+use crate as search;
+use crate::branch::{reduced_costs, state, store, trail};
 
 mod aging;
 mod io;
 mod phase;
+mod prepare;
 mod purge;
+mod resolve_step;
+mod separate_step;
 pub(crate) use self::io::{RootCutLoopRequest, RootCutLoopTargets};
-pub(crate) use self::phase::{
-    AppliedCutLedger, RootCutCounters, RootCutSyncPhase, apply_oversize_pool_filtering,
-};
+pub(crate) use self::phase::{AppliedCutLedger, RootCutCounters, RootCutSyncPhase};
 pub(crate) use self::purge::{polish_root_lp_dual_bound, root_lp_request};
 
 const MAX_ROOT_LP_SEED_WU: u64 = 524_288;
 const RESUME_ROOT_LP_FALLBACK_WU: u64 = 4_096;
 const FRESH_ROOT_LP_FALLBACK_WU: u64 = 1_024;
+
+pub(super) struct CutLoopCtx<'a> {
+    pub(super) ctx: &'a state::LevelContext,
+    pub(super) mip_policy: &'a policy::MipPolicy,
+    pub(super) cert_pol: cert_policy::CertificationPolicy,
+    pub(super) initial_incumbent: Option<&'a search::IncumbentRecord>,
+    pub(super) exact_held: &'a [number::Rational],
+    pub(super) has_frac_lazy: bool,
+    pub(super) initial_nnz: usize,
+    pub(super) max_lp_seed: u64,
+    pub(super) cancel: Option<&'a clock::CancelToken>,
+    pub(super) cancel_atomic: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+pub(super) struct CutLoopMut<'a> {
+    pub(super) lp: &'a mut session::LpSession,
+    pub(super) root_trail: &'a mut trail::BranchTrail,
+    pub(super) cut_pool: &'a mut pool::CutPool,
+    pub(super) fixings: &'a mut reduced_costs::GlobalFixingTable,
+    pub(super) global_clock: &'a mut clock::GlobalClock,
+    pub(super) det_clock: &'a mut clock::DetClock,
+    pub(super) delta: &'a mut metrics::MetricsDelta,
+    pub(super) node_allocator: &'a mut store::NodeAllocator,
+}
 
 /// Persistent Stage 3 cutting-plane loop state conserved across `TreeQuantum` slices.
 pub(crate) struct ResumableRootCutLoopState {
@@ -80,6 +101,25 @@ pub(crate) enum RootCutLoopOutcome {
     },
 }
 
+fn attach_resume_state(
+    outcome: RootCutLoopOutcome,
+    resumable: bool,
+    state: Box<ResumableRootCutLoopState>,
+) -> RootCutLoopOutcome {
+    match outcome {
+        RootCutLoopOutcome::Stopped {
+            reason,
+            best_dual_bound,
+            state: None,
+        } => RootCutLoopOutcome::Stopped {
+            reason,
+            best_dual_bound,
+            state: resumable.then_some(state),
+        },
+        other => other,
+    }
+}
+
 /// Executes coordinated root cutting-plane separation rounds using [`scheduler::CutLoopController`],
 /// fractional lazy callbacks, reduced-cost fixing, and safe post-purge re-solving, optionally
 /// persisting and resuming [`ResumableRootCutLoopState`] across quantum slices.
@@ -87,35 +127,10 @@ pub(crate) fn run_root_cut_loop(
     req_in: RootCutLoopRequest<'_>,
     targets: RootCutLoopTargets<'_>,
 ) -> Result<RootCutLoopOutcome, search::SearchError> {
-    let (ctx, mip_policy, initial_incumbent, exact_held, resumable, cancel) = (
-        req_in.ctx,
-        req_in.mip_policy,
-        req_in.initial_incumbent,
-        req_in.exact_held,
-        req_in.resumable,
-        req_in.cancel,
-    );
-    let (
-        lp,
-        root_trail,
-        cut_pool,
-        fixings,
-        global_clock,
-        det_clock,
-        delta,
-        node_allocator,
-        observer,
-    ) = (
-        targets.lp,
-        targets.root_trail,
-        targets.cut_pool,
-        targets.fixings,
-        targets.global_clock,
-        targets.det_clock,
-        targets.delta,
-        targets.node_allocator,
-        targets.observer,
-    );
+    let ctx = req_in.ctx;
+    let mip_policy = req_in.mip_policy;
+    let resumable = req_in.resumable;
+    let observer = targets.observer;
 
     let prob = &ctx.problems.problem;
     let orig_prob = &ctx.problems.original_problem;
@@ -134,7 +149,7 @@ pub(crate) fn run_root_cut_loop(
             BranchReadyState {
                 root_node,
                 primals: None,
-                basis: Some(lp.capture_basis(basis::CaptureWeights::from(
+                basis: Some(targets.lp.capture_basis(basis::CaptureWeights::from(
                     mip_policy.search.lex_hold.carry_warm_basis,
                 ))),
                 reduced_costs: None,
@@ -161,7 +176,8 @@ pub(crate) fn run_root_cut_loop(
                 &mip_policy.search.cut_loop,
                 mip_policy.cuts.root_rounds.get(),
             );
-            let measured_lp = measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, det_clock);
+            let measured_lp =
+                measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, targets.det_clock);
             let mut sync_phase = RootCutSyncPhase::Steady;
             let root_lp_seed = if measured_lp > 0 {
                 measured_lp.min(max_lp_seed).max(1)
@@ -200,15 +216,43 @@ pub(crate) fn run_root_cut_loop(
     };
 
     let round_driver = round::CutRound::new(mip_policy.cuts);
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let cancel_atomic = req_in.cancel.map(clock::CancelToken::as_atomic);
     let has_frac_lazy = orig_prob
         .families()
         .iter()
         .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
 
+    let lctx = CutLoopCtx {
+        ctx,
+        mip_policy,
+        cert_pol,
+        initial_incumbent: req_in.initial_incumbent,
+        exact_held: req_in.exact_held,
+        has_frac_lazy,
+        initial_nnz,
+        max_lp_seed,
+        cancel: req_in.cancel,
+        cancel_atomic,
+    };
+    let mut muts = CutLoopMut {
+        lp: targets.lp,
+        root_trail: targets.root_trail,
+        cut_pool: targets.cut_pool,
+        fixings: targets.fixings,
+        global_clock: targets.global_clock,
+        det_clock: targets.det_clock,
+        delta: targets.delta,
+        node_allocator: targets.node_allocator,
+    };
+
     while state.counters.rounds_done < state.counters.max_rounds {
         let round_idx = state.counters.rounds_done;
-        let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
+        let check = flush_clock_and_check(
+            muts.det_clock,
+            muts.global_clock,
+            lctx.mip_policy,
+            lctx.cancel,
+        );
         if let clock::CheckOutcome::Stop(reason) = check {
             let best_dual_bound = state.root_node.bound.lower.clone();
             return Ok(RootCutLoopOutcome::Stopped {
@@ -221,8 +265,8 @@ pub(crate) fn run_root_cut_loop(
             observer,
             active_level,
             state.root_node.bound.lower.as_ref(),
-            initial_incumbent.map(|i| &i.point.objective),
-            global_clock.cumulative_sub_ticks(),
+            lctx.initial_incumbent.map(|i| &i.point.objective),
+            muts.global_clock.cumulative_sub_ticks(),
         );
         let budget = state.controller.next_round_budget();
         if budget.cuts_remaining == 0 || budget.work_remaining == 0 {
@@ -230,839 +274,83 @@ pub(crate) fn run_root_cut_loop(
         }
 
         // Honor deferred post-purge cleanup cleanly before applying the next pass when enabled.
-        if mip_policy.search.cut_loop.defer_purge_to_next_round.is_on()
-            && matches!(
-                state.sync_phase,
-                RootCutSyncPhase::PendingPurge { lp_work: 0 }
-            )
-        {
-            state.sync_phase = RootCutSyncPhase::Steady;
-            let (_, dyn_nnz_now, dyn_slots_now) = lp.dynamic_cut_footprint();
-            if dyn_slots_now > 0 {
-                det_clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(dyn_slots_now).unwrap_or(u64::MAX),
-                );
-            }
-            let soft_nnz_cap = pool_select::active_cut_nnz_soft_cap(initial_nnz);
-            let lp_age_override = if dyn_nnz_now >= soft_nnz_cap {
-                Some(1_u32)
-            } else {
-                None
-            };
-            let (deactivated_in_lp, compacted) = deactivate_stale_cuts_and_age_pool_with_age(
-                mip_policy,
-                lp,
-                cut_pool,
-                (
-                    &mut state.ledger.applied_dyn_rows,
-                    &mut state.ledger.applied_order,
-                    &mut state.ledger.slack_streaks,
-                ),
-                lp_age_override,
-                det_clock,
-            )?;
-            if compacted {
-                reapply_trail_fixings_to_lp(prob, root_trail, lp)?;
-                state.sync_phase = RootCutSyncPhase::PendingResyncAfterCompaction;
-            }
-            if deactivated_in_lp > 0 {
-                state.last_primals = None;
-                let prev_resync = matches!(
-                    state.sync_phase,
-                    RootCutSyncPhase::PendingResyncAfterCompaction
-                );
-                match resolve_after_purge(
-                    PurgeResolveEnv {
-                        ctx,
-                        mip_policy,
-                        initial_incumbent,
-                        has_frac_lazy,
-                        cancel_atomic,
-                    },
-                    lp,
-                    &mut state.root_node,
-                    (det_clock, global_clock, delta, cancel),
-                )? {
-                    PurgeResolveResult::StopOrClose(RootCutLoopOutcome::Stopped {
-                        reason,
-                        best_dual_bound,
-                        ..
-                    }) => {
-                        return Ok(RootCutLoopOutcome::Stopped {
-                            reason,
-                            best_dual_bound,
-                            state: resumable.then_some(state),
-                        });
-                    }
-                    PurgeResolveResult::StopOrClose(outcome) => return Ok(outcome),
-                    PurgeResolveResult::StopCutting => break,
-                    PurgeResolveResult::Resolved { primals, lp_work } => {
-                        let new_work = state
-                            .sync_phase
-                            .pending_purge_lp_work()
-                            .saturating_add(lp_work);
-                        if primals.is_some() {
-                            state.last_primals = primals;
-                        }
-                        if prev_resync {
-                            resync_ledger(lp, cut_pool, &mut state.ledger, det_clock);
-                        }
-                        state.sync_phase = if new_work > 0 {
-                            RootCutSyncPhase::PendingPurge { lp_work: new_work }
-                        } else {
-                            RootCutSyncPhase::Steady
-                        };
-                    }
-                }
-            }
+        match deferred_purge_step(&lctx, &mut muts, &mut state)? {
+            StepFlow::Continue => {}
+            StepFlow::Break => break,
+            StepFlow::Return(outcome) => return Ok(attach_resume_state(outcome, resumable, state)),
         }
 
         // Ensure we have current LP primal iterate before separation, bounding the solve
         // strictly by the hard global remaining budget when set.
-        if state.last_primals.is_none() {
-            let t_init = det_clock.spent_sub_ticks();
-            let rem_init =
-                search::remaining_work_sub_ticks(mip_policy, global_clock).map(|r| r.max(1));
-            let req = root_lp_request(mip_policy, prob.constraints().len(), rem_init);
-            let out = lp.solve(req, cancel_atomic, det_clock)?;
-            delta.lp_solves = delta.lp_solves.saturating_add(1);
-            delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
-            let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_init);
-            delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
-            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
-            if matches!(state.sync_phase, RootCutSyncPhase::NeedsInitialReseed) && lp_delta > 0 {
-                let anchor_lp = lp.last_solve_anchor_sub_ticks(lp_delta);
-                state
-                    .controller
-                    .seed_root_lp_work(anchor_lp.min(max_lp_seed).max(1));
-                state.controller.anchor_total_work(anchor_lp);
-                state.sync_phase = RootCutSyncPhase::Steady;
-            }
-            let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
-            match out {
-                session::LpOutcome::Infeasible { verified: true, .. } => {
-                    return Ok(RootCutLoopOutcome::Infeasible);
-                }
-                session::LpOutcome::Infeasible {
-                    verified: false, ..
-                } => break,
-                session::LpOutcome::Cutoff { safe_bound } => {
-                    if let Some(outcome) = handle_cutoff_outcome(
-                        ctx,
-                        &mut state.root_node,
-                        initial_incumbent,
-                        has_frac_lazy,
-                        safe_bound,
-                    ) {
-                        return Ok(outcome);
-                    }
-                    break;
-                }
-                session::LpOutcome::Optimal {
-                    safe_bound, primal, ..
-                } => {
-                    if let Some(sb) = safe_bound {
-                        let lb = ctx.objective.bound_from_safe(sb.value());
-                        if state
-                            .root_node
-                            .bound
-                            .lower
-                            .as_ref()
-                            .is_none_or(|old| lb > *old)
-                        {
-                            state.root_node.bound.lower = Some(lb);
-                        }
-                    }
-                    if let Some(rc) = lp.take_reduced_costs() {
-                        state.best_reduced_costs = Some(rc);
-                    }
-                    if eval::should_polish_dual_bound(
-                        mip_policy.cert.mode,
-                        initial_incumbent.map(|i| &i.point.objective),
-                        state.root_node.bound.lower.as_ref(),
-                    ) {
-                        polish_root_lp_dual_bound(
-                            ctx,
-                            mip_policy,
-                            lp,
-                            initial_incumbent.map(|i| &i.point.objective),
-                            &mut state.root_node.bound.lower,
-                            (det_clock, global_clock, delta),
-                            cancel_atomic,
-                        );
-                    }
-                    if !has_frac_lazy
-                        && let Some(inc) = initial_incumbent
-                        && state
-                            .root_node
-                            .bound
-                            .lower
-                            .as_ref()
-                            .is_some_and(|lb| *lb >= inc.point.objective)
-                    {
-                        return Ok(RootCutLoopOutcome::Optimal {
-                            incumbent: inc.clone(),
-                            dual_bound: state
-                                .root_node
-                                .bound
-                                .lower
-                                .clone()
-                                .unwrap_or_else(|| inc.point.objective.clone()),
-                            reduced_costs: state.best_reduced_costs.take().map(Box::new),
-                        });
-                    }
-                    state.last_primals = Some(primal);
-                    if matches!(
-                        state.sync_phase,
-                        RootCutSyncPhase::PendingResyncAfterCompaction
-                    ) {
-                        state.sync_phase = RootCutSyncPhase::Steady;
-                        resync_ledger(lp, cut_pool, &mut state.ledger, det_clock);
-                    }
-                    if let clock::CheckOutcome::Stop(reason) = check {
-                        let best_dual_bound = state.root_node.bound.lower.clone();
-                        return Ok(RootCutLoopOutcome::Stopped {
-                            reason,
-                            best_dual_bound,
-                            state: resumable.then_some(state),
-                        });
-                    }
-                }
-                session::LpOutcome::Unsolved { cause, bound } => {
-                    if state.last_primals.is_none() {
-                        state.last_primals = lp.primal_iterate();
-                    }
-                    if let Some(outcome) =
-                        handle_unsolved_outcome(ctx, &mut state.root_node, cause, bound, check)
-                    {
-                        return Ok(match outcome {
-                            RootCutLoopOutcome::Stopped {
-                                reason,
-                                best_dual_bound,
-                                ..
-                            } => RootCutLoopOutcome::Stopped {
-                                reason,
-                                best_dual_bound,
-                                state: resumable.then_some(state),
-                            },
-                            other => other,
-                        });
-                    }
-                    break;
-                }
-            }
+        match ensure_lp_primals_step(&lctx, &mut muts, &mut state)? {
+            StepFlow::Continue => {}
+            StepFlow::Break => break,
+            StepFlow::Return(outcome) => return Ok(attach_resume_state(outcome, resumable, state)),
         }
 
         let Some(lp_primals) = state.last_primals.clone() else {
             break;
         };
 
-        let t_cut = det_clock.spent_sub_ticks();
-        let eff_settings = apply_oversize_pool_filtering(
-            cut_settings,
-            cut_pool.len(),
-            &mip_policy.search.cut_loop,
-        );
-        let (_, dyn_nnz_now, dyn_slots_now) = lp.dynamic_cut_footprint();
-        if dyn_slots_now > 0 {
-            det_clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(dyn_slots_now).unwrap_or(u64::MAX),
-            );
-        }
-        let hard_nnz_headroom = cut_apply::hard_nnz_headroom(initial_nnz, dyn_nnz_now);
-        let mut round_budget = budget;
-        round_budget.nnz_remaining = round_budget.nnz_remaining.min(hard_nnz_headroom);
-
-        let col_sides = milp_cuts::exact::read_session_col_bound_sides(prob, lp);
-        let row_sides = milp_cuts::exact::read_session_row_bound_sides(prob, lp);
-        let model_ctx = separate::ModelContext::new(prob, &ctx.problems.structure);
-        let relax_state = separate::RelaxationState::new(&col_sides, &row_sides, &lp_primals);
-        let scope = separate::SeparationScope::root(ctx.objective.base_validity, active_level);
-
-        let active_pair_entries: Vec<(basis::DynamicRowId, pool::PoolEntry)> = state
-            .ledger
-            .applied_dyn_rows
-            .iter()
-            .filter_map(|(&dyn_id, &rref)| cut_pool.entry(rref).cloned().map(|e| (dyn_id, e)))
-            .collect();
-        let active_only_entries: Vec<pool::PoolEntry> = active_pair_entries
-            .iter()
-            .map(|(_, entry)| entry.clone())
-            .collect();
-        let active_snaps = cut_apply::active_snapshots(&active_only_entries);
-        let mapping = cut_apply::tableau_mapping_from_pairs(&active_pair_entries);
-
-        let cut_input =
-            round::CutRoundInput::new(model_ctx, relax_state, scope, round_budget, eff_settings)
-                .with_cancel(cancel)
-                .with_certified(mip_policy.cert.mode)
-                .with_ablation(Some(req_in.ablation))
-                .with_lp_footprint(initial_nnz, dyn_nnz_now);
-        let round_out =
-            if let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock) {
-                if rem == 0 {
-                    let best_dual_bound = state.root_node.bound.lower.clone();
-                    return Ok(RootCutLoopOutcome::Stopped {
-                        reason: clock::StopReason::WorkLimit,
-                        best_dual_bound,
-                        state: resumable.then_some(state),
-                    });
-                }
-                let mut rem_frame = det_clock.push_stop_frame_sub_ticks(rem);
-                let out = round_driver.run_with_controller(
-                    cut_input,
-                    &active_snaps,
-                    Some(round::TableauInput {
-                        session: lp,
-                        mapping: &mapping,
-                    }),
-                    cut_pool,
-                    &mut state.controller,
-                    rem_frame.clock_mut(),
-                );
-                let _ = rem_frame.finish();
-                out
-            } else {
-                round_driver.run_with_controller(
-                    cut_input,
-                    &active_snaps,
-                    Some(round::TableauInput {
-                        session: lp,
-                        mapping: &mapping,
-                    }),
-                    cut_pool,
-                    &mut state.controller,
-                    det_clock,
-                )
-            };
-        delta.record_phase_elapsed(metrics::Phase::RootCuts, t_cut, det_clock);
-        if let clock::CheckOutcome::Stop(reason) =
-            flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
-        {
-            let best_dual_bound = state.root_node.bound.lower.clone();
-            return Ok(RootCutLoopOutcome::Stopped {
-                reason,
-                best_dual_bound,
-                state: resumable.then_some(state),
-            });
-        }
-
-        let mut active_rrefs: BTreeSet<row_origin::RowRef> =
-            state.ledger.applied_dyn_rows.values().copied().collect();
-        for &rref in &active_rrefs {
-            if state.ledger.slack_streaks.get(&rref).copied().unwrap_or(0) == 0 {
-                cut_pool.mark_active(rref);
+        let (added_this_round, nnz_this_round, sep_work_spent) = match separate_and_apply_round(
+            &lctx,
+            &mut muts,
+            &mut state,
+            &lp_primals,
+            SepRoundParams {
+                round_driver: &round_driver,
+                cut_settings,
+                ablation: req_in.ablation,
+                budget,
+                round_idx,
+            },
+        )? {
+            SepRoundOutcome::Continue {
+                added_this_round,
+                nnz_this_round,
+                work_spent,
+            } => (added_this_round, nnz_this_round, work_spent),
+            SepRoundOutcome::EarlyReturn(outcome) => {
+                return Ok(attach_resume_state(outcome, resumable, state));
             }
-        }
-
-        let mut added_this_round = 0_usize;
-        let mut nnz_this_round = 0_usize;
-        let batch = cut_apply::collect_bounded_batch(
-            cut_pool,
-            &round_out.pool_hits,
-            &round_out.accepted,
-            &round_out.pool_refs,
-            hard_nnz_headroom,
-            true,
-            |rref| active_rrefs.insert(rref),
-        );
-        if !batch.is_empty() {
-            let base_mark = lp.dynamic_cut_mark();
-            let applied = cut_apply::append_and_bind(lp, cut_pool, batch)?;
-            for item in applied {
-                let cut_mark = base_mark.saturating_add(item.mark_offset);
-                if let Some(rref) = item.row_ref {
-                    state.ledger.applied_dyn_rows.insert(item.row_id, rref);
-                    state
-                        .ledger
-                        .applied_order
-                        .push((cut_mark, item.row_id, rref));
-                    state.ledger.slack_streaks.insert(rref, 0);
-                }
-                added_this_round = added_this_round.saturating_add(1);
-                nnz_this_round = nnz_this_round.saturating_add(item.cut.terms().len());
-            }
-        }
-        state.counters.applied_refs_total = state
-            .counters
-            .applied_refs_total
-            .saturating_add(added_this_round);
-
-        // Separate fractional lazy callbacks up to the configured root cap.
-        if has_frac_lazy
-            && state.counters.lazy_rounds_done
-                < mip_policy.search.cut_loop.lazy_cut_root_rounds_cap.get()
-        {
-            state.counters.lazy_rounds_done = state.counters.lazy_rounds_done.saturating_add(1);
-            let t_lazy = det_clock.spent_sub_ticks();
-            if let Ok(relaxed_orig) = ctx
-                .problems
-                .postsolve
-                .uncrush_relaxed(&space::Relaxed::new(lp_primals.clone()))
-            {
-                let lazy_sep = candidate_lazy::LazyEvaluator::separate_fractional(
-                    orig_prob,
-                    &relaxed_orig,
-                    det_clock,
-                );
-                delta.record_phase_elapsed(metrics::Phase::RootCuts, t_lazy, det_clock);
-                if !lazy_sep.rows.is_empty() {
-                    match candidate_lazy::apply_lazy_rows_to_lp(
-                        &lazy_sep.rows,
-                        ctx,
-                        cut_pool,
-                        lp,
-                        u64::from(round_idx),
-                        det_clock,
-                    )? {
-                        candidate_lazy::LazyCutApplyOutcome::ProvedInfeasible => {
-                            return Ok(RootCutLoopOutcome::Infeasible);
-                        }
-                        candidate_lazy::LazyCutApplyOutcome::Applied { applied_refs, .. } => {
-                            let applied = applied_refs.len();
-                            added_this_round = added_this_round.saturating_add(applied);
-                            state.counters.applied_refs_total =
-                                state.counters.applied_refs_total.saturating_add(applied);
-                        }
-                    }
-                }
-            }
-        }
-
-        if mip_policy.cuts.root_fixing.is_on() {
-            let promoted: Vec<reduced_costs::GlobalFixing> = root_trail
-                .kernel()
-                .entries()
-                .iter()
-                .filter_map(|e| {
-                    prob.columns()
-                        .get(e.column)
-                        .filter(|c| c.integrality() == problem::column::Integrality::Integer)
-                        .map(|_| {
-                            reduced_costs::GlobalFixing::new(
-                                e.column,
-                                e.side,
-                                e.applied,
-                                ctx.objective.base_validity,
-                            )
-                        })
-                })
-                .collect();
-            if !promoted.is_empty() {
-                let _ = fixings.merge_fixings(&promoted);
-            }
-        }
+        };
 
         if added_this_round == 0 {
             let _ = state.controller.record_round_with_roi_work(
                 0,
                 0,
                 (
-                    round_out.work_spent,
-                    round_out
-                        .work_spent
-                        .saturating_add(state.sync_phase.pending_purge_lp_work()),
+                    sep_work_spent,
+                    sep_work_spent.saturating_add(state.sync_phase.pending_purge_lp_work()),
                 ),
                 state.root_node.bound.lower.as_ref(),
-                initial_incumbent.map(|i| &i.point.objective),
-                clock::CancelToken::any_cancelled(cancel),
+                lctx.initial_incumbent.map(|i| &i.point.objective),
+                clock::CancelToken::any_cancelled(lctx.cancel),
             );
             state.sync_phase = RootCutSyncPhase::Steady;
             state.counters.rounds_done = state.counters.rounds_done.saturating_add(1);
             break;
         }
 
-        // Invalidate stale pre-cut primals before resolving so a quantum stop triggers a re-solve.
-        state.last_primals = None;
-        if let clock::CheckOutcome::Stop(reason) =
-            flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
-        {
-            let best_dual_bound = state.root_node.bound.lower.clone();
-            return Ok(RootCutLoopOutcome::Stopped {
-                reason,
-                best_dual_bound,
-                state: resumable.then_some(state),
-            });
-        }
-        let t_lp = det_clock.spent_sub_ticks();
-        let rem_reopt =
-            search::remaining_work_sub_ticks(mip_policy, global_clock).map(|r| r.max(1));
-        let lp_req = root_lp_request(mip_policy, prob.constraints().len(), rem_reopt);
-        let lp_res = lp.solve(lp_req, cancel_atomic, det_clock)?;
-        delta.lp_solves = delta.lp_solves.saturating_add(1);
-        delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
-        let lp_work = det_clock.spent_sub_ticks().saturating_sub(t_lp);
-        delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_work);
-        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_work);
-        let post_lp_check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
-
-        match lp_res {
-            session::LpOutcome::Infeasible { verified: true, .. } => {
-                return Ok(RootCutLoopOutcome::Infeasible);
-            }
-            session::LpOutcome::Infeasible {
-                verified: false, ..
-            } => break,
-            session::LpOutcome::Cutoff { safe_bound } => {
-                if let Some(outcome) = handle_cutoff_outcome(
-                    ctx,
-                    &mut state.root_node,
-                    initial_incumbent,
-                    has_frac_lazy,
-                    safe_bound,
-                ) {
-                    return Ok(outcome);
-                }
-                break;
-            }
-            session::LpOutcome::Optimal {
-                objective_approx,
-                safe_bound,
-                primal,
-                ..
-            } => {
-                if let Some(sb) = safe_bound {
-                    let exact_lb = ctx.objective.bound_from_safe(sb.value());
-                    if state
-                        .root_node
-                        .bound
-                        .lower
-                        .as_ref()
-                        .is_none_or(|old| exact_lb > *old)
-                    {
-                        state.root_node.bound.lower = Some(exact_lb);
-                    }
-                    if eval::should_polish_dual_bound(
-                        mip_policy.cert.mode,
-                        initial_incumbent.map(|i| &i.point.objective),
-                        state.root_node.bound.lower.as_ref(),
-                    ) {
-                        polish_root_lp_dual_bound(
-                            ctx,
-                            mip_policy,
-                            lp,
-                            initial_incumbent.map(|i| &i.point.objective),
-                            &mut state.root_node.bound.lower,
-                            (det_clock, global_clock, delta),
-                            cancel_atomic,
-                        );
-                    }
-                    if !has_frac_lazy
-                        && let Some(inc) = initial_incumbent
-                        && state
-                            .root_node
-                            .bound
-                            .lower
-                            .as_ref()
-                            .is_some_and(|lb| *lb >= inc.point.objective)
-                    {
-                        return Ok(RootCutLoopOutcome::Optimal {
-                            incumbent: inc.clone(),
-                            dual_bound: state
-                                .root_node
-                                .bound
-                                .lower
-                                .clone()
-                                .unwrap_or_else(|| inc.point.objective.clone()),
-                            reduced_costs: lp
-                                .take_reduced_costs()
-                                .or(state.best_reduced_costs.take())
-                                .map(Box::new),
-                        });
-                    }
-                    if let Some(rc) = lp.take_reduced_costs() {
-                        if mip_policy.cuts.root_fixing.is_on()
-                            && !cert_pol.emit_vipr_certificate
-                            && let Some(inc) = initial_incumbent
-                            && let Some(cutoff_val) = ctx
-                                .objective
-                                .base_validity
-                                .join(ctx.objective.cutoff_validity())
-                        {
-                            let existing = fixings.active_slice(active_level, None);
-                            let rc_table = reduced_costs::SafeReducedCostTable::from_root_outcome(
-                                active_level,
-                                cutoff_val,
-                                ctx.objective.offset,
-                                prob,
-                                &rc,
-                                &existing,
-                            );
-                            // Table build: two column-bound sweeps, the existing-fixing overlay,
-                            // and one pass over the anchored reduced costs.
-                            det_clock.record(
-                                clock::CounterFamily::Scan,
-                                u64::try_from(
-                                    prob.columns()
-                                        .len()
-                                        .saturating_mul(2)
-                                        .saturating_add(existing.len())
-                                        .saturating_add(rc.entries.len()),
-                                )
-                                .unwrap_or(u64::MAX),
-                            );
-                            if let Some(rc_table) = rc_table {
-                                let face_fixings =
-                                    rc_table.exact_optimal_face_fixings(&inc.point.objective);
-                                // Objective-cutoff propagation: one exact gap-over-reduced-cost
-                                // test per anchored entry, then one trail tightening per fixing.
-                                det_clock.record(
-                                    clock::CounterFamily::Propagation,
-                                    u64::try_from(
-                                        rc.entries.len().saturating_add(face_fixings.len()),
-                                    )
-                                    .unwrap_or(u64::MAX),
-                                );
-                                let mut rc_fixings = Vec::new();
-                                for (col, side, val) in face_fixings {
-                                    match root_trail.tighten(
-                                        col,
-                                        side,
-                                        val,
-                                        kernel_trail::TrailReason::ObjectiveCutoff {
-                                            level: active_level,
-                                        },
-                                        trail::BoxOrigin::Exact,
-                                        false,
-                                    ) {
-                                        Ok(kernel_trail::TightenOutcome::Tightened) => {
-                                            let _ = lp.tighten_column(col, side, val)?;
-                                            rc_fixings.push(reduced_costs::GlobalFixing::new(
-                                                col, side, val, cutoff_val,
-                                            ));
-                                            state.root_node.payload.deltas.push(
-                                                trail::PendingBoundDelta::new(
-                                                    col,
-                                                    side,
-                                                    val,
-                                                    trail::BoxOrigin::Exact,
-                                                ),
-                                            );
-                                        }
-                                        Ok(kernel_trail::TightenOutcome::Unchanged) => {}
-                                        Ok(kernel_trail::TightenOutcome::Conflict) | Err(_) => {
-                                            state.best_reduced_costs = Some(rc);
-                                            return Ok(RootCutLoopOutcome::Optimal {
-                                                dual_bound: inc.point.objective.clone(),
-                                                incumbent: inc.clone(),
-                                                reduced_costs: state
-                                                    .best_reduced_costs
-                                                    .take()
-                                                    .map(Box::new),
-                                            });
-                                        }
-                                    }
-                                }
-                                if !rc_fixings.is_empty() {
-                                    let _ = fixings.merge_fixings(&rc_fixings);
-                                }
-                            }
-                        }
-                        state.best_reduced_costs = Some(rc);
-                    }
-                }
-                state.last_primals = Some(primal.clone());
-                update_cut_slack_streaks(
-                    lp,
-                    cut_pool,
-                    &primal,
-                    &state.ledger.applied_order,
-                    &mut state.ledger.slack_streaks,
-                    det_clock,
-                );
-
-                let has_frac =
-                    if lp.has_settled_basis() && lp.basic_row_count() < prob.columns().len() {
-                        let found = eval::has_fractional_integer_in(
-                            prob,
-                            root_trail,
-                            &primal,
-                            lp.basic_mip_columns(),
-                        );
-                        #[cfg(debug_assertions)]
-                        if prob.columns().len() <= 4_096 {
-                            let empty_f64 = Default::default();
-                            let empty_u64 = Default::default();
-                            debug_assert_eq!(
-                                found,
-                                !eval::collect_fractional_candidates(
-                                    prob, root_trail, &primal, &empty_f64, &empty_u64,
-                                )
-                                .is_empty()
-                            );
-                        }
-                        found
-                    } else {
-                        eval::has_fractional_integer_in(
-                            prob,
-                            root_trail,
-                            &primal,
-                            prob.columns().iter().map(|(id, _)| id),
-                        )
-                    };
-                if !has_frac {
-                    let own_lower_proven = if state.root_node.bound.lower.is_some() {
-                        eval::LeafClosureProof::Proven
-                    } else {
-                        eval::LeafClosureProof::Unproved
-                    };
-                    let int_req = eval::IntegralNodeRequest {
-                        ctx,
-                        node: &state.root_node,
-                        lp_policy: mip_policy.lp_bridge,
-                        incumbent_bound: initial_incumbent.map(|i| &i.point.objective),
-                        incumbent_rank: None,
-                        held_limits: exact_held,
-                        node_lower: state.root_node.bound.lower.as_ref(),
-                        own_lower_proven,
-                        objective_approx,
-                        cancel: cancel_atomic,
-                    };
-                    if let eval::IntegralNodeDisposition::Accepted {
-                        incumbent,
-                        closure_proof,
-                        ..
-                    } = eval::evaluate_integral_node(
-                        int_req,
-                        &primal,
-                        root_trail,
-                        lp,
-                        Some(cut_pool),
-                        node_allocator,
-                        det_clock,
-                    )? && let Some(inc) = node_tasks::incumbent_from_eval_candidate(
-                        ctx,
-                        &incumbent.candidate,
-                        milp_heur::CandidateSource::Rounding,
-                        None,
-                        0,
-                        global_clock.level_sub_ticks(),
-                        search::Discovery::new(
-                            milp_heur::ExecutionStage::Root,
-                            metrics::Phase::RootCuts,
-                            global_clock.cumulative_sub_ticks(),
-                        ),
-                    ) {
-                        if closure_proof == eval::LeafClosureProof::Proven {
-                            let obj_rat = inc.point.objective.clone();
-                            return Ok(RootCutLoopOutcome::Optimal {
-                                dual_bound: obj_rat,
-                                incumbent: inc,
-                                reduced_costs: state.best_reduced_costs.take().map(Box::new),
-                            });
-                        }
-                        return Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
-                            BranchReadyState {
-                                root_node: state.root_node,
-                                primals: state.last_primals,
-                                basis: Some(lp.capture_basis(basis::CaptureWeights::from(
-                                    mip_policy.search.lex_hold.carry_warm_basis,
-                                ))),
-                                reduced_costs: state.best_reduced_costs,
-                                cuts_applied: state.counters.applied_refs_total,
-                                zero_root_flags_on_branch_entry: mip_policy
-                                    .search
-                                    .cut_loop
-                                    .zero_root_flags_on_branch_entry
-                                    .is_on(),
-                                discovered_incumbent: Some(inc),
-                            },
-                        )));
-                    }
-                }
-
-                let total_lp_work =
-                    lp_work.saturating_add(state.sync_phase.pending_purge_lp_work());
-                state.sync_phase = RootCutSyncPhase::Steady;
-                let decision = state.controller.record_round_with_roi_work(
-                    added_this_round,
-                    nnz_this_round,
-                    (
-                        round_out.work_spent,
-                        round_out.work_spent.saturating_add(total_lp_work),
-                    ),
-                    state.root_node.bound.lower.as_ref(),
-                    initial_incumbent.map(|i| &i.point.objective),
-                    clock::CancelToken::any_cancelled(cancel),
-                );
-                state.counters.rounds_done = state.counters.rounds_done.saturating_add(1);
-                if matches!(decision, scheduler::CutLoopDecision::Stop(_)) {
-                    if !mip_policy.search.cut_loop.defer_purge_to_next_round.is_on() {
-                        let (deactivated_in_lp, compacted) = deactivate_stale_cuts_and_age_pool(
-                            mip_policy,
-                            lp,
-                            cut_pool,
-                            &mut state.ledger.applied_dyn_rows,
-                            &mut state.ledger.applied_order,
-                            &mut state.ledger.slack_streaks,
-                            det_clock,
-                        )?;
-                        if compacted {
-                            reapply_trail_fixings_to_lp(prob, root_trail, lp)?;
-                            resync_ledger(lp, cut_pool, &mut state.ledger, det_clock);
-                        }
-                        if deactivated_in_lp > 0 {
-                            state.last_primals = None;
-                            match resolve_after_purge(
-                                PurgeResolveEnv {
-                                    ctx,
-                                    mip_policy,
-                                    initial_incumbent,
-                                    has_frac_lazy,
-                                    cancel_atomic,
-                                },
-                                lp,
-                                &mut state.root_node,
-                                (det_clock, global_clock, delta, cancel),
-                            )? {
-                                PurgeResolveResult::StopOrClose(RootCutLoopOutcome::Stopped {
-                                    reason,
-                                    best_dual_bound,
-                                    ..
-                                }) => {
-                                    return Ok(RootCutLoopOutcome::Stopped {
-                                        reason,
-                                        best_dual_bound,
-                                        state: resumable.then_some(state),
-                                    });
-                                }
-                                PurgeResolveResult::StopOrClose(outcome) => return Ok(outcome),
-                                PurgeResolveResult::StopCutting => {}
-                                PurgeResolveResult::Resolved { primals, .. } => {
-                                    if primals.is_some() {
-                                        state.last_primals = primals;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-            session::LpOutcome::Unsolved { cause, bound } => {
-                if let Some(outcome) =
-                    handle_unsolved_outcome(ctx, &mut state.root_node, cause, bound, post_lp_check)
-                {
-                    return Ok(match outcome {
-                        RootCutLoopOutcome::Stopped {
-                            reason,
-                            best_dual_bound,
-                            ..
-                        } => RootCutLoopOutcome::Stopped {
-                            reason,
-                            best_dual_bound,
-                            state: resumable.then_some(state),
-                        },
-                        other => other,
-                    });
-                }
-                break;
-            }
+        match resolve_after_cuts_step(
+            &lctx,
+            &mut muts,
+            &mut state,
+            added_this_round,
+            nnz_this_round,
+            sep_work_spent,
+        )? {
+            StepFlow::Continue => {}
+            StepFlow::Break => break,
+            StepFlow::Return(outcome) => return Ok(attach_resume_state(outcome, resumable, state)),
         }
 
-        if mip_policy.search.cut_loop.defer_purge_to_next_round.is_on()
+        if lctx
+            .mip_policy
+            .search
+            .cut_loop
+            .defer_purge_to_next_round
+            .is_on()
             && !matches!(state.sync_phase, RootCutSyncPhase::NeedsInitialReseed)
         {
             state.sync_phase = RootCutSyncPhase::PendingPurge { lp_work: 0 };
@@ -1074,30 +362,21 @@ pub(crate) fn run_root_cut_loop(
     // invokes resolve_after_purge cleanly only when non-basic cuts or compaction require it.
     match purge_basic_and_slack_root_cuts_at_exit(
         PurgeResolveEnv {
-            ctx,
-            mip_policy,
-            initial_incumbent,
-            has_frac_lazy,
-            cancel_atomic,
+            ctx: lctx.ctx,
+            mip_policy: lctx.mip_policy,
+            initial_incumbent: lctx.initial_incumbent,
+            has_frac_lazy: lctx.has_frac_lazy,
+            cancel_atomic: lctx.cancel_atomic,
         },
-        lp,
-        root_trail,
-        cut_pool,
+        muts.lp,
+        muts.root_trail,
+        muts.cut_pool,
         &mut state,
-        (det_clock, global_clock, delta, cancel),
+        (muts.det_clock, muts.global_clock, muts.delta, lctx.cancel),
     )? {
-        ExitPurgeOutcome::EarlyReturn(RootCutLoopOutcome::Stopped {
-            reason,
-            best_dual_bound,
-            ..
-        }) => {
-            return Ok(RootCutLoopOutcome::Stopped {
-                reason,
-                best_dual_bound,
-                state: resumable.then_some(state),
-            });
+        ExitPurgeOutcome::EarlyReturn(outcome) => {
+            return Ok(attach_resume_state(outcome, resumable, state));
         }
-        ExitPurgeOutcome::EarlyReturn(outcome) => return Ok(outcome),
         ExitPurgeOutcome::Continue => {}
     }
 
@@ -1105,12 +384,13 @@ pub(crate) fn run_root_cut_loop(
         BranchReadyState {
             root_node: state.root_node,
             primals: state.last_primals,
-            basis: Some(lp.capture_basis(basis::CaptureWeights::from(
-                mip_policy.search.lex_hold.carry_warm_basis,
+            basis: Some(muts.lp.capture_basis(basis::CaptureWeights::from(
+                lctx.mip_policy.search.lex_hold.carry_warm_basis,
             ))),
             reduced_costs: state.best_reduced_costs,
             cuts_applied: state.counters.applied_refs_total,
-            zero_root_flags_on_branch_entry: mip_policy
+            zero_root_flags_on_branch_entry: lctx
+                .mip_policy
                 .search
                 .cut_loop
                 .zero_root_flags_on_branch_entry
@@ -1131,7 +411,12 @@ mod tests {
     use milp_model::lp_bridge::{basis, session};
     use milp_model::policy;
 
-    use super::aging::{lp_sub_ticks_from_clock, resync_applied_order_after_compaction};
+    use super::aging::{
+        deactivate_stale_cuts_and_age_pool, lp_sub_ticks_from_clock, measured_root_lp_sub_ticks,
+        resync_applied_order_after_compaction,
+    };
+    use super::phase::apply_oversize_pool_filtering;
+    use super::purge::{ExitPurgeOutcome, purge_basic_and_slack_root_cuts_at_exit};
 
     fn sample_cut(
         prob_val: milp_core::space::validity::Validity,
@@ -1154,9 +439,9 @@ mod tests {
             let on_clock = lp_sub_ticks_from_clock(&clk);
             assert!(on_clock > 0);
             for root_lp in [1_u64, 1_000, 1_000_000] {
-                assert_eq!(super::measured_root_lp_sub_ticks(root_lp, &clk), root_lp);
+                assert_eq!(measured_root_lp_sub_ticks(root_lp, &clk), root_lp);
             }
-            assert_eq!(super::measured_root_lp_sub_ticks(0, &clk), on_clock);
+            assert_eq!(measured_root_lp_sub_ticks(0, &clk), on_clock);
         }
     }
 
@@ -1209,7 +494,7 @@ mod tests {
             BTreeMap::from([(ref_interior, 0), (ref_tail, 4)]);
 
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let (deactivated, _) = super::deactivate_stale_cuts_and_age_pool(
+        let (deactivated, _) = deactivate_stale_cuts_and_age_pool(
             &mip,
             &mut lp,
             &mut cut_pool,
@@ -1237,7 +522,7 @@ mod tests {
         slack_streaks.insert(ref_interior, 10);
         slack_streaks.insert(ref_tail, 0);
 
-        let (deact_int, _) = super::deactivate_stale_cuts_and_age_pool(
+        let (deact_int, _) = deactivate_stale_cuts_and_age_pool(
             &mip,
             &mut lp,
             &mut cut_pool,
@@ -1255,7 +540,7 @@ mod tests {
         );
 
         for _ in 0..10 {
-            let _ = super::deactivate_stale_cuts_and_age_pool(
+            let _ = deactivate_stale_cuts_and_age_pool(
                 &mip,
                 &mut lp,
                 &mut cut_pool,
@@ -1352,7 +637,7 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
 
         for _ in 0..10 {
-            let (deact, _) = super::deactivate_stale_cuts_and_age_pool(
+            let (deact, _) = deactivate_stale_cuts_and_age_pool(
                 &mip_policy,
                 &mut lp,
                 &mut cut_pool,
@@ -1368,7 +653,7 @@ mod tests {
         }
 
         slack_streaks.insert(r1, 3);
-        let (deact_3, _) = super::deactivate_stale_cuts_and_age_pool(
+        let (deact_3, _) = deactivate_stale_cuts_and_age_pool(
             &mip_policy,
             &mut lp,
             &mut cut_pool,
@@ -1381,7 +666,7 @@ mod tests {
         assert_eq!(deact_3, 0, "lp_age = 4 must retain streak-3 cut in LP");
 
         slack_streaks.insert(r1, 4);
-        let (deact_4, _) = super::deactivate_stale_cuts_and_age_pool(
+        let (deact_4, _) = deactivate_stale_cuts_and_age_pool(
             &mip_policy,
             &mut lp,
             &mut cut_pool,
@@ -1396,7 +681,7 @@ mod tests {
         assert!(cut_pool.entry(r1).is_some());
 
         slack_streaks.insert(r0, 4);
-        let (deact_r0, _) = super::deactivate_stale_cuts_and_age_pool(
+        let (deact_r0, _) = deactivate_stale_cuts_and_age_pool(
             &mip_policy,
             &mut lp,
             &mut cut_pool,
@@ -1524,7 +809,7 @@ mod tests {
             let mut cut_loop = policy::CutLoopPolicy::default();
             cut_loop.oversize_pool_trigger = policy::PositiveCount::const_new(4);
             cut_loop.oversize_efficacy_mult = policy::PositiveCount::const_new(mult);
-            let eff_cfg = super::apply_oversize_pool_filtering(base_cfg, cut_pool.len(), &cut_loop);
+            let eff_cfg = apply_oversize_pool_filtering(base_cfg, cut_pool.len(), &cut_loop);
             let expected_floor = f64::from(mult) * eff_floor;
             let actual_floor = eff_cfg.structural.min_efficacy.approximate();
             assert!(
@@ -1661,7 +946,7 @@ mod tests {
         };
 
         let lp_solves_before = delta.lp_solves;
-        let outcome = super::purge_basic_and_slack_root_cuts_at_exit(
+        let outcome = purge_basic_and_slack_root_cuts_at_exit(
             super::purge::PurgeResolveEnv {
                 ctx: &ctx,
                 mip_policy: &mip,
@@ -1676,7 +961,7 @@ mod tests {
             (&mut det_clock, &mut global_clock, &mut delta, None),
         )
         .expect("exit purge");
-        assert!(matches!(outcome, super::ExitPurgeOutcome::Continue));
+        assert!(matches!(outcome, ExitPurgeOutcome::Continue));
         // Only Basic cut was deactivated without compaction -> 0 extra LP solves!
         assert_eq!(delta.lp_solves, lp_solves_before);
         assert_eq!(

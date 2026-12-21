@@ -266,7 +266,6 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
                     ctx: &tree.ctx_arc,
                     certified: mip_policy.cert.mode,
                     incumbent: Some(&inc_obj),
-                    raw_lp_bound: None,
                     current_lb: root_lb.as_ref(),
                     cancel: cancel_atomic,
                 },

@@ -9,6 +9,7 @@ use milp_model::kernel::{metrics, regime};
 use milp_model::lp_bridge::{session, verify};
 use milp_model::policy;
 
+use super::budgets::is_better_incumbent;
 use super::*;
 use crate::branch::{reduced_costs, state};
 use crate::{self as search, commit, node_tasks, pure_lp};
@@ -220,7 +221,7 @@ pub(super) fn run_root_heur_pass(
             && eval_budget_ok
         {
             record_verified_incumbent(verified_pool, rec.clone());
-            if let Some(crushed) = super::commit::crush_incumbent_for_pool(pass.ctx, &rec) {
+            if let Some(crushed) = commit::crush_incumbent_for_pool(pass.ctx, &rec) {
                 suite_driver.pool.insert(pass.km, crushed);
             }
             if is_better_incumbent(pass.ctx, &rec, best_incumbent.as_ref()) {

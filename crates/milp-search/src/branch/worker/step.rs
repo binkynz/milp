@@ -396,7 +396,6 @@ pub(super) fn run_node_step_inner(
                         ctx: spec.ctx,
                         certified: worker.policies.mip.cert.mode,
                         incumbent: spec.incumbent_bound,
-                        raw_lp_bound: None,
                         current_lb: node_lb.as_ref(),
                         cancel: tables.cancel,
                     },

@@ -10,7 +10,7 @@ use milp_exact::value;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, cert, model as simplex_model, session, solve};
 
-pub use self::aux::{
+pub use self::aux_lp::{
     AUX_COEFF_LIMIT, AuxColId, AuxLpBuilder, AuxLpModel, AuxLpOutcome, AuxLpRowBuilder,
 };
 pub use self::leaf::{LeafSolveOutcome, LeafSolveRequest, solve_leaf_lp};
@@ -18,7 +18,7 @@ use crate::kernel::model;
 use crate::lp_bridge::verify;
 use crate::policy;
 
-mod aux;
+mod aux_lp;
 mod leaf;
 
 /// Errors raised when lowering a MIP model or running a direct LP solve.
