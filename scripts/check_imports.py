@@ -30,7 +30,7 @@ EXEMPT_DERIVE_MACRO_PATHS = frozenset(
 )
 EXEMPT_MODULE_PATHS = frozenset({"proptest::sample"})
 # Monotonic ratchet ceiling for remaining bare non-std type/enum/const/fn imports.
-MAX_BARE_NON_STD_IMPORTS = 10
+MAX_BARE_NON_STD_IMPORTS = 0
 
 MOD_NAME_RE = re.compile(
     r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)"

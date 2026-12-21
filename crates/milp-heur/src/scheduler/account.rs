@@ -89,23 +89,25 @@ impl RuleEligibility {
     /// Classifies `rule` uniformly across all 25 rule families.
     #[must_use]
     pub const fn of(rule: heur::RuleFamily) -> Self {
-        use heur::RuleFamily as RF;
         match rule {
-            RF::Rounding
-            | RF::LockFixing
-            | RF::Shift
-            | RF::DepGraph
-            | RF::RapidClique
-            | RF::IntervalSweep
-            | RF::SetCover => Self::Constructive,
-            RF::FeasibilityJump | RF::FeasibilityPump | RF::Dive(_) | RF::Rens => Self::Discovery,
-            RF::CutoffJump
-            | RF::Rins
-            | RF::Dins
-            | RF::LocalBranching
-            | RF::Proximity
-            | RF::Crossover => Self::Improvement,
-            RF::Polish => Self::PostSearchOnly,
+            heur::RuleFamily::Rounding
+            | heur::RuleFamily::LockFixing
+            | heur::RuleFamily::Shift
+            | heur::RuleFamily::DepGraph
+            | heur::RuleFamily::RapidClique
+            | heur::RuleFamily::IntervalSweep
+            | heur::RuleFamily::SetCover => Self::Constructive,
+            heur::RuleFamily::FeasibilityJump
+            | heur::RuleFamily::FeasibilityPump
+            | heur::RuleFamily::Dive(_)
+            | heur::RuleFamily::Rens => Self::Discovery,
+            heur::RuleFamily::CutoffJump
+            | heur::RuleFamily::Rins
+            | heur::RuleFamily::Dins
+            | heur::RuleFamily::LocalBranching
+            | heur::RuleFamily::Proximity
+            | heur::RuleFamily::Crossover => Self::Improvement,
+            heur::RuleFamily::Polish => Self::PostSearchOnly,
         }
     }
 

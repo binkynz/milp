@@ -485,27 +485,27 @@ fn finalize_ranked_solutions_scales_across_one_to_four_without_repair_limit_clif
 
 #[test]
 fn mixed_sign_binary_row_avoids_i64_saturation_above_i64_max() {
-    use super::cover_model::{CoverColOcc, CoverModel, CoverRow, CoverTerm};
+    use super::cover_model;
     let w = 5_000_000_000_000_000_000_i64;
     // x1 - 5e18*y1 - 5e18*y2 >= -5e18 => sum of complemented weights is 10e18 > i64::MAX,
     // while shifted RHS = -5e18 + 10e18 = 5e18 fits in i64.
-    let cm = CoverModel {
+    let cm = cover_model::CoverModel {
         cover_cols: vec![0, 1, 2],
         col_to_local: vec![Some(0), Some(1), Some(2)],
         costs: vec![10.0, 1.0, 100.0],
-        cover_rows: vec![CoverRow {
+        cover_rows: vec![cover_model::CoverRow {
             terms: vec![
-                CoverTerm {
+                cover_model::CoverTerm {
                     col: 0,
                     sense_one: true,
                     weight: 1,
                 },
-                CoverTerm {
+                cover_model::CoverTerm {
                     col: 1,
                     sense_one: false,
                     weight: w,
                 },
-                CoverTerm {
+                cover_model::CoverTerm {
                     col: 2,
                     sense_one: false,
                     weight: w,
@@ -517,17 +517,17 @@ fn mixed_sign_binary_row_avoids_i64_saturation_above_i64_max() {
         cover_row_duals: vec![0.0],
         pack_row_duals: Vec::new(),
         col_cover_rows: vec![
-            vec![CoverColOcc {
+            vec![cover_model::CoverColOcc {
                 row: 0,
                 sense_one: true,
                 weight: 1,
             }],
-            vec![CoverColOcc {
+            vec![cover_model::CoverColOcc {
                 row: 0,
                 sense_one: false,
                 weight: w,
             }],
-            vec![CoverColOcc {
+            vec![cover_model::CoverColOcc {
                 row: 0,
                 sense_one: false,
                 weight: w,

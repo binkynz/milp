@@ -62,23 +62,36 @@ fn free_col(
 
 #[test]
 fn free_sides_are_separated_from_finite_limit_bounds_and_match_each_other() {
-    use problem::column::{Integrality, Side};
-
     let lim = domain::BOUND_LIMIT;
     let pairs = [
         (
-            (Side::Free, Side::Free),
-            (Side::Finite(-lim), Side::Finite(lim)),
+            (problem::column::Side::Free, problem::column::Side::Free),
+            (
+                problem::column::Side::Finite(-lim),
+                problem::column::Side::Finite(lim),
+            ),
             "both_free_vs_both_finite_limit",
         ),
         (
-            (Side::Free, Side::Finite(0)),
-            (Side::Finite(-lim), Side::Finite(0)),
+            (
+                problem::column::Side::Free,
+                problem::column::Side::Finite(0),
+            ),
+            (
+                problem::column::Side::Finite(-lim),
+                problem::column::Side::Finite(0),
+            ),
             "lower_free_vs_lower_finite_limit",
         ),
         (
-            (Side::Finite(0), Side::Free),
-            (Side::Finite(0), Side::Finite(lim)),
+            (
+                problem::column::Side::Finite(0),
+                problem::column::Side::Free,
+            ),
+            (
+                problem::column::Side::Finite(0),
+                problem::column::Side::Finite(lim),
+            ),
             "upper_free_vs_upper_finite_limit",
         ),
     ];
@@ -86,13 +99,13 @@ fn free_sides_are_separated_from_finite_limit_bounds_and_match_each_other() {
     for ((l0, u0), (l1, u1), label) in pairs {
         let mut b = problem::builder::Builder::new();
         let c0 = b
-            .add_column(free_col(l0, u0, Integrality::Continuous).unwrap())
+            .add_column(free_col(l0, u0, problem::column::Integrality::Continuous).unwrap())
             .unwrap();
         let c1 = b
-            .add_column(free_col(l1, u1, Integrality::Continuous).unwrap())
+            .add_column(free_col(l1, u1, problem::column::Integrality::Continuous).unwrap())
             .unwrap();
         let c2 = b
-            .add_column(free_col(l0, u0, Integrality::Continuous).unwrap())
+            .add_column(free_col(l0, u0, problem::column::Integrality::Continuous).unwrap())
             .unwrap();
         b.add_linear_domain(
             vec![(c0, 1), (c1, 1), (c2, 1)],
@@ -232,9 +245,11 @@ fn negated_unit_ranged_row_forms_packing_orbitope() {
 
 #[test]
 fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
-    use problem::constraint::{ActiveOn, IndicatorMode};
-
-    let modes = [IndicatorMode::If, IndicatorMode::OnlyIf, IndicatorMode::Iff];
+    let modes = [
+        problem::constraint::IndicatorMode::If,
+        problem::constraint::IndicatorMode::OnlyIf,
+        problem::constraint::IndicatorMode::Iff,
+    ];
     for i in 0..modes.len() {
         for j in (i + 1)..modes.len() {
             let mut b = problem::builder::Builder::new();
@@ -243,7 +258,7 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
             let y = b.add_continuous(0, 10).unwrap();
             b.add_indicator_domain(
                 a,
-                ActiveOn::One,
+                problem::constraint::ActiveOn::One,
                 modes.get(i).copied().unwrap(),
                 vec![(y, 1)],
                 domain::Range::AtMost(5),
@@ -252,7 +267,7 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
             .unwrap();
             b.add_indicator_domain(
                 c,
-                ActiveOn::One,
+                problem::constraint::ActiveOn::One,
                 modes.get(j).copied().unwrap(),
                 vec![(y, 1)],
                 domain::Range::AtMost(5),
@@ -292,7 +307,7 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
         }
     }
 
-    // ActiveOn::Zero vs ActiveOn::One, and literal appearing in payload with different coeff.
+    // problem::constraint::ActiveOn::Zero vs problem::constraint::ActiveOn::One, and literal appearing in payload with different coeff.
     {
         let mut b = problem::builder::Builder::new();
         let a = b.add_binary().unwrap();
@@ -300,8 +315,8 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
         let y = b.add_continuous(0, 10).unwrap();
         b.add_indicator_domain(
             a,
-            ActiveOn::Zero,
-            IndicatorMode::Iff,
+            problem::constraint::ActiveOn::Zero,
+            problem::constraint::IndicatorMode::Iff,
             vec![(y, 1)],
             domain::Range::AtMost(5),
             tag(0),
@@ -309,8 +324,8 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
         .unwrap();
         b.add_indicator_domain(
             c,
-            ActiveOn::One,
-            IndicatorMode::Iff,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::Iff,
             vec![(y, 1)],
             domain::Range::AtMost(5),
             tag(1),
@@ -341,8 +356,8 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
             problem::constraint::Constraint::indicator(
                 problem::constraint::IndicatorConstraint::with_mode(
                     a,
-                    ActiveOn::One,
-                    IndicatorMode::If,
+                    problem::constraint::ActiveOn::One,
+                    problem::constraint::IndicatorMode::If,
                     vec![(a, 2), (a, -2), (y, 1)],
                     domain::Range::AtMost(5),
                 ),
@@ -351,8 +366,8 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
             problem::constraint::Constraint::indicator(
                 problem::constraint::IndicatorConstraint::with_mode(
                     c,
-                    ActiveOn::One,
-                    IndicatorMode::If,
+                    problem::constraint::ActiveOn::One,
+                    problem::constraint::IndicatorMode::If,
                     vec![(y, 1)],
                     domain::Range::AtMost(5),
                 ),
@@ -361,8 +376,8 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
             problem::constraint::Constraint::indicator(
                 problem::constraint::IndicatorConstraint::with_mode(
                     d,
-                    ActiveOn::One,
-                    IndicatorMode::If,
+                    problem::constraint::ActiveOn::One,
+                    problem::constraint::IndicatorMode::If,
                     vec![(d, 1), (y, 1)],
                     domain::Range::AtMost(5),
                 ),
@@ -400,8 +415,8 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
         let c = b.add_binary().unwrap();
         b.add_indicator_domain(
             a,
-            ActiveOn::Zero,
-            IndicatorMode::OnlyIf,
+            problem::constraint::ActiveOn::Zero,
+            problem::constraint::IndicatorMode::OnlyIf,
             vec![(c, 1)],
             domain::Range::Equal(0),
             tag(0),
@@ -409,8 +424,8 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
         .unwrap();
         b.add_indicator_domain(
             c,
-            ActiveOn::Zero,
-            IndicatorMode::OnlyIf,
+            problem::constraint::ActiveOn::Zero,
+            problem::constraint::IndicatorMode::OnlyIf,
             vec![(a, 1)],
             domain::Range::Equal(0),
             tag(1),
@@ -432,12 +447,10 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
 
 #[test]
 fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
-    use problem::constraint::CardinalitySense;
-
     let senses = [
-        CardinalitySense::AtMost,
-        CardinalitySense::AtLeast,
-        CardinalitySense::Equal,
+        problem::constraint::CardinalitySense::AtMost,
+        problem::constraint::CardinalitySense::AtLeast,
+        problem::constraint::CardinalitySense::Equal,
     ];
     for i in 0..senses.len() {
         for j in (i + 1)..senses.len() {
@@ -468,10 +481,20 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
         let c = b.add_binary().unwrap();
         let z0 = b.add_binary().unwrap();
         let z1 = b.add_binary().unwrap();
-        b.add_cardinality(vec![a, z0, z1], CardinalitySense::AtMost, 1, tag(0))
-            .unwrap();
-        b.add_cardinality(vec![c, z0, z1], CardinalitySense::AtMost, 2, tag(1))
-            .unwrap();
+        b.add_cardinality(
+            vec![a, z0, z1],
+            problem::constraint::CardinalitySense::AtMost,
+            1,
+            tag(0),
+        )
+        .unwrap();
+        b.add_cardinality(
+            vec![c, z0, z1],
+            problem::constraint::CardinalitySense::AtMost,
+            2,
+            tag(1),
+        )
+        .unwrap();
         let prob = b.build().unwrap();
         let mut clk = test_clock();
         let ctx = graph::DetectionContext::default();
@@ -495,10 +518,20 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
         let c = b.add_binary().unwrap();
         let z0 = b.add_binary().unwrap();
         let z1 = b.add_binary().unwrap();
-        b.add_cardinality(vec![a, z0], CardinalitySense::Equal, 1, tag(0))
-            .unwrap();
-        b.add_cardinality(vec![c, z1], CardinalitySense::Equal, 1, tag(1))
-            .unwrap();
+        b.add_cardinality(
+            vec![a, z0],
+            problem::constraint::CardinalitySense::Equal,
+            1,
+            tag(0),
+        )
+        .unwrap();
+        b.add_cardinality(
+            vec![c, z1],
+            problem::constraint::CardinalitySense::Equal,
+            1,
+            tag(1),
+        )
+        .unwrap();
         let prob = b.build().unwrap();
         let mut clk = test_clock();
         let det = milp_sym::detect_symmetries(
