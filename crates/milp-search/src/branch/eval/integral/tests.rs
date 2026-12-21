@@ -7,7 +7,8 @@ use milp_core::problem::{builder, constraint, objective};
 use milp_core::space::node as space_node;
 use milp_exact::number;
 
-use crate::branch::{eval, integral, state, store};
+use crate::branch::eval::{self, integral};
+use crate::branch::{state, store};
 
 /// Mixed model with `n` independent blocks `x_i + 2 y_i >= 3`, `x_i` binary, `y_i` in
 /// `[0, 10]`, minimizing `2 x_i + y_i`: the LP optimum `x_i = 0, y_i = 3/2` is integral on

@@ -295,7 +295,7 @@ pub(crate) fn evaluate_restart(
         .saturating_sub(coord.restart.node_lp_at_restart);
 
     let prob = &ctx.problems.problem;
-    let sqrt_scale = u64::from(mip_policy.search.epoch.restart_sqrt_scale_per_mille.get());
+    let sqrt_scale = u64::from(mip_policy.search.epoch.restart.sqrt_scale_per_mille.get());
     let cols_sqrt = integer_sqrt(prob.columns().len() as u64).max(1);
     let base_min_work_sub = clock::DetClock::work_units_to_sub_ticks(
         cols_sqrt.saturating_mul(sqrt_scale).saturating_mul(8),
@@ -524,9 +524,9 @@ fn execute_restart(
     let mut clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let mut presolve_pol = mip_policy.presolve;
-    if mip_policy.search.epoch.restart_presolve_escalation.is_on() {
-        let doubled = presolve_pol.rounds.get().saturating_mul(2).max(1);
-        presolve_pol.rounds = policy::PositiveCount::const_new(doubled);
+    if mip_policy.search.epoch.restart.presolve_escalation.is_on() {
+        let doubled = presolve_pol.budget.rounds.get().saturating_mul(2).max(1);
+        presolve_pol.budget.rounds = policy::PositiveCount::const_new(doubled);
         presolve_pol.strengthen = policy::Switch::On;
     }
 
@@ -1631,7 +1631,7 @@ mod tests {
         // while fixing_ratio_pm = 500 >= 300 -> triggers RestartRoot; with higher threshold (800‰)
         // it triggers CleanFrontier.
         let mut mip_high_prog = mip;
-        mip_high_prog.search.epoch.restart_progress_per_mille =
+        mip_high_prog.search.epoch.restart.progress_per_mille =
             policy::PerMille::const_clamped(800);
         assert_eq!(
             super::evaluate_restart(
@@ -1790,7 +1790,7 @@ mod tests {
                     root_primals: None,
                 })
             };
-            let progress = usize::try_from(mip.search.epoch.restart_progress_per_mille.get())
+            let progress = usize::try_from(mip.search.epoch.restart.progress_per_mille.get())
                 .expect("per mille");
             let below = coord_with(n * progress / 1_000 - 1);
             let at = coord_with((n * progress).div_ceil(1_000));
@@ -1802,7 +1802,7 @@ mod tests {
                 super::should_restart_at_tree_entry(&at, &ctx, &mip, 0),
                 "n={n}"
             );
-            let max = mip.search.epoch.restarts_max.get();
+            let max = mip.search.epoch.restart.max_restarts.get();
             assert!(!super::should_restart_at_tree_entry(&at, &ctx, &mip, max));
             let mut vipr = mip;
             vipr.cert.mode = policy::CertifiedMode::Vipr;
@@ -2094,7 +2094,7 @@ mod tests {
             let ctx = state::LevelContext::new(bundle, 0, None);
 
             let cols_sqrt = super::integer_sqrt(cols_n as u64).max(1);
-            let sqrt_scale = u64::from(mip.search.epoch.restart_sqrt_scale_per_mille.get());
+            let sqrt_scale = u64::from(mip.search.epoch.restart.sqrt_scale_per_mille.get());
             let base_wu = cols_sqrt.saturating_mul(sqrt_scale).saturating_mul(8);
 
             let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
@@ -2262,7 +2262,7 @@ mod tests {
         pol.heur.enabled = policy::Switch::Off;
         pol.symmetry.enabled = policy::Switch::Off;
         pol.search.epoch.epoch_work_budget = policy::DetBudget::from_ticks(1);
-        pol.search.epoch.restart_sqrt_scale_per_mille = policy::PerMille::const_clamped(1);
+        pol.search.epoch.restart.sqrt_scale_per_mille = policy::PerMille::const_clamped(1);
 
         let mut drv = search::KernelSearchDriver;
         let mut obs = search::NullObserver;
@@ -2670,7 +2670,7 @@ mod tests {
                 pol.symmetry.trigger = trigger;
                 pol.search.par_root.restart_fixing_ratio_per_mille =
                     policy::PerMille::const_clamped(100);
-                pol.search.epoch.restart_progress_per_mille = policy::PerMille::const_clamped(100);
+                pol.search.epoch.restart.progress_per_mille = policy::PerMille::const_clamped(100);
 
                 let mut drv = search::KernelSearchDriver;
                 let mut obs_full = CollectObserver::default();

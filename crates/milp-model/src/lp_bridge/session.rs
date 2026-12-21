@@ -1,6 +1,11 @@
 //! Incremental LP relaxation session bridging search node domain changes,
 //! scaled cutting-plane appends, basis snapshots, and verification boundaries.
 
+mod cuts;
+mod exact;
+mod state;
+mod warm;
+
 use std::sync::{Arc, atomic::AtomicBool};
 
 use thiserror::Error;
@@ -13,13 +18,11 @@ use milp_simplex::{
     session as simplex_session, solve,
 };
 
+pub use self::cuts::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
+pub use self::exact::{DyadicMultiplier, FarkasRay, FarkasRayEntry, FarkasRowOrigin};
 use crate::kernel::model;
-use crate::lp_bridge::{basis, direct, session_state, verify};
+use crate::lp_bridge::{basis, direct, verify};
 use crate::policy;
-
-pub use super::session_cuts::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
-pub use super::session_exact::{DyadicMultiplier, FarkasRayEntry};
-pub use super::session_exact::{FarkasRay, FarkasRowOrigin};
 
 /// Errors raised by incremental [`LpSession`] operations.
 #[non_exhaustive]
@@ -315,10 +318,10 @@ pub struct LpSession {
     pub(super) lowered: Arc<direct::LoweredModel>,
     pub(super) simplex: simplex_session::Session,
     pub(super) policy: policy::LpBridgePolicy,
-    pub(super) cuts: session_state::DynamicCutTable,
-    pub(super) basis: session_state::BasisCacheState,
-    pub(super) row_origins: session_state::BaseRowOriginMode,
-    pub(super) diag: session_state::LastSolveDiagnostics,
+    cuts: state::DynamicCutTable,
+    basis: state::BasisCacheState,
+    row_origins: state::BaseRowOriginMode,
+    diag: state::LastSolveDiagnostics,
 }
 
 /// Terminal or paused status of the reduced presolved LP solve.
@@ -361,10 +364,10 @@ impl LpSession {
             lowered,
             simplex,
             policy: lp_policy,
-            cuts: session_state::DynamicCutTable::default(),
-            basis: session_state::BasisCacheState::default(),
-            row_origins: session_state::BaseRowOriginMode::default(),
-            diag: session_state::LastSolveDiagnostics::default(),
+            cuts: state::DynamicCutTable::default(),
+            basis: state::BasisCacheState::default(),
+            row_origins: state::BaseRowOriginMode::default(),
+            diag: state::LastSolveDiagnostics::default(),
         }
     }
 
@@ -413,10 +416,7 @@ impl LpSession {
         }
 
         if let PresolveWarmState::Pending(ref pending) = self.basis.presolve_warm_state {
-            return super::session_warm::uncrush_pending_iterate_primals(
-                pending,
-                &self.lowered.col_map,
-            );
+            return self::warm::uncrush_pending_iterate_primals(pending, &self.lowered.col_map);
         }
 
         None

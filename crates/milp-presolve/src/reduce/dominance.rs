@@ -14,7 +14,8 @@ use milp_core::{clock, domain, problem, space};
 use milp_model::policy;
 
 use self::shift::{row_delta_compatible, row_guard, shift_dominates};
-use super::{math, record, reduce, reduce_witness, working};
+use super::super::{math, record, working};
+use super::{self as reduce, witness};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DominanceScope {
@@ -652,8 +653,7 @@ fn headroom_row_proves(
             if a_i > 0
                 && a_j > 0
                 && let Some(u) = row.upper
-                && let Some(span) =
-                    reduce_witness::cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(span) = witness::cached_row_span(ws, r_idx, row_span_cache, clock)
             {
                 let m = a_i.min(a_j);
                 if let Some(rem_min) =
@@ -667,8 +667,7 @@ fn headroom_row_proves(
             if a_i < 0
                 && a_j < 0
                 && let Some(l) = row.lower
-                && let Some(span) =
-                    reduce_witness::cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(span) = witness::cached_row_span(ws, r_idx, row_span_cache, clock)
                 && let Some(neg_i) = a_i.checked_neg()
                 && let Some(neg_j) = a_j.checked_neg()
             {
@@ -686,8 +685,7 @@ fn headroom_row_proves(
             if a_i > 0
                 && a_j > 0
                 && let Some(l) = row.lower
-                && let Some(span) =
-                    reduce_witness::cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(span) = witness::cached_row_span(ws, r_idx, row_span_cache, clock)
             {
                 let m = a_i.min(a_j);
                 if let Some(rem_max) =
@@ -701,8 +699,7 @@ fn headroom_row_proves(
             if a_i < 0
                 && a_j < 0
                 && let Some(u) = row.upper
-                && let Some(span) =
-                    reduce_witness::cached_row_span(ws, r_idx, row_span_cache, clock)
+                && let Some(span) = witness::cached_row_span(ws, r_idx, row_span_cache, clock)
                 && let Some(neg_i) = a_i.checked_neg()
                 && let Some(neg_j) = a_j.checked_neg()
             {

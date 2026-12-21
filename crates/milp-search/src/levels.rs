@@ -2565,7 +2565,9 @@ mod tests {
         let prob = build_disjoint_odd_cycle_blocks(num_blocks, 7, 1);
         let mut base_policy = policy::MipPolicy::default();
         // Enable PolishMode::On to prove quantum slice timeouts never invoke maybe_run_polish.
-        base_policy.search.epoch.polish_mode = policy::PolishMode::On;
+        base_policy.search.epoch.polish = policy::PolishPolicy::On {
+            budget: policy::PolishPolicy::DEFAULT_BUDGET,
+        };
         base_policy.execution.restart_rule = policy::RestartRule::Off;
 
         let mut pol_l = base_policy;

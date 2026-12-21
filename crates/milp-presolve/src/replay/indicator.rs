@@ -47,10 +47,6 @@ pub(super) fn replay_indicator_reduced_step(
         }
     }
 
-    if indicator::fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
-        return Ok(());
-    }
-
     if let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens)
         && (span.always_satisfied(ind.lower, ind.upper) || span.is_infeasible(ind.lower, ind.upper))
     {
@@ -61,6 +57,10 @@ pub(super) fn replay_indicator_reduced_step(
             ind.orig_id,
             working::RecordLog::Suppress,
         );
+        return Ok(());
+    }
+
+    if indicator::fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
         return Ok(());
     }
 
@@ -90,4 +90,56 @@ pub(super) fn replay_indicator_reduced_step(
     }
 
     Err(ReplayError::InvalidRecord { index: idx })
+}
+
+/// Replays a `ShadowMaterialized` record by reconstructing the exact Big-M shadow row
+/// from the live indicator and current workspace bounds.
+pub(super) fn replay_shadow_materialized(
+    ws: &mut working::Working,
+    indicator_id: problem::constraint::Id,
+    big_m: i64,
+) -> bool {
+    let Some(i_idx) = ws
+        .form
+        .indicators
+        .iter()
+        .position(|ind| ind.live && ind.orig_id == Some(indicator_id))
+    else {
+        return false;
+    };
+    let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
+        return false;
+    };
+    if !ind.mode.includes_if()
+        || !ws.is_binary(ind.literal)
+        || indicator_shadow::can_linearize_single_var_if(&ind)
+        || ind.shadow_row.is_some()
+    {
+        return false;
+    }
+    let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
+        return false;
+    };
+    let Some(spec) = indicator_shadow::build_big_m_shadow(&ind, span, i128::from(big_m)) else {
+        return false;
+    };
+    if spec.big_m != big_m {
+        return false;
+    }
+    let row = working::WorkingRow {
+        terms: spec.terms,
+        lower: spec.lower,
+        upper: spec.upper,
+        live: true,
+        guard: working::Guard::Open,
+        origin: ind.origin,
+        orig_id: None,
+        shadow_of_indicator: Some(i_idx),
+    };
+    let r_idx = ws.push_linear_row(row);
+    if let Some(ind_mut) = ws.form.indicators.get_mut(i_idx) {
+        ind_mut.shadow_row = Some(r_idx);
+    }
+
+    true
 }

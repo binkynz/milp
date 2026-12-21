@@ -15,15 +15,15 @@ use milp_model::policy;
 
 use crate::branch::{self, candidate, candidate_lazy, state, store, trail, tree_cuts};
 
-pub(crate) use self::polish::should_polish_dual_bound;
-pub use super::integral::{
+mod integral;
+mod polish;
+pub use self::integral::{
     IntegralNodeDisposition, IntegralNodeRequest, LeafClosureProof, evaluate_integral_node,
     fallback_branch_rejected_integral,
 };
+pub(crate) use self::polish::should_polish_dual_bound;
 pub(crate) use super::tree_cuts::NodeCutRoundRequest;
 pub(crate) use super::tree_cuts::TreeCutController;
-
-mod polish;
 
 /// Checks whether a verified dual lower bound `node_lb` is dominated by `incumbent_bound`.
 #[must_use]

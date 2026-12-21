@@ -201,15 +201,24 @@ pub(super) fn extract_cardinality_cliques(
             }
             problem::constraint::CardinalitySense::AtLeast => continue,
         };
-        let mut members: Vec<_> = card
-            .columns
-            .iter()
-            .filter(|&&s| ws.is_binary(s))
-            .map(|&s| kernel::structure::BinaryLiteral {
-                column: problem::column::Id::new(s),
-                polarity: kernel::structure::BinaryPolarity::One,
-            })
-            .collect();
+        let mut members: Vec<_> = Vec::with_capacity(card.columns.len());
+        let mut skip = false;
+        for &s in &card.columns {
+            if ws.is_binary(s) {
+                members.push(kernel::structure::BinaryLiteral {
+                    column: problem::column::Id::new(s),
+                    polarity: kernel::structure::BinaryPolarity::One,
+                });
+            } else if ws.fixed_value(s) != Some(0) {
+                // Dropping a fixed-1 (or non-binary) member without lowering `rhs`
+                // would turn `x0 + x2 + x3 = 1` into the unsound `x2 + x3 = 1`.
+                skip = true;
+                break;
+            }
+        }
+        if skip {
+            continue;
+        }
         members.sort_unstable();
         members.dedup();
         if members.len() >= 2 {

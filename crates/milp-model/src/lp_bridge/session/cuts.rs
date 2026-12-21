@@ -641,7 +641,7 @@ impl session::LpSession {
                 basis::BasisState::capture(&self.simplex, basis::CaptureWeights::Include)
                     .with_cut_refs(cut_refs);
             let capture_cost =
-                super::session_warm::capture_entries(&prior_basis).saturating_add(cut_ref_count);
+                super::warm::capture_entries(&prior_basis).saturating_add(cut_ref_count);
 
             let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
             fresh

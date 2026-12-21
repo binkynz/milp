@@ -498,7 +498,12 @@ pub(crate) fn commit_barrier_epoch(
             }
         }
         if inserted_any {
-            let max_age = mip_policy.cuts.stagnation_rounds.get().saturating_mul(4);
+            let max_age = mip_policy
+                .cuts
+                .tail_off
+                .stagnation_rounds
+                .get()
+                .saturating_mul(4);
             let _purged = pool_mut.age_and_purge(max_age, |_| true);
             let excess = pool_mut
                 .len()
@@ -690,27 +695,27 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
     let ep = &call.mip_policy.search.epoch;
     let inc = call.current_incumbent.as_ref()?;
     if cert_policy::CertificationPolicy::from_policy(call.mip_policy.cert).emit_vipr_certificate
-        || ep.polish_mode == policy::PolishMode::Off
+        || ep.polish.is_off()
         || search::check_budget(call.mip_policy, call.global_clock, call.cancel)
             != clock::CheckOutcome::Continue
     {
         return call.current_incumbent;
     }
 
-    let trigger_hit = match ep.polish_mode {
-        policy::PolishMode::Off => false,
-        policy::PolishMode::On => true,
-        policy::PolishMode::Auto => {
-            let sol_hit = ep
-                .polish_after_solutions
+    let (trigger_hit, base_budget) = match ep.polish {
+        policy::PolishPolicy::Off => (false, 1),
+        policy::PolishPolicy::On { budget } => (true, budget.sub_ticks().max(1)),
+        policy::PolishPolicy::Auto { triggers, budget } => {
+            let sol_hit = triggers
+                .after_solutions
                 .is_some_and(|n| call.solutions_found >= n.get());
-            let node_hit = ep
-                .polish_after_nodes
+            let node_hit = triggers
+                .after_nodes
                 .is_some_and(|n| call.global_metrics.nodes_processed() >= u64::from(n.get()));
-            let work_hit = ep
-                .polish_after_work
+            let work_hit = triggers
+                .after_work
                 .is_some_and(|b| call.global_clock.level_sub_ticks() >= b.sub_ticks());
-            let gap_hit = ep.polish_rel_gap_per_mille.is_some_and(|thr| {
+            let gap_hit = triggers.rel_gap_per_mille.is_some_and(|thr| {
                 call.best_dual.is_some_and(|lb| {
                     let inc_f = inc.point.objective.to_f64_lossy();
                     let lb_f = lb.to_f64_lossy();
@@ -719,23 +724,14 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
                     gap_pm <= thr.get()
                 })
             });
-            let any_configured = ep.polish_after_solutions.is_some()
-                || ep.polish_after_nodes.is_some()
-                || ep.polish_after_work.is_some()
-                || ep.polish_rel_gap_per_mille.is_some();
-            if any_configured {
-                sol_hit || node_hit || work_hit || gap_hit
-            } else {
-                false
-            }
+            let hit = triggers.any_configured() && (sol_hit || node_hit || work_hit || gap_hit);
+            (hit, budget.sub_ticks().max(1))
         }
-        _ => false,
+        _ => (false, 1),
     };
     if !trigger_hit {
         return call.current_incumbent;
     }
-
-    let base_budget = ep.polish_budget.sub_ticks().max(1);
     // The remaining global work is a stop frame only; polish plans against its own budget.
     let global_rem = search::remaining_work_sub_ticks(call.mip_policy, call.global_clock);
     if global_rem == Some(0) {
@@ -787,7 +783,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
             heur_policy: &call.mip_policy.heur,
             lp_policy: &call.mip_policy.lp_bridge,
             cfg: polish::PolishConfig {
-                mode: ep.polish_mode,
+                mode: ep.polish.mode(),
                 ..polish::PolishConfig::default()
             },
             sub_presolver: Some(&crate::sub_presolve::PresolveAdapter),

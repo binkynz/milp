@@ -7,13 +7,13 @@ use crate::policy;
 fn default_mip_policy_validates_and_uses_amortised_smooth_lp() {
     let mip = policy::MipPolicy::default();
     assert_eq!(mip.validate(), Ok(()));
-    assert!(mip.cuts.tail_off_mode == policy::CutTailOffMode::ScaleAwareRelative);
+    assert!(mip.cuts.tail_off.mode == policy::CutTailOffMode::ScaleAwareRelative);
     assert_eq!(mip.cuts.min_ortho_per_mille.get(), 100);
-    assert_eq!(mip.cuts.budget_cuts_cap.get(), 64);
-    assert_eq!(mip.cuts.stagnation_rounds.get(), 3);
-    assert_eq!(mip.cuts.wide_dynamism_guard.get(), 100_000);
-    assert_eq!(mip.presolve.min_rounds_before_least.get(), 2);
-    assert_eq!(mip.presolve.effort_factor.get(), 16);
+    assert_eq!(mip.cuts.budget.cuts_cap.get(), 64);
+    assert_eq!(mip.cuts.tail_off.stagnation_rounds.get(), 3);
+    assert_eq!(mip.cuts.numeric.wide_dynamism_guard.get(), 100_000);
+    assert_eq!(mip.presolve.budget.min_rounds_before_least.get(), 2);
+    assert_eq!(mip.presolve.budget.effort_factor.get(), 16);
     assert_eq!(mip.heur.dive_and_pump.feasibility_pump_rounds.get(), 2_000);
     assert_eq!(
         mip.heur.submip.submip_work_cap,
@@ -142,6 +142,48 @@ fn branch_heur_and_search_policies_validate_invariants() {
     assert!(matches!(
         mip.validate(),
         Err(policy::PolicyError::InconsistentRange { .. })
+    ));
+}
+
+#[test]
+fn policy_adts_eliminate_orphan_fields_and_validate_active_budgets() {
+    let ind_off = policy::IndicatorPresolve::Off;
+    assert_eq!(ind_off.mode(), policy::IndicatorPresolveMode::Off);
+    assert_eq!(ind_off.big_m_numeric_limit(), None);
+
+    let ind_basic = policy::IndicatorPresolve::Basic;
+    assert_eq!(ind_basic.mode(), policy::IndicatorPresolveMode::Basic);
+    assert_eq!(ind_basic.big_m_numeric_limit(), None);
+
+    let ind_six = policy::IndicatorPresolve::default();
+    assert_eq!(ind_six.mode(), policy::IndicatorPresolveMode::SixPhase);
+    assert_eq!(
+        ind_six.big_m_numeric_limit(),
+        Some(policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT)
+    );
+
+    assert!(policy::PolishPolicy::Off.is_off());
+    assert_eq!(policy::PolishPolicy::Off.budget(), None);
+    assert_eq!(policy::PolishPolicy::Off.validate(), Ok(()));
+
+    let zero_on = policy::PolishPolicy::On {
+        budget: policy::DetBudget::ZERO,
+    };
+    assert!(matches!(
+        zero_on.validate(),
+        Err(policy::PolicyError::ZeroCount { .. })
+    ));
+
+    let zero_auto = policy::PolishPolicy::Auto {
+        triggers: policy::PolishTriggers {
+            after_work: Some(policy::DetBudget::ZERO),
+            ..policy::PolishTriggers::default()
+        },
+        budget: policy::PolishPolicy::DEFAULT_BUDGET,
+    };
+    assert!(matches!(
+        zero_auto.validate(),
+        Err(policy::PolicyError::ZeroCount { .. })
     ));
 }
 

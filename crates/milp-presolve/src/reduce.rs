@@ -13,25 +13,30 @@
 //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
+mod dominance;
+mod dual;
+mod subst;
+mod witness;
+
 use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 use milp_exact::integer;
 use milp_model::policy;
 
-use super::{aggregate, math, record, replay_ops, working};
-
-pub(crate) use super::reduce_dominance::{DominanceScope, fix_dominated_cols_with_policy};
-pub(crate) use super::reduce_dual::dual_fix_with_policy;
-pub(super) use super::reduce_subst::{
-    LiveDegreeMemo, MAX_PIVOT_DENOM, MAX_SCALED_SUBSTITUTE_FILL, MAX_SUBSTITUTE_FILL,
-    SubstitutionRecordKind, apply_formula_substitution_tracking,
-    apply_singleton_bound_substitution, build_formula, fold_continuous_inequalities, is_zero_cost,
-    live_degree,
+pub(crate) use self::dominance::{DominanceScope, fix_dominated_cols_with_policy};
+pub(crate) use self::dual::dual_fix_with_policy;
+pub(crate) use self::subst::{
+    FoldDirection, LiveDegreeMemo, MAX_PIVOT_DENOM, MAX_SCALED_SUBSTITUTE_FILL,
+    MAX_SUBSTITUTE_FILL, SubstitutionRecordKind, apply_formula_substitution_tracking,
+    apply_singleton_bound_substitution, build_formula, fold_continuous_inequalities,
+    fold_direction, is_zero_cost, live_degree, row_blocks_fold,
 };
-pub(super) use super::reduce_witness::{
-    PivotRowIntegrality, has_incident_witnesses, pivot_implied_free_sides_from_rest_span,
+pub(crate) use self::witness::{
+    PivotRowIntegrality, has_incident_witnesses, is_implied_free_with_witness,
+    pivot_implied_free_sides_from_rest_span,
 };
+use super::{aggregate, math, record, replay, working};
 
 /// Runs Savelsbergh unit-span coefficient tightening on open linear constraints
 /// to fixpoint per row under `DetClock` and cancellation.
@@ -173,7 +178,7 @@ pub fn merge_parallel_rows(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
-        if !replay_ops::is_open_linear_row(row) || row.terms.is_empty() {
+        if !replay::ops::is_open_linear_row(row) || row.terms.is_empty() {
             continue;
         }
         clock.record(
@@ -212,7 +217,8 @@ pub fn merge_parallel_rows(
             ) else {
                 continue;
             };
-            if !replay_ops::is_open_linear_row(&k_row) || !replay_ops::is_open_linear_row(&o_row) {
+            if !replay::ops::is_open_linear_row(&k_row) || !replay::ops::is_open_linear_row(&o_row)
+            {
                 continue;
             }
             if other_scale != keep_scale {
@@ -349,7 +355,7 @@ pub(super) fn replay_merge_parallel_rows(
     ) else {
         return Ok(false);
     };
-    if !replay_ops::is_open_linear_row(&k_row) || !replay_ops::is_open_linear_row(&o_row) {
+    if !replay::ops::is_open_linear_row(&k_row) || !replay::ops::is_open_linear_row(&o_row) {
         return Ok(false);
     }
     let (Some((k_sig, k_ent)), Some((o_sig, o_ent))) = (
@@ -403,8 +409,8 @@ pub fn substitute_equalities(
     aggregate::substitute_equalities_with_policy(
         ws,
         acceptance,
-        policy.aggregate_fill_per_mille,
-        policy.aggregate_max_dynamism,
+        policy.aggregate.fill_per_mille,
+        policy.aggregate.max_dynamism,
         cancel,
         clock,
     )
@@ -1612,7 +1618,7 @@ mod tests {
 
         let mut pclk = test_clock();
         let mut pol = policy::PresolvePolicy::default();
-        pol.indicator = policy::IndicatorPresolveMode::Off;
+        pol.indicator = policy::IndicatorPresolve::Off;
         pol.trivial_block_solve = policy::Switch::Off;
         let out =
             presolve::Presolve::run(&prob, pol, space::Acceptance::Every, None, None, &mut pclk)

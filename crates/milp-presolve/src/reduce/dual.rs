@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use milp_core::{clock, domain, problem, space};
 use milp_model::policy;
 
-use super::{math, record, reduce, reduce_dominance, working};
+use super::super::{math, record, working};
 
 pub(crate) fn dual_fix_with_policy(
     ws: &mut working::Working,
@@ -24,11 +24,11 @@ pub(crate) fn dual_fix_with_policy(
     if matches!(acceptance, space::Acceptance::Refusing) {
         return Ok(false);
     }
-    let mut progress = reduce_dominance::fix_dominated_cols_with_policy(
+    let mut progress = super::dominance::fix_dominated_cols_with_policy(
         ws,
         acceptance,
         probing_roi,
-        reduce_dominance::DominanceScope::OpenOnly,
+        super::dominance::DominanceScope::OpenOnly,
         cancel,
         clock,
     )?;
@@ -551,7 +551,7 @@ fn fix_marginal_side(
             && !ctx.is_merged_head.get(col_idx).copied().unwrap_or(false)
             && ws.cols.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
             && !ws.cols.level_cols.get(col_idx).copied().unwrap_or(false)
-            && !reduce::has_live_indicator_or_card(ws, col_idx)
+            && !super::has_live_indicator_or_card(ws, col_idx)
             && !touches_pinned_objective(ws, ctx.pinned_objs, col_slot)
             && open.both_bounded()
             && bounds.lower() < bounds.upper();

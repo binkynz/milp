@@ -14,8 +14,9 @@ use milp_lp::verify as lp_verify;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, cert};
 
+use super::state;
 use crate::kernel::model;
-use crate::lp_bridge::{session, session_state};
+use crate::lp_bridge::session;
 use crate::policy;
 
 /// Origin of a live simplex row: a base linear row, a cardinality row, or an active dynamic cut.
@@ -574,7 +575,7 @@ impl session::LpSession {
         }
         if matches!(
             self.row_origins,
-            session_state::BaseRowOriginMode::UnrestrictedUnbuilt
+            state::BaseRowOriginMode::UnrestrictedUnbuilt
         ) {
             let base_count = usize::try_from(self.lowered.simplex_model.rows()).unwrap_or(0);
             let mut origins = vec![None; base_count];
@@ -594,9 +595,9 @@ impl session::LpSession {
                     *dst = Some(session::BaseRowOrigin::Card(slot));
                 }
             }
-            self.row_origins = session_state::BaseRowOriginMode::Unrestricted(origins);
+            self.row_origins = state::BaseRowOriginMode::Unrestricted(origins);
         }
-        let session_state::BaseRowOriginMode::Unrestricted(ref origins) = self.row_origins else {
+        let state::BaseRowOriginMode::Unrestricted(ref origins) = self.row_origins else {
             return None;
         };
         let mut entries = Vec::with_capacity(mults.len());

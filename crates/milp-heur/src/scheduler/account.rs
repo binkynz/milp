@@ -1,5 +1,5 @@
 //! Accounting types, deterministic merge deltas, and cost-model priors
-//! backing [`super::scheduler::HeurScheduler`].
+//! backing [`super::HeurScheduler`].
 //!
 //! Defines the lightweight per-rule and live-dive statistics accumulators,
 //! sequential-equivalent worker deltas ([`SchedulerDelta`]), sub-MIP phase cost
@@ -120,7 +120,7 @@ impl RuleEligibility {
     }
 }
 
-/// Deterministic `DetClock`-normalized parameters governing [`super::scheduler::HeurScheduler`].
+/// Deterministic `DetClock`-normalized parameters governing [`super::HeurScheduler`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SchedulerConfig {
     /// Minimum LP work share accrued to Standard heuristics at near-closed gaps.
@@ -190,7 +190,7 @@ impl Default for SchedulerConfig {
     }
 }
 
-/// Cohesive credit-pool balances tracked by [`super::scheduler::HeurScheduler`].
+/// Cohesive credit-pool balances tracked by [`super::HeurScheduler`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PoolCredits {
     pub(crate) std_sub_ticks: u64,
@@ -557,7 +557,7 @@ pub fn compute_improvement_ppm(
     compute_improvement_frac_and_ppm(prev_obj, new_obj, dual_bound_f64).1
 }
 
-/// Model-size and history cost query passed to [`super::scheduler::HeurScheduler::select_best_tree_rule`].
+/// Model-size and history cost query passed to [`super::HeurScheduler::select_best_tree_rule`].
 pub trait TreeCostModel {
     /// Minimum useful deterministic budget floor for `rule` in sub-ticks.
     fn min_useful_sub_ticks(&self, rule: heur::RuleFamily) -> u64;
@@ -566,7 +566,7 @@ pub trait TreeCostModel {
     fn lns_need_sub_ticks(&self, rule: heur::RuleFamily) -> u64;
 }
 
-/// Snapshot passed to [`super::scheduler::HeurScheduler::select_best_tree_rule`].
+/// Snapshot passed to [`super::HeurScheduler::select_best_tree_rule`].
 #[derive(Clone, Copy)]
 pub struct TreeSelectionRequest<'a> {
     /// Optional class restriction (`Standard` vs `Lns`, or `None` for any).
@@ -603,13 +603,13 @@ pub struct PlannedTreeRule {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveDiveGrant {
-    /// Selected diving arm ranked by [`super::scheduler::HeurScheduler::select_dive_arm`].
+    /// Selected diving arm ranked by [`super::HeurScheduler::select_dive_arm`].
     pub arm: milp_model::kernel::dive::DiveArm,
     /// Work budget allocated for this live dive in sub-ticks.
     pub budget_sub_ticks: u64,
 }
 
-/// LP-axis and cost context passed to [`super::scheduler::HeurScheduler::score_rule`].
+/// LP-axis and cost context passed to [`super::HeurScheduler::score_rule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleScoreContext {
     /// Current LP-axis work in sub-ticks.

@@ -4,6 +4,7 @@
 //! through any [`std::io::Write`] sink without materializing a second full copy in memory, and
 //! stores formatted derivation lines in 1 MiB UTF-8 chunks to keep peak heap usage bounded.
 
+mod lines;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -15,11 +16,10 @@ use num_rational::BigRational;
 use num_traits::Zero as _;
 use sha2::{Digest as _, Sha256};
 
+pub use self::lines::Lines;
 use milp_core::problem::{self, column};
 use milp_core::proof::vipr as core_vipr;
 use milp_core::space;
-
-pub use super::lines::Lines;
 
 /// Optimization direction stated in a VIPR `OBJ` header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

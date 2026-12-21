@@ -2036,7 +2036,7 @@ mod tests {
         let mut aggr = policy::CutsPolicy::default();
         aggr.strategy = policy::CutStrategy::Aggressive;
         let mut custom_floor = cons;
-        custom_floor.work_cap_floor = policy::DetBudget::from_ticks(256);
+        custom_floor.budget.work_cap_floor = policy::DetBudget::from_ticks(256);
 
         assert!(!plan_with_policy(cons, 12));
         assert!(plan_with_policy(aggr, 12));

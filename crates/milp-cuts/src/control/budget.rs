@@ -113,7 +113,7 @@ impl CutLoopController {
         if !self.state.cuts_active || self.ledger.remaining_total_work == 0 {
             return RoundBudget::new(0, 0, 0);
         }
-        let base_cuts = u64::from(self.cfg.policy.budget_cuts_cap.get());
+        let base_cuts = u64::from(self.cfg.policy.budget.cuts_cap.get());
         let cuts_scaled = match self.shape.mode {
             ContextMode::Root => {
                 // Allow up to ~1.5% (`rows / 64`) of LP rows per root round, floored at
@@ -133,7 +133,7 @@ impl CutLoopController {
             .row_count
             .max(1)
             .saturating_add(self.shape.col_count)
-            .saturating_mul(usize::try_from(self.cfg.policy.budget_nnz_mult.get()).unwrap_or(8));
+            .saturating_mul(usize::try_from(self.cfg.policy.budget.nnz_mult.get()).unwrap_or(8));
 
         let (floor, raw_round_budget) = match self.shape.mode {
             ContextMode::Root => {
@@ -157,8 +157,8 @@ impl CutLoopController {
                             .saturating_mul(u64::from(self.cfg.families.count().max(1))),
                     ),
                 );
-                let floor =
-                    (self.cfg.policy.work_cap_floor.sub_ticks() / 4).max(MIN_FAMILY_FLOOR_WORK);
+                let floor = (self.cfg.policy.budget.work_cap_floor.sub_ticks() / 4)
+                    .max(MIN_FAMILY_FLOOR_WORK);
                 (floor, raw)
             }
         };

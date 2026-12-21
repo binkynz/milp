@@ -10,15 +10,16 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain};
 
-use super::{math, reduce, working};
+use super as reduce;
+use super::super::{math, working};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PivotRowIntegrality {
+pub(crate) enum PivotRowIntegrality {
     AllInteger,
     HasContinuous,
 }
 
-pub(super) fn pivot_implied_free_sides_from_rest_span(
+pub(crate) fn pivot_implied_free_sides_from_rest_span(
     bounds: domain::Bounds,
     open: math::Open,
     a_k: i64,
@@ -93,7 +94,7 @@ pub(super) fn pivot_implied_free_sides_from_rest_span(
     (lo_ok, hi_ok)
 }
 
-pub(super) fn has_incident_witnesses(
+pub(crate) fn has_incident_witnesses(
     ws: &working::Working,
     pivot_row_idx: usize,
     col_slot: u32,
@@ -210,7 +211,7 @@ pub(super) fn has_incident_witnesses(
     false
 }
 
-pub(super) fn is_implied_free_with_witness(
+pub(crate) fn is_implied_free_with_witness(
     ws: &working::Working,
     formula: &working::Formula,
     bounds: domain::Bounds,

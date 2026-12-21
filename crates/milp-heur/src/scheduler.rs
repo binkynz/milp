@@ -20,6 +20,8 @@
 //! - Gregor Hendel (2022). Adaptive Large Neighborhood Search for Mixed
 //!   Integer Programming. Mathematical Programming Computation 14:185-221.
 
+pub(crate) mod account;
+
 use std::cmp::Ordering;
 
 use milp_core::clock;
@@ -27,17 +29,14 @@ use milp_model::ablation;
 use milp_model::kernel::{dive::DiveArm, metrics, regime};
 use milp_model::policy;
 
-use crate::{self as heur, submip};
-
-pub use super::account::{
+pub use self::account::{
     IncumbentOutcome, LiveDiveGrant, LnsCostPrior, PlannedTreeRule, RuleAccount, RuleEligibility,
     RuleLane, RuleOutcomeEvent, RuleScoreContext, SchedulerConfig, SchedulerDelta,
     SnapshotFreshness, SubMipCostSample, TreeCostModel, TreeSelectionRequest, capped_lns_useful,
     compute_improvement_frac_and_ppm, compute_improvement_ppm, tree_lp_axis_sub_ticks,
 };
-use super::account::{
-    PoolCredits, apply_event_to_account, is_rule_policy_enabled, scale_sub_ticks,
-};
+use self::account::{PoolCredits, apply_event_to_account, is_rule_policy_enabled, scale_sub_ticks};
+use crate::{self as heur, submip};
 
 const DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU: u64 = 32_768;
 const DEFAULT_EXPLORATION_COEFF: f64 = 0.20;

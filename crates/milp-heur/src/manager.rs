@@ -8,7 +8,7 @@
 use milp_core::clock;
 use milp_model::policy;
 
-use crate::{self as heur, account};
+use crate::{self as heur, scheduler::account};
 
 const DEFAULT_EMA_ALPHA: f64 = 0.30;
 const DEFAULT_ROI_PRIOR: f64 = 0.20;
@@ -304,7 +304,7 @@ mod tests {
     use milp_core::clock;
     use milp_model::policy;
 
-    use crate::{self as heur, account};
+    use crate::{self as heur, scheduler::account};
 
     fn run_trace(budget_ticks: u64) -> Vec<(super::GateDecision, super::RuleGateState)> {
         let wu = clock::DetClock::work_units_to_sub_ticks;

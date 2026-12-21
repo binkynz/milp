@@ -11,7 +11,7 @@ use milp_core::problem::{builder, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain};
 use milp_model::kernel::{conflict, metrics, model, propagation, structure, trail};
-use milp_model::lp_bridge::{completion, direct, session, verify};
+use milp_model::lp_bridge::{completion, completion_working, direct, session, verify};
 use milp_model::policy;
 
 #[test]
@@ -187,7 +187,7 @@ fn end_to_end_kernel_and_lp_bridge_workflow_honors_contracts() {
     let aux_settlement = aux
         .build_aux_settlement(&aux_out, clk.spent_sub_ticks())
         .unwrap();
-    let decision = completion::settle_primary_or_adopt_aux(
+    let decision = completion_working::settle_primary_or_adopt_aux(
         &mut primary,
         policy::PositiveCount::const_new(1),
         policy::DetBudget::ZERO,
@@ -199,8 +199,8 @@ fn end_to_end_kernel_and_lp_bridge_workflow_honors_contracts() {
     .unwrap();
     assert!(matches!(
         decision,
-        completion::SettleDecision::AdoptedAux(_)
-            | completion::SettleDecision::PrimaryOptimal { .. }
+        completion_working::SettleDecision::AdoptedAux(_)
+            | completion_working::SettleDecision::PrimaryOptimal { .. }
     ));
 
     // Completion with discrete skeleton (x0=1, x1=0) requires 2*1 + y >= 7 => y = 5.

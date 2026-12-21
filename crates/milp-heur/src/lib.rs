@@ -15,7 +15,6 @@
 //!   relaxation induced neighborhoods to improve MIP solutions. Mathematical
 //!   Programming 102(1):71-90.
 
-pub(crate) mod account;
 pub mod adapter;
 pub(crate) mod adapter_budget;
 pub(crate) mod dep_graph;

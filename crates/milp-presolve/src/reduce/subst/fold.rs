@@ -1,6 +1,6 @@
 //! Slack-fold direction and blocking predicates for continuous inequality folding.
 
-use super::super::working;
+use super::super::super::working;
 use super::FoldDirection;
 
 pub(crate) fn fold_direction(

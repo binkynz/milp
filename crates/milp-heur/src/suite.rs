@@ -25,8 +25,6 @@ use crate::{
     adapter, dive, pool, scheduler, sub_presolve, submip, suite_dispatch, suite_pre_lp, verify,
 };
 
-pub use super::adapter::RuleAdapter;
-
 fn scale_sub_ticks(sub_ticks: u64, factor: f64) -> u64 {
     if sub_ticks == 0 || !factor.is_finite() || factor <= 0.0 {
         return 0;

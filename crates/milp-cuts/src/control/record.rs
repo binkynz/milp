@@ -133,12 +133,13 @@ impl CutLoopController {
             let zero_gain_resolve_cap = if self.state.counters.stagnant_rounds >= 2 {
                 self.ledger
                     .root_lp_work
-                    .max(self.cfg.policy.work_cap_floor.sub_ticks() / 2)
+                    .max(self.cfg.policy.budget.work_cap_floor.sub_ticks() / 2)
                     .max(TINY_WORK_FLOOR)
             } else {
                 resolve_stall_cap
             };
-            if self.state.counters.stagnant_rounds >= self.cfg.policy.stagnation_rounds.get()
+            if self.state.counters.stagnant_rounds
+                >= self.cfg.policy.tail_off.stagnation_rounds.get()
                 || (self.shape.mode == ContextMode::Root
                     && self.ledger.stagnant_lp_resolve_work >= zero_gain_resolve_cap)
             {
@@ -307,7 +308,7 @@ impl CutLoopController {
             None => base_rel,
         };
         let strict_positive_gain = rel_gain > 1e-9;
-        let base_req = f64::from(self.cfg.policy.tail_off_rel_ppm.get()) * 1e-6;
+        let base_req = f64::from(self.cfg.policy.tail_off.rel_ppm.get()) * 1e-6;
         let work_ratio = if self.ledger.root_lp_work > 0 {
             ((work_spent as f64) / (self.ledger.root_lp_work as f64)).clamp(0.25, 4.0)
         } else {
@@ -315,7 +316,7 @@ impl CutLoopController {
         };
         let roi_scale =
             f64::from(u32::try_from(self.shape.roi_factor_ppm).unwrap_or(500_000)) / 1_000_000.0;
-        let threshold = match self.cfg.policy.tail_off_mode {
+        let threshold = match self.cfg.policy.tail_off.mode {
             policy::CutTailOffMode::FixedRelative => base_req,
             policy::CutTailOffMode::ScaleAwareRelative => {
                 base_req * (roi_scale * work_ratio.sqrt()).clamp(0.25, 1.5)
@@ -358,10 +359,10 @@ pub(super) fn compute_total_cut_work(
     root_lp_work: u64,
     roi_factor_ppm: u64,
 ) -> u64 {
-    let floor_work = policy.work_cap_floor.sub_ticks();
+    let floor_work = policy.budget.work_cap_floor.sub_ticks();
     match mode {
         ContextMode::Root => {
-            let mult = u64::from(policy.work_cap_multiple.get());
+            let mult = u64::from(policy.budget.work_cap_multiple.get());
             let lp_scaled = root_lp_work.saturating_mul(mult).max(TINY_WORK_FLOOR);
             let raw = if floor_work == 0 {
                 lp_scaled
@@ -379,7 +380,8 @@ pub(super) fn compute_total_cut_work(
             scaled.max(TINY_WORK_FLOOR)
         }
         ContextMode::TreeNode { .. } => {
-            let mult_work = root_lp_work.saturating_mul(u64::from(policy.work_cap_multiple.get()));
+            let mult_work =
+                root_lp_work.saturating_mul(u64::from(policy.budget.work_cap_multiple.get()));
             let scaled_mult = mult_work.saturating_mul(roi_factor_ppm) / 1_000_000;
 
             scaled_mult.max(floor_work).max(MIN_FAMILY_FLOOR_WORK)

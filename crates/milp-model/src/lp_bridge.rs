@@ -12,8 +12,4 @@ pub mod completion;
 pub mod completion_working;
 pub mod direct;
 pub mod session;
-mod session_cuts;
-mod session_exact;
-mod session_state;
-mod session_warm;
 pub mod verify;

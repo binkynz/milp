@@ -1130,7 +1130,7 @@ fn purge_basic_and_slack_root_cuts_at_exit(
         return Ok(ExitPurgeOutcome::Continue);
     }
     let (det_clock, global_clock, delta, cancel) = clock_ctx;
-    let lp_age = env.mip_policy.cuts.stagnation_rounds.get().max(4);
+    let lp_age = env.mip_policy.cuts.tail_off.stagnation_rounds.get().max(4);
     let dyn_statuses: BTreeMap<basis::DynamicRowId, basis::BasisStatus> =
         lp.dynamic_row_statuses().into_iter().collect();
     det_clock.record(
@@ -1626,7 +1626,7 @@ fn deactivate_stale_cuts_and_age_pool_with_age(
     det_clock: &mut clock::DetClock,
 ) -> Result<(usize, bool), search::SearchError> {
     let (applied_dyn_rows, applied_order, slack_streaks) = trackers;
-    let base_lp_age = mip_policy.cuts.stagnation_rounds.get().max(4);
+    let base_lp_age = mip_policy.cuts.tail_off.stagnation_rounds.get().max(4);
     let lp_age = lp_age_override.map_or(base_lp_age, |ov| ov.min(base_lp_age).max(1));
     let pool_age = base_lp_age.saturating_mul(2).max(8);
 

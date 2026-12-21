@@ -8,7 +8,7 @@ use milp_cuts::pool;
 use milp_exact::{number, value};
 use milp_heur::{self as heur, adapter, scheduler, suite};
 use milp_model::kernel::{dive::DiveArm, metrics, regime};
-use milp_model::lp_bridge::{basis, completion, session, verify};
+use milp_model::lp_bridge::{basis, completion_working, session, verify};
 use milp_model::policy;
 
 use crate::branch::{reduced_costs, state};
@@ -1072,7 +1072,7 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                     policy::DetBudget::from_sub_ticks(global_rem.unwrap_or(u64::MAX / 4).max(1))
                 });
             let decision = search::with_optional_stop_frame(det_clock, global_rem, |active_clk| {
-                completion::settle_primary_or_adopt_aux(
+                completion_working::settle_primary_or_adopt_aux(
                     primary_lp,
                     policy::PositiveCount::const_new(64),
                     settle_cap,
@@ -1090,7 +1090,7 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
             global_clock.merge_deltas([extra_delta]);
 
             match decision {
-                completion::SettleDecision::AdoptedAux(adopted) => {
+                completion_working::SettleDecision::AdoptedAux(adopted) => {
                     if aux_rc.is_some() {
                         best_reduced_costs = aux_rc;
                     }
@@ -1163,7 +1163,7 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                         }
                     }
                 }
-                completion::SettleDecision::PrimaryOptimal {
+                completion_working::SettleDecision::PrimaryOptimal {
                     objective_approx,
                     safe_bound,
                     basis,
@@ -1203,10 +1203,10 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                     cut_loop_lp = None;
                     cut_loop_advanced = false;
                 }
-                completion::SettleDecision::PrimaryInfeasible { .. } => {
+                completion_working::SettleDecision::PrimaryInfeasible { .. } => {
                     return Ok(ParRootOutcome::Infeasible);
                 }
-                completion::SettleDecision::PrimaryCutoff { safe_bound } => {
+                completion_working::SettleDecision::PrimaryCutoff { safe_bound } => {
                     let r = ctx.objective.bound_from_safe(safe_bound.value());
                     if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                         best_safe_bound = Some(r);
@@ -1227,7 +1227,7 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
                     cut_loop_lp = None;
                     cut_loop_advanced = false;
                 }
-                completion::SettleDecision::Unsolved(_) => {}
+                completion_working::SettleDecision::Unsolved(_) => {}
             }
         }
 

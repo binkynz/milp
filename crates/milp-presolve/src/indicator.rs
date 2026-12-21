@@ -34,7 +34,7 @@ pub fn run(
     ws: &mut working::Working,
     problem: &problem::Problem,
     mode: policy::IndicatorPresolveMode,
-    big_m_limit: u64,
+    big_m_limit: Option<u64>,
     acceptance: space::Acceptance,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -71,9 +71,11 @@ pub fn run(
         }
 
         // Phase 5: Conditional Big-M LP shadow row materialization & synchronization.
-        progress |= indicator_shadow::synchronize_big_m_shadows(ws, big_m_limit, cancel, clock);
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
+        if let Some(limit) = big_m_limit {
+            progress |= indicator_shadow::synchronize_big_m_shadows(ws, limit, cancel, clock);
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return Ok(progress);
+            }
         }
 
         // Phase 5b: Tighten linear Big-M payload slacks against current indicator boxes.
@@ -328,6 +330,15 @@ fn normalize_indicator_payloads(
             clock::CounterFamily::Scan,
             u64::try_from(ind_snap.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
         );
+
+        if let Some(span) = math::Span::over(&ind_snap.terms, &ws.cols.boxes, &ws.cols.opens)
+            && (span.always_satisfied(ind_snap.lower, ind_snap.upper)
+                || span.is_infeasible(ind_snap.lower, ind_snap.upper))
+        {
+            // Leave tautological/infeasible indicators for `simplify_spans_and_dual_locks`
+            // so replay sees one retirement record instead of a fold followed by a retire.
+            continue;
+        }
 
         if fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
             if let Some(id) = orig_id {
@@ -630,6 +641,22 @@ fn simplify_spans_and_dual_locks(
             continue;
         }
 
+        // Fold any payload terms fixed earlier in this sweep, then check `Iff` compression
+        // before dropping a non-binding side or weakening `Iff -> If`, matching replay order.
+        if fold_indicator_payload_in_place(ws, i_idx) == working::BoundUpdate::Updated {
+            if let Some(id) = ind.orig_id {
+                ws.log
+                    .records
+                    .push(record::Record::IndicatorReduced { constraint: id });
+            }
+            ws.log.counts.indicators_reduced = ws.log.counts.indicators_reduced.saturating_add(1);
+            progress = true;
+        }
+        if try_compress_iff_equivalence(ws, i_idx, working::RecordLog::Emit) {
+            progress = true;
+            continue;
+        }
+
         // Drop non-binding side of a two-sided `If` indicator payload when always satisfied.
         if try_drop_non_binding_indicator_side(ws, i_idx, working::RecordLog::Emit) {
             progress = true;
@@ -695,7 +722,7 @@ mod tests {
             &mut ws,
             &prob,
             policy::IndicatorPresolveMode::SixPhase,
-            10_000,
+            Some(10_000),
             space::Acceptance::Every,
             None,
             &mut clk,

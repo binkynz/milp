@@ -19,7 +19,6 @@ pub mod candidate_lazy;
 pub mod dive_runner;
 pub mod eval;
 pub mod explain;
-mod integral;
 pub mod learn;
 pub mod probe;
 pub mod pseudocost;

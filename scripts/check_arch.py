@@ -64,6 +64,7 @@ WS_RE = re.compile(r"\s+")
 PROPTEST_FORBIDDEN_RE = re.compile(
     r"\b(?:ProptestConfig::with_cases|RngSeed::Fixed)\s*\("
 )
+PUB_USE_SUPER_RE = re.compile(r"\bpub\s+use\s+super::")
 TRYBUILD_COMPILE_FAIL_RE = re.compile(r'\.compile_fail\(\s*"([^"]+)"\s*\)')
 SKILL_TABLE_RE = re.compile(r"\.agents/skills/([A-Za-z0-9_-]+)/SKILL\.md")
 TEST_ATTR_RE = re.compile(r"#\s*\[\s*(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*\]")
@@ -796,7 +797,22 @@ def check_test_hygiene() -> list[str]:
                                 f"or remove the dead trybuild test."
                             )
 
-    # 3. Forbid tracked proptest-regressions files.
+    # 3. Forbid backward-compat `pub use super::` re-export shims in crates/.
+    if crates_root.is_dir():
+        for rs_file in sorted(crates_root.rglob("*.rs")):
+            if "target" in rs_file.relative_to(WORKSPACE_ROOT).parts:
+                continue
+            clean = strip_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+            for line_no, line in enumerate(clean.splitlines(), start=1):
+                if PUB_USE_SUPER_RE.search(line):
+                    rel = rs_file.relative_to(WORKSPACE_ROOT)
+                    errors.append(
+                        f"{rel}:{line_no}: forbidden `pub use super::` re-export shim\n"
+                        f"  fix: move the sibling module under the owning directory and re-export "
+                        f"via `pub use self::...`, or update callers to import the owning module directly."
+                    )
+
+    # 4. Forbid tracked proptest-regressions files.
     proc = subprocess.run(
         ["git", "ls-files", "*proptest-regressions*"],
         cwd=WORKSPACE_ROOT,

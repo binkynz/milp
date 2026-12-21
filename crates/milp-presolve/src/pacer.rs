@@ -30,8 +30,8 @@ impl PacerConfig {
     #[must_use]
     pub fn from_policy(policy: policy::PresolvePolicy) -> Self {
         Self {
-            min_rounds_before_least: policy.min_rounds_before_least.as_usize(),
-            least_removed_per_mille: policy.least_removed_per_mille.get() as usize,
+            min_rounds_before_least: policy.budget.min_rounds_before_least.as_usize(),
+            least_removed_per_mille: policy.budget.least_removed_per_mille.get() as usize,
             max_implication_only_rounds: DEFAULT_MAX_IMPLICATION_ONLY_ROUNDS,
         }
     }

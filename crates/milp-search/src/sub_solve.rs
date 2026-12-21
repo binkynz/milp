@@ -73,8 +73,8 @@ impl SearchSubSolveRunner {
         sub_pol.lp_bridge = *lp_policy;
         sub_pol.cert.mode = policy::CertifiedMode::Off;
         sub_pol.cert.farkas_conflict_proofs = policy::Switch::Off;
-        sub_pol.presolve.rounds = policy::PositiveCount::const_new(2);
-        sub_pol.presolve.effort_factor = policy::PositiveCount::const_new(4);
+        sub_pol.presolve.budget.rounds = policy::PositiveCount::const_new(2);
+        sub_pol.presolve.budget.effort_factor = policy::PositiveCount::const_new(4);
         sub_pol.presolve.structure = policy::Switch::Off;
         sub_pol.presolve.trivial_block_solve = policy::Switch::On;
         if disable_inner_presolve {
@@ -112,8 +112,8 @@ impl SearchSubSolveRunner {
         };
         let mut ps_pol = policy::PresolvePolicy::default();
         ps_pol.enabled = policy::Switch::On;
-        ps_pol.rounds = policy::PositiveCount::const_new(2);
-        ps_pol.effort_factor = policy::PositiveCount::const_new(4);
+        ps_pol.budget.rounds = policy::PositiveCount::const_new(2);
+        ps_pol.budget.effort_factor = policy::PositiveCount::const_new(4);
         ps_pol.strengthen = policy::Switch::On;
         ps_pol.structure = policy::Switch::Off;
         ps_pol.trivial_block_solve = policy::Switch::On;

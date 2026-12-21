@@ -231,7 +231,9 @@ fn knapsack_cuts_and_branch_determinism_inline_vs_parallel() {
     let prob = b.build().unwrap();
 
     let mut pol = policy::MipPolicy::default();
-    pol.search.epoch.polish_mode = policy::PolishMode::On;
+    pol.search.epoch.polish = policy::PolishPolicy::On {
+        budget: policy::PolishPolicy::DEFAULT_BUDGET,
+    };
 
     let (out_inline, _) = solve_prob(&prob, &pol, exec::Execution::Inline, &[], None);
     assert_eq!(out_inline.status, search::SolveStatus::Optimal);
@@ -460,7 +462,7 @@ fn scaling_continuity_across_dimensions_with_indicators_and_no_cliffs() {
         pol.search.par_root.aux_lp_enabled = policy::Switch::On;
         pol.search.par_root.nonbin_cut_guard = policy::Switch::On;
         pol.search.cut_loop.defer_purge_to_next_round = policy::Switch::On;
-        pol.search.epoch.restart_presolve_escalation = policy::Switch::On;
+        pol.search.epoch.restart.presolve_escalation = policy::Switch::On;
 
         let (out, _) = solve_prob(
             &prob,
@@ -849,7 +851,7 @@ fn adaptive_tree_cuts_fire_beyond_depth_four_in_end_to_end_search_ladder() {
         let mut pol_aggr = pol_tree;
         pol_aggr.cuts.strategy = policy::CutStrategy::Aggressive;
         let mut pol_floor = pol_cons;
-        pol_floor.cuts.work_cap_floor = policy::DetBudget::from_ticks(512);
+        pol_floor.cuts.budget.work_cap_floor = policy::DetBudget::from_ticks(512);
 
         let tp_cons = tree_policy::TreeCutPolicy::from_policy(pol_cons.cuts);
         let tp_aggr = tree_policy::TreeCutPolicy::from_policy(pol_aggr.cuts);
@@ -1152,8 +1154,12 @@ fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
     par4_base.execution.workers = policy::WorkerCount::const_clamped(4);
     par4_base.search.par_root.enabled = policy::Switch::On;
     par4_base.search.par_root.initial_lp_before_spawn = policy::Switch::Off;
-    par4_base.search.epoch.polish_mode = policy::PolishMode::Auto;
-    par4_base.search.epoch.polish_after_work = Some(policy::DetBudget::from_ticks(1));
+    let mut triggers = policy::PolishTriggers::default();
+    triggers.after_work = Some(policy::DetBudget::from_ticks(1));
+    par4_base.search.epoch.polish = policy::PolishPolicy::Auto {
+        triggers,
+        budget: policy::PolishPolicy::DEFAULT_BUDGET,
+    };
 
     for work_limit_ticks in [8_u64, 16, 32] {
         let mut pol_l = par4_base;

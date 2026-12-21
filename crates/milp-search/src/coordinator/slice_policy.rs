@@ -72,9 +72,9 @@ pub(super) fn root_init_policy(mip_policy: &policy::MipPolicy) -> policy::MipPol
     p.search.par_root.enabled = policy::Switch::Off;
     p.cuts.enabled = policy::Switch::Off;
     p.heur.submip.enabled = policy::Switch::Off;
-    p.search.epoch.polish_mode = policy::PolishMode::Off;
+    p.search.epoch.polish = policy::PolishPolicy::Off;
     p.heur.dive_and_pump.feasibility_pump_enabled = policy::Switch::Off;
-    p.search.epoch.restarts_max = policy::BoundCount::const_new(0);
+    p.search.epoch.restart.max_restarts = policy::BoundCount::const_new(0);
     let stage_cap = policy::DetBudget::from_ticks(1);
     p.search.budgets.root_stage_cap =
         Some(p.search.budgets.root_stage_cap.map_or(stage_cap, |cur| {

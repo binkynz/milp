@@ -286,9 +286,9 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
 
     let cfg_max_dyn = u128::from(cfg.mir.max_dynamism.max(1));
     let max_dyn = cfg_max_dyn.clamp(1, MAX_SAFE_DYNAMISM);
-    let wide_dyn_guard = u128::from(cfg.policy.wide_dynamism_guard.get());
+    let wide_dyn_guard = u128::from(cfg.policy.numeric.wide_dynamism_guard.get());
     let tighten_dyn_limit = wide_dyn_guard.min(cfg_max_dyn).max(1);
-    let tighten_trigger = cfg.policy.tighten_pass_trigger_coeff.get();
+    let tighten_trigger = cfg.policy.numeric.tighten_pass_trigger_coeff.get();
 
     // Base efficacy and orthogonality thresholds (already LP-pressure adjusted by caller's DensityControl).
     let base_ortho = (f64::from(cfg.policy.min_ortho_per_mille.get()) / 1_000.0).clamp(0.0, 1.0);
@@ -1293,8 +1293,8 @@ mod tests {
         let prob = b.build().expect("prob");
         let col_sides = exact::read_col_bound_sides(&prob);
         let mut cfg = settings::CutSettings::default();
-        cfg.policy.tighten_pass_trigger_coeff = policy::PositiveU64::const_new(1_000);
-        cfg.policy.wide_dynamism_guard = policy::PositiveU64::const_new(16);
+        cfg.policy.numeric.tighten_pass_trigger_coeff = policy::PositiveU64::const_new(1_000);
+        cfg.policy.numeric.wide_dynamism_guard = policy::PositiveU64::const_new(16);
         let proof = cut_proof::CutProof::combined(
             prob.validity(),
             cut_proof::CombinedProof::new(

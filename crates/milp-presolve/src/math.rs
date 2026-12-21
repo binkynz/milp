@@ -8,10 +8,12 @@
 //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
-use milp_core::domain;
+mod row;
 
-pub use super::math_row::{ColumnDomains, ImpliedBound, RowMath, ScaleResult};
+use milp_core::domain;
 use milp_model::policy;
+
+pub use self::row::{ColumnDomains, ImpliedBound, RowMath, ScaleResult};
 
 /// Side boundedness tracking open lower/upper infinity counts on columns and spans.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

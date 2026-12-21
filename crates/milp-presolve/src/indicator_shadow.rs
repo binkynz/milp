@@ -142,7 +142,7 @@ pub(super) fn try_linearize_single_var_if(
     true
 }
 
-fn can_linearize_single_var_if(ind: &working::WorkingIndicator) -> bool {
+pub(super) fn can_linearize_single_var_if(ind: &working::WorkingIndicator) -> bool {
     if !matches!(ind.mode, problem::constraint::IndicatorMode::If) {
         return false;
     }
@@ -153,14 +153,14 @@ fn can_linearize_single_var_if(ind: &working::WorkingIndicator) -> bool {
     matches!(ind.terms.as_slice(), &[(col, coeff)] if col != ind.literal && coeff != 0)
 }
 
-struct BigMShadowSpec {
-    terms: Vec<(u32, i64)>,
-    lower: Option<i128>,
-    upper: Option<i128>,
-    big_m: i64,
+pub(super) struct BigMShadowSpec {
+    pub(super) terms: Vec<(u32, i64)>,
+    pub(super) lower: Option<i128>,
+    pub(super) upper: Option<i128>,
+    pub(super) big_m: i64,
 }
 
-fn build_big_m_shadow(
+pub(super) fn build_big_m_shadow(
     ind: &working::WorkingIndicator,
     span: math::Span,
     max_m: i128,

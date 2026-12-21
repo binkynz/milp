@@ -8,7 +8,7 @@ use milp_core::{clock, domain, exec, problem, proof, space};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
-use milp_model::kernel::{cert_policy, conflict, cut, cut_proof, metrics, trail};
+use milp_model::kernel::{cert_policy, conflict, cut, cut_proof, memory, metrics, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 use milp_presolve::{postsolve, record as presolve_record};
@@ -1642,7 +1642,7 @@ fn run_tree_search_loop(
             }
             continue;
         }
-        let est_mem = (tree.coord.tree.frontier.len() as u64).saturating_mul(2_048);
+        let est_mem = memory::logical_bytes_for_count(tree.coord.tree.frontier.len(), 2_048);
         if est_mem >= mip_policy.search.epoch.tree_memory_limit.get() {
             exit = Some(restart::TreeExit::Stopped(clock::StopReason::MemoryLimit));
             break;

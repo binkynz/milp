@@ -9,7 +9,7 @@ use milp_core::{clock, domain, row_origin};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::{cut, model};
-use milp_model::lp_bridge::{basis, completion, session};
+use milp_model::lp_bridge::{basis, completion, completion_working, session};
 use milp_model::policy;
 
 use crate::branch::{self, candidate, candidate_lazy, eval, spawn, state, store, trail};
@@ -142,7 +142,7 @@ pub(super) fn rounded_f64_to_i64(value: f64) -> Option<i64> {
 ///
 /// When the model has continuous columns the candidate comes from the node LP itself: the node
 /// basis is optimal for the continuous subproblem with the integer columns at their vertex
-/// values, so its exact vertex is reconstructed and verified ([`completion::certify_lp_vertex`])
+/// values, so its exact vertex is reconstructed and verified ([`completion_working::certify_lp_vertex`])
 /// without building or solving another LP. Only when that exact certification fails (the
 /// floating-point vertex was a hair off integral, or did not verify) are the integer columns
 /// fixed on the working LP and the LP re-solved warm from the node basis; an interrupted
@@ -483,7 +483,7 @@ fn node_lp_candidate(
     let prob = &req.ctx.problems.problem;
     let km = &req.ctx.problems.kernel_model;
     if let completion::CompletionStatus::OptimalExact { values } =
-        completion::certify_lp_vertex(lp, km, req.cancel, clock)
+        completion_working::certify_lp_vertex(lp, km, req.cancel, clock)
     {
         return Ok(NodeLpCandidate::Exact(values));
     }

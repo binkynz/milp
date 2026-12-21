@@ -2,7 +2,8 @@
 
 use milp_core::{domain, problem};
 
-use super::super::{reduce, replay, working};
+use super::super as replay;
+use super::super::super::{reduce, working};
 use super::is_open_pivot_column;
 
 fn open_linear_row_profile(

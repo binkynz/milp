@@ -11,6 +11,8 @@
 //!   Programming Results", Integer Programming and Combinatorial Optimization (IPCO 2017),
 //!   LNCS 10328, Springer, pp. 148-160.
 
+mod tokens;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use num_rational::BigRational;
@@ -18,7 +20,7 @@ use num_traits::{Signed as _, Zero as _};
 
 use milp_exact::number;
 
-pub use super::tokens::Tokens;
+pub use self::tokens::Tokens;
 
 /// Outcome of verifying a VIPR certificate text.
 #[derive(Clone, Debug, PartialEq, Eq)]

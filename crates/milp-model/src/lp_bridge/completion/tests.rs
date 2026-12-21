@@ -6,7 +6,7 @@ use milp_core::problem::{self, builder, column, constraint, objective, scalar};
 use milp_exact::number;
 
 use crate::kernel::model;
-use crate::lp_bridge::{basis, completion, session};
+use crate::lp_bridge::{basis, completion, completion_working, session};
 use crate::policy;
 
 #[test]
@@ -90,7 +90,7 @@ fn settle_primary_never_drops_settled_aux_optimal_on_primary_budget_exhaustion()
         .unwrap();
 
     // Force zero work cap (`DetBudget::ZERO`) on primary settle to simulate partial budget stop.
-    let decision = completion::settle_primary_or_adopt_aux(
+    let decision = completion_working::settle_primary_or_adopt_aux(
         &mut primary_sess,
         policy::PositiveCount::const_new(1),
         policy::DetBudget::ZERO,
@@ -102,14 +102,14 @@ fn settle_primary_never_drops_settled_aux_optimal_on_primary_budget_exhaustion()
     .unwrap();
 
     match decision {
-        completion::SettleDecision::AdoptedAux(adopted) => {
+        completion_working::SettleDecision::AdoptedAux(adopted) => {
             assert_eq!(adopted.outcome, aux_settlement.outcome);
             assert!(matches!(
                 adopted.outcome,
                 basis::SettledOutcome::Optimal { .. }
             ));
         }
-        completion::SettleDecision::PrimaryOptimal { .. } => {
+        completion_working::SettleDecision::PrimaryOptimal { .. } => {
             // If warm-started basis immediately solved in 0 work, PrimaryOptimal is also sound.
         }
         other => panic!("expected AdoptedAux (or immediate PrimaryOptimal), got {other:?}"),

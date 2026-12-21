@@ -188,8 +188,11 @@ impl PresolveRule for IndicatorRule {
         let status = map_progress(indicator::run(
             working,
             ctx.problem,
-            ctx.policy.indicator,
-            ctx.policy.big_m_numeric_limit.get(),
+            ctx.policy.indicator.mode(),
+            ctx.policy
+                .indicator
+                .big_m_numeric_limit()
+                .map(milp_model::policy::PositiveU64::get),
             ctx.acceptance,
             ctx.cancel,
             clock,
@@ -259,8 +262,8 @@ impl PresolveRule for SubstEqRule {
         let status = map_progress(aggregate::substitute_equalities_with_policy(
             working,
             ctx.acceptance,
-            ctx.policy.aggregate_fill_per_mille,
-            ctx.policy.aggregate_max_dynamism,
+            ctx.policy.aggregate.fill_per_mille,
+            ctx.policy.aggregate.max_dynamism,
             ctx.cancel,
             clock,
         ));
@@ -397,7 +400,7 @@ impl PresolveRule for ProbingRule {
         clock: &mut clock::DetClock,
     ) -> Result<ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
-        let effort = u64::from(ctx.policy.effort_factor.get());
+        let effort = u64::from(ctx.policy.budget.effort_factor.get());
         let mut fallback_implications = ImplicationTable::new();
         let implications = match ctx.clique_state.as_mut() {
             Some(analysis) => &mut analysis.implications,

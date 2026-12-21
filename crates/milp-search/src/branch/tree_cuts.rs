@@ -368,7 +368,7 @@ fn evaluate_tree_cut_round_value(
         kind,
         incumbent_bound,
         domination_mode,
-        cuts_policy.tail_off_rel_ppm.get(),
+        cuts_policy.tail_off.rel_ppm.get(),
     );
 
     (val, post_lb)
@@ -949,9 +949,9 @@ mod tests {
         node.tree.depth = 1;
         let mut cuts_policy = mip.cuts;
         cuts_policy.family_bits = 1_u32 << cut::SeparatorSlot::Mir.bit();
-        cuts_policy.budget_nnz_mult = policy::PositiveCount::const_new(2);
+        cuts_policy.budget.nnz_mult = policy::PositiveCount::const_new(2);
         let expected_nnz_cap = (prob.constraints().linear_count().max(1) + prob.columns().len())
-            .saturating_mul(cuts_policy.budget_nnz_mult.get() as usize);
+            .saturating_mul(cuts_policy.budget.nnz_mult.get() as usize);
         let mut md = metrics::MetricsDelta::default();
         let res = tree_cuts::run_node_cut_round(
             tree_cuts::NodeCutRoundRequest {

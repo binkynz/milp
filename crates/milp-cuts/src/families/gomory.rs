@@ -295,7 +295,7 @@ pub fn separate_session(
     let max_support_cfg = cfg.max_support.as_usize();
     let rows_cnt = env.model.problem.constraints().linear_count();
     let cols_cnt = env.model.problem.columns().len();
-    let nnz_mult = usize::try_from(env.control.settings.policy.budget_nnz_mult.get()).unwrap_or(8);
+    let nnz_mult = usize::try_from(env.control.settings.policy.budget.nnz_mult.get()).unwrap_or(8);
     let nnz_cap = rows_cnt
         .max(1)
         .saturating_add(cols_cnt)
@@ -370,7 +370,7 @@ pub fn separate_explicit_row(
     let max_support_cfg = cfg.max_support.as_usize();
     let rows_cnt = env.model.problem.constraints().linear_count();
     let cols_cnt = env.model.problem.columns().len();
-    let nnz_mult = usize::try_from(env.control.settings.policy.budget_nnz_mult.get()).unwrap_or(8);
+    let nnz_mult = usize::try_from(env.control.settings.policy.budget.nnz_mult.get()).unwrap_or(8);
     let nnz_cap = rows_cnt
         .max(1)
         .saturating_add(cols_cnt)

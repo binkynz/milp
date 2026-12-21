@@ -421,7 +421,7 @@ pub(super) fn restart_allowed(
     mip_policy.execution.restart_rule != policy::RestartRule::Off
         && !cert_policy::CertificationPolicy::from_policy(mip_policy.cert).emit_vipr_certificate
         && !coord.tree.frontier.is_empty()
-        && restarts_done < mip_policy.search.epoch.restarts_max.get()
+        && restarts_done < mip_policy.search.epoch.restart.max_restarts.get()
 }
 
 /// Classifies the global fixings committed since the last restart.
@@ -442,7 +442,7 @@ pub(super) fn fixing_restart_decision(
     let high_fixings = fixing_ratio_pm >= par_pol.restart_fixing_ratio_per_mille.get()
         || (fixing_ratio_pm >= par_pol.restart_fixing_minor_per_mille.get()
             && valid_fixings >= par_pol.restart_fixing_minor_offset.get() as usize);
-    let progress_pm = mip_policy.search.epoch.restart_progress_per_mille.get();
+    let progress_pm = mip_policy.search.epoch.restart.progress_per_mille.get();
     let dual_progress_met = match (
         initial_dual,
         &coord.primal_dual.best_dual_bound,
@@ -468,7 +468,7 @@ pub(super) fn fixing_restart_decision(
     } else if valid_fixings > 0
         && (high_fixings
             || super::eq_row_ratio_pm(prob)
-                >= mip_policy.search.epoch.restart_eq_ratio_per_mille.get())
+                >= mip_policy.search.epoch.restart.eq_ratio_per_mille.get())
     {
         super::RestartDecision::CleanFrontier
     } else {

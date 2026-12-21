@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use milp_simplex::{model as simplex_model, solve};
 
-use crate::lp_bridge::{session, session_exact, verify};
+use super::exact;
+use crate::lp_bridge::{session, verify};
 
 /// Active dynamic cutting-plane storage paired with its simplex-row lookup index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,7 +58,7 @@ impl BaseRowOriginMode {
 /// Per-solve exact artifacts, confirmation status, pivot/scale telemetry, and owed capture work.
 pub(super) struct LastSolveDiagnostics {
     pub(super) reduced_costs: Option<verify::RawReducedCostBundle>,
-    pub(super) farkas_ray: Option<session_exact::FarkasRay>,
+    pub(super) farkas_ray: Option<exact::FarkasRay>,
     pub(super) vertex_confirmation: solve::solution::VertexConfirmation,
     /// Dual simplex pivots executed during the latest [`session::LpSession::solve`] call.
     pub(super) solve_pivots: u64,

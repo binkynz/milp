@@ -100,7 +100,9 @@ fn generalized_cardinality_covering_refutation_ladder_all_budgets_and_scales() {
 
         let mut clk = test_clock();
         let mut pol = policy::PresolvePolicy::default();
-        pol.big_m_numeric_limit = policy::PositiveU64::const_new(5);
+        pol.indicator = policy::IndicatorPresolve::SixPhase {
+            big_m_numeric_limit: policy::PositiveU64::const_new(5),
+        };
         let out =
             presolve::Presolve::run(&prob, pol, space::Acceptance::Every, None, None, &mut clk)
                 .unwrap();
@@ -195,7 +197,9 @@ fn indicator_probing_arbitrary_row_lengths_with_many_distractors() {
 
         let mut clk = test_clock();
         let mut pol = policy::PresolvePolicy::default();
-        pol.big_m_numeric_limit = policy::PositiveU64::const_new(5);
+        pol.indicator = policy::IndicatorPresolve::SixPhase {
+            big_m_numeric_limit: policy::PositiveU64::const_new(5),
+        };
         let out =
             presolve::Presolve::run(&prob, pol, space::Acceptance::Every, None, None, &mut clk)
                 .unwrap();
@@ -1869,7 +1873,7 @@ fn mixed_structure_indicators_shifted_cols_dominance() {
         &mut ws_ind,
         &prob_no_ind,
         policy::IndicatorPresolveMode::SixPhase,
-        16,
+        Some(16),
         space::Acceptance::Every,
         None,
         &mut clk_ind,
@@ -3353,8 +3357,8 @@ fn substitute_equalities_rejects_objective_indivisible_scaled_pivots() {
     let changed = presolve::aggregate::substitute_equalities_with_policy(
         &mut ws,
         space::Acceptance::Every,
-        pol.aggregate_fill_per_mille,
-        pol.aggregate_max_dynamism,
+        pol.aggregate.fill_per_mille,
+        pol.aggregate.max_dynamism,
         None,
         &mut clk,
     )
@@ -3428,7 +3432,7 @@ fn pure_linear_vub_complementary_pairing_scaling_ladder() {
                 &mut ws,
                 &prob,
                 policy::IndicatorPresolveMode::SixPhase,
-                10_000,
+                Some(10_000),
                 space::Acceptance::Every,
                 None,
                 &mut clk,
@@ -5224,7 +5228,7 @@ fn iff_dual_lock_requires_unfixed_binary_and_rejects_fixed_trigger_and_level_col
             &mut ws,
             &prob,
             policy::IndicatorPresolveMode::SixPhase,
-            10_000,
+            Some(10_000),
             space::Acceptance::Every,
             None,
             &mut clk,

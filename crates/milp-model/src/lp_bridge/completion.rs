@@ -17,10 +17,6 @@ use crate::kernel::model;
 use crate::lp_bridge::verify;
 use crate::policy;
 
-pub use super::completion_working::{
-    SettleDecision, certify_lp_vertex, settle_primary_or_adopt_aux,
-};
-
 /// Request fixing a subset of discrete variables to compute exact continuous completion.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]

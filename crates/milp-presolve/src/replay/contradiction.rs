@@ -21,13 +21,13 @@ pub(super) fn confirm_contradiction(
             {
                 return true;
             }
-            let big_m_limit = policy::PresolvePolicy::default().big_m_numeric_limit.get();
+            let big_m_limit = policy::IndicatorPresolve::DEFAULT_BIG_M_NUMERIC_LIMIT.get();
             for _ in 0..2 {
                 let ind_prog = indicator::run(
                     ws,
                     orig_problem,
                     policy::IndicatorPresolveMode::SixPhase,
-                    big_m_limit,
+                    Some(big_m_limit),
                     space::Acceptance::Every,
                     None,
                     clock,
@@ -67,21 +67,36 @@ pub(super) fn confirm_contradiction(
             {
                 return true;
             }
-            for _ in 0..2 {
-                if indicator::run(
+            let max_iters = ws
+                .cols
+                .boxes
+                .len()
+                .saturating_add(ws.form.indicators.len())
+                .saturating_add(4);
+            for _ in 0..max_iters {
+                if clock.is_frame_expired() {
+                    break;
+                }
+                let Ok(ind_changed) = indicator::run(
                     ws,
                     orig_problem,
                     policy::IndicatorPresolveMode::Basic,
-                    1,
+                    None,
                     space::Acceptance::Every,
                     None,
                     clock,
-                )
-                .is_err()
-                    || clean::run(ws, space::Acceptance::Every, None, clock).is_err()
-                    || reduce::merge_parallel_rows(ws, None, clock).is_err()
-                {
+                ) else {
                     return true;
+                };
+                let Ok(clean_changed) = clean::run(ws, space::Acceptance::Every, None, clock)
+                else {
+                    return true;
+                };
+                let Ok(merge_changed) = reduce::merge_parallel_rows(ws, None, clock) else {
+                    return true;
+                };
+                if !(ind_changed || clean_changed || merge_changed) {
+                    break;
                 }
             }
             let decomp = component::decompose(ws, clock);

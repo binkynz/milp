@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn round_zero_front_loads_budget_and_survives_degenerate_lp_resolve_cost() {
         let mut pol = policy::CutsPolicy::default();
-        pol.stagnation_rounds = policy::PositiveCount::const_new(2);
+        pol.tail_off.stagnation_rounds = policy::PositiveCount::const_new(2);
         let root_lp = clock::DetClock::work_units_to_sub_ticks(100_000);
         let mut ctrl = scheduler::CutLoopController::new(
             pol,
@@ -1045,7 +1045,7 @@ mod tests {
     #[test]
     fn root_cut_work_floor_and_strict_progress_tail_off_resist_premature_stop() {
         let mut pol = policy::CutsPolicy::default();
-        pol.stagnation_rounds = policy::PositiveCount::const_new(2);
+        pol.tail_off.stagnation_rounds = policy::PositiveCount::const_new(2);
         // Small opening LPs (500 WU) scale their round separation floor proportionally to
         // `lp_anchor` (bounded between 64 WU and 10_240 WU) without inflating tiny blocks 20x.
         let tiny_ctrl = scheduler::CutLoopController::new(
@@ -1375,7 +1375,7 @@ mod tests {
         // Improving round clearing configured `tail_off_rel_ppm` (1e-3) resets stall LP counter
         // instead of prematurely hitting `resolve_stall_cap`; a sub-threshold gain triggers it.
         let mut stall_pol = pol;
-        stall_pol.tail_off_rel_ppm = policy::RatioPpm::const_clamped(1_000);
+        stall_pol.tail_off.rel_ppm = policy::RatioPpm::const_clamped(1_000);
         let mut stall_ctrl = scheduler::CutLoopController::new(
             stall_pol,
             scheduler::ContextMode::Root,
@@ -1419,8 +1419,8 @@ mod tests {
         // a 2e-4 relative gain tails off at 1_000 ppm, yet clears the floor at 100 ppm.
         let rel_2e4 = number::Rational::new(10_002, 10).expect("rel_2e4");
         let mut strict_floor_pol = pol;
-        strict_floor_pol.tail_off_rel_ppm = policy::RatioPpm::const_clamped(1_000);
-        strict_floor_pol.tail_off_mode = policy::CutTailOffMode::FixedRelative;
+        strict_floor_pol.tail_off.rel_ppm = policy::RatioPpm::const_clamped(1_000);
+        strict_floor_pol.tail_off.mode = policy::CutTailOffMode::FixedRelative;
         let mut strict_high_ctrl = scheduler::CutLoopController::new(
             strict_floor_pol,
             scheduler::ContextMode::Root,
@@ -1449,7 +1449,7 @@ mod tests {
             "Root mode must honor 1_000 ppm tail-off floor instead of clamping to 1e-4"
         );
         let mut low_floor_pol = strict_floor_pol;
-        low_floor_pol.tail_off_rel_ppm = policy::RatioPpm::const_clamped(100);
+        low_floor_pol.tail_off.rel_ppm = policy::RatioPpm::const_clamped(100);
         let mut strict_low_ctrl = scheduler::CutLoopController::new(
             low_floor_pol,
             scheduler::ContextMode::Root,
@@ -1746,7 +1746,7 @@ mod tests {
     #[test]
     fn root_gomory_stays_enabled_beyond_three_passes_and_cut_domination_scales_at_five_eighths() {
         let mut pol = policy::CutsPolicy::default();
-        pol.work_cap_multiple = policy::PositiveCount::const_new(10);
+        pol.budget.work_cap_multiple = policy::PositiveCount::const_new(10);
         let root_lp = clock::DetClock::work_units_to_sub_ticks(100_000);
         let mut ctrl = scheduler::CutLoopController::new(
             pol,
@@ -2049,7 +2049,7 @@ mod tests {
     #[test]
     fn root_zero_gain_resolve_cap_stops_expensive_third_stagnant_round_across_lp_ladder() {
         let pol = policy::CutsPolicy::default();
-        assert_eq!(pol.stagnation_rounds.get(), 3);
+        assert_eq!(pol.tail_off.stagnation_rounds.get(), 3);
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let same = number::Rational::from(100_i64);
 

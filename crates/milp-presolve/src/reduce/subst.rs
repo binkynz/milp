@@ -12,23 +12,24 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 
-pub(super) use self::fold::{fold_direction, row_blocks_fold};
-use super::{math, record, reduce, reduce_witness, working};
+pub(crate) use self::fold::{fold_direction, row_blocks_fold};
+use super::super::{math, record, working};
+use super::{self as reduce, witness};
 
-pub(super) const MAX_SUBSTITUTE_FILL: i128 = 12;
-pub(super) const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
-pub(super) const MAX_PIVOT_DENOM: i64 = 64;
+pub(crate) const MAX_SUBSTITUTE_FILL: i128 = 12;
+pub(crate) const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
+pub(crate) const MAX_PIVOT_DENOM: i64 = 64;
 const MAX_FOLD_DEGREE: usize = 2;
 
 #[derive(Clone, Copy)]
-pub(super) enum SubstitutionRecordKind {
+pub(crate) enum SubstitutionRecordKind {
     Equality,
     SlackFold,
     BoundSingleton,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FoldDirection {
+pub(crate) enum FoldDirection {
     Increase,
     Decrease,
 }
@@ -65,22 +66,22 @@ fn substitution_preserves_sparsity(row_len: usize, deg: usize, max_net_fill: i12
 ///
 /// Pivot selection reads the workspace immutably, so cached column degrees remain valid until
 /// a substitution rewrites rows (`invalidate`).
-pub(super) struct LiveDegreeMemo {
+pub(crate) struct LiveDegreeMemo {
     degrees: BTreeMap<usize, usize>,
 }
 
 impl LiveDegreeMemo {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             degrees: BTreeMap::new(),
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.degrees.clear();
     }
 
-    pub(super) fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
+    pub(crate) fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
         if let Some(&deg) = self.degrees.get(&idx) {
             return deg;
         }
@@ -90,7 +91,7 @@ impl LiveDegreeMemo {
     }
 }
 
-pub(super) fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {
+pub(crate) fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {
     ws.inc.row_inc.get(idx).map_or(0, |v| {
         v.iter()
             .filter(|&&r| {
@@ -103,14 +104,14 @@ pub(super) fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize
     })
 }
 
-pub(super) fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
+pub(crate) fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
     ws.form
         .objectives
         .iter()
         .all(|obj| obj.terms.get(&slot).copied().unwrap_or(0) == 0)
 }
 
-pub(super) fn build_formula(
+pub(crate) fn build_formula(
     ws: &working::Working,
     pivot: u32,
     a_k: i64,
@@ -187,7 +188,7 @@ pub(super) fn build_formula(
     })
 }
 
-pub(super) fn apply_singleton_bound_substitution(
+pub(crate) fn apply_singleton_bound_substitution(
     ws: &mut working::Working,
     pivot_row_idx: usize,
     pivot_row_id: Option<problem::constraint::Id>,
@@ -309,7 +310,7 @@ pub(super) fn apply_formula_substitution(
     )
 }
 
-pub(super) fn apply_formula_substitution_tracking(
+pub(crate) fn apply_formula_substitution_tracking(
     ws: &mut working::Working,
     pivot_row_idx: usize,
     pivot_row_id: Option<problem::constraint::Id>,
@@ -560,7 +561,7 @@ pub(super) fn apply_formula_substitution_tracking(
     Ok(true)
 }
 
-pub(super) fn fold_continuous_inequalities(
+pub(crate) fn fold_continuous_inequalities(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
     cancel: Option<&clock::CancelToken>,
@@ -719,13 +720,7 @@ fn try_fold_continuous_slack(
             return Ok(false);
         }
     }
-    if !reduce_witness::is_implied_free_with_witness(
-        ws,
-        &formula,
-        cand.bounds,
-        cand.open,
-        other_row,
-    ) {
+    if !witness::is_implied_free_with_witness(ws, &formula, cand.bounds, cand.open, other_row) {
         return Ok(false);
     }
 

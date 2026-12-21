@@ -9,6 +9,9 @@
 #![deny(dead_code)]
 
 mod branch_heur;
+mod cuts;
+mod epoch;
+mod presolve;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -19,6 +22,11 @@ mod validate;
 pub use branch_heur::{
     BranchPolicy, BranchProbePolicy, BranchScoringPolicy, DiveAndPumpPolicy, HeurPolicy,
     NodeSelectionPolicy, SbBackoffPolicy, SubMipPolicy,
+};
+pub use cuts::{CutBudgetPolicy, CutNumericPolicy, CutTailOffPolicy, CutsPolicy};
+pub use epoch::{EpochCoordinatorPolicy, PolishPolicy, PolishTriggers, RestartPolicy};
+pub use presolve::{
+    IndicatorPresolve, PresolveAggregatePolicy, PresolveBudgetPolicy, PresolvePolicy,
 };
 pub use search::{
     BeforeLpGatePolicy, CutLoopPolicy, LexHoldPolicy, ParRootPolicy, PreLpStageLimit,
@@ -37,67 +45,9 @@ pub use units::{
 use milp_core::clock;
 use milp_simplex::policy as simplex_policy;
 
-/// Primal presolve and constraint-normalization policy.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-pub struct PresolvePolicy {
-    /// Master switch for presolve execution prior to LP solving.
-    pub enabled: Switch,
-    /// Maximum reduction passes per presolve cycle.
-    pub rounds: PositiveCount,
-    /// Minimum completed presolve rounds before `least_removed_per_mille` stops further rounds.
-    pub min_rounds_before_least: PositiveCount,
-    /// Multiplicative effort budget relative to problem nonzeros.
-    pub effort_factor: PositiveCount,
-    /// Smooth per-round effort decay threshold controlling extra passes without
-    /// hard matrix-dimension discontinuities.
-    pub effort_decay_per_mille: PerMille,
-    /// Minimum nonzero reduction per mille treated as substantial progress.
-    pub least_removed_per_mille: PerMille,
-    /// Coefficient tightening and probing domain strengthening toggle.
-    pub strengthen: Switch,
-    /// Clique, GUB, and implication graph extraction toggle.
-    pub structure: Switch,
-    /// Indicator normalization and multi-phase tightening strategy.
-    pub indicator: IndicatorPresolveMode,
-    /// Numeric Big-M conditioning cap permitting optional linear shadow rows.
-    pub big_m_numeric_limit: PositiveU64,
-    /// Cumulative net nonzero fill budget in per-mille of initial live nonzeros for
-    /// Markowitz multi-term equality aggregation (`200` = `+20%` net fill).
-    pub aggregate_fill_per_mille: PerMille,
-    /// Maximum pivot-to-partner coefficient dynamism ratio permitted during equality aggregation.
-    pub aggregate_max_dynamism: PositiveU64,
-    /// Adaptive return-on-investment work-budget scaling during binary probing and cover passes.
-    pub probing_roi: Switch,
-    /// Solve disconnected trivial component blocks directly in exact arithmetic during presolve.
-    pub trivial_block_solve: Switch,
-    /// Retain partial reductions cleanly without destructive rollbacks.
-    pub partial_crush_no_rollback: Switch,
-}
-
-impl Default for PresolvePolicy {
-    fn default() -> Self {
-        Self {
-            enabled: Switch::On,
-            rounds: PositiveCount::const_new(32),
-            min_rounds_before_least: PositiveCount::const_new(2),
-            effort_factor: PositiveCount::const_new(16),
-            effort_decay_per_mille: PerMille::const_clamped(500),
-            least_removed_per_mille: PerMille::const_clamped(100),
-            strengthen: Switch::On,
-            structure: Switch::On,
-            indicator: IndicatorPresolveMode::SixPhase,
-            big_m_numeric_limit: PositiveU64::const_new(1_000_000),
-            aggregate_fill_per_mille: PerMille::const_clamped(200),
-            aggregate_max_dynamism: PositiveU64::const_new(1_000_000),
-            probing_roi: Switch::On,
-            trivial_block_solve: Switch::On,
-            partial_crush_no_rollback: Switch::On,
-        }
-    }
-}
+const DEFAULT_POOL_CAPACITY: u32 = 4_096;
+const DEFAULT_OVERSIZE_POOL_TRIGGER: u32 = 3_072;
+const _: () = assert!(DEFAULT_OVERSIZE_POOL_TRIGGER < DEFAULT_POOL_CAPACITY);
 
 /// Symmetry detection and symmetry-breaking propagation policy.
 #[non_exhaustive]
@@ -145,75 +95,6 @@ impl Default for SymmetryPolicy {
             backoff_trigger_rounds: BoundCount::const_new(8),
             backoff_base_calls: BoundCount::const_new(2),
             backoff_max_shift: ShiftCap::const_clamped(4),
-        }
-    }
-}
-
-/// Cutting-plane generation, orthogonality filtering, and smooth tail-off policy.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct CutsPolicy {
-    /// Master switch enabling cutting-plane separation.
-    pub enabled: Switch,
-    /// Overall separation intensity mode.
-    pub strategy: CutStrategy,
-    /// Bitmask enabling active separator families across the canonical pipeline.
-    pub family_bits: u32,
-    /// Enable exact dual/reduced-cost fixing during root separation passes.
-    pub root_fixing: Switch,
-    /// Maximum root cutting-plane rounds.
-    pub root_rounds: BoundCount,
-    /// Maximum tree-node cutting-plane rounds at eligible nodes.
-    pub node_rounds: BoundCount,
-    /// Minimum cosine orthogonality threshold in per mille.
-    pub min_ortho_per_mille: PerMille,
-    /// Scale-aware stopping strategy preventing root stalls without row cliffs.
-    pub tail_off_mode: CutTailOffMode,
-    /// Minimum relative dual gap closure per pass (in PPM) before tail-off.
-    pub tail_off_rel_ppm: RatioPpm,
-    /// Consecutive stagnant rounds escalating strategy or concluding cleanly.
-    pub stagnation_rounds: PositiveCount,
-    /// Maximum cuts admitted per separation pass.
-    pub budget_cuts_cap: PositiveCount,
-    /// Nonzero budget multiplier bounding cumulative cut density.
-    pub budget_nnz_mult: PositiveCount,
-    /// Root LP work multiplier bounding cutting-plane deterministic budget.
-    pub work_cap_multiple: PositiveCount,
-    /// Minimum deterministic work floor granted to root cutting planes.
-    pub work_cap_floor: DetBudget,
-    /// Numeric coefficient trigger for two-pass rational coefficient tightening.
-    pub tighten_pass_trigger_coeff: PositiveU64,
-    /// Numeric matrix dynamism threshold protecting parallel root solves.
-    pub wide_dynamism_guard: PositiveU64,
-    /// Maximum active and pooled inequalities retained simultaneously.
-    pub pool_capacity: PositiveCount,
-}
-
-const DEFAULT_POOL_CAPACITY: u32 = 4_096;
-const DEFAULT_OVERSIZE_POOL_TRIGGER: u32 = 3_072;
-const _: () = assert!(DEFAULT_OVERSIZE_POOL_TRIGGER < DEFAULT_POOL_CAPACITY);
-
-impl Default for CutsPolicy {
-    fn default() -> Self {
-        Self {
-            enabled: Switch::On,
-            strategy: CutStrategy::Balanced,
-            family_bits: 0x0ff,
-            root_fixing: Switch::On,
-            root_rounds: BoundCount::const_new(24),
-            node_rounds: BoundCount::const_new(1),
-            min_ortho_per_mille: PerMille::const_clamped(100),
-            tail_off_mode: CutTailOffMode::ScaleAwareRelative,
-            tail_off_rel_ppm: RatioPpm::const_clamped(1_000),
-            stagnation_rounds: PositiveCount::const_new(3),
-            budget_cuts_cap: PositiveCount::const_new(64),
-            budget_nnz_mult: PositiveCount::const_new(8),
-            work_cap_multiple: PositiveCount::const_new(2),
-            work_cap_floor: DetBudget::from_ticks(64),
-            tighten_pass_trigger_coeff: PositiveU64::const_new(10_000),
-            wide_dynamism_guard: PositiveU64::const_new(100_000),
-            pool_capacity: PositiveCount::const_new(DEFAULT_POOL_CAPACITY),
         }
     }
 }
@@ -405,96 +286,6 @@ impl Default for ExecutionPolicy {
             work_limit: None,
             restart_rule: RestartRule::WorkAndFixings,
             sub_ticks_per_op: clock::FamilyWeights::default().sub_ticks_per_op(),
-        }
-    }
-}
-
-/// Parallel epoch coordinator, restart, delta-sync, and polishing policy.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-pub struct EpochCoordinatorPolicy {
-    /// Decompose independent connected constraint components prior to tree search.
-    pub component_decomposition: Switch,
-    /// Tighten implied binary bounds cleanly during coordinator updates.
-    pub binary_bound_clamp: Switch,
-    /// Soft byte limit on stored tree nodes and active pool buffers.
-    pub tree_memory_limit: TreeMemoryBytes,
-    /// Target deterministic work budget per tree synchronization epoch.
-    pub epoch_work_budget: DetBudget,
-    /// Maximum mid-tree restarts per objective level.
-    pub restarts_max: BoundCount,
-    /// Minimum dual-bound/fixing progress fraction needed before scheduling restarts.
-    pub restart_progress_per_mille: PerMille,
-    /// Smooth square-root scaling factor for restart trigger spacing.
-    pub restart_sqrt_scale_per_mille: PerMille,
-    /// Equality row ratio threshold modifying restart sensitivity.
-    pub restart_eq_ratio_per_mille: PerMille,
-    /// Escalate presolve reductions across tree restarts.
-    pub restart_presolve_escalation: Switch,
-    /// Publish valid global cuts and learned conflict clauses monotonically across epoch barriers.
-    pub delta_sync_cuts_and_clauses: Switch,
-    /// End-of-search solution polishing gate mode.
-    pub polish_mode: PolishMode,
-    /// Relative gap threshold triggering automatic polishing (`Auto` mode).
-    pub polish_rel_gap_per_mille: Option<PerMille>,
-    /// Minimum incumbent solution count before automatic polishing activates.
-    pub polish_after_solutions: Option<PositiveCount>,
-    /// Minimum processed tree nodes before automatic polishing activates.
-    pub polish_after_nodes: Option<PositiveCount>,
-    /// Minimum cumulative deterministic work before automatic polishing activates.
-    pub polish_after_work: Option<DetBudget>,
-    /// Deterministic work ceiling for each solution polishing pass.
-    pub polish_budget: DetBudget,
-}
-
-impl EpochCoordinatorPolicy {
-    /// Validates epoch work slice and polishing budget invariants.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
-        if self.epoch_work_budget.sub_ticks() == 0 {
-            return Err(PolicyError::ZeroCount {
-                field: "search.epoch.epoch_work_budget",
-            });
-        }
-
-        if !matches!(self.polish_mode, PolishMode::Off) && self.polish_budget.sub_ticks() == 0 {
-            return Err(PolicyError::ZeroCount {
-                field: "search.epoch.polish_budget",
-            });
-        }
-
-        if let Some(work) = self.polish_after_work
-            && work.sub_ticks() == 0
-        {
-            return Err(PolicyError::ZeroCount {
-                field: "search.epoch.polish_after_work",
-            });
-        }
-
-        Ok(())
-    }
-}
-
-impl Default for EpochCoordinatorPolicy {
-    fn default() -> Self {
-        Self {
-            component_decomposition: Switch::On,
-            binary_bound_clamp: Switch::On,
-            tree_memory_limit: TreeMemoryBytes::DEFAULT_4_GIB,
-            epoch_work_budget: DetBudget::from_ticks(8),
-            restarts_max: BoundCount::const_new(8),
-            restart_progress_per_mille: PerMille::const_clamped(300),
-            restart_sqrt_scale_per_mille: PerMille::const_clamped(150),
-            restart_eq_ratio_per_mille: PerMille::const_clamped(900),
-            restart_presolve_escalation: Switch::On,
-            delta_sync_cuts_and_clauses: Switch::On,
-            polish_mode: PolishMode::Auto,
-            polish_rel_gap_per_mille: None,
-            polish_after_solutions: None,
-            polish_after_nodes: None,
-            polish_after_work: Some(DetBudget::from_ticks(1_000)),
-            polish_budget: DetBudget::from_ticks(256),
         }
     }
 }

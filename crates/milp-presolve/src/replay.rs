@@ -13,12 +13,13 @@
 mod cardinality;
 mod contradiction;
 mod indicator;
+pub(super) mod ops;
 
 use milp_core::{clock, domain, problem};
 
 use self::contradiction::{confirm_contradiction, is_same_contradiction_column};
-pub use super::replay_ops::extract_dependency;
-use super::{clean, math, record, replay_ops, working};
+pub use self::ops::extract_dependency;
+use super::{clean, math, record, working};
 
 /// Exact replay verification failure diagnostic.
 #[non_exhaustive]
@@ -160,7 +161,7 @@ pub fn verify_replay(
                     || *at_zero == *at_one
                     || !domain::Bounds::admits(i128::from(*at_zero))
                     || !domain::Bounds::admits(i128::from(*at_one))
-                    || !replay_ops::is_open_pivot_column(&ws, slot as usize)
+                    || !ops::is_open_pivot_column(&ws, slot as usize)
                 {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
@@ -226,9 +227,7 @@ pub fn verify_replay(
                     .get(row.slot())
                     .and_then(|o| o.as_ref())
                 {
-                    if !replay_ops::replay_coefficient_tightened(
-                        &mut ws, r_idx, col_slot, *coeff, clock,
-                    ) {
+                    if !ops::replay_coefficient_tightened(&mut ws, r_idx, col_slot, *coeff, clock) {
                         return Err(ReplayError::InvalidRecord { index: idx });
                     }
                 } else if let Some(i_idx) = ws
@@ -237,7 +236,7 @@ pub fn verify_replay(
                     .iter()
                     .position(|ind| ind.live && ind.orig_id == Some(*row))
                 {
-                    if !replay_ops::replay_indicator_coefficient_tightened(
+                    if !ops::replay_indicator_coefficient_tightened(
                         &mut ws, i_idx, col_slot, *coeff,
                     ) {
                         return Err(ReplayError::InvalidRecord { index: idx });
@@ -247,23 +246,16 @@ pub fn verify_replay(
                 }
             }
             record::Record::ColumnsMerged { into, absorbed } => {
-                replay_ops::replay_columns_merged(&mut ws, *into, *absorbed, idx)?;
+                ops::replay_columns_merged(&mut ws, *into, *absorbed, idx)?;
             }
             record::Record::Substituted { column, row } => {
-                replay_ops::replay_equality_substitution(
-                    &mut ws,
-                    *column,
-                    *row,
-                    Some(1),
-                    clock,
-                    idx,
-                )?;
+                ops::replay_equality_substitution(&mut ws, *column, *row, Some(1), clock, idx)?;
             }
             record::Record::ScaledSubstituted { column, row, denom } => {
                 if *denom <= 1 {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
-                replay_ops::replay_equality_substitution(
+                ops::replay_equality_substitution(
                     &mut ws,
                     *column,
                     *row,
@@ -273,10 +265,10 @@ pub fn verify_replay(
                 )?;
             }
             record::Record::SlackFolded { column, row } => {
-                replay_ops::replay_slack_fold(&mut ws, *column, *row, clock, idx)?;
+                ops::replay_slack_fold(&mut ws, *column, *row, clock, idx)?;
             }
             record::Record::BoundSubstituted { column, row } => {
-                replay_ops::replay_bound_substituted(&mut ws, *column, *row, clock, idx)?;
+                ops::replay_bound_substituted(&mut ws, *column, *row, clock, idx)?;
             }
             record::Record::RowRemoved { row } => {
                 if let Some(&r_idx) = ws
@@ -304,7 +296,7 @@ pub fn verify_replay(
                 if k_idx == o_idx {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
-                if let Some(report) = replay_ops::replay_row_merged_step(
+                if let Some(report) = ops::replay_row_merged_step(
                     &mut ws,
                     (k_idx, o_idx),
                     (
@@ -333,7 +325,7 @@ pub fn verify_replay(
                 };
                 match *kind {
                     record::SyntheticSubstitutionKind::Equality => {
-                        replay_ops::replay_equality_substitution_at_row(
+                        ops::replay_equality_substitution_at_row(
                             &mut ws,
                             *column,
                             r_idx,
@@ -346,7 +338,7 @@ pub fn verify_replay(
                         if denom <= 1 {
                             return Err(ReplayError::InvalidRecord { index: idx });
                         }
-                        replay_ops::replay_equality_substitution_at_row(
+                        ops::replay_equality_substitution_at_row(
                             &mut ws,
                             *column,
                             r_idx,
@@ -356,12 +348,10 @@ pub fn verify_replay(
                         )?;
                     }
                     record::SyntheticSubstitutionKind::SlackFold => {
-                        replay_ops::replay_slack_fold_at_row(&mut ws, *column, r_idx, clock, idx)?;
+                        ops::replay_slack_fold_at_row(&mut ws, *column, r_idx, clock, idx)?;
                     }
                     record::SyntheticSubstitutionKind::BoundSingleton => {
-                        replay_ops::replay_bound_substituted_at_row(
-                            &mut ws, *column, r_idx, clock, idx,
-                        )?;
+                        ops::replay_bound_substituted_at_row(&mut ws, *column, r_idx, clock, idx)?;
                     }
                 }
             }
@@ -374,7 +364,7 @@ pub fn verify_replay(
                 if k_idx == o_idx {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
-                if let Some(report) = replay_ops::replay_row_merged_step(
+                if let Some(report) = ops::replay_row_merged_step(
                     &mut ws,
                     (k_idx, o_idx),
                     (*into, *absorbed),
@@ -480,7 +470,11 @@ pub fn verify_replay(
                     contradiction,
                 )?;
             }
-            record::Record::ShadowMaterialized { .. } => {}
+            record::Record::ShadowMaterialized { indicator, big_m } => {
+                if !indicator::replay_shadow_materialized(&mut ws, *indicator, *big_m) {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                }
+            }
         }
         checked = checked.saturating_add(1);
     }
@@ -1035,7 +1029,7 @@ mod tests {
 
         let mut clk1 = test_clock();
         let mut ws1 = super::working::Working::from_problem(&p1, None, &mut clk1).expect("ws1");
-        super::replay_ops::replay_columns_merged(&mut ws1, x0, x1, 0).expect("valid merge");
+        super::ops::replay_columns_merged(&mut ws1, x0, x1, 0).expect("valid merge");
         assert_eq!(
             ws1.cols.boxes.first().map(|bx| (bx.lower(), bx.upper())),
             Some((1, 7))
@@ -1225,7 +1219,7 @@ mod tests {
                 }
             }
             assert!(matches!(
-                super::replay_ops::replay_columns_merged(&mut ws, c0, c1, 0),
+                super::ops::replay_columns_merged(&mut ws, c0, c1, 0),
                 Err(super::ReplayError::InvalidRecord { index: 0 })
             ));
             assert_eq!(ws.cols.eliminated.get(c1.slot()).copied(), Some(false));
@@ -1449,7 +1443,7 @@ mod tests {
                     }
                 }
                 assert!(matches!(
-                    super::replay_ops::replay_slack_fold(&mut ws, x, r_def, &mut clk, 0),
+                    super::ops::replay_slack_fold(&mut ws, x, r_def, &mut clk, 0),
                     Err(super::ReplayError::InvalidRecord { index: 0 })
                 ));
             }

@@ -2,7 +2,7 @@
 
 use std::io;
 
-use super::writer::Derivation;
+use super::Derivation;
 
 /// Chunked UTF-8 buffer of formatted VIPR 1.0 derivation lines.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

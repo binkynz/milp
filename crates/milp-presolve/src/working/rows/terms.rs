@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use milp_core::{domain, problem};
 
-use super::super::record;
+use super::super::super::record;
 
 /// Combines duplicate columns in `terms` in exact `i128`, drops zeros, and sorts by slot.
 pub fn canonicalize_terms(

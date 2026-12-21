@@ -119,14 +119,18 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Conservative;
             mip.heur.enabled = mip_policy::Switch::On;
-            mip.search.epoch.polish_mode = mip_policy::PolishMode::On;
+            mip.search.epoch.polish = mip_policy::PolishPolicy::On {
+                budget: mip_policy::PolishPolicy::DEFAULT_BUDGET,
+            };
         }
         Emphasis::Optimality => {
             mip.presolve.enabled = mip_policy::Switch::On;
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Aggressive;
             mip.heur.enabled = mip_policy::Switch::On;
-            mip.search.epoch.polish_mode = mip_policy::PolishMode::On;
+            mip.search.epoch.polish = mip_policy::PolishPolicy::On {
+                budget: mip_policy::PolishPolicy::DEFAULT_BUDGET,
+            };
         }
         Emphasis::BestBound => {
             mip.presolve.enabled = mip_policy::Switch::On;
@@ -138,7 +142,7 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
         }
         Emphasis::Fast => {
             mip.presolve.enabled = mip_policy::Switch::On;
-            mip.presolve.rounds = mip_policy::PositiveCount::const_new(3);
+            mip.presolve.budget.rounds = mip_policy::PositiveCount::const_new(3);
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Conservative;
             mip.cuts.root_rounds = mip_policy::BoundCount::const_new(6);
@@ -147,7 +151,7 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
         }
         Emphasis::Thorough => {
             mip.presolve.enabled = mip_policy::Switch::On;
-            mip.presolve.rounds = mip_policy::PositiveCount::const_new(16);
+            mip.presolve.budget.rounds = mip_policy::PositiveCount::const_new(16);
             mip.presolve.strengthen = mip_policy::Switch::On;
             mip.presolve.structure = mip_policy::Switch::On;
             mip.cuts.enabled = mip_policy::Switch::On;
@@ -155,12 +159,14 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
             mip.cuts.root_rounds = mip_policy::BoundCount::const_new(24);
             mip.cuts.node_rounds = mip_policy::BoundCount::const_new(2);
             mip.heur.enabled = mip_policy::Switch::On;
-            mip.search.epoch.polish_mode = mip_policy::PolishMode::On;
+            mip.search.epoch.polish = mip_policy::PolishPolicy::On {
+                budget: mip_policy::PolishPolicy::DEFAULT_BUDGET,
+            };
         }
         Emphasis::SearchOnly => {
             mip.heur.enabled = mip_policy::Switch::Off;
             mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
-            mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
+            mip.search.epoch.polish = mip_policy::PolishPolicy::Off;
         }
         Emphasis::Minimal => {
             mip.presolve.enabled = mip_policy::Switch::Off;
@@ -169,7 +175,7 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
             mip.heur.enabled = mip_policy::Switch::Off;
             mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
             mip.search.par_root.enabled = mip_policy::Switch::Off;
-            mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
+            mip.search.epoch.polish = mip_policy::PolishPolicy::Off;
         }
         Emphasis::Custom {
             presolve,
@@ -213,19 +219,21 @@ fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: Heuristics) {
         Heuristics::Off => {
             mip.heur.enabled = mip_policy::Switch::Off;
             mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
-            mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
+            mip.search.epoch.polish = mip_policy::PolishPolicy::Off;
         }
         Heuristics::Light => {
             mip.heur.enabled = mip_policy::Switch::On;
             mip.heur.dive_and_pump.dive_max_depth = Some(mip_policy::PositiveCount::const_new(2));
-            mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
+            mip.search.epoch.polish = mip_policy::PolishPolicy::Off;
         }
         Heuristics::Standard => {
             mip.heur.enabled = mip_policy::Switch::On;
         }
         Heuristics::Aggressive => {
             mip.heur.enabled = mip_policy::Switch::On;
-            mip.search.epoch.polish_mode = mip_policy::PolishMode::On;
+            mip.search.epoch.polish = mip_policy::PolishPolicy::On {
+                budget: mip_policy::PolishPolicy::DEFAULT_BUDGET,
+            };
         }
     }
 }

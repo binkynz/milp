@@ -14,7 +14,8 @@ use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
 pub use self::terms::canonicalize_terms;
-use super::{math, record, working};
+use super as working;
+use super::super::{math, record};
 
 fn insert_row_inc(row_inc: &mut [Vec<usize>], slot: u32, r_idx: usize) {
     if let Some(list) = row_inc.get_mut(slot as usize) {
@@ -237,7 +238,7 @@ impl working::Working {
 
     /// Validates objective shifts, substitutes `target_col = at_zero + delta * rep_col`
     /// across live incident linear rows, and updates all working objectives atomically.
-    pub(super) fn substitute_affine_column_with_objectives(
+    pub(crate) fn substitute_affine_column_with_objectives(
         &mut self,
         target_col: u32,
         rep_col: u32,

@@ -11,7 +11,7 @@
 use milp_core::{domain, problem};
 use milp_exact::integer;
 
-use super::math;
+use super as math;
 
 /// Output of one GCD scaling normalization pass over a row.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -15,13 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::{clock, domain, problem, space};
 use milp_model::kernel;
 
+mod rows;
 mod state;
-
+pub use self::rows::canonicalize_terms;
 pub use self::state::{
     CliqueGuardSet, ColumnStore, DirtyQueues, FormulationStore, IncidenceIndex, ReductionLog,
     TransformLog,
 };
-pub use super::working_rows::canonicalize_terms;
 use super::{math, record};
 
 /// Column/constraint reduction protection level derived from holds, lazy families, and levels.

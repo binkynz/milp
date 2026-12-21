@@ -29,23 +29,16 @@ mod emit_structure;
 pub mod indicator;
 mod indicator_shadow;
 pub(crate) mod math;
-mod math_row;
 pub mod pacer;
 pub mod postsolve;
 pub mod probing;
 mod probing_rank;
 pub mod record;
 pub mod reduce;
-mod reduce_dominance;
-mod reduce_dual;
-mod reduce_subst;
-mod reduce_witness;
 pub mod replay;
-mod replay_ops;
 pub mod rule;
 pub mod trivial;
 pub mod working;
-mod working_rows;
 
 use milp_core::{clock, problem, space};
 use milp_model::{ablation, kernel, policy};
@@ -107,12 +100,12 @@ impl Presolve {
         let registry = PresolveRuleRegistry::standard();
         let mut ws = working::Working::from_problem(problem, hold_lowering, clock)?;
         let init_nnz = ws.total_live_nnz().max(1);
-        let max_rounds = policy.rounds.as_usize();
+        let max_rounds = policy.budget.rounds.as_usize();
         let effort_base = math::presolve_work_base(init_nnz);
         // Scale default `effort_factor = 16` to `16 * effort_base` WorkUnits (`16,384 WU` floor)
         // for round 0, decaying smoothly toward a `4,096 WU` floor on subsequent rounds.
         let mut round_budget_sub_ticks = effort_base
-            .saturating_mul(u64::from(policy.effort_factor.get()))
+            .saturating_mul(u64::from(policy.budget.effort_factor.get()))
             .saturating_mul(1_024)
             .max(16_777_216);
 
@@ -121,7 +114,7 @@ impl Presolve {
         let mut any_modification = false;
         let mut gates = RoundPassGates::default();
         let mut pace = pacer::PresolvePacer::new(pacer::PacerConfig::from_policy(policy));
-        let effort = policy.effort_factor.get();
+        let effort = policy.budget.effort_factor.get();
 
         for round_idx in 0..max_rounds {
             if clock::CancelToken::any_cancelled(cancel) {
@@ -129,7 +122,7 @@ impl Presolve {
                 break;
             }
             if round_idx > 0 {
-                let decay = u64::from(policy.effort_decay_per_mille.get());
+                let decay = u64::from(policy.budget.effort_decay_per_mille.get());
                 round_budget_sub_ticks = round_budget_sub_ticks
                     .saturating_mul(decay)
                     .saturating_div(1_000)
@@ -1043,11 +1036,11 @@ mod tests {
         let prob = b.build().unwrap();
 
         let mut pol = policy::PresolvePolicy::default();
-        assert_eq!(pol.min_rounds_before_least.get(), 2);
-        pol.least_removed_per_mille = policy::PerMille::ONE_THOUSAND;
+        assert_eq!(pol.budget.min_rounds_before_least.get(), 2);
+        pol.budget.least_removed_per_mille = policy::PerMille::ONE_THOUSAND;
 
         // With min_rounds_before_least = 1, a high least_removed threshold stops after 1 round.
-        pol.min_rounds_before_least = policy::PositiveCount::const_new(1);
+        pol.budget.min_rounds_before_least = policy::PositiveCount::const_new(1);
         let mut clk_one = test_clock();
         let out_one = super::Presolve::run(
             &prob,
@@ -1068,7 +1061,7 @@ mod tests {
         )));
 
         // Setting min_rounds_before_least = 2 forces at least two rounds.
-        pol.min_rounds_before_least = policy::PositiveCount::const_new(2);
+        pol.budget.min_rounds_before_least = policy::PositiveCount::const_new(2);
         let mut clk = test_clock();
         let out = super::Presolve::run(&prob, pol, space::Acceptance::Every, None, None, &mut clk)
             .unwrap();

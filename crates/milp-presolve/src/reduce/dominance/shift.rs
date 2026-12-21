@@ -2,7 +2,8 @@
 
 use milp_core::clock;
 
-use super::super::{reduce, working};
+use super::super as reduce;
+use super::super::super::working;
 use super::DominanceShift;
 
 pub(super) fn row_guard(row: &working::WorkingRow) -> working::Guard {

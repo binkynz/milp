@@ -952,17 +952,13 @@ fn sync_worker_local_pool_if_self_written(slot: &mut WorkerSlot, view: &EpochSha
         && view.tables.pool.table.is_none()
         && view.tables.pool.last_writer == Some((slot.worker_id, slot.cursors.local_pool_rev))
     {
-        let max_age = view
-            .mip_policy
-            .cuts
-            .stagnation_rounds
-            .get()
-            .saturating_mul(4);
+        let cuts = &view.mip_policy.cuts;
+        let max_age = cuts.tail_off.stagnation_rounds.get().saturating_mul(4);
         let _purged = slot.local_pool.age_and_purge(max_age, |_| true);
         let excess = slot
             .local_pool
             .len()
-            .saturating_sub(view.mip_policy.cuts.pool_capacity.get() as usize);
+            .saturating_sub(cuts.pool_capacity.get() as usize);
         let _trimmed = slot.local_pool.purge_oldest(excess);
         slot.cursors.local_pool_rev = view.tables.pool.rev;
     }
