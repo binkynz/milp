@@ -84,11 +84,7 @@ pub(super) fn run_tree_search_loop(
         .iter()
         .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
 
-    let mut exit: Option<restart::finalize::TreeExit> = match initial_restart {
-        slice_policy::RestartStep::Continue => None,
-        slice_policy::RestartStep::Infeasible => Some(restart::finalize::TreeExit::Infeasible),
-        slice_policy::RestartStep::Unbounded => Some(restart::finalize::TreeExit::Unbounded),
-    };
+    let mut exit: Option<restart::finalize::TreeExit> = initial_restart.into_exit();
 
     loop {
         if exit.is_some() {

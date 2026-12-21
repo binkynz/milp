@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use milp_core::clock;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
@@ -48,6 +49,7 @@ pub(super) enum RestartStep {
     Continue,
     Infeasible,
     Unbounded,
+    Stopped(clock::StopReason),
 }
 
 impl RestartStep {
@@ -56,6 +58,7 @@ impl RestartStep {
             Self::Continue => None,
             Self::Infeasible => Some(restart::finalize::TreeExit::Infeasible),
             Self::Unbounded => Some(restart::finalize::TreeExit::Unbounded),
+            Self::Stopped(reason) => Some(restart::finalize::TreeExit::Stopped(reason)),
         }
     }
 }

@@ -88,7 +88,7 @@ pub(super) fn handle_optimal_node(
         &[f64],
         Option<i64>,
     ),
-    resolve_pass: usize,
+    (resolve_pass, step_start_sub): (usize, u64),
     artifacts: &mut step::StepArtifacts,
 ) -> Result<step::OptimalDisposition, branch::BranchError> {
     let (mut objective_approx, mut node_lb, own_lower_proven, orig_primals, lp_cutoff) = view;
@@ -205,6 +205,11 @@ pub(super) fn handle_optimal_node(
                     && spec.ctx.problems.kernel_model.indicators().is_empty()
                     && !clock::CancelToken::any_cancelled(tables.cancel)
                     && !worker.runtime.clock.is_frame_expired()
+                    && learning::node_stop_remaining(
+                        step_start_sub,
+                        spec.stop_sub_ticks,
+                        &worker.runtime.clock,
+                    ) != Some(0)
                 {
                     let strict_t0 = worker.runtime.clock.spent_sub_ticks();
                     let strict_req =
@@ -350,24 +355,48 @@ pub(super) fn handle_optimal_node(
         .policies
         .branch_selector
         .set_active_workers(active_workers);
-    let sel_res = worker
-        .policies
-        .branch_selector
-        .select_with_lp_with_learning(
-            branch::BranchInput {
-                node_id: node.id,
-                depth: node.tree.depth,
-                policy: &worker.policies.mip.branch,
-                candidates: &cands,
-                metrics: &combined_metrics,
-            },
-            select::LpSelectContext::new(objective_approx, lp_cutoff, spec.ctx.objective.offset)
-                .with_objective(spec.ctx.objective)
-                .with_resolve_pass(resolve_pass),
-            &mut select_rt,
-            tables.cancel,
-            &mut worker.runtime.clock,
-        );
+    let sel_stop =
+        learning::node_stop_remaining(step_start_sub, spec.stop_sub_ticks, &worker.runtime.clock);
+    if sel_stop == Some(0) {
+        return Ok(step::OptimalDisposition::Finished(Box::new(
+            learning::build_paused_step_kind(node, worker, node_lb.as_ref(), None),
+        )));
+    }
+    let sel_input = branch::BranchInput {
+        node_id: node.id,
+        depth: node.tree.depth,
+        policy: &worker.policies.mip.branch,
+        candidates: &cands,
+        metrics: &combined_metrics,
+    };
+    let sel_ctx =
+        select::LpSelectContext::new(objective_approx, lp_cutoff, spec.ctx.objective.offset)
+            .with_objective(spec.ctx.objective)
+            .with_resolve_pass(resolve_pass);
+    let sel_res = if let Some(rem) = sel_stop {
+        let mut stop_guard = worker.runtime.clock.push_stop_frame_sub_ticks(rem);
+        worker
+            .policies
+            .branch_selector
+            .select_with_lp_with_learning(
+                sel_input,
+                sel_ctx,
+                &mut select_rt,
+                tables.cancel,
+                stop_guard.clock_mut(),
+            )
+    } else {
+        worker
+            .policies
+            .branch_selector
+            .select_with_lp_with_learning(
+                sel_input,
+                sel_ctx,
+                &mut select_rt,
+                tables.cancel,
+                &mut worker.runtime.clock,
+            )
+    };
     let mut proof_bounds = select_rt.proof_bounds;
     if cert_pol.emit_vipr_certificate {
         proof_bounds = select::StrongBranchProofBounds::default();

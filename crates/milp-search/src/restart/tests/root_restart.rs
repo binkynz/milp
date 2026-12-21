@@ -464,3 +464,113 @@ fn run_restarted_root_infeasible_with_incumbent_rebuilds_worker_slots() {
     let slot_cols = runner.worker_slot_num_cols(0);
     assert_eq!(slot_cols, Some(2));
 }
+
+#[test]
+fn run_restarted_root_preserves_stopped_and_suspended_under_par_root_worker_stop() {
+    let mut mb = problem::builder::Builder::new();
+    let vars: Vec<_> = (0..180).map(|_| mb.add_binary().expect("bin")).collect();
+    for r in 0..24_usize {
+        let terms: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (i + r) % 6 == 0)
+            .map(|(_, &v)| (v, 1_i64))
+            .collect();
+        let row_origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(
+            u32::try_from(r).unwrap_or(0),
+        ));
+        mb.add_linear_domain(terms, domain::Range::Equal(8), row_origin)
+            .expect("row");
+    }
+    let obj: Vec<_> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(1 + (i % 13)).unwrap_or(1)))
+        .collect();
+    mb.add_level(
+        problem::objective::Sense::Minimize,
+        obj,
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .expect("obj");
+    let prob = Arc::new(mb.build().expect("prob"));
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+    let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"));
+
+    let mut mip = policy::MipPolicy::default();
+    mip.search.par_root.enabled = policy::Switch::On;
+    mip.search.par_root.initial_lp_before_spawn = policy::Switch::Off;
+    mip.search.before_lp_gate.enabled = policy::Switch::Off;
+    mip.execution.workers = policy::WorkerCount::const_clamped(4);
+    let limit = policy::DetBudget::from_ticks(12);
+    mip.execution.work_limit = Some(limit);
+
+    let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+        mip_policy: mip,
+        frontier: store::FrontierQueue::new(mip.branch.node_selection),
+        cut_pool: pool::CutPool::with_capacity(16),
+        fixings: reduced_costs::GlobalFixingTable::new(),
+        incumbent: None,
+        incumbent_kernel_pool: Vec::new(),
+        best_dual_bound: None,
+        held_limits: Vec::new(),
+        root_primals: None,
+    });
+    let wcount = exec::WorkerCount::new(4).expect("4");
+    let execution = exec::Execution::Dedicated(wcount);
+    let mut runner = barrier::BarrierRunner::new_with_lowered(
+        execution,
+        exec::SolveId::new(1),
+        &ctx,
+        lowered,
+        None,
+        &mip,
+        0,
+    )
+    .expect("runner");
+    let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+    let mut gmet = metrics::Metrics::new();
+    let mut hsched = heur::scheduler::HeurScheduler::from_heur_policy(&mip.heur);
+    let mut hdelta = heur::scheduler::SchedulerDelta::new();
+    let mut obs = search::NullObserver;
+
+    let out = super::super::root_restart::run_restarted_root(
+        &mut coord,
+        &mut ctx,
+        &mut runner,
+        &mip,
+        None,
+        coordinator::SearchAccounting {
+            global_clock: &mut gclk,
+            global_metrics: &mut gmet,
+            heur_scheduler: &mut hsched,
+            heur_delta: &mut hdelta,
+            observer: &mut obs,
+        },
+        super::super::RestartRootResume::Fresh {
+            cut_schedule: root::RootCutSchedule::RunInStage3Resumable,
+            symmetry_status: super::super::SymmetryDetectionStatus::Checked,
+            pre_restart_symmetry: super::super::PreRestartSymmetry::Absent,
+        },
+    )
+    .expect("restarted root under tight 4-worker limit");
+    assert!(
+        gclk.cumulative_sub_ticks() < limit.sub_ticks(),
+        "expected per-worker stop below global limit ({} < {})",
+        gclk.cumulative_sub_ticks(),
+        limit.sub_ticks()
+    );
+    assert!(
+        matches!(
+            out,
+            super::super::root_restart::RootRestartOutcome::Stopped {
+                reason: clock::StopReason::WorkLimit,
+                suspended: Some(_),
+                ..
+            }
+        ),
+        "expected authoritative Stopped(WorkLimit) with Some(suspended)"
+    );
+}

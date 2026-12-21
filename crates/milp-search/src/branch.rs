@@ -617,6 +617,7 @@ mod tests {
                 topology: worker::ExecutionTopology::SingleWorker,
                 tree_cuts_enabled: policy::Switch::Off,
                 metrics: None,
+                stop_sub_ticks: None,
             };
             let res1 = {
                 let mut tables = worker::NodeStepTables {

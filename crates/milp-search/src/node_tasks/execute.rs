@@ -141,6 +141,33 @@ pub(crate) fn execute_worker_assignment(
                     } else {
                         policy::Switch::Off
                     };
+                    let node_stop_rem = view.clock_ctx.remaining_work_sub_ticks.map(|r| {
+                        r.saturating_sub(
+                            slot.state
+                                .runtime
+                                .clock
+                                .spent_sub_ticks()
+                                .saturating_sub(batch_start),
+                        )
+                    });
+                    if node_stop_rem == Some(0) {
+                        if first_node_in_batch {
+                            paused_task = Some(epoch::PausedNodeRecord {
+                                task: store::PausedTask::new(
+                                    worker_id,
+                                    node.id,
+                                    node.bound.lower.clone(),
+                                    node.tree.depth,
+                                    node.tree.generation,
+                                    store::PausedTaskKind::NodeLp,
+                                ),
+                                node,
+                            });
+                        } else {
+                            local_queue.push(node);
+                        }
+                        break;
+                    }
                     let spec = worker::NodeRunSpec {
                         ctx: &view.ctx,
                         global_fixings: view.bounds.global_fixings.as_slice(),
@@ -150,6 +177,7 @@ pub(crate) fn execute_worker_assignment(
                         topology: view.runtime.topology,
                         tree_cuts_enabled: tree_cuts_switch,
                         metrics: Some(&view.clock_ctx.metrics),
+                        stop_sub_ticks: node_stop_rem,
                     };
                     let mut tables = worker::NodeStepTables {
                         clauses: Some(&mut slot.local_clauses),

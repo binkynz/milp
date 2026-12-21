@@ -2,15 +2,116 @@
 
 use milp_core::problem::column;
 use milp_core::{clock, domain};
+use milp_cuts::pool;
 use milp_exact::number;
-use milp_model::kernel::{metrics, model, structure, trail as kernel_trail};
-use milp_model::lp_bridge::basis;
+use milp_model::kernel::{conflict, metrics, model, structure, trail as kernel_trail};
+use milp_model::lp_bridge::{basis, session};
 
-use crate::branch::{self, pseudocost, select, spawn, store, trail};
+use super::sync;
+use crate::branch::{self, eval, explain, pseudocost, select, spawn, store, trail};
 
 pub(super) const INFER_DYNAMIC_CAP_PPM: u64 = 500_000;
 pub(super) const INFER_STRUCT_CAP_PPM: u64 = 500_000;
 pub(super) const INFER_TOTAL_CAP_PPM: u64 = 1_000_000;
+
+/// Returns hard-stop sub-ticks remaining for the current node step, or `None` when unbounded.
+pub(super) fn node_stop_remaining(
+    step_start_sub: u64,
+    stop_sub_ticks: Option<u64>,
+    clock: &clock::DetClock,
+) -> Option<u64> {
+    stop_sub_ticks
+        .map(|cap| cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(step_start_sub)))
+}
+
+pub(super) fn propagate_node_with_stop(
+    spec: &super::NodeRunSpec<'_>,
+    node: &mut store::StoredNode,
+    worker: &mut super::WorkerState,
+    clauses: Option<&mut conflict::ConflictStore>,
+    prop_stop: Option<u64>,
+) -> Result<bool, branch::BranchError> {
+    let mut prop_st = sync::build_propagate_state(
+        spec,
+        node,
+        &mut worker.relaxation,
+        worker.policies.mip,
+        &mut worker.pending,
+        clauses,
+    );
+    if let Some(rem) = prop_stop {
+        let mut stop_guard = worker.runtime.clock.push_stop_frame_sub_ticks(rem);
+        explain::tighten_and_propagate_node(&mut prop_st, stop_guard.clock_mut())
+    } else {
+        explain::tighten_and_propagate_node(&mut prop_st, &mut worker.runtime.clock)
+    }
+}
+
+pub(super) fn solve_relax_with_stop(
+    relax_req: eval::RelaxSolveRequest<'_>,
+    worker: &mut super::WorkerState,
+    cut_pool: Option<&mut pool::CutPool>,
+    artifacts: &mut super::step::StepArtifacts,
+    lp_stop: Option<u64>,
+) -> Result<(session::LpOutcome, Option<basis::BasisState>), branch::BranchError> {
+    let relax_targets = eval::RelaxSolveTargets {
+        cut_pool,
+        metrics: &mut worker.pending.metrics,
+        emitted_cuts: &mut artifacts.emitted_cuts,
+        applied_cut_refs: &mut artifacts.applied_cut_refs,
+    };
+    let cut_state = (&mut worker.tree_cuts, &mut worker.policies.cut_scheduler);
+    if let Some(rem) = lp_stop {
+        let mut stop_guard = worker.runtime.clock.push_stop_frame_sub_ticks(rem);
+        eval::solve_relaxation_with_tree_cuts_and_basis(
+            relax_req,
+            &worker.relaxation.trail,
+            &mut worker.relaxation.lp,
+            relax_targets,
+            cut_state,
+            stop_guard.clock_mut(),
+        )
+    } else {
+        eval::solve_relaxation_with_tree_cuts_and_basis(
+            relax_req,
+            &worker.relaxation.trail,
+            &mut worker.relaxation.lp,
+            relax_targets,
+            cut_state,
+            &mut worker.runtime.clock,
+        )
+    }
+}
+
+pub(super) fn is_node_bound_dominated(
+    spec: &super::NodeRunSpec<'_>,
+    node_lb: Option<&number::Rational>,
+) -> bool {
+    let strictly_bound_dominated = matches!(
+        (node_lb, spec.incumbent_bound),
+        (Some(lb), Some(inc)) if lb > inc
+    );
+    strictly_bound_dominated
+        || (spec.incumbent_rank.is_none()
+            && eval::is_bound_dominated(
+                &spec.ctx.problems.problem,
+                spec.ctx.objective.position,
+                node_lb,
+                spec.incumbent_bound,
+            ))
+}
+
+pub(super) fn paused_or_dominated(
+    spec: &super::NodeRunSpec<'_>,
+    node: &store::StoredNode,
+    worker: &mut super::WorkerState,
+) -> super::NodeStepKind {
+    if is_node_bound_dominated(spec, node.bound.lower.as_ref()) {
+        super::NodeStepKind::ClosedDominated
+    } else {
+        build_paused_step_kind(node, worker, node.bound.lower.as_ref(), None)
+    }
+}
 
 /// Pauses `node` with the current LP basis; `completion_basis`, when present, is the basis of an
 /// interrupted fixed-integer completion LP that the next visit resumes.

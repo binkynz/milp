@@ -70,20 +70,25 @@ pub(super) fn run_root_restart(
     let global_clock = &mut *accounting.global_clock;
     let global_metrics = &mut *accounting.global_metrics;
     let observer = &mut *accounting.observer;
-    search::report_dual_bound(
-        observer,
-        env.active_level,
-        tree.coord.primal_dual.best_dual_bound.as_ref(),
-        tree.coord
-            .primal_dual
-            .incumbent
-            .as_ref()
-            .map(|i| &i.point.objective),
-        global_clock.cumulative_sub_ticks(),
-    );
-    let (restarted, sym_status) = match outcome {
+    let (restarted, sym_status, stopped_reason) = match outcome {
         restart::root_restart::RootRestartOutcome::Skipped
         | restart::root_restart::RootRestartOutcome::Closed => {
+            if matches!(
+                search::check_budget(env.mip_policy, global_clock, env.cancel),
+                clock::CheckOutcome::Continue
+            ) {
+                search::report_dual_bound(
+                    observer,
+                    env.active_level,
+                    tree.coord.primal_dual.best_dual_bound.as_ref(),
+                    tree.coord
+                        .primal_dual
+                        .incumbent
+                        .as_ref()
+                        .map(|i| &i.point.objective),
+                    global_clock.cumulative_sub_ticks(),
+                );
+            }
             return Ok(slice_policy::RestartStep::Continue);
         }
         restart::root_restart::RootRestartOutcome::Infeasible => {
@@ -95,20 +100,51 @@ pub(super) fn run_root_restart(
             return Ok(slice_policy::RestartStep::Unbounded);
         }
         restart::root_restart::RootRestartOutcome::Restarted(restarted) => {
-            let sym_status = restarted.symmetry_status;
-            (Some(restarted), sym_status)
-        }
-        restart::root_restart::RootRestartOutcome::Suspended(pending) => {
-            let sym_status = pending.symmetry_status;
-            // Only a stop the loop's own budget check repeats is resumed; any other leaves the
-            // bare restarted root on the frontier.
             if matches!(
                 search::check_budget(env.mip_policy, global_clock, env.cancel),
-                clock::CheckOutcome::Stop(_)
+                clock::CheckOutcome::Continue
             ) {
-                tree.restart.pending_root = Some(pending);
+                search::report_dual_bound(
+                    observer,
+                    env.active_level,
+                    tree.coord.primal_dual.best_dual_bound.as_ref(),
+                    tree.coord
+                        .primal_dual
+                        .incumbent
+                        .as_ref()
+                        .map(|i| &i.point.objective),
+                    global_clock.cumulative_sub_ticks(),
+                );
             }
-            (None, sym_status)
+            let sym_status = restarted.symmetry_status;
+            (Some(restarted), sym_status, None)
+        }
+        restart::root_restart::RootRestartOutcome::Stopped {
+            reason,
+            suspended,
+            symmetry_status,
+        } => {
+            if !matches!(
+                reason,
+                clock::StopReason::WorkLimit | clock::StopReason::Cancelled
+            ) && matches!(
+                search::check_budget(env.mip_policy, global_clock, env.cancel),
+                clock::CheckOutcome::Continue
+            ) {
+                search::report_dual_bound(
+                    observer,
+                    env.active_level,
+                    tree.coord.primal_dual.best_dual_bound.as_ref(),
+                    tree.coord
+                        .primal_dual
+                        .incumbent
+                        .as_ref()
+                        .map(|i| &i.point.objective),
+                    global_clock.cumulative_sub_ticks(),
+                );
+            }
+            tree.restart.pending_root = suspended;
+            (None, symmetry_status, Some(reason))
         }
     };
 
@@ -178,7 +214,10 @@ pub(super) fn run_root_restart(
         }
     }
 
-    Ok(slice_policy::RestartStep::Continue)
+    Ok(stopped_reason.map_or(
+        slice_policy::RestartStep::Continue,
+        slice_policy::RestartStep::Stopped,
+    ))
 }
 
 pub(super) fn maybe_polish_deferred_root_dual_bound(

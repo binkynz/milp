@@ -42,8 +42,15 @@ pub(crate) enum RootRestartOutcome {
     Unbounded { ray: Option<proof::Ray> },
     /// The tree continues on the restarted formulation from its re-solved root.
     Restarted(Box<RestartedRoot>),
-    /// The slice budget stopped the restarted root stage; the next slice resumes it.
-    Suspended(SuspendedRestartRoot),
+    /// Budget or cancellation stopped the restarted root stage.
+    Stopped {
+        /// Authoritative stop reason returned by the root stage.
+        reason: clock::StopReason,
+        /// Resumable stage state when running under a resumable slice schedule.
+        suspended: Option<SuspendedRestartRoot>,
+        /// Symmetry detection status reached prior to stopping.
+        symmetry_status: super::SymmetryDetectionStatus,
+    },
 }
 
 /// A restarted root stage stopped by a slice budget, with the root LP work it measured.
@@ -342,29 +349,26 @@ pub(crate) fn run_restarted_root(
             )
         }
         root::RootStageOutcome::Stopped {
+            reason,
             best_dual_bound,
             incumbent,
-            root_reduced_costs,
             suspended,
             ..
         } => {
             reset_bare_root(coord, best_dual_bound.clone(), mip_policy);
             barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
             barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
-            let next = match suspended {
-                Some(stage) if cut_schedule == root::RootCutSchedule::RunInStage3Resumable => {
-                    RootRestartOutcome::Suspended(SuspendedRestartRoot {
+            let next = RootRestartOutcome::Stopped {
+                reason,
+                suspended: suspended
+                    .filter(|_| cut_schedule == root::RootCutSchedule::RunInStage3Resumable)
+                    .map(|stage| SuspendedRestartRoot {
                         stage,
                         root_lp_sub_ticks,
                         symmetry_status: sym_status,
                         pre_restart_symmetry,
-                    })
-                }
-                _ => RootRestartOutcome::Restarted(Box::new(RestartedRoot {
-                    root_basis: None,
-                    root_reduced_costs,
-                    symmetry_status: sym_status,
-                })),
+                    }),
+                symmetry_status: sym_status,
             };
             (incumbent.into_iter().collect(), best_dual_bound, next)
         }

@@ -108,6 +108,7 @@ fn worker_resolves_sb_forced_fixings_to_close_root_optimum() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let res = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();
     let expected_obj = number::Rational::from(3_i128);
@@ -164,8 +165,10 @@ fn worker_pauses_cleanly_when_cancelled_during_strong_branching() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let mut artifacts = super::step::StepArtifacts::default();
+    let step_start = w.runtime.clock.spent_sub_ticks();
     let disp = super::optimal::handle_optimal_node(
         &spec,
         &mut root,
@@ -178,7 +181,7 @@ fn worker_pauses_cleanly_when_cancelled_during_strong_branching() {
             &[0.5, 0.5, 0.5, 0.0],
             None,
         ),
-        0,
+        (0, step_start),
         &mut artifacts,
     )
     .expect("cancelled strong branching pauses cleanly instead of erroring");
@@ -244,6 +247,7 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
 
     let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
@@ -496,6 +500,7 @@ fn worker_records_child_lp_pseudocost_observation_and_inference_gains() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
 
     let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
@@ -626,6 +631,7 @@ fn worker_objective_cutoff_tightens_vub_chain_and_prunes_dominated_node() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let res = worker::run_node_step(&spec, &mut node, &mut w, &mut tables).unwrap();
     assert!(
@@ -753,6 +759,7 @@ fn live_node_dive_finds_incumbent_and_restores_trail_and_warm_lp() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let mut tables = worker::NodeStepTables {
         clauses: Some(&mut clauses),
@@ -858,6 +865,7 @@ fn live_node_dive_verifies_mixed_integer_completion_with_reserve() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let mut tables = worker::NodeStepTables {
         clauses: Some(&mut clauses),
@@ -930,6 +938,7 @@ fn live_node_dive_replays_global_fixings_and_deltas_cleanly_after_lp_rebuild() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let mut tables = worker::NodeStepTables {
         clauses: Some(&mut clauses),
@@ -963,6 +972,7 @@ fn live_node_dive_replays_global_fixings_and_deltas_cleanly_after_lp_rebuild() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let trail_len_before = w.relaxation.trail.kernel().len();
 
@@ -1044,6 +1054,7 @@ fn live_node_dive_prefix_determinism_under_l_and_2l_budgets() {
             topology: worker::ExecutionTopology::SingleWorker,
             tree_cuts_enabled: policy::Switch::Off,
             metrics: None,
+            stop_sub_ticks: None,
         };
         let mut tables = worker::NodeStepTables {
             clauses: Some(&mut clauses),
@@ -1114,6 +1125,7 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
     let pc_table = branch::PseudocostTable::new();
@@ -1238,6 +1250,7 @@ fn active_path_caches_frames_and_bounds_rollback_work_across_budget_expired_plun
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
 
     let mut current = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
@@ -1392,6 +1405,7 @@ fn closed_node_immediately_prunes_below_clauses_and_keeps_global_clauses() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let mut tables = worker::NodeStepTables {
         clauses: Some(&mut clauses),
@@ -1557,6 +1571,7 @@ fn run_node_step_preserves_equal_bound_node_when_incumbent_rank_is_present() {
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     assert!(!worker::step::is_node_bound_dominated(
         &spec_with_rank,
@@ -1737,6 +1752,7 @@ fn unsolved_continuation_preserves_equal_bound_node_when_incumbent_rank_is_prese
         topology: worker::ExecutionTopology::SingleWorker,
         tree_cuts_enabled: policy::Switch::Off,
         metrics: None,
+        stop_sub_ticks: None,
     };
     let spec_no_rank = worker::NodeRunSpec {
         incumbent_rank: None,
@@ -1773,4 +1789,141 @@ fn unsolved_continuation_preserves_equal_bound_node_when_incumbent_rank_is_prese
         "equal-bound cancelled node without incumbent_rank must close as ClosedDominated, got {:?}",
         res_no_rank.kind
     );
+}
+
+fn stop_test_context() -> state::LevelContext {
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    let x2 = mb.add_binary().unwrap();
+    let x3 = mb.add_binary().unwrap();
+    let origin = constraint::Origin::Model(constraint::Tag::new(0));
+    mb.add_linear_domain(
+        vec![(x0, 2), (x1, 2), (x2, 2), (x3, 2)],
+        domain::Range::AtLeast(3),
+        origin,
+    )
+    .unwrap();
+    mb.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(1), origin)
+        .unwrap();
+    mb.add_linear_domain(vec![(x2, 1), (x3, 1)], domain::Range::AtLeast(1), origin)
+        .unwrap();
+    mb.add_linear_domain(vec![(x0, 2), (x2, 1)], domain::Range::AtMost(2), origin)
+        .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 3), (x1, 2), (x2, 4), (x3, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+    state::LevelContext::new(bundle, 0, None)
+}
+
+#[test]
+fn run_node_step_honors_outer_stop_sub_ticks_and_pauses_cleanly() {
+    let mip = policy::MipPolicy::default();
+    let ctx = stop_test_context();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 41, 0).unwrap();
+    let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+    let mut cpool = pool::CutPool::with_capacity(64);
+    let mut tables = worker::NodeStepTables {
+        clauses: Some(&mut clauses),
+        cut_pool: Some(&mut cpool),
+        cancel: None,
+    };
+    let mut root = store::StoredNode::root(space_node::NodeId::new(0, 100), 0);
+    // Tiny hard stop cap ensures the node pauses instead of running strong branching / branching.
+    let tight_stop = clock::DetClock::work_units_to_sub_ticks(1);
+    let spec = worker::NodeRunSpec {
+        ctx: &ctx,
+        global_fixings: &[],
+        incumbent_bound: None,
+        incumbent_rank: None,
+        held_limits: &[],
+        topology: worker::ExecutionTopology::SingleWorker,
+        tree_cuts_enabled: policy::Switch::Off,
+        metrics: None,
+        stop_sub_ticks: Some(tight_stop),
+    };
+    let t0 = w.runtime.clock.spent_sub_ticks();
+    let res = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();
+    let spent = w.runtime.clock.spent_sub_ticks().saturating_sub(t0);
+    assert!(
+        matches!(res.kind, worker::NodeStepKind::Paused { .. }),
+        "tight outer stop_sub_ticks must pause node cleanly, got {:?}",
+        res.kind
+    );
+    assert!(
+        spent <= tight_stop.saturating_add(clock::DetClock::work_units_to_sub_ticks(16_384)),
+        "tight outer stop_sub_ticks overspent: spent={spent} > cap={tight_stop}"
+    );
+
+    // Zero stop cap pauses immediately before running propagation or LP.
+    let mut w_zero =
+        test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 41, 0).unwrap();
+    let mut root_zero = store::StoredNode::root(space_node::NodeId::new(0, 100), 0);
+    let spec_zero = worker::NodeRunSpec {
+        stop_sub_ticks: Some(0),
+        ..spec
+    };
+    let z0 = w_zero.runtime.clock.spent_sub_ticks();
+    let res_zero =
+        worker::run_node_step(&spec_zero, &mut root_zero, &mut w_zero, &mut tables).unwrap();
+    assert!(matches!(res_zero.kind, worker::NodeStepKind::Paused { .. }));
+    assert_eq!(w_zero.runtime.clock.spent_sub_ticks(), z0);
+}
+
+#[test]
+fn run_node_step_is_prefix_deterministic_across_larger_stop_sub_ticks() {
+    let run_with = |stop: Option<u64>| {
+        let mip = policy::MipPolicy::default();
+        let ctx = stop_test_context();
+        let mut w =
+            test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 42, 0).unwrap();
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut cpool = pool::CutPool::with_capacity(64);
+        let mut tables = worker::NodeStepTables {
+            clauses: Some(&mut clauses),
+            cut_pool: Some(&mut cpool),
+            cancel: None,
+        };
+        let mut root = store::StoredNode::root(space_node::NodeId::new(0, 101), 0);
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+            stop_sub_ticks: stop,
+        };
+        let res = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();
+        (res.kind, w.runtime.clock.spent_sub_ticks())
+    };
+
+    let (kind_none, ticks_none) = run_with(None);
+    let large = Some(clock::DetClock::work_units_to_sub_ticks(10_000_000));
+    let (kind_large, ticks_large) = run_with(large);
+    assert_eq!(ticks_none, ticks_large);
+    let (
+        worker::NodeStepKind::Branched { children: ca },
+        worker::NodeStepKind::Branched { children: cb },
+    ) = (kind_none, kind_large)
+    else {
+        panic!("expected Branched outcomes for both runs");
+    };
+    assert_eq!(ca.len(), cb.len());
+    for (a, b) in ca.iter().zip(cb.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.tree.depth, b.tree.depth);
+        assert_eq!(a.tree.last_branch_col, b.tree.last_branch_col);
+        assert_eq!(a.bound, b.bound);
+        assert_eq!(a.payload.deltas, b.payload.deltas);
+        assert_eq!(a.payload.branch_lp_value, b.payload.branch_lp_value);
+    }
 }

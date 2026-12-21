@@ -32,6 +32,9 @@ pub struct NodeRunSpec<'a> {
     pub tree_cuts_enabled: policy::Switch,
     /// Cumulative search metrics snapshot informing strong-branching reliability decisions.
     pub metrics: Option<&'a metrics::Metrics>,
+    /// Optional hard outer stop ceiling derived from remaining global work (invisible to
+    /// algorithmic planning budgets so strict prefix determinism holds).
+    pub stop_sub_ticks: Option<u64>,
 }
 
 /// Mutable shared tables borrowed during a single [`run_node_step`] call.
@@ -51,18 +54,7 @@ pub(super) fn is_node_bound_dominated(
     spec: &NodeRunSpec<'_>,
     node_lb: Option<&number::Rational>,
 ) -> bool {
-    let strictly_bound_dominated = matches!(
-        (node_lb, spec.incumbent_bound),
-        (Some(lb), Some(inc)) if lb > inc
-    );
-    strictly_bound_dominated
-        || (spec.incumbent_rank.is_none()
-            && eval::is_bound_dominated(
-                &spec.ctx.problems.problem,
-                spec.ctx.objective.position,
-                node_lb,
-                spec.incumbent_bound,
-            ))
+    learning::is_node_bound_dominated(spec, node_lb)
 }
 
 /// Terminal or continuing state transition returned by [`run_node_step`].
@@ -241,18 +233,24 @@ pub(super) fn run_node_step_inner(
         worker.active_path.lp_trail_synced_len = trail_len;
     }
 
+    let step_start_sub = worker.runtime.clock.spent_sub_ticks();
     let trail_len_before_prop = worker.relaxation.trail.kernel().len();
-    let propagated_ok = {
-        let mut prop_st = sync::build_propagate_state(
-            spec,
-            node,
-            &mut worker.relaxation,
-            worker.policies.mip,
-            &mut worker.pending,
-            tables.clauses.as_deref_mut(),
-        );
-        explain::tighten_and_propagate_node(&mut prop_st, &mut worker.runtime.clock)?
-    };
+    let prop_stop =
+        learning::node_stop_remaining(step_start_sub, spec.stop_sub_ticks, &worker.runtime.clock);
+    if prop_stop == Some(0) {
+        return Ok(NodeStepResult {
+            kind: learning::build_paused_step_kind(node, worker, node.bound.lower.as_ref(), None),
+            emitted_cuts: Vec::new(),
+            last_primals: None,
+        });
+    }
+    let propagated_ok = learning::propagate_node_with_stop(
+        spec,
+        node,
+        worker,
+        tables.clauses.as_deref_mut(),
+        prop_stop,
+    )?;
     if !propagated_ok {
         worker.pending.metrics.nodes_processed =
             worker.pending.metrics.nodes_processed.saturating_add(1);
@@ -311,26 +309,29 @@ pub(super) fn run_node_step_inner(
     let mut pass = 0_usize;
 
     let kind = loop {
-        let (mut lp_outcome, cut_basis) = eval::solve_relaxation_with_tree_cuts_and_basis(
-            eval::RelaxSolveRequest {
-                ctx: spec.ctx,
-                node,
-                mip: worker.policies.mip,
-                tree_cuts_enabled: spec.tree_cuts_enabled,
-                incumbent_bound: spec.incumbent_bound,
-                lp_cutoff,
-                cancel: tables.cancel,
-            },
-            &worker.relaxation.trail,
-            &mut worker.relaxation.lp,
-            eval::RelaxSolveTargets {
-                cut_pool: tables.cut_pool.as_deref_mut(),
-                metrics: &mut worker.pending.metrics,
-                emitted_cuts: &mut artifacts.emitted_cuts,
-                applied_cut_refs: &mut artifacts.applied_cut_refs,
-            },
-            (&mut worker.tree_cuts, &mut worker.policies.cut_scheduler),
-            &mut worker.runtime.clock,
+        let lp_stop = learning::node_stop_remaining(
+            step_start_sub,
+            spec.stop_sub_ticks,
+            &worker.runtime.clock,
+        );
+        if lp_stop == Some(0) {
+            break learning::build_paused_step_kind(node, worker, node.bound.lower.as_ref(), None);
+        }
+        let relax_req = eval::RelaxSolveRequest {
+            ctx: spec.ctx,
+            node,
+            mip: worker.policies.mip,
+            tree_cuts_enabled: spec.tree_cuts_enabled,
+            incumbent_bound: spec.incumbent_bound,
+            lp_cutoff,
+            cancel: tables.cancel,
+        };
+        let (mut lp_outcome, cut_basis) = learning::solve_relax_with_stop(
+            relax_req,
+            worker,
+            tables.cut_pool.as_deref_mut(),
+            &mut artifacts,
+            lp_stop,
         )?;
         if pass == 0 {
             let pass0_cost = worker
@@ -368,6 +369,14 @@ pub(super) fn run_node_step_inner(
             session::LpOutcome::Infeasible {
                 verified: false, ..
             } => {
+                if learning::node_stop_remaining(
+                    step_start_sub,
+                    spec.stop_sub_ticks,
+                    &worker.runtime.clock,
+                ) == Some(0)
+                {
+                    break learning::paused_or_dominated(spec, node, worker);
+                }
                 break match spawn::resolve_unsolved_continuation(
                     spawn::UnsolvedRequest {
                         ctx: spec.ctx,
@@ -399,6 +408,14 @@ pub(super) fn run_node_step_inner(
             ref unsolved @ session::LpOutcome::Unsolved { .. } => {
                 node.bound.lower =
                     state::merge_unsolved_lower(spec.ctx, node.bound.lower.as_ref(), unsolved);
+                if learning::node_stop_remaining(
+                    step_start_sub,
+                    spec.stop_sub_ticks,
+                    &worker.runtime.clock,
+                ) == Some(0)
+                {
+                    break learning::paused_or_dominated(spec, node, worker);
+                }
                 break match spawn::resolve_unsolved_continuation(
                     spawn::UnsolvedRequest {
                         ctx: spec.ctx,
@@ -465,6 +482,14 @@ pub(super) fn run_node_step_inner(
                 if is_node_bound_dominated(spec, node_lb.as_ref()) {
                     break NodeStepKind::ClosedDominated;
                 }
+                if learning::node_stop_remaining(
+                    step_start_sub,
+                    spec.stop_sub_ticks,
+                    &worker.runtime.clock,
+                ) == Some(0)
+                {
+                    break learning::build_paused_step_kind(node, worker, node_lb.as_ref(), None);
+                }
                 if let Some(inc) = spec.incumbent_bound
                     && !cert_policy::CertificationPolicy::from_policy(worker.policies.mip.cert)
                         .emit_vipr_certificate
@@ -529,6 +554,11 @@ pub(super) fn run_node_step_inner(
                         .spent_sub_ticks()
                         .saturating_sub(resolve_start_sub);
                     let can_resolve_more = !worker.runtime.clock.is_frame_expired()
+                        && learning::node_stop_remaining(
+                            step_start_sub,
+                            spec.stop_sub_ticks,
+                            &worker.runtime.clock,
+                        ) != Some(0)
                         && !clock::CancelToken::any_cancelled(tables.cancel)
                         && resolve_elapsed < resolve_budget_sub;
                     if worker.pending.metrics.tightenings > tight_before && can_resolve_more {
@@ -587,7 +617,7 @@ pub(super) fn run_node_step_inner(
                         &primal,
                         lp_cutoff,
                     ),
-                    pass,
+                    (pass, step_start_sub),
                     &mut artifacts,
                 )? {
                     OptimalDisposition::Finished(finished) => {

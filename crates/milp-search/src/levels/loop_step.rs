@@ -263,7 +263,7 @@ pub(super) fn run_level_block_passes(
                 } | search::SolveStatus::UnsettledStopped {
                     reason: clock::StopReason::WorkLimit
                 }
-            ) && hard_reached;
+            ) && (hard_reached || hard_hit_possible);
             if stopped_by_hard_limit {
                 level_events.record_bound_quiet(b_idx, res.outcome.best_dual_bound.as_ref());
             } else {

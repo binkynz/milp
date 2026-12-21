@@ -183,6 +183,12 @@ impl super::ReliabilitySelector {
                     continue;
                 }
                 let elapsed = sb_frame.elapsed_sub_ticks();
+                if sb_frame.is_expired() && elapsed < hard_cap {
+                    self.probe_cache.evict_node(node_key);
+                    return Err(branch::BranchError::Stopped {
+                        reason: clock::StopReason::WorkLimit,
+                    });
+                }
                 if elapsed >= budget.work_cap
                     || sb_frame.is_expired()
                     || probes_done >= budget.max_probes
@@ -401,6 +407,12 @@ impl super::ReliabilitySelector {
                     }
                 }
                 probed_scores.push(evaluated);
+            }
+            if sb_frame.is_expired() && sb_frame.elapsed_sub_ticks() < hard_cap {
+                self.probe_cache.evict_node(node_key);
+                return Err(branch::BranchError::Stopped {
+                    reason: clock::StopReason::WorkLimit,
+                });
             }
             let _ = sb_frame.finish();
 
