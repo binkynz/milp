@@ -91,7 +91,7 @@ impl ConflictAdj {
                 rows = sr_rows;
                 scope = joined;
             }
-            out.add_clique(valid_members, rows, scope, work);
+            out.add_clique(env, valid_members, rows, scope, work);
         }
 
         // 2. Extract packing cliques (`len >= 2`) from binary bases (stripping fixed binaries and
@@ -187,7 +187,7 @@ impl ConflictAdj {
                 rows = sr_rows;
                 scope = joined;
             }
-            out.add_clique(pair, rows, scope, work);
+            out.add_clique(env, pair, rows, scope, work);
         }
 
         Some(out)
@@ -201,12 +201,18 @@ impl ConflictAdj {
 
     fn add_clique(
         &mut self,
+        env: &separate::SeparationEnv<'_>,
         members: Vec<structure::BinaryLiteral>,
         rows: Vec<(cp::RowPremise, i128)>,
         scope: validity::Validity,
         work: &mut u64,
     ) {
-        let linear_rows = rows.clone();
+        let linear_rows = if !rows.is_empty() && clique_rows_exact_unit(env, &members, &rows, scope)
+        {
+            rows.clone()
+        } else {
+            Vec::new()
+        };
         self.push_indexed_clique(
             IndexedClique {
                 members,
@@ -283,6 +289,35 @@ impl ConflictAdj {
     pub(super) fn literals(&self) -> impl Iterator<Item = structure::BinaryLiteral> + '_ {
         self.lit_to_cliques.keys().copied()
     }
+}
+
+fn clique_rows_exact_unit(
+    env: &separate::SeparationEnv<'_>,
+    members: &[structure::BinaryLiteral],
+    rows: &[(cp::RowPremise, i128)],
+    scope: validity::Validity,
+) -> bool {
+    let mut terms = Vec::with_capacity(members.len());
+    let mut upper = 1_i128;
+    for &lit in members {
+        let Some((term, cnst)) = separate::literal_restore(lit, 1) else {
+            return false;
+        };
+        let Some(next_u) = upper.checked_sub(cnst) else {
+            return false;
+        };
+        upper = next_u;
+        terms.push(term);
+    }
+    let comb = cp::CombinedProof::new(rows.to_vec(), Vec::new(), 1, cp::RoundMode::Exact);
+    crate::exact::is_combined_proof_certifiable(
+        env.model.problem,
+        env.relaxation.col_sides,
+        scope,
+        &terms,
+        upper,
+        &comb,
+    )
 }
 
 fn extract_binary_packing(

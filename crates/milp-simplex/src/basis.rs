@@ -325,6 +325,16 @@ impl Basis {
             return Ok(true);
         }
 
+        if state.moved().has_large_jump(1.0e4) {
+            self.maintenance.trust.distrust();
+            pricing.invalidate();
+            state.lose_moved();
+            self.maintenance
+                .recompute
+                .primal(&mut self.inverse, scaling, state)?;
+            return Ok(false);
+        }
+
         if state.moved().has_nonbasics() {
             self.workspace
                 .ftran_moved(&mut self.inverse, scaling, state)?;

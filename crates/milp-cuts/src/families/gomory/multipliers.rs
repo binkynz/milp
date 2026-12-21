@@ -372,6 +372,20 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         if !ok {
             continue;
         }
+        let rem_comp = rounding.rem_comp();
+        if rem_comp > 1 {
+            let mut scaled_ok = true;
+            for (_, w) in &mut local_row_premises {
+                let Some(next) = w.checked_mul(rem_comp) else {
+                    scaled_ok = false;
+                    break;
+                };
+                *w = next;
+            }
+            if !scaled_ok {
+                continue;
+            }
+        }
         if gomory_tableau::push_net_row_premises(
             &activities,
             &multipliers,
@@ -379,7 +393,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
             gomory_tableau::RowPremiseScale {
                 sign,
                 k,
-                rem_comp: rounding.rem_comp(),
+                rem_comp,
                 divisor,
             },
             &mut local_row_premises,
@@ -397,24 +411,33 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                 u64::try_from(local_row_premises.len().saturating_add(col_premises.len()))
                     .unwrap_or(u64::MAX),
             );
-        gomory_tableau::unscale_rem_comp(
+        // Both branches keep denominator `divisor`: `unscale_rem_comp` either divides all four
+        // arrays (`x_terms`, `rhs`, `col_premises`, `local_row_premises`) by `rem_comp` together
+        // or leaves all four scaled by `rem_comp`.
+        let _ = gomory_tableau::unscale_rem_comp(
             &mut x_terms,
             &mut rhs,
             &mut col_premises,
-            rounding.rem_comp(),
+            &mut local_row_premises,
+            rem_comp,
         );
         let Some(deriv) = exact::Derivation::raw_exact(x_terms, rhs) else {
             continue;
         };
         let finalize_ops = u64::try_from(deriv.len()).unwrap_or(u64::MAX);
         *work = work.saturating_add(finalize_ops);
+        let round_mode = if deriv.all_integer(ctx.env.model.problem) {
+            cut_proof::RoundMode::IntegerRounded
+        } else {
+            cut_proof::RoundMode::Exact
+        };
         let proof = cut_proof::CutProof::combined(
             joined_validity,
             cut_proof::CombinedProof::new(
                 local_row_premises.clone(),
                 col_premises.clone(),
                 divisor,
-                cut_proof::RoundMode::Exact,
+                round_mode,
             ),
         );
         let mut cut_opt = separate::finalize_cut_with_fallback(
@@ -439,7 +462,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                     row_premises: local_row_premises,
                     col_premises,
                     divisor,
-                    round_mode: cut_proof::RoundMode::Exact,
+                    round_mode,
                 },
                 work,
             )
@@ -481,4 +504,139 @@ pub(super) fn derive_gmi_cut_from_multipliers(
     }
 
     best_cut
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::{clock, domain};
+    use milp_model::kernel::{cut_proof, model, structure};
+    use milp_model::lp_bridge::basis;
+    use milp_model::policy;
+
+    use super::derive_gmi_cut_from_multipliers;
+    use crate::env as separate;
+    use crate::exact;
+    use crate::families::gomory::CandidateRow;
+    use crate::families::gomory::tableau as gomory_tableau;
+
+    #[test]
+    fn finalize_repaired_vipr_preserves_divisor_and_round_mode_when_rem_comp_unscaled() {
+        // 5*x0 + 500*x1 + 2*x2 <= 6, x in [0, 10] integer.
+        // For k = 1, divisor = 5, rhs = 6 => q0 = 1, r0 = 1, rem_comp = 4.
+        // MIR terms are 4*x0 + 400*x1 + 1*x2 <= 4 (unscale_rem_comp returns false since 1 % 4 != 0).
+        // With max_range = 100, finalize_repaired relaxes x2 >= 0 to 4*x0 + 400*x1 <= 4,
+        // GCD-reduces by 4 to x0 + 100*x1 <= 1 with CombinedProof.divisor = 5 * 4 = 20,
+        // rows = [(r0, 4)], and RoundMode::IntegerRounded.
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let x2 = b.add_integer(0, 10).expect("x2");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 5), (x1, 500), (x2, 2)],
+                domain::Range::AtMost(6),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [0.2_f64, 0.01_f64, 0.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_certified(policy::CertifiedMode::Vipr);
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Lower),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let row_statuses = [Some(basis::BasisStatus::Upper)];
+        let active_cuts = BTreeMap::new();
+        let ctx = gomory_tableau::GomoryContext {
+            env: &env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 0.01,
+                min_eff: 0.0,
+                max_support: 10,
+                max_range: 100,
+            },
+        };
+        let cand = CandidateRow {
+            position_slot: 0,
+            var: gomory_tableau::TableauVar::Column(x0),
+            score: 0.2,
+        };
+        let mut work = 0_u64;
+        let cut = derive_gmi_cut_from_multipliers(
+            &ctx,
+            cand,
+            vec![(gomory_tableau::TableauRowOrigin::Problem(r0), 1)],
+            &col_sides,
+            &mut work,
+        )
+        .expect("VIPR must accept repaired GMI cut with rem_comp > 1 && !unscaled");
+
+        assert_eq!(cut.terms(), &[(x0, 1), (x1, 100)]);
+        assert_eq!(cut.upper(), 1);
+        assert!(matches!(
+            &cut.proof().evidence,
+            cut_proof::ProofEvidence::Combined(_)
+        ));
+        if let cut_proof::ProofEvidence::Combined(comb) = &cut.proof().evidence {
+            assert_eq!(comb.divisor, 20);
+            assert_eq!(comb.round, cut_proof::RoundMode::IntegerRounded);
+            assert_eq!(
+                comb.rows,
+                vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 6),
+                    4
+                )]
+            );
+            let terms_i128: Vec<(column::Id, i128)> = cut
+                .terms()
+                .iter()
+                .map(|&(c, v)| (c, i128::from(v)))
+                .collect();
+            assert!(exact::is_combined_proof_certifiable(
+                &prob,
+                &col_sides,
+                cut.proof().validity,
+                &terms_i128,
+                i128::from(cut.upper()),
+                comb,
+            ));
+            // Double-counting rem_comp in the divisor (5 * 4 * 4 = 80) must fail exact verification.
+            let mut wrong_div = comb.clone();
+            wrong_div.divisor = 80;
+            assert!(!exact::is_combined_proof_certifiable(
+                &prob,
+                &col_sides,
+                cut.proof().validity,
+                &terms_i128,
+                i128::from(cut.upper()),
+                &wrong_div,
+            ));
+        }
+    }
 }

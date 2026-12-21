@@ -389,7 +389,7 @@ impl Dual {
             let _ = state
                 .price()
                 .ensure_feasible(state.partition(), state.domain(), tolerance)?;
-            if priced {
+            if priced && basis.trust().accept() == maintenance::Accept::Carry {
                 basis.audit(state, scaling)?;
             }
         }

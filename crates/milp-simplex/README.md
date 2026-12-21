@@ -22,7 +22,7 @@ dependencies. Organizes `model`, `policy`, `session`, `solve`, `bound`, `cert`, 
 ## Examples
 
 ```sh
-cargo run -p milp-simplex --example quickstart
+cargo run -p milp-simplex --example simplex_quickstart
 cargo run -p milp-simplex --example incremental
 cargo run -p milp-simplex --example certificates
 ```

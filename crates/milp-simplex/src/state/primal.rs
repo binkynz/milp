@@ -289,6 +289,16 @@ impl Moved {
         !self.nonbasics.is_empty()
     }
 
+    // True if any tracked nonbasic move jumps sharply in magnitude, risking catastrophic
+    // cancellation under incremental `ftran_moved` updates or subsequent pivots.
+    pub(crate) fn has_large_jump(&self, factor: f64) -> bool {
+        self.nonbasics.values().any(|&(origin, current)| {
+            let delta = (current - origin).abs();
+            let limit = factor * (1.0 + origin.abs().min(current.abs()));
+            !delta.is_finite() || !limit.is_finite() || delta > limit
+        })
+    }
+
     // Net-moved nonbasics in variable order, each with its delta from the last settled value.
     pub(crate) fn nonbasics(&self) -> impl Iterator<Item = (slot::Var, f64)> + '_ {
         self.nonbasics
@@ -322,5 +332,38 @@ impl Clone for Moved {
         self.basics.clone_from(&source.basics);
         self.tracking = source.tracking;
         self.limit = source.limit;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::index::Key as _;
+
+    use super::Moved;
+    use crate::slot;
+
+    #[test]
+    fn moved_has_large_jump_detects_cancellation_risk() {
+        let mut moved = Moved::new(16);
+        assert!(!moved.has_large_jump(1.0e4));
+
+        // Moderate move within tolerance does not trigger recompute.
+        moved
+            .nonbasics
+            .insert(slot::Var::from_slot(0), (1.0, 100.0));
+        assert!(!moved.has_large_jump(1.0e4));
+
+        // Large jump relative to `1.0 + min(|origin|, |current|)` triggers recompute.
+        moved
+            .nonbasics
+            .insert(slot::Var::from_slot(1), (0.0, 1.0e5));
+        assert!(moved.has_large_jump(1.0e4));
+
+        // Non-finite delta always triggers recompute.
+        moved.nonbasics.clear();
+        moved
+            .nonbasics
+            .insert(slot::Var::from_slot(2), (0.0, f64::INFINITY));
+        assert!(moved.has_large_jump(1.0e4));
     }
 }

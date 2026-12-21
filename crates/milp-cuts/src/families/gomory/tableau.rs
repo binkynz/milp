@@ -480,7 +480,7 @@ pub(super) fn push_net_row_premises(
             Some(&rest) => eff_mult
                 .checked_mul(scale.rem_comp)?
                 .checked_add(rest.checked_mul(scale.divisor)?)?,
-            None => eff_mult,
+            None => eff_mult.checked_mul(scale.rem_comp)?,
         };
         if net_mult == 0 {
             continue;
@@ -517,16 +517,22 @@ pub(super) fn unscale_rem_comp(
     terms: &mut [(column::Id, i128)],
     rhs: &mut i128,
     col_premises: &mut [(cut_proof::ColumnPremise, i128)],
+    row_premises: &mut [(cut_proof::RowPremise, i128)],
     rem_comp: i128,
-) {
-    if rem_comp <= 1
-        || rhs.rem_euclid(rem_comp) != 0
+) -> bool {
+    if rem_comp <= 1 {
+        return true;
+    }
+    if rhs.rem_euclid(rem_comp) != 0
         || terms.iter().any(|&(_, c)| c.rem_euclid(rem_comp) != 0)
         || col_premises
             .iter()
             .any(|&(_, w)| w.rem_euclid(rem_comp) != 0)
+        || row_premises
+            .iter()
+            .any(|&(_, w)| w.rem_euclid(rem_comp) != 0)
     {
-        return;
+        return false;
     }
     for (_, c) in terms {
         *c /= rem_comp;
@@ -535,6 +541,10 @@ pub(super) fn unscale_rem_comp(
     for (_, w) in col_premises {
         *w /= rem_comp;
     }
+    for (_, w) in row_premises {
+        *w /= rem_comp;
+    }
+    true
 }
 
 #[cfg(test)]

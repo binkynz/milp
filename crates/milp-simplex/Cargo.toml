@@ -30,3 +30,7 @@ trybuild.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "simplex_quickstart"
+path = "examples/quickstart.rs"

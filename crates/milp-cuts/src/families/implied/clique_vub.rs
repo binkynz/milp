@@ -18,6 +18,67 @@ pub(super) struct CliqueAnchorTarget<'a> {
     pub(super) target_col: column::Id,
 }
 
+fn vub_rows_exact_linear(
+    env: &separate::SeparationEnv<'_>,
+    col: column::Id,
+    rel: &VarBoundRelation,
+    scope: validity::Validity,
+) -> bool {
+    let Some(cap) = rel.hi_off.checked_sub(rel.lo_off) else {
+        return false;
+    };
+    let Some(neg_cap) = cap.checked_neg() else {
+        return false;
+    };
+    let Some(((bin_col, bin_coeff), bin_cnst)) = separate::literal_restore(rel.lit, neg_cap) else {
+        return false;
+    };
+    let Some(upper) = rel.lo_off.checked_sub(bin_cnst) else {
+        return false;
+    };
+    let comb = pf::CombinedProof::new(rel.rows.clone(), rel.cols.clone(), 1, pf::RoundMode::Exact);
+    exact::is_combined_proof_certifiable(
+        env.model.problem,
+        env.relaxation.col_sides,
+        scope,
+        &[(col, 1), (bin_col, bin_coeff)],
+        upper,
+        &comb,
+    )
+}
+
+fn clique_rows_exact_linear(
+    env: &separate::SeparationEnv<'_>,
+    members: &[structure::BinaryLiteral],
+    rows: &[(pf::RowPremise, i128)],
+    scope: validity::Validity,
+) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    let mut terms = Vec::with_capacity(members.len());
+    let mut upper = 1_i128;
+    for &lit in members {
+        let Some((term, cnst)) = separate::literal_restore(lit, 1) else {
+            return false;
+        };
+        let Some(next_u) = upper.checked_sub(cnst) else {
+            return false;
+        };
+        upper = next_u;
+        terms.push(term);
+    }
+    let comb = pf::CombinedProof::new(rows.to_vec(), Vec::new(), 1, pf::RoundMode::Exact);
+    exact::is_combined_proof_certifiable(
+        env.model.problem,
+        env.relaxation.col_sides,
+        scope,
+        &terms,
+        upper,
+        &comb,
+    )
+}
+
 fn push_clique_other_member_bounds(
     members: &[structure::BinaryLiteral],
     lit_a: structure::BinaryLiteral,
@@ -104,6 +165,13 @@ pub(super) fn emit_lower_anchored_clique_vub(
         else {
             return;
         };
+        if env.is_certified_vipr()
+            && (!vub_rows_exact_linear(env, target.target_col, rel_a, val)
+                || !vub_rows_exact_linear(env, target.target_col, rel_b, val)
+                || !clique_rows_exact_linear(env, &target.rec.members, target.clique_rows, val))
+        {
+            return;
+        }
         let mut p_zero: Vec<_> = rel_a
             .rows
             .iter()
@@ -292,6 +360,13 @@ fn emit_upper_pair_split_cut(
     else {
         return;
     };
+    if env.is_certified_vipr()
+        && (!vub_rows_exact_linear(env, target.target_col, rel_a, val)
+            || !vub_rows_exact_linear(env, target.target_col, rel_b, val)
+            || !clique_rows_exact_linear(env, &target.rec.members, target.clique_rows, val))
+    {
+        return;
+    }
 
     let Some(((col_a, coeff_a), cnst_a)) = separate::literal_restore(lit_a, cap_a) else {
         return;

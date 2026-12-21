@@ -29,6 +29,7 @@ pub use self::bounds::{
     read_session_col_bound_sides, read_session_row_bound_sides,
 };
 use self::coarsen::update_proof_for_coarsening;
+pub(crate) use self::coarsen::{certifiable_combined_proof, is_combined_proof_certifiable};
 pub use self::mir::MirRounding;
 pub(crate) use self::shifted::ShiftedIntVar;
 
@@ -397,18 +398,24 @@ impl Derivation {
         )?;
         let coeff_safe = 1_u128 << 40;
         let rhs_safe = u128::from(domain::BOUND_LIMIT.unsigned_abs());
-        if let Some(cut) = reduced.try_build_cut(slot, gcd_proof.clone(), coeff_safe, rhs_safe) {
-            return Some(cut);
+        let built = if let Some(cut) =
+            reduced.try_build_cut(slot, gcd_proof.clone(), coeff_safe, rhs_safe)
+        {
+            cut
+        } else {
+            // Exact power-of-two upward relaxation when coefficients exceed LP solver limits.
+            reduced.build_cut_bounded_dynamism_with_fallback_inner(
+                slot,
+                ctx,
+                gcd_proof,
+                coeff_safe,
+                &mut fallback,
+            )?
+        };
+        if matches!(ctx.certified, policy::CertifiedMode::Vipr) {
+            return verify_vipr_cut(&ctx, built);
         }
-
-        // Exact power-of-two upward relaxation when coefficients exceed LP solver limits.
-        reduced.build_cut_bounded_dynamism_with_fallback_inner(
-            slot,
-            ctx,
-            gcd_proof,
-            coeff_safe,
-            &mut fallback,
-        )
+        Some(built)
     }
 
     pub(super) fn try_build_cut(
@@ -441,6 +448,61 @@ impl Derivation {
         let rhs = i64::try_from(self.upper).ok()?;
 
         cut::Cut::new(slot, terms, rhs, proof)
+    }
+}
+
+pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Option<cut::Cut> {
+    match &built.proof().evidence {
+        pf::ProofEvidence::Combined(comb) => {
+            let terms_i128: Vec<(column::Id, i128)> = built
+                .terms()
+                .iter()
+                .map(|&(col, c)| (col, i128::from(c)))
+                .collect();
+            let upper_i128 = i128::from(built.upper());
+            let fixed = certifiable_combined_proof(
+                ctx.problem,
+                ctx.bound_sides,
+                built.proof().validity,
+                &terms_i128,
+                upper_i128,
+                comb,
+            )?;
+            if &fixed == comb {
+                Some(built)
+            } else {
+                cut::Cut::new(
+                    built.slot(),
+                    built.terms().to_vec(),
+                    built.upper(),
+                    pf::CutProof::combined(built.proof().validity, fixed),
+                )
+            }
+        }
+        pf::ProofEvidence::Split(split) => {
+            if split.disjunction.is_empty()
+                || split.floor.checked_add(1).is_none()
+                || !split.disjunction.iter().any(|&(_, c)| c != 0)
+                || !split.disjunction.iter().all(|&(col, c)| {
+                    c == 0
+                        || ctx
+                            .problem
+                            .columns()
+                            .get(col)
+                            .is_some_and(|info| info.integrality() == column::Integrality::Integer)
+                })
+                || split
+                    .arms
+                    .iter()
+                    .any(|arm| arm.divisor <= 0 || arm.premises.iter().any(|&(_, w)| w < 0))
+            {
+                None
+            } else {
+                Some(built)
+            }
+        }
+        pf::ProofEvidence::Relaxed(_) => None,
+        _ => Some(built),
     }
 }
 

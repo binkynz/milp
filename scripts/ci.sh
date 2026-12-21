@@ -187,7 +187,7 @@ for ex in \
   lazy_constraints vipr_proof mps_solve; do
   "${ex_dir}/${ex}" >/dev/null
 done
-cargo run --profile ci -p milp-simplex --example quickstart >/dev/null
+cargo run --profile ci -p milp-simplex --example simplex_quickstart >/dev/null
 cargo run --profile ci -p milp --all-features --example quickstart >/dev/null
 
 step "cargo-deny"

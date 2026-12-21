@@ -62,13 +62,17 @@ impl Derivation {
             ctx.certified,
         )?;
 
-        reduced.build_cut_bounded_dynamism_with_fallback_inner(
+        let built = reduced.build_cut_bounded_dynamism_with_fallback_inner(
             slot,
             ctx,
             gcd_proof,
             max_dynamism,
             &mut fallback,
-        )
+        )?;
+        if matches!(ctx.certified, policy::CertifiedMode::Vipr) {
+            return super::verify_vipr_cut(&ctx, built);
+        }
+        Some(built)
     }
 
     pub(super) fn build_cut_bounded_dynamism_with_fallback_inner(
