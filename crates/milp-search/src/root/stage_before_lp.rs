@@ -49,6 +49,7 @@ pub(super) fn run_stage_before_lp(
                 execution: rctx.execution,
                 decision: gate_decision,
                 exact_held: rctx.exact_held,
+                ablation: rmut.heur_scheduler.ablation_overrides(),
                 outer_cap_sub_ticks: rctx.schedule.pre_lp_cap.map(|cap| cap.sub_ticks().max(1)),
                 cancel: rctx.cancel,
             },

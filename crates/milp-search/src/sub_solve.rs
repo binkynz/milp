@@ -9,7 +9,7 @@ use milp_core::{clock, exec, problem};
 use milp_exact::number;
 use milp_heur::{self as heur, sub_presolve, submip};
 use milp_model::kernel::metrics;
-use milp_model::policy;
+use milp_model::{ablation, policy};
 use milp_presolve::record as presolve_record;
 
 use crate::branch;
@@ -362,6 +362,7 @@ impl submip::SubSolveRunner for SearchSubSolveRunner {
                 warm_start_points: Vec::new(),
                 historical_sub_ticks: 0,
                 historical_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
+                ablation: ablation::AblationOverrides::default(),
             },
             &sub_policy,
             &execution,

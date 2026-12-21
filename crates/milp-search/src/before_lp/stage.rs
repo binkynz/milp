@@ -6,7 +6,7 @@ use milp_core::{clock, exec};
 use milp_exact::number;
 use milp_heur::{self as heur, adapter, scheduler, suite};
 use milp_model::kernel::{metrics, regime};
-use milp_model::policy;
+use milp_model::{ablation, policy};
 
 use super::job;
 use crate::branch::state;
@@ -74,8 +74,14 @@ pub(super) fn run_stage(
     } else {
         None
     };
-    let job_spec_for = move |_job_index: usize| {
-        let job_budget = stage_plan.job_budget_for_index();
+    let ablation_arc: Arc<ablation::AblationOverrides> =
+        Arc::new(heur_scheduler.ablation_overrides().clone());
+    let ablation_for_spec = Arc::clone(&ablation_arc);
+    let job_spec_for = move |rule: heur::RuleFamily| {
+        let base_budget = stage_plan.job_budget_for_index();
+        let job_budget = ablation_for_spec
+            .apply_to_budget(rule.component_id(), base_budget)
+            .max(1);
         let completion_headroom =
             sibling_cap.map_or(0, |cap| cap.min(job_budget.max(sibling_floor)));
         job::JobSpec {
@@ -110,9 +116,15 @@ pub(super) fn run_stage(
             .max(1)
         }
     });
-    let frame_cap_for = move |job_spec: job::JobSpec, _job_index: usize| {
+    let ablation_for_cap = Arc::clone(&ablation_arc);
+    let frame_cap_for = move |job_spec: job::JobSpec, rule: heur::RuleFamily| {
         let (num, den) = stage_plan.job_weight_fraction();
-        let share = stage_outer_rem.map(|rem| (rem.saturating_mul(num) / den).max(1));
+        let share = stage_outer_rem.map(|rem| {
+            let base_share = (rem.saturating_mul(num) / den).max(1);
+            ablation_for_cap
+                .apply_to_budget(rule.component_id(), base_share)
+                .max(1)
+        });
         clip_to_budget(job_spec.frame_sub_ticks, share)
     };
 
@@ -122,15 +134,15 @@ pub(super) fn run_stage(
                 break;
             }
             let view = gate_clk.view();
-            if !heur_manager.can_run(rule, &view) {
+            if !heur_scheduler.is_rule_enabled(rule) || !heur_manager.can_run(rule, &view) {
                 continue;
             }
             heur_manager.begin_call(rule, &view);
-            let job_spec = job_spec_for(job_index);
+            let job_spec = job_spec_for(rule);
             let job_out = run_pre_lp_job(job::JobRequest {
                 job_index,
                 spec: job_spec,
-                frame_cap_sub_ticks: frame_cap_for(job_spec, job_index),
+                frame_cap_sub_ticks: frame_cap_for(job_spec, rule),
                 stop_sub_ticks: search::remaining_work_sub_ticks(req.mip_policy, global_clock),
                 km,
                 structure: &req.ctx.problems.structure,
@@ -166,7 +178,10 @@ pub(super) fn run_stage(
         let stage_view = gate_clk.view();
         jobs.iter()
             .enumerate()
-            .filter_map(|(idx, &rule)| heur_manager.can_run(rule, &stage_view).then_some(idx))
+            .filter_map(|(idx, &rule)| {
+                (heur_scheduler.is_rule_enabled(rule) && heur_manager.can_run(rule, &stage_view))
+                    .then_some(idx)
+            })
             .collect()
     };
     if eligible_indices.is_empty() {
@@ -189,32 +204,31 @@ pub(super) fn run_stage(
         req.ctx.objective.active_slot,
         *req.mip_policy,
     );
-    let (ablation_owned, cancel_owned, seed_arc) = (
-        heur_scheduler.ablation_overrides().clone(),
-        req.cancel.cloned(),
-        req.seed.clone(),
-    );
+    let (cancel_owned, seed_arc) = (req.cancel.cloned(), req.seed.clone());
     let stop_sub_ticks = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
     let eligible_arc = Arc::new(eligible_indices);
     let raw_res = race_exec.execute_epoch(exec::SolveId::new(1), req.cancel, move |wid| {
         let mut outs = Vec::new();
         let mut worker_spent = 0_u64;
         for &job_index in eligible_arc.iter().skip(wid.index()).step_by(workers) {
+            let Some(&rule) = jobs.get(job_index) else {
+                continue;
+            };
             let job_stop = stop_sub_ticks.map(|rem| rem.saturating_sub(worker_spent));
             if job_stop == Some(0) {
                 break;
             }
-            let job_spec = job_spec_for(job_index);
+            let job_spec = job_spec_for(rule);
             let job_out = run_pre_lp_job(job::JobRequest {
                 job_index,
                 spec: job_spec,
-                frame_cap_sub_ticks: frame_cap_for(job_spec, job_index),
+                frame_cap_sub_ticks: frame_cap_for(job_spec, rule),
                 stop_sub_ticks: job_stop,
                 km: &km_arc,
                 structure: &struct_arc,
                 active_slot,
                 mip_policy: &policy_copy,
-                ablation: &ablation_owned,
+                ablation: &ablation_arc,
                 seed: seed_arc.as_deref(),
                 cancel: cancel_owned.as_ref(),
             })?;

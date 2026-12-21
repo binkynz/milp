@@ -231,6 +231,7 @@ pub(super) fn run_level_block_passes(
                 warm_start_points: block.warm_starts.clone(),
                 historical_sub_ticks: acc.cumulative_sub_ticks,
                 historical_stats: acc.cumulative_stats,
+                ablation: acc.total_heur.ablation_overrides().clone(),
             };
 
             let controlled = coordinator::solve_single_level_with_control(

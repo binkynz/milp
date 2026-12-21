@@ -8,7 +8,7 @@ use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, cut, metrics};
 use milp_model::lp_bridge::{basis, direct};
-use milp_model::policy;
+use milp_model::{ablation, policy};
 
 use crate::branch::{self, pseudocost, reduced_costs, state};
 #[cfg(feature = "vipr")]
@@ -158,6 +158,7 @@ pub(crate) struct SingleLevelInput {
     pub(crate) warm_start_points: Vec<Vec<number::Rational>>,
     pub(crate) historical_sub_ticks: u64,
     pub(crate) historical_stats: clock::UnweightedStats,
+    pub(crate) ablation: ablation::AblationOverrides,
 }
 
 /// Complete single-level solve result carrying artifacts for `LexWorkingClone`.
@@ -226,7 +227,11 @@ pub(crate) fn solve_single_level_with_control(
         Some(ResumableBlockState::RootStage(s)) => s.prior_heur.clone(),
         Some(ResumableBlockState::ReadyForTree(s)) => s.prior_heur.clone(),
         Some(ResumableBlockState::TreeSearch(s)) => s.prior.heur.clone(),
-        None => heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur),
+        None => {
+            let mut sched = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+            sched.set_ablation_overrides(input.ablation.clone());
+            sched
+        }
     };
     let heur_delta = heur::scheduler::SchedulerDelta::new();
     let cert_pol = cert_policy::CertificationPolicy::from_policy(mip_policy.cert);

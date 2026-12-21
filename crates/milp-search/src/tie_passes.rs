@@ -118,6 +118,7 @@ pub(crate) fn resolve_optimal_face_ties(
             warm_start_points: vec![working_face.point.values.clone()],
             historical_sub_ticks: *req.cumulative_sub_ticks,
             historical_stats: *req.cumulative_stats,
+            ablation: req.heur_acc.ablation_overrides().clone(),
         };
 
         let res = coordinator::solve_single_level(

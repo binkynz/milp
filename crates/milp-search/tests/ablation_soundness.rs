@@ -59,3 +59,71 @@ fn search_request_with_ablation_defaults_empty_and_executes_cleanly() {
         milp_exact::number::Rational::from(2_i64)
     );
 }
+
+#[test]
+fn solve_with_ablation_disables_pre_lp_first_incumbent_rule_end_to_end() {
+    let mut mb = builder::Builder::new();
+    let origin = constraint::Origin::Model(constraint::Tag::new(0));
+    let vars: Vec<_> = (0..6).map(|_| mb.add_binary().expect("bin")).collect();
+    mb.add_linear_domain(
+        vars.iter().map(|&v| (v, 1_i64)).collect(),
+        domain::Range::AtLeast(2),
+        origin,
+    )
+    .expect("cover");
+    mb.add_level(
+        objective::Sense::Minimize,
+        vars.iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(i + 1).unwrap_or(1))),
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .expect("obj");
+    let prob = mb.build().expect("prob");
+
+    let mut pol = policy::MipPolicy::default();
+    pol.presolve.enabled = policy::Switch::Off;
+
+    let mut driver = search::KernelSearchDriver::new();
+    let mut obs = search::NullObserver;
+    let base_out = driver
+        .solve(
+            search::SearchRequest::new(&prob, &pol, exec::Execution::Inline),
+            &mut obs,
+        )
+        .expect("baseline solve succeeds");
+    assert_eq!(base_out.status, search::SolveStatus::Optimal);
+    let base_inc = base_out.incumbent.expect("baseline incumbent");
+    let winner = base_inc
+        .first_found()
+        .rule
+        .expect("baseline first incumbent comes from a heuristic rule");
+    assert_eq!(
+        base_inc.first_found().discovery.stage,
+        milp_heur::ExecutionStage::PreLp,
+        "expected pre-LP rule to find the baseline incumbent"
+    );
+
+    let mut ov = ablation::AblationOverrides::default();
+    ov.disable(winner.component_id());
+    let ablated_out = driver
+        .solve(
+            search::SearchRequest::new(&prob, &pol, exec::Execution::Inline).with_ablation(ov),
+            &mut obs,
+        )
+        .expect("ablated solve succeeds");
+    assert_eq!(ablated_out.status, search::SolveStatus::Optimal);
+    let ablated_inc = ablated_out.incumbent.expect("ablated incumbent");
+    assert_eq!(ablated_inc.point.objective, base_inc.point.objective);
+    assert_ne!(
+        ablated_inc.first_found().rule,
+        Some(winner),
+        "disabled pre-LP rule {winner:?} must not produce the first incumbent"
+    );
+    assert_ne!(
+        ablated_inc.found().rule,
+        Some(winner),
+        "disabled pre-LP rule {winner:?} must not produce the final incumbent"
+    );
+}

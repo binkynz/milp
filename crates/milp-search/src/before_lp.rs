@@ -46,7 +46,7 @@ use milp_core::{clock, domain, exec, problem};
 use milp_exact::number;
 use milp_heur::{self as heur, adapter, scheduler};
 use milp_model::kernel::{metrics, propagation, trail};
-use milp_model::policy;
+use milp_model::{ablation, policy};
 
 use crate::branch::state;
 use crate::{self as search};
@@ -195,6 +195,8 @@ pub(crate) struct BeforeLpExecRequest<'a> {
     pub(crate) execution: &'a exec::Execution,
     pub(crate) decision: GateDecision,
     pub(crate) exact_held: &'a [number::Rational],
+    /// Per-component deterministic ablation overrides applied to pre-LP jobs.
+    pub(crate) ablation: &'a ablation::AblationOverrides,
     /// Optional root stage cap bounding the whole pre-LP block (an outer limit frame).
     pub(crate) outer_cap_sub_ticks: Option<u64>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
@@ -318,6 +320,7 @@ impl BeforeLpGate {
     ) -> Result<BeforeLpOutcome, search::SearchError> {
         let mip_policy = req.mip_policy;
         let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        heur_scheduler.set_ablation_overrides(req.ablation.clone());
         let mut heur_delta = scheduler::SchedulerDelta::new();
         let mut delta = metrics::MetricsDelta::new();
         let km = &req.ctx.problems.kernel_model;
@@ -630,6 +633,7 @@ mod tests {
                     execution: &execution,
                     decision,
                     exact_held: &[],
+                    ablation: &milp_model::ablation::AblationOverrides::default(),
                     outer_cap_sub_ticks,
                     cancel: None,
                 },
@@ -1517,6 +1521,7 @@ mod tests {
                     execution: &exec,
                     decision,
                     exact_held: &[],
+                    ablation: &milp_model::ablation::AblationOverrides::default(),
                     outer_cap_sub_ticks: None,
                     cancel: None,
                 },
@@ -1625,5 +1630,141 @@ mod tests {
                         .saturating_add(clock::DetClock::SUB_TICKS_PER_TICK.saturating_mul(2))
             );
         }
+    }
+
+    #[test]
+    fn before_lp_gate_respects_ablation_disable_and_effort_scale() {
+        use milp_model::ablation;
+
+        let mut mb = problem::builder::Builder::new();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let vars: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        let x0 = vars.first().copied().unwrap();
+        let x1 = vars.get(1).copied().unwrap();
+        let x2 = vars.get(2).copied().unwrap();
+        mb.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(1), origin)
+            .unwrap();
+        mb.add_linear_domain(vec![(x1, 1), (x2, 1)], domain::Range::AtMost(1), origin)
+            .unwrap();
+        mb.add_linear_domain(vec![(x0, 1), (x2, 1)], domain::Range::AtMost(1), origin)
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            domain::Range::AtLeast(2),
+            origin,
+        )
+        .unwrap();
+        mb.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1)),
+            0,
+            problem::objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let mut pol = policy::MipPolicy::default();
+        pol.presolve.enabled = policy::Switch::Off;
+        let ctx = level_ctx(prob, &pol);
+
+        let mut disabled = ablation::AblationOverrides::default();
+        disabled.disable(ablation::ComponentId::Heur(ablation::HeurRuleId::Rounding));
+        disabled.disable(ablation::ComponentId::Heur(
+            ablation::HeurRuleId::FeasibilityJump,
+        ));
+        for workers in [1_u16, 4] {
+            let execution = pool_execution(workers);
+            let decision = before_lp::BeforeLpGate::decide(
+                &pol.search.before_lp_gate,
+                &pol.heur,
+                &ctx.problems.kernel_model,
+                false,
+                usize::from(workers),
+            );
+            let mut g_clk = clock::GlobalClock::new(pol.execution.family_weights());
+            let out = before_lp::BeforeLpGate::execute(
+                before_lp::BeforeLpExecRequest {
+                    ctx: &ctx,
+                    mip_policy: &pol,
+                    execution: &execution,
+                    decision,
+                    exact_held: &[],
+                    ablation: &disabled,
+                    outer_cap_sub_ticks: None,
+                    cancel: None,
+                },
+                &mut g_clk,
+            )
+            .expect("gate runs with disabled rules");
+            let sched = replay_delta(&out.heur_delta);
+            assert_eq!(sched.account(milp_heur::RuleFamily::Rounding).calls, 0);
+            assert_eq!(
+                sched.account(milp_heur::RuleFamily::FeasibilityJump).calls,
+                0
+            );
+            assert!(sched.account(milp_heur::RuleFamily::IntervalSweep).calls > 0);
+        }
+
+        let mut scaled = ablation::AblationOverrides::default();
+        scaled.set_scale(
+            ablation::ComponentId::Heur(ablation::HeurRuleId::FeasibilityJump),
+            250,
+        );
+        let base_ablation = ablation::AblationOverrides::default();
+        let decision = before_lp::BeforeLpGate::decide(
+            &pol.search.before_lp_gate,
+            &pol.heur,
+            &ctx.problems.kernel_model,
+            false,
+            1,
+        );
+        let before_lp::GateDecision::Run(plan) = decision else {
+            panic!("expected pre-LP plan");
+        };
+        let walk_plan = plan
+            .stages
+            .iter()
+            .find(|s| s.stage == before_lp::PreLpStage::WalkRepair)
+            .expect("walk plan");
+        let run_walk = |ov: &ablation::AblationOverrides| {
+            let mut g_clk = clock::GlobalClock::new(pol.execution.family_weights());
+            let out = before_lp::BeforeLpGate::execute(
+                before_lp::BeforeLpExecRequest {
+                    ctx: &ctx,
+                    mip_policy: &pol,
+                    execution: &exec::Execution::Inline,
+                    decision: before_lp::GateDecision::Run(before_lp::PreLpPlan {
+                        stages: [*walk_plan; 4],
+                        ..plan
+                    }),
+                    exact_held: &[],
+                    ablation: ov,
+                    outer_cap_sub_ticks: None,
+                    cancel: None,
+                },
+                &mut g_clk,
+            )
+            .expect("walk gate ok");
+            replay_delta(&out.heur_delta)
+                .account(milp_heur::RuleFamily::FeasibilityJump)
+                .work_spent_sub_ticks
+        };
+        let full_spent = run_walk(&base_ablation);
+        let scaled_spent = run_walk(&scaled);
+        let expected_budget = base_ablation
+            .apply_to_budget(
+                ablation::ComponentId::Heur(ablation::HeurRuleId::FeasibilityJump),
+                walk_plan.job_budget_for_index(),
+            )
+            .max(1);
+        assert!(expected_budget > 0);
+        assert!(
+            scaled_spent <= full_spent,
+            "scaled walk spent ({scaled_spent}) must not exceed unscaled ({full_spent})"
+        );
+        assert_eq!(
+            scaled_spent,
+            run_walk(&scaled),
+            "effort scaling must be deterministic"
+        );
     }
 }
