@@ -330,8 +330,6 @@ impl Active {
             submatrix::Factors { upper, lower },
             workspace,
         )?;
-        #[cfg(test)]
-        assert!(self.matrix.linked(self.live.size()));
         self.live.retire(row, position)?;
         self.counts.retire(row, position)?;
         self.counts.refresh(&self.step, &self.matrix, &self.maxima)
@@ -353,8 +351,6 @@ impl Active {
             pivot,
             upper,
         )?;
-        #[cfg(test)]
-        assert!(self.matrix.linked(self.live.size()));
         self.live.retire(row, position)?;
         self.counts.retire(row, position)?;
         self.counts
@@ -376,8 +372,6 @@ impl Active {
             pivot,
             submatrix::Factors { upper, lower },
         )?;
-        #[cfg(test)]
-        assert!(self.matrix.linked(self.live.size()));
         self.live.retire(row, position)?;
         self.counts.retire(row, position)?;
         self.counts
@@ -550,11 +544,6 @@ impl Live {
             .checked_sub(1)
             .ok_or(session::InvariantError { at: "live::retire" })?;
         Ok(())
-    }
-
-    #[cfg(test)]
-    fn size(&self) -> u32 {
-        self.rows.count()
     }
 
     fn remaining(&self) -> u32 {

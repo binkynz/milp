@@ -253,16 +253,6 @@ impl Session {
         &self.state
     }
 
-    #[cfg(test)]
-    pub(crate) fn shared_basis(&self) -> &shared_basis::Basis {
-        &self.basis
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shared_basis_mut(&mut self) -> &mut shared_basis::Basis {
-        &mut self.basis
-    }
-
     pub(crate) fn dual(&self) -> &dual::Dual {
         self.engines.dual()
     }
@@ -474,11 +464,6 @@ impl Session {
         upkeep.linear.price = self.state.take_upkeep();
         self.stats.counters.touched.absorb(upkeep);
     }
-
-    #[cfg(test)]
-    fn continuation(&self) -> driver::Continuation {
-        self.history.continuation
-    }
 }
 
 // Model, scaling, and configured solver settings.
@@ -622,9 +607,24 @@ pub(crate) mod tests {
 
     use milp_core::clock;
 
+    use crate::basis as shared_basis;
     use crate::model::{builder, column, fixture, row};
     use crate::solve;
     use crate::{policy, session};
+
+    impl session::Session {
+        pub(crate) fn shared_basis(&self) -> &shared_basis::Basis {
+            &self.basis
+        }
+
+        pub(crate) fn shared_basis_mut(&mut self) -> &mut shared_basis::Basis {
+            &mut self.basis
+        }
+
+        pub(in crate::session) fn continuation(&self) -> super::driver::Continuation {
+            self.history.continuation
+        }
+    }
 
     pub(super) const BUDGET: solve::Budget = solve::Budget::new(solve::Pivots::new(1_000));
 

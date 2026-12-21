@@ -246,14 +246,19 @@ impl dual::Dual {
     pub(crate) fn held(&self, binding: certificate::Binding) -> Option<value::Value> {
         self.session.held.and_then(|held| held.value(binding))
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn spend_retry(&mut self) {
-        self.session.retry = self.session.retry.spent();
-    }
+#[cfg(test)]
+mod tests {
+    use crate::dual::{self, iteration};
 
-    #[cfg(test)]
-    pub(crate) fn debt(&self) -> iteration::Debt {
-        self.session.debt
+    impl dual::Dual {
+        pub(crate) fn spend_retry(&mut self) {
+            self.session.retry = self.session.retry.spent();
+        }
+
+        pub(crate) fn debt(&self) -> iteration::Debt {
+            self.session.debt
+        }
     }
 }

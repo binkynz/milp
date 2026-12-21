@@ -149,14 +149,6 @@ impl Basis {
         self.start_basis
     }
 
-    #[cfg(test)]
-    pub(crate) fn resume(&mut self, held: &Basis) {
-        self.inverse.resume(&held.inverse);
-        self.maintenance.resume(&held.maintenance);
-        self.tolerances = held.tolerances;
-        self.start_basis = StartBasis::Slack;
-    }
-
     pub(crate) fn capture_hold(&self) -> HeldBasis {
         HeldBasis {
             inverse: self.inverse.clone(),
@@ -183,13 +175,6 @@ impl Basis {
 
     pub(crate) fn carry(&mut self, old: &Basis) {
         self.inverse.carry(&old.inverse);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resumes_as(&self, other: &Basis) -> bool {
-        self.inverse.resumes_as(&other.inverse)
-            && self.maintenance.resumes_as(&other.maintenance)
-            && self.tolerances == other.tolerances
     }
 
     pub(crate) fn begin(&mut self) {
@@ -499,17 +484,6 @@ impl Basis {
             .ftran_entering(&mut self.inverse, scaling, entering)
     }
 
-    #[cfg(test)]
-    pub(crate) fn ftran_flip(
-        &mut self,
-        scaling: &scale::Scaling,
-        state: &state::State,
-        flips: &[slot::Var],
-    ) -> Result<(), session::InvariantError> {
-        self.workspace
-            .ftran_flips(&mut self.inverse, scaling, state, flips)
-    }
-
     pub(crate) fn btran_tau_for_pse(&mut self) -> Result<(), session::InvariantError> {
         self.workspace.btran_tau_for_pse(&mut self.inverse)
     }
@@ -556,5 +530,36 @@ impl Basis {
 
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.inverse.drain_into(diagnostics);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Basis, StartBasis};
+    use crate::{scale, session, slot, state};
+
+    impl Basis {
+        pub(crate) fn resume(&mut self, held: &Basis) {
+            self.inverse.resume(&held.inverse);
+            self.maintenance.resume(&held.maintenance);
+            self.tolerances = held.tolerances;
+            self.start_basis = StartBasis::Slack;
+        }
+
+        pub(crate) fn resumes_as(&self, other: &Basis) -> bool {
+            self.inverse.resumes_as(&other.inverse)
+                && self.maintenance.resumes_as(&other.maintenance)
+                && self.tolerances == other.tolerances
+        }
+
+        pub(crate) fn ftran_flip(
+            &mut self,
+            scaling: &scale::Scaling,
+            state: &state::State,
+            flips: &[slot::Var],
+        ) -> Result<(), session::InvariantError> {
+            self.workspace
+                .ftran_flips(&mut self.inverse, scaling, state, flips)
+        }
     }
 }

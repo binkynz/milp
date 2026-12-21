@@ -1,6 +1,78 @@
 use crate::index::Key as _;
-use crate::slot;
 use crate::sparse::scattered;
+use crate::{policy, session, slot};
+
+impl<I: crate::index::Key + Ord> scattered::Scattered<I> {
+    pub(crate) fn add_marked(
+        &mut self,
+        key: I,
+        delta: f64,
+    ) -> Result<bool, session::InvariantError> {
+        self.restore_member();
+        let missing = session::InvariantError {
+            at: "scattered::add_marked",
+        };
+        let value = self.value.get_mut(key.slot()).ok_or(missing)?;
+        let newly_marked = self.member.insert(scattered::Scattered::<I>::bit(key));
+
+        if newly_marked {
+            self.index.push(key);
+        }
+        self.member_state = scattered::MemberBitmap::Populated;
+        *value += delta;
+        self.pattern = scattered::Pattern::Dirty;
+        Ok(newly_marked)
+    }
+
+    pub(crate) fn push_ordered(
+        &mut self,
+        key: I,
+        value: f64,
+    ) -> Result<(), session::InvariantError> {
+        let invalid = session::InvariantError {
+            at: "scattered::push_ordered",
+        };
+        if self.tracking != scattered::Index::Exact {
+            return Err(invalid);
+        }
+        debug_assert!(self.index.last().is_none_or(|&prev| prev < key));
+        if self.index.last().is_some_and(|&prev| prev >= key) {
+            self.pattern = scattered::Pattern::Dirty;
+        }
+        let slot = self.value.get_mut(key.slot()).ok_or(invalid)?;
+        if value.abs() < policy::ZERO {
+            return Ok(());
+        }
+        *slot = value;
+        self.member.insert(scattered::Scattered::<I>::bit(key));
+        self.member_state = scattered::MemberBitmap::Populated;
+        self.index.push(key);
+        Ok(())
+    }
+
+    pub(crate) fn take(&mut self, key: I) -> Result<f64, session::InvariantError> {
+        let slot = self
+            .value
+            .get_mut(key.slot())
+            .ok_or(session::InvariantError {
+                at: "scattered::take",
+            })?;
+        let value = *slot;
+
+        if value.to_bits() != 0 {
+            *slot = 0.0;
+        }
+        self.pattern = scattered::Pattern::Dirty;
+        Ok(value)
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        other: &scattered::Scattered<I>,
+    ) -> Result<(), session::InvariantError> {
+        self.load_for_mode(other, scattered::Mode::Sparse)
+    }
+}
 
 #[test]
 fn cancelled_key_is_indexed_once() {

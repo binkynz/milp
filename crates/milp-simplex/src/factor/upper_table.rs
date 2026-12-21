@@ -351,14 +351,6 @@ impl Order {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::factor) fn pivots(&self) -> impl DoubleEndedIterator<Item = RankPivot> + '_ {
-        self.sequence
-            .iter()
-            .copied()
-            .filter(|pivot| !pivot.is_hole())
-    }
-
     // Every rank given out since the reset, holes included.
     pub(in crate::factor) fn ranks(&self) -> u32 {
         u32::try_from(self.sequence.len()).unwrap_or(u32::MAX)
@@ -432,30 +424,6 @@ impl Order {
         self.active = self.active.saturating_sub(1);
         self.append(row, position, diagonal)
     }
-
-    #[cfg(test)]
-    pub(in crate::factor) fn set_diagonal(
-        &mut self,
-        row: slot::Row,
-        diagonal: f64,
-    ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "order::set_diagonal",
-        };
-        let rank = self.rank(row).ok_or(missing)? as usize;
-        let pivot = self.sequence.get_mut(rank).ok_or(missing)?;
-        if pivot.is_hole() {
-            return Err(missing);
-        }
-        pivot.diagonal = diagonal;
-        if self.source == DenseSource::Dense
-            && let Some(&dense_rank) = self.dense_rank.get(row)
-            && let Some(dense_pivot) = self.dense.get_mut(dense_rank as usize)
-        {
-            dense_pivot.diagonal = diagonal;
-        }
-        Ok(())
-    }
 }
 
 impl PartialEq for Order {
@@ -484,5 +452,43 @@ impl Clone for Order {
         self.rank.clone_from(&source.rank);
         self.active = source.active;
         self.source = source.source;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DenseSource, Order, RankPivot};
+    use crate::{session, slot};
+
+    impl Order {
+        pub(in crate::factor) fn pivots(&self) -> impl DoubleEndedIterator<Item = RankPivot> + '_ {
+            self.sequence
+                .iter()
+                .copied()
+                .filter(|pivot| !pivot.is_hole())
+        }
+
+        pub(in crate::factor) fn set_diagonal(
+            &mut self,
+            row: slot::Row,
+            diagonal: f64,
+        ) -> Result<(), session::InvariantError> {
+            let missing = session::InvariantError {
+                at: "order::set_diagonal",
+            };
+            let rank = self.rank(row).ok_or(missing)? as usize;
+            let pivot = self.sequence.get_mut(rank).ok_or(missing)?;
+            if pivot.is_hole() {
+                return Err(missing);
+            }
+            pivot.diagonal = diagonal;
+            if self.source == DenseSource::Dense
+                && let Some(&dense_rank) = self.dense_rank.get(row)
+                && let Some(dense_pivot) = self.dense.get_mut(dense_rank as usize)
+            {
+                dense_pivot.diagonal = diagonal;
+            }
+            Ok(())
+        }
     }
 }

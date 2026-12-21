@@ -6,7 +6,17 @@ use crate::model::{
 };
 use crate::sparse::scattered;
 use crate::state::{self, cost, domain, partition, primal};
-use crate::{policy, scale, slot};
+use crate::{policy, scale, session, slot};
+
+impl state::State {
+    pub(crate) fn set_dual(
+        &mut self,
+        row: slot::Row,
+        value: f64,
+    ) -> Result<(), session::InvariantError> {
+        self.price.set_dual(row, value)
+    }
+}
 
 // Two unit columns in one row x0 + x1 in [0, 2], costs 3 and −4.
 fn model() -> model::Model {

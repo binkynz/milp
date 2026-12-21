@@ -140,15 +140,6 @@ impl<I: index::Key, V: Copy + Default> Lines<I, V> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn map<W>(&self, convert: impl FnMut(V) -> W) -> Lines<I, W> {
-        Lines {
-            start: self.start.clone(),
-            index: self.index.clone(),
-            value: self.value.iter().copied().map(convert).collect(),
-        }
-    }
-
     pub(crate) fn count(&self) -> u32 {
         u32::try_from(self.start.len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
@@ -188,5 +179,20 @@ impl<I: index::Key, V: Copy + Default> Lines<I, V> {
         let value = self.value.get(begin..end)?;
 
         Some((index, value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Lines;
+
+    impl<I: Clone, V: Copy> Lines<I, V> {
+        pub(crate) fn map<W>(&self, convert: impl FnMut(V) -> W) -> Lines<I, W> {
+            Lines {
+                start: self.start.clone(),
+                index: self.index.clone(),
+                value: self.value.iter().copied().map(convert).collect(),
+            }
+        }
     }
 }

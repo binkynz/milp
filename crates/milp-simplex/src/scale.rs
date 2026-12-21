@@ -70,13 +70,6 @@ impl Scaling {
         Scaling::assemble(model, width, columns)
     }
 
-    // Runs bounded alternating power-of-two row/column equilibration passes within box-safe and
-    // evaluation-safe column clamps before assembling the scaled matrix.
-    #[cfg(test)]
-    pub(crate) fn equilibrated(model: &model::Model) -> Scaling {
-        Scaling::equilibrated_with(model, policy::Equilibration::default())
-    }
-
     pub(crate) fn equilibrated_with(
         model: &model::Model,
         config: policy::Equilibration,
@@ -398,13 +391,6 @@ impl Scaling {
     #[inline]
     pub(crate) fn row_raw_exponents_slice(&self) -> &[i32] {
         self.rows.raw.values()
-    }
-
-    // A scaling whose least exponent reads `least`, as a scaling with an exponent below zero would.
-    #[cfg(test)]
-    pub(crate) fn with_least(mut self, least: i32) -> Scaling {
-        self.matrix.least = least;
-        self
     }
 
     // The least exponent over every column and row: no variable's reduced cost is hidden by

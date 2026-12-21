@@ -85,11 +85,6 @@ impl Budget {
         self.pending.engine = self.pending.engine.saturating_add(ops);
     }
 
-    #[cfg(test)]
-    pub(crate) fn exhausted(&self) -> bool {
-        self.spent.reaches(self.limit)
-    }
-
     pub(crate) fn poll_clock(&mut self, clock: &mut clock::DetClock) -> bool {
         self.pending.flush(clock);
         self.spent.reaches(self.limit) || clock.is_frame_expired()
@@ -175,5 +170,14 @@ impl Work {
 
     pub(crate) fn reaches(self, pivots: solve::Pivots) -> bool {
         self.units >= pivots.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    impl super::Budget {
+        pub(crate) fn exhausted(&self) -> bool {
+            self.spent.reaches(self.limit)
+        }
     }
 }

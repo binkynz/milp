@@ -57,17 +57,6 @@ impl Maintenance {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn resume(&mut self, held: &Maintenance) {
-        self.fallback.clone_from(&held.fallback);
-        self.trust.resume(&held.trust);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resumes_as(&self, other: &Maintenance) -> bool {
-        (&self.fallback, self.trust) == (&other.fallback, other.trust)
-    }
-
     pub(crate) fn grow(&mut self, rows: u32) {
         self.recompute.grow(rows);
     }
@@ -384,6 +373,17 @@ mod tests {
     use crate::sparse::scattered;
     use crate::state::partition;
     use crate::{policy, scale, slot, state};
+
+    impl maintenance::Maintenance {
+        pub(crate) fn resume(&mut self, held: &maintenance::Maintenance) {
+            self.fallback.clone_from(&held.fallback);
+            self.trust.resume(&held.trust);
+        }
+
+        pub(crate) fn resumes_as(&self, other: &maintenance::Maintenance) -> bool {
+            (&self.fallback, self.trust) == (&other.fallback, other.trust)
+        }
+    }
 
     #[test]
     fn save_reuses_unique_snapshot_and_isolates_shared_hold() {

@@ -100,29 +100,6 @@ impl breakpoint::Breakpoints {
         self.scan::<SCAN_ABOVE>(row, state, (direction, limits), &mut filter)
     }
 
-    // Single-pass scan that skips divisions and pushes for candidates provably beyond the lowest
-    // relaxed breakpoint seen so far; when any candidate is skipped, `candidates` holds Group 1.
-    #[cfg(test)]
-    pub(crate) fn collect_bounded(
-        &mut self,
-        row: &scattered::Scattered<slot::Var>,
-        state: &state::State,
-        direction: f64,
-        limits: ratio::Limits,
-    ) -> Result<breakpoint::Scan, session::InvariantError> {
-        self.clear();
-        let mut filter = Filter::new();
-        let bounded = row.is_dense_tidy()
-            || row.keys_slice().len() >= breakpoint::Breakpoints::BOUNDED_MIN_KEYS;
-        if bounded {
-            breakpoint::Breakpoints::probe(row, state, (direction, limits), &mut filter);
-            self.scan::<SCAN_BOUNDED>(row, state, (direction, limits), &mut filter)?;
-        } else {
-            self.scan::<SCAN_ALL>(row, state, (direction, limits), &mut filter)?;
-        }
-        Ok(self.finish_bounded(filter))
-    }
-
     // Second-pass bounded scan using a sampled slope-absorbing window cutoff. When any
     // candidate above `limit` is skipped, `ScanMode::Window(window)` records `window` so
     // `walk_within` remains bit-identical to full collection while `threshold(window)`
@@ -813,5 +790,38 @@ impl breakpoint::Breakpoints {
             width: bounds.upper - bounds.lower,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Filter, SCAN_ALL, SCAN_BOUNDED};
+    use crate::dual::{ratio, ratio_breakpoints as breakpoint};
+    use crate::sparse::scattered;
+    use crate::{session, slot, state};
+
+    impl breakpoint::Breakpoints {
+        // Single-pass scan that skips divisions and pushes for candidates provably beyond the
+        // lowest relaxed breakpoint seen so far; when any candidate is skipped, `candidates` holds
+        // Group 1.
+        pub(crate) fn collect_bounded(
+            &mut self,
+            row: &scattered::Scattered<slot::Var>,
+            state: &state::State,
+            direction: f64,
+            limits: ratio::Limits,
+        ) -> Result<breakpoint::Scan, session::InvariantError> {
+            self.clear();
+            let mut filter = Filter::new();
+            let bounded = row.is_dense_tidy()
+                || row.keys_slice().len() >= breakpoint::Breakpoints::BOUNDED_MIN_KEYS;
+            if bounded {
+                breakpoint::Breakpoints::probe(row, state, (direction, limits), &mut filter);
+                self.scan::<SCAN_BOUNDED>(row, state, (direction, limits), &mut filter)?;
+            } else {
+                self.scan::<SCAN_ALL>(row, state, (direction, limits), &mut filter)?;
+            }
+            Ok(self.finish_bounded(filter))
+        }
     }
 }

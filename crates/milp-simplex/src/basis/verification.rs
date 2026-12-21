@@ -228,19 +228,6 @@ impl Retry {
         }
     }
 
-    /// An active retry with no pivots left, for a test that must reach the cap.
-    #[cfg(test)]
-    pub(crate) fn spent(self) -> Retry {
-        match self {
-            Retry::Idle { .. } => self,
-            Retry::Active { exponent, used, .. } => Retry::Active {
-                exponent,
-                used,
-                allowance: used,
-            },
-        }
-    }
-
     /// A continued solve goes back to the lowered exponent its last chunk left at.
     pub(crate) fn resume(self, state: &mut state::State, counters: &mut counter::Counters) {
         if let Some(exponent) = self.exponent() {
@@ -309,11 +296,6 @@ impl Audit {
         state: &state::State,
         tolerances: &policy::SimplexPolicy,
     ) -> Result<(), session::InvariantError> {
-        #[cfg(test)]
-        if inverse.corruption() == inverse::FaultCorruption::Injected {
-            return Ok(());
-        }
-
         self.primal(
             inverse,
             scaling,
@@ -480,6 +462,20 @@ mod tests {
     use crate::policy;
     use crate::sparse::scattered;
     use crate::{bound, slot, solve};
+
+    impl verification::Retry {
+        /// An active retry with no pivots left, for a test that must reach the cap.
+        pub(crate) fn spent(self) -> verification::Retry {
+            match self {
+                verification::Retry::Idle { .. } => self,
+                verification::Retry::Active { exponent, used, .. } => verification::Retry::Active {
+                    exponent,
+                    used,
+                    allowance: used,
+                },
+            }
+        }
+    }
 
     #[test]
     fn an_idle_retry_lowers_nothing_and_is_never_capped() {

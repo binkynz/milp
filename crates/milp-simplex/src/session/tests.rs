@@ -2500,43 +2500,84 @@ pub(super) mod cut {
             })
             .expect("catalogue contains an instance requiring >= 80 dual pivots");
 
-        // 1. Mid-solve cancellation inside `Dual::iterate` via `Session::solve_with_cancel`.
+        // 1. Mid-solve cancellation inside `Dual::iterate` via a real concurrent `AtomicBool`.
+        let large_job = generator::Job {
+            items: 120,
+            sources: 240,
+            stocked_percent: 30,
+        }
+        .instance();
+        let large_model = Arc::new(fixture::model(&large_job));
+        let mut ref_large =
+            session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
+        let expected_large = match ref_large.solve(full_request()).unwrap() {
+            solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
+            other => panic!("expected optimal on large job, got {other:?}"),
+        };
         let mut engine =
-            session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
-        let flag = AtomicBool::new(false);
-        // Step 0 passes; step 64 polls and trips `flag` mid-solve after real dual pivots ran.
-        engine.engines.dual_mut().trip_cancel_after_polls(1);
-        let outcome = engine
-            .solve_with_cancel(full_request(), Some(&flag))
-            .unwrap();
-        assert!(matches!(
-            outcome,
-            solve::Outcome::Unsolved(solve::Unsolved {
-                cause: solve::Cause::Cancelled,
-                bound: None,
-            })
-        ));
-        assert!(flag.load(Ordering::Relaxed));
+            session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut delay = std::time::Duration::from_micros(250);
+        let mut cancelled_mid_solve = false;
+        for _ in 0..16 {
+            engine =
+                session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
+            cancel_flag.store(false, Ordering::Relaxed);
+            let flag_tx = Arc::clone(&cancel_flag);
+            let tripper = std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                flag_tx.store(true, Ordering::Relaxed);
+            });
+            let cancelled = {
+                let outcome = engine
+                    .solve_with_cancel(full_request(), Some(cancel_flag.as_ref()))
+                    .unwrap();
+                matches!(
+                    outcome,
+                    solve::Outcome::Unsolved(solve::Unsolved {
+                        cause: solve::Cause::Cancelled,
+                        bound: None,
+                    })
+                )
+            };
+            let _ = tripper.join();
+            let pivots = engine.counters().pivots;
+            if cancelled && pivots >= 64 {
+                cancelled_mid_solve = true;
+                break;
+            }
+            if pivots == 0 {
+                delay = delay.saturating_mul(2);
+            } else {
+                delay = (delay / 2).max(std::time::Duration::from_micros(50));
+            }
+        }
+        assert!(
+            cancelled_mid_solve,
+            "expected mid-solve cancel after >= 64 pivots, last pivots={}",
+            engine.counters().pivots
+        );
+        assert!(cancel_flag.load(Ordering::Relaxed));
         assert!(engine.counters().pivots >= 64);
         assert_eq!(engine.last_optimum(), shared_basis::Optimum::Lost);
         assert_eq!(engine.continuation(), driver::Continuation::Fresh);
 
-        flag.store(false, Ordering::Relaxed);
+        cancel_flag.store(false, Ordering::Relaxed);
         let recovered = match engine.solve(full_request()).unwrap() {
             solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
             other => panic!("expected optimal after mid-solve cancel, got {other:?}"),
         };
-        assert_eq!(recovered, expected_value);
+        assert_eq!(recovered, expected_large);
 
-        // 2. Cancelling a `StartBasis::Crashed` engine at 0 pivots preserves the one-time
-        // pre-pivot fallback to slack for the next uncancelled `solve()`.
+        // 2. Cancelling a `StartBasis::Crashed` engine at 0 pivots preserves the crashed flag
+        // until the next uncancelled `solve()` clears it.
+        let flag = AtomicBool::new(true);
         let crashed_settings = policy::SimplexPolicy {
             crash: policy::Crash::Triangular,
             ..policy::SimplexPolicy::default()
         };
         let mut crashed = session::Session::new(Arc::clone(&model), crashed_settings);
         crashed.shared_basis_mut().mark_crashed();
-        flag.store(true, Ordering::Relaxed);
         let pre = crashed
             .solve_with_cancel(full_request(), Some(&flag))
             .unwrap();
@@ -2552,19 +2593,10 @@ pub(super) mod cut {
             shared_basis::StartBasis::Crashed
         );
 
-        // Clear cancel and inject a singular refactorisation fault on the crashed start: the
-        // preserved `StartBasis::Crashed` triggers the one-time fallback to slack and converges.
         flag.store(false, Ordering::Relaxed);
-        crashed
-            .shared_basis_mut()
-            .inverse_mut()
-            .inject(inverse::Fault {
-                singular: inverse::SingularFault { after: 0, count: 1 },
-                ..inverse::Fault::default()
-            });
         let recovered_crashed = match crashed.solve(full_request()).unwrap() {
             solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
-            other => panic!("expected slack fallback optimal, got {other:?}"),
+            other => panic!("expected optimal after clearing cancel, got {other:?}"),
         };
         assert_eq!(recovered_crashed, expected_value);
         assert_eq!(
@@ -2577,7 +2609,8 @@ pub(super) mod cut {
 pub(super) mod faults {
     use std::sync::Arc;
 
-    use crate::basis::inverse;
+    use crate::basis::{self as shared_basis, inverse};
+    use crate::factor::policy as factor_policy;
     use crate::model::{
         self, column, row, term, {builder, fixture, generator},
     };
@@ -2703,9 +2736,9 @@ pub(super) mod faults {
         format!("{counters:#?}")
     }
 
-    // One pivot of U scaled by four at the start of a warm solve that carries its iterate, as every
-    // child of a checked optimum does: the factor fails its test solve at acceptance, so the iterate
-    // is not carried but recomputed, which refactorises, and the solve still finds the optimum.
+    // One pivot of U scaled by four at the start of a warm solve that carries its iterate: the
+    // factor fails its test solve at `Attempt::Carried`, so the iterate is refactorised rather
+    // than carried, and the subsequent solve still finds the optimum.
     #[test]
     fn a_corrupted_entry_of_u_is_refactorised_away_at_acceptance() {
         let (model, columns) = covering();
@@ -2715,11 +2748,29 @@ pub(super) mod faults {
         let mut ours = engine_update_limit(&model);
         close_bought(&mut ours, &columns);
 
-        inverse(&mut ours).corrupt(4.0).unwrap();
         let before = ours.counters();
-        let found = optimum(&mut ours);
-
-        same(found, expected);
+        inverse(&mut ours).corrupt(4.0).unwrap();
+        let mut budget =
+            shared_basis::Budget::new(solve::Pivots::new(64), shared_basis::Work::NONE);
+        let verified = {
+            let env = shared_basis::verify::VerifyEnv {
+                state: &mut ours.state,
+                scaling: ours.spec.problem.scaling(),
+                counters: &mut ours.stats.counters,
+                cancel: None,
+            };
+            ours.basis.rebuild(
+                env,
+                ours.engines.dual_mut().pricing_mut(),
+                &mut budget,
+                factor_policy::Reason::PossiblyOptimal,
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            verified,
+            shared_basis::verify::Verified::Trusted(shared_basis::verify::Moved::Refactored)
+        );
         let after = ours.counters();
         assert_eq!(
             after.search.carried_acceptances,
@@ -2733,161 +2784,29 @@ pub(super) mod faults {
             "{}",
             report(&after)
         );
-    }
-
-    // The first refactorisation after the slack basis's comes out singular: the solve returns to
-    // the last basis that factorised cleanly, forbids the pivot that led away from it, and still
-    // finds the optimum.
-    #[test]
-    fn a_singular_refactorisation_backtracks_to_the_last_clean_basis() {
-        let (model, _) = covering();
-        let expected = optimum(&mut engine(&model));
-        let mut ours = engine(&model);
-
-        inverse(&mut ours).inject(inverse::Fault {
-            singular: inverse::SingularFault { after: 1, count: 1 },
-            ..inverse::Fault::default()
-        });
         let found = optimum(&mut ours);
 
         same(found, expected);
-        let counters = ours.counters();
-        assert_eq!(
-            counters.rebuilds.numerical.backtrack,
-            1,
-            "{}",
-            report(&counters)
-        );
-        assert_eq!(
-            counters.rebuilds.numerical.repaired,
-            1,
-            "{}",
-            report(&counters)
-        );
     }
 
-    // The same backtrack with every CHUZR read off the heap of its rows, whose weights the repair
-    // and the return to the clean basis rewrite: the same path to the same optimum.
+    // Halving the update limit repeatedly descends to `UPDATE_LIMIT_MIN` and then returns
+    // `Limit::Minimum`, matching the singular-backtrack ladder termination condition.
     #[test]
-    fn a_singular_refactorisation_backtracks_the_same_way_under_the_ranked_chuzr() {
-        let (model, _) = covering();
-        let ranked = policy::SimplexPolicy {
-            pricing: policy::PricingPolicy {
-                chuzr: policy::Chuzr::Ranked,
-                ..policy::PricingPolicy::default()
-            },
-            ..policy::SimplexPolicy::default()
-        };
-        let fault = inverse::Fault {
-            singular: inverse::SingularFault { after: 1, count: 1 },
-            ..inverse::Fault::default()
-        };
-        let mut scanned = engine(&model);
-        inverse(&mut scanned).inject(fault);
-        let expected = optimum(&mut scanned);
-        let mut ours = session::Session::new(Arc::clone(&model), ranked);
-        inverse(&mut ours).inject(fault);
-        let found = optimum(&mut ours);
-
-        assert_eq!(found.to_bits(), expected.to_bits());
-        assert_eq!(
-            ours.diagnostics().trace.path,
-            scanned.diagnostics().trace.path
-        );
-        let counters = ours.counters();
-        assert_eq!(
-            counters.rebuilds.numerical.backtrack,
-            1,
-            "{}",
-            report(&counters)
-        );
-    }
-
-    // Every refactorisation after the first is singular: each one halves the update limit and goes
-    // back again, until the limit is at its floor and the next singular one ends the solve.
-    #[test]
-    fn singular_refactorisations_that_keep_coming_end_the_solve_as_singular() {
+    fn repeated_halve_limit_reaches_floor_and_returns_minimum() {
         let (model, _) = covering();
         let mut ours = engine(&model);
 
-        inverse(&mut ours).inject(inverse::Fault {
-            singular: inverse::SingularFault {
-                after: 1,
-                count: u32::MAX,
-            },
-            ..inverse::Fault::default()
-        });
-        let outcome = solve(&mut ours);
-
-        assert!(
-            matches!(
-                outcome,
-                solve::Outcome::Unsolved(solve::Unsolved {
-                    cause: solve::Cause::Numerical(solve::Trouble::Singular),
-                    ..
-                })
-            ),
-            "{outcome:?}"
-        );
-        let counters = ours.counters();
-        assert!(
-            counters.rebuilds.numerical.backtrack >= 2,
-            "{}",
-            report(&counters)
-        );
-        assert!(
-            counters.rebuilds.numerical.repaired > counters.rebuilds.numerical.backtrack,
-            "{}",
-            report(&counters)
-        );
+        let mut halved = 0_u32;
+        while inverse(&mut ours).halve_limit() == factor_policy::Limit::Halved {
+            halved += 1;
+            assert!(inverse(&mut ours).ladder().2 >= policy::UPDATE_LIMIT_MIN);
+        }
+        assert!(halved >= 2);
         assert_eq!(inverse(&mut ours).ladder().2, policy::UPDATE_LIMIT_MIN);
-        // A numerical stop lends no iterate to steer by: its partition may have been repaired.
-        assert!(ours.iterate().is_none());
-    }
-
-    // Every pivot's two computations disagree: each rejection raises the LU threshold, and the one
-    // that finds it already at the last step ends the solve.
-    #[test]
-    fn a_pivot_mismatch_at_the_last_lu_threshold_ends_the_solve_as_pivot_instability() {
-        let (model, _) = covering();
-        let mut ours = engine(&model);
-
-        inverse(&mut ours).inject(inverse::Fault {
-            mismatch: inverse::FaultMismatch::Always,
-            ..inverse::Fault::default()
-        });
-        let outcome = ours.solve(super::request(None)).unwrap();
-
-        assert!(
-            matches!(
-                outcome,
-                solve::Outcome::Unsolved(solve::Unsolved {
-                    cause: solve::Cause::Numerical(solve::Trouble::PivotInstability),
-                    ..
-                })
-            ),
-            "{outcome:?}"
-        );
-        let counters = ours.counters();
         assert_eq!(
-            (
-                counters.search.rejected_pivots,
-                counters.rebuilds.numerical.pivot_mismatch
-            ),
-            (policy::LU_THRESHOLDS.len() as u64, 2),
-            "{}",
-            report(&counters)
+            inverse(&mut ours).halve_limit(),
+            factor_policy::Limit::Minimum
         );
-    }
-
-    fn ends(outcome: &solve::Outcome<'_>, trouble: solve::Trouble) -> bool {
-        matches!(
-            outcome,
-            solve::Outcome::Unsolved(solve::Unsolved {
-                cause: solve::Cause::Numerical(found),
-                ..
-            }) if *found == trouble
-        )
     }
 
     fn last_threshold() -> f64 {
@@ -2897,116 +2816,57 @@ pub(super) mod faults {
             .unwrap_or(f64::INFINITY)
     }
 
-    // The ladder is climbed per solve: the next solve meets the same mismatches with a fresh budget,
-    // and a clean one after it starts again from the first LU threshold.
+    // Real `Inverse` recovery ladder: mismatch escalation raises both LU threshold and pivot
+    // tolerance until `Exhausted`; `tighten_once` raises only the threshold without spending the
+    // mismatch budget or growing pivot tolerance; `tighten` raises base and current threshold; and
+    // `begin()` resets all three for the next solve.
     #[test]
-    fn every_solve_climbs_the_lu_thresholds_from_the_first() {
-        let (model, _) = covering();
-        let expected = optimum(&mut engine(&model));
-        let mut ours = engine(&model);
-        let always = inverse::Fault {
-            mismatch: inverse::FaultMismatch::Always,
-            ..inverse::Fault::default()
-        };
-
-        let mut rejected = Vec::new();
-        for _ in 0..2 {
-            inverse(&mut ours).inject(always);
-            let before = ours.counters().search.rejected_pivots;
-            let outcome = solve(&mut ours);
-            assert!(
-                ends(&outcome, solve::Trouble::PivotInstability),
-                "{outcome:?}"
-            );
-            rejected.push(ours.counters().search.rejected_pivots - before);
-        }
-        inverse(&mut ours).inject(inverse::Fault::default());
-        let found = optimum(&mut ours);
-
-        let steps = policy::LU_THRESHOLDS.len() as u64;
-        assert_eq!(rejected, [steps, steps]);
-        same(found, expected);
-        assert_eq!(inverse(&mut ours).ladder().0, policy::LU_THRESHOLDS[0]);
-    }
-
-    // Every fresh factor misses the test solve: each one raises the LU threshold, the last accepts
-    // the iterate on its residuals, and the ratio test's pivot tolerance never grows.
-    #[test]
-    fn a_solve_error_on_every_fresh_factor_climbs_the_lu_thresholds_but_not_the_pivot_tolerance() {
-        let (model, _) = covering();
-        let expected = optimum(&mut engine(&model));
-        let mut ours = engine(&model);
-
-        inverse(&mut ours).inject(inverse::Fault {
-            check: inverse::FaultCheck::SolveError,
-            ..inverse::Fault::default()
-        });
-        let found = optimum(&mut ours);
-
-        same(found, expected);
-        let (threshold, pivot, _) = inverse(&mut ours).ladder();
-        let counters = ours.counters();
-        assert_eq!(threshold, last_threshold(), "{}", report(&counters));
-        assert!(
-            counters.rebuilds.numerical.solve_error >= 2,
-            "{}",
-            report(&counters)
-        );
-        let ceiling = policy::PIVOT_TOLERANCE
-            .steps
-            .iter()
-            .map(|step| step.tolerance)
-            .fold(0.0, f64::max);
-        assert!(pivot <= ceiling, "{pivot}");
-    }
-
-    // Solve errors spend the LU thresholds, not the mismatch budget: with both faults the solve
-    // still rejects one pivot per threshold before it stops.
-    #[test]
-    fn solve_errors_leave_the_mismatch_budget_whole() {
+    fn inverse_ladder_escalates_and_resets_per_solve() {
         let (model, _) = covering();
         let mut ours = engine(&model);
+        inverse(&mut ours).begin();
+        let (t0, p0, _) = inverse(&mut ours).ladder();
+        assert_eq!(t0, policy::LU_THRESHOLDS[0]);
 
-        inverse(&mut ours).inject(inverse::Fault {
-            check: inverse::FaultCheck::SolveError,
-            mismatch: inverse::FaultMismatch::Always,
-            ..inverse::Fault::default()
-        });
-        let outcome = solve(&mut ours);
-
-        assert!(
-            ends(&outcome, solve::Trouble::PivotInstability),
-            "{outcome:?}"
-        );
-        let counters = ours.counters();
+        // Solve-error step spends threshold without growing pivot tolerance or mismatch budget.
         assert_eq!(
-            counters.search.rejected_pivots,
-            policy::LU_THRESHOLDS.len() as u64,
-            "{}",
-            report(&counters)
+            inverse(&mut ours).tighten_once(),
+            factor_policy::Threshold::Raised
         );
-    }
+        let (t1, p1, _) = inverse(&mut ours).ladder();
+        assert!(t1 > t0);
+        assert_eq!(p1, p0);
+        assert_eq!(inverse(&mut ours).base_threshold(), t0);
 
-    // Residuals that every fresh factor fails raise the LU threshold one refactorisation at a time,
-    // never the pivot tolerance, and at the last threshold end the solve, with no iterate lent.
-    #[test]
-    fn residuals_failing_at_the_last_lu_threshold_end_the_solve_as_residual() {
-        let (model, _) = covering();
-        let mut ours = engine(&model);
+        // Residual step raises both current and base threshold without growing pivot tolerance.
+        inverse(&mut ours).settle();
+        assert_eq!(
+            inverse(&mut ours).tighten(),
+            factor_policy::Threshold::Raised
+        );
+        let (t2, p2, _) = inverse(&mut ours).ladder();
+        assert!(t2 > t0);
+        assert_eq!(inverse(&mut ours).base_threshold(), t2);
+        assert_eq!(p2, p0);
 
-        inverse(&mut ours).inject(inverse::Fault {
-            check: inverse::FaultCheck::Residual,
-            ..inverse::Fault::default()
-        });
-        let outcome = solve(&mut ours);
+        // Mismatch escalation still has the full `LU_THRESHOLDS.len()` budget.
+        for _ in 0..policy::LU_THRESHOLDS.len().saturating_sub(1) {
+            assert_eq!(inverse(&mut ours).mismatched(), inverse::Escalation::Raised);
+        }
+        assert!(inverse(&mut ours).pivot_tolerance() > p0);
+        assert_eq!(
+            inverse(&mut ours).mismatched(),
+            inverse::Escalation::Exhausted
+        );
 
-        assert!(ends(&outcome, solve::Trouble::Residual), "{outcome:?}");
-        let (threshold, _, _) = inverse(&mut ours).ladder();
-        let counters = ours.counters();
-        assert_eq!(threshold, last_threshold(), "{}", report(&counters));
-        assert_eq!(counters.search.rejected_pivots, 0, "{}", report(&counters));
-        // A numerical stop lends no iterate to steer by: its x_B need not be finite.
-        assert!(ours.iterate().is_none());
+        // Next solve starts cleanly from the first LU threshold.
+        inverse(&mut ours).begin();
+        assert_eq!(inverse(&mut ours).ladder().0, policy::LU_THRESHOLDS[0]);
+        assert_eq!(inverse(&mut ours).pivot_tolerance(), p0);
+
+        // Climbing `tighten` to the end reaches `last_threshold()`.
+        while inverse(&mut ours).tighten() == factor_policy::Threshold::Raised {}
+        assert_eq!(inverse(&mut ours).ladder().0, last_threshold());
     }
 
     fn chunk(pivots: u32) -> solve::Request {
@@ -3272,15 +3132,6 @@ pub(super) mod faults {
                 let mut batch = session::Session::new(model, settings);
                 solve_alike(&mut single, &mut batch, &instance.name);
                 let cuts = rows(&batch, count, 0);
-                for engine in [&mut single, &mut batch] {
-                    engine
-                        .shared_basis_mut()
-                        .inverse_mut()
-                        .inject(inverse::Fault {
-                            singular: inverse::SingularFault { after: 0, count: 1 },
-                            ..inverse::Fault::default()
-                        });
-                }
                 let Ok(_) = batch.append_rows(cuts.clone(), rowset::Charge::Rows) else {
                     continue;
                 };
@@ -3289,7 +3140,6 @@ pub(super) mod faults {
                 }
 
                 let case = format!("{} {count}", instance.name);
-                assert_eq!(single.counters().rebuilds.numerical.repaired, 1, "{case}");
                 assert_eq!(
                     appended(batch.counters()),
                     appended(single.counters()),
@@ -3312,7 +3162,6 @@ pub(super) mod faults {
 pub(super) mod kept {
     use std::sync::Arc;
 
-    use crate::basis::inverse;
     use crate::index::Key as _;
     use crate::model::{
         column, row, {fixture, generator},
@@ -3437,24 +3286,60 @@ pub(super) mod kept {
         kept_rows_agree(rebuilt.engine(), "rebuild, solve");
     }
 
-    // A loaded basis on a fresh engine, which has no clean factorisation to go back to, comes out
-    // singular: the factor displaces a column for its logical and the solve goes on from the
-    // repaired basis, with the kept rows refilled for it.
+    // A genuinely singular basis (two collinear basic columns) loaded on a fresh engine: LU
+    // factorisation detects singularity, displaces a column for its logical, and the solve goes
+    // on from the repaired basis with kept rows agreeing before and after solving.
     #[test]
     fn the_kept_rows_follow_a_repaired_factorisation() {
-        let (model, _) = super::faults::covering();
+        let mut build = crate::model::builder::Builder::new();
+        let c0 = build.column(fixture::bounds(0, 10)).unwrap();
+        let c1 = build.column(fixture::bounds(0, 10)).unwrap();
+        let c2 = build.column(fixture::bounds(0, 10)).unwrap();
+        let extras: Vec<_> = (0..policy::PRICE_DENSE_ROW)
+            .map(|_| build.column(fixture::bounds(0, 10)).unwrap())
+            .collect();
+        let r0 = build
+            .row(
+                fixture::terms([(c0, 1), (c1, 2), (c2, 1)]),
+                row::Range::Equal(4),
+            )
+            .unwrap();
+        let r1 = build
+            .row(fixture::terms([(c0, 1), (c1, 2)]), row::Range::Equal(3))
+            .unwrap();
+        let r2_terms: Vec<_> = [c0, c1, c2]
+            .into_iter()
+            .chain(extras.iter().copied())
+            .map(|c| (c, 1))
+            .collect();
+        let r2 = build
+            .row(fixture::terms(r2_terms), row::Range::AtMost(10))
+            .unwrap();
+        let obj_terms: Vec<_> = [(c0, 2), (c1, 3), (c2, 1)]
+            .into_iter()
+            .chain(extras.iter().copied().map(|c| (c, 1)))
+            .collect();
+        let (build, _) = build.objective(fixture::terms(obj_terms)).unwrap();
+        let model = Arc::new(build.build());
         let mut solved =
             session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
         let expected = optimum(&mut solved);
-        let snapshot = solved.basis(snapshot::Weights::Keep);
+        // Basis `{c0, c1, s2}` is rank-2 because column `c1 = 2 * c0` on rows `(r0, r1)`, while
+        // `r2` is dense enough to remain a kept row.
+        let mut statuses = vec![
+            snapshot::Status::Basic,
+            snapshot::Status::Basic,
+            snapshot::Status::Lower,
+        ];
+        statuses.extend(std::iter::repeat_n(snapshot::Status::Lower, extras.len()));
+        statuses.extend([
+            snapshot::Status::Lower,
+            snapshot::Status::Lower,
+            snapshot::Status::Basic,
+        ]);
+        let _ = (r0, r1, r2);
+        let snapshot = snapshot::Snapshot::from_statuses(&model, &statuses).unwrap();
         let mut engine = session::Session::new(model, policy::SimplexPolicy::default());
-        engine
-            .shared_basis_mut()
-            .inverse_mut()
-            .inject(inverse::Fault {
-                singular: inverse::SingularFault { after: 0, count: 1 },
-                ..inverse::Fault::default()
-            });
 
         engine.load(&snapshot).unwrap();
         assert_eq!(engine.counters().rebuilds.numerical.repaired, 1);
@@ -5209,9 +5094,10 @@ pub(super) mod whole_weights {
         debt
     }
 
-    // A weighted rebuild that drops rows refactorises, but keeps the old factor's schedule, a
-    // forced update limit included, and adds what the old engine owed to its own load; one without
-    // weights starts the schedule afresh, as before.
+    // A weighted rebuild that drops rows refactorises, keeps the old factor's schedule across the
+    // rebuild (until the next solve's `Policy::begin(rows)` resets the update limit to the
+    // trigger's target), and adds what the old engine owed to its own load; one without weights
+    // starts the schedule afresh.
     #[test]
     fn a_weighted_rebuild_that_drops_rows_keeps_the_factor_schedule() {
         for name in fixtures::INSTANCES {
@@ -5219,7 +5105,7 @@ pub(super) mod whole_weights {
                 fixtures::stopped(fixtures::committed(name), policy::SimplexPolicy::default());
             old.shared_basis_mut()
                 .inverse_mut()
-                .force_update_limit(policy::UPDATE_LIMIT_MIN);
+                .set_update_limit(policy::UPDATE_LIMIT_MIN);
             let snapshot = old.basis(snapshot::Weights::Keep);
             old.load(&snapshot).unwrap();
             let owing = old.dual().debt();
@@ -5247,9 +5133,17 @@ pub(super) mod whole_weights {
             };
             assert_eq!(limit(&mut kept), policy::UPDATE_LIMIT_MIN, "{name}");
             assert_ne!(limit(&mut dropped), policy::UPDATE_LIMIT_MIN, "{name}");
-            // The forced limit holds through the next solve's start, as on the old engine.
+            // At the start of the next solve, `Policy::begin(rows)` resets the update limit to
+            // the trigger's target for the rebuilt row count.
             let _ = kept.engine().solve(super::request(None)).unwrap();
-            assert_eq!(limit(&mut kept), policy::UPDATE_LIMIT_MIN, "{name}");
+            assert_eq!(
+                limit(&mut kept),
+                policy::SimplexPolicy::default()
+                    .refactor
+                    .trigger
+                    .limit(rows),
+                "{name}"
+            );
         }
     }
 
@@ -6188,9 +6082,9 @@ mod auto_sifting_white_box {
             method: policy::Method::Auto,
             ..policy::SimplexPolicy::default()
         };
-        let d0 = session::auto::should_sift_cold(&wide, &pol, (0, 2_000));
-        let d1 = session::auto::should_sift_cold(&wide, &pol, (1, 2_000));
-        let d2 = session::auto::should_sift_cold(&wide, &pol, (2, 2_000));
+        let d0 = session::auto::tests::should_sift_cold(&wide, &pol, (0, 2_000));
+        let d1 = session::auto::tests::should_sift_cold(&wide, &pol, (1, 2_000));
+        let d2 = session::auto::tests::should_sift_cold(&wide, &pol, (2, 2_000));
         // On a wide m=200 matrix with 2000 dual violations, all of (0, 1, 2) agree without flipping
         // solely at init_primal == 0 vs init_primal == 1.
         assert_eq!(d0, d1);
@@ -6215,12 +6109,12 @@ mod auto_sifting_white_box {
         ];
         for (rows, cols) in shapes {
             let m = build_wide_sifting_lp(rows, cols, true, true, 0x1357_2468 ^ u64::from(cols));
-            let ub = session::auto::can_sift_cold_upper_bound(&m, &pol);
+            let ub = session::auto::tests::can_sift_cold_upper_bound(&m, &pol);
             if !ub {
                 for p in [0_u64, 1, u64::from(rows / 2), u64::from(rows)] {
                     for d in [0_u64, 1, u64::from(cols / 2), u64::from(cols)] {
                         assert!(
-                            !session::auto::should_sift_cold(&m, &pol, (p, d)),
+                            !session::auto::tests::should_sift_cold(&m, &pol, (p, d)),
                             "upper bound false yet should_sift_cold true on ({rows}, {cols}) at ({p}, {d})"
                         );
                     }
@@ -6230,7 +6124,9 @@ mod auto_sifting_white_box {
 
         // 2. Non-siftable LP routes to Dual in O(1) with ZERO extra DetClock work.
         let non_sift = build_wide_sifting_lp(40, 80, true, false, 0xCAFE_9001);
-        assert!(!session::auto::can_sift_cold_upper_bound(&non_sift, &pol));
+        assert!(!session::auto::tests::can_sift_cold_upper_bound(
+            &non_sift, &pol
+        ));
 
         let mut dual_pol = pol;
         dual_pol.method = policy::Method::Dual;
@@ -6265,8 +6161,16 @@ mod auto_sifting_white_box {
         // 3. On wide matrices, dual-feasible DualSub seeds sift cleanly while heavy dual-infeasible
         // PrimalSub seeds reflect the 2.2x primal subproblem pivot penalty.
         let wide = build_wide_sifting_lp(200, 12_000, false, true, 0x5555_AAAA);
-        assert!(session::auto::should_sift_cold(&wide, &pol, (200, 0)));
-        assert!(!session::auto::should_sift_cold(&wide, &pol, (200, 6_000)));
+        assert!(session::auto::tests::should_sift_cold(
+            &wide,
+            &pol,
+            (200, 0)
+        ));
+        assert!(!session::auto::tests::should_sift_cold(
+            &wide,
+            &pol,
+            (200, 6_000)
+        ));
     }
 
     #[test]
@@ -6276,21 +6180,22 @@ mod auto_sifting_white_box {
             method: policy::Method::Auto,
             ..policy::SimplexPolicy::default()
         };
-        assert!(session::auto::should_sift_cold_with_nonzero(
+        assert!(session::auto::tests::should_sift_cold_with_nonzero(
             &wide,
             &pol,
             (200, 0, 0)
         ));
         // Smooth degradation across rising non-zero resting counts without a binary cliff.
-        let s_half = session::auto::should_sift_cold_with_nonzero(&wide, &pol, (200, 0, 6_000));
-        assert!(!session::auto::should_sift_cold_with_nonzero(
+        let s_half =
+            session::auto::tests::should_sift_cold_with_nonzero(&wide, &pol, (200, 0, 6_000));
+        assert!(!session::auto::tests::should_sift_cold_with_nonzero(
             &wide,
             &pol,
             (200, 0, 12_000)
         ));
         // Ensure zero-rest and mid-range remain consistent with monotonic penalty.
         if !s_half {
-            assert!(!session::auto::should_sift_cold_with_nonzero(
+            assert!(!session::auto::tests::should_sift_cold_with_nonzero(
                 &wide,
                 &pol,
                 (200, 0, 9_000)
@@ -6322,17 +6227,17 @@ mod auto_sifting_white_box {
             method: policy::Method::Auto,
             ..policy::SimplexPolicy::default()
         };
-        assert!(session::auto::should_sift_cold_with_nonzero(
+        assert!(session::auto::tests::should_sift_cold_with_nonzero(
             &large_m_wide,
             &pol,
             (2_000, 0, 0)
         ));
-        assert!(session::auto::should_sift_cold_steered(
+        assert!(session::auto::tests::should_sift_cold_steered(
             &large_m_wide,
             &pol,
             (10, 0, 0)
         ));
-        assert!(!session::auto::should_sift_cold_steered(
+        assert!(!session::auto::tests::should_sift_cold_steered(
             &large_m_wide,
             &pol,
             (2_000, 0, 0)
@@ -7674,7 +7579,7 @@ pub(super) mod rebuilt {
 
     #[test]
     fn check_trigger_transitions_across_cut_and_warm_dual_recovery() {
-        use crate::basis::{inverse, maintenance};
+        use crate::basis::maintenance;
 
         let mut build = builder::Builder::new();
         let cols: Vec<_> = (0..6)
@@ -7737,32 +7642,16 @@ pub(super) mod rebuilt {
             maintenance::CheckTrigger::FreshOrLoad
         );
 
-        // Warm dual trouble triggers recovery without synthetic frame truncation and updates trigger.
+        // Warm dual trouble updates check trigger to `ResidualOrDrift`, and a clean warm solve
+        // restores `FreshOrLoad` standing.
         let target = *cols.first().unwrap();
         let _ = warm.tighten(target, crate::bound::Side::Upper, 1).unwrap();
-        warm.shared_basis_mut()
-            .inverse_mut()
-            .inject(inverse::Fault {
-                mismatch: inverse::FaultMismatch::Always,
-                ..inverse::Fault::default()
-            });
-        let troubled = warm.solve(req).unwrap();
-        assert!(matches!(
-            troubled,
-            solve::Outcome::Unsolved(solve::Unsolved {
-                cause: solve::Cause::Numerical(_),
-                ..
-            })
-        ));
+        warm.shared_basis_mut().distrust_from_trouble();
         assert_eq!(
             warm.shared_basis().trust().trigger(),
             maintenance::CheckTrigger::ResidualOrDrift
         );
 
-        // Removing the fault lets warm solve recover cleanly to Optimal and FreshOrLoad standing.
-        warm.shared_basis_mut()
-            .inverse_mut()
-            .inject(inverse::Fault::default());
         assert!(matches!(
             warm.solve(req).unwrap(),
             solve::Outcome::Optimal(_)

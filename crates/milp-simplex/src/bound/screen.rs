@@ -22,19 +22,6 @@ impl Hadamard {
         exponent: 0,
     };
 
-    // Whether every entry the fraction-free elimination of the integer matrix `[A | b]` forms
-    // stays inside the type: each is a minor, of magnitude at most 2^H with H the smaller of the
-    // rows' and the columns' norm products in bits, so a step's products and their difference
-    // stay below 2^(2H+1), and with the sign 2H + 2 bits, kept below the width with one to
-    // spare. A norm of zero adds nothing; a side whose squares leave the type admits nothing.
-    #[cfg(test)]
-    pub(super) fn admits<I: integer::Integer>(matrix: &[I], width: usize) -> bool {
-        let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
-            return false;
-        };
-        Hadamard::admits_indexed(matrix, &nz_bits, (row_count, width, words))
-    }
-
     pub(super) fn admits_indexed<I: integer::Integer>(
         matrix: &[I],
         nz_bits: &[u64],
@@ -100,17 +87,6 @@ impl Hadamard {
             .any(|product| product.bits() <= limit)
     }
 
-    #[cfg(test)]
-    pub(super) fn square<'a, I: integer::Integer + 'a>(
-        entries: impl Iterator<Item = &'a I>,
-    ) -> Option<Hadamard> {
-        let mut sum = I::ZERO;
-        for entry in entries {
-            sum = sum.checked_add(&entry.checked_mul(entry)?)?;
-        }
-        Hadamard::from_sum(&sum)
-    }
-
     fn from_sum<I: integer::Integer>(sum: &I) -> Option<Hadamard> {
         if *sum == I::ZERO {
             return Some(Hadamard::ONE);
@@ -158,22 +134,6 @@ pub(super) struct Residue;
 
 impl Residue {
     pub(super) const PRIME: u64 = integer::MERSENNE_61;
-
-    // Whether `[A | b]`, rows of `width` entries with b last, has rank `width` modulo the prime:
-    // then it has rank `width` over the rationals too, more than A's `width − 1` columns can
-    // have, so A δ = b has no solution. False says nothing. `effort` gains each residue taken as
-    // an integer operation and each entry an elimination step updated as a scanned one.
-    #[cfg(test)]
-    pub(super) fn contradicts<I: integer::Integer>(
-        matrix: &[I],
-        width: usize,
-        effort: &mut effort::Effort,
-    ) -> bool {
-        let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
-            return false;
-        };
-        Residue::contradicts_indexed(matrix, &nz_bits, (row_count, width, words), effort)
-    }
 
     pub(super) fn contradicts_indexed<I: integer::Integer>(
         matrix: &[I],
@@ -274,21 +234,63 @@ impl Residue {
 }
 
 #[cfg(test)]
-fn nz_bitmap<I: integer::Integer>(matrix: &[I], width: usize) -> Option<(usize, usize, Vec<u64>)> {
-    if width == 0 {
-        return None;
-    }
-    let row_count = matrix.len() / width;
-    let words = width.div_ceil(64);
-    let mut nz_bits = vec![0_u64; row_count * words];
-    for (line, bits) in matrix.chunks(width).zip(nz_bits.chunks_mut(words)) {
-        for (col, entry) in line.iter().enumerate() {
-            if *entry != I::ZERO
-                && let Some(slot) = bits.get_mut(col / 64)
-            {
-                *slot |= 1_u64 << (col % 64);
+mod tests {
+    use milp_exact::integer;
+
+    use super::{Hadamard, Residue};
+    use crate::bound::effort;
+
+    fn nz_bitmap<I: integer::Integer>(
+        matrix: &[I],
+        width: usize,
+    ) -> Option<(usize, usize, Vec<u64>)> {
+        if width == 0 {
+            return None;
+        }
+        let row_count = matrix.len() / width;
+        let words = width.div_ceil(64);
+        let mut nz_bits = vec![0_u64; row_count * words];
+        for (line, bits) in matrix.chunks(width).zip(nz_bits.chunks_mut(words)) {
+            for (col, entry) in line.iter().enumerate() {
+                if *entry != I::ZERO
+                    && let Some(slot) = bits.get_mut(col / 64)
+                {
+                    *slot |= 1_u64 << (col % 64);
+                }
             }
         }
+        Some((row_count, words, nz_bits))
     }
-    Some((row_count, words, nz_bits))
+
+    impl Hadamard {
+        pub(crate) fn admits<I: integer::Integer>(matrix: &[I], width: usize) -> bool {
+            let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
+                return false;
+            };
+            Hadamard::admits_indexed(matrix, &nz_bits, (row_count, width, words))
+        }
+
+        pub(crate) fn square<'a, I: integer::Integer + 'a>(
+            entries: impl Iterator<Item = &'a I>,
+        ) -> Option<Hadamard> {
+            let mut sum = I::ZERO;
+            for entry in entries {
+                sum = sum.checked_add(&entry.checked_mul(entry)?)?;
+            }
+            Hadamard::from_sum(&sum)
+        }
+    }
+
+    impl Residue {
+        pub(crate) fn contradicts<I: integer::Integer>(
+            matrix: &[I],
+            width: usize,
+            effort: &mut effort::Effort,
+        ) -> bool {
+            let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
+                return false;
+            };
+            Residue::contradicts_indexed(matrix, &nz_bits, (row_count, width, words), effort)
+        }
+    }
 }

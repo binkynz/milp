@@ -391,43 +391,45 @@ pub(in crate::session) fn exceeds_sift_upper_bound(
 }
 
 #[cfg(test)]
-/// Evaluates the `O(1)` upper bound guarding cold sifting candidate scans.
-pub(crate) fn can_sift_cold_upper_bound(
-    model: &model::Model,
-    settings: &policy::SimplexPolicy,
-) -> bool {
-    exceeds_sift_upper_bound(model, &settings.sifting)
-}
+pub(crate) mod tests {
+    use super::{ColdSiftShape, exceeds_sift_upper_bound};
+    use crate::{model, policy};
 
-#[cfg(test)]
-/// Evaluates whether `EstWorkDirect / (setup_overhead + EstWorkSift) > break_even_ratio` in
-/// normalized full-scan work units (`S_scan = n + nnz`), with zero hard dimension cutoffs.
-pub(crate) fn should_sift_cold(
-    model: &model::Model,
-    settings: &policy::SimplexPolicy,
-    (init_primal, init_dual): (u64, u64),
-) -> bool {
-    should_sift_cold_with_nonzero(model, settings, (init_primal, init_dual, 0))
-}
+    /// Evaluates the `O(1)` upper bound guarding cold sifting candidate scans.
+    pub(crate) fn can_sift_cold_upper_bound(
+        model: &model::Model,
+        settings: &policy::SimplexPolicy,
+    ) -> bool {
+        exceeds_sift_upper_bound(model, &settings.sifting)
+    }
 
-#[cfg(test)]
-/// Evaluates [`should_sift_cold`] with an explicit count of non-zero nonbasic structural bounds.
-pub(crate) fn should_sift_cold_with_nonzero(
-    model: &model::Model,
-    settings: &policy::SimplexPolicy,
-    counts: (u64, u64, u64),
-) -> bool {
-    ColdSiftShape::from_model(model, &settings.sifting)
-        .is_some_and(|shape| shape.should_sift(&settings.sifting, counts, false))
-}
+    /// Evaluates whether `EstWorkDirect / (setup_overhead + EstWorkSift) > break_even_ratio` in
+    /// normalized full-scan work units (`S_scan = n + nnz`), with zero hard dimension cutoffs.
+    pub(crate) fn should_sift_cold(
+        model: &model::Model,
+        settings: &policy::SimplexPolicy,
+        (init_primal, init_dual): (u64, u64),
+    ) -> bool {
+        should_sift_cold_with_nonzero(model, settings, (init_primal, init_dual, 0))
+    }
 
-#[cfg(test)]
-/// Evaluates [`should_sift_cold`] when structural steering disqualifies `DualSub`.
-pub(crate) fn should_sift_cold_steered(
-    model: &model::Model,
-    settings: &policy::SimplexPolicy,
-    counts: (u64, u64, u64),
-) -> bool {
-    ColdSiftShape::from_model(model, &settings.sifting)
-        .is_some_and(|shape| shape.should_sift(&settings.sifting, counts, true))
+    /// Evaluates [`should_sift_cold`] with an explicit count of non-zero nonbasic structural bounds.
+    pub(crate) fn should_sift_cold_with_nonzero(
+        model: &model::Model,
+        settings: &policy::SimplexPolicy,
+        counts: (u64, u64, u64),
+    ) -> bool {
+        ColdSiftShape::from_model(model, &settings.sifting)
+            .is_some_and(|shape| shape.should_sift(&settings.sifting, counts, false))
+    }
+
+    /// Evaluates [`should_sift_cold`] when structural steering disqualifies `DualSub`.
+    pub(crate) fn should_sift_cold_steered(
+        model: &model::Model,
+        settings: &policy::SimplexPolicy,
+        counts: (u64, u64, u64),
+    ) -> bool {
+        ColdSiftShape::from_model(model, &settings.sifting)
+            .is_some_and(|shape| shape.should_sift(&settings.sifting, counts, true))
+    }
 }

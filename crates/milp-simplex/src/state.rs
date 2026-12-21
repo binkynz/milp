@@ -745,15 +745,6 @@ impl State {
         self.domain.flip(var, self.partition.status(var)?)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_dual(
-        &mut self,
-        row: slot::Row,
-        value: f64,
-    ) -> Result<(), session::InvariantError> {
-        self.price.set_dual(row, value)
-    }
-
     fn logical(
         model: &model::Model,
         scaling: &scale::Scaling,

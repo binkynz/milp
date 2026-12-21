@@ -395,18 +395,6 @@ impl Pricing {
         Ok(chosen)
     }
 
-    #[cfg(test)]
-    pub(crate) fn switch(&mut self, mode: Mode) {
-        self.weights.switch(mode);
-        self.rewritten();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recall(&mut self) {
-        self.weights.recall();
-        self.rewritten();
-    }
-
     // Weights rewritten wholesale: every listed row is keyed again.
     fn rewritten(&mut self) {
         if self.weights.take_rewritten() {
@@ -499,6 +487,23 @@ impl Coverage {
             Coverage::None if structurals == StructuralPresence::Present => 0..rows,
             Coverage::None | Coverage::All => rows..rows,
             Coverage::Prefix(carried) => carried..rows,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, Pricing};
+
+    impl Pricing {
+        pub(crate) fn switch(&mut self, mode: Mode) {
+            self.weights.switch(mode);
+            self.rewritten();
+        }
+
+        pub(crate) fn recall(&mut self) {
+            self.weights.recall();
+            self.rewritten();
         }
     }
 }

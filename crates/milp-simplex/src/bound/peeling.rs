@@ -33,23 +33,6 @@ pub(crate) enum Torn {
 pub(crate) type Deltas<I> = Vec<(slot::Row, integer::Fraction<I>)>;
 
 impl<I: integer::Integer> Peeling<I> {
-    // The system of the columns `equations`, over every row not `barred`, with R_j on the right.
-    #[cfg(test)]
-    pub(crate) fn new(
-        model: &model::Model,
-        equations: &[u32],
-        barred: &[bool],
-        (reduced, effort): (&index::Vec<slot::Var, wide::Wide>, &mut effort::Effort),
-    ) -> Option<Peeling<I>> {
-        Peeling::new_with_budget(
-            model,
-            equations,
-            barred,
-            (reduced, effort),
-            (counter::Pass::over(0), None),
-        )
-    }
-
     pub(crate) fn new_with_budget(
         model: &model::Model,
         equations: &[u32],
@@ -124,20 +107,6 @@ impl<I: integer::Integer> Peeling<I> {
             unknowns,
             equation_states,
         })
-    }
-
-    // The nonzero δ_i by row, with how the torn solve ended; none where no solution was found or
-    // a value leaves the range. Peeling with tears is tried first, and kept only if it satisfies
-    // every equation; else the peeling without tears and its dense kernel. An equation every
-    // unknown of which another step fixed is not checked on that second path: the caller
-    // recomputes every reduced cost. `allowance` bounds the entry updates of both paths' kernels
-    // together (`kernel::solve`).
-    #[cfg(test)]
-    pub(crate) fn solve(
-        self,
-        (allowance, effort): (&mut u64, &mut effort::Effort),
-    ) -> Option<(Deltas<I>, Torn)> {
-        self.solve_with_budget((allowance, effort), (counter::Pass::over(0), None))
     }
 
     pub(crate) fn solve_with_budget(
@@ -529,7 +498,31 @@ mod tests {
 
     use crate::bound::{effort, peeling};
     use crate::model::{self, builder, column, fixture};
-    use crate::{index, slot};
+    use crate::{counter, index, slot};
+
+    impl<I: milp_exact::integer::Integer> peeling::Peeling<I> {
+        pub(crate) fn new(
+            model: &model::Model,
+            equations: &[u32],
+            barred: &[bool],
+            (reduced, effort): (&index::Vec<slot::Var, wide::Wide>, &mut effort::Effort),
+        ) -> Option<peeling::Peeling<I>> {
+            peeling::Peeling::new_with_budget(
+                model,
+                equations,
+                barred,
+                (reduced, effort),
+                (counter::Pass::over(0), None),
+            )
+        }
+
+        pub(crate) fn solve(
+            self,
+            (allowance, effort): (&mut u64, &mut effort::Effort),
+        ) -> Option<(peeling::Deltas<I>, peeling::Torn)> {
+            self.solve_with_budget((allowance, effort), (counter::Pass::over(0), None))
+        }
+    }
 
     const BOUND: i64 = column::Bounds::LIMIT;
 

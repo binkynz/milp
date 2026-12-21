@@ -23,49 +23,12 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
 
 pub(super) struct Cancel<'a> {
     flag: Option<&'a AtomicBool>,
-    #[cfg(test)]
-    trip: &'a mut CancelTrip,
 }
 
 impl Cancel<'_> {
     #[inline]
     pub(super) fn poll(&mut self) -> bool {
-        #[cfg(test)]
-        {
-            self.trip.poll(self.flag)
-        }
-        #[cfg(not(test))]
-        {
-            cancelled(self.flag)
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-struct CancelTrip(Option<u32>);
-
-#[cfg(test)]
-impl PartialEq for CancelTrip {
-    fn eq(&self, _: &CancelTrip) -> bool {
-        true
-    }
-}
-
-#[cfg(test)]
-impl CancelTrip {
-    fn poll(&mut self, cancel: Option<&AtomicBool>) -> bool {
-        if let Some(ref mut remaining) = self.0 {
-            if *remaining == 0 {
-                if let Some(flag) = cancel {
-                    flag.store(true, Ordering::Relaxed);
-                }
-                self.0 = None;
-            } else {
-                *remaining -= 1;
-            }
-        }
-        cancelled(cancel)
+        cancelled(self.flag)
     }
 }
 
@@ -80,8 +43,6 @@ pub(crate) struct Elimination {
     kernel: Kernel,
     workspace: submatrix::Workspace,
     placement: index::Vec<slot::Row, Placement>,
-    #[cfg(test)]
-    trip: CancelTrip,
 }
 
 // How a factorisation attempt ended: every row pivoted, the kernel ran out of acceptable pivots
@@ -114,18 +75,11 @@ impl Elimination {
             kernel: Kernel::new(dense_bump),
             workspace,
             placement: index::Vec::new(),
-            #[cfg(test)]
-            trip: CancelTrip::default(),
         }
     }
 
     pub(crate) fn dense_bump(&self) -> policy::DenseBump {
         self.kernel.dense_bump
-    }
-
-    #[cfg(test)]
-    pub(crate) fn trip_cancel_after(&mut self, polls: u32) {
-        self.trip = CancelTrip(Some(polls));
     }
 
     pub(crate) fn rows(&self) -> u32 {
@@ -166,11 +120,6 @@ impl Elimination {
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         cancel: Option<&AtomicBool>,
     ) -> Result<Completion, session::InvariantError> {
-        #[cfg(test)]
-        if self.trip.poll(cancel) {
-            return Ok(Completion::Cancelled);
-        }
-        #[cfg(not(test))]
         if cancelled(cancel) {
             return Ok(Completion::Cancelled);
         }
@@ -220,11 +169,7 @@ impl Elimination {
         }
         self.active.sort()?;
 
-        let mut cancel = Cancel {
-            flag: cancel,
-            #[cfg(test)]
-            trip: &mut self.trip,
-        };
+        let mut cancel = Cancel { flag: cancel };
         if self.prepass.run(
             self.rows,
             basic,

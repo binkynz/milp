@@ -539,22 +539,6 @@ impl<'b> DualBasis<'b> {
             pivots,
         )
     }
-
-    #[cfg(test)]
-    pub(crate) fn test_reweigh_within_budget(
-        &mut self,
-        rows: u32,
-        work_budget: u64,
-    ) -> Result<pricing_weight::ReweighOutcome, session::InvariantError> {
-        let floor = self.shared.tolerances().pricing.dse_weight_floor;
-        self.pricing.reweigh_within_budget(
-            0..rows,
-            &mut self.shared.inverse,
-            &mut self.shared.workspace,
-            floor,
-            Some(work_budget),
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -612,25 +596,6 @@ impl<'b> Pivoting<'b> {
         let touched = self.inverse.last_touched();
         self.pricing
             .refresh(position, self.workspace.rho(), touched, self.tolerances)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn price(
-        self,
-        scaling: &scale::Scaling,
-        state: &state::State,
-        position: slot::Position,
-    ) -> Result<(), session::InvariantError> {
-        self.workspace.price(scaling, state)?;
-        if self.pricing.mode() == pricing::Mode::Devex {
-            let _ = self.pricing.check(
-                position,
-                state.partition(),
-                self.workspace.row(),
-                self.tolerances.devex_reset,
-            )?;
-        }
-        Ok(())
     }
 
     pub(crate) fn price_for_ratio(
@@ -790,17 +755,59 @@ impl<'b> Pivoting<'b> {
 }
 
 #[cfg(test)]
-impl DualBasis<'_> {
-    pub(crate) fn reweigh_slot(
-        &mut self,
-        slot: u32,
-    ) -> Result<iteration::Work, session::InvariantError> {
-        let floor = self.shared.tolerances().pricing.dse_weight_floor;
-        self.pricing.reweigh(
-            slot..slot.saturating_add(1),
-            &mut self.shared.inverse,
-            &mut self.shared.workspace,
-            floor,
-        )
+mod tests {
+    use super::{DualBasis, Pivoting};
+    use crate::dual::basis::pricing_weight;
+    use crate::dual::{iteration, pricing};
+    use crate::{scale, session, slot, state};
+
+    impl DualBasis<'_> {
+        pub(crate) fn test_reweigh_within_budget(
+            &mut self,
+            rows: u32,
+            work_budget: u64,
+        ) -> Result<pricing_weight::ReweighOutcome, session::InvariantError> {
+            let floor = self.shared.tolerances().pricing.dse_weight_floor;
+            self.pricing.reweigh_within_budget(
+                0..rows,
+                &mut self.shared.inverse,
+                &mut self.shared.workspace,
+                floor,
+                Some(work_budget),
+            )
+        }
+
+        pub(crate) fn reweigh_slot(
+            &mut self,
+            slot: u32,
+        ) -> Result<iteration::Work, session::InvariantError> {
+            let floor = self.shared.tolerances().pricing.dse_weight_floor;
+            self.pricing.reweigh(
+                slot..slot.saturating_add(1),
+                &mut self.shared.inverse,
+                &mut self.shared.workspace,
+                floor,
+            )
+        }
+    }
+
+    impl Pivoting<'_> {
+        pub(crate) fn price(
+            self,
+            scaling: &scale::Scaling,
+            state: &state::State,
+            position: slot::Position,
+        ) -> Result<(), session::InvariantError> {
+            self.workspace.price(scaling, state)?;
+            if self.pricing.mode() == pricing::Mode::Devex {
+                let _ = self.pricing.check(
+                    position,
+                    state.partition(),
+                    self.workspace.row(),
+                    self.tolerances.devex_reset,
+                )?;
+            }
+            Ok(())
+        }
     }
 }

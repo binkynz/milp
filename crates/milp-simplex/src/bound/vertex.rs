@@ -836,22 +836,6 @@ impl Vertex {
             }
         }
     }
-
-    // A finite f64 on the grid, rounded down and up; None if it is not finite or too large.
-    #[cfg(test)]
-    fn grid(value: f64) -> Option<Interval> {
-        Vertex::grid_classified(value).map(|c| match c {
-            ClassifiedGrid::Split { whole, frac, .. } => {
-                let wide = wide::Wide::from_split(whole, frac);
-                Interval {
-                    lower: wide,
-                    upper: wide,
-                }
-            }
-            ClassifiedGrid::Exact { interval, .. } => interval,
-            ClassifiedGrid::Range(interval) => interval,
-        })
-    }
 }
 
 // Rounded-down and rounded-up value on the exact vertex grid.

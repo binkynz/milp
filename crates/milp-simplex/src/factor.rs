@@ -139,15 +139,6 @@ impl Factor {
         self.schedule.density.restore(snapshot);
     }
 
-    #[cfg(test)]
-    pub(crate) fn factorise(
-        &mut self,
-        basic: &mut index::Vec<slot::Position, slot::Var>,
-        matrix: &sparse::Lines<slot::Row, f64>,
-    ) -> Result<Factorised, session::InvariantError> {
-        self.factorise_with_cancel(basic, matrix, None)
-    }
-
     pub(crate) fn factorise_with_cancel(
         &mut self,
         basic: &mut index::Vec<slot::Position, slot::Var>,
@@ -433,22 +424,6 @@ impl Factor {
         self.stats = held.stats;
     }
 
-    // Whether everything `resume` copies is equal.
-    #[cfg(test)]
-    pub(crate) fn resumes_as(&self, other: &Factor) -> bool {
-        (
-            &self.factors,
-            self.schedule.policy,
-            self.schedule.density,
-            self.stats,
-        ) == (
-            &other.factors,
-            other.schedule.policy,
-            other.schedule.density,
-            other.stats,
-        )
-    }
-
     pub(crate) fn record_cut_refactors(&mut self, count: u32) {
         self.schedule.policy.record_cut_refactors(count);
     }
@@ -558,36 +533,6 @@ impl Factor {
             .begin(self.workspace.elimination.rows());
     }
 
-    #[cfg(test)]
-    pub(crate) fn threshold(&self) -> f64 {
-        self.schedule.policy.threshold()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn update_limit(&self) -> u32 {
-        self.schedule.policy.limit()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clean_streak(&self) -> u32 {
-        self.schedule.policy.clean_streak()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn base_threshold(&self) -> f64 {
-        self.schedule.policy.base_threshold()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_update_limit(&mut self, limit: u32) {
-        self.schedule.policy.force_limit(limit);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_amortised(&mut self) {
-        self.schedule.policy.force_amortised();
-    }
-
     pub(crate) fn halve_limit(&mut self) -> policy::Limit {
         self.schedule.policy.halve()
     }
@@ -600,17 +545,6 @@ impl Factor {
 
     pub(crate) fn reset_clean_streak(&mut self) {
         self.schedule.policy.reset_clean_streak();
-    }
-
-    // Scales one pivot of U, so solves with the factor go wrong until the next refactorisation.
-    #[cfg(test)]
-    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
-        self.factors.upper.corrupt(times)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn trip_cancel_after(&mut self, polls: u32) {
-        self.workspace.elimination.trip_cancel_after(polls);
     }
 
     fn attempt(

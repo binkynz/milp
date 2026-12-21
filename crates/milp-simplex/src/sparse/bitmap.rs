@@ -80,87 +80,6 @@ impl Bitmap {
         &mut self.words
     }
 
-    // Every slot held, in the direction's order, emptying the set as it goes.
-    #[cfg(test)]
-    pub(crate) fn drain(&mut self, direction: reach::Direction, each: impl FnMut(u32)) {
-        self.drain_range(direction, 0, self.words.len(), each);
-    }
-
-    // Every slot held within words `start..end`, in the direction's order, emptying them as it
-    // goes.
-    #[cfg(test)]
-    pub(crate) fn drain_range(
-        &mut self,
-        direction: reach::Direction,
-        start: usize,
-        end: usize,
-        mut each: impl FnMut(u32),
-    ) {
-        let end = end.min(self.words.len());
-        let start = start.min(end);
-        let Some(slice) = self.words.get_mut(start..end) else {
-            return;
-        };
-        let first = u32::try_from(start).unwrap_or(u32::MAX);
-        let last = u32::try_from(end).unwrap_or(u32::MAX);
-        let words = (first..last).zip(slice.iter_mut());
-        match direction {
-            reach::Direction::Forward => {
-                for (at, word) in words {
-                    let mut bits = *word;
-                    if bits == 0 {
-                        continue;
-                    }
-                    *word = 0;
-                    let base = at.saturating_mul(Bitmap::BITS);
-                    while bits != 0 {
-                        each(base.saturating_add(bits.trailing_zeros()));
-                        bits &= bits - 1;
-                    }
-                }
-            }
-            reach::Direction::Backward => {
-                for (at, word) in words.rev() {
-                    let mut bits = *word;
-                    if bits == 0 {
-                        continue;
-                    }
-                    *word = 0;
-                    let base = at.saturating_mul(Bitmap::BITS);
-                    while bits != 0 {
-                        let bit = Bitmap::BITS - 1 - bits.leading_zeros();
-                        each(base.saturating_add(bit));
-                        bits &= !(1_u64 << bit);
-                    }
-                }
-            }
-        }
-    }
-
-    // Every slot held, in slot order; a slot `keep` refuses is removed.
-    #[cfg(test)]
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
-        let count = u32::try_from(self.words.len()).unwrap_or(u32::MAX);
-        for (at, word) in (0..count).zip(self.words.iter_mut()) {
-            let orig = *word;
-            if orig == 0 {
-                continue;
-            }
-            let mut rest = orig;
-            let mut kept = orig;
-            while rest != 0 {
-                let bit = rest.trailing_zeros();
-                rest &= rest - 1;
-                if !keep(at * Bitmap::BITS + bit) {
-                    kept &= !(1 << bit);
-                }
-            }
-            if kept != orig {
-                *word = kept;
-            }
-        }
-    }
-
     fn bit(slot: u32) -> u64 {
         1 << (slot % Bitmap::BITS)
     }
@@ -205,13 +124,6 @@ impl Clone for HierBitmap {
 }
 
 impl HierBitmap {
-    #[cfg(test)]
-    pub(crate) fn is_clean_empty(&self) -> bool {
-        self.min_summary > self.max_summary
-            && self.summary.iter().all(|&w| w == 0)
-            && self.words.iter().all(|&w| w == 0)
-    }
-
     pub(crate) fn summary_words_for(size: u32) -> usize {
         Bitmap::words_for(size).div_ceil(Bitmap::BITS as usize)
     }
@@ -353,6 +265,94 @@ impl HierBitmap {
 mod tests {
     use crate::factor::route as reach;
     use crate::sparse::bitmap;
+
+    impl bitmap::Bitmap {
+        // Every slot held, in the direction's order, emptying the set as it goes.
+        pub(crate) fn drain(&mut self, direction: reach::Direction, each: impl FnMut(u32)) {
+            self.drain_range(direction, 0, self.words.len(), each);
+        }
+
+        // Every slot held within words `start..end`, in the direction's order, emptying them as it
+        // goes.
+        pub(crate) fn drain_range(
+            &mut self,
+            direction: reach::Direction,
+            start: usize,
+            end: usize,
+            mut each: impl FnMut(u32),
+        ) {
+            let end = end.min(self.words.len());
+            let start = start.min(end);
+            let Some(slice) = self.words.get_mut(start..end) else {
+                return;
+            };
+            let first = u32::try_from(start).unwrap_or(u32::MAX);
+            let last = u32::try_from(end).unwrap_or(u32::MAX);
+            let words = (first..last).zip(slice.iter_mut());
+            match direction {
+                reach::Direction::Forward => {
+                    for (at, word) in words {
+                        let mut bits = *word;
+                        if bits == 0 {
+                            continue;
+                        }
+                        *word = 0;
+                        let base = at.saturating_mul(bitmap::Bitmap::BITS);
+                        while bits != 0 {
+                            each(base.saturating_add(bits.trailing_zeros()));
+                            bits &= bits - 1;
+                        }
+                    }
+                }
+                reach::Direction::Backward => {
+                    for (at, word) in words.rev() {
+                        let mut bits = *word;
+                        if bits == 0 {
+                            continue;
+                        }
+                        *word = 0;
+                        let base = at.saturating_mul(bitmap::Bitmap::BITS);
+                        while bits != 0 {
+                            let bit = bitmap::Bitmap::BITS - 1 - bits.leading_zeros();
+                            each(base.saturating_add(bit));
+                            bits &= !(1_u64 << bit);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Every slot held, in slot order; a slot `keep` refuses is removed.
+        pub(crate) fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+            let count = u32::try_from(self.words.len()).unwrap_or(u32::MAX);
+            for (at, word) in (0..count).zip(self.words.iter_mut()) {
+                let orig = *word;
+                if orig == 0 {
+                    continue;
+                }
+                let mut rest = orig;
+                let mut kept = orig;
+                while rest != 0 {
+                    let bit = rest.trailing_zeros();
+                    rest &= rest - 1;
+                    if !keep(at * bitmap::Bitmap::BITS + bit) {
+                        kept &= !(1 << bit);
+                    }
+                }
+                if kept != orig {
+                    *word = kept;
+                }
+            }
+        }
+    }
+
+    impl bitmap::HierBitmap {
+        pub(crate) fn is_clean_empty(&self) -> bool {
+            self.min_summary > self.max_summary
+                && self.summary.iter().all(|&w| w == 0)
+                && self.words.iter().all(|&w| w == 0)
+        }
+    }
 
     fn drained(bitmap: &mut bitmap::Bitmap, direction: reach::Direction) -> Vec<u32> {
         let mut slots = Vec::new();

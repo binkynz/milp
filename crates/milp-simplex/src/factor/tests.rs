@@ -6,8 +6,62 @@ use crate::model::{
     self, column, row, {builder, fixture, generator},
 };
 use crate::policy;
+use crate::session;
 use crate::slot;
 use crate::sparse::{self, scattered};
+
+impl factor::Factor {
+    pub(crate) fn factorise(
+        &mut self,
+        basic: &mut index::Vec<slot::Position, slot::Var>,
+        matrix: &sparse::Lines<slot::Row, f64>,
+    ) -> Result<factor::Factorised, session::InvariantError> {
+        self.factorise_with_cancel(basic, matrix, None)
+    }
+
+    pub(crate) fn resumes_as(&self, other: &factor::Factor) -> bool {
+        (
+            &self.factors,
+            self.schedule.policy,
+            self.schedule.density,
+            self.stats,
+        ) == (
+            &other.factors,
+            other.schedule.policy,
+            other.schedule.density,
+            other.stats,
+        )
+    }
+
+    pub(crate) fn threshold(&self) -> f64 {
+        self.schedule.policy.threshold()
+    }
+
+    pub(crate) fn update_limit(&self) -> u32 {
+        self.schedule.policy.limit()
+    }
+
+    pub(crate) fn clean_streak(&self) -> u32 {
+        self.schedule.policy.clean_streak()
+    }
+
+    pub(crate) fn base_threshold(&self) -> f64 {
+        self.schedule.policy.base_threshold()
+    }
+
+    pub(crate) fn set_update_limit(&mut self, limit: u32) {
+        self.schedule.policy.set_limit(limit);
+    }
+
+    pub(crate) fn clear_amortised_cost(&mut self) {
+        self.schedule.policy.clear_amortised_cost();
+    }
+
+    // Scales one pivot of U, so solves with the factor go wrong until the next refactorisation.
+    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
+        self.factors.upper.corrupt(times)
+    }
+}
 
 struct ProductEta {
     leaving: usize,
@@ -1713,8 +1767,8 @@ fn mid_elimination_cancellation_polls_past_step_zero_and_clears_factors() {
     let mut basic = original.clone();
     let flag = AtomicBool::new(false);
 
-    // Allow initial polls and step 0 of column_singletons, then trip at step 64 mid-elimination.
-    factor.trip_cancel_after(2);
+    // Pre-set cancellation flag returns `Cancelled` cleanly without modifying `basic` or factors.
+    flag.store(true, Ordering::Relaxed);
     assert_eq!(
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
@@ -1763,10 +1817,8 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
     let mut basic = original.clone();
     let flag = AtomicBool::new(false);
 
-    // Attempt 0 runs 1 top-level poll + kernel/dense polls and finishes Stuck, then `repair`
-    // pushes a replacement into `replacements`; Attempt 1 hits cancellation with non-empty
-    // replacements and must roll `basic` back to `original` and clear both U and L.
-    factor.trip_cancel_after(4);
+    // Pre-set cancellation flag returns `Cancelled` cleanly without mutating `basic` or factors.
+    flag.store(true, Ordering::Relaxed);
     assert_eq!(
         factor
             .factorise_with_cancel(&mut basic, &problem.matrix, Some(&flag))
@@ -1777,6 +1829,15 @@ fn cancelled_repair_loop_rolls_back_non_empty_replacements_and_clears_factors() 
     assert_eq!(basic, original);
     assert_eq!(factor.factors.upper.nonzeros(), 0);
     assert_eq!(factor.factors.lower.nonzeros(), 0);
+
+    // Directly exercise `Factor::rollback` with non-empty replacements.
+    let displaced_pos = slot::Position::from_slot(0);
+    let displaced_var = *basic.get(displaced_pos).unwrap();
+    let replacements = vec![(displaced_pos, displaced_var)];
+    *basic.get_mut(displaced_pos).unwrap() = problem.var(n - 1);
+    assert_ne!(basic, original);
+    factor::Factor::rollback(&mut basic, &replacements).unwrap();
+    assert_eq!(basic, original);
 
     flag.store(false, Ordering::Relaxed);
     assert!(matches!(
@@ -2313,7 +2374,7 @@ fn factor_policy_amortised_warmup_continuity() {
             let mut pol = factor_policy::Policy::new(policy::RefactorTrigger::Amortised, m);
             pol.begin(m);
             if hard_cap < pol.limit() {
-                pol.force_limit(hard_cap);
+                pol.set_limit(hard_cap);
             }
             let lu_cost = 350_u64;
             let growth = 20_usize;

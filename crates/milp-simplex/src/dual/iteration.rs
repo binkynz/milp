@@ -706,13 +706,10 @@ mod tests_cycle {
             ..rules
         };
         let mut basis = basis::Basis::new(&scaling, settings);
-        basis.inverse_mut().force_update_limit(limit);
-        if rules.refactor.trigger == policy::RefactorTrigger::Amortised {
-            basis.inverse_mut().force_amortised();
-        }
         let mut dual = dual::Dual::new(&scaling, settings);
         let mut counters = counter::Counters::default();
         dual.begin(&mut basis, solve::Pivots::new(1_000), None);
+        basis.inverse_mut().set_update_limit(limit);
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         dual.start(
             &mut basis,
@@ -723,6 +720,9 @@ mod tests_cycle {
             &mut clk,
         )
         .unwrap();
+        if rules.refactor.trigger == policy::RefactorTrigger::Amortised {
+            basis.inverse_mut().clear_amortised_cost();
+        }
         let position = slot::Position::from_slot(0);
         let mut caught = Caught {
             cycles: 0,
@@ -762,7 +762,7 @@ mod tests_cycle {
                         .step
                         .ratio
                         .choose(
-                            ratio::Request {
+                            ratio::tests::Request {
                                 row: basis.workspace().row(),
                                 direction: leaving.direction(),
                                 slope: leaving.infeasibility.abs(),
@@ -786,6 +786,10 @@ mod tests_cycle {
             let pivot = pivot::Pivot::new(leaving, entering, 0.0, priced);
             let refactorisations =
                 counters.rebuilds.routine.update_limit + counters.rebuilds.routine.amortised;
+            basis.inverse_mut().set_update_limit(limit);
+            if rules.refactor.trigger == policy::RefactorTrigger::Amortised {
+                basis.inverse_mut().clear_amortised_cost();
+            }
             let exit = dual
                 .iteration(&mut basis)
                 .enter(&mut state, &scaling, &mut counters, pivot, None)

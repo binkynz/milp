@@ -21,8 +21,6 @@ pub(crate) struct Policy {
     thresholds: Thresholds,
     window: UpdateWindow,
     amortised: AmortisedWork,
-    #[cfg(test)]
-    overrides: TestOverrides,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +75,6 @@ impl Policy {
                 solves: 0,
                 previous: 0,
             },
-            #[cfg(test)]
-            overrides: TestOverrides::default(),
         }
     }
 
@@ -88,26 +84,6 @@ impl Policy {
 
     pub(crate) fn updates(&self) -> u32 {
         self.window.updates
-    }
-
-    #[cfg(test)]
-    pub(crate) fn limit(&self) -> u32 {
-        self.window.limit
-    }
-
-    #[cfg(test)]
-    pub(crate) fn factorised(&self) -> usize {
-        self.window.factorised
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clean_streak(&self) -> u32 {
-        self.window.clean_streak
-    }
-
-    #[cfg(test)]
-    pub(crate) fn base_threshold(&self) -> f64 {
-        self.thresholds.base
     }
 
     // Each solve climbs the LU thresholds and halves the update limit from the start: the
@@ -122,34 +98,14 @@ impl Policy {
         };
         self.window.limit = self.window.trigger.limit(rows);
         self.window.clean_streak = 0;
-        #[cfg(test)]
-        if let Some(forced) = self.overrides.forced {
-            self.window.limit = forced;
-        }
     }
 
-    #[cfg(test)]
-    pub(crate) fn force_limit(&mut self, limit: u32) {
-        self.overrides.forced = Some(limit);
-        self.window.limit = limit;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_amortised(&mut self) {
-        self.overrides.eager = true;
-    }
-
-    // An engine rebuilt on fewer rows goes on with the old one's thresholds and update limit,
-    // and a test's forced limit and trigger. Its count of updates and its account start with
-    // the factorisation it is loaded with.
+    // An engine rebuilt on fewer rows goes on with the old one's thresholds and update limit.
+    // Its count of updates and its account start with the factorisation it is loaded with.
     pub(crate) fn carry(&mut self, old: &Policy) {
         self.thresholds = old.thresholds;
         self.window.limit = old.window.limit;
         self.window.clean_streak = 0;
-        #[cfg(test)]
-        {
-            self.overrides = old.overrides;
-        }
     }
 
     // A routine refactorisation goes back to the solve's base threshold, dropping a raise that
@@ -180,8 +136,6 @@ impl Policy {
     // `thresholds.base` or `thresholds.current`.
     pub(crate) fn record_clean_refactor(&mut self, rows: u32) {
         let target = self.window.trigger.limit(rows);
-        #[cfg(test)]
-        let target = self.overrides.forced.unwrap_or(target);
         if self.window.limit >= target {
             self.window.clean_streak = 0;
             return;
@@ -303,10 +257,6 @@ impl Policy {
         {
             return false;
         }
-        #[cfg(test)]
-        if self.overrides.eager {
-            return true;
-        }
 
         let updates = u128::from(self.window.updates);
         let cost = u128::from(self.amortised.cost)
@@ -350,18 +300,37 @@ struct AmortisedWork {
     previous: u64,
 }
 
-// Test-only overrides for forcing refactorisation limits or eager amortised triggers.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TestOverrides {
-    forced: Option<u32>,
-    eager: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use super as factor_policy;
     use crate::policy as simplex_policy;
+
+    impl factor_policy::Policy {
+        pub(crate) fn limit(&self) -> u32 {
+            self.window.limit
+        }
+
+        pub(crate) fn factorised(&self) -> usize {
+            self.window.factorised
+        }
+
+        pub(crate) fn clean_streak(&self) -> u32 {
+            self.window.clean_streak
+        }
+
+        pub(crate) fn base_threshold(&self) -> f64 {
+            self.thresholds.base
+        }
+
+        pub(crate) fn set_limit(&mut self, limit: u32) {
+            self.window.limit = limit;
+        }
+
+        pub(crate) fn clear_amortised_cost(&mut self) {
+            self.amortised.cost = 0;
+            self.amortised.verify_cost = 0;
+        }
+    }
 
     #[test]
     fn clean_refactor_recovers_halved_limit_without_lowering_thresholds() {

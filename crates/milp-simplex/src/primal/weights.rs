@@ -444,25 +444,6 @@ impl EdgeWeights {
         Ok(step_scans)
     }
 
-    /// Evaluates adaptive [`crossover::Crossover`] switching between Steepest Edge and Devex across
-    /// interval boundaries, returning scan operations performed if weights reseeded or rectified.
-    #[cfg(test)]
-    pub(crate) fn observe_crossover_step(
-        &mut self,
-        scaling: &scale::Scaling,
-        state: &state::State,
-        step_class: ratio::StepClass,
-        boundary: StepBoundary,
-    ) -> Result<u64, session::InvariantError> {
-        self.observe_crossover_step_scoped(
-            scaling,
-            state,
-            step_class,
-            boundary,
-            partition::ColumnScope::All,
-        )
-    }
-
     pub(crate) fn observe_crossover_step_scoped(
         &mut self,
         scaling: &scale::Scaling,
@@ -811,7 +792,25 @@ mod tests {
     use crate::model::{builder, fixture, row};
     use crate::primal::{acceptance, pricing, ratio, weights};
     use crate::state::partition;
-    use crate::{basis, counter, policy, scale, slot, state};
+    use crate::{basis, counter, policy, scale, session, slot, state};
+
+    impl weights::EdgeWeights {
+        pub(crate) fn observe_crossover_step(
+            &mut self,
+            scaling: &scale::Scaling,
+            state: &state::State,
+            step_class: ratio::StepClass,
+            boundary: weights::StepBoundary,
+        ) -> Result<u64, session::InvariantError> {
+            self.observe_crossover_step_scoped(
+                scaling,
+                state,
+                step_class,
+                boundary,
+                partition::ColumnScope::All,
+            )
+        }
+    }
 
     #[test]
     fn devex_weights_update_monotonically_and_rectify_on_drift() {

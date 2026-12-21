@@ -151,32 +151,6 @@ impl Submatrix {
         self.at(position, entry)
     }
 
-    // Whether every entry of every line points at its twin, which points back, and the tracked
-    // nonzero count matches the sum of row lengths.
-    #[cfg(test)]
-    pub(crate) fn linked(&self, size: u32) -> bool {
-        let mut counted = 0_u64;
-        let links_ok = (0..size).all(|line| {
-            let (row, position) = (slot::Row::from_slot(line), slot::Position::from_slot(line));
-
-            self.row(row).is_some_and(|entries| {
-                counted = counted.saturating_add(entries.len() as u64);
-                (0_u32..).zip(entries).all(|(slot, &(position, _, twin))| {
-                    self.column(position)
-                        .and_then(|pattern| pattern.get(twin as usize))
-                        .is_some_and(|&back| back == (row, slot))
-                })
-            }) && self.column(position).is_some_and(|pattern| {
-                (0_u32..).zip(pattern).all(|(slot, &(row, twin))| {
-                    self.row(row)
-                        .and_then(|entries| entries.get(twin as usize))
-                        .is_some_and(|&(back, _, at)| (back, at) == (position, slot))
-                })
-            })
-        });
-        links_ok && counted == self.nonzeros
-    }
-
     // The largest magnitude in the position, and how many entries finding it read.
     fn column_max(&self, position: slot::Position) -> Option<(f64, u64)> {
         let column = self.column(position)?;
@@ -662,6 +636,33 @@ enum Maximum {
 mod tests {
     use crate::index::Key as _;
     use crate::{session, slot};
+
+    impl super::Submatrix {
+        // Whether every entry of every line points at its twin, which points back, and the tracked
+        // nonzero count matches the sum of row lengths.
+        pub(crate) fn linked(&self, size: u32) -> bool {
+            let mut counted = 0_u64;
+            let links_ok = (0..size).all(|line| {
+                let (row, position) = (slot::Row::from_slot(line), slot::Position::from_slot(line));
+
+                self.row(row).is_some_and(|entries| {
+                    counted = counted.saturating_add(entries.len() as u64);
+                    (0_u32..).zip(entries).all(|(slot, &(position, _, twin))| {
+                        self.column(position)
+                            .and_then(|pattern| pattern.get(twin as usize))
+                            .is_some_and(|&back| back == (row, slot))
+                    })
+                }) && self.column(position).is_some_and(|pattern| {
+                    (0_u32..).zip(pattern).all(|(slot, &(row, twin))| {
+                        self.row(row)
+                            .and_then(|entries| entries.get(twin as usize))
+                            .is_some_and(|&(back, _, at)| (back, at) == (position, slot))
+                    })
+                })
+            });
+            links_ok && counted == self.nonzeros
+        }
+    }
 
     fn unlink_column(
         matrix: &mut super::Submatrix,

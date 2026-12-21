@@ -258,47 +258,9 @@ impl Shifted {
             rows,
         }
     }
-
-    #[cfg(test)]
-    fn combination(&self) -> &correction::Corrected<vast::Vast> {
-        &self.combination
-    }
-
-    #[cfg(test)]
-    fn exponent(&self) -> u16 {
-        self.exponent
-    }
 }
 
 impl Interior {
-    // y* from `duals`, in model units by row, read against the state's rows and active costs.
-    // Refused as not verified where the evaluation, the projection or a check fails, or as
-    // implied equalities where the check fails and the auxiliary LP left some margin at zero,
-    // which says no point holds every sign strictly. `effort` gains the evaluation's pass and
-    // checks, `projected` the projection's steps.
-    #[cfg(test)]
-    #[cfg(test)]
-    pub(crate) fn verify(
-        (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
-        (duals, strict): (&[f64], bool),
-        objective: &[(slot::Var, i64)],
-        (effort, projected): (&mut effort::Effort, &mut effort::Effort),
-    ) -> Result<Result<Interior, Declined>, session::InvariantError> {
-        Ok(
-            match Interior::verify_with_budget(
-                (model, scaling, state),
-                (duals, strict),
-                objective,
-                (effort, projected),
-                None,
-            )? {
-                VerifyOutcome::Verified(interior) => Ok(*interior),
-                VerifyOutcome::Declined(declined) => Err(declined),
-                VerifyOutcome::BudgetExhausted => Err(Declined::Unverified),
-            },
-        )
-    }
-
     pub(crate) fn verify_with_budget(
         (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
         (duals, strict): (&[f64], bool),
@@ -472,12 +434,6 @@ impl Interior {
             _ => true,
         }
     }
-
-    // A point given whole, for the shift's own tests.
-    #[cfg(test)]
-    fn of(point: correction::Corrected<vast::Vast>, common: u16) -> Interior {
-        Interior { point, common }
-    }
 }
 
 impl Projection {
@@ -548,7 +504,44 @@ mod tests {
         self, column, {builder, fixture},
     };
     use crate::{index, slot, state};
-    use crate::{policy, session};
+    use crate::{policy, scale, session};
+
+    impl shift::Shifted {
+        fn combination(&self) -> &correction::Corrected<vast::Vast> {
+            &self.combination
+        }
+
+        fn exponent(&self) -> u16 {
+            self.exponent
+        }
+    }
+
+    impl shift::Interior {
+        pub(crate) fn verify(
+            (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
+            (duals, strict): (&[f64], bool),
+            objective: &[(slot::Var, i64)],
+            (effort, projected): (&mut effort::Effort, &mut effort::Effort),
+        ) -> Result<Result<shift::Interior, shift::Declined>, session::InvariantError> {
+            Ok(
+                match shift::Interior::verify_with_budget(
+                    (model, scaling, state),
+                    (duals, strict),
+                    objective,
+                    (effort, projected),
+                    None,
+                )? {
+                    shift::VerifyOutcome::Verified(interior) => Ok(*interior),
+                    shift::VerifyOutcome::Declined(declined) => Err(declined),
+                    shift::VerifyOutcome::BudgetExhausted => Err(shift::Declined::Unverified),
+                },
+            )
+        }
+
+        fn of(point: correction::Corrected<vast::Vast>, common: u16) -> shift::Interior {
+            shift::Interior { point, common }
+        }
+    }
 
     type Fraction = integer::Fraction<vast::Vast>;
 

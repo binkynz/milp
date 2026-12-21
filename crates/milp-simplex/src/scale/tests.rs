@@ -8,6 +8,18 @@ use crate::policy;
 use crate::session::{self, rebuilt, snapshot};
 use crate::{scale, slot, solve};
 
+impl scale::Scaling {
+    pub(crate) fn equilibrated(model: &crate::model::Model) -> scale::Scaling {
+        scale::Scaling::equilibrated_with(model, policy::Equilibration::default())
+    }
+
+    // A scaling whose least exponent reads `least`, as a scaling with an exponent below zero would.
+    pub(crate) fn with_least(mut self, least: i32) -> scale::Scaling {
+        self.matrix.least = least;
+        self
+    }
+}
+
 // used ∈ [0, 1] and spend ∈ [0, 10^8] linked by spend − 10^8·used ≤ 0, with spend ≥ 3·10^7, at
 // cost 1 per used: the optimum is used = 0.3 with spend at its floor.
 fn relief() -> (crate::model::Model, [crate::model::column::Id; 2]) {

@@ -4,6 +4,23 @@ use crate::bound::vertex;
 use crate::model::{builder, fixture};
 use crate::{scale, state};
 
+impl vertex::Vertex {
+    // A finite f64 on the grid, rounded down and up; None if it is not finite or too large.
+    fn grid(value: f64) -> Option<vertex::Interval> {
+        vertex::Vertex::grid_classified(value).map(|c| match c {
+            vertex::ClassifiedGrid::Split { whole, frac, .. } => {
+                let wide = wide::Wide::from_split(whole, frac);
+                vertex::Interval {
+                    lower: wide,
+                    upper: wide,
+                }
+            }
+            vertex::ClassifiedGrid::Exact { interval, .. } => interval,
+            vertex::ClassifiedGrid::Range(interval) => interval,
+        })
+    }
+}
+
 // x0 ∈ [0, 2^50] and x1 ∈ [0, 1] in one row x0 + x1 ∈ [lower, upper], checked on the slack
 // basis, where both columns rest at 0 and so does the row's activity.
 fn checked(lower: i64, upper: i64) -> vertex::Fit {

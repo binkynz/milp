@@ -42,34 +42,6 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
-struct PivotTrip(Option<u32>);
-
-#[cfg(test)]
-impl PartialEq for PivotTrip {
-    fn eq(&self, _: &PivotTrip) -> bool {
-        true
-    }
-}
-
-#[cfg(test)]
-impl PivotTrip {
-    fn poll(&mut self, cancel: Option<&AtomicBool>) -> bool {
-        if let Some(ref mut remaining) = self.0 {
-            if *remaining == 0 {
-                if let Some(flag) = cancel {
-                    flag.store(true, Ordering::Relaxed);
-                }
-                self.0 = None;
-            } else {
-                *remaining -= 1;
-            }
-        }
-        cancelled(cancel)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartOutcome {
     Started,
@@ -105,8 +77,6 @@ pub(crate) struct Dual {
     clocked_touched: counter::Touched,
     clocked_work: counter::ClockWorkDeltas,
     warm_probe: WarmProbeMode,
-    #[cfg(test)]
-    pivot_trip: PivotTrip,
 }
 
 /// Lean snapshot of the dual solver state restored by a hold, omitting ratio-test scratch,
@@ -158,32 +128,12 @@ impl Dual {
             clocked_touched: counter::Touched::default(),
             clocked_work: counter::ClockWorkDeltas::default(),
             warm_probe: WarmProbeMode::Standard,
-            #[cfg(test)]
-            pivot_trip: PivotTrip::default(),
         }
     }
 
     // The entries a copy of the dual pricing writes, as a hold or a resume makes one.
     pub(crate) fn footprint(&self) -> u64 {
         self.pricing.footprint()
-    }
-
-    // Back to a held dual state, what is owed for it, and the held ending: a factored optimum or a
-    // stopped iterate is that again, since the iterate is the held one. The ratio test's, the
-    // recovery's and the progress's state is set afresh by every solve that does not continue
-    // the last, and a resume ends any continuation, so it is not copied.
-    #[cfg(test)]
-    pub(crate) fn resume(&mut self, held: &Dual) {
-        self.pricing.clone_from(&held.pricing);
-        // Recovery exclusions are never held, so a shortlist built under prior exclusions cannot
-        // outlive a resume.
-        self.pricing.clear_shortlist();
-        // The raise rule is the engine's now, which a rule set since the hold may have changed.
-        self.step.perturbation = held.step.perturbation.ruled(self.step.perturbation.rule());
-        self.session = session::Session {
-            acceptance: self.session.acceptance,
-            ..held.session
-        };
     }
 
     pub(crate) fn capture_hold(&self) -> HeldDual {
@@ -227,11 +177,6 @@ impl Dual {
         self.pricing.invalidate();
     }
 
-    #[cfg(test)]
-    pub(crate) fn trip_cancel_after_polls(&mut self, polls: u32) {
-        self.pivot_trip = PivotTrip(Some(polls));
-    }
-
     // An engine rebuilt on fewer rows from `old`, before its basis is loaded: the factor's
     // schedule and pivoting ladder go on, and what `old` owed is owed here.
     pub(crate) fn carry(&mut self, old: &Dual) {
@@ -245,25 +190,6 @@ impl Dual {
 
     pub(crate) fn restore_pricing_crossover(&mut self, snapshot: &pricing::CrossoverSnapshot) {
         self.pricing.restore_crossover(snapshot);
-    }
-
-    // Whether everything `resume` copies is equal.
-    #[cfg(test)]
-    pub(crate) fn resumes_as(&self, other: &Dual) -> bool {
-        self.pricing == other.pricing
-            && (
-                self.step.perturbation,
-                self.session.debt,
-                self.session.strictness,
-                self.session.retry,
-                self.session.held,
-            ) == (
-                other.step.perturbation,
-                other.session.debt,
-                other.session.strictness,
-                other.session.retry,
-                other.session.held,
-            )
     }
 
     pub(crate) fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
@@ -630,11 +556,6 @@ impl Dual {
         &self.pricing
     }
 
-    #[cfg(test)]
-    pub(crate) fn pricing_mut(&mut self) -> &mut pricing::Pricing {
-        &mut self.pricing
-    }
-
     pub(crate) fn dual_basis<'b>(
         &'b mut self,
         basis: &'b mut shared_basis::Basis,
@@ -683,19 +604,7 @@ impl Dual {
 
         let mut step_count = 0_u32;
         loop {
-            let tripped = if (step_count & 63) == 0 {
-                #[cfg(test)]
-                {
-                    self.pivot_trip.poll(cancel)
-                }
-                #[cfg(not(test))]
-                {
-                    cancelled(cancel)
-                }
-            } else {
-                false
-            };
-            if tripped {
+            if (step_count & 63) == 0 && cancelled(cancel) {
                 return Ok(iteration::Exit::Cancelled);
             }
             step_count = step_count.wrapping_add(1);

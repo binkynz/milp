@@ -105,22 +105,6 @@ impl Upper {
         self.reach.rewind();
     }
 
-    #[cfg(test)]
-    pub(crate) fn rank(&self, row: slot::Row) -> Option<u32> {
-        self.order.rank(row)
-    }
-
-    // Scales the last row's pivot, so solves through it come out wrong.
-    #[cfg(test)]
-    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "upper::corrupt",
-        };
-        let pivot = self.order.pivots().next_back().ok_or(missing)?;
-
-        self.order.set_diagonal(pivot.row, pivot.diagonal * times)
-    }
-
     pub(crate) fn nonzeros(&self) -> usize {
         self.entries.nonzeros()
     }
@@ -896,5 +880,27 @@ impl Upper {
             }
         }
         Ok(touched)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Upper;
+    use crate::{session, slot};
+
+    impl Upper {
+        pub(crate) fn rank(&self, row: slot::Row) -> Option<u32> {
+            self.order.rank(row)
+        }
+
+        // Scales the last row's pivot, so solves through it come out wrong.
+        pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
+            let missing = session::InvariantError {
+                at: "upper::corrupt",
+            };
+            let pivot = self.order.pivots().next_back().ok_or(missing)?;
+
+            self.order.set_diagonal(pivot.row, pivot.diagonal * times)
+        }
     }
 }

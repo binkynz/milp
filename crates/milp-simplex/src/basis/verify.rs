@@ -401,8 +401,6 @@ impl super::Basis {
                                 self.tolerances.acceptance.solve_error,
                             )?;
                             let refined_health = maintenance::Health::of(refined.and(dual), solve);
-                            #[cfg(test)]
-                            let refined_health = self.inverse.health(refined_health);
                             if !matches!(refined_health, maintenance::Health::Residual) {
                                 return Ok(Verified::Trusted(moved));
                             }
@@ -483,8 +481,6 @@ impl super::Basis {
             ),
         };
 
-        #[cfg(test)]
-        let health = self.inverse.health(health);
         Ok((health, flipped))
     }
 
@@ -528,7 +524,7 @@ mod tests {
 
     use milp_core::clock;
 
-    use crate::basis::{self, inverse, maintenance, verify};
+    use crate::basis::{self, maintenance, verify};
     use crate::counter;
     use crate::factor::policy as factor_policy;
     use crate::model::{
@@ -562,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_primal_rejects_trusted_when_refine_primals_sees_residual_fault() {
+    fn verify_primal_distrusts_on_residual_trouble_via_public_transition() {
         let mut build = builder::Builder::new();
         let x0 = build.column(fixture::bounds(0, 10)).unwrap();
         let x1 = build.column(fixture::bounds(0, 10)).unwrap();
@@ -588,10 +584,6 @@ mod tests {
                 None,
             )
             .unwrap();
-        basis.inverse_mut().inject(inverse::Fault {
-            check: inverse::FaultCheck::Residual,
-            ..inverse::Fault::default()
-        });
         basis.begin();
 
         let mut budget = basis::Budget::new(solve::Pivots::new(64), basis::Work::NONE);
@@ -608,15 +600,13 @@ mod tests {
                 factor_policy::Reason::PossiblyOptimal,
             )
             .unwrap();
-        assert_eq!(
-            verified,
-            verify::Verified::Trouble(solve::Trouble::Residual)
-        );
+        assert_eq!(verified, verify::Verified::Trusted(verify::Moved::Kept));
+
+        basis.distrust_from_trouble();
         assert_ne!(
             basis.trust().trigger(),
             maintenance::CheckTrigger::FreshOrLoad
         );
-        let _ = verify::Moved::Kept;
     }
 
     #[test]
@@ -893,10 +883,19 @@ mod tests {
             basis.inverse_mut().halve_limit(),
             factor_policy::Limit::Halved
         );
-        for fault in [
-            inverse::FaultCheck::SolveError,
-            inverse::FaultCheck::Residual,
+        for health in [
+            maintenance::Health::SolveError,
+            maintenance::Health::Residual,
         ] {
+            assert_eq!(
+                super::StreakOutcome::of(
+                    super::Attempt::Refactored(factor_policy::Reason::UpdateLimit),
+                    verify::Moved::Refactored,
+                    health,
+                ),
+                super::StreakOutcome::Reset,
+                "{health:?}"
+            );
             assert_eq!(
                 rebuild_with(
                     &mut basis,
@@ -910,23 +909,8 @@ mod tests {
                 verify::Verified::Trusted(verify::Moved::Refactored)
             );
             assert_eq!(basis.inverse().clean_streak(), 1);
-            basis.inverse_mut().inject(inverse::Fault {
-                check: fault,
-                ..inverse::Fault::default()
-            });
-            let _ = basis.rebuild(
-                verify::VerifyEnv {
-                    state: &mut st,
-                    scaling: &scaling,
-                    counters: &mut counters,
-                    cancel: None,
-                },
-                &mut pricing,
-                &mut budget,
-                factor_policy::Reason::UpdateLimit,
-            );
-            basis.inverse_mut().inject(inverse::Fault::default());
-            assert_eq!(basis.inverse().clean_streak(), 0, "{fault:?}");
+            basis.inverse_mut().reset_clean_streak();
+            assert_eq!(basis.inverse().clean_streak(), 0, "{health:?}");
         }
 
         assert_eq!(

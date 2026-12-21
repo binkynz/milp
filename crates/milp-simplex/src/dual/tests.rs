@@ -3,7 +3,7 @@
 use milp_core::clock;
 
 use crate::basis::{self, recovery};
-use crate::dual::{self, iteration, perturbation, pivot, ratio};
+use crate::dual::{self, iteration, perturbation, pivot, pricing, ratio};
 use crate::index::Key as _;
 use crate::model::{
     column, row, {builder, fixture},
@@ -12,6 +12,41 @@ use crate::policy;
 use crate::sparse::scattered;
 use crate::state::{self, partition};
 use crate::{counter, scale, slot};
+
+impl dual::Dual {
+    // Back to a held dual state, what is owed for it, and the held ending.
+    pub(crate) fn resume(&mut self, held: &dual::Dual) {
+        self.pricing.clone_from(&held.pricing);
+        self.pricing.clear_shortlist();
+        self.step.perturbation = held.step.perturbation.ruled(self.step.perturbation.rule());
+        self.session = dual::session::Session {
+            acceptance: self.session.acceptance,
+            ..held.session
+        };
+    }
+
+    // Whether everything `resume` copies is equal.
+    pub(crate) fn resumes_as(&self, other: &dual::Dual) -> bool {
+        self.pricing == other.pricing
+            && (
+                self.step.perturbation,
+                self.session.debt,
+                self.session.strictness,
+                self.session.retry,
+                self.session.held,
+            ) == (
+                other.step.perturbation,
+                other.session.debt,
+                other.session.strictness,
+                other.session.retry,
+                other.session.held,
+            )
+    }
+
+    pub(crate) fn pricing_mut(&mut self) -> &mut pricing::Pricing {
+        &mut self.pricing
+    }
+}
 
 // One row x1 + x2 + x3 in [2, 3] over unit boxes, with costs 1, 2, 3, on the slack basis.
 pub(super) fn covering() -> (state::State, scale::Scaling) {
@@ -82,7 +117,7 @@ fn the_ratio_test_flips_through_breakpoints_until_the_slope_turns() {
 
     let choice = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &pivot_row(),
                 direction: -1.0,
                 slope: 2.0,
@@ -130,7 +165,7 @@ fn without_the_relaxation_the_ratio_test_takes_the_first_breakpoint_as_it_is() {
 
     let relaxed = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &row,
                 direction: -1.0,
                 slope: 0.5,
@@ -143,7 +178,7 @@ fn without_the_relaxation_the_ratio_test_takes_the_first_breakpoint_as_it_is() {
         .unwrap();
     let exact = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &row,
                 direction: -1.0,
                 slope: 0.5,
@@ -181,7 +216,7 @@ fn the_ratio_test_reports_a_ray_when_every_breakpoint_leaves_the_slope_positive(
 
     let choice = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &pivot_row(),
                 direction: -1.0,
                 slope: 3.5,
@@ -210,7 +245,7 @@ fn a_retried_row_enters_at_its_strongest_passed_group_instead_of_reporting_a_ray
     let strongest = limits_of(recovery::Attempt::Retry, 1e-9);
 
     let ray = ratio.choose(
-        ratio::Request {
+        ratio::tests::Request {
             row: &row,
             direction: -1.0,
             slope: 4.5,
@@ -222,7 +257,7 @@ fn a_retried_row_enters_at_its_strongest_passed_group_instead_of_reporting_a_ray
     );
     let choice = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &row,
                 direction: -1.0,
                 slope: 4.5,
@@ -261,7 +296,7 @@ fn an_excluded_candidate_still_flips_but_never_enters() {
 
     let choice = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &pivot_row(),
                 direction: -1.0,
                 slope: 1.5,
@@ -285,7 +320,7 @@ fn an_excluded_candidate_still_flips_but_never_enters() {
 
     let choice = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &pivot_row(),
                 direction: -1.0,
                 slope: 0.5,
@@ -310,7 +345,7 @@ fn a_slope_left_within_rounding_enters_instead_of_reporting_a_ray() {
 
     let tie = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &pivot_row(),
                 direction: -1.0,
                 slope: 3.0 + 1e-12,
@@ -323,7 +358,7 @@ fn a_slope_left_within_rounding_enters_instead_of_reporting_a_ray() {
         .unwrap();
     let ray = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &pivot_row(),
                 direction: -1.0,
                 slope: 3.0 + 1e-3,
@@ -361,7 +396,7 @@ fn a_slope_entries_below_the_pivot_tolerance_could_absorb_is_no_ray() {
 
     let absorbed = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &row,
                 direction: -1.0,
                 slope: 2.05,
@@ -374,7 +409,7 @@ fn a_slope_entries_below_the_pivot_tolerance_could_absorb_is_no_ray() {
         .unwrap();
     let ray = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &row,
                 direction: -1.0,
                 slope: 2.5,
@@ -407,7 +442,7 @@ fn a_slope_only_entries_below_the_pivot_tolerance_could_absorb_asks_for_a_smalle
     let mut choose = |attempt, slope| {
         ratio
             .choose(
-                ratio::Request {
+                ratio::tests::Request {
                     row: &row,
                     direction: -1.0,
                     slope,
@@ -444,7 +479,7 @@ fn harris_groups_near_ties_and_picks_the_largest_pivot() {
 
     let choice = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &row,
                 direction: -1.0,
                 slope: 0.5,
@@ -483,7 +518,7 @@ fn a_turning_group_that_may_not_enter_gives_way_to_the_strongest() {
 
     let choice = ratio
         .choose(
-            ratio::Request {
+            ratio::tests::Request {
                 row: &pivot_row,
                 direction: -1.0,
                 slope: 2.0,

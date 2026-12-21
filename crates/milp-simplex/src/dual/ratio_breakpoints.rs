@@ -39,17 +39,6 @@ struct PassCursor {
     sorting: Sorting,
     // The group a pass handed out and left as it lies, until it is crossed.
     loose: Option<Range<usize>>,
-    // Puts every group in order as its pass hands it out, the walk the deferred one is held to.
-    #[cfg(test)]
-    eager: EagerSort,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum EagerSort {
-    #[default]
-    Deferred,
-    Eager,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -140,18 +129,6 @@ impl Breakpoints {
                 }
                 NextWithin::Group(self.walk(start, from))
             }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn of(candidates: Vec<Candidate>, eager: EagerSort) -> Breakpoints {
-        Breakpoints {
-            candidates,
-            cursor: PassCursor {
-                eager,
-                ..PassCursor::default()
-            },
-            ..Breakpoints::default()
         }
     }
 
@@ -257,10 +234,6 @@ impl Breakpoints {
         }
 
         self.cursor.loose = Some(start..start + length);
-        #[cfg(test)]
-        if self.cursor.eager == EagerSort::Eager {
-            self.settle();
-        }
         length
     }
 
@@ -370,26 +343,6 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
-    // `directed` is s·α_rj and `side` +1 at lower, −1 at upper, so d_j / directed ≥ 0 up to
-    // the dual tolerance.
-    #[cfg(test)]
-    pub(crate) fn new(
-        var: slot::Var,
-        alpha: f64,
-        directed: f64,
-        (d, side): (f64, f64),
-        dual: f64,
-        width: f64,
-    ) -> Candidate {
-        Candidate {
-            var,
-            alpha,
-            step: (d / directed).max(0.0),
-            relaxed: (d + side * dual) / directed,
-            width,
-        }
-    }
-
     pub(crate) fn var(&self) -> slot::Var {
         self.var
     }
@@ -472,7 +425,7 @@ enum Sorting {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cmp::Ordering;
 
     use proptest::prelude::*;
@@ -1107,7 +1060,8 @@ mod tests {
         let candidates: Vec<_> = (0..count)
             .map(|idx| candidate((idx + 1) as f64, u32::try_from(idx).unwrap()))
             .collect();
-        let mut bp = breakpoint::Breakpoints::of(candidates, breakpoint::EagerSort::Deferred);
+        let mut bp =
+            breakpoint::Breakpoints::of(candidates, breakpoint::tests::EagerSort::Deferred);
         let mut start = 0;
         while let breakpoint::NextWithin::Group(len) = bp.next_within(start, 100.0) {
             start += len;
@@ -1127,5 +1081,50 @@ mod tests {
             bp.next_within(0, 100.0),
             breakpoint::NextWithin::Group(_)
         ));
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum EagerSort {
+        #[default]
+        Deferred,
+        Eager,
+    }
+
+    impl breakpoint::Breakpoints {
+        pub(crate) fn of(
+            candidates: Vec<breakpoint::Candidate>,
+            eager: EagerSort,
+        ) -> breakpoint::Breakpoints {
+            let mut bp = breakpoint::Breakpoints {
+                candidates,
+                cursor: breakpoint::PassCursor::default(),
+                ..breakpoint::Breakpoints::default()
+            };
+            if eager == EagerSort::Eager {
+                bp.sort(0);
+            }
+            bp
+        }
+    }
+
+    impl breakpoint::Candidate {
+        // `directed` is s·α_rj and `side` +1 at lower, −1 at upper, so d_j / directed ≥ 0 up to
+        // the dual tolerance.
+        pub(crate) fn new(
+            var: slot::Var,
+            alpha: f64,
+            directed: f64,
+            (d, side): (f64, f64),
+            dual: f64,
+            width: f64,
+        ) -> breakpoint::Candidate {
+            breakpoint::Candidate {
+                var,
+                alpha,
+                step: (d / directed).max(0.0),
+                relaxed: (d + side * dual) / directed,
+                width,
+            }
+        }
     }
 }

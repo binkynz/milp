@@ -170,11 +170,6 @@ impl PhaseState {
         self.weights.get(position).copied().unwrap_or(0.0)
     }
 
-    #[cfg(test)]
-    pub(crate) fn infeasible_count(&self) -> usize {
-        self.infeasible.len()
-    }
-
     pub(crate) fn state_at(&self, position: slot::Position) -> Option<ViolateState> {
         self.states.get(position).copied()
     }
@@ -333,29 +328,6 @@ impl PhaseState {
         Ok(true)
     }
 
-    /// Sums current Phase I objective violation `W(x)` over sparse infeasible positions (for tests).
-    #[cfg(test)]
-    pub(crate) fn total_infeasibility(
-        &self,
-        state: &state::State,
-    ) -> Result<f64, session::InvariantError> {
-        let mut total = 0.0;
-        for &pos in &self.infeasible {
-            let vs = self.state_at(pos).ok_or(session::InvariantError {
-                at: "primal_phase::total_infeasibility",
-            })?;
-            let var = state.partition().basic_at(pos)?;
-            let x = state.primal().value(var)?;
-            let (lower, upper) = state.domain().get(var)?;
-            match vs {
-                ViolateState::Feasible => {}
-                ViolateState::BelowLower => total += (lower - x).max(0.0),
-                ViolateState::AboveUpper => total += (x - upper).max(0.0),
-            }
-        }
-        Ok(total)
-    }
-
     fn set_position_state(
         &mut self,
         position: slot::Position,
@@ -423,7 +395,34 @@ mod tests {
     use crate::model::{builder, column, fixture, row};
     use crate::primal::{acceptance, phase, pricing};
     use crate::state::{domain, partition};
-    use crate::{basis, counter, policy, scale, slot, state};
+    use crate::{basis, counter, policy, scale, session, slot, state};
+
+    impl phase::PhaseState {
+        pub(crate) fn infeasible_count(&self) -> usize {
+            self.infeasible.len()
+        }
+
+        pub(crate) fn total_infeasibility(
+            &self,
+            state: &state::State,
+        ) -> Result<f64, session::InvariantError> {
+            let mut total = 0.0;
+            for &pos in &self.infeasible {
+                let vs = self.state_at(pos).ok_or(session::InvariantError {
+                    at: "primal_phase::total_infeasibility",
+                })?;
+                let var = state.partition().basic_at(pos)?;
+                let x = state.primal().value(var)?;
+                let (lower, upper) = state.domain().get(var)?;
+                match vs {
+                    phase::ViolateState::Feasible => {}
+                    phase::ViolateState::BelowLower => total += (lower - x).max(0.0),
+                    phase::ViolateState::AboveUpper => total += (x - upper).max(0.0),
+                }
+            }
+            Ok(total)
+        }
+    }
 
     #[test]
     fn phase_state_ignores_steered_endpoints_and_updates_sparse_weights() {

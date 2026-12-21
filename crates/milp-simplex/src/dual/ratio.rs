@@ -47,15 +47,6 @@ pub(crate) struct Ratio {
     tally: Tally,
 }
 
-// The leaving row and stepping parameters for one dual ratio test.
-#[cfg(test)]
-pub(crate) struct Request<'a> {
-    pub(crate) row: &'a scattered::Scattered<slot::Var>,
-    pub(crate) direction: f64,
-    pub(crate) slope: f64,
-    pub(crate) limits: Limits,
-}
-
 // The stepping parameters for one dual ratio test whose pivot row is passed separately.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Params {
@@ -84,42 +75,6 @@ impl Ratio {
 
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.tally.drain_into(diagnostics);
-    }
-
-    // Bound-flipping ratio test with Harris tolerances. Every candidate is boxed, so passing its
-    // breakpoint flips it to its other bound and lowers the dual objective's slope by
-    // |α_rj|·(u_j − l_j); the step stops in the group where the slope turns, and within that
-    // group the largest |α_rj| that may enter does. When none of that group may, the step stops
-    // short at the passed group with the largest such |α_rj|: a shorter step still raises the
-    // dual objective and leaves every passed breakpoint flipped. A slope still positive after
-    // every breakpoint means the dual is unbounded along ρ_r: a ray, and nothing flips. Entries
-    // below the pivot tolerance are no candidates, yet the exact certificate counts them, so a
-    // slope they could absorb is no ray either; nor is one no larger than rounding. Such a slope
-    // with no passed group that may enter blocks the row when every passed candidate is tabu,
-    // and with none passed asks for a smaller pivot tolerance.
-    // An excluded variable still flips and still lowers the slope,
-    // since stepping past its breakpoint without flipping it would leave it dual infeasible; it
-    // only may not enter.
-    #[cfg(test)]
-    pub(crate) fn choose(
-        &mut self,
-        request: Request<'_>,
-        state: &state::State,
-        scaling: &scale::Scaling,
-        excluded: impl Fn(slot::Var) -> bool,
-    ) -> Result<Choice, session::InvariantError> {
-        let params = Params {
-            direction: request.direction,
-            slope: request.slope,
-            limits: request.limits,
-        };
-        let scan = self.breakpoints.collect_bounded(
-            request.row,
-            state,
-            params.direction,
-            params.limits,
-        )?;
-        self.finish_choose(request.row, scan, params, state, scaling, excluded)
     }
 
     // Same ratio test, fusing dense row tidying with Group-1 collection when `row` is untidy.
@@ -730,7 +685,7 @@ impl Tally {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use proptest::prelude::*;
 
     use crate::basis::recovery;
@@ -741,6 +696,37 @@ mod tests {
     use crate::policy;
     use crate::sparse::scattered;
     use crate::{scale, slot, state};
+
+    // The leaving row and stepping parameters for one dual ratio test.
+    pub(crate) struct Request<'a> {
+        pub(crate) row: &'a scattered::Scattered<slot::Var>,
+        pub(crate) direction: f64,
+        pub(crate) slope: f64,
+        pub(crate) limits: ratio::Limits,
+    }
+
+    impl ratio::Ratio {
+        pub(crate) fn choose(
+            &mut self,
+            request: Request<'_>,
+            state: &state::State,
+            scaling: &scale::Scaling,
+            excluded: impl Fn(slot::Var) -> bool,
+        ) -> Result<ratio::Choice, crate::session::InvariantError> {
+            let params = ratio::Params {
+                direction: request.direction,
+                slope: request.slope,
+                limits: request.limits,
+            };
+            let scan = self.breakpoints.collect_bounded(
+                request.row,
+                state,
+                params.direction,
+                params.limits,
+            )?;
+            self.finish_choose(request.row, scan, params, state, scaling, excluded)
+        }
+    }
 
     // Any scaling serves: it only says whether a candidate's box is wide, which both walks ask alike.
     fn scaling() -> scale::Scaling {
@@ -835,7 +821,7 @@ mod tests {
 
     fn walked(
         candidates: &[breakpoint::Candidate],
-        eager: breakpoint::EagerSort,
+        eager: breakpoint::tests::EagerSort,
         (slope, hidden, retry): (f64, f64, bool),
         excluded: u32,
     ) -> (ratio::Ratio, ratio::Choice) {
@@ -867,9 +853,9 @@ mod tests {
             let slope = slope_for(&candidates, &picks, nudge, any);
             let given = (slope, hidden, retry);
             let (deferred, choice) =
-                walked(&candidates, breakpoint::EagerSort::Deferred, given, excluded);
+                walked(&candidates, breakpoint::tests::EagerSort::Deferred, given, excluded);
             let (sorted, expected) =
-                walked(&candidates, breakpoint::EagerSort::Eager, given, excluded);
+                walked(&candidates, breakpoint::tests::EagerSort::Eager, given, excluded);
 
             prop_assert_eq!(choice, expected);
             prop_assert_eq!(deferred.flips(), sorted.flips());
@@ -963,8 +949,13 @@ mod tests {
             })
             .collect();
         let given = (9_000_000_000_001_115.0_f64, 0.0, true);
-        let (deferred, choice) = walked(&candidates, breakpoint::EagerSort::Deferred, given, 0);
-        let (sorted, expected) = walked(&candidates, breakpoint::EagerSort::Eager, given, 0);
+        let (deferred, choice) = walked(
+            &candidates,
+            breakpoint::tests::EagerSort::Deferred,
+            given,
+            0,
+        );
+        let (sorted, expected) = walked(&candidates, breakpoint::tests::EagerSort::Eager, given, 0);
 
         assert_eq!(choice, expected);
         assert_eq!(deferred.flips(), sorted.flips());
@@ -979,8 +970,10 @@ mod tests {
             retry in any::<bool>(),
         ) {
             let given = (slope, 0.0, retry);
-            let (deferred, choice) = walked(&candidates, breakpoint::EagerSort::Deferred, given, 0);
-            let (sorted, expected) = walked(&candidates, breakpoint::EagerSort::Eager, given, 0);
+            let (deferred, choice) =
+                walked(&candidates, breakpoint::tests::EagerSort::Deferred, given, 0);
+            let (sorted, expected) =
+                walked(&candidates, breakpoint::tests::EagerSort::Eager, given, 0);
 
             prop_assert_eq!(choice, expected);
             prop_assert_eq!(deferred.flips(), sorted.flips());

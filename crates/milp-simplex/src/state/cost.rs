@@ -236,23 +236,6 @@ impl Costs {
         ])
     }
 
-    #[cfg(test)]
-    pub(crate) fn resume(&mut self, held: &Costs) {
-        if held.tracking.altered.is_empty() {
-            self.restore();
-            return;
-        }
-
-        self.vectors
-            .perturbation
-            .clone_from(&held.vectors.perturbation);
-        self.vectors.shift.clone_from(&held.vectors.shift);
-        self.vectors.working.clone_from(&held.vectors.working);
-        self.tracking.altered.clone_from(&held.tracking.altered);
-        self.tracking.listed.clone_from(&held.tracking.listed);
-        self.tracking.support.clone_from(&held.tracking.support);
-    }
-
     pub(crate) fn capture_hold(&self) -> HeldCosts {
         let mut held = HeldCosts {
             altered: None,
@@ -331,11 +314,6 @@ impl Costs {
 
     pub(crate) fn altered_at(&self, slot: usize) -> Option<slot::Var> {
         self.tracking.altered.get(slot).copied()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn differs(&self) -> bool {
-        self.vectors.working.values() != self.vectors.base.values()
     }
 
     pub(crate) fn base(&self, var: slot::Var) -> Result<f64, session::InvariantError> {
@@ -507,4 +485,31 @@ impl Clone for Support {
 enum Listed {
     No,
     Yes,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Costs;
+
+    impl Costs {
+        pub(crate) fn resume(&mut self, held: &Costs) {
+            if held.tracking.altered.is_empty() {
+                self.restore();
+                return;
+            }
+
+            self.vectors
+                .perturbation
+                .clone_from(&held.vectors.perturbation);
+            self.vectors.shift.clone_from(&held.vectors.shift);
+            self.vectors.working.clone_from(&held.vectors.working);
+            self.tracking.altered.clone_from(&held.tracking.altered);
+            self.tracking.listed.clone_from(&held.tracking.listed);
+            self.tracking.support.clone_from(&held.tracking.support);
+        }
+
+        pub(crate) fn differs(&self) -> bool {
+            self.vectors.working.values() != self.vectors.base.values()
+        }
+    }
 }

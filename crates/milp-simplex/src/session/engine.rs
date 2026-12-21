@@ -527,16 +527,6 @@ impl EngineBank {
         &mut self.dual
     }
 
-    #[cfg(test)]
-    pub(crate) fn primal(&self) -> Option<&primal::Primal> {
-        self.primal.as_ref()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sifting(&self) -> Option<&sifting::Sifting> {
-        self.sifting.as_ref()
-    }
-
     pub(in crate::session) fn primal_mut(
         &mut self,
         scaling: &scale::Scaling,
@@ -770,6 +760,22 @@ impl EngineBank {
         self.dual.carry(&old.dual);
         if let Some(old_primal) = &old.primal {
             self.primal_mut(scaling, settings).carry(old_primal);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EngineBank;
+    use crate::{primal, sifting};
+
+    impl EngineBank {
+        pub(crate) fn primal(&self) -> Option<&primal::Primal> {
+            self.primal.as_ref()
+        }
+
+        pub(crate) fn sifting(&self) -> Option<&sifting::Sifting> {
+            self.sifting.as_ref()
         }
     }
 }

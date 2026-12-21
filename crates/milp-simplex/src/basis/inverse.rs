@@ -13,14 +13,8 @@
 
 use std::sync::atomic::AtomicBool;
 
-#[cfg(test)]
-use crate::basis::maintenance;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::{self, policy as factor_policy, route};
-#[cfg(test)]
-use crate::index::Key as _;
-#[cfg(test)]
-use crate::sparse;
 use crate::sparse::scattered;
 use crate::{policy, scale, session, slot, state};
 
@@ -34,8 +28,6 @@ pub(crate) struct Inverse {
     schedule: policy::Schedule,
     mismatch: policy::Mismatch,
     distrust: Distrust,
-    #[cfg(test)]
-    fault: Fault,
 }
 
 impl Inverse {
@@ -54,8 +46,6 @@ impl Inverse {
             schedule: pivoting.schedule,
             mismatch: pivoting.mismatch,
             distrust: Distrust::new(pivoting.growth),
-            #[cfg(test)]
-            fault: Fault::default(),
         }
     }
 
@@ -89,33 +79,11 @@ impl Inverse {
         self.schedule = held.schedule;
         self.mismatch = held.mismatch;
         self.distrust = held.distrust;
-        #[cfg(test)]
-        {
-            self.fault = held.fault;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resumes_as(&self, other: &Inverse) -> bool {
-        self.factor.resumes_as(&other.factor)
-            && (self.status, self.tested, self.schedule, self.mismatch)
-                == (other.status, other.tested, other.schedule, other.mismatch)
-            && (self.distrust, self.fault) == (other.distrust, other.fault)
     }
 
     pub(crate) fn begin(&mut self) {
         self.distrust.begin();
         self.factor.begin();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_update_limit(&mut self, limit: u32) {
-        self.factor.force_update_limit(limit);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn force_amortised(&mut self) {
-        self.factor.force_amortised();
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -128,25 +96,8 @@ impl Inverse {
         scaling: &scale::Scaling,
         cancel: Option<&AtomicBool>,
     ) -> Result<factor::Factorised, session::InvariantError> {
-        #[cfg(test)]
-        if let Some(matrix) = self.fault.matrix(state, scaling.by_column()) {
-            let factorised = state.factorise(&mut self.factor, &matrix, cancel)?;
-            self.tested = Tested::Untested;
-            self.status = match factorised {
-                factor::Factorised::Complete | factor::Factorised::Repaired { .. } => {
-                    Status::Factored
-                }
-                factor::Factorised::Cancelled => Status::Unfactored,
-            };
-            return Ok(factorised);
-        }
-
         let factorised = state.factorise(&mut self.factor, scaling.by_column(), cancel)?;
 
-        #[cfg(test)]
-        {
-            self.fault.corruption = FaultCorruption::Clean;
-        }
         self.tested = Tested::Untested;
         self.status = match factorised {
             factor::Factorised::Complete | factor::Factorised::Repaired { .. } => Status::Factored,
@@ -217,53 +168,7 @@ impl Inverse {
 
     /// How well `alpha_rq` from the pivot row and `alpha_q[r]` from the column solve agree.
     pub(crate) fn agreement(&self, priced: f64, solved: f64) -> policy::Agreement {
-        let agreement = self.mismatch.agreement(priced, solved);
-
-        #[cfg(test)]
-        let agreement = self.fault.agreement(agreement);
-        agreement
-    }
-
-    #[cfg(test)]
-    pub(crate) fn health(&self, honest: maintenance::Health) -> maintenance::Health {
-        self.fault.health(honest)
-    }
-
-    /// The LU threshold, the ratio test's pivot tolerance and the update limit.
-    #[cfg(test)]
-    pub(crate) fn ladder(&self) -> (f64, f64, u32) {
-        (
-            self.factor.threshold(),
-            self.pivot_tolerance(),
-            self.factor.update_limit(),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clean_streak(&self) -> u32 {
-        self.factor.clean_streak()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn base_threshold(&self) -> f64 {
-        self.factor.base_threshold()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inject(&mut self, fault: Fault) {
-        self.fault = fault;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
-        self.tested = Tested::Untested;
-        self.fault.corruption = FaultCorruption::Injected;
-        self.factor.corrupt(times)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn corruption(&self) -> FaultCorruption {
-        self.fault.corruption
+        self.mismatch.agreement(priced, solved)
     }
 
     /// Whether a refactorisation would lower the pivot tolerance, which is stricter the more updates
@@ -423,119 +328,94 @@ impl Distrust {
     }
 }
 
-/// Faults a test injects into the factored basis to drive the recovery ladder.
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Fault {
-    pub(crate) singular: SingularFault,
-    pub(crate) mismatch: FaultMismatch,
-    pub(crate) check: FaultCheck,
-    pub(crate) corruption: FaultCorruption,
-}
+mod tests {
+    use super::{Escalation, Inverse, Tested};
+    use crate::factor::policy as factor_policy;
+    use crate::model::{builder, fixture, row};
+    use crate::{policy, scale, session};
 
-#[cfg(test)]
-impl Fault {
-    pub(crate) fn agreement(&self, agreement: policy::Agreement) -> policy::Agreement {
-        match self.mismatch {
-            FaultMismatch::Off => agreement,
-            FaultMismatch::Always => policy::Agreement::Reject,
+    impl Inverse {
+        pub(crate) fn resumes_as(&self, other: &Inverse) -> bool {
+            self.factor.resumes_as(&other.factor)
+                && (self.status, self.tested, self.schedule, self.mismatch)
+                    == (other.status, other.tested, other.schedule, other.mismatch)
+                && self.distrust == other.distrust
+        }
+
+        pub(crate) fn set_update_limit(&mut self, limit: u32) {
+            self.factor.set_update_limit(limit);
+        }
+
+        pub(crate) fn clear_amortised_cost(&mut self) {
+            self.factor.clear_amortised_cost();
+        }
+
+        /// The LU threshold, the ratio test's pivot tolerance and the update limit.
+        pub(crate) fn ladder(&self) -> (f64, f64, u32) {
+            (
+                self.factor.threshold(),
+                self.pivot_tolerance(),
+                self.factor.update_limit(),
+            )
+        }
+
+        pub(crate) fn clean_streak(&self) -> u32 {
+            self.factor.clean_streak()
+        }
+
+        pub(crate) fn base_threshold(&self) -> f64 {
+            self.factor.base_threshold()
+        }
+
+        pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
+            self.tested = Tested::Untested;
+            self.factor.corrupt(times)
         }
     }
 
-    pub(crate) fn health(&self, honest: maintenance::Health) -> maintenance::Health {
-        self.check.health(honest)
+    fn tiny_scaling() -> scale::Scaling {
+        let mut b = builder::Builder::new();
+        let x = b.column(fixture::bounds(0, 10)).unwrap();
+        b.row(fixture::terms([(x, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x, 1)])).unwrap();
+        scale::Scaling::new(&b.build())
     }
 
-    /// The matrix the next refactorisation sees: the first basic structural's column emptied, which
-    /// makes the basis singular, while the fault lasts.
-    pub(crate) fn matrix(
-        &mut self,
-        state: &state::State,
-        matrix: &sparse::Lines<slot::Row, f64>,
-    ) -> Option<sparse::Lines<slot::Row, f64>> {
-        if !self.singular.strikes() {
-            return None;
-        }
+    #[test]
+    fn mismatch_and_solve_error_budgets_escalate_independently() {
+        let scaling = tiny_scaling();
+        let mut inv = Inverse::new(&scaling, policy::SimplexPolicy::default());
+        inv.begin();
 
-        let structurals = matrix.count();
-        let emptied = state
-            .partition()
-            .positions()
-            .map(|(_, var)| var.slot())
-            .find(|&slot| slot < structurals as usize)?;
-        Some(sparse::Lines::from_lines((0..structurals).map(|column| {
-            matrix
-                .line(column)
-                .into_iter()
-                .flatten()
-                .filter(move |_| column as usize != emptied)
-        })))
+        let first_tol = inv.pivot_tolerance();
+        assert_eq!(inv.ladder().0, policy::LU_THRESHOLDS[0]);
+        assert_eq!(inv.agreement(1.0, 10.0), policy::Agreement::Reject);
+
+        // `tighten_once` raises current threshold without spending mismatch budget or raising
+        // pivot tolerance.
+        assert_eq!(inv.tighten_once(), factor_policy::Threshold::Raised);
+        assert!(inv.ladder().0 > policy::LU_THRESHOLDS[0]);
+        assert_eq!(inv.base_threshold(), policy::LU_THRESHOLDS[0]);
+        assert_eq!(inv.pivot_tolerance(), first_tol);
+
+        // Reset via `settle` returns to base threshold.
+        inv.settle();
+        assert_eq!(inv.ladder().0, policy::LU_THRESHOLDS[0]);
+
+        // Mismatch escalation spends one step per LU threshold and grows pivot tolerance.
+        let steps = policy::LU_THRESHOLDS.len();
+        for _ in 0..steps.saturating_sub(1) {
+            assert_eq!(inv.mismatched(), Escalation::Raised);
+        }
+        assert!(inv.pivot_tolerance() > first_tol);
+        assert_eq!(inv.mismatched(), Escalation::Exhausted);
+
+        // `begin()` resets the ladder for the next solve.
+        inv.begin();
+        assert_eq!(inv.ladder().0, policy::LU_THRESHOLDS[0]);
+        assert_eq!(inv.pivot_tolerance(), first_tol);
+        assert_eq!(inv.mismatched(), Escalation::Raised);
     }
-}
-
-/// Which refactorisations come out singular: after `after` clean ones, the next `count`.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SingularFault {
-    pub(crate) after: u32,
-    pub(crate) count: u32,
-}
-
-#[cfg(test)]
-impl SingularFault {
-    /// Whether this refactorisation is struck, counting it either way.
-    pub(crate) fn strikes(&mut self) -> bool {
-        if self.after > 0 {
-            self.after -= 1;
-            return false;
-        }
-        if self.count == 0 {
-            return false;
-        }
-
-        self.count -= 1;
-        true
-    }
-}
-
-/// What every rebuild check reports while the fault lasts.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FaultCheck {
-    #[default]
-    Honest,
-    /// The all-ones test solve misses, whatever the threshold.
-    SolveError,
-    /// The residuals fail, whatever the threshold.
-    Residual,
-}
-
-#[cfg(test)]
-impl FaultCheck {
-    pub(crate) fn health(self, honest: maintenance::Health) -> maintenance::Health {
-        match (self, honest) {
-            (FaultCheck::Honest, _) => honest,
-            (FaultCheck::SolveError, maintenance::Health::Clean) => maintenance::Health::SolveError,
-            (FaultCheck::SolveError, _) => honest,
-            (FaultCheck::Residual, _) => maintenance::Health::Residual,
-        }
-    }
-}
-
-/// Whether a test corrupted the factor, which a refactorisation clears.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FaultCorruption {
-    #[default]
-    Clean,
-    Injected,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FaultMismatch {
-    #[default]
-    Off,
-    /// Every pivot's two computations disagree.
-    Always,
 }

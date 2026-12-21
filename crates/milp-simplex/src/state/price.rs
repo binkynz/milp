@@ -90,18 +90,6 @@ impl Price {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_dual(
-        &mut self,
-        row: slot::Row,
-        value: f64,
-    ) -> Result<(), session::InvariantError> {
-        *self.y.get_mut(row).ok_or(session::InvariantError {
-            at: "price::set_dual",
-        })? = value;
-        Ok(())
-    }
-
     pub(crate) fn copy_duals_from_slice(
         &mut self,
         values: &[f64],
@@ -966,5 +954,24 @@ impl Clone for Price {
         self.y.clone_from(&source.y);
         self.d.clone_from(&source.d);
         self.crossed.clone_from(&source.crossed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Price;
+    use crate::{session, slot};
+
+    impl Price {
+        pub(crate) fn set_dual(
+            &mut self,
+            row: slot::Row,
+            value: f64,
+        ) -> Result<(), session::InvariantError> {
+            *self.y.get_mut(row).ok_or(session::InvariantError {
+                at: "price::set_dual",
+            })? = value;
+            Ok(())
+        }
     }
 }

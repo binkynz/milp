@@ -131,16 +131,6 @@ impl Pricing {
             .saturating_add(self.tabu_list.len() as u64)
     }
 
-    #[cfg(test)]
-    pub(crate) fn weights_ref(&self) -> &weights::EdgeWeights {
-        &self.weights
-    }
-
-    #[cfg(test)]
-    pub(crate) fn weights_mut(&mut self) -> &mut weights::EdgeWeights {
-        &mut self.weights
-    }
-
     pub(crate) fn grow(&mut self, vars: u32) {
         self.weights.grow(vars);
         self.tabu_bitmap.resize(vars);
@@ -152,11 +142,6 @@ impl Pricing {
         self.shortlist.clear();
         self.shortlist_age = 0;
         self.reset_sweep(vars);
-    }
-
-    #[cfg(test)]
-    pub(super) fn sweep_remaining(&self) -> u32 {
-        self.sweep_remaining
     }
 
     pub(crate) fn mark_tabu_col(&mut self, var: slot::Var) {
@@ -235,20 +220,6 @@ impl Pricing {
             updates,
             devex_resets,
         }
-    }
-
-    /// Seeds initial column edge weights from scaling column norms or unit Devex reference weights
-    /// restricted to `scope`.
-    #[cfg(test)]
-    pub(crate) fn seed_weights_scoped(
-        &mut self,
-        scaling: &scale::Scaling,
-        state: &state::State,
-        scope: partition::ColumnScope<'_>,
-    ) -> Result<(), session::InvariantError> {
-        let mut next_idx = 0_u32;
-        while !self.seed_weights_chunk_scoped(scaling, state, scope, &mut next_idx)? {}
-        Ok(())
     }
 
     /// Seeds one deterministic chunk of column edge weights starting at `*next_idx`, returning `true`
@@ -782,6 +753,39 @@ fn insert_ranked(
         {
             *dst_v = var;
             *dst_s = score;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pricing;
+    use crate::primal::weights;
+    use crate::state::partition;
+    use crate::{scale, session, state};
+
+    impl Pricing {
+        pub(crate) fn weights_ref(&self) -> &weights::EdgeWeights {
+            &self.weights
+        }
+
+        pub(crate) fn weights_mut(&mut self) -> &mut weights::EdgeWeights {
+            &mut self.weights
+        }
+
+        pub(crate) fn sweep_remaining(&self) -> u32 {
+            self.sweep_remaining
+        }
+
+        pub(crate) fn seed_weights_scoped(
+            &mut self,
+            scaling: &scale::Scaling,
+            state: &state::State,
+            scope: partition::ColumnScope<'_>,
+        ) -> Result<(), session::InvariantError> {
+            let mut next_idx = 0_u32;
+            while !self.seed_weights_chunk_scoped(scaling, state, scope, &mut next_idx)? {}
+            Ok(())
         }
     }
 }
