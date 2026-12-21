@@ -1,3 +1,5 @@
+//! Full-model extension and verification of selected set-cover solutions.
+
 use std::sync::Arc;
 
 use milp_core::{clock, problem};

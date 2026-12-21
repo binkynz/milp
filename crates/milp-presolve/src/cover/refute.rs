@@ -1,3 +1,5 @@
+//! Generalized conditional cardinality-covering refutation and switch fixing pass.
+
 use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem};

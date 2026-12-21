@@ -1,3 +1,5 @@
+//! Live-dive scheduler setup and credit-gated execution on worker nodes.
+
 use milp_core::clock;
 use milp_core::problem::objective;
 use milp_exact::number;

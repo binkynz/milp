@@ -38,15 +38,18 @@ mod tests;
 mod tighten;
 
 pub(super) use coeff::{drop_redundant_row_side, verify_row_coeff_tighten_with_cliques};
-use cover::*;
+use cover::{CoverSearch, FamilyTag};
 pub(crate) use cover_index::CoverIndex;
-use cover_index::*;
-use extract::*;
-use extract_cards::*;
-use fix::*;
+use cover_index::{binary_lit_to_trail, push_unique_implication};
+use extract::{
+    LinearImplicationCtx, ScalarBoundEdgeSpec, extract_linear_cliques,
+    populate_two_var_linear_implications, record_scalar_bound_implications,
+};
+use extract_cards::{extract_cardinality_cliques, find_subsuming_clique};
+use fix::{literal_node_id, negated_literal};
 pub(crate) use scc::harvest_implication_scc;
-use scc::*;
-use tighten::*;
+use scc::{ImplicationGraph, harvest_tarjan_equivalences};
+use tighten::{tighten_with_cliques, tighten_with_gub_links};
 
 /// Candidate binary clique extracted before subsumption and table insertion.
 struct RawClique {

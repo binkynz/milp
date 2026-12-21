@@ -1,3 +1,5 @@
+//! Synchronization of shared pool cuts into a worker's LP relaxation before node solves.
+
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::sync::Arc;

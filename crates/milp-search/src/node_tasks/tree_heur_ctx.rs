@@ -1,3 +1,5 @@
+//! Node-local box construction and relaxation context helpers for tree heuristics.
+
 use milp_core::{clock, space};
 use milp_exact::number;
 use milp_heur::{self as heur, suite};

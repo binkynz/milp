@@ -1,3 +1,5 @@
+//! Exact `i128` activity-margin evaluation across cardinality-cover switch scenarios.
+
 use std::collections::BTreeMap;
 
 use milp_core::problem;

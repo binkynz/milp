@@ -1,3 +1,5 @@
+//! Extraction of set-covering and packing rows from linear constraints.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use milp_model::kernel::model;

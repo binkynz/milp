@@ -1,3 +1,5 @@
+//! Fractional-candidate collection and node handling after an optimal LP solve.
+
 use milp_core::clock;
 use milp_core::problem::objective;
 use milp_exact::number;

@@ -1,3 +1,5 @@
+//! Incremental active-path trail, propagator, and LP-mark cache with LCA rewinding.
+
 use std::sync::Arc;
 
 use milp_core::domain;

@@ -1,3 +1,5 @@
+//! Propagation and branching-candidate selection helpers for live node diving.
+
 use std::sync::atomic::AtomicBool;
 
 use milp_core::problem::{column, objective};

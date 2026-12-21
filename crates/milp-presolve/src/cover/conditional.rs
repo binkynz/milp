@@ -1,3 +1,5 @@
+//! Conditional cardinality-cover refutation checks during probing.
+
 use std::collections::BTreeMap;
 
 use milp_core::{clock, problem};

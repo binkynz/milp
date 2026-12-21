@@ -1,3 +1,5 @@
+//! Dual-greedy multiplier initialization and Lagrangian reduced-cost updates for set cover.
+
 use std::collections::BTreeSet;
 
 use milp_core::clock;

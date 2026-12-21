@@ -1,3 +1,5 @@
+//! Extraction of cardinality covering groups from native cardinalities and linear rows.
+
 use std::collections::BTreeMap;
 
 use milp_core::{domain, problem};

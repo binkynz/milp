@@ -1,3 +1,5 @@
+//! Cached per-column switch effects and incremental row spans for cover-margin checks.
+
 use std::collections::BTreeMap;
 
 use super::margins::{self, merge_override};

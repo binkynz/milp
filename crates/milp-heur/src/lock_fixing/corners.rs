@@ -1,3 +1,5 @@
+//! Box-corner seed evaluation for lock-based fixing heuristics.
+
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure, trail};
 

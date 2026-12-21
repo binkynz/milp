@@ -1,3 +1,5 @@
+//! Worker pseudocost, conflict/inference score updates, and paused-node construction.
+
 use milp_core::problem::column;
 use milp_core::{clock, domain};
 use milp_exact::number;
