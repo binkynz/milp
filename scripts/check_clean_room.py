@@ -23,7 +23,6 @@ TRACKED_PREFIXES = (
 
 SKIP_JARGON_PATHS = frozenset(
     {
-        "docs/refactor-plan.md",
         "scripts/check_clean_room.py",
     }
 )
