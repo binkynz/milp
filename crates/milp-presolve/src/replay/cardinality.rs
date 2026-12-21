@@ -3,25 +3,24 @@
 use milp_core::problem;
 
 use super::super::{record, working};
-use super::ReplayError;
-use super::contradiction::is_same_contradiction_column;
+use super::contradiction;
 
 pub(super) fn replay_cardinality_reduced_step(
     ws: &mut working::Working,
     constraint: problem::constraint::Id,
     idx: usize,
     contradiction: Option<&record::Contradiction>,
-) -> Result<(), ReplayError> {
+) -> Result<(), super::ReplayError> {
     let Some(k_idx) = ws
         .form
         .cardinalities
         .iter()
         .position(|card| card.live && card.orig_id == Some(constraint))
     else {
-        return Err(ReplayError::InvalidRecord { index: idx });
+        return Err(super::ReplayError::InvalidRecord { index: idx });
     };
     let Some(card) = ws.form.cardinalities.get(k_idx) else {
-        return Err(ReplayError::InvalidRecord { index: idx });
+        return Err(super::ReplayError::InvalidRecord { index: idx });
     };
     let sense = card.sense;
     let rhs = card.rhs;
@@ -42,11 +41,11 @@ pub(super) fn replay_cardinality_reduced_step(
             Some(_) => {
                 let col_id = problem::column::Id::new(slot);
                 if let Some(c) = contradiction
-                    && is_same_contradiction_column(c, col_id)
+                    && contradiction::is_same_contradiction_column(c, col_id)
                 {
                     return Ok(());
                 }
-                return Err(ReplayError::InvalidRecord { index: idx });
+                return Err(super::ReplayError::InvalidRecord { index: idx });
             }
             None => free_cols.push(slot),
         }
@@ -60,9 +59,9 @@ pub(super) fn replay_cardinality_reduced_step(
         )
     {
         if let Some(c) = contradiction {
-            return Err(ReplayError::UnconfirmedContradiction(c.clone()));
+            return Err(super::ReplayError::UnconfirmedContradiction(c.clone()));
         }
-        return Err(ReplayError::InvalidRecord { index: idx });
+        return Err(super::ReplayError::InvalidRecord { index: idx });
     }
     let next_rhs = rhs.saturating_sub(fixed_ones);
     let retire = match sense {
@@ -71,7 +70,7 @@ pub(super) fn replay_cardinality_reduced_step(
         | problem::constraint::CardinalitySense::Equal => next_rhs == 0 || free_u32 == next_rhs,
     };
     if !changed_members && !retire {
-        return Err(ReplayError::InvalidRecord { index: idx });
+        return Err(super::ReplayError::InvalidRecord { index: idx });
     }
     if changed_members {
         if let Some(card_mut) = ws.form.cardinalities.get_mut(k_idx) {

@@ -2,8 +2,6 @@
 
 use milp_exact::number;
 
-use super::{PPM_SCALE, TreeCutPolicy};
-
 const MIN_HEADROOM_PPM: u64 = 250_000;
 const REL_SCALE_EPS: f64 = 1e-12;
 
@@ -241,7 +239,7 @@ impl Default for DensityHeadroom {
     fn default() -> Self {
         Self {
             pressure_milli: 0,
-            headroom_ppm: PPM_SCALE,
+            headroom_ppm: super::PPM_SCALE,
         }
     }
 }
@@ -249,7 +247,7 @@ impl Default for DensityHeadroom {
 impl DensityHeadroom {
     /// Computes continuous density headroom for `snapshot` under `policy`.
     #[must_use]
-    pub fn compute(snapshot: LpSizeSnapshot, policy: &TreeCutPolicy) -> Self {
+    pub fn compute(snapshot: LpSizeSnapshot, policy: &super::TreeCutPolicy) -> Self {
         let (init_r, init_n) = (snapshot.initial_rows.max(1), snapshot.initial_nnz.max(1));
         let (cur_r, cur_n) = (
             snapshot.current_rows.max(init_r),
@@ -272,9 +270,9 @@ impl DensityHeadroom {
             reason = "scaled clamped to [0, 1000]"
         )]
         let pressure_milli = scaled as u64;
-        let headroom_ppm = PPM_SCALE
+        let headroom_ppm = super::PPM_SCALE
             .saturating_sub(pressure_milli * 750)
-            .clamp(MIN_HEADROOM_PPM, PPM_SCALE);
+            .clamp(MIN_HEADROOM_PPM, super::PPM_SCALE);
         Self {
             pressure_milli,
             headroom_ppm,

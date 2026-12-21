@@ -1,7 +1,6 @@
 //! Deterministic chain-covering fixture generator with extreme source-share targets.
 
 use rand::{Rng as _, SeedableRng as _};
-use rand_chacha::ChaCha8Rng;
 
 use crate::model::fixture;
 
@@ -23,7 +22,7 @@ impl Chain {
     const SOURCES: u32 = 3;
 
     pub(crate) fn instance(&self) -> fixture::Instance {
-        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(self.seed);
         let (numerator, denominator, extreme) = match self.share {
             Extreme::NearZero => (1, 1_000, "near-zero"),
             Extreme::NearOne => (999, 1_000, "near-one"),

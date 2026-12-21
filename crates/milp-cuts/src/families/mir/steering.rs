@@ -4,8 +4,7 @@ use std::collections::BTreeSet;
 
 use milp_core::problem::column;
 
-use super::transform::{MirTransformed, SlackOrigin};
-use super::{MIN_F0_FRAC, MIN_STEERING_EFFICACY, RESCUE_AWAY_FRAC};
+use super::transform;
 use crate::env as separate;
 use crate::exact;
 
@@ -30,24 +29,27 @@ pub(super) struct MirSteering {
 }
 
 impl MirSteering {
-    pub(super) fn from_transformed(transformed: &MirTransformed, point: &[f64]) -> Option<Self> {
+    pub(super) fn from_transformed(
+        transformed: &transform::MirTransformed,
+        point: &[f64],
+    ) -> Option<Self> {
         let mut sigma = 0.0_f64;
         let mut slack_norm_sq = 0.0_f64;
         for &(s_coeff, origin) in &transformed.slacks {
             let s_val = match origin {
-                SlackOrigin::Bound { col, shift } => {
+                transform::SlackOrigin::Bound { col, shift } => {
                     let val = point.get(col.slot()).copied().unwrap_or(0.0);
                     match shift {
                         exact::Shift::Lower(lo) => (val - (lo as f64)).max(0.0),
                         exact::Shift::Upper(hi) => ((hi as f64) - val).max(0.0),
                     }
                 }
-                SlackOrigin::Vub { col, vub } => {
+                transform::SlackOrigin::Vub { col, vub } => {
                     let x_val = point.get(col.slot()).copied().unwrap_or(0.0);
                     let y_val = point.get(vub.binary.slot()).copied().unwrap_or(0.0);
                     ((vub.factor as f64) * y_val + (vub.offset as f64) - x_val).max(0.0)
                 }
-                SlackOrigin::Vlb { col, vlb } => {
+                transform::SlackOrigin::Vlb { col, vlb } => {
                     let x_val = point.get(col.slot()).copied().unwrap_or(0.0);
                     let y_val = point.get(vlb.binary.slot()).copied().unwrap_or(0.0);
                     (x_val - ((vlb.factor as f64) * y_val + (vlb.offset as f64))).max(0.0)
@@ -109,7 +111,7 @@ impl MirSteering {
         }
         let delta = divisor as f64;
         let f_0 = (r_0 as f64) / delta;
-        if !(MIN_F0_FRAC..=1.0 - MIN_F0_FRAC).contains(&f_0) {
+        if !(super::MIN_F0_FRAC..=1.0 - super::MIN_F0_FRAC).contains(&f_0) {
             return None;
         }
         let rem_comp = divisor.checked_sub(r_0)?;
@@ -146,7 +148,8 @@ impl MirSteering {
             return None;
         }
         let eff_sq = (viol * viol) / norm_sq;
-        (eff_sq.is_finite() && eff_sq >= MIN_STEERING_EFFICACY * MIN_STEERING_EFFICACY)
+        (eff_sq.is_finite()
+            && eff_sq >= super::MIN_STEERING_EFFICACY * super::MIN_STEERING_EFFICACY)
             .then_some(eff_sq)
     }
 
@@ -178,7 +181,7 @@ pub fn collect_candidate_divisors_from_coeffs(coeffs: &[i128], max_divisors: usi
     divisors
 }
 
-pub(super) fn collect_candidate_divisors(transformed: &MirTransformed) -> Vec<i128> {
+pub(super) fn collect_candidate_divisors(transformed: &transform::MirTransformed) -> Vec<i128> {
     let mut divisors: Vec<i128> = Vec::new();
     for v in transformed.integers.iter().filter(|v| v.interior(1e-6)) {
         let a = v.coeff.abs();
@@ -225,7 +228,7 @@ pub(super) fn find_f0_rescue(
             continue;
         }
         let f_0 = (r_0 as f64) / (divisor as f64);
-        if (RESCUE_AWAY_FRAC..=1.0 - RESCUE_AWAY_FRAC).contains(&f_0) {
+        if (super::RESCUE_AWAY_FRAC..=1.0 - super::RESCUE_AWAY_FRAC).contains(&f_0) {
             return Some(idx);
         }
     }
@@ -235,7 +238,7 @@ pub(super) fn find_f0_rescue(
 
 pub(super) fn select_divisor_steering(
     env: &separate::SeparationEnv<'_>,
-    transformed: &MirTransformed,
+    transformed: &transform::MirTransformed,
     steering: &MirSteering,
     scales: &[i128],
     work: &mut u64,
@@ -287,7 +290,7 @@ pub(super) fn select_divisor_steering(
             }
             let r_0 = steering.b_tilde.rem_euclid(divisor);
             let f_0 = (r_0 as f64) / (divisor as f64);
-            if (RESCUE_AWAY_FRAC..=1.0 - RESCUE_AWAY_FRAC).contains(&f_0) {
+            if (super::RESCUE_AWAY_FRAC..=1.0 - super::RESCUE_AWAY_FRAC).contains(&f_0) {
                 *work = work.saturating_add(eval_ops);
                 if let Some(eff_sq) = steering.evaluate(divisor, None) {
                     scored.push((eff_sq, divisor, None));
@@ -301,7 +304,7 @@ pub(super) fn select_divisor_steering(
                 if let Some(eff_sq) = steering.evaluate(divisor, Some(r_idx)) {
                     scored.push((eff_sq, divisor, Some(r_idx)));
                 }
-            } else if r_0 != 0 && (MIN_F0_FRAC..=1.0 - MIN_F0_FRAC).contains(&f_0) {
+            } else if r_0 != 0 && (super::MIN_F0_FRAC..=1.0 - super::MIN_F0_FRAC).contains(&f_0) {
                 *work = work.saturating_add(eval_ops);
                 if let Some(eff_sq) = steering.evaluate(divisor, None) {
                     scored.push((eff_sq, divisor, None));

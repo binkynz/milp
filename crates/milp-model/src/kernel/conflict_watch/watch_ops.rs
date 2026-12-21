@@ -4,23 +4,18 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::space::validity;
 
-use super::{
-    ClauseHeader, ClauseState, ClauseStep, ColumnWatches, PropagateStop,
-    TOMBSTONE_COMPACT_MIN_HEADERS, TOMBSTONE_COMPACT_MIN_LITS, WatchArena, WatchEntry,
-    hash_literals,
-};
 use crate::kernel::trail;
 
-impl WatchArena {
+impl super::WatchArena {
     pub(super) fn apply_clause_step(
         &self,
-        step: ClauseStep,
+        step: super::ClauseStep,
         trail: &mut trail::Trail,
         applied: &mut usize,
-    ) -> Option<PropagateStop> {
+    ) -> Option<super::PropagateStop> {
         match step {
-            ClauseStep::Resolved => None,
-            ClauseStep::Unit {
+            super::ClauseStep::Resolved => None,
+            super::ClauseStep::Unit {
                 clause_id,
                 forced,
                 slice_start,
@@ -31,20 +26,22 @@ impl WatchArena {
                     None
                 }
                 Ok(trail::TightenOutcome::Unchanged) => None,
-                Ok(trail::TightenOutcome::Conflict) | Err(_) => Some(PropagateStop::Conflict {
-                    clause_id,
-                    literals: self
-                        .lits
-                        .get(slice_start..slice_end)
-                        .unwrap_or(&[])
-                        .to_vec(),
-                }),
+                Ok(trail::TightenOutcome::Conflict) | Err(_) => {
+                    Some(super::PropagateStop::Conflict {
+                        clause_id,
+                        literals: self
+                            .lits
+                            .get(slice_start..slice_end)
+                            .unwrap_or(&[])
+                            .to_vec(),
+                    })
+                }
             },
-            ClauseStep::Conflict {
+            super::ClauseStep::Conflict {
                 clause_id,
                 slice_start,
                 slice_end,
-            } => Some(PropagateStop::Conflict {
+            } => Some(super::PropagateStop::Conflict {
                 clause_id,
                 literals: self
                     .lits
@@ -60,22 +57,22 @@ impl WatchArena {
         slot: usize,
         boxes: &[trail::ColBox],
         clock: &mut clock::DetClock,
-    ) -> ClauseStep {
+    ) -> super::ClauseStep {
         let Some(hdr) = self.headers.get(slot).copied() else {
-            return ClauseStep::Resolved;
+            return super::ClauseStep::Resolved;
         };
-        if hdr.state != ClauseState::Live {
-            return ClauseStep::Resolved;
+        if hdr.state != super::ClauseState::Live {
+            return super::ClauseStep::Resolved;
         }
         let start = usize::try_from(hdr.offset).unwrap_or(usize::MAX);
         let end = start.saturating_add(usize::from(hdr.len));
         let Some(slice) = self.lits.get(start..end) else {
-            return ClauseStep::Resolved;
+            return super::ClauseStep::Resolved;
         };
         let mut w0 = usize::from(hdr.watch0);
         let w1 = usize::from(hdr.watch1);
         let (Some(&(mut lit0)), Some(&(mut lit1))) = (slice.get(w0), slice.get(w1)) else {
-            return ClauseStep::Resolved;
+            return super::ClauseStep::Resolved;
         };
         let is_sat = |lit: trail::Literal| {
             boxes
@@ -88,12 +85,12 @@ impl WatchArena {
                 .is_some_and(|&b| lit.falsified_by(b))
         };
         if is_sat(lit0) || is_sat(lit1) {
-            return ClauseStep::Resolved;
+            return super::ClauseStep::Resolved;
         }
         let f0 = is_fal(lit0);
         let f1 = is_fal(lit1);
         if !f0 && !f1 {
-            return ClauseStep::Resolved;
+            return super::ClauseStep::Resolved;
         }
         clock.record(
             clock::CounterFamily::Propagation,
@@ -102,15 +99,15 @@ impl WatchArena {
 
         let resolve_other = |other: trail::Literal| {
             if is_sat(other) {
-                ClauseStep::Resolved
+                super::ClauseStep::Resolved
             } else if is_fal(other) {
-                ClauseStep::Conflict {
+                super::ClauseStep::Conflict {
                     clause_id: hdr.id,
                     slice_start: start,
                     slice_end: end,
                 }
             } else {
-                ClauseStep::Unit {
+                super::ClauseStep::Unit {
                     clause_id: hdr.id,
                     forced: other,
                     slice_start: start,
@@ -121,7 +118,7 @@ impl WatchArena {
 
         let mut swap0: Option<(trail::Literal, trail::Literal, usize)> = None;
         let mut swap1: Option<(trail::Literal, trail::Literal, usize)> = None;
-        let mut outcome: Option<ClauseStep> = None;
+        let mut outcome: Option<super::ClauseStep> = None;
 
         if f0 {
             if let Some(k0) = (0..slice.len())
@@ -155,7 +152,7 @@ impl WatchArena {
             self.remove_watch(old0, slot_u32);
             self.add_watch(
                 new0,
-                WatchEntry {
+                super::WatchEntry {
                     slot: slot_u32,
                     blocker: lit1,
                 },
@@ -168,14 +165,14 @@ impl WatchArena {
             self.remove_watch(old1, slot_u32);
             self.add_watch(
                 new1,
-                WatchEntry {
+                super::WatchEntry {
                     slot: slot_u32,
                     blocker: lit0,
                 },
             );
         }
 
-        outcome.unwrap_or(ClauseStep::Resolved)
+        outcome.unwrap_or(super::ClauseStep::Resolved)
     }
 
     pub(super) fn slot_of_id(&self, id: trail::ClauseId) -> Option<usize> {
@@ -185,12 +182,12 @@ impl WatchArena {
             .filter(|&slot| {
                 self.headers
                     .get(slot)
-                    .is_some_and(|h| h.state == ClauseState::Live)
+                    .is_some_and(|h| h.state == super::ClauseState::Live)
             })
     }
 
     pub(super) fn find_duplicate(&self, norm: &[trail::Literal]) -> Option<trail::ClauseId> {
-        let h = hash_literals(norm);
+        let h = super::hash_literals(norm);
         let start = self.dedup.partition_point(|&(hash, _)| hash < h);
         for &(eh, id) in self.dedup.get(start..).unwrap_or(&[]) {
             if eh != h {
@@ -211,18 +208,18 @@ impl WatchArena {
     }
 
     pub(super) fn insert_dedup(&mut self, norm: &[trail::Literal], id: trail::ClauseId) {
-        let key = (hash_literals(norm), id);
+        let key = (super::hash_literals(norm), id);
         let pos = self.dedup.partition_point(|&entry| entry < key);
         if self.dedup.get(pos) != Some(&key) {
             self.dedup.insert(pos, key);
         }
     }
 
-    pub(super) fn add_watch(&mut self, lit: trail::Literal, entry: WatchEntry) {
+    pub(super) fn add_watch(&mut self, lit: trail::Literal, entry: super::WatchEntry) {
         let col_slot = lit.column.slot();
         if col_slot >= self.watches.len() {
             self.watches
-                .resize_with(col_slot.saturating_add(1), ColumnWatches::default);
+                .resize_with(col_slot.saturating_add(1), super::ColumnWatches::default);
         }
         if let Some(cw) = self.watches.get_mut(col_slot) {
             cw.side_mut(lit.side).push(entry);
@@ -243,16 +240,16 @@ impl WatchArena {
         let Some(hdr) = self.headers.get_mut(slot) else {
             return;
         };
-        if hdr.state == ClauseState::Tombstone {
+        if hdr.state == super::ClauseState::Tombstone {
             return;
         }
-        hdr.state = ClauseState::Tombstone;
+        hdr.state = super::ClauseState::Tombstone;
         let is_local = matches!(hdr.validity.region(), validity::Region::Below(_));
         let id = hdr.id;
         let start = usize::try_from(hdr.offset).unwrap_or(usize::MAX);
         let len = usize::from(hdr.len);
         let end = start.saturating_add(len);
-        let hash_opt = self.lits.get(start..end).map(hash_literals);
+        let hash_opt = self.lits.get(start..end).map(super::hash_literals);
         self.live_clauses = self.live_clauses.saturating_sub(1);
         if is_local {
             self.local_clauses = self.local_clauses.saturating_sub(1);
@@ -276,8 +273,9 @@ impl WatchArena {
             return;
         }
         let total = self.headers.len();
-        if (total >= TOMBSTONE_COMPACT_MIN_HEADERS && self.tombstones.saturating_mul(2) >= total)
-            || (self.lits.len() >= TOMBSTONE_COMPACT_MIN_LITS
+        if (total >= super::TOMBSTONE_COMPACT_MIN_HEADERS
+            && self.tombstones.saturating_mul(2) >= total)
+            || (self.lits.len() >= super::TOMBSTONE_COMPACT_MIN_LITS
                 && self.dead_lits.saturating_mul(2) >= self.lits.len())
         {
             self.compact();
@@ -301,11 +299,11 @@ impl WatchArena {
         let old_lits = std::mem::take(&mut self.lits);
         let old_headers = std::mem::take(&mut self.headers);
         let mut new_lits = Vec::with_capacity(old_lits.len().saturating_sub(self.dead_lits));
-        let mut new_headers: Vec<ClauseHeader> = Vec::with_capacity(self.live_clauses);
+        let mut new_headers: Vec<super::ClauseHeader> = Vec::with_capacity(self.live_clauses);
         let mut new_local = 0_usize;
 
         for mut hdr in old_headers {
-            if hdr.state == ClauseState::Tombstone {
+            if hdr.state == super::ClauseState::Tombstone {
                 continue;
             }
             let start = usize::try_from(hdr.offset).unwrap_or(usize::MAX);
@@ -338,14 +336,14 @@ impl WatchArena {
             new_headers.push(hdr);
             self.add_watch(
                 lit0,
-                WatchEntry {
+                super::WatchEntry {
                     slot: new_slot,
                     blocker: lit1,
                 },
             );
             self.add_watch(
                 lit1,
-                WatchEntry {
+                super::WatchEntry {
                     slot: new_slot,
                     blocker: lit0,
                 },

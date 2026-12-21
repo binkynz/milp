@@ -233,24 +233,20 @@ pub(crate) fn root_lns_cap_sub_ticks(root_lp_sub: u64, useful_sub: u64) -> Optio
 mod tests {
     use milp_core::clock;
 
-    use super::{
-        HeurClockMark, SIBLING_COMPLETION_MIN_WU, inline_completion_cap_sub, root_lns_cap_sub_ticks,
-    };
-
     #[test]
     fn completion_and_lns_caps_respect_bounds() {
-        assert_eq!(root_lns_cap_sub_ticks(0, 100), None);
-        assert_eq!(root_lns_cap_sub_ticks(40, 100), Some(100));
-        assert_eq!(root_lns_cap_sub_ticks(80, 100), Some(160));
+        assert_eq!(super::root_lns_cap_sub_ticks(0, 100), None);
+        assert_eq!(super::root_lns_cap_sub_ticks(40, 100), Some(100));
+        assert_eq!(super::root_lns_cap_sub_ticks(80, 100), Some(160));
 
-        let min_wu_sub = clock::DetClock::work_units_to_sub_ticks(SIBLING_COMPLETION_MIN_WU);
+        let min_wu_sub = clock::DetClock::work_units_to_sub_ticks(super::SIBLING_COMPLETION_MIN_WU);
         let policy_cap = min_wu_sub.saturating_mul(4);
         assert_eq!(
-            inline_completion_cap_sub(10, 10, policy_cap, Some(min_wu_sub / 8)),
+            super::inline_completion_cap_sub(10, 10, policy_cap, Some(min_wu_sub / 8)),
             min_wu_sub
         );
         assert_eq!(
-            inline_completion_cap_sub(10, 10, policy_cap, Some(min_wu_sub * 2)),
+            super::inline_completion_cap_sub(10, 10, policy_cap, Some(min_wu_sub * 2)),
             policy_cap
         );
     }
@@ -259,7 +255,7 @@ mod tests {
     fn clock_mark_separates_total_and_lp_sub_ticks() {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let mark = HeurClockMark::start(&clk);
+        let mark = super::HeurClockMark::start(&clk);
         clk.record(clock::CounterFamily::Scan, 10);
         clk.record(clock::CounterFamily::Engine, 5);
         let (total, lp) = mark.finish(&clk);

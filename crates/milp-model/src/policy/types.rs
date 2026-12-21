@@ -2,8 +2,6 @@
 
 use thiserror::Error;
 
-use super::BoundCount;
-
 /// Errors returned when constructing or validating solver policy values.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -255,17 +253,17 @@ pub enum SymmetryGate {
     /// Run once processed node count or search depth exceeds smooth floors.
     AnyOf {
         /// Minimum processed nodes.
-        min_nodes: BoundCount,
+        min_nodes: super::BoundCount,
         /// Minimum tree depth.
-        min_depth: BoundCount,
+        min_depth: super::BoundCount,
     },
 }
 
 impl Default for SymmetryGate {
     fn default() -> Self {
         Self::AnyOf {
-            min_nodes: BoundCount::const_new(16),
-            min_depth: BoundCount::const_new(4),
+            min_nodes: super::BoundCount::const_new(16),
+            min_depth: super::BoundCount::const_new(4),
         }
     }
 }

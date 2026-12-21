@@ -4,7 +4,6 @@ use milp_core::clock;
 
 use super::super as reduce;
 use super::super::super::working;
-use super::DominanceShift;
 
 pub(super) fn row_guard(row: &working::WorkingRow) -> working::Guard {
     if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
@@ -20,11 +19,11 @@ pub(super) fn row_delta_compatible(
     guard: working::Guard,
     a_i: i64,
     a_j: i64,
-    shift: DominanceShift,
+    shift: super::DominanceShift,
 ) -> bool {
     let delta = match shift {
-        DominanceShift::DecreaseFirst => i128::from(a_j).saturating_sub(i128::from(a_i)),
-        DominanceShift::IncreaseFirst => i128::from(a_i).saturating_sub(i128::from(a_j)),
+        super::DominanceShift::DecreaseFirst => i128::from(a_j).saturating_sub(i128::from(a_i)),
+        super::DominanceShift::IncreaseFirst => i128::from(a_i).saturating_sub(i128::from(a_j)),
     };
     if matches!(guard, working::Guard::Protected) {
         return delta == 0;
@@ -41,7 +40,7 @@ pub(super) fn shift_dominates(
     ws: &working::Working,
     col_i: u32,
     col_j: u32,
-    shift: DominanceShift,
+    shift: super::DominanceShift,
     stamp_state: &mut (&mut Vec<u32>, &mut u32),
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -109,34 +108,33 @@ pub(super) fn shift_dominates(
 mod tests {
     use milp_core::{clock, domain, problem};
 
-    use super::{DominanceShift, row_delta_compatible, shift_dominates};
     use crate::working;
 
     #[test]
     fn row_delta_compatible_checks_sides_and_protection() {
-        assert!(row_delta_compatible(
+        assert!(super::row_delta_compatible(
             None,
             Some(10),
             working::Guard::Open,
             3,
             2,
-            DominanceShift::DecreaseFirst
+            super::super::DominanceShift::DecreaseFirst
         ));
-        assert!(!row_delta_compatible(
+        assert!(!super::row_delta_compatible(
             Some(0),
             Some(10),
             working::Guard::Open,
             3,
             2,
-            DominanceShift::DecreaseFirst
+            super::super::DominanceShift::DecreaseFirst
         ));
-        assert!(!row_delta_compatible(
+        assert!(!super::row_delta_compatible(
             None,
             Some(10),
             working::Guard::Protected,
             3,
             2,
-            DominanceShift::DecreaseFirst
+            super::super::DominanceShift::DecreaseFirst
         ));
     }
 
@@ -155,11 +153,11 @@ mod tests {
         let mut stamp = Vec::new();
         let mut cur = 0_u32;
         assert_eq!(
-            shift_dominates(
+            super::shift_dominates(
                 &ws,
                 0,
                 1,
-                DominanceShift::DecreaseFirst,
+                super::super::DominanceShift::DecreaseFirst,
                 &mut (&mut stamp, &mut cur),
                 None,
                 &mut clk
@@ -167,11 +165,11 @@ mod tests {
             Some(true)
         );
         assert_eq!(
-            shift_dominates(
+            super::shift_dominates(
                 &ws,
                 0,
                 1,
-                DominanceShift::IncreaseFirst,
+                super::super::DominanceShift::IncreaseFirst,
                 &mut (&mut stamp, &mut cur),
                 None,
                 &mut clk

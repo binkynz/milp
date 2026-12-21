@@ -14,8 +14,6 @@ use std::collections::BTreeMap;
 use milp_core::{clock, problem, space};
 use milp_model::policy;
 
-use self::headroom::{dominator_headroom_ok, find_shortest_locking_rows_metered};
-use self::shift::{row_delta_compatible, row_guard, shift_dominates};
 use super::super::{math, record, working};
 use super::{self as reduce};
 
@@ -188,7 +186,8 @@ pub(crate) fn fix_dominated_cols_with_policy(
             continue;
         }
 
-        let Some(locking) = find_shortest_locking_rows_metered(ws, c_i, col_i, cancel, clock)
+        let Some(locking) =
+            headroom::find_shortest_locking_rows_metered(ws, c_i, col_i, cancel, clock)
         else {
             return Ok(progress);
         };
@@ -258,7 +257,7 @@ fn try_dominate_direction(
     let lock_terms = row_ref.terms.clone();
     let r_lo = row_ref.lower;
     let r_hi = row_ref.upper;
-    let r_guard = row_guard(row_ref);
+    let r_guard = shift::row_guard(row_ref);
     clock.record(
         clock::CounterFamily::Detection,
         u64::try_from(lock_terms.len().div_ceil(8).max(1)).unwrap_or(1),
@@ -301,7 +300,7 @@ fn try_dominate_direction(
         {
             continue;
         }
-        if !row_delta_compatible(r_lo, r_hi, r_guard, a_i, a_j, shift) {
+        if !shift::row_delta_compatible(r_lo, r_hi, r_guard, a_i, a_j, shift) {
             continue;
         }
         cand_work = cand_work.saturating_add(obj_cost);
@@ -313,7 +312,7 @@ fn try_dominate_direction(
             continue;
         }
         flush_dom_cand_work(&mut cand_work, clock);
-        match dominator_headroom_ok(
+        match headroom::dominator_headroom_ok(
             ws,
             shift,
             (col_i, col_j),
@@ -327,7 +326,7 @@ fn try_dominate_direction(
             Some(true) => {}
         }
         let mut stamp_pair = (&mut *pacing.row_stamp, &mut *pacing.cur_stamp);
-        match shift_dominates(ws, col_i, col_j, shift, &mut stamp_pair, cancel, clock) {
+        match shift::shift_dominates(ws, col_i, col_j, shift, &mut stamp_pair, cancel, clock) {
             None => return Ok(DomStep::Stop),
             Some(false) => continue,
             Some(true) => {}

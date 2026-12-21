@@ -2,15 +2,11 @@ use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure};
 use milp_model::policy;
 
-use super::breakout::run_breakout_repair_with_rows;
-use super::guard::build_guard_graph_and_prios;
-use super::pass::{EscapeWork, verify_then_complete};
-use super::rows::{IdleRule, JumpScratch, ScoreView};
-use super::scoring::{
-    SweepAccum, charge_dense_scan, charge_scan_backlog, compute_best_jump_with_scratch,
-    evaluate_i64_obj, exact_interval_ceil, exact_interval_floor, linear_row_saving,
-    push_linear_interval_events,
-};
+use super::breakout;
+use super::guard;
+use super::pass;
+use super::rows;
+use super::scoring;
 use crate::{row_eval, verify};
 
 fn run_walk_sat(
@@ -38,15 +34,15 @@ fn run_walk_sat(
 }
 
 fn run_walk_sat_pass(
-    ctx: &super::WalkPassContext<'_>,
+    ctx: &pass::WalkPassContext<'_>,
     seed_vals: Vec<i64>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<i64>> {
-    let mut memo = super::RunMemo::default();
-    match super::run_walk_sat_pass_with_completion(ctx, seed_vals, None, &mut memo, cancel, clock) {
-        Ok(super::WalkPassOutcome::Skeleton(vals)) => Some(vals),
-        Ok(super::WalkPassOutcome::Candidate(_) | super::WalkPassOutcome::None) | Err(_) => None,
+    let mut memo = guard::RunMemo::default();
+    match pass::run_walk_sat_pass_with_completion(ctx, seed_vals, None, &mut memo, cancel, clock) {
+        Ok(pass::WalkPassOutcome::Skeleton(vals)) => Some(vals),
+        Ok(pass::WalkPassOutcome::Candidate(_) | pass::WalkPassOutcome::None) | Err(_) => None,
     }
 }
 
@@ -145,7 +141,7 @@ fn piecewise_sweep_matches_brute_force_landing_scores() {
                 .expect("inc");
             let _ = f.finish();
             let obj = vec![0_i64; 2];
-            let view = ScoreView {
+            let view = rows::ScoreView {
                 km: &km,
                 inc: &inc,
                 lin_weights: &weights,
@@ -157,9 +153,9 @@ fn piecewise_sweep_matches_brute_force_landing_scores() {
                 upper: domain::Endpoint::Finite(7),
                 integrality: problem::column::Integrality::Integer,
             };
-            let mut jump_scratch = JumpScratch::default();
+            let mut jump_scratch = rows::JumpScratch::default();
             let (got_shift, got_score, got_work) =
-                compute_best_jump_with_scratch(&view, 0, x_cur, &cbox, &mut jump_scratch);
+                scoring::compute_best_jump_with_scratch(&view, 0, x_cur, &cbox, &mut jump_scratch);
             // Four incidences priced by the sorted sweep: `3 * deg + 1`.
             assert_eq!(got_work, 13, "x={x_cur}, y={y_cur}");
             let mut expected: Option<(i128, i128)> = None;
@@ -481,7 +477,7 @@ fn walk_sat_mixed_fallbacks_solve_unwidened_coupled_and_pure_integer_core_models
     let budget1 = clock::DetClock::work_units_to_sub_ticks(131_072);
     let mut f1 = clk1.push_frame(clock::QuantizedCap::from_sub_ticks(budget1));
     let st1 = structure::Structure::extract_from_model(&km1, f1.clock_mut());
-    let pass1_ctx = super::WalkPassContext {
+    let pass1_ctx = pass::WalkPassContext {
         km: &km1,
         st: &st1,
         active_slot: 0,
@@ -513,7 +509,7 @@ fn walk_sat_mixed_fallbacks_solve_unwidened_coupled_and_pure_integer_core_models
         pass_cap_sub_ticks: budget1,
         has_completion_reserve: false,
         rng_salt: 1,
-        on_failed_completion: super::FailedCompletion::Perturb,
+        on_failed_completion: pass::FailedCompletion::Perturb,
     };
     let uw_vals = run_walk_sat_pass(&pass1_ctx, vec![0, 0, 0, 0], None, f1.clock_mut())
         .expect("UnwidenedAllColumns must find feasible coupled point from zero seed");
@@ -759,7 +755,7 @@ fn walk_sat_continues_past_lp_infeasible_pure_integer_skeleton_when_not_deferred
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     let mut frame = clk.push_frame_sub_ticks(budget);
     let st = structure::Structure::extract_from_model(&km, frame.clock_mut());
-    let pass_ctx = super::WalkPassContext {
+    let pass_ctx = pass::WalkPassContext {
         km: &km,
         st: &st,
         active_slot: 0,
@@ -770,26 +766,26 @@ fn walk_sat_continues_past_lp_infeasible_pure_integer_skeleton_when_not_deferred
         pass_cap_sub_ticks: budget,
         has_completion_reserve: false,
         rng_salt: 7,
-        on_failed_completion: super::FailedCompletion::Perturb,
+        on_failed_completion: pass::FailedCompletion::Perturb,
     };
-    let comp = super::InLoopCompletion {
+    let comp = pass::InLoopCompletion {
         lp_policy: &lp_pol,
         source: crate::CandidateSource::Rounding,
         rule: Some(crate::RuleFamily::FeasibilityJump),
         active_slot: 0,
     };
     // Seed [1, 0, 0] satisfies pure-integer row x0+x1>=1, fails continuous LP, and must perturb & solve.
-    let out = super::run_walk_sat_pass_with_completion(
+    let out = pass::run_walk_sat_pass_with_completion(
         &pass_ctx,
         vec![1, 0, 0],
         Some(comp),
-        &mut super::RunMemo::default(),
+        &mut guard::RunMemo::default(),
         None,
         frame.clock_mut(),
     )
     .expect("pass ok");
     let _ = frame.finish();
-    let super::WalkPassOutcome::Candidate(cand) = out else {
+    let pass::WalkPassOutcome::Candidate(cand) = out else {
         panic!("expected WalkPassOutcome::Candidate after escaping LP-infeasible skeleton");
     };
     assert_eq!(
@@ -830,14 +826,14 @@ fn breakout_repair_recovers_feasible_point_and_polishes_objective() {
     let obj = [10_i64, 1_i64, 2_i64];
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     let cap = clock::DetClock::work_units_to_sub_ticks(16_384);
-    let target = super::BreakoutTarget {
+    let target = breakout::BreakoutTarget {
         km: &km,
         boxes: &boxes,
         obj_coeffs: &obj,
         idle_sweeps: super::JUMP_IDLE_SWEEPS,
         cancel: None,
     };
-    let repaired = super::run_breakout_repair(&target, &[0, 0, 0], cap, &mut clk)
+    let repaired = breakout::run_breakout_repair(&target, &[0, 0, 0], cap, &mut clk)
         .expect("breakout must repair [0, 0, 0]");
     assert_eq!(repaired.iter().sum::<i64>(), 2);
 }
@@ -847,27 +843,27 @@ fn dense_row_above_4096_cols_receives_score_updates_and_scaled_completion_cap() 
     let wu = clock::DetClock::work_units_to_sub_ticks;
     let big_cap = wu(4_194_304);
     assert_eq!(
-        super::walk_sat_completion_cap_sub(100, 20, big_cap, Some(wu(10_000))),
+        pass::walk_sat_completion_cap_sub(100, 20, big_cap, Some(wu(10_000))),
         wu(65_536)
     );
     assert_eq!(
-        super::walk_sat_completion_cap_sub(100, 20, big_cap, Some(wu(100_000))),
+        pass::walk_sat_completion_cap_sub(100, 20, big_cap, Some(wu(100_000))),
         wu(400_000)
     );
     assert_eq!(
-        super::walk_sat_completion_cap_sub(100, 20, big_cap, Some(wu(1_000_000))),
+        pass::walk_sat_completion_cap_sub(100, 20, big_cap, Some(wu(1_000_000))),
         wu(4_000_000)
     );
     assert_eq!(
-        super::walk_sat_completion_cap_sub(100, 20, wu(32_768), Some(wu(100_000))),
+        pass::walk_sat_completion_cap_sub(100, 20, wu(32_768), Some(wu(100_000))),
         wu(32_768)
     );
     assert_eq!(
-        super::walk_sat_completion_cap_sub(100, 20, big_cap, None),
+        pass::walk_sat_completion_cap_sub(100, 20, big_cap, None),
         wu(8_192)
     );
     assert_eq!(
-        super::walk_sat_completion_cap_sub(2_000, 500, big_cap, None),
+        pass::walk_sat_completion_cap_sub(2_000, 500, big_cap, None),
         wu(64_000)
     );
 
@@ -908,8 +904,8 @@ fn dense_row_above_4096_cols_receives_score_updates_and_scaled_completion_cap() 
         &mut frame,
     )
     .expect("inc");
-    let mut scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
-    let init_view = ScoreView {
+    let mut scores = rows::JumpScores::new(&km, &boxes, false, &mut frame);
+    let init_view = rows::ScoreView {
         km: &km,
         inc: &inc,
         lin_weights: &[1_u64],
@@ -921,7 +917,7 @@ fn dense_row_above_4096_cols_receives_score_updates_and_scaled_completion_cap() 
             let _ = scores.reland(&init_view, c, 0, bx);
         }
     }
-    let guard = super::GuardGraph::empty(n);
+    let guard = guard::GuardGraph::empty(n);
     let mut state = super::WalkSatState {
         prob: super::WalkProblem {
             km: &km,
@@ -939,8 +935,8 @@ fn dense_row_above_4096_cols_receives_score_updates_and_scaled_completion_cap() 
         },
         scratch: super::WalkScratch {
             eq_zeros: None,
-            hub_cover: super::HubCover::new(n),
-            visited: super::StampSet::new(n),
+            hub_cover: rows::HubCover::new(n),
+            visited: rows::StampSet::new(n),
             skipped_ind_card: Vec::new(),
             skipped_cut: Vec::new(),
         },
@@ -993,14 +989,14 @@ fn breakout_repair_terminates_cleanly_on_continuous_zero_cost_and_untracked_over
         ];
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let target = super::BreakoutTarget {
+        let target = breakout::BreakoutTarget {
             km: &km,
             boxes: &boxes,
             obj_coeffs: &[0, 1],
             idle_sweeps: super::JUMP_IDLE_SWEEPS,
             cancel: None,
         };
-        let res = super::run_breakout_repair(&target, &[0, 0], huge_cap, &mut clk);
+        let res = breakout::run_breakout_repair(&target, &[0, 0], huge_cap, &mut clk);
         assert!(res.is_none());
         assert!(
             clk.spent_sub_ticks() < wu(4_096),
@@ -1051,14 +1047,15 @@ fn breakout_repair_terminates_cleanly_on_continuous_zero_cost_and_untracked_over
             *o = true;
             inc.linear.violated.insert(0);
         }
-        let target = super::BreakoutTarget {
+        let target = breakout::BreakoutTarget {
             km: &km,
             boxes: &boxes,
             obj_coeffs: &obj,
             idle_sweeps: super::JUMP_IDLE_SWEEPS,
             cancel: None,
         };
-        let res = run_breakout_repair_with_rows(&target, &mut values, &mut inc, &mut frame);
+        let res =
+            breakout::run_breakout_repair_with_rows(&target, &mut values, &mut inc, &mut frame);
         let _ = frame.finish();
         assert!(res.is_none());
         assert!(
@@ -1083,7 +1080,7 @@ fn dense_scan_charge_is_one_scan_op_per_eight_entries_across_lengths() {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        charge_dense_scan(&mut frame, len);
+        scoring::charge_dense_scan(&mut frame, len);
         let _ = frame.finish();
         assert_eq!(
             clk.family_count(clock::CounterFamily::Scan),
@@ -1107,7 +1104,7 @@ fn scan_backlog_charges_whole_ops_and_carries_remainder_across_lengths() {
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
         let mut backlog = len;
-        let expired = charge_scan_backlog(&mut frame, &mut backlog);
+        let expired = scoring::charge_scan_backlog(&mut frame, &mut backlog);
         let _ = frame.finish();
         assert!(!expired, "len={len}");
         assert_eq!(backlog, rem, "len={len}");
@@ -1170,12 +1167,12 @@ fn reland_work_scales_with_column_incidences_and_cutoff_term() {
             &mut frame,
         )
         .expect("inc");
-        let mut scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
+        let mut scores = rows::JumpScores::new(&km, &boxes, false, &mut frame);
         let k_u64 = u64::try_from(k).expect("k");
         let x_box = boxes.first().copied().expect("x box");
         let y_box = boxes.get(1).copied().expect("y box");
 
-        let plain = ScoreView {
+        let plain = rows::ScoreView {
             km: &km,
             inc: &inc,
             lin_weights: &weights,
@@ -1185,12 +1182,12 @@ fn reland_work_scales_with_column_incidences_and_cutoff_term() {
         assert_eq!(scores.reland(&plain, 0, 0, &x_box), 3 * k_u64 + 1, "k={k}");
         assert_eq!(scores.reland(&plain, 1, 0, &y_box), 4, "k={k}");
 
-        let with_cutoff = ScoreView {
+        let with_cutoff = rows::ScoreView {
             km: &km,
             inc: &inc,
             lin_weights: &weights,
             obj_coeffs: &obj,
-            cutoff: Some(super::CutoffRow::new(5, &obj, &vals)),
+            cutoff: Some(rows::CutoffRow::new(5, &obj, &vals)),
         };
         // The objective cutoff adds one priced incidence only to columns with nonzero cost.
         assert_eq!(
@@ -1247,7 +1244,7 @@ fn cutoff_pass_stops_at_first_feasible_point_with_linear_charged_work_across_sca
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame_sub_ticks(huge);
         let st = structure::Structure::extract_from_model(&km, f.clock_mut());
-        let ctx = super::WalkPassContext {
+        let ctx = pass::WalkPassContext {
             km: &km,
             st: &st,
             active_slot: 0,
@@ -1263,7 +1260,7 @@ fn cutoff_pass_stops_at_first_feasible_point_with_linear_charged_work_across_sca
             pass_cap_sub_ticks: huge,
             has_completion_reserve: false,
             rng_salt: 0,
-            on_failed_completion: super::FailedCompletion::Perturb,
+            on_failed_completion: pass::FailedCompletion::Perturb,
         };
         let before = f.elapsed_sub_ticks();
         let vals = run_walk_sat_pass(&ctx, vec![0_i64; n], None, f.clock_mut())
@@ -1275,7 +1272,10 @@ fn cutoff_pass_stops_at_first_feasible_point_with_linear_charged_work_across_sca
         for pair in vals.chunks_exact(2) {
             assert!(pair.iter().sum::<i64>() >= 1, "n={n}: uncovered pair");
         }
-        assert!(evaluate_i64_obj(&obj, &vals) <= 1, "n={n}: cutoff violated");
+        assert!(
+            scoring::evaluate_i64_obj(&obj, &vals) <= 1,
+            "n={n}: cutoff violated"
+        );
         // Repairing n/2 two-column rows costs O(n) priced operations. Continuing to iterate
         // after the point is feasible would add at least one priced op (80 sub-ticks) per
         // idle iteration over `192 * n` iterations, i.e. more than 15 work units per column.
@@ -1398,8 +1398,8 @@ fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder()
             &mut frame,
         )
         .expect("inc");
-        let scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
-        let guard = build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
+        let scores = rows::JumpScores::new(&km, &boxes, false, &mut frame);
+        let guard = guard::build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
         let lin_weights: Vec<u64> = (0..km.num_linear()).map(|r| 1 + (r as u64 % 4)).collect();
         let mut state = super::WalkSatState {
             prob: super::WalkProblem {
@@ -1418,8 +1418,8 @@ fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder()
             },
             scratch: super::WalkScratch {
                 eq_zeros: None,
-                hub_cover: super::HubCover::new(ncols),
-                visited: super::StampSet::new(ncols),
+                hub_cover: rows::HubCover::new(ncols),
+                visited: rows::StampSet::new(ncols),
                 skipped_ind_card: Vec::new(),
                 skipped_cut: Vec::new(),
             },
@@ -1529,7 +1529,7 @@ fn first_try_admits_each_integer_assignment_once_per_run_across_ladder() {
         let km = vub_demand_model(n);
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        let mut memo = super::RunMemo::default();
+        let mut memo = guard::RunMemo::default();
         let mut vals = vec![0_i64; 2 * n];
         assert!(super::first_try(
             &km,
@@ -1565,8 +1565,12 @@ fn idle_rule_counts_sweeps_of_movable_columns_or_rows_across_ladder() {
     for &movable in &[1_usize, 7, 64, 1_000, 100_000] {
         for &rows in &[1_usize, 36, 5_000, 1_000_000] {
             for &sweeps in &[1_u64, 2, 4, 9] {
-                let rule =
-                    IdleRule::with_sweeps(movable, rows, sweeps, super::JUMP_BREAKOUT_PATIENCE);
+                let rule = rows::IdleRule::with_sweeps(
+                    movable,
+                    rows,
+                    sweeps,
+                    super::JUMP_BREAKOUT_PATIENCE,
+                );
                 let horizon = u64::try_from(super::JUMP_BREAKOUT_PATIENCE * 2).unwrap_or(0);
                 let sweep = u64::try_from(movable.min(rows)).unwrap_or(u64::MAX);
                 let steps = sweep * sweeps + horizon;
@@ -1589,10 +1593,10 @@ fn idle_rule_counts_sweeps_of_movable_columns_or_rows_across_ladder() {
         }
     }
     // A zero idle-sweep setting or an empty model still stops after one step per sweep.
-    assert_eq!(IdleRule::with_sweeps(5, 9, 0, 0).idle_steps, 5);
-    assert_eq!(IdleRule::with_sweeps(5, 0, 0, 0).idle_steps, 1);
+    assert_eq!(rows::IdleRule::with_sweeps(5, 9, 0, 0).idle_steps, 5);
+    assert_eq!(rows::IdleRule::with_sweeps(5, 0, 0, 0).idle_steps, 1);
     assert_eq!(
-        IdleRule::new(5, 9).idle_steps,
+        rows::IdleRule::new(5, 9).idle_steps,
         5 * super::JUMP_IDLE_SWEEPS + u64::try_from(super::JUMP_BREAKOUT_PATIENCE * 2).unwrap_or(0)
     );
 }
@@ -1640,7 +1644,7 @@ fn long_row_walk_idle_work_per_nonzero_is_flat_across_row_length_ladder() {
                     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
                 let mut f = clk.push_frame_sub_ticks(huge);
                 let st = structure::Structure::extract_from_model(&km, f.clock_mut());
-                let ctx = super::WalkPassContext {
+                let ctx = pass::WalkPassContext {
                     km: &km,
                     st: &st,
                     active_slot: 0,
@@ -1651,7 +1655,7 @@ fn long_row_walk_idle_work_per_nonzero_is_flat_across_row_length_ladder() {
                     pass_cap_sub_ticks: huge,
                     has_completion_reserve: false,
                     rng_salt: 0,
-                    on_failed_completion: super::FailedCompletion::Perturb,
+                    on_failed_completion: pass::FailedCompletion::Perturb,
                 };
                 let before = f.elapsed_sub_ticks();
                 let out = run_walk_sat_pass(&ctx, vec![0_i64; len], None, f.clock_mut());
@@ -1681,7 +1685,7 @@ fn breakout_idle_is_independent_of_remaining_cap_across_ladder() {
         let km = infeasible_long_rows_model(rows, len);
         let boxes = model_boxes(&km);
         let obj = vec![0_i64; len];
-        let target = super::BreakoutTarget {
+        let target = breakout::BreakoutTarget {
             km: &km,
             boxes: &boxes,
             obj_coeffs: &obj,
@@ -1693,7 +1697,7 @@ fn breakout_idle_is_independent_of_remaining_cap_across_ladder() {
             let cap = wu(1_u64 << 30).saturating_mul(mult);
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-            let out = super::run_breakout_repair(&target, &vec![0_i64; len], cap, &mut clk);
+            let out = breakout::run_breakout_repair(&target, &vec![0_i64; len], cap, &mut clk);
             assert!(out.is_none(), "rows={rows} len={len}");
             assert!(clk.spent_sub_ticks() < cap / 4, "rows={rows} len={len}");
             spent.push(clk.spent_sub_ticks());
@@ -1711,7 +1715,7 @@ fn walk_completion_reserve_is_one_priced_completion_bounded_by_half_frame() {
     let wu = clock::DetClock::work_units_to_sub_ticks;
     for &n in &[1_usize, 4, 32, 256] {
         let km = vub_demand_model(n);
-        let one = super::walk_sat_completion_cap_sub(
+        let one = pass::walk_sat_completion_cap_sub(
             km.total_nnz(),
             km.num_cols(),
             lp_pol.node_work_cap.sub_ticks(),
@@ -1725,7 +1729,7 @@ fn walk_completion_reserve_is_one_priced_completion_bounded_by_half_frame() {
             assert!(reserve <= total.max(2) / 2 + 1);
             // A measured LP cost replaces the size estimate.
             let hinted = cfg.with_lp_cost_hint(Some(wu(100)));
-            let hinted_one = super::walk_sat_completion_cap_sub(
+            let hinted_one = pass::walk_sat_completion_cap_sub(
                 km.total_nnz(),
                 km.num_cols(),
                 lp_pol.node_work_cap.sub_ticks(),
@@ -1767,7 +1771,7 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let improved = verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
+        let improved = pass::verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
             .expect("ok")
             .expect("feasible point");
         let _ = f.finish();
@@ -1780,7 +1784,7 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame_sub_ticks(1);
-        let direct = verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
+        let direct = pass::verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
             .expect("ok")
             .expect("certified without completion");
         let _ = f.finish();
@@ -1795,9 +1799,10 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let completed = verify_then_complete(&km, &short, &lp_pol, target, None, f.clock_mut())
-            .expect("ok")
-            .expect("LP completion repairs the continuous part");
+        let completed =
+            pass::verify_then_complete(&km, &short, &lp_pol, target, None, f.clock_mut())
+                .expect("ok")
+                .expect("LP completion repairs the continuous part");
         let _ = f.finish();
         assert_eq!(
             completed.objective,
@@ -1895,10 +1900,10 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
             &mut frame,
         )
         .expect("inc");
-        let mut scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
+        let mut scores = rows::JumpScores::new(&km, &boxes, false, &mut frame);
         let lin_weights: Vec<u64> = (0..km.num_linear()).map(|r| 1 + (r as u64 % 4)).collect();
         {
-            let view = ScoreView {
+            let view = rows::ScoreView {
                 km: &km,
                 inc: &inc,
                 lin_weights: &lin_weights,
@@ -1909,7 +1914,7 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
                 let _ = scores.reland(&view, c, 0, cbox);
             }
         }
-        let guard = build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
+        let guard = guard::build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
         let mut state = super::WalkSatState {
             prob: super::WalkProblem {
                 km: &km,
@@ -1927,8 +1932,8 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
             },
             scratch: super::WalkScratch {
                 eq_zeros: None,
-                hub_cover: super::HubCover::new(ncols),
-                visited: super::StampSet::new(ncols),
+                hub_cover: rows::HubCover::new(ncols),
+                visited: rows::StampSet::new(ncols),
                 skipped_ind_card: Vec::new(),
                 skipped_cut: Vec::new(),
             },
@@ -1950,7 +1955,7 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
                             .copied()
                             .unwrap_or(1);
                         let range = state.inc.linear_range(e.row_slot);
-                        linear_row_saving(range, w, act, e.coeff, shift)
+                        scoring::linear_row_saving(range, w, act, e.coeff, shift)
                     })
                     .sum();
                 let got = state.penalty.scores.scores.get(c).copied().unwrap_or(0);
@@ -1996,8 +2001,8 @@ fn failed_completion_policy_ends_or_continues_the_pass_across_ladder() {
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let st = structure::Structure::extract_from_model(&km, &mut clk);
         let budget = clock::DetClock::work_units_to_sub_ticks(262_144);
-        let mut run = |policy: super::FailedCompletion| {
-            let ctx = super::WalkPassContext {
+        let mut run = |policy: pass::FailedCompletion| {
+            let ctx = pass::WalkPassContext {
                 km: &km,
                 st: &st,
                 active_slot: 0,
@@ -2010,14 +2015,14 @@ fn failed_completion_policy_ends_or_continues_the_pass_across_ladder() {
                 rng_salt: 0,
                 on_failed_completion: policy,
             };
-            let completion = super::InLoopCompletion {
+            let completion = pass::InLoopCompletion {
                 lp_policy: &lp_policy,
                 source: crate::CandidateSource::Rounding,
                 rule: Some(crate::RuleFamily::FeasibilityJump),
                 active_slot: 0,
             };
-            let mut memo = super::RunMemo::default();
-            let outcome = super::run_walk_sat_pass_with_completion(
+            let mut memo = guard::RunMemo::default();
+            let outcome = pass::run_walk_sat_pass_with_completion(
                 &ctx,
                 vec![0_i64; km.num_cols()],
                 Some(completion),
@@ -2026,20 +2031,20 @@ fn failed_completion_policy_ends_or_continues_the_pass_across_ladder() {
                 &mut clk,
             );
             (
-                matches!(outcome, Ok(super::WalkPassOutcome::Candidate(_))),
+                matches!(outcome, Ok(pass::WalkPassOutcome::Candidate(_))),
                 memo.tried_int_hashes.len(),
             )
         };
-        assert_eq!(run(super::FailedCompletion::EndPass), (false, 1), "n={n}");
+        assert_eq!(run(pass::FailedCompletion::EndPass), (false, 1), "n={n}");
         // The memo records failed completions only: the zero seed, then the success.
-        assert_eq!(run(super::FailedCompletion::Perturb), (true, 1), "n={n}");
+        assert_eq!(run(pass::FailedCompletion::Perturb), (true, 1), "n={n}");
     }
 }
 
 #[test]
 fn failed_guard_searches_cost_at_most_the_walk_moves() {
     for &unit in &[1_u64, 64, 1_024, 1 << 20] {
-        let mut work = EscapeWork::default();
+        let mut work = pass::EscapeWork::default();
         assert!(work.guard_affordable());
         work.add_failed_guard(unit);
         assert!(!work.guard_affordable(), "unit={unit}");
@@ -2088,13 +2093,21 @@ fn exact_interval_floor_and_ceil_match_euclid_reference() {
             } else {
                 ref_floor + 1
             };
-            assert_eq!(exact_interval_floor(n, d), Some(ref_floor), "floor {n}/{d}");
-            assert_eq!(exact_interval_ceil(n, d), Some(ref_ceil), "ceil {n}/{d}");
+            assert_eq!(
+                scoring::exact_interval_floor(n, d),
+                Some(ref_floor),
+                "floor {n}/{d}"
+            );
+            assert_eq!(
+                scoring::exact_interval_ceil(n, d),
+                Some(ref_ceil),
+                "ceil {n}/{d}"
+            );
         }
-        assert_eq!(exact_interval_floor(n, 0), None);
-        assert_eq!(exact_interval_ceil(n, 0), None);
-        assert_eq!(exact_interval_floor(n, -1), None);
-        assert_eq!(exact_interval_ceil(n, -1), None);
+        assert_eq!(scoring::exact_interval_floor(n, 0), None);
+        assert_eq!(scoring::exact_interval_ceil(n, 0), None);
+        assert_eq!(scoring::exact_interval_floor(n, -1), None);
+        assert_eq!(scoring::exact_interval_ceil(n, -1), None);
     }
 }
 
@@ -2103,13 +2116,14 @@ fn push_linear_interval_events_sets_skipped_on_overflow_and_bad_denom() {
     let run = |range, act, coeff, least, most| {
         let mut events = Vec::new();
         let mut candidates = Vec::new();
-        let mut accum = SweepAccum {
+        let mut accum = scoring::SweepAccum {
             start: 0,
             slope: 0,
             events: &mut events,
             candidates: &mut candidates,
         };
-        let skipped = push_linear_interval_events(range, act, coeff, 1, least, most, &mut accum);
+        let skipped =
+            scoring::push_linear_interval_events(range, act, coeff, 1, least, most, &mut accum);
         (skipped, events.len(), candidates.len())
     };
 
@@ -2142,7 +2156,7 @@ fn build_walk_state<'a>(
     km: &'a model::Model,
     boxes: &'a [milp_model::kernel::trail::ColBox],
     obj_coeffs: &'a [i64],
-    guard: &'a super::GuardGraph,
+    guard: &'a guard::GuardGraph,
     cutoff: Option<super::rows::CutoffRow>,
     clk: &mut clock::DetClock,
 ) -> super::WalkSatState<'a> {
@@ -2156,10 +2170,10 @@ fn build_walk_state<'a>(
         &mut frame,
     )
     .expect("inc");
-    let mut scores = super::JumpScores::new(km, boxes, false, &mut frame);
+    let mut scores = rows::JumpScores::new(km, boxes, false, &mut frame);
     let lin_weights = vec![1_u64; km.num_linear()];
     {
-        let view = ScoreView {
+        let view = rows::ScoreView {
             km,
             inc: &inc,
             lin_weights: &lin_weights,
@@ -2188,8 +2202,8 @@ fn build_walk_state<'a>(
         },
         scratch: super::WalkScratch {
             eq_zeros: None,
-            hub_cover: super::HubCover::new(ncols),
-            visited: super::StampSet::new(ncols),
+            hub_cover: rows::HubCover::new(ncols),
+            visited: rows::StampSet::new(ncols),
             skipped_ind_card: Vec::new(),
             skipped_cut: Vec::new(),
         },
@@ -2231,7 +2245,7 @@ fn skipped_and_neighbor_reland_loops_flush_and_expire() {
         let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
         let boxes = model_boxes(&km);
         let obj = vec![0_i64; km.num_cols()];
-        let guard = super::GuardGraph::empty(km.num_cols());
+        let guard = guard::GuardGraph::empty(km.num_cols());
 
         let run = |cap_ops: u64| {
             let weights = clock::FamilyWeights::default();
@@ -2286,7 +2300,7 @@ fn skipped_and_neighbor_reland_loops_flush_and_expire() {
         for v in obj.iter_mut().skip(1) {
             *v = 1;
         }
-        let guard = super::GuardGraph::empty(km.num_cols());
+        let guard = guard::GuardGraph::empty(km.num_cols());
         let cutoff = Some(super::rows::CutoffRow {
             target: 0,
             act: 2,
@@ -2340,7 +2354,7 @@ fn skipped_and_neighbor_reland_loops_flush_and_expire() {
         let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
         let boxes = model_boxes(&km);
         let obj = vec![0_i64; km.num_cols()];
-        let guard = super::GuardGraph::empty(km.num_cols());
+        let guard = guard::GuardGraph::empty(km.num_cols());
 
         let run = |cap_ops: u64| {
             let weights = clock::FamilyWeights::default();

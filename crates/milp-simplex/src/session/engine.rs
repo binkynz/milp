@@ -367,10 +367,9 @@ impl EngineBank {
 
 #[cfg(test)]
 mod tests {
-    use super::EngineBank;
     use crate::{primal, sifting};
 
-    impl EngineBank {
+    impl super::EngineBank {
         pub(crate) fn primal(&self) -> Option<&primal::Primal> {
             self.primal.as_deref()
         }

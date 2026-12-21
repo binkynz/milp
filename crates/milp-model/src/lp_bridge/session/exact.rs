@@ -3,7 +3,6 @@
 
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
 use num_traits::{One as _, Zero as _};
 
 use milp_core::{clock, domain, problem};
@@ -189,7 +188,7 @@ impl session::LpSession {
             .unwrap_or(u64::MAX)
             .max(1);
         let (numerators, common_den) = if basic_count == 0 {
-            (Vec::new(), BigInt::one())
+            (Vec::new(), num_bigint::BigInt::one())
         } else {
             let Some(solved) = system.solve(
                 basic_count,
@@ -473,7 +472,11 @@ impl session::LpSession {
                         .map(|row| row.terms.len())
                 })
                 .sum();
-            (vec![BigInt::zero(); k], BigInt::one(), nb_nnz)
+            (
+                vec![num_bigint::BigInt::zero(); k],
+                num_bigint::BigInt::one(),
+                nb_nnz,
+            )
         } else {
             let mut bt_rows: Vec<Vec<(u32, i64)>> = vec![Vec::new(); k];
             let mut bt_nnz = 0_usize;
@@ -496,14 +499,14 @@ impl session::LpSession {
                     bt_nnz = bt_nnz.saturating_add(1);
                 }
             }
-            let c_b_rhs: Vec<BigInt> = basic_cols
+            let c_b_rhs: Vec<num_bigint::BigInt> = basic_cols
                 .iter()
                 .map(|&c_slot| {
                     let cost = usize::try_from(c_slot)
                         .ok()
                         .and_then(|idx| costs_min.get(idx).copied())
                         .unwrap_or(0);
-                    BigInt::from(cost)
+                    num_bigint::BigInt::from(cost)
                 })
                 .collect();
             let factor_ops = u64::try_from(k.saturating_add(bt_nnz))

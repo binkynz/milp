@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use milp_core::problem::column;
 use milp_exact::number;
 
-use super::{CardActivity, RowActivity, term_spread};
 use crate::kernel::{model, trail};
 
 #[derive(Clone, Debug)]
@@ -15,7 +14,7 @@ pub(super) struct ObjectiveCutoffCache {
     pub(super) level_slot: usize,
     pub(super) terms: Vec<model::CsrTerm>,
     pub(super) col_to_term: Vec<u32>,
-    pub(super) act: RowActivity,
+    pub(super) act: super::RowActivity,
     /// Active non-fixed terms sorted by descending spread (`None` = infinite first, then `Reverse(sp > 0)`).
     pub(super) active_spreads: BTreeSet<(Option<Reverse<i128>>, u32)>,
     pub(super) coalesce_overflow: bool,
@@ -34,14 +33,14 @@ impl ObjectiveCutoffCache {
                 level_slot,
                 terms: Vec::new(),
                 col_to_term: Vec::new(),
-                act: RowActivity::default(),
+                act: super::RowActivity::default(),
                 active_spreads: BTreeSet::new(),
                 coalesce_overflow: true,
                 last_checked: None,
                 obj_dirty: false,
             };
         };
-        let act = RowActivity::compute(&terms, boxes_cache);
+        let act = super::RowActivity::compute(&terms, boxes_cache);
         let mut col_to_term = vec![u32::MAX; model.num_cols()];
         let mut spread_entries = Vec::with_capacity(terms.len());
         for (idx, term) in terms.iter().enumerate() {
@@ -51,7 +50,7 @@ impl ObjectiveCutoffCache {
             {
                 *slot_cell = idx_u32;
                 if let Some(&cbox) = boxes_cache.get(term.column.slot()) {
-                    let sp = term_spread(term.coeff, cbox);
+                    let sp = super::activity::term_spread(term.coeff, cbox);
                     if sp != Some(0) {
                         spread_entries.push((sp.map(Reverse), idx_u32));
                     }
@@ -80,8 +79,8 @@ impl ObjectiveCutoffCache {
         old_box: trail::ColBox,
         new_box: trail::ColBox,
     ) {
-        let old_sp = term_spread(coeff, old_box);
-        let new_sp = term_spread(coeff, new_box);
+        let old_sp = super::activity::term_spread(coeff, old_box);
+        let new_sp = super::activity::term_spread(coeff, new_box);
         if old_sp == new_sp {
             return;
         }
@@ -294,12 +293,12 @@ pub(super) struct TrailSyncCache {
 /// Incrementally maintained constraint activities, objective cutoff cache, and clique watches.
 #[derive(Clone, Debug)]
 pub(super) struct ActivityStore {
-    pub(super) linear_act: Vec<RowActivity>,
+    pub(super) linear_act: Vec<super::RowActivity>,
     /// Upper bound on each linear row's largest current term spread (`None`: unbounded);
     /// a row whose slack is at least this bound cannot tighten any term and is not scanned.
     pub(super) linear_max_spreads: Vec<Option<i128>>,
-    pub(super) ind_act: Vec<RowActivity>,
-    pub(super) card_act: Vec<CardActivity>,
+    pub(super) ind_act: Vec<super::RowActivity>,
+    pub(super) card_act: Vec<super::CardActivity>,
     pub(super) objective_cache: Option<ObjectiveCutoffCache>,
     /// Two watched member positions per exactly-one clique index; hints only.
     pub(super) clique_watches: Vec<[usize; 2]>,

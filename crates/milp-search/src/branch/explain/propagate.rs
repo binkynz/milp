@@ -10,7 +10,6 @@ use milp_model::kernel::{
 };
 use milp_sym::propagate as sym_prop;
 
-use super::{PropagateBounds, PropagateEngine, PropagateOutput, explain_propagation_conflict};
 use crate::branch::{self, learn, state, store, trail};
 
 /// Mutable worker handles borrowed during initial node tightening and propagation.
@@ -21,11 +20,11 @@ pub struct PropagateNodeState<'a> {
     /// Active search node record.
     pub node: &'a store::StoredNode,
     /// Active bounds, global fixings, policy, and explored node counter.
-    pub bounds: PropagateBounds<'a>,
+    pub bounds: super::PropagateBounds<'a>,
     /// Mutable trail, LP session, and propagators updated in place.
-    pub engine: PropagateEngine<'a>,
+    pub engine: super::PropagateEngine<'a>,
     /// Mutable metrics, pseudocost, and learned-clause sinks.
-    pub output: PropagateOutput<'a>,
+    pub output: super::PropagateOutput<'a>,
 }
 
 pub(super) fn propagation_work_units(depth: u32) -> (u64, u64, u64) {
@@ -74,7 +73,7 @@ fn run_kernel_propagation_pass(
     {
         let learn_before = clock.spent_sub_ticks();
         if let Some(clauses) = st.engine.clauses.as_deref_mut()
-            && let Some((conf_lits, tainted)) = explain_propagation_conflict(
+            && let Some((conf_lits, tainted)) = super::explain_propagation_conflict(
                 &st.ctx.problems.kernel_model,
                 Some(&st.ctx.problems.structure),
                 st.engine.trail,

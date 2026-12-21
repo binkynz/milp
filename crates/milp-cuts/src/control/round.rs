@@ -16,11 +16,6 @@ use milp_model::kernel::cut;
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
-use self::phases::{
-    BasePrepConfig, ConservationConfig, SelectionContext, classify_round_families,
-    collect_conservation_bases, prepare_round_bases, select_and_insert_cuts,
-};
-use self::prep::{base_copy_ops, charge_round_work, collect_cut_bases_metered};
 use crate::control as scheduler;
 use crate::env as separate;
 use crate::families::gomory;
@@ -296,7 +291,7 @@ impl CutRound {
             input.budget.cuts_remaining,
             max_dormant_ops,
         );
-        charge_round_work(
+        prep::charge_round_work(
             clock,
             clock::CounterFamily::Scan,
             pool_scan_ops,
@@ -313,10 +308,10 @@ impl CutRound {
             || input.settings.families.contains(cut::SeparatorSlot::Mir)
             || input.settings.families.contains(cut::SeparatorSlot::Flow);
 
-        let prepared = prepare_round_bases(
+        let prepared = phases::prepare_round_bases(
             &input,
             active_cuts,
-            BasePrepConfig {
+            phases::BasePrepConfig {
                 can_cache,
                 scan_rate,
                 proj_op_limit,
@@ -341,7 +336,7 @@ impl CutRound {
         let mut work_by_family = [None; cut::SeparatorSlot::ALL.len()];
         let mut status = separate::SeparationStatus::Completed;
         let mut tableau_opt = tableau;
-        let classified = classify_round_families(
+        let classified = phases::classify_round_families(
             &input,
             bases,
             derived_vubs_ref,
@@ -359,11 +354,11 @@ impl CutRound {
             input.budget.work_remaining,
             int_ratio_ppm,
         );
-        let bases_with_conservation = collect_conservation_bases(
+        let bases_with_conservation = phases::collect_conservation_bases(
             &input,
             bases,
             derived_vubs_ref,
-            ConservationConfig {
+            phases::ConservationConfig {
                 eff_families,
                 has_non_binary_unfixed,
                 can_cache,
@@ -398,7 +393,7 @@ impl CutRound {
             && !round_clock.is_frame_expired()
         {
             let cut_base_budget = input.budget.work_remaining.saturating_sub(sep_work_spent) / 4;
-            let cut_bases = collect_cut_bases_metered(
+            let cut_bases = prep::collect_cut_bases_metered(
                 active_cuts,
                 input.scope,
                 input.relaxation.point,
@@ -410,9 +405,9 @@ impl CutRound {
             work_spent = work_spent.saturating_add(sep_work_spent);
             (!cut_bases.is_empty()).then(|| {
                 // Deep copy of every base (terms and row premises) ahead of the cut-row bases.
-                let copy_ops = base_copy_ops(bases).max(1);
+                let copy_ops = prep::base_copy_ops(bases).max(1);
                 let mut copy_sub = 0_u64;
-                charge_round_work(
+                prep::charge_round_work(
                     round_clock,
                     clock::CounterFamily::Scan,
                     copy_ops,
@@ -557,9 +552,9 @@ impl CutRound {
         }
         let raw_candidates = cand_sink.into_cuts();
 
-        let selected = select_and_insert_cuts(
+        let selected = phases::select_and_insert_cuts(
             &input,
-            SelectionContext {
+            phases::SelectionContext {
                 active_cuts,
                 round_budget_work_cap: round_budget.work_cap(),
             },

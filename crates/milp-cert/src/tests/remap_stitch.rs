@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use milp_core::clock;
 use milp_core::space::node as space_node;
 
-use super::{assert_vipr_accepted, binary_cover_problem, core_rat, rat_i, vipr_policy};
 use crate::basis::ProofSink as _;
 use crate::{self as cert, basis, dag, emit, leaf, remap, stitch};
 
@@ -66,10 +65,11 @@ fn scope_can_read(
 
 #[test]
 fn remap_rejects_forward_local_ref_and_out_of_range_global_ref() {
-    let (prob, _x0, _x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, _x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let r_id = cert::root_node_id();
-    let spec = basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, rat_i(1), Some(Vec::new()));
+    let spec =
+        basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, super::rat_i(1), Some(Vec::new()));
 
     // Self-reference (`Local(0)` inside step 0) must return CyclicProofDag.
     {
@@ -80,7 +80,10 @@ fn remap_rejects_forward_local_ref_and_out_of_range_global_ref() {
             nodes: vec![stitch::FragStep {
                 kind: stitch::FragStepKind::Linear {
                     constraint: spec.clone(),
-                    terms: vec![(stitch::FragStepRef::Local(stitch::LocalStepId(0)), rat_i(1))],
+                    terms: vec![(
+                        stitch::FragStepRef::Local(stitch::LocalStepId(0)),
+                        super::rat_i(1),
+                    )],
                 },
                 scope: dag::StepScope::Global,
             }],
@@ -102,7 +105,10 @@ fn remap_rejects_forward_local_ref_and_out_of_range_global_ref() {
                 stitch::FragStep {
                     kind: stitch::FragStepKind::Linear {
                         constraint: spec.clone(),
-                        terms: vec![(stitch::FragStepRef::Local(stitch::LocalStepId(1)), rat_i(1))],
+                        terms: vec![(
+                            stitch::FragStepRef::Local(stitch::LocalStepId(1)),
+                            super::rat_i(1),
+                        )],
                     },
                     scope: dag::StepScope::Global,
                 },
@@ -134,7 +140,7 @@ fn remap_rejects_forward_local_ref_and_out_of_range_global_ref() {
             spec,
             vec![(
                 stitch::FragStepRef::Global(basis::ProofStepId::new(committed)),
-                rat_i(1),
+                super::rat_i(1),
             )],
         )
         .expect("push");
@@ -147,8 +153,8 @@ fn remap_rejects_forward_local_ref_and_out_of_range_global_ref() {
 
 #[test]
 fn remap_scope_matrix_matches_dominance_lattice_on_three_level_tree() {
-    let (prob, x0, x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let root = cert::root_node_id();
     let n1 = space_node::NodeId::new(0, 1);
     let n2 = space_node::NodeId::new(0, 2);
@@ -167,7 +173,7 @@ fn remap_scope_matrix_matches_dominance_lattice_on_three_level_tree() {
 
     let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
     let (cutoff_step, _) = rec
-        .assume_gridded_cutoff(&core_rat(2, 1))
+        .assume_gridded_cutoff(&super::core_rat(2, 1))
         .expect("cutoff")
         .expect("gridded");
     rec.record_branch(root, x0, 0, n1, n2).expect("b root");
@@ -206,7 +212,8 @@ fn remap_scope_matrix_matches_dominance_lattice_on_three_level_tree() {
         (dag::StepScope::Node(n6), n6),
     ];
 
-    let spec = basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, rat_i(1), Some(Vec::new()));
+    let spec =
+        basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, super::rat_i(1), Some(Vec::new()));
     let mut rng = SplitMix64::new(0x00C0_FFEE_5A11_7B9D);
     let mut pairs = Vec::with_capacity(reader_scopes.len() * scoped_steps.len());
     for &(r_scope, r_node) in &reader_scopes {
@@ -228,7 +235,7 @@ fn remap_scope_matrix_matches_dominance_lattice_on_three_level_tree() {
             nodes: vec![stitch::FragStep {
                 kind: stitch::FragStepKind::Linear {
                     constraint: spec.clone(),
-                    terms: vec![(stitch::FragStepRef::Global(t_step), rat_i(1))],
+                    terms: vec![(stitch::FragStepRef::Global(t_step), super::rat_i(1))],
                 },
                 scope: r_scope,
             }],
@@ -246,8 +253,8 @@ fn remap_scope_matrix_matches_dominance_lattice_on_three_level_tree() {
 
 #[test]
 fn stitch_order_invariance_and_local_bound_claim_remap_round_trip() {
-    let (prob, x0, x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let lp_pol = pol.lp_bridge;
     let root = cert::root_node_id();
     let n1 = space_node::NodeId::new(0, 1);
@@ -310,13 +317,13 @@ fn stitch_order_invariance_and_local_bound_claim_remap_round_trip() {
             }
         }
 
-        let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
-        let inc_obj = core_rat(1, 1);
+        let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
+        let inc_obj = super::core_rat(1, 1);
         let emitted = rec
             .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
             .expect("emit");
         assert!(emitted.proven);
-        assert_vipr_accepted(&emitted.bytes);
+        super::assert_vipr_accepted(&emitted.bytes);
         emitted.bytes
     };
 
@@ -332,8 +339,9 @@ fn stitch_order_invariance_and_local_bound_claim_remap_round_trip() {
 
 #[test]
 fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
-    let (prob, _x0, _x1, _c0, lvl) = binary_cover_problem();
-    let spec = basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, rat_i(1), Some(Vec::new()));
+    let (prob, _x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let spec =
+        basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, super::rat_i(1), Some(Vec::new()));
 
     // Cyclic parent map in tree_nodes terminates cleanly and rejects unrelated scope access.
     let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
@@ -376,7 +384,7 @@ fn remap_handles_cyclic_parent_map_and_global_unsplit_cutoff_scope() {
         nodes: vec![stitch::FragStep {
             kind: stitch::FragStepKind::Linear {
                 constraint: spec.clone(),
-                terms: vec![(stitch::FragStepRef::Global(asm_a), rat_i(1))],
+                terms: vec![(stitch::FragStepRef::Global(asm_a), super::rat_i(1))],
             },
             scope: dag::StepScope::Node(c),
         }],

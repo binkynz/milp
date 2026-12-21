@@ -6,13 +6,10 @@ use std::collections::BTreeSet;
 use milp_core::clock;
 use milp_core::problem::{self, column, objective};
 use milp_core::space::{node as space_node, validity};
-use milp_model::kernel::{
-    cert_policy::CertificationPolicy, conflict, metrics, model, structure, trail as kernel_trail,
-};
+use milp_model::kernel::{cert_policy, conflict, metrics, model, structure, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use self::farkas::extract_farkas_conflict;
 use crate::branch::{explain, pseudocost, state, store, trail, validity_guard};
 
 mod dispatch;
@@ -134,7 +131,7 @@ impl ConflictAnalyzer {
     ) {
         let mut l_ctx = build_learn_context(spec.0, spec.1, spec.2);
         if let Some(ray) = farkas_ray
-            && let Some(analysis) = extract_farkas_conflict(
+            && let Some(analysis) = farkas::extract_farkas_conflict(
                 l_ctx,
                 spec.0.objective.position,
                 ray,
@@ -270,7 +267,8 @@ impl ConflictAnalyzer {
             }
         }
 
-        let is_certified = CertificationPolicy::from_mode(ctx.certified).emit_vipr_certificate;
+        let is_certified =
+            cert_policy::CertificationPolicy::from_mode(ctx.certified).emit_vipr_certificate;
         let (mut clause_id, mut delta_clause) = (None, None);
         if validity_ok && !is_certified && ctx.clauses_enabled.is_on() {
             clause_id = store.insert_with_lbd(
@@ -313,7 +311,7 @@ impl ConflictAnalyzer {
         pending_delta_clauses: &mut Vec<LearnedClauseRecord>,
         clock: &mut clock::DetClock,
     ) -> LearnSummary {
-        if CertificationPolicy::from_mode(ctx.certified).emit_vipr_certificate
+        if cert_policy::CertificationPolicy::from_mode(ctx.certified).emit_vipr_certificate
             || !ctx.clauses_enabled.is_on()
             || ctx.max_clause_len == 0
         {
@@ -503,8 +501,8 @@ mod tests {
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
-    use super::farkas::resolve_farkas_row;
-    use super::farkas_extract::extract_farkas_wide;
+    use super::farkas;
+    use super::farkas_extract;
     use crate::branch::{learn, trail};
 
     #[test]
@@ -827,7 +825,7 @@ mod tests {
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
             let mut narrow_clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-            let wide = extract_farkas_wide(
+            let wide = farkas_extract::extract_farkas_wide(
                 l_ctx,
                 objective::Position::Last,
                 max_exp,
@@ -837,7 +835,7 @@ mod tests {
                 &mut wide_clk,
             )
             .unwrap();
-            let narrow = learn::extract_farkas_conflict(
+            let narrow = farkas::extract_farkas_conflict(
                 l_ctx,
                 objective::Position::Last,
                 &ray,
@@ -880,7 +878,7 @@ mod tests {
         };
         let mut overflow_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        let res = learn::extract_farkas_conflict(
+        let res = farkas::extract_farkas_conflict(
             l_ctx,
             objective::Position::Last,
             &overflow_ray,
@@ -949,7 +947,7 @@ mod tests {
                 trail::BoxOrigin::Steered,
             )
             .unwrap();
-        let analysis_a = learn::extract_farkas_conflict(
+        let analysis_a = farkas::extract_farkas_conflict(
             l_ctx,
             objective::Position::Last,
             &ray,
@@ -977,7 +975,7 @@ mod tests {
                 trail::BoxOrigin::Steered,
             )
             .unwrap();
-        let analysis_b = learn::extract_farkas_conflict(
+        let analysis_b = farkas::extract_farkas_conflict(
             l_ctx,
             objective::Position::Last,
             &ray,
@@ -996,7 +994,7 @@ mod tests {
         let _ = tr_zero
             .push_decision(kernel_trail::Literal::lower(x1, 3), trail::BoxOrigin::Exact)
             .unwrap();
-        let analysis_c = learn::extract_farkas_conflict(
+        let analysis_c = farkas::extract_farkas_conflict(
             l_ctx,
             objective::Position::Last,
             &ray,
@@ -1061,7 +1059,7 @@ mod tests {
                 let store = conflict::ConflictStore::with_limits(64, 16);
                 let mut clk =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-                let analysis = learn::extract_farkas_conflict(
+                let analysis = farkas::extract_farkas_conflict(
                     l_ctx,
                     objective::Position::Last,
                     &ray,
@@ -1161,7 +1159,7 @@ mod tests {
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let mut clk_w =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        let res_n = learn::extract_farkas_conflict(
+        let res_n = farkas::extract_farkas_conflict(
             l_ctx,
             objective::Position::Last,
             &narrow_ray,
@@ -1170,7 +1168,7 @@ mod tests {
             &mut clk_n,
         )
         .unwrap();
-        let res_w = learn::extract_farkas_conflict(
+        let res_w = farkas::extract_farkas_conflict(
             l_ctx,
             objective::Position::Last,
             &wide_ray,
@@ -1518,7 +1516,7 @@ mod tests {
             range: domain::Range::AtMost(0),
         };
         let (narrowed, _, _, _) =
-            resolve_farkas_row(ctx, objective::LevelId::new(0), &origin, global)
+            farkas::resolve_farkas_row(ctx, objective::LevelId::new(0), &origin, global)
                 .expect("global cut resolves");
         assert_eq!(
             narrowed.reach(),

@@ -8,17 +8,9 @@ use milp_model::kernel::{cert_policy, metrics};
 use milp_model::policy;
 use milp_presolve::postsolve;
 
-use super::records::{LevelCarryover, LevelCertResult, LevelTelemetry, select_surviving_tables};
-use super::root_outcomes::{
-    RootOutcomeAccounting, RootOutcomeEnv, RootOutcomeState, RootStoppedFields,
-    handle_root_infeasible, handle_root_init_ready, handle_root_optimal, handle_root_stopped,
-    handle_root_unbounded,
-};
-use super::slice_policy::{retain_tables, root_init_policy};
-use super::{
-    CachedReducedState, ControlledSliceResult, ResumableBlockState, ResumableRootStageState,
-    SingleLevelInput, SingleLevelResult, SolvePhaseMode,
-};
+use super::records;
+use super::root_outcomes;
+use super::slice_policy;
 use crate::branch::{self, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
@@ -28,7 +20,7 @@ pub(super) struct RootStageExecEnv<'a> {
     #[cfg(feature = "vipr")]
     pub(super) prob: &'a Arc<problem::Problem>,
     pub(super) active_level: problem::objective::LevelId,
-    pub(super) mode: SolvePhaseMode,
+    pub(super) mode: super::SolvePhaseMode,
     pub(super) table_retention: restart::TableRetention,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) cert_pol: cert_policy::CertificationPolicy,
@@ -38,12 +30,12 @@ pub(super) struct RootStageExecEnv<'a> {
 
 pub(super) struct RootStageInputs {
     pub(super) ctx_arc: Arc<state::LevelContext>,
-    pub(super) input: SingleLevelInput,
+    pub(super) input: super::SingleLevelInput,
     pub(super) fixings_table: reduced_costs::GlobalFixingTable,
     pub(super) initial_postsolve: Arc<postsolve::Postsolve>,
     pub(super) carried_pseudocost_table: Option<Arc<branch::PseudocostTable>>,
     pub(super) carried_orig_fixings: Vec<reduced_costs::GlobalFixing>,
-    pub(super) resumable: Option<ResumableBlockState>,
+    pub(super) resumable: Option<super::ResumableBlockState>,
 }
 
 pub(super) struct RootStageAccounting {
@@ -58,7 +50,7 @@ pub(super) struct RootStageAccounting {
 
 pub(super) struct ReadyContext {
     pub(super) ctx_arc: Arc<state::LevelContext>,
-    pub(super) input: SingleLevelInput,
+    pub(super) input: super::SingleLevelInput,
     pub(super) fixings_table: reduced_costs::GlobalFixingTable,
     pub(super) initial_postsolve: Arc<postsolve::Postsolve>,
     pub(super) carried_pseudocost_table: Option<Arc<branch::PseudocostTable>>,
@@ -83,7 +75,7 @@ pub(super) struct ReadyForTreeData {
 }
 
 pub(super) enum RootStageDispatch {
-    Finished(Box<ControlledSliceResult>),
+    Finished(Box<super::ControlledSliceResult>),
     Ready(Box<ReadyForTreeData>),
 }
 
@@ -123,7 +115,7 @@ pub(super) fn run_root_stage_or_resume(
         vipr_recorder,
     } = acct;
     let (ready, prior_metrics, prior_heur) = match resumable.take() {
-        Some(ResumableBlockState::ReadyForTree(mut ready_state)) => {
+        Some(super::ResumableBlockState::ReadyForTree(mut ready_state)) => {
             ready_state.ready.bounds.incumbent = commit::merge_inc(
                 input.clone_state.carried_incumbent.take(),
                 ready_state.ready.bounds.incumbent,
@@ -137,7 +129,7 @@ pub(super) fn run_root_stage_or_resume(
         other_resumable => {
             let (resume_root, prior_metrics, _prior_heur, initial_incumbent) = match other_resumable
             {
-                Some(ResumableBlockState::RootStage(root_state)) => {
+                Some(super::ResumableBlockState::RootStage(root_state)) => {
                     let inc = commit::merge_inc(
                         input.clone_state.carried_incumbent.take(),
                         root_state.suspended.incumbent.clone(),
@@ -187,14 +179,14 @@ pub(super) fn run_root_stage_or_resume(
                 let inc_obj = initial_incumbent
                     .as_ref()
                     .map(|i| i.point.objective.clone());
-                let keep_reduced = retain_tables(table_retention, &ctx_arc);
-                let surviving = select_surviving_tables(
+                let keep_reduced = slice_policy::retain_tables(table_retention, &ctx_arc);
+                let surviving = records::select_surviving_tables(
                     keep_reduced,
                     input.clone_state,
                     &fixings_table,
                     active_level,
                 );
-                let cached_reduced = Some(CachedReducedState {
+                let cached_reduced = Some(super::CachedReducedState {
                     ctx: ctx_arc,
                     pseudocost_table: keep_reduced.then_some(carried_pseudocost_table).flatten(),
                     orig_fixings: if keep_reduced {
@@ -204,15 +196,17 @@ pub(super) fn run_root_stage_or_resume(
                     },
                 });
                 let resumable = resume_root.map(|suspended| {
-                    ResumableBlockState::RootStage(Box::new(ResumableRootStageState {
-                        suspended: *suspended,
-                        prior_metrics,
-                        prior_heur: heur_scheduler.clone(),
-                    }))
+                    super::ResumableBlockState::RootStage(Box::new(
+                        super::ResumableRootStageState {
+                            suspended: *suspended,
+                            prior_metrics,
+                            prior_heur: heur_scheduler.clone(),
+                        },
+                    ))
                 });
                 return Ok(RootStageDispatch::Finished(Box::new(
-                    ControlledSliceResult {
-                        result: SingleLevelResult {
+                    super::ControlledSliceResult {
+                        result: super::SingleLevelResult {
                             outcome: search::LevelOutcome {
                                 level: active_level,
                                 status,
@@ -226,7 +220,7 @@ pub(super) fn run_root_stage_or_resume(
                             incumbent: initial_incumbent,
                             ray: None,
                             optimality: None,
-                            carryover: LevelCarryover {
+                            carryover: records::LevelCarryover {
                                 final_basis: surviving.final_basis,
                                 surviving_cuts: surviving.surviving_cuts,
                                 surviving_clauses: surviving.surviving_clauses,
@@ -237,12 +231,12 @@ pub(super) fn run_root_stage_or_resume(
                                 cached_reduced,
                             },
                             heur_delta,
-                            telemetry: LevelTelemetry {
+                            telemetry: records::LevelTelemetry {
                                 metrics: global_metrics,
                                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                                 cumulative_stats: global_clock.cumulative_stats(),
                             },
-                            cert: LevelCertResult {
+                            cert: records::LevelCertResult {
                                 vipr_status: if cert_pol.emit_vipr_certificate {
                                     crate::ViprStatus::NotProven
                                 } else {
@@ -259,17 +253,17 @@ pub(super) fn run_root_stage_or_resume(
 
             let prior_root_lp_sub_ticks = prior_metrics.phase_sub_ticks(metrics::Phase::RootLp);
             let root_policy = match mode {
-                SolvePhaseMode::Full | SolvePhaseMode::TreeQuantum => *mip_policy,
-                SolvePhaseMode::RootInit => root_init_policy(mip_policy),
+                super::SolvePhaseMode::Full | super::SolvePhaseMode::TreeQuantum => *mip_policy,
+                super::SolvePhaseMode::RootInit => slice_policy::root_init_policy(mip_policy),
             };
-            let cut_schedule = if mode == SolvePhaseMode::RootInit
+            let cut_schedule = if mode == super::SolvePhaseMode::RootInit
                 && mip_policy.cuts.enabled.is_on()
                 && !cert_pol.require_certified_cuts
                 && mip_policy.cuts.root_rounds.get() > 0
                 && mip_policy.search.cut_loop.adaptive_root_pass_base.get() > 0
             {
                 root::RootCutSchedule::DeferToNextSlice
-            } else if mode == SolvePhaseMode::TreeQuantum {
+            } else if mode == super::SolvePhaseMode::TreeQuantum {
                 root::RootCutSchedule::RunInStage3Resumable
             } else {
                 root::RootCutSchedule::RunInStage3
@@ -307,7 +301,7 @@ pub(super) fn run_root_stage_or_resume(
                 },
             )?;
 
-            let outcome_env = RootOutcomeEnv {
+            let outcome_env = root_outcomes::RootOutcomeEnv {
                 #[cfg(feature = "vipr")]
                 prob,
                 active_level,
@@ -318,7 +312,7 @@ pub(super) fn run_root_stage_or_resume(
                 cert_pol,
                 cancel,
             };
-            let outcome_state = RootOutcomeState {
+            let outcome_state = root_outcomes::RootOutcomeState {
                 ctx_arc,
                 input,
                 fixings_table,
@@ -328,7 +322,7 @@ pub(super) fn run_root_stage_or_resume(
                 initial_incumbent,
                 prior_metrics,
             };
-            let outcome_acct = RootOutcomeAccounting {
+            let outcome_acct = root_outcomes::RootOutcomeAccounting {
                 global_clock,
                 global_metrics,
                 heur_scheduler,
@@ -339,12 +333,16 @@ pub(super) fn run_root_stage_or_resume(
             match root_out {
                 root::RootStageOutcome::Infeasible => {
                     return Ok(RootStageDispatch::Finished(Box::new(
-                        handle_root_infeasible(outcome_env, outcome_state, outcome_acct)?,
+                        root_outcomes::handle_root_infeasible(
+                            outcome_env,
+                            outcome_state,
+                            outcome_acct,
+                        )?,
                     )));
                 }
                 root::RootStageOutcome::Unbounded { ray, incumbent } => {
                     return Ok(RootStageDispatch::Finished(Box::new(
-                        handle_root_unbounded(
+                        root_outcomes::handle_root_unbounded(
                             outcome_env,
                             outcome_state,
                             outcome_acct,
@@ -358,15 +356,17 @@ pub(super) fn run_root_stage_or_resume(
                     dual_bound,
                     root_reduced_costs,
                 } => {
-                    return Ok(RootStageDispatch::Finished(Box::new(handle_root_optimal(
-                        outcome_env,
-                        outcome_state,
-                        outcome_acct,
-                        incumbent,
-                        dual_bound,
-                        root_reduced_costs,
-                        observer,
-                    )?)));
+                    return Ok(RootStageDispatch::Finished(Box::new(
+                        root_outcomes::handle_root_optimal(
+                            outcome_env,
+                            outcome_state,
+                            outcome_acct,
+                            incumbent,
+                            dual_bound,
+                            root_reduced_costs,
+                            observer,
+                        )?,
+                    )));
                 }
                 root::RootStageOutcome::Stopped {
                     reason,
@@ -376,25 +376,27 @@ pub(super) fn run_root_stage_or_resume(
                     suspended,
                     candidate_ray,
                 } => {
-                    return Ok(RootStageDispatch::Finished(Box::new(handle_root_stopped(
-                        outcome_env,
-                        outcome_state,
-                        outcome_acct,
-                        RootStoppedFields {
-                            reason,
-                            best_dual_bound,
-                            incumbent,
-                            root_reduced_costs,
-                            suspended,
-                            candidate_ray,
-                        },
-                        observer,
-                    )?)));
+                    return Ok(RootStageDispatch::Finished(Box::new(
+                        root_outcomes::handle_root_stopped(
+                            outcome_env,
+                            outcome_state,
+                            outcome_acct,
+                            root_outcomes::RootStoppedFields {
+                                reason,
+                                best_dual_bound,
+                                incumbent,
+                                root_reduced_costs,
+                                suspended,
+                                candidate_ray,
+                            },
+                            observer,
+                        )?,
+                    )));
                 }
                 root::RootStageOutcome::ReadyForTree(ready) => {
-                    if mode == SolvePhaseMode::RootInit {
+                    if mode == super::SolvePhaseMode::RootInit {
                         return Ok(RootStageDispatch::Finished(Box::new(
-                            handle_root_init_ready(
+                            root_outcomes::handle_root_init_ready(
                                 outcome_env,
                                 outcome_state,
                                 outcome_acct,

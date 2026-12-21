@@ -5,52 +5,45 @@ use milp_cuts::control as scheduler;
 use milp_model::kernel::{metrics, trail as kernel_trail};
 use milp_model::lp_bridge::{basis, session};
 
-use super::aging::{
-    deactivate_stale_cuts_and_age_pool, reapply_trail_fixings_to_lp, resync_ledger,
-    update_cut_slack_streaks,
-};
-use super::phase::RootCutSyncPhase;
-use super::prepare::StepFlow;
-use super::purge::{
-    PurgeResolveEnv, PurgeResolveResult, flush_clock_and_check, handle_cutoff_outcome,
-    handle_unsolved_outcome, polish_root_lp_dual_bound, resolve_after_purge, root_lp_request,
-};
-use super::{
-    BranchReadyState, CutLoopCtx, CutLoopMut, ResumableRootCutLoopState, RootCutLoopOutcome,
-};
+use super::aging;
+use super::phase;
+use super::prepare;
+use super::purge;
 use crate::branch::{eval, reduced_costs, trail};
 use crate::{self as search, node_tasks};
 
 pub(super) fn resolve_after_cuts_step(
-    lctx: &CutLoopCtx<'_>,
-    muts: &mut CutLoopMut<'_>,
-    state: &mut ResumableRootCutLoopState,
+    lctx: &super::CutLoopCtx<'_>,
+    muts: &mut super::CutLoopMut<'_>,
+    state: &mut super::ResumableRootCutLoopState,
     added_this_round: usize,
     nnz_this_round: usize,
     sep_work_spent: u64,
-) -> Result<StepFlow, search::SearchError> {
+) -> Result<prepare::StepFlow, search::SearchError> {
     let prob = &lctx.ctx.problems.problem;
     let active_level = lctx.ctx.objective.active_level;
 
     // Invalidate stale pre-cut primals before resolving so a quantum stop triggers a re-solve.
     state.last_primals = None;
-    if let clock::CheckOutcome::Stop(reason) = flush_clock_and_check(
+    if let clock::CheckOutcome::Stop(reason) = purge::flush_clock_and_check(
         muts.det_clock,
         muts.global_clock,
         lctx.mip_policy,
         lctx.cancel,
     ) {
         let best_dual_bound = state.root_node.bound.lower.clone();
-        return Ok(StepFlow::Return(RootCutLoopOutcome::Stopped {
-            reason,
-            best_dual_bound,
-            state: None,
-        }));
+        return Ok(prepare::StepFlow::Return(
+            super::RootCutLoopOutcome::Stopped {
+                reason,
+                best_dual_bound,
+                state: None,
+            },
+        ));
     }
     let t_lp = muts.det_clock.spent_sub_ticks();
     let rem_reopt =
         search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock).map(|r| r.max(1));
-    let lp_req = root_lp_request(lctx.mip_policy, prob.constraints().len(), rem_reopt);
+    let lp_req = purge::root_lp_request(lctx.mip_policy, prob.constraints().len(), rem_reopt);
     let lp_res = muts.lp.solve(lp_req, lctx.cancel_atomic, muts.det_clock)?;
     muts.delta.lp_solves = muts.delta.lp_solves.saturating_add(1);
     muts.delta.simplex_pivots = muts
@@ -61,7 +54,7 @@ pub(super) fn resolve_after_cuts_step(
     muts.delta
         .add_phase_sub_ticks(metrics::Phase::RootLp, lp_work);
     muts.delta.node_lp_sub_ticks = muts.delta.node_lp_sub_ticks.saturating_add(lp_work);
-    let post_lp_check = flush_clock_and_check(
+    let post_lp_check = purge::flush_clock_and_check(
         muts.det_clock,
         muts.global_clock,
         lctx.mip_policy,
@@ -69,23 +62,23 @@ pub(super) fn resolve_after_cuts_step(
     );
 
     match lp_res {
-        session::LpOutcome::Infeasible { verified: true, .. } => {
-            Ok(StepFlow::Return(RootCutLoopOutcome::Infeasible))
-        }
+        session::LpOutcome::Infeasible { verified: true, .. } => Ok(prepare::StepFlow::Return(
+            super::RootCutLoopOutcome::Infeasible,
+        )),
         session::LpOutcome::Infeasible {
             verified: false, ..
-        } => Ok(StepFlow::Break),
+        } => Ok(prepare::StepFlow::Break),
         session::LpOutcome::Cutoff { safe_bound } => {
-            if let Some(outcome) = handle_cutoff_outcome(
+            if let Some(outcome) = purge::handle_cutoff_outcome(
                 lctx.ctx,
                 &mut state.root_node,
                 lctx.initial_incumbent,
                 lctx.has_frac_lazy,
                 safe_bound,
             ) {
-                return Ok(StepFlow::Return(outcome));
+                return Ok(prepare::StepFlow::Return(outcome));
             }
-            Ok(StepFlow::Break)
+            Ok(prepare::StepFlow::Break)
         }
         session::LpOutcome::Optimal {
             objective_approx,
@@ -109,7 +102,7 @@ pub(super) fn resolve_after_cuts_step(
                     lctx.initial_incumbent.map(|i| &i.point.objective),
                     state.root_node.bound.lower.as_ref(),
                 ) {
-                    polish_root_lp_dual_bound(
+                    purge::polish_root_lp_dual_bound(
                         lctx.ctx,
                         lctx.mip_policy,
                         muts.lp,
@@ -128,20 +121,22 @@ pub(super) fn resolve_after_cuts_step(
                         .as_ref()
                         .is_some_and(|lb| *lb >= inc.point.objective)
                 {
-                    return Ok(StepFlow::Return(RootCutLoopOutcome::Optimal {
-                        incumbent: inc.clone(),
-                        dual_bound: state
-                            .root_node
-                            .bound
-                            .lower
-                            .clone()
-                            .unwrap_or_else(|| inc.point.objective.clone()),
-                        reduced_costs: muts
-                            .lp
-                            .take_reduced_costs()
-                            .or(state.best_reduced_costs.take())
-                            .map(Box::new),
-                    }));
+                    return Ok(prepare::StepFlow::Return(
+                        super::RootCutLoopOutcome::Optimal {
+                            incumbent: inc.clone(),
+                            dual_bound: state
+                                .root_node
+                                .bound
+                                .lower
+                                .clone()
+                                .unwrap_or_else(|| inc.point.objective.clone()),
+                            reduced_costs: muts
+                                .lp
+                                .take_reduced_costs()
+                                .or(state.best_reduced_costs.take())
+                                .map(Box::new),
+                        },
+                    ));
                 }
                 if let Some(rc) = muts.lp.take_reduced_costs() {
                     if lctx.mip_policy.cuts.root_fixing.is_on()
@@ -217,14 +212,16 @@ pub(super) fn resolve_after_cuts_step(
                                     Ok(kernel_trail::TightenOutcome::Unchanged) => {}
                                     Ok(kernel_trail::TightenOutcome::Conflict) | Err(_) => {
                                         state.best_reduced_costs = Some(rc);
-                                        return Ok(StepFlow::Return(RootCutLoopOutcome::Optimal {
-                                            dual_bound: inc.point.objective.clone(),
-                                            incumbent: inc.clone(),
-                                            reduced_costs: state
-                                                .best_reduced_costs
-                                                .take()
-                                                .map(Box::new),
-                                        }));
+                                        return Ok(prepare::StepFlow::Return(
+                                            super::RootCutLoopOutcome::Optimal {
+                                                dual_bound: inc.point.objective.clone(),
+                                                incumbent: inc.clone(),
+                                                reduced_costs: state
+                                                    .best_reduced_costs
+                                                    .take()
+                                                    .map(Box::new),
+                                            },
+                                        ));
                                     }
                                 }
                             }
@@ -238,7 +235,7 @@ pub(super) fn resolve_after_cuts_step(
                 }
             }
             state.last_primals = Some(primal.clone());
-            update_cut_slack_streaks(
+            aging::update_cut_slack_streaks(
                 muts.lp,
                 muts.cut_pool,
                 &primal,
@@ -326,35 +323,39 @@ pub(super) fn resolve_after_cuts_step(
                 ) {
                     if closure_proof == eval::LeafClosureProof::Proven {
                         let obj_rat = inc.point.objective.clone();
-                        return Ok(StepFlow::Return(RootCutLoopOutcome::Optimal {
-                            dual_bound: obj_rat,
-                            incumbent: inc,
-                            reduced_costs: state.best_reduced_costs.take().map(Box::new),
-                        }));
+                        return Ok(prepare::StepFlow::Return(
+                            super::RootCutLoopOutcome::Optimal {
+                                dual_bound: obj_rat,
+                                incumbent: inc,
+                                reduced_costs: state.best_reduced_costs.take().map(Box::new),
+                            },
+                        ));
                     }
-                    return Ok(StepFlow::Return(RootCutLoopOutcome::ReadyForBranch(
-                        Box::new(BranchReadyState {
-                            root_node: state.root_node.clone(),
-                            primals: state.last_primals.clone(),
-                            basis: Some(muts.lp.capture_basis(basis::CaptureWeights::from(
-                                lctx.mip_policy.search.lex_hold.carry_warm_basis,
-                            ))),
-                            reduced_costs: state.best_reduced_costs.take(),
-                            cuts_applied: state.counters.applied_refs_total,
-                            zero_root_flags_on_branch_entry: lctx
-                                .mip_policy
-                                .search
-                                .cut_loop
-                                .zero_root_flags_on_branch_entry
-                                .is_on(),
-                            discovered_incumbent: Some(inc),
-                        }),
-                    )));
+                    return Ok(prepare::StepFlow::Return(
+                        super::RootCutLoopOutcome::ReadyForBranch(Box::new(
+                            super::BranchReadyState {
+                                root_node: state.root_node.clone(),
+                                primals: state.last_primals.clone(),
+                                basis: Some(muts.lp.capture_basis(basis::CaptureWeights::from(
+                                    lctx.mip_policy.search.lex_hold.carry_warm_basis,
+                                ))),
+                                reduced_costs: state.best_reduced_costs.take(),
+                                cuts_applied: state.counters.applied_refs_total,
+                                zero_root_flags_on_branch_entry: lctx
+                                    .mip_policy
+                                    .search
+                                    .cut_loop
+                                    .zero_root_flags_on_branch_entry
+                                    .is_on(),
+                                discovered_incumbent: Some(inc),
+                            },
+                        )),
+                    ));
                 }
             }
 
             let total_lp_work = lp_work.saturating_add(state.sync_phase.pending_purge_lp_work());
-            state.sync_phase = RootCutSyncPhase::Steady;
+            state.sync_phase = phase::RootCutSyncPhase::Steady;
             let decision = state.controller.record_round_with_roi_work(
                 added_this_round,
                 nnz_this_round,
@@ -372,7 +373,7 @@ pub(super) fn resolve_after_cuts_step(
                     .defer_purge_to_next_round
                     .is_on()
                 {
-                    let (deactivated_in_lp, compacted) = deactivate_stale_cuts_and_age_pool(
+                    let (deactivated_in_lp, compacted) = aging::deactivate_stale_cuts_and_age_pool(
                         lctx.mip_policy,
                         muts.lp,
                         muts.cut_pool,
@@ -382,13 +383,18 @@ pub(super) fn resolve_after_cuts_step(
                         muts.det_clock,
                     )?;
                     if compacted {
-                        reapply_trail_fixings_to_lp(prob, muts.root_trail, muts.lp)?;
-                        resync_ledger(muts.lp, muts.cut_pool, &mut state.ledger, muts.det_clock);
+                        aging::reapply_trail_fixings_to_lp(prob, muts.root_trail, muts.lp)?;
+                        aging::resync_ledger(
+                            muts.lp,
+                            muts.cut_pool,
+                            &mut state.ledger,
+                            muts.det_clock,
+                        );
                     }
                     if deactivated_in_lp > 0 {
                         state.last_primals = None;
-                        match resolve_after_purge(
-                            PurgeResolveEnv {
+                        match purge::resolve_after_purge(
+                            purge::PurgeResolveEnv {
                                 ctx: lctx.ctx,
                                 mip_policy: lctx.mip_policy,
                                 initial_incumbent: lctx.initial_incumbent,
@@ -399,11 +405,11 @@ pub(super) fn resolve_after_cuts_step(
                             &mut state.root_node,
                             (muts.det_clock, muts.global_clock, muts.delta, lctx.cancel),
                         )? {
-                            PurgeResolveResult::StopOrClose(outcome) => {
-                                return Ok(StepFlow::Return(outcome));
+                            purge::PurgeResolveResult::StopOrClose(outcome) => {
+                                return Ok(prepare::StepFlow::Return(outcome));
                             }
-                            PurgeResolveResult::StopCutting => {}
-                            PurgeResolveResult::Resolved { primals, .. } => {
+                            purge::PurgeResolveResult::StopCutting => {}
+                            purge::PurgeResolveResult::Resolved { primals, .. } => {
                                 if primals.is_some() {
                                     state.last_primals = primals;
                                 }
@@ -411,17 +417,21 @@ pub(super) fn resolve_after_cuts_step(
                         }
                     }
                 }
-                return Ok(StepFlow::Break);
+                return Ok(prepare::StepFlow::Break);
             }
-            Ok(StepFlow::Continue)
+            Ok(prepare::StepFlow::Continue)
         }
         session::LpOutcome::Unsolved { cause, bound } => {
-            if let Some(outcome) =
-                handle_unsolved_outcome(lctx.ctx, &mut state.root_node, cause, bound, post_lp_check)
-            {
-                return Ok(StepFlow::Return(outcome));
+            if let Some(outcome) = purge::handle_unsolved_outcome(
+                lctx.ctx,
+                &mut state.root_node,
+                cause,
+                bound,
+                post_lp_check,
+            ) {
+                return Ok(prepare::StepFlow::Return(outcome));
             }
-            Ok(StepFlow::Break)
+            Ok(prepare::StepFlow::Break)
         }
     }
 }

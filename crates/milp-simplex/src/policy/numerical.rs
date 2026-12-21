@@ -2,8 +2,6 @@
 
 use std::num::NonZeroU32;
 
-use super::PIVOT_TOLERANCE;
-
 /// Routine basis refactorization schedule, cycle-guard window, and dense trailing-block gate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RefactorPolicy {
@@ -173,7 +171,7 @@ pub struct Pivoting {
 impl Default for Pivoting {
     fn default() -> Pivoting {
         Pivoting {
-            schedule: PIVOT_TOLERANCE,
+            schedule: super::PIVOT_TOLERANCE,
             growth: PIVOT_TOLERANCE_GROWTH,
             mismatch: Mismatch {
                 refactor: PIVOT_MISMATCH_REFACTOR,

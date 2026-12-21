@@ -8,13 +8,9 @@ use milp_heur as heur;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, direct, session, verify};
 
-use super::budgets::{is_better_incumbent, merge_best_bound, record_verified_incumbent};
-use super::heur_pass::{build_safe_reduced_cost_table, try_certify_unbounded_at_incumbent};
-use super::stage_par_root::Stage3Entry;
-use super::{
-    ResumableRootCutSession, RootCutSchedule, RootResumePoint, RootStageCtx, RootStageMut,
-    RootStageOutcome, SuspendedRootStage,
-};
+use super::budgets;
+use super::heur_pass;
+use super::stage_par_root;
 use crate::branch::store;
 use crate::{self as search, root_cuts};
 
@@ -43,13 +39,13 @@ pub(super) struct Stage4Entry {
 
 pub(super) enum CutsStageOutcome {
     ContinueToHeuristics(Box<Stage4Entry>),
-    EarlyReturn(Box<RootStageOutcome>),
+    EarlyReturn(Box<super::RootStageOutcome>),
 }
 
 pub(super) fn run_stage_cuts(
-    rctx: &RootStageCtx<'_>,
-    rmut: &mut RootStageMut<'_>,
-    entry: Stage3Entry,
+    rctx: &super::RootStageCtx<'_>,
+    rmut: &mut super::RootStageMut<'_>,
+    entry: stage_par_root::Stage3Entry,
     resumed_into_cuts: bool,
     resumed_cut_state: Option<Box<root_cuts::ResumableRootCutLoopState>>,
     node_allocator: &mut store::NodeAllocator,
@@ -60,7 +56,7 @@ pub(super) fn run_stage_cuts(
     let km = &ctx.problems.kernel_model;
     let active_level = ctx.objective.active_level;
 
-    let Stage3Entry {
+    let stage_par_root::Stage3Entry {
         before_lp_fixings,
         lowered,
         mut primary_lp,
@@ -83,8 +79,8 @@ pub(super) fn run_stage_cuts(
     } else {
         None
     };
-    let use_resumable_cuts =
-        resumed_into_cuts || rctx.schedule.cut_schedule == RootCutSchedule::RunInStage3Resumable;
+    let use_resumable_cuts = resumed_into_cuts
+        || rctx.schedule.cut_schedule == super::RootCutSchedule::RunInStage3Resumable;
     let epoch_root_lp = rctx
         .prior_root_lp_sub_ticks
         .saturating_add(rmut.global_metrics.phase_sub_ticks(metrics::Phase::RootLp));
@@ -126,7 +122,7 @@ pub(super) fn run_stage_cuts(
     let (final_root_node, final_primals, zero_root_flags) = match cuts_out {
         root_cuts::RootCutLoopOutcome::Infeasible => {
             return Ok(CutsStageOutcome::EarlyReturn(Box::new(
-                RootStageOutcome::Infeasible,
+                super::RootStageOutcome::Infeasible,
             )));
         }
         root_cuts::RootCutLoopOutcome::Optimal {
@@ -146,10 +142,10 @@ pub(super) fn run_stage_cuts(
                     cumulative_sub_ticks: rmut.global_clock.cumulative_sub_ticks(),
                 });
             return Ok(CutsStageOutcome::EarlyReturn(Box::new(
-                RootStageOutcome::Optimal {
+                super::RootStageOutcome::Optimal {
                     incumbent,
                     dual_bound,
-                    root_reduced_costs: build_safe_reduced_cost_table(
+                    root_reduced_costs: heur_pass::build_safe_reduced_cost_table(
                         ctx,
                         root_rc_raw.as_ref(),
                         rmut.fixings,
@@ -164,7 +160,7 @@ pub(super) fn run_stage_cuts(
             state: mut cut_state,
         } => {
             let mut suite_driver = suite_driver;
-            let merged_lb = merge_best_bound(root_lb, best_dual_bound);
+            let merged_lb = budgets::merge_best_bound(root_lb, best_dual_bound);
             if let Some(ref mut st) = cut_state {
                 st.root_node.bound.lower = merged_lb.clone();
             }
@@ -183,14 +179,14 @@ pub(super) fn run_stage_cuts(
             {
                 root_rc_raw = Some(rc);
             }
-            let rc_table = build_safe_reduced_cost_table(
+            let rc_table = heur_pass::build_safe_reduced_cost_table(
                 ctx,
                 root_rc_raw.as_ref(),
                 rmut.fixings,
                 &before_lp_fixings,
             );
-            let suspended = Some(Box::new(SuspendedRootStage {
-                point: RootResumePoint::RootCuts {
+            let suspended = Some(Box::new(super::SuspendedRootStage {
+                point: super::RootResumePoint::RootCuts {
                     before_lp_fixings,
                     lowered,
                     lp_primals: updated_primals,
@@ -199,7 +195,7 @@ pub(super) fn run_stage_cuts(
                     root_lb: merged_lb.clone(),
                     root_rc_raw,
                     root_heur_spent,
-                    cut_session: Some(Box::new(ResumableRootCutSession {
+                    cut_session: Some(Box::new(super::ResumableRootCutSession {
                         primary_lp,
                         root_trail,
                         cut_loop_state: cut_state,
@@ -210,7 +206,7 @@ pub(super) fn run_stage_cuts(
                 candidate_ray: rmut.candidate_ray.clone(),
             }));
             return Ok(CutsStageOutcome::EarlyReturn(Box::new(
-                RootStageOutcome::Stopped {
+                super::RootStageOutcome::Stopped {
                     reason,
                     best_dual_bound: merged_lb,
                     incumbent: rmut.best_incumbent.clone(),
@@ -222,8 +218,8 @@ pub(super) fn run_stage_cuts(
         }
         root_cuts::RootCutLoopOutcome::ReadyForBranch(branch_ready) => {
             if let Some(inc) = branch_ready.discovered_incumbent {
-                record_verified_incumbent(rmut.verified_incumbents, inc.clone());
-                if is_better_incumbent(ctx, &inc, rmut.best_incumbent.as_ref()) {
+                budgets::record_verified_incumbent(rmut.verified_incumbents, inc.clone());
+                if budgets::is_better_incumbent(ctx, &inc, rmut.best_incumbent.as_ref()) {
                     rmut.observer
                         .on_event(&search::SearchEvent::IncumbentAccepted {
                             level: active_level,
@@ -235,7 +231,7 @@ pub(super) fn run_stage_cuts(
                 }
                 if let Some(ref inc_fin) = *rmut.best_incumbent
                     && let Some(ref ray) = *rmut.candidate_ray
-                    && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                    && let Some(orig_ray) = heur_pass::try_certify_unbounded_at_incumbent(
                         ctx,
                         active_level,
                         Some(ray),
@@ -246,7 +242,7 @@ pub(super) fn run_stage_cuts(
                     )
                 {
                     return Ok(CutsStageOutcome::EarlyReturn(Box::new(
-                        RootStageOutcome::Unbounded {
+                        super::RootStageOutcome::Unbounded {
                             ray: Some(orig_ray),
                             incumbent: Some(inc_fin.clone()),
                         },

@@ -13,10 +13,6 @@
 mod state;
 mod update;
 
-use self::state::{
-    CrossoverState, DevexEligibility, IntervalStats, RecallCheck, WeightBuffers, WeightReset,
-    WeightStats,
-};
 use crate::basis;
 use crate::crossover;
 use crate::index::{self, Key as _};
@@ -73,9 +69,9 @@ pub(crate) enum StepBoundary {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EdgeWeights {
     mode: policy::PrimalPricing,
-    ctrl: CrossoverState,
-    norms: WeightBuffers,
-    stats: WeightStats,
+    ctrl: state::CrossoverState,
+    norms: state::WeightBuffers,
+    stats: state::WeightStats,
 }
 
 impl EdgeWeights {
@@ -104,14 +100,14 @@ impl EdgeWeights {
 
         EdgeWeights {
             mode,
-            ctrl: CrossoverState::new(EdgeWeights::CROSSOVER_SPEC, initial),
-            norms: WeightBuffers {
+            ctrl: state::CrossoverState::new(EdgeWeights::CROSSOVER_SPEC, initial),
+            norms: state::WeightBuffers {
                 weights,
                 ref_set,
-                pending_reset: WeightReset::Clean,
+                pending_reset: state::WeightReset::Clean,
                 scratch_v: Vec::new(),
             },
-            stats: WeightStats::default(),
+            stats: state::WeightStats::default(),
         }
     }
 
@@ -128,8 +124,8 @@ impl EdgeWeights {
             policy::PrimalPricing::SteepestEdge => PricingArm::SteepestEdge,
             policy::PrimalPricing::Devex => PricingArm::Devex,
             policy::PrimalPricing::Auto => match self.ctrl.devex_eligibility {
-                DevexEligibility::Barred => PricingArm::SteepestEdge,
-                DevexEligibility::Allowed => self.ctrl.crossover.active(),
+                state::DevexEligibility::Barred => PricingArm::SteepestEdge,
+                state::DevexEligibility::Allowed => self.ctrl.crossover.active(),
             },
         }
     }
@@ -146,11 +142,11 @@ impl EdgeWeights {
     }
 
     pub(crate) fn mark_weights_for_reset(&mut self) {
-        self.norms.pending_reset = WeightReset::Pending;
+        self.norms.pending_reset = state::WeightReset::Pending;
     }
 
     pub(crate) fn has_pending_reset(&self) -> bool {
-        self.norms.pending_reset == WeightReset::Pending
+        self.norms.pending_reset == state::WeightReset::Pending
     }
 
     pub(crate) fn take_work_ops(&mut self) -> (u64, u64) {
@@ -220,7 +216,7 @@ impl EdgeWeights {
         let structurals = structurals_u32 as usize;
         if *next_idx == 0 {
             self.grow(vars);
-            self.norms.pending_reset = WeightReset::Clean;
+            self.norms.pending_reset = state::WeightReset::Clean;
             if self.arm() == PricingArm::Devex {
                 self.norms.ref_set.clear();
             }
@@ -310,8 +306,8 @@ impl EdgeWeights {
         let update_before = self.stats.update_ops;
         let mut step_scans = 0_u64;
 
-        if self.norms.pending_reset == WeightReset::Pending {
-            self.norms.pending_reset = WeightReset::Clean;
+        if self.norms.pending_reset == state::WeightReset::Pending {
+            self.norms.pending_reset = state::WeightReset::Clean;
             match arm {
                 PricingArm::SteepestEdge => {
                     step_scans =
@@ -377,10 +373,10 @@ impl EdgeWeights {
         }
         let is_refactored = boundary == StepBoundary::Refactored;
         if self.mode != policy::PrimalPricing::Auto
-            || self.ctrl.devex_eligibility == DevexEligibility::Barred
+            || self.ctrl.devex_eligibility == state::DevexEligibility::Barred
         {
             if is_refactored {
-                self.ctrl.interval = IntervalStats::default();
+                self.ctrl.interval = state::IntervalStats::default();
             }
             return Ok(0);
         }
@@ -416,12 +412,12 @@ impl EdgeWeights {
             self.ctrl
                 .pse_baseline
                 .record(interval.work, interval.non_degenerate, interval.pivots);
-            if self.ctrl.recall_check == RecallCheck::AwaitingSteepestProof {
-                self.ctrl.recall_check = RecallCheck::Idle;
+            if self.ctrl.recall_check == state::RecallCheck::AwaitingSteepestProof {
+                self.ctrl.recall_check = state::RecallCheck::Idle;
                 if interval.non_degenerate > 0 && !tau_heavy {
                     self.ctrl.stall_recalls = self.ctrl.stall_recalls.saturating_add(1);
                     if u32::from(self.ctrl.stall_recalls) >= DEVEX_DEGRADE_LIMIT {
-                        self.ctrl.devex_eligibility = DevexEligibility::Barred;
+                        self.ctrl.devex_eligibility = state::DevexEligibility::Barred;
                         self.ctrl.crossover.reseed(PricingArm::SteepestEdge);
                         self.ctrl.tau_heavy_streak = 0;
                         return Ok(0);
@@ -484,7 +480,7 @@ impl EdgeWeights {
             {
                 self.ctrl.devex_stall_streak = 0;
                 self.ctrl.devex_degrade_streak = 0;
-                self.ctrl.recall_check = RecallCheck::AwaitingSteepestProof;
+                self.ctrl.recall_check = state::RecallCheck::AwaitingSteepestProof;
                 self.ctrl
                     .crossover
                     .recall_with_backoff(PricingArm::SteepestEdge);
@@ -668,7 +664,7 @@ mod tests {
         let mut ew = weights::EdgeWeights::new(vars, policy::PrimalPricing::Auto);
         assert_eq!(ew.arm(), weights::PricingArm::SteepestEdge);
 
-        let heavy = weights::IntervalStats {
+        let heavy = super::state::IntervalStats {
             pivots: 64,
             non_degenerate: 32,
             work: 1_000_000,
@@ -692,11 +688,11 @@ mod tests {
         }
         assert_eq!(ew.arm(), weights::PricingArm::Devex);
 
-        ew.ctrl.interval = weights::IntervalStats {
+        ew.ctrl.interval = super::state::IntervalStats {
             pivots: 64,
             non_degenerate: 32,
             work: 10_000,
-            ..weights::IntervalStats::default()
+            ..super::state::IntervalStats::default()
         };
         ew.observe_crossover_step(
             &scaling,
@@ -708,11 +704,11 @@ mod tests {
         assert_eq!(ew.arm(), weights::PricingArm::Devex);
 
         for _ in 0..weights::DEVEX_STALL_LIMIT {
-            ew.ctrl.interval = weights::IntervalStats {
+            ew.ctrl.interval = super::state::IntervalStats {
                 pivots: 64,
                 non_degenerate: 0,
                 work: 10_000,
-                ..weights::IntervalStats::default()
+                ..super::state::IntervalStats::default()
             };
             ew.observe_crossover_step(
                 &scaling,
@@ -725,10 +721,10 @@ mod tests {
         assert_eq!(ew.arm(), weights::PricingArm::SteepestEdge);
         assert_eq!(
             ew.ctrl.recall_check,
-            weights::RecallCheck::AwaitingSteepestProof
+            super::state::RecallCheck::AwaitingSteepestProof
         );
 
-        ew.ctrl.interval = weights::IntervalStats {
+        ew.ctrl.interval = super::state::IntervalStats {
             pivots: 64,
             non_degenerate: 0,
             work: 500_000,
@@ -747,7 +743,7 @@ mod tests {
         assert_eq!(ew.arm(), weights::PricingArm::Devex);
         assert_eq!(
             ew.ctrl.devex_eligibility,
-            weights::DevexEligibility::Allowed
+            super::state::DevexEligibility::Allowed
         );
         assert_eq!(ew.ctrl.recall_backoff, 1);
     }

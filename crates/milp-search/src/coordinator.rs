@@ -26,17 +26,6 @@ mod tree_loop;
 mod tests;
 
 pub(crate) use self::metrics_merge::merge_into_metrics;
-use self::root_helpers::{emit_static_lex_cuts_into_coord, run_root_restart};
-use self::root_stage::{
-    ReadyForTreeData, RootStageAccounting, RootStageDispatch, RootStageExecEnv, RootStageInputs,
-    run_root_stage_or_resume,
-};
-use self::setup::{
-    LevelSetupAccounting, LevelSetupEnv, SetupOutcome, build_or_reuse_level_ctx,
-    run_pure_lp_fast_path,
-};
-use self::slice_policy::RestartStep;
-use self::tree_loop::{TreeResumeEnv, resume_tree_search, run_tree_search_loop};
 use crate::{self as search, barrier, commit, holds, pure_lp, restart, root};
 
 /// Execution phase mode for a single-level solve invocation.
@@ -261,9 +250,9 @@ pub(crate) fn solve_single_level_with_control(
     if matches!(control.resumable, Some(ResumableBlockState::TreeSearch(_)))
         && let Some(ResumableBlockState::TreeSearch(tree)) = control.resumable.take()
     {
-        return resume_tree_search(
+        return tree_loop::resume_tree_search(
             *tree,
-            TreeResumeEnv {
+            tree_loop::TreeResumeEnv {
                 #[cfg(feature = "vipr")]
                 prob: &prob,
                 active_level,
@@ -289,9 +278,9 @@ pub(crate) fn solve_single_level_with_control(
     if control.resumable.is_none()
         && pure_lp::is_pure_lp_eligible(&prob, mip_policy, &input.held_limits)
     {
-        return run_pure_lp_fast_path(
+        return setup::run_pure_lp_fast_path(
             input,
-            LevelSetupEnv {
+            setup::LevelSetupEnv {
                 prob: &prob,
                 active_level,
                 mip_policy,
@@ -308,9 +297,9 @@ pub(crate) fn solve_single_level_with_control(
 
     let mut pre_clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-    let prepared = match build_or_reuse_level_ctx(
+    let prepared = match setup::build_or_reuse_level_ctx(
         input,
-        LevelSetupEnv {
+        setup::LevelSetupEnv {
             prob: &prob,
             active_level,
             mip_policy,
@@ -318,7 +307,7 @@ pub(crate) fn solve_single_level_with_control(
             cancel,
             cached_reduced: control.cached_reduced,
         },
-        LevelSetupAccounting {
+        setup::LevelSetupAccounting {
             global_clock: &mut global_clock,
             global_metrics: &mut global_metrics,
             heur_scheduler: &heur_scheduler,
@@ -329,12 +318,12 @@ pub(crate) fn solve_single_level_with_control(
             observer,
         },
     )? {
-        SetupOutcome::Finished(done) => return Ok(*done),
-        SetupOutcome::Ready(ready) => *ready,
+        setup::SetupOutcome::Finished(done) => return Ok(*done),
+        setup::SetupOutcome::Ready(ready) => *ready,
     };
 
     let initial_postsolve = Arc::clone(&prepared.ctx_arc.problems.postsolve);
-    let ReadyForTreeData {
+    let root_stage::ReadyForTreeData {
         ready,
         context:
             self::root_stage::ReadyContext {
@@ -356,8 +345,8 @@ pub(crate) fn solve_single_level_with_control(
                 #[cfg(feature = "vipr")]
                 vipr_recorder,
             },
-    } = match run_root_stage_or_resume(
-        RootStageExecEnv {
+    } = match root_stage::run_root_stage_or_resume(
+        root_stage::RootStageExecEnv {
             #[cfg(feature = "vipr")]
             prob: &prob,
             active_level,
@@ -368,7 +357,7 @@ pub(crate) fn solve_single_level_with_control(
             execution,
             cancel,
         },
-        RootStageInputs {
+        root_stage::RootStageInputs {
             ctx_arc: prepared.ctx_arc,
             input: prepared.input,
             fixings_table: prepared.fixings_table,
@@ -377,7 +366,7 @@ pub(crate) fn solve_single_level_with_control(
             carried_orig_fixings: prepared.carried_orig_fixings,
             resumable: control.resumable.take(),
         },
-        RootStageAccounting {
+        root_stage::RootStageAccounting {
             global_clock,
             global_metrics,
             heur_scheduler,
@@ -388,8 +377,8 @@ pub(crate) fn solve_single_level_with_control(
         },
         observer,
     )? {
-        RootStageDispatch::Finished(done) => return Ok(*done),
-        RootStageDispatch::Ready(data) => *data,
+        root_stage::RootStageDispatch::Finished(done) => return Ok(*done),
+        root_stage::RootStageDispatch::Ready(data) => *data,
     };
 
     let lowered = ready.model.lowered;
@@ -545,7 +534,7 @@ pub(crate) fn solve_single_level_with_control(
     if tree_state.ctx_arc.symmetry.is_some() {
         let mut root_sym_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        emit_static_lex_cuts_into_coord(
+        root_helpers::emit_static_lex_cuts_into_coord(
             &mut tree_state.coord,
             &tree_state.ctx_arc,
             mip_policy,
@@ -556,7 +545,7 @@ pub(crate) fn solve_single_level_with_control(
         global_clock.merge_deltas([sd]);
         tree_state.symmetry.lex_cuts = StaticLexEmission::Emitted;
     }
-    let env = TreeResumeEnv {
+    let env = tree_loop::TreeResumeEnv {
         #[cfg(feature = "vipr")]
         prob: &prob,
         active_level,
@@ -574,7 +563,7 @@ pub(crate) fn solve_single_level_with_control(
         mip_policy,
         tree_state.restart.restarts_done,
     ) {
-        run_root_restart(
+        root_helpers::run_root_restart(
             &mut tree_state,
             None,
             &env,
@@ -587,10 +576,10 @@ pub(crate) fn solve_single_level_with_control(
             observer,
         )?
     } else {
-        RestartStep::Continue
+        slice_policy::RestartStep::Continue
     };
 
-    run_tree_search_loop(
+    tree_loop::run_tree_search_loop(
         tree_state,
         initial_restart,
         env,

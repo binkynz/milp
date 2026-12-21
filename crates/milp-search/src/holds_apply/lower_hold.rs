@@ -1,13 +1,11 @@
 //! Single-level exact hold lowering, attached-row elision, and GCD coefficient scaling.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::{domain, problem};
 use milp_exact::{integer, number};
 
-use super::face_fixings::{fixed_col_value, tighten_column_side};
+use super::face_fixings;
 use crate as search;
 
 pub(super) fn lower_single_hold(
@@ -24,16 +22,16 @@ pub(super) fn lower_single_hold(
         return Ok(true);
     };
 
-    let mut rhs_rat =
-        limit.to_big_rational() - BigRational::from_integer(BigInt::from(listed.offset()));
+    let mut rhs_rat = limit.to_big_rational()
+        - num_rational::BigRational::from_integer(num_bigint::BigInt::from(listed.offset()));
     let mut unfixed_terms = Vec::with_capacity(obj.terms().len());
     for &(col_id, coeff) in obj.terms() {
         if coeff == 0 {
             continue;
         }
-        if let Some(fixed_val) = fixed_col_value(cols, col_id) {
-            let delta = BigInt::from(coeff) * BigInt::from(fixed_val);
-            rhs_rat -= BigRational::from_integer(delta);
+        if let Some(fixed_val) = face_fixings::fixed_col_value(cols, col_id) {
+            let delta = num_bigint::BigInt::from(coeff) * num_bigint::BigInt::from(fixed_val);
+            rhs_rat -= num_rational::BigRational::from_integer(delta);
         } else {
             unfixed_terms.push((col_id, coeff));
         }
@@ -88,7 +86,7 @@ pub(super) fn lower_single_hold(
             && let Some(col_mut) = cols.get_mut(col_id.slot())
         {
             clear_level_rows(constraints, lvl_id);
-            return tighten_column_side(col_mut, side, bound_i64);
+            return face_fixings::tighten_column_side(col_mut, side, bound_i64);
         }
     }
 
@@ -187,7 +185,7 @@ fn try_elide_attached_row(
         if coeff == 0 {
             continue;
         }
-        if let Some(fixed_val) = fixed_col_value(cols, col_id) {
+        if let Some(fixed_val) = face_fixings::fixed_col_value(cols, col_id) {
             let Some(prod) = i128::from(coeff).checked_mul(i128::from(fixed_val)) else {
                 return false;
             };
@@ -204,7 +202,7 @@ fn try_elide_attached_row(
         return false;
     };
     let (rhs_num, rhs_den) = (
-        scale_rat.numer() * BigInt::from(held_rhs),
+        scale_rat.numer() * num_bigint::BigInt::from(held_rhs),
         scale_rat.denom().clone(),
     );
     let (lo, hi) = lin.range().bounds();
@@ -221,7 +219,7 @@ fn try_elide_attached_row(
         return false;
     };
 
-    let Some(adj_ub) = BigInt::to_i128(&adj_ub_big) else {
+    let Some(adj_ub) = num_bigint::BigInt::to_i128(&adj_ub_big) else {
         return false;
     };
     let Some(full_ub) = adj_ub.checked_add(fixed_shift) else {
@@ -256,16 +254,19 @@ fn try_elide_attached_row(
 fn proportional_positive_ratio(
     att_terms: &[(problem::column::Id, i64)],
     held_terms: &[(problem::column::Id, i64)],
-) -> Option<BigRational> {
+) -> Option<num_rational::BigRational> {
     if att_terms.len() != held_terms.len() || att_terms.is_empty() {
         return None;
     }
-    let mut ratio: Option<BigRational> = None;
+    let mut ratio: Option<num_rational::BigRational> = None;
     for (&(c_a, v_a), &(c_h, v_h)) in att_terms.iter().zip(held_terms.iter()) {
         if c_a != c_h || v_h == 0 || v_a == 0 {
             return None;
         }
-        let r = BigRational::new(BigInt::from(v_a), BigInt::from(v_h));
+        let r = num_rational::BigRational::new(
+            num_bigint::BigInt::from(v_a),
+            num_bigint::BigInt::from(v_h),
+        );
         if !r.is_positive() {
             return None;
         }
@@ -281,11 +282,11 @@ fn proportional_positive_ratio(
 
 fn simplify_integer_hold_row(
     terms: &[(problem::column::Id, i64)],
-    rhs_rat: &BigRational,
+    rhs_rat: &num_rational::BigRational,
 ) -> Result<(Vec<(problem::column::Id, i64)>, i64), search::SearchError> {
     let rhs_floor = floor_big_rational(rhs_rat);
     let g = gcd_coeffs_bigint(terms);
-    let div_rhs = if g > BigInt::from(1_i64) {
+    let div_rhs = if g > num_bigint::BigInt::from(1_i64) {
         floor_div_bigint(&rhs_floor, &g)
     } else {
         rhs_floor
@@ -293,7 +294,7 @@ fn simplify_integer_hold_row(
     let div_terms: Option<Vec<(problem::column::Id, i64)>> = terms
         .iter()
         .map(|&(c, a)| {
-            let scaled = BigInt::from(a) / &g;
+            let scaled = num_bigint::BigInt::from(a) / &g;
             i64::try_from(&scaled)
                 .ok()
                 .filter(|&v| domain::Coefficient::admits(i128::from(v)))
@@ -313,14 +314,14 @@ fn simplify_integer_hold_row(
 
 fn scale_fractional_hold_row(
     terms: &[(problem::column::Id, i64)],
-    rhs_rat: &BigRational,
+    rhs_rat: &num_rational::BigRational,
 ) -> Result<(Vec<(problem::column::Id, i64)>, i64), search::SearchError> {
     let n = rhs_rat.numer().clone();
     let d = rhs_rat.denom().clone();
     let row_gcd = gcd_coeffs_bigint(terms);
     let g_all = integer::gcd_bigint(&row_gcd, &n);
     let g_all = if g_all.is_zero() {
-        BigInt::from(1_i64)
+        num_bigint::BigInt::from(1_i64)
     } else {
         g_all
     };
@@ -337,7 +338,7 @@ fn scale_fractional_hold_row(
 
     let mut out_terms = Vec::with_capacity(terms.len());
     for &(col, a) in terms {
-        let num = BigInt::from(a) * &d;
+        let num = num_bigint::BigInt::from(a) * &d;
         let coeff_big = num / &g_all;
         let Ok(coeff_i64) = i64::try_from(&coeff_big) else {
             return Err(search::SearchError::Model {
@@ -356,30 +357,34 @@ fn scale_fractional_hold_row(
     Ok((out_terms, rhs_i64))
 }
 
-fn gcd_coeffs_bigint(terms: &[(problem::column::Id, i64)]) -> BigInt {
-    let mut g = BigInt::zero();
+fn gcd_coeffs_bigint(terms: &[(problem::column::Id, i64)]) -> num_bigint::BigInt {
+    let mut g = num_bigint::BigInt::zero();
     for &(_, coeff) in terms {
         if coeff == 0 {
             continue;
         }
         g = if g.is_zero() {
-            BigInt::from(coeff).abs()
+            num_bigint::BigInt::from(coeff).abs()
         } else {
-            integer::gcd_bigint(&g, &BigInt::from(coeff))
+            integer::gcd_bigint(&g, &num_bigint::BigInt::from(coeff))
         };
-        if g == BigInt::from(1_i64) {
+        if g == num_bigint::BigInt::from(1_i64) {
             return g;
         }
     }
 
-    if g.is_zero() { BigInt::from(1_i64) } else { g }
+    if g.is_zero() {
+        num_bigint::BigInt::from(1_i64)
+    } else {
+        g
+    }
 }
 
-fn floor_big_rational(r: &BigRational) -> BigInt {
+fn floor_big_rational(r: &num_rational::BigRational) -> num_bigint::BigInt {
     floor_div_bigint(r.numer(), r.denom())
 }
 
-fn floor_div_bigint(num: &BigInt, den: &BigInt) -> BigInt {
+fn floor_div_bigint(num: &num_bigint::BigInt, den: &num_bigint::BigInt) -> num_bigint::BigInt {
     let (q, rem) = (num / den, num % den);
     if !rem.is_zero() && (num.is_negative() != den.is_negative()) {
         q - 1_i64

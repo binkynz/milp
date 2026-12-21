@@ -1,6 +1,5 @@
 //! Candidate scoring, contiguous chunked scan, and bounded shortlist ranking for pricing.
 
-use super::{Entering, SHORTLIST_CAP};
 use crate::basis::{price, unscaled};
 use crate::index::Key as _;
 use crate::primal::{ratio, weights};
@@ -23,7 +22,7 @@ pub(super) fn score_candidate(
     var: slot::Var,
     table: &ScoreTable<'_>,
     dual_tol: f64,
-) -> Result<Option<(Entering, f64)>, session::InvariantError> {
+) -> Result<Option<(super::Entering, f64)>, session::InvariantError> {
     let missing = session::InvariantError {
         at: "primal_pricing::score_candidate",
     };
@@ -74,7 +73,7 @@ pub(super) fn score_candidate(
         .max(weights::WEIGHT_FLOOR);
     let score = (viol * viol) / weight;
     Ok(Some((
-        Entering {
+        super::Entering {
             var,
             side: status,
             sign,
@@ -84,7 +83,11 @@ pub(super) fn score_candidate(
     )))
 }
 
-pub(super) fn update_best(best: &mut Option<(Entering, f64)>, cand: Entering, score: f64) {
+pub(super) fn update_best(
+    best: &mut Option<(super::Entering, f64)>,
+    cand: super::Entering,
+    score: f64,
+) {
     let replace = match best {
         None => true,
         Some((prev, prev_score)) => score
@@ -101,10 +104,10 @@ pub(super) fn scan_contiguous_chunk8(
     start: usize,
     (sides, reduced, weights): (&[i8], &[f64], &[f64]),
     dual_tol: f64,
-    best: &mut Option<(Entering, f64)>,
+    best: &mut Option<(super::Entering, f64)>,
     (refreshed, refreshed_scores, refreshed_len): (
-        &mut [slot::Var; SHORTLIST_CAP],
-        &mut [f64; SHORTLIST_CAP],
+        &mut [slot::Var; super::SHORTLIST_CAP],
+        &mut [f64; super::SHORTLIST_CAP],
         &mut usize,
     ),
 ) -> Result<(), session::InvariantError> {
@@ -123,7 +126,7 @@ pub(super) fn scan_contiguous_chunk8(
         } else {
             (partition::Status::Upper, ratio::MovementSign::Decrease)
         };
-        Entering {
+        super::Entering {
             var,
             side: status,
             sign,
@@ -211,8 +214,8 @@ pub(super) fn scan_contiguous_chunk8(
 }
 
 pub(super) fn insert_ranked(
-    items: &mut [slot::Var; SHORTLIST_CAP],
-    scores: &mut [f64; SHORTLIST_CAP],
+    items: &mut [slot::Var; super::SHORTLIST_CAP],
+    scores: &mut [f64; super::SHORTLIST_CAP],
     len: &mut usize,
     var: slot::Var,
     score: f64,
@@ -220,7 +223,7 @@ pub(super) fn insert_ranked(
     if items.iter().take(*len).any(|&v| v == var) {
         return;
     }
-    if *len < SHORTLIST_CAP {
+    if *len < super::SHORTLIST_CAP {
         if let (Some(dst_v), Some(dst_s)) = (items.get_mut(*len), scores.get_mut(*len)) {
             *dst_v = var;
             *dst_s = score;

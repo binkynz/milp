@@ -4,58 +4,56 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use milp_exact::number;
 
-use super::{
-    Derivation, ProofClaim, ProofConstraint, ProofSense, ProofStep, ProofStepId, ProofStepKind,
-    UnsplitRule, ViprError,
-};
 use crate::problem::{self, column, objective};
 
 pub(super) fn verify_derivation(
     problem: &problem::Problem,
-    steps: &[ProofStep],
-    open_assumptions: &[BTreeSet<ProofStepId>],
-    step: &ProofStep,
-    deriv: &Derivation,
-) -> Result<BTreeSet<ProofStepId>, ViprError> {
+    steps: &[super::ProofStep],
+    open_assumptions: &[BTreeSet<super::ProofStepId>],
+    step: &super::ProofStep,
+    deriv: &super::Derivation,
+) -> Result<BTreeSet<super::ProofStepId>, super::ViprError> {
     if deriv.multipliers().is_empty() {
-        return Err(ViprError::DerivationMismatch { step: step.id() });
+        return Err(super::ViprError::DerivationMismatch { step: step.id() });
     }
 
     let mut combined_terms: BTreeMap<column::Id, number::Rational> = BTreeMap::new();
     let mut combined_rhs = number::Rational::zero();
-    let mut active_sense: Option<ProofSense> = None;
+    let mut active_sense: Option<super::ProofSense> = None;
     let mut assumptions = BTreeSet::new();
 
     for (parent_id, mult) in deriv.multipliers() {
         if *parent_id >= step.id() {
-            return Err(ViprError::UnknownStep(*parent_id));
+            return Err(super::ViprError::UnknownStep(*parent_id));
         }
         let Some(parent) = steps.get(parent_id.slot()) else {
-            return Err(ViprError::UnknownStep(*parent_id));
+            return Err(super::ViprError::UnknownStep(*parent_id));
         };
         let Some(parent_open) = open_assumptions.get(parent_id.slot()) else {
-            return Err(ViprError::UnknownStep(*parent_id));
+            return Err(super::ViprError::UnknownStep(*parent_id));
         };
         if mult.is_zero() {
-            return Err(ViprError::InvalidMultiplierSign {
+            return Err(super::ViprError::InvalidMultiplierSign {
                 step: step.id(),
                 parent: *parent_id,
             });
         }
 
         let effective_sense = match parent.constraint().sense() {
-            ProofSense::Equal => ProofSense::Equal,
-            ProofSense::GreaterEqual if mult.is_positive() => ProofSense::GreaterEqual,
-            ProofSense::GreaterEqual => ProofSense::LessEqual,
-            ProofSense::LessEqual if mult.is_positive() => ProofSense::LessEqual,
-            ProofSense::LessEqual => ProofSense::GreaterEqual,
+            super::ProofSense::Equal => super::ProofSense::Equal,
+            super::ProofSense::GreaterEqual if mult.is_positive() => {
+                super::ProofSense::GreaterEqual
+            }
+            super::ProofSense::GreaterEqual => super::ProofSense::LessEqual,
+            super::ProofSense::LessEqual if mult.is_positive() => super::ProofSense::LessEqual,
+            super::ProofSense::LessEqual => super::ProofSense::GreaterEqual,
         };
         active_sense = Some(match (active_sense, effective_sense) {
             (None, s) => s,
-            (Some(ProofSense::Equal), s) | (Some(s), ProofSense::Equal) => s,
+            (Some(super::ProofSense::Equal), s) | (Some(s), super::ProofSense::Equal) => s,
             (Some(a), b) if a == b => a,
             (Some(_), _) => {
-                return Err(ViprError::InvalidMultiplierSign {
+                return Err(super::ViprError::InvalidMultiplierSign {
                     step: step.id(),
                     parent: *parent_id,
                 });
@@ -73,27 +71,27 @@ pub(super) fn verify_derivation(
     }
 
     combined_terms.retain(|_, coeff| !coeff.is_zero());
-    let final_sense = active_sense.unwrap_or(ProofSense::Equal);
+    let final_sense = active_sense.unwrap_or(super::ProofSense::Equal);
 
     if deriv.round() {
         for (&col_id, coeff) in &combined_terms {
             let Some(col) = problem.columns().get(col_id) else {
-                return Err(ViprError::NonIntegralRounding { step: step.id() });
+                return Err(super::ViprError::NonIntegralRounding { step: step.id() });
             };
             if col.integrality() != column::Integrality::Integer || !coeff.is_integer() {
-                return Err(ViprError::NonIntegralRounding { step: step.id() });
+                return Err(super::ViprError::NonIntegralRounding { step: step.id() });
             }
         }
         combined_rhs = match final_sense {
-            ProofSense::GreaterEqual => number::Rational::from_big(
+            super::ProofSense::GreaterEqual => number::Rational::from_big(
                 num_rational::BigRational::from_integer(combined_rhs.ceil_bigint()),
             ),
-            ProofSense::LessEqual => number::Rational::from_big(
+            super::ProofSense::LessEqual => number::Rational::from_big(
                 num_rational::BigRational::from_integer(combined_rhs.floor_bigint()),
             ),
-            ProofSense::Equal => {
+            super::ProofSense::Equal => {
                 if !combined_rhs.is_integer() {
-                    return Err(ViprError::NonIntegralRounding { step: step.id() });
+                    return Err(super::ViprError::NonIntegralRounding { step: step.id() });
                 }
                 combined_rhs
             }
@@ -111,7 +109,7 @@ pub(super) fn verify_derivation(
         || *step_constraint.rhs() != combined_rhs
         || !terms_match
     {
-        return Err(ViprError::DerivationMismatch { step: step.id() });
+        return Err(super::ViprError::DerivationMismatch { step: step.id() });
     }
 
     Ok(assumptions)
@@ -119,11 +117,11 @@ pub(super) fn verify_derivation(
 
 pub(super) fn verify_unsplit(
     problem: &problem::Problem,
-    steps: &[ProofStep],
-    open_assumptions: &[BTreeSet<ProofStepId>],
-    step: &ProofStep,
-    unsplit: &UnsplitRule,
-) -> Result<BTreeSet<ProofStepId>, ViprError> {
+    steps: &[super::ProofStep],
+    open_assumptions: &[BTreeSet<super::ProofStepId>],
+    step: &super::ProofStep,
+    unsplit: &super::UnsplitRule,
+) -> Result<BTreeSet<super::ProofStepId>, super::ViprError> {
     for dep in [
         unsplit.left,
         unsplit.left_assumption,
@@ -131,27 +129,27 @@ pub(super) fn verify_unsplit(
         unsplit.right_assumption,
     ] {
         if dep >= step.id() || steps.get(dep.slot()).is_none() {
-            return Err(ViprError::UnknownStep(dep));
+            return Err(super::ViprError::UnknownStep(dep));
         }
     }
 
     let Some(left_step) = steps.get(unsplit.left.slot()) else {
-        return Err(ViprError::UnknownStep(unsplit.left));
+        return Err(super::ViprError::UnknownStep(unsplit.left));
     };
     let Some(right_step) = steps.get(unsplit.right.slot()) else {
-        return Err(ViprError::UnknownStep(unsplit.right));
+        return Err(super::ViprError::UnknownStep(unsplit.right));
     };
     let Some(left_assump) = steps.get(unsplit.left_assumption.slot()) else {
-        return Err(ViprError::UnknownStep(unsplit.left_assumption));
+        return Err(super::ViprError::UnknownStep(unsplit.left_assumption));
     };
     let Some(right_assump) = steps.get(unsplit.right_assumption.slot()) else {
-        return Err(ViprError::UnknownStep(unsplit.right_assumption));
+        return Err(super::ViprError::UnknownStep(unsplit.right_assumption));
     };
 
-    if !matches!(left_assump.kind(), ProofStepKind::Assumption(_))
-        || !matches!(right_assump.kind(), ProofStepKind::Assumption(_))
+    if !matches!(left_assump.kind(), super::ProofStepKind::Assumption(_))
+        || !matches!(right_assump.kind(), super::ProofStepKind::Assumption(_))
     {
-        return Err(ViprError::InvalidSplit { step: step.id() });
+        return Err(super::ViprError::InvalidSplit { step: step.id() });
     }
 
     if !are_complementary_integer_splits(
@@ -159,11 +157,11 @@ pub(super) fn verify_unsplit(
         left_assump.constraint(),
         right_assump.constraint(),
     ) {
-        return Err(ViprError::InvalidSplit { step: step.id() });
+        return Err(super::ViprError::InvalidSplit { step: step.id() });
     }
 
     if left_step.constraint() != step.constraint() || right_step.constraint() != step.constraint() {
-        return Err(ViprError::InvalidSplit { step: step.id() });
+        return Err(super::ViprError::InvalidSplit { step: step.id() });
     }
 
     let mut remaining = BTreeSet::new();
@@ -187,8 +185,8 @@ pub(super) fn verify_unsplit(
 
 fn are_complementary_integer_splits(
     problem: &problem::Problem,
-    first: &ProofConstraint,
-    second: &ProofConstraint,
+    first: &super::ProofConstraint,
+    second: &super::ProofConstraint,
 ) -> bool {
     if first.terms() != second.terms() || first.terms().is_empty() {
         return false;
@@ -202,8 +200,8 @@ fn are_complementary_integer_splits(
         }
     }
     let (le, ge) = match (first.sense(), second.sense()) {
-        (ProofSense::LessEqual, ProofSense::GreaterEqual) => (first, second),
-        (ProofSense::GreaterEqual, ProofSense::LessEqual) => (second, first),
+        (super::ProofSense::LessEqual, super::ProofSense::GreaterEqual) => (first, second),
+        (super::ProofSense::GreaterEqual, super::ProofSense::LessEqual) => (second, first),
         _ => return false,
     };
 
@@ -214,27 +212,27 @@ fn are_complementary_integer_splits(
 
 pub(super) fn verify_claim_entailment(
     problem: &problem::Problem,
-    root: &ProofConstraint,
-    claim: &ProofClaim,
-) -> Result<(), ViprError> {
+    root: &super::ProofConstraint,
+    claim: &super::ProofClaim,
+) -> Result<(), super::ViprError> {
     match claim {
-        ProofClaim::Infeasible { .. } => {
+        super::ProofClaim::Infeasible { .. } => {
             if root.is_contradiction() {
                 Ok(())
             } else {
-                Err(ViprError::ClaimNotEntailed)
+                Err(super::ViprError::ClaimNotEntailed)
             }
         }
-        ProofClaim::DualBound { level, bound, .. } => {
+        super::ProofClaim::DualBound { level, bound, .. } => {
             entails_level_lower_bound(problem, root, *level, bound)
         }
-        ProofClaim::Optimality {
+        super::ProofClaim::Optimality {
             level, objective, ..
         } => {
             let rat_obj =
                 match number::Rational::new(objective.numerator(), objective.denominator()) {
                     Ok(rat) => rat,
-                    Err(_) => return Err(ViprError::ClaimNotEntailed),
+                    Err(_) => return Err(super::ViprError::ClaimNotEntailed),
                 };
             entails_level_lower_bound(problem, root, *level, &rat_obj)
         }
@@ -243,21 +241,24 @@ pub(super) fn verify_claim_entailment(
 
 fn entails_level_lower_bound(
     problem: &problem::Problem,
-    root: &ProofConstraint,
+    root: &super::ProofConstraint,
     level: objective::LevelId,
     bound: &number::Rational,
-) -> Result<(), ViprError> {
+) -> Result<(), super::ViprError> {
     if root.is_contradiction() {
         return Ok(());
     }
     let Some(lvl) = problem.objectives().level(level) else {
-        return Err(ViprError::ClaimNotEntailed);
+        return Err(super::ViprError::ClaimNotEntailed);
     };
     let Some(obj) = problem.objectives().objective(lvl.objective()) else {
-        return Err(ViprError::ClaimNotEntailed);
+        return Err(super::ViprError::ClaimNotEntailed);
     };
-    if !matches!(root.sense(), ProofSense::GreaterEqual | ProofSense::Equal) {
-        return Err(ViprError::ClaimNotEntailed);
+    if !matches!(
+        root.sense(),
+        super::ProofSense::GreaterEqual | super::ProofSense::Equal
+    ) {
+        return Err(super::ViprError::ClaimNotEntailed);
     }
 
     let raw_obj = obj.terms();
@@ -291,13 +292,13 @@ fn entails_level_lower_bound(
                 .all(|((rc, rv), (oc, &ov))| rc == oc && *rv == number::Rational::from(ov))
     };
     if !terms_match {
-        return Err(ViprError::ClaimNotEntailed);
+        return Err(super::ViprError::ClaimNotEntailed);
     }
 
     let min_linear = bound - number::Rational::from(lvl.offset());
     if *root.rhs() >= min_linear {
         Ok(())
     } else {
-        Err(ViprError::ClaimNotEntailed)
+        Err(super::ViprError::ClaimNotEntailed)
     }
 }

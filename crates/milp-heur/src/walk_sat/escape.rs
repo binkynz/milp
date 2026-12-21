@@ -2,13 +2,12 @@
 
 use milp_core::clock;
 
-use super::guard::implied_partner_target;
-use super::rows::CutoffRow;
-use super::scoring::column_touches;
-use super::{JUMP_SAMPLE_SIZE, WalkSatState};
+use super::guard;
+use super::rows;
+use super::scoring;
 use crate::verify;
 
-impl<'a> WalkSatState<'a> {
+impl<'a> super::WalkSatState<'a> {
     pub(super) fn try_implied_guard_escape(
         &mut self,
         rng: &mut clock::DeterministicRng,
@@ -240,7 +239,7 @@ impl<'a> WalkSatState<'a> {
                     let (lo_b, hi_b) = verify::box_bounds_i64(cbox_b);
                     let old_b = self.vals.get(c_b).copied().unwrap_or(0);
                     let Some(new_b) =
-                        implied_partner_target(edge, (c_a, new_a), (old_b, lo_b, hi_b))
+                        guard::implied_partner_target(edge, (c_a, new_a), (old_b, lo_b, hi_b))
                     else {
                         continue;
                     };
@@ -252,7 +251,7 @@ impl<'a> WalkSatState<'a> {
                         None => {
                             escape_frame.record(
                                 clock::CounterFamily::Polish,
-                                column_touches(self.prob.km, c_a),
+                                scoring::column_touches(self.prob.km, c_a),
                             );
                             let d = self.inc.delta_weighted_violation(
                                 self.prob.km,
@@ -278,7 +277,7 @@ impl<'a> WalkSatState<'a> {
                     };
                     escape_frame.record(
                         clock::CounterFamily::Polish,
-                        column_touches(self.prob.km, c_b),
+                        scoring::column_touches(self.prob.km, c_b),
                     );
                     let dv_b = self.inc.delta_weighted_violation(
                         self.prob.km,
@@ -366,7 +365,11 @@ impl<'a> WalkSatState<'a> {
         let lin_len = self.inc.violated_linear_rows().len();
         let ind_len = self.inc.violated_indicator_rows().len();
         let card_len = self.inc.violated_cardinality_rows().len();
-        let cut_broken = usize::from(self.penalty.cutoff.is_some_and(CutoffRow::is_violated));
+        let cut_broken = usize::from(
+            self.penalty
+                .cutoff
+                .is_some_and(rows::CutoffRow::is_violated),
+        );
         let total = lin_len
             .saturating_add(ind_len)
             .saturating_add(card_len)
@@ -512,11 +515,11 @@ impl<'a> WalkSatState<'a> {
                 best = Some((s, c));
             }
         };
-        if pool.len() <= JUMP_SAMPLE_SIZE {
+        if pool.len() <= super::JUMP_SAMPLE_SIZE {
             pool.iter().copied().for_each(&mut consider);
         } else {
             let len = u64::try_from(pool.len()).unwrap_or(u64::MAX);
-            for _ in 0..JUMP_SAMPLE_SIZE {
+            for _ in 0..super::JUMP_SAMPLE_SIZE {
                 let pick = usize::try_from(rng.next_bounded(len)).unwrap_or(0);
                 if let Some(&c) = pool.get(pick) {
                     consider(c);

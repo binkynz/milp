@@ -13,7 +13,7 @@ use milp_model::policy;
 use milp_presolve::record as presolve_record;
 use milp_sym as symmetry;
 
-use crate::{IncumbentRecord, IncumbentTrail, branch};
+use crate::branch;
 
 /// Certification outcome recorded for a single level solve.
 #[non_exhaustive]
@@ -135,7 +135,7 @@ pub struct LevelOutcome {
     /// Deterministic sub-ticks expended on this level.
     pub work_spent_sub_ticks: u64,
     /// First and final incumbent attribution on this level (telemetry only).
-    pub incumbent_trail: IncumbentTrail,
+    pub incumbent_trail: crate::IncumbentTrail,
 }
 
 /// Exact verification witnesses and optional VIPR proof emitted by a solve.
@@ -167,7 +167,7 @@ pub struct SolveOutcome {
     /// Overall terminal or stopped status.
     pub status: SolveStatus,
     /// Verified incumbent solution whenever feasible (`Some` required whenever `FeasibleStopped`).
-    pub incumbent: Option<IncumbentRecord>,
+    pub incumbent: Option<crate::IncumbentRecord>,
     /// Per-level execution outcomes in lexicographic order.
     pub levels: Vec<LevelOutcome>,
     /// Deterministic search work and event counters.
@@ -194,9 +194,9 @@ impl SolveOutcome {
     /// First and final incumbent attribution for the whole solve: the first incumbent of the
     /// earliest level that found one, and the attribution of the reported final incumbent.
     #[must_use]
-    pub fn incumbent_trail(&self) -> IncumbentTrail {
-        let last = self.incumbent.as_ref().map(IncumbentRecord::found);
-        IncumbentTrail {
+    pub fn incumbent_trail(&self) -> crate::IncumbentTrail {
+        let last = self.incumbent.as_ref().map(crate::IncumbentRecord::found);
+        crate::IncumbentTrail {
             first: self
                 .levels
                 .iter()

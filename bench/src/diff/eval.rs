@@ -3,8 +3,6 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::ToPrimitive as _;
 
 use super::gate;
@@ -567,11 +565,11 @@ fn parse_row_number(raw: &str) -> Option<f64> {
     }
     if let Some((num_str, den_str)) = trimmed.split_once('/') {
         if let (Ok(num), Ok(den)) = (
-            num_str.trim().parse::<BigInt>(),
-            den_str.trim().parse::<BigInt>(),
-        ) && den != BigInt::from(0)
+            num_str.trim().parse::<num_bigint::BigInt>(),
+            den_str.trim().parse::<num_bigint::BigInt>(),
+        ) && den != num_bigint::BigInt::from(0)
         {
-            return BigRational::new(num, den)
+            return num_rational::BigRational::new(num, den)
                 .to_f64()
                 .filter(|v| v.is_finite());
         }

@@ -6,7 +6,6 @@ use milp_core::domain;
 use milp_core::space::validity;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
-use super::{BinaryKnapsack, CoverOrder, CoverPartition};
 use crate::{env as separate, exact};
 
 struct DpLiftState {
@@ -61,27 +60,27 @@ fn up_lift_slice(
 
 pub(super) fn lift_cover(
     env: &separate::SeparationEnv<'_>,
-    knapsack: &BinaryKnapsack,
-    part: CoverPartition<'_>,
+    knapsack: &super::BinaryKnapsack,
+    part: super::CoverPartition<'_>,
     capacity: i128,
-    order: CoverOrder,
+    order: super::CoverOrder,
     work: &mut u64,
 ) -> Option<cut::Cut> {
     if capacity < 0 {
         return None;
     }
     let cfg = env.control.settings.knapsack;
-    let CoverPartition { cand, f0, f1 } = part;
+    let super::CoverPartition { cand, f0, f1 } = part;
     let mut ordered = cand.to_vec();
     match order {
-        CoverOrder::Density => ordered.sort_by(|left, right| {
+        super::CoverOrder::Density => ordered.sort_by(|left, right| {
             let lr =
                 (1.0 - separate::literal_value(left.0, env.relaxation.point)) / (left.1 as f64);
             let rr =
                 (1.0 - separate::literal_value(right.0, env.relaxation.point)) / (right.1 as f64);
             lr.total_cmp(&rr).then_with(|| left.0.cmp(&right.0))
         }),
-        CoverOrder::Value => ordered.sort_by(|left, right| {
+        super::CoverOrder::Value => ordered.sort_by(|left, right| {
             separate::literal_value(right.0, env.relaxation.point)
                 .total_cmp(&separate::literal_value(left.0, env.relaxation.point))
                 .then_with(|| right.1.cmp(&left.1))

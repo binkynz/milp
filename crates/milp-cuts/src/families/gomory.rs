@@ -27,7 +27,6 @@ use milp_exact::integer;
 use milp_model::kernel::{cut, structure};
 use milp_model::lp_bridge::{basis, session};
 
-use self::derive::{derive_gmi_cut, level_bound_sides};
 use crate::env as separate;
 use crate::families::gomory::tableau as gomory_tableau;
 use crate::settings;
@@ -324,7 +323,7 @@ pub fn separate_session(
     let level_sides = if inv_rows.is_empty() {
         None
     } else {
-        level_bound_sides(env, &mut work)
+        derive::level_bound_sides(env, &mut work)
     };
     let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
 
@@ -335,7 +334,7 @@ pub fn separate_session(
             return separate::SeparationResult::cancelled(cuts, work);
         }
         if let Some(c) =
-            derive_gmi_cut(&ctx, cand, &raw_rho, bound_sides, &mut row_norms, &mut work)
+            derive::derive_gmi_cut(&ctx, cand, &raw_rho, bound_sides, &mut row_norms, &mut work)
         {
             cuts.push(c);
         }
@@ -394,10 +393,10 @@ pub fn separate_explicit_row(
         limits,
     };
     let mut work = 0_u64;
-    let level_sides = level_bound_sides(env, &mut work);
+    let level_sides = derive::level_bound_sides(env, &mut work);
     let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
     let mut row_norms: BTreeMap<gomory_tableau::TableauRowOrigin, u64> = BTreeMap::new();
-    derive_gmi_cut(
+    derive::derive_gmi_cut(
         &ctx,
         CandidateRow {
             position_slot: 0,
@@ -503,7 +502,7 @@ mod tests {
         };
         let mut row_norms = BTreeMap::new();
         let mut work_via_derive = 0_u64;
-        let cut = gomory::derive_gmi_cut(
+        let cut = gomory::derive::derive_gmi_cut(
             &ctx,
             cand,
             &raw_rho,
@@ -577,9 +576,15 @@ mod tests {
         };
         let mut row_norms = BTreeMap::new();
         let mut work = 0_u64;
-        let cut =
-            gomory::derive_gmi_cut(&ctx, cand, &raw_rho, &col_sides, &mut row_norms, &mut work)
-                .expect("cut");
+        let cut = gomory::derive::derive_gmi_cut(
+            &ctx,
+            cand,
+            &raw_rho,
+            &col_sides,
+            &mut row_norms,
+            &mut work,
+        )
+        .expect("cut");
         if let milp_model::kernel::cut_proof::ProofEvidence::Combined(comb) = &cut.proof().evidence
         {
             let r0_count = comb

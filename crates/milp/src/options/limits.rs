@@ -8,7 +8,7 @@ use milp_core::clock;
 use milp_exact::integer;
 
 use crate::exact;
-use crate::options::OptionsError;
+use crate::options;
 
 const MAX_WORK_UNITS: u64 = (i64::MAX as u64) >> clock::DetClock::WORK_UNIT_SHIFT;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -29,10 +29,10 @@ impl WorkUnits {
     };
 
     /// Constructs checked [`WorkUnits`] within `MIN..=MAX`.
-    pub const fn new(units: u64) -> Result<Self, OptionsError> {
+    pub const fn new(units: u64) -> Result<Self, options::OptionsError> {
         match Self::const_new(units) {
             Some(v) => Ok(v),
-            None => Err(OptionsError::InvalidWorkUnits(units)),
+            None => Err(options::OptionsError::InvalidWorkUnits(units)),
         }
     }
 
@@ -54,7 +54,7 @@ impl WorkUnits {
 }
 
 impl TryFrom<u64> for WorkUnits {
-    type Error = OptionsError;
+    type Error = options::OptionsError;
 
     fn try_from(value: u64) -> Result<Self, Self::Error> {
         Self::new(value)
@@ -78,10 +78,10 @@ impl TimeLimit {
     pub const MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
     /// Constructs a checked [`TimeLimit`] within `MIN..=MAX`.
-    pub const fn new(duration: Duration) -> Result<Self, OptionsError> {
+    pub const fn new(duration: Duration) -> Result<Self, options::OptionsError> {
         match Self::const_new(duration) {
             Some(tl) => Ok(tl),
-            None => Err(OptionsError::InvalidTimeLimit(duration)),
+            None => Err(options::OptionsError::InvalidTimeLimit(duration)),
         }
     }
 
@@ -95,7 +95,7 @@ impl TimeLimit {
     }
 
     /// Constructs a [`TimeLimit`] from milliseconds.
-    pub const fn from_millis(ms: u64) -> Result<Self, OptionsError> {
+    pub const fn from_millis(ms: u64) -> Result<Self, options::OptionsError> {
         Self::new(Duration::from_millis(ms))
     }
 
@@ -104,7 +104,7 @@ impl TimeLimit {
     }
 
     /// Constructs a [`TimeLimit`] from whole seconds.
-    pub const fn from_secs(secs: u64) -> Result<Self, OptionsError> {
+    pub const fn from_secs(secs: u64) -> Result<Self, options::OptionsError> {
         Self::new(Duration::from_secs(secs))
     }
 
@@ -135,10 +135,10 @@ impl ByteLimit {
     pub const DEFAULT_PROOF: Self = Self(256 * BYTES_PER_MIB);
 
     /// Validates `bytes` within `MIN..=MAX`.
-    pub const fn from_bytes(bytes: u64) -> Result<Self, OptionsError> {
+    pub const fn from_bytes(bytes: u64) -> Result<Self, options::OptionsError> {
         match Self::const_from_bytes(bytes) {
             Some(v) => Ok(v),
-            None => Err(OptionsError::InvalidMemoryLimit {
+            None => Err(options::OptionsError::InvalidMemoryLimit {
                 requested: bytes,
                 min: Self::MIN,
                 max: Self::MAX,
@@ -155,10 +155,10 @@ impl ByteLimit {
     }
 
     /// Constructs from mebibytes (`1..=262_144`).
-    pub const fn from_mib(mib: u64) -> Result<Self, OptionsError> {
+    pub const fn from_mib(mib: u64) -> Result<Self, options::OptionsError> {
         match mib.checked_mul(BYTES_PER_MIB) {
             Some(bytes) => Self::from_bytes(bytes),
-            None => Err(OptionsError::InvalidMemoryLimit {
+            None => Err(options::OptionsError::InvalidMemoryLimit {
                 requested: u64::MAX,
                 min: Self::MIN,
                 max: Self::MAX,
@@ -174,10 +174,10 @@ impl ByteLimit {
     }
 
     /// Constructs from gibibytes (`1..=256`).
-    pub const fn from_gib(gib: u64) -> Result<Self, OptionsError> {
+    pub const fn from_gib(gib: u64) -> Result<Self, options::OptionsError> {
         match gib.checked_mul(BYTES_PER_GIB) {
             Some(bytes) => Self::from_bytes(bytes),
-            None => Err(OptionsError::InvalidMemoryLimit {
+            None => Err(options::OptionsError::InvalidMemoryLimit {
                 requested: u64::MAX,
                 min: Self::MIN,
                 max: Self::MAX,
@@ -322,20 +322,20 @@ impl ToleranceRatio {
 
     /// Constructs a checked ratio `numerator / denominator` with `denominator > 0` and
     /// `numerator <= denominator`.
-    pub const fn new(numerator: u32, denominator: u32) -> Result<Self, OptionsError> {
+    pub const fn new(numerator: u32, denominator: u32) -> Result<Self, options::OptionsError> {
         if denominator == 0 {
-            return Err(OptionsError::InvalidTolerance {
+            return Err(options::OptionsError::InvalidTolerance {
                 reason: "tolerance ratio denominator cannot be zero",
             });
         }
         if numerator > denominator {
-            return Err(OptionsError::InvalidTolerance {
+            return Err(options::OptionsError::InvalidTolerance {
                 reason: "tolerance ratio numerator exceeds denominator (> 1)",
             });
         }
         match Self::const_new(numerator, denominator) {
             Some(r) => Ok(r),
-            None => Err(OptionsError::InvalidTolerance {
+            None => Err(options::OptionsError::InvalidTolerance {
                 reason: "invalid tolerance ratio",
             }),
         }
@@ -389,9 +389,9 @@ impl AbsoluteTolerance {
     pub const ZERO: Self = Self(exact::Rational::ZERO);
 
     /// Validates a non-negative rational tolerance amount.
-    pub fn new(value: exact::Rational) -> Result<Self, OptionsError> {
+    pub fn new(value: exact::Rational) -> Result<Self, options::OptionsError> {
         if value.is_negative() {
-            return Err(OptionsError::InvalidTolerance {
+            return Err(options::OptionsError::InvalidTolerance {
                 reason: "absolute hold tolerance cannot be negative",
             });
         }
@@ -400,7 +400,7 @@ impl AbsoluteTolerance {
     }
 
     /// Validates a non-negative [`exact::Decimal`] tolerance amount.
-    pub fn from_decimal(value: &exact::Decimal) -> Result<Self, OptionsError> {
+    pub fn from_decimal(value: &exact::Decimal) -> Result<Self, options::OptionsError> {
         Self::new(value.to_rational())
     }
 

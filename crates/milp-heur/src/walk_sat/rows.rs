@@ -3,8 +3,7 @@
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, trail};
 
-use super::scoring::{compute_best_jump_with_scratch, evaluate_i64_obj};
-use super::{JUMP_BREAKOUT_PATIENCE, JUMP_IDLE_SWEEPS};
+use super::scoring;
 use crate::{row_eval, verify};
 
 /// Sweep-relative stopping rule of one walk pass: the pass ends after `idle_sweeps` sweeps
@@ -26,8 +25,8 @@ impl IdleRule {
         Self::with_sweeps(
             movable_count,
             row_count,
-            JUMP_IDLE_SWEEPS,
-            JUMP_BREAKOUT_PATIENCE,
+            super::JUMP_IDLE_SWEEPS,
+            super::JUMP_BREAKOUT_PATIENCE,
         )
     }
 
@@ -78,7 +77,7 @@ impl CutoffRow {
     pub(super) fn new(target: i64, obj_coeffs: &[i64], vals: &[i64]) -> Self {
         Self {
             target: i128::from(target),
-            act: evaluate_i64_obj(obj_coeffs, vals),
+            act: scoring::evaluate_i64_obj(obj_coeffs, vals),
             weight: 1,
         }
     }
@@ -255,7 +254,7 @@ impl JumpScores {
         cbox: &trail::ColBox,
     ) -> u64 {
         let (landing, score, work) =
-            compute_best_jump_with_scratch(ctx, slot, cur_val, cbox, &mut self.scratch);
+            scoring::compute_best_jump_with_scratch(ctx, slot, cur_val, cbox, &mut self.scratch);
         self.set_score(slot, landing, score);
 
         work

@@ -7,10 +7,7 @@ use milp_model::policy as mip_policy;
 use milp_simplex::policy as simplex_policy;
 
 use crate::exec;
-use crate::options::{
-    Certification, Cuts, Emphasis, Heuristics, Limits, Options, OptionsError, Presolve, Seed,
-    UnsettledPolicy,
-};
+use crate::options;
 
 /// Complete low-level policies derived purely from user [`Options`].
 #[derive(Clone, Debug)]
@@ -21,30 +18,30 @@ pub(crate) struct DerivedPolicies {
 }
 
 struct MipDerivationParams<'a> {
-    limits: &'a Limits,
+    limits: &'a options::Limits,
     execution: &'a exec::Execution,
-    seed: Seed,
-    unsettled: UnsettledPolicy,
-    emphasis: Emphasis,
+    seed: options::Seed,
+    unsettled: options::UnsettledPolicy,
+    emphasis: options::Emphasis,
     cert_requested: bool,
 }
 
 fn build_mip_policy(
     params: &MipDerivationParams<'_>,
-    level_limits: Option<&Limits>,
-) -> Result<mip_policy::MipPolicy, OptionsError> {
+    level_limits: Option<&options::Limits>,
+) -> Result<mip_policy::MipPolicy, options::OptionsError> {
     let mut mip = mip_policy::MipPolicy::default();
     apply_emphasis(&mut mip, params.emphasis);
     apply_limits(&mut mip, params.limits, level_limits)?;
 
     mip.execution.seed = params.seed.get();
     mip.execution.workers = mip_policy::WorkerCount::new(params.execution.workers().get())
-        .map_err(|e| OptionsError::InvalidPolicy {
+        .map_err(|e| options::OptionsError::InvalidPolicy {
             detail: e.to_string(),
         })?;
     mip.search.lex_hold.unsettled_exact = match params.unsettled {
-        UnsettledPolicy::Stop => mip_policy::UnsettledExactMode::Stop,
-        UnsettledPolicy::DropHold => mip_policy::UnsettledExactMode::DropHold,
+        options::UnsettledPolicy::Stop => mip_policy::UnsettledExactMode::Stop,
+        options::UnsettledPolicy::DropHold => mip_policy::UnsettledExactMode::DropHold,
     };
 
     if params.cert_requested {
@@ -65,9 +62,10 @@ fn build_mip_policy(
         }
     }
 
-    mip.validate().map_err(|e| OptionsError::InvalidPolicy {
-        detail: e.to_string(),
-    })?;
+    mip.validate()
+        .map_err(|e| options::OptionsError::InvalidPolicy {
+            detail: e.to_string(),
+        })?;
 
     Ok(mip)
 }
@@ -76,9 +74,9 @@ fn build_mip_policy(
 /// function onto validated exhaustive [`mip_policy::MipPolicy`], per-level policy overrides, and
 /// [`simplex_policy::SimplexPolicy`].
 pub(crate) fn derive_policies(
-    options: &Options,
-    certified: Option<&Certification>,
-) -> Result<DerivedPolicies, OptionsError> {
+    options: &options::Options,
+    certified: Option<&options::Certification>,
+) -> Result<DerivedPolicies, options::OptionsError> {
     let cert_requested = certified.is_some() || options.certification.is_some();
     let base_params = MipDerivationParams {
         limits: &options.limits,
@@ -111,10 +109,10 @@ pub(crate) fn derive_policies(
     })
 }
 
-fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
+fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: options::Emphasis) {
     match emphasis {
-        Emphasis::Balanced => {}
-        Emphasis::Feasibility => {
+        options::Emphasis::Balanced => {}
+        options::Emphasis::Feasibility => {
             mip.presolve.enabled = mip_policy::Switch::On;
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Conservative;
@@ -123,7 +121,7 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
                 budget: mip_policy::PolishPolicy::DEFAULT_BUDGET,
             };
         }
-        Emphasis::Optimality => {
+        options::Emphasis::Optimality => {
             mip.presolve.enabled = mip_policy::Switch::On;
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Aggressive;
@@ -132,15 +130,15 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
                 budget: mip_policy::PolishPolicy::DEFAULT_BUDGET,
             };
         }
-        Emphasis::BestBound => {
+        options::Emphasis::BestBound => {
             mip.presolve.enabled = mip_policy::Switch::On;
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Aggressive;
             mip.cuts.root_rounds = mip_policy::BoundCount::const_new(24);
             mip.cuts.node_rounds = mip_policy::BoundCount::const_new(2);
-            apply_heuristics(mip, Heuristics::Light);
+            apply_heuristics(mip, options::Heuristics::Light);
         }
-        Emphasis::Fast => {
+        options::Emphasis::Fast => {
             mip.presolve.enabled = mip_policy::Switch::On;
             mip.presolve.budget.rounds = mip_policy::PositiveCount::const_new(3);
             mip.cuts.enabled = mip_policy::Switch::On;
@@ -149,7 +147,7 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
             mip.heur.enabled = mip_policy::Switch::On;
             mip.heur.dive_and_pump.dive_max_depth = Some(mip_policy::PositiveCount::const_new(4));
         }
-        Emphasis::Thorough => {
+        options::Emphasis::Thorough => {
             mip.presolve.enabled = mip_policy::Switch::On;
             mip.presolve.budget.rounds = mip_policy::PositiveCount::const_new(16);
             mip.presolve.strengthen = mip_policy::Switch::On;
@@ -163,12 +161,12 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
                 budget: mip_policy::PolishPolicy::DEFAULT_BUDGET,
             };
         }
-        Emphasis::SearchOnly => {
+        options::Emphasis::SearchOnly => {
             mip.heur.enabled = mip_policy::Switch::Off;
             mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
             mip.search.epoch.polish = mip_policy::PolishPolicy::Off;
         }
-        Emphasis::Minimal => {
+        options::Emphasis::Minimal => {
             mip.presolve.enabled = mip_policy::Switch::Off;
             mip.symmetry.enabled = mip_policy::Switch::Off;
             mip.cuts.enabled = mip_policy::Switch::Off;
@@ -177,7 +175,7 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
             mip.search.par_root.enabled = mip_policy::Switch::Off;
             mip.search.epoch.polish = mip_policy::PolishPolicy::Off;
         }
-        Emphasis::Custom {
+        options::Emphasis::Custom {
             presolve,
             cuts,
             heuristics,
@@ -189,47 +187,47 @@ fn apply_emphasis(mip: &mut mip_policy::MipPolicy, emphasis: Emphasis) {
     }
 }
 
-fn apply_presolve(mip: &mut mip_policy::MipPolicy, presolve: Presolve) {
+fn apply_presolve(mip: &mut mip_policy::MipPolicy, presolve: options::Presolve) {
     match presolve {
-        Presolve::Off => mip.presolve.enabled = mip_policy::Switch::Off,
-        Presolve::Enabled => mip.presolve.enabled = mip_policy::Switch::On,
+        options::Presolve::Off => mip.presolve.enabled = mip_policy::Switch::Off,
+        options::Presolve::Enabled => mip.presolve.enabled = mip_policy::Switch::On,
     }
 }
 
-fn apply_cuts(mip: &mut mip_policy::MipPolicy, cuts: Cuts) {
+fn apply_cuts(mip: &mut mip_policy::MipPolicy, cuts: options::Cuts) {
     match cuts {
-        Cuts::Off => mip.cuts.enabled = mip_policy::Switch::Off,
-        Cuts::Conservative => {
+        options::Cuts::Off => mip.cuts.enabled = mip_policy::Switch::Off,
+        options::Cuts::Conservative => {
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Conservative;
         }
-        Cuts::Standard => {
+        options::Cuts::Standard => {
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Balanced;
         }
-        Cuts::Aggressive => {
+        options::Cuts::Aggressive => {
             mip.cuts.enabled = mip_policy::Switch::On;
             mip.cuts.strategy = mip_policy::CutStrategy::Aggressive;
         }
     }
 }
 
-fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: Heuristics) {
+fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: options::Heuristics) {
     match heuristics {
-        Heuristics::Off => {
+        options::Heuristics::Off => {
             mip.heur.enabled = mip_policy::Switch::Off;
             mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
             mip.search.epoch.polish = mip_policy::PolishPolicy::Off;
         }
-        Heuristics::Light => {
+        options::Heuristics::Light => {
             mip.heur.enabled = mip_policy::Switch::On;
             mip.heur.dive_and_pump.dive_max_depth = Some(mip_policy::PositiveCount::const_new(2));
             mip.search.epoch.polish = mip_policy::PolishPolicy::Off;
         }
-        Heuristics::Standard => {
+        options::Heuristics::Standard => {
             mip.heur.enabled = mip_policy::Switch::On;
         }
-        Heuristics::Aggressive => {
+        options::Heuristics::Aggressive => {
             mip.heur.enabled = mip_policy::Switch::On;
             mip.search.epoch.polish = mip_policy::PolishPolicy::On {
                 budget: mip_policy::PolishPolicy::DEFAULT_BUDGET,
@@ -240,9 +238,9 @@ fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: Heuristics) {
 
 fn apply_limits(
     mip: &mut mip_policy::MipPolicy,
-    global_limits: &Limits,
-    level_limits: Option<&Limits>,
-) -> Result<(), OptionsError> {
+    global_limits: &options::Limits,
+    level_limits: Option<&options::Limits>,
+) -> Result<(), options::OptionsError> {
     mip.execution.work_limit = global_limits.work.map(|units| {
         mip_policy::DetBudget::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(units.get()))
     });
@@ -250,7 +248,7 @@ fn apply_limits(
         .nodes
         .map(|nodes| {
             mip_policy::PositiveU64::new(nodes.get(), "node_limit").map_err(|e| {
-                OptionsError::InvalidPolicy {
+                options::OptionsError::InvalidPolicy {
                     detail: e.to_string(),
                 }
             })
@@ -260,7 +258,7 @@ fn apply_limits(
         .solutions
         .map(|sols| {
             mip_policy::PositiveCount::new(sols.get(), "solution_limit").map_err(|e| {
-                OptionsError::InvalidPolicy {
+                options::OptionsError::InvalidPolicy {
                     detail: e.to_string(),
                 }
             })
@@ -268,7 +266,7 @@ fn apply_limits(
         .transpose()?;
     mip.search.epoch.tree_memory_limit =
         mip_policy::TreeMemoryBytes::new(global_limits.tree_memory.as_bytes()).map_err(|e| {
-            OptionsError::InvalidPolicy {
+            options::OptionsError::InvalidPolicy {
                 detail: e.to_string(),
             }
         })?;
@@ -282,7 +280,7 @@ fn apply_limits(
         if let Some(nodes) = lvl.nodes {
             let lvl_nodes =
                 mip_policy::PositiveU64::new(nodes.get(), "node_limit").map_err(|e| {
-                    OptionsError::InvalidPolicy {
+                    options::OptionsError::InvalidPolicy {
                         detail: e.to_string(),
                     }
                 })?;
@@ -294,7 +292,7 @@ fn apply_limits(
         if let Some(sols) = lvl.solutions {
             let lvl_sols =
                 mip_policy::PositiveCount::new(sols.get(), "solution_limit").map_err(|e| {
-                    OptionsError::InvalidPolicy {
+                    options::OptionsError::InvalidPolicy {
                         detail: e.to_string(),
                     }
                 })?;
@@ -305,7 +303,7 @@ fn apply_limits(
         }
         let lvl_mem =
             mip_policy::TreeMemoryBytes::new(lvl.tree_memory.as_bytes()).map_err(|e| {
-                OptionsError::InvalidPolicy {
+                options::OptionsError::InvalidPolicy {
                     detail: e.to_string(),
                 }
             })?;

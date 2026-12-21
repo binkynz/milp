@@ -41,7 +41,6 @@ pub use self::family::{
     CounterFamily, FamilyWeights, NODE_BASE_OPS, SIMPLEX_PIVOT_OPS, UnweightedStats,
 };
 pub use self::frame::{ClockFrame, ClockStack, ClockView, DummyClockGuard};
-use self::frame::{ClockLane, FrameCaps};
 pub use self::global::{ClockDelta, DeterministicRng, GlobalClock};
 
 /// Dense identifier of a logical solver worker (`0` is [`WorkerId::MAIN`]).
@@ -294,8 +293,8 @@ impl CheckOutcome {
 pub struct DetClock {
     worker: WorkerId,
     weights: FamilyWeights,
-    active: ClockLane,
-    saved: Vec<ClockLane>,
+    active: frame::ClockLane,
+    saved: Vec<frame::ClockLane>,
     dummy_total_sub_ticks: u64,
 }
 
@@ -330,7 +329,7 @@ impl DetClock {
         DetClock {
             worker,
             weights,
-            active: ClockLane::default(),
+            active: frame::ClockLane::default(),
             saved: Vec::new(),
             dummy_total_sub_ticks: 0,
         }
@@ -431,7 +430,7 @@ impl DetClock {
     /// The cap is a planning budget: it is visible through
     /// [`DetClock::frame_budget_remaining_sub_ticks`] inside the frame.
     pub fn push_frame_sub_ticks(&mut self, own_cap_sub_ticks: u64) -> ClockFrame<'_> {
-        self.push_frame_with_caps(FrameCaps {
+        self.push_frame_with_caps(frame::FrameCaps {
             budget_sub_ticks: Some(own_cap_sub_ticks),
             stop_sub_ticks: None,
         })
@@ -445,7 +444,7 @@ impl DetClock {
     /// while [`DetClock::frame_budget_remaining_sub_ticks`] keeps reporting only the enclosing
     /// budget frames, so decisions taken before the stop are identical under any larger limit.
     pub fn push_stop_frame_sub_ticks(&mut self, stop_sub_ticks: u64) -> ClockFrame<'_> {
-        self.push_frame_with_caps(FrameCaps {
+        self.push_frame_with_caps(frame::FrameCaps {
             budget_sub_ticks: None,
             stop_sub_ticks: Some(stop_sub_ticks),
         })
@@ -459,7 +458,7 @@ impl DetClock {
         budget_sub_ticks: u64,
         stop_sub_ticks: Option<u64>,
     ) -> ClockFrame<'_> {
-        self.push_frame_with_caps(FrameCaps {
+        self.push_frame_with_caps(frame::FrameCaps {
             budget_sub_ticks: Some(budget_sub_ticks),
             stop_sub_ticks,
         })
@@ -481,7 +480,7 @@ impl DetClock {
             .map(|deadline| deadline.saturating_sub(self.active.sub_ticks))
     }
 
-    fn push_frame_with_caps(&mut self, caps: FrameCaps) -> ClockFrame<'_> {
+    fn push_frame_with_caps(&mut self, caps: frame::FrameCaps) -> ClockFrame<'_> {
         let now_sub_ticks = self.active.sub_ticks;
         let (prev_len, deadline_sub_ticks) = self.active.stack.push(now_sub_ticks, caps);
 

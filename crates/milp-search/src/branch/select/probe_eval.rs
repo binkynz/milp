@@ -6,12 +6,7 @@ use milp_exact::number;
 use milp_model::kernel::{metrics, regime, structure};
 use milp_model::policy;
 
-use super::scoring::{apply_pre_incumbent_nudge, conditioned_cached_arm_gain};
-use super::{
-    DominanceTarget, IncumbentPresence, LpSelectContext, PPM_SCALE, RAMP_RATIO_HI_PPM,
-    RAMP_RATIO_LO_PPM, RAMP_SOFT_FLOOR_OBS, RAMP_WARMUP_CAP_MULT, RankedCandidate,
-    SB_WARMUP_FLOOR_SUB_TICKS, StrongBranchProofBounds,
-};
+use super::scoring;
 use crate::branch::{self, pseudocost, strong_cache};
 
 pub(super) struct EvaluatedProbe {
@@ -26,7 +21,7 @@ pub(super) struct EvaluatedProbe {
 fn promote_dominated_arm(
     arm: &mut strong_cache::CachedArmOutcome,
     bound: Option<&number::Rational>,
-    dominance: Option<DominanceTarget<'_>>,
+    dominance: Option<super::DominanceTarget<'_>>,
 ) {
     if !arm.is_fathomed()
         && let Some(dom) = dominance
@@ -67,9 +62,9 @@ pub(super) fn update_max_bound(slot: &mut Option<number::Rational>, candidate: n
 
 pub(super) fn apply_arm_dominance_and_lift(
     evaluated: &mut EvaluatedProbe,
-    lp_ctx: &LpSelectContext,
-    dominance: Option<DominanceTarget<'_>>,
-    proof_bounds: &mut StrongBranchProofBounds,
+    lp_ctx: &super::LpSelectContext,
+    dominance: Option<super::DominanceTarget<'_>>,
+    proof_bounds: &mut super::StrongBranchProofBounds,
 ) {
     let down_lb = evaluated
         .down
@@ -103,7 +98,7 @@ impl EvaluatedProbe {
 pub(super) struct ProbeEvalContext<'a> {
     pub(super) parent_obj: f64,
     pub(super) pseudo_cap: Option<f64>,
-    pub(super) inc_presence: IncumbentPresence,
+    pub(super) inc_presence: super::IncumbentPresence,
     pub(super) primal_urgency: f64,
     pub(super) scoring: &'a policy::BranchScoringPolicy,
 }
@@ -112,7 +107,7 @@ pub(super) struct CandidateSelectionEnv<'a> {
     pub(super) table: &'a branch::PseudocostTable,
     pub(super) steering: &'a pseudocost::SteeringTable,
     pub(super) scoring: &'a policy::BranchScoringPolicy,
-    pub(super) inc_presence: IncumbentPresence,
+    pub(super) inc_presence: super::IncumbentPresence,
     pub(super) primal_urgency: f64,
     pub(super) pseudo_cap: Option<f64>,
     pub(super) lock_table: Option<&'a structure::LockTable>,
@@ -123,7 +118,7 @@ pub(super) struct UnprobedScoreEnv<'a> {
     pub(super) global_priors: (f64, f64),
     pub(super) steering: &'a pseudocost::SteeringTable,
     pub(super) scoring: &'a policy::BranchScoringPolicy,
-    pub(super) inc_presence: IncumbentPresence,
+    pub(super) inc_presence: super::IncumbentPresence,
     pub(super) primal_urgency: f64,
     pub(super) pseudo_cap: Option<f64>,
 }
@@ -228,7 +223,7 @@ pub(super) fn build_branch_step(
 }
 
 pub(super) fn compute_top_unreliable_frac_ppm(
-    ranked_all: &[RankedCandidate<'_>],
+    ranked_all: &[super::RankedCandidate<'_>],
     window: usize,
 ) -> u64 {
     let slice_len = window.min(ranked_all.len());
@@ -246,7 +241,7 @@ pub(super) fn compute_top_unreliable_frac_ppm(
     }
     let denom = u64::try_from(slice_len.saturating_mul(2)).unwrap_or(1);
 
-    (score_sum.saturating_mul(PPM_SCALE) / denom).min(PPM_SCALE)
+    (score_sum.saturating_mul(super::PPM_SCALE) / denom).min(super::PPM_SCALE)
 }
 
 pub(super) fn compute_effective_reliability_threshold(
@@ -255,15 +250,15 @@ pub(super) fn compute_effective_reliability_threshold(
 ) -> u32 {
     let hi_obs = policy_threshold
         .max(1)
-        .saturating_mul(RAMP_WARMUP_CAP_MULT)
+        .saturating_mul(super::RAMP_WARMUP_CAP_MULT)
         .min(pseudocost::EFFECTIVE_SAMPLE_CAP);
-    let lo_obs = RAMP_SOFT_FLOOR_OBS.clamp(1, hi_obs);
+    let lo_obs = super::RAMP_SOFT_FLOOR_OBS.clamp(1, hi_obs);
     if hi_obs == lo_obs {
         return lo_obs;
     }
 
     let sb_sub = metrics.phase_sub_ticks(metrics::Phase::StrongBranching);
-    let lo_work = SB_WARMUP_FLOOR_SUB_TICKS;
+    let lo_work = super::SB_WARMUP_FLOOR_SUB_TICKS;
     // Subtract `lo_work` before dividing so the threshold never suffers a step cliff at `sb_sub == lo_work`.
     let excess_sb = sb_sub.saturating_sub(lo_work);
     let root_lp_sub = metrics.phase_sub_ticks(metrics::Phase::RootLp);
@@ -273,19 +268,19 @@ pub(super) fn compute_effective_reliability_threshold(
         .saturating_add(lo_work)
         .max(1);
     let ratio_ppm = u64::try_from(
-        (u128::from(excess_sb).saturating_mul(u128::from(PPM_SCALE))) / u128::from(eff_lp),
+        (u128::from(excess_sb).saturating_mul(u128::from(super::PPM_SCALE))) / u128::from(eff_lp),
     )
     .unwrap_or(u64::MAX);
 
-    if ratio_ppm <= RAMP_RATIO_LO_PPM {
+    if ratio_ppm <= super::RAMP_RATIO_LO_PPM {
         return hi_obs;
     }
-    if ratio_ppm >= RAMP_RATIO_HI_PPM {
+    if ratio_ppm >= super::RAMP_RATIO_HI_PPM {
         return lo_obs;
     }
 
-    let span_ratio = RAMP_RATIO_HI_PPM.saturating_sub(RAMP_RATIO_LO_PPM);
-    let excess_ratio = ratio_ppm.saturating_sub(RAMP_RATIO_LO_PPM);
+    let span_ratio = super::RAMP_RATIO_HI_PPM.saturating_sub(super::RAMP_RATIO_LO_PPM);
+    let excess_ratio = ratio_ppm.saturating_sub(super::RAMP_RATIO_LO_PPM);
     let span_obs = u64::from(hi_obs.saturating_sub(lo_obs));
     let reduction = (span_obs
         .saturating_mul(excess_ratio)
@@ -308,7 +303,7 @@ pub(super) fn evaluate_probe_arms(
     tables: (&branch::PseudocostTable, &pseudocost::SteeringTable),
     ctx: ProbeEvalContext<'_>,
 ) -> EvaluatedProbe {
-    let d_gain = conditioned_cached_arm_gain(
+    let d_gain = scoring::conditioned_cached_arm_gain(
         arms.0,
         overrides.0,
         cand,
@@ -316,7 +311,7 @@ pub(super) fn evaluate_probe_arms(
         tables,
         ctx,
     );
-    let u_gain = conditioned_cached_arm_gain(
+    let u_gain = scoring::conditioned_cached_arm_gain(
         arms.1,
         overrides.1,
         cand,
@@ -332,7 +327,7 @@ pub(super) fn evaluate_probe_arms(
         Some((tables.1, st_col)),
         ctx.scoring,
     );
-    let conditioned_score = apply_pre_incumbent_nudge(
+    let conditioned_score = scoring::apply_pre_incumbent_nudge(
         base_score,
         cand,
         Some((tables.1, st_col)),

@@ -1,7 +1,5 @@
 //! Exact dyadic floating-point decoding (`mantissa * 2^exponent`) and shift-based conversion.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, Zero as _};
 
 /// Exact dyadic representation `mantissa * 2^exponent` of a finite `f64`, with `0` encoded as
@@ -66,9 +64,9 @@ impl Dyadic {
 
     /// Computes exact `self * 2^shift`, returning `None` when nonzero `self.exponent + shift < 0`
     /// or the resulting shift exceeds `u32::MAX`.
-    pub fn scaled_to(self, shift: u32) -> Option<BigInt> {
+    pub fn scaled_to(self, shift: u32) -> Option<num_bigint::BigInt> {
         if self.mantissa == 0 {
-            return Some(BigInt::zero());
+            return Some(num_bigint::BigInt::zero());
         }
         let net = i64::from(self.exponent) + i64::from(shift);
         if net < 0 {
@@ -76,49 +74,54 @@ impl Dyadic {
         }
         let left = u32::try_from(net).ok()?;
         if left == 0 {
-            Some(BigInt::from(self.mantissa))
+            Some(num_bigint::BigInt::from(self.mantissa))
         } else {
-            Some(BigInt::from(self.mantissa) << left)
+            Some(num_bigint::BigInt::from(self.mantissa) << left)
         }
     }
 
     /// Forms reduced `num / 2^shift` by bit shifting without Euclidean GCD.
-    pub fn from_bigint_shifted(num: BigInt, shift: u32) -> BigRational {
+    pub fn from_bigint_shifted(num: num_bigint::BigInt, shift: u32) -> num_rational::BigRational {
         if num.is_zero() {
-            return BigRational::zero();
+            return num_rational::BigRational::zero();
         }
         if shift == 0 {
-            return BigRational::from_integer(num);
+            return num_rational::BigRational::from_integer(num);
         }
         let tz = num.trailing_zeros().unwrap_or(0).min(u64::from(shift)) as u32;
         let reduced_num = if tz > 0 { num >> tz } else { num };
         let reduced_shift = shift - tz;
         if reduced_shift == 0 {
-            BigRational::from_integer(reduced_num)
+            num_rational::BigRational::from_integer(reduced_num)
         } else {
-            BigRational::new_raw(reduced_num, BigInt::one() << reduced_shift)
+            num_rational::BigRational::new_raw(
+                reduced_num,
+                num_bigint::BigInt::one() << reduced_shift,
+            )
         }
     }
 
-    /// Converts this dyadic value into an exact reduced [`BigRational`].
-    pub fn to_rational(self) -> BigRational {
+    /// Converts this dyadic value into an exact reduced [`num_rational::BigRational`].
+    pub fn to_rational(self) -> num_rational::BigRational {
         if self.mantissa == 0 {
-            return BigRational::zero();
+            return num_rational::BigRational::zero();
         }
         if self.exponent >= 0 {
-            BigRational::from_integer(BigInt::from(self.mantissa) << self.exponent.unsigned_abs())
+            num_rational::BigRational::from_integer(
+                num_bigint::BigInt::from(self.mantissa) << self.exponent.unsigned_abs(),
+            )
         } else {
-            BigRational::new_raw(
-                BigInt::from(self.mantissa),
-                BigInt::one() << self.exponent.unsigned_abs(),
+            num_rational::BigRational::new_raw(
+                num_bigint::BigInt::from(self.mantissa),
+                num_bigint::BigInt::one() << self.exponent.unsigned_abs(),
             )
         }
     }
 
     /// Computes exact `self - bound` as `(numerator, shift)` representing `numerator / 2^shift`.
-    pub fn sub_i64(self, bound: i64) -> (BigInt, u32) {
+    pub fn sub_i64(self, bound: i64) -> (num_bigint::BigInt, u32) {
         if self.mantissa == 0 {
-            return (BigInt::from(-i128::from(bound)), 0);
+            return (num_bigint::BigInt::from(-i128::from(bound)), 0);
         }
         if self.exponent >= 0 {
             let left = self.exponent.unsigned_abs();
@@ -126,9 +129,9 @@ impl Dyadic {
                 && let Some(shifted) = i128::from(self.mantissa).checked_shl(left)
                 && let Some(diff) = shifted.checked_sub(i128::from(bound))
             {
-                BigInt::from(diff)
+                num_bigint::BigInt::from(diff)
             } else {
-                (BigInt::from(self.mantissa) << left) - BigInt::from(bound)
+                (num_bigint::BigInt::from(self.mantissa) << left) - num_bigint::BigInt::from(bound)
             };
             return (val, 0);
         }
@@ -137,15 +140,20 @@ impl Dyadic {
             && let Some(bound_shifted) = i128::from(bound).checked_shl(shift)
             && let Some(diff) = i128::from(self.mantissa).checked_sub(bound_shifted)
         {
-            BigInt::from(diff)
+            num_bigint::BigInt::from(diff)
         } else {
-            BigInt::from(self.mantissa) - (BigInt::from(bound) << shift)
+            num_bigint::BigInt::from(self.mantissa) - (num_bigint::BigInt::from(bound) << shift)
         };
         (val, shift)
     }
 
     /// Exact test of `abs_num / 2^shift > 2^exponent / factor` for `abs_num >= 0` and `factor > 0`.
-    pub fn exceeds_scaled_unit(abs_num: &BigInt, shift: u32, factor: u64, exponent: i32) -> bool {
+    pub fn exceeds_scaled_unit(
+        abs_num: &num_bigint::BigInt,
+        shift: u32,
+        factor: u64,
+        exponent: i32,
+    ) -> bool {
         if abs_num.is_zero() {
             return false;
         }

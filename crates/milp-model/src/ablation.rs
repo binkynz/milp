@@ -1,6 +1,6 @@
 //! Canonical solver component identifiers and deterministic ablation overrides.
 //!
-//! Provides finite [`EnumIndex`] enums for presolve passes, cutting-plane
+//! Provides finite [`enum_table::EnumIndex`] enums for presolve passes, cutting-plane
 //! families, primal heuristic rules, and symmetry-breaking mechanisms, paired
 //! with integer per-mille effort scaling via [`AblationOverrides`] so ablations
 //! introduce zero floating-point drift.
@@ -11,8 +11,8 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
-use crate::kernel::dive::DiveArm;
-use crate::kernel::enum_table::EnumIndex;
+use crate::kernel::dive;
+use crate::kernel::enum_table;
 
 /// Error returned when parsing a component identifier from text fails.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -26,7 +26,7 @@ pub struct ParseComponentError {
 
 macro_rules! impl_enum_codec {
     ($ty:ty, $kind:literal) => {
-        impl EnumIndex for $ty {
+        impl enum_table::EnumIndex for $ty {
             const COUNT: usize = Self::COUNT;
             fn index(self) -> usize {
                 Self::index(self)
@@ -174,7 +174,7 @@ pub enum HeurRuleId {
     /// Two-stage linear feasibility pump.
     FeasibilityPump,
     /// Eight-arm LP-guided diving rule.
-    Dive(DiveArm),
+    Dive(dive::DiveArm),
     /// Relaxation-enforced neighborhood search prior to incumbents.
     Rens,
     /// Relaxation-induced neighborhood search.
@@ -207,14 +207,14 @@ impl HeurRuleId {
         Self::FeasibilityJump,
         Self::CutoffJump,
         Self::FeasibilityPump,
-        Self::Dive(DiveArm::Fractional),
-        Self::Dive(DiveArm::Coefficient),
-        Self::Dive(DiveArm::VectorLength),
-        Self::Dive(DiveArm::Linesearch),
-        Self::Dive(DiveArm::Guided),
-        Self::Dive(DiveArm::BasisRoom),
-        Self::Dive(DiveArm::Conflict),
-        Self::Dive(DiveArm::Pseudocost),
+        Self::Dive(dive::DiveArm::Fractional),
+        Self::Dive(dive::DiveArm::Coefficient),
+        Self::Dive(dive::DiveArm::VectorLength),
+        Self::Dive(dive::DiveArm::Linesearch),
+        Self::Dive(dive::DiveArm::Guided),
+        Self::Dive(dive::DiveArm::BasisRoom),
+        Self::Dive(dive::DiveArm::Conflict),
+        Self::Dive(dive::DiveArm::Pseudocost),
         Self::Rens,
         Self::Rins,
         Self::Crossover,
@@ -415,13 +415,10 @@ impl AblationOverrides {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AblationOverrides, ComponentId, CutFamily, HeurRuleId, PresolveRuleId, SymmetryKind,
-    };
-    use crate::kernel::enum_table::EnumIndex;
+    use crate::kernel::enum_table;
 
     fn assert_enum_bijection<
-        T: EnumIndex + std::fmt::Display + std::str::FromStr + std::fmt::Debug,
+        T: enum_table::EnumIndex + std::fmt::Display + std::str::FromStr + std::fmt::Debug,
     >(
         all: &[T],
     ) where
@@ -441,30 +438,32 @@ mod tests {
 
     #[test]
     fn all_component_enums_satisfy_index_and_codec_round_trip() {
-        assert_enum_bijection(&PresolveRuleId::ALL);
-        assert_enum_bijection(&CutFamily::ALL);
-        assert_enum_bijection(&HeurRuleId::ALL);
-        assert_enum_bijection(&SymmetryKind::ALL);
+        assert_enum_bijection(&super::PresolveRuleId::ALL);
+        assert_enum_bijection(&super::CutFamily::ALL);
+        assert_enum_bijection(&super::HeurRuleId::ALL);
+        assert_enum_bijection(&super::SymmetryKind::ALL);
 
         let ids = [
-            ComponentId::Presolve(PresolveRuleId::Probing),
-            ComponentId::Cut(CutFamily::Cglp),
-            ComponentId::Heur(HeurRuleId::Dive(crate::kernel::dive::DiveArm::Fractional)),
-            ComponentId::Symmetry(SymmetryKind::DynamicOrbital),
+            super::ComponentId::Presolve(super::PresolveRuleId::Probing),
+            super::ComponentId::Cut(super::CutFamily::Cglp),
+            super::ComponentId::Heur(super::HeurRuleId::Dive(
+                crate::kernel::dive::DiveArm::Fractional,
+            )),
+            super::ComponentId::Symmetry(super::SymmetryKind::DynamicOrbital),
         ];
         for id in ids {
-            let parsed: ComponentId = id.to_string().parse().expect("component round-trip");
+            let parsed: super::ComponentId = id.to_string().parse().expect("component round-trip");
             assert_eq!(parsed, id);
         }
-        assert!("missing_colon".parse::<ComponentId>().is_err());
-        assert!("unknown:foo".parse::<ComponentId>().is_err());
+        assert!("missing_colon".parse::<super::ComponentId>().is_err());
+        assert!("unknown:foo".parse::<super::ComponentId>().is_err());
     }
 
     #[test]
     fn ablation_overrides_gate_and_scale_budgets_deterministically() {
-        let mut overrides = AblationOverrides::default();
-        let cut = ComponentId::Cut(CutFamily::Gomory);
-        let probe = ComponentId::Presolve(PresolveRuleId::Probing);
+        let mut overrides = super::AblationOverrides::default();
+        let cut = super::ComponentId::Cut(super::CutFamily::Gomory);
+        let probe = super::ComponentId::Presolve(super::PresolveRuleId::Probing);
 
         assert!(overrides.is_enabled(cut));
         assert_eq!(overrides.scale_per_mille(cut), 1_000);
@@ -497,20 +496,25 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn ablation_overrides_serde_json_round_trip() {
-        let mut overrides = AblationOverrides::default();
-        overrides.disable(ComponentId::Presolve(PresolveRuleId::Indicator));
-        overrides.set_scale(ComponentId::Cut(CutFamily::Mir), 250);
+        let mut overrides = super::AblationOverrides::default();
+        overrides.disable(super::ComponentId::Presolve(
+            super::PresolveRuleId::Indicator,
+        ));
+        overrides.set_scale(super::ComponentId::Cut(super::CutFamily::Mir), 250);
         overrides.set_scale(
-            ComponentId::Heur(HeurRuleId::Dive(crate::kernel::dive::DiveArm::Guided)),
+            super::ComponentId::Heur(super::HeurRuleId::Dive(
+                crate::kernel::dive::DiveArm::Guided,
+            )),
             1_500,
         );
 
         let json = serde_json::to_string(&overrides).expect("serialize AblationOverrides");
-        let parsed: AblationOverrides =
+        let parsed: super::AblationOverrides =
             serde_json::from_str(&json).expect("deserialize AblationOverrides");
         assert_eq!(parsed, overrides);
 
-        let empty: AblationOverrides = serde_json::from_str("{}").expect("empty JSON default");
-        assert_eq!(empty, AblationOverrides::default());
+        let empty: super::AblationOverrides =
+            serde_json::from_str("{}").expect("empty JSON default");
+        assert_eq!(empty, super::AblationOverrides::default());
     }
 }

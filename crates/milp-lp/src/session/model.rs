@@ -3,21 +3,20 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
 use milp_exact::number;
 use milp_simplex::{model as simplex_model, policy as simplex_policy, session as simplex_session};
 
-use crate::{LpError, LpSense, MirrorObjective, MirrorRow, MirrorView, Row, Var, scale};
+use crate::scale;
 
 /// Owned scaled-space mirror model kept synchronized with the live simplex session.
 pub struct SessionModel {
     col_ids: Vec<simplex_model::column::Id>,
     row_ids: Vec<Option<simplex_model::row::Id>>,
     prime_bounds: Vec<(Option<i64>, Option<i64>)>,
-    rows: Vec<MirrorRow>,
-    objective: MirrorObjective,
+    rows: Vec<crate::MirrorRow>,
+    objective: crate::MirrorObjective,
     col_scales: Vec<number::Rational>,
     scale_gen: u64,
 }
@@ -27,8 +26,8 @@ impl SessionModel {
         col_ids: Vec<simplex_model::column::Id>,
         row_ids: Vec<Option<simplex_model::row::Id>>,
         prime_bounds: Vec<(Option<i64>, Option<i64>)>,
-        rows: Vec<MirrorRow>,
-        objective: MirrorObjective,
+        rows: Vec<crate::MirrorRow>,
+        objective: crate::MirrorObjective,
         col_scales: Vec<number::Rational>,
     ) -> Self {
         Self {
@@ -74,13 +73,13 @@ impl SessionModel {
 
     /// Scaled mirror rows.
     #[must_use]
-    pub fn rows(&self) -> &[MirrorRow] {
+    pub fn rows(&self) -> &[crate::MirrorRow] {
         &self.rows
     }
 
     /// Scaled mirror objective.
     #[must_use]
-    pub const fn objective(&self) -> &MirrorObjective {
+    pub const fn objective(&self) -> &crate::MirrorObjective {
         &self.objective
     }
 
@@ -96,10 +95,10 @@ impl SessionModel {
         self.scale_gen
     }
 
-    /// Returns a borrowed [`MirrorView`] over this model.
+    /// Returns a borrowed [`crate::MirrorView`] over this model.
     #[must_use]
-    pub fn as_view(&self) -> MirrorView<'_> {
-        MirrorView {
+    pub fn as_view(&self) -> crate::MirrorView<'_> {
+        crate::MirrorView {
             prime_bounds: &self.prime_bounds,
             rows: &self.rows,
             objective: &self.objective,
@@ -112,7 +111,7 @@ impl SessionModel {
     #[must_use]
     pub fn unscaled_bounds(
         &self,
-        var: Var,
+        var: crate::Var,
     ) -> Option<(Option<number::Rational>, Option<number::Rational>)> {
         let &(lo_opt, hi_opt) = self.prime_bounds.get(var.index())?;
         let cs = self.col_scales.get(var.index())?;
@@ -147,7 +146,7 @@ impl SessionModel {
     }
 
     pub(super) fn push_empty_row(&mut self) {
-        self.rows.push(MirrorRow {
+        self.rows.push(crate::MirrorRow {
             terms: Vec::new(),
             range: None,
             scale: number::Rational::one(),
@@ -183,8 +182,8 @@ impl SessionModel {
     pub(super) fn swap_rescaled(
         &mut self,
         next_bounds: Vec<(Option<i64>, Option<i64>)>,
-        next_rows: Vec<MirrorRow>,
-        next_obj: MirrorObjective,
+        next_rows: Vec<crate::MirrorRow>,
+        next_obj: crate::MirrorObjective,
         next_scales: Vec<number::Rational>,
     ) -> RescaledParts {
         RescaledParts {
@@ -198,8 +197,8 @@ impl SessionModel {
     pub(super) fn restore_rescaled(
         &mut self,
         full_bounds: Vec<(Option<i64>, Option<i64>)>,
-        rows: Vec<MirrorRow>,
-        obj: MirrorObjective,
+        rows: Vec<crate::MirrorRow>,
+        obj: crate::MirrorObjective,
         col_scales: Vec<number::Rational>,
         scale_gen: u64,
     ) {
@@ -214,8 +213,8 @@ impl SessionModel {
 /// Previous mirror scaling state returned by `SessionModel::swap_rescaled`.
 pub(super) struct RescaledParts {
     pub(super) full_bounds: Vec<(Option<i64>, Option<i64>)>,
-    pub(super) rows: Vec<MirrorRow>,
-    pub(super) obj: MirrorObjective,
+    pub(super) rows: Vec<crate::MirrorRow>,
+    pub(super) obj: crate::MirrorObjective,
     pub(super) col_scales: Vec<number::Rational>,
 }
 
@@ -230,10 +229,10 @@ pub type RebuiltSimplexSession = (
 /// simplex policy.
 pub(crate) fn rebuild_simplex_session(
     prime_bounds: &[(Option<i64>, Option<i64>)],
-    rows: &[MirrorRow],
-    obj: &MirrorObjective,
+    rows: &[crate::MirrorRow],
+    obj: &crate::MirrorObjective,
     policy: simplex_policy::SimplexPolicy,
-) -> Result<RebuiltSimplexSession, LpError> {
+) -> Result<RebuiltSimplexSession, crate::LpError> {
     let mut pb = simplex_model::builder::Builder::new();
     let mut col_ids = Vec::with_capacity(prime_bounds.len());
     for &(lo, hi) in prime_bounds {
@@ -276,27 +275,29 @@ pub(crate) fn rebuild_simplex_session(
 }
 
 pub(super) fn scale_rational_mirror_row(
-    terms: &[(Var, number::Rational)],
+    terms: &[(crate::Var, number::Rational)],
     lower: Option<&number::Rational>,
     upper: Option<&number::Rational>,
     col_scales: &[number::Rational],
-) -> Result<MirrorRow, LpError> {
+) -> Result<crate::MirrorRow, crate::LpError> {
     if let (Some(lo), Some(hi)) = (lower, upper)
         && lo > hi
     {
-        return Err(LpError::EmptyBounds);
+        return Err(crate::LpError::EmptyBounds);
     }
 
     let num_vars = col_scales.len();
-    let mut combined: BTreeMap<usize, BigRational> = BTreeMap::new();
+    let mut combined: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
     for (v, c) in terms {
         if v.index() >= num_vars {
-            return Err(LpError::UnknownVar(*v));
+            return Err(crate::LpError::UnknownVar(*v));
         }
         if c.is_zero() {
             continue;
         }
-        let cs = col_scales.get(v.index()).ok_or(LpError::UnknownVar(*v))?;
+        let cs = col_scales
+            .get(v.index())
+            .ok_or(crate::LpError::UnknownVar(*v))?;
         let term_rat = c.to_big_rational() / cs.to_big_rational();
         let next = match combined.remove(&v.index()) {
             Some(prev) => prev + term_rat,
@@ -311,9 +312,9 @@ pub(super) fn scale_rational_mirror_row(
         if lower.is_some_and(number::Rational::is_positive)
             || upper.is_some_and(number::Rational::is_negative)
         {
-            return Err(LpError::UnreachableRow);
+            return Err(crate::LpError::UnreachableRow);
         }
-        return Ok(MirrorRow {
+        return Ok(crate::MirrorRow {
             terms: Vec::new(),
             range: None,
             scale: number::Rational::one(),
@@ -327,7 +328,7 @@ pub(super) fn scale_rational_mirror_row(
         scale::scale_rational_row_with_scale(rat_iter, lower.cloned(), upper.cloned())?;
     let domain_range = scale::opt_bounds_to_domain_range(scaled.lower, scaled.upper)?;
 
-    Ok(MirrorRow {
+    Ok(crate::MirrorRow {
         terms: scaled.terms,
         range: Some(domain_range),
         scale: factor,
@@ -337,44 +338,44 @@ pub(super) fn scale_rational_mirror_row(
 pub(super) fn append_rational_row(
     model: &mut SessionModel,
     session: &mut simplex_session::Session,
-    terms: &[(Var, number::Rational)],
+    terms: &[(crate::Var, number::Rational)],
     lower: Option<&number::Rational>,
     upper: Option<&number::Rational>,
-) -> Result<Row, LpError> {
-    let slot = u32::try_from(model.num_rows()).map_err(|_| LpError::Overflow)?;
+) -> Result<crate::Row, crate::LpError> {
+    let slot = u32::try_from(model.num_rows()).map_err(|_| crate::LpError::Overflow)?;
     let row = scale_rational_mirror_row(terms, lower, upper, model.col_scales())?;
     if row.terms.is_empty() || row.range.is_none() {
         model.push_empty_row();
-        return Ok(Row::from_slot(slot));
+        return Ok(crate::Row::from_slot(slot));
     }
     let Some(range) = row.range else {
         model.push_empty_row();
-        return Ok(Row::from_slot(slot));
+        return Ok(crate::Row::from_slot(slot));
     };
     let st = simplex_terms(&row.terms, model.col_ids())?;
     let rid = session
         .append_row(st, range)
-        .map_err(|e| LpError::Simplex {
+        .map_err(|e| crate::LpError::Simplex {
             detail: e.to_string(),
         })?;
     model.rows.push(row);
     model.row_ids.push(Some(rid));
 
-    Ok(Row::from_slot(slot))
+    Ok(crate::Row::from_slot(slot))
 }
 
 pub(super) fn replace_objective(
     model: &mut SessionModel,
     session: &mut simplex_session::Session,
-    sense: LpSense,
-    terms: &[(Var, number::Rational)],
+    sense: crate::LpSense,
+    terms: &[(crate::Var, number::Rational)],
     constant: &number::Rational,
-) -> Result<(), LpError> {
+) -> Result<(), crate::LpError> {
     let num_vars = model.num_vars();
     let mut mapped = Vec::with_capacity(terms.len());
     for (v, c) in terms {
         if v.index() >= num_vars {
-            return Err(LpError::UnknownVar(*v));
+            return Err(crate::LpError::UnknownVar(*v));
         }
         mapped.push((v.index(), c.clone()));
     }
@@ -382,7 +383,7 @@ pub(super) fn replace_objective(
     let st = simplex_terms(&next_obj.terms, model.col_ids())?;
     session
         .replace_objective(st)
-        .map_err(|e| LpError::Simplex {
+        .map_err(|e| crate::LpError::Simplex {
             detail: e.to_string(),
         })?;
     model.objective = next_obj;
@@ -393,12 +394,12 @@ pub(super) fn replace_objective(
 fn simplex_terms(
     terms: &[(usize, i64)],
     col_ids: &[simplex_model::column::Id],
-) -> Result<simplex_model::term::Terms, LpError> {
+) -> Result<simplex_model::term::Terms, crate::LpError> {
     let mapped = terms
         .iter()
         .filter_map(|&(slot, coeff)| col_ids.get(slot).copied().map(|sid| (sid, coeff)));
 
-    simplex_model::term::Terms::from_values(mapped).map_err(|e| LpError::Simplex {
+    simplex_model::term::Terms::from_values(mapped).map_err(|e| crate::LpError::Simplex {
         detail: e.to_string(),
     })
 }

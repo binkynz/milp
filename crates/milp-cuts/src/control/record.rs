@@ -4,13 +4,7 @@ use milp_exact::number;
 use milp_model::kernel::cut;
 use milp_model::policy;
 
-use super::{
-    BranchTransition, ContextMode, CutLoopController, CutLoopDecision, CutSchedulerState,
-    MIN_FAMILY_FLOOR_WORK, MIN_ROI_PPM, RETIRE_ZERO_ROUNDS, SMOOTH_ROI_PIVOT_ROWS, StopReason,
-    TINY_WORK_FLOOR, WAKE_REL_GAIN, WorkerRoundSummary,
-};
-
-impl CutLoopController {
+impl super::CutLoopController {
     /// into branching with `cuts_active == false`.
     pub fn record_round(
         &mut self,
@@ -20,7 +14,7 @@ impl CutLoopController {
         new_bound: Option<&number::Rational>,
         incumbent_bound: Option<&number::Rational>,
         cancelled: bool,
-    ) -> CutLoopDecision {
+    ) -> super::CutLoopDecision {
         self.record_round_with_roi_work(
             cuts_applied,
             nnz_applied,
@@ -41,13 +35,13 @@ impl CutLoopController {
         new_bound: Option<&number::Rational>,
         incumbent_bound: Option<&number::Rational>,
         cancelled: bool,
-    ) -> CutLoopDecision {
+    ) -> super::CutLoopDecision {
         let (sep_work, roi_work) = work;
         if cancelled {
-            return CutLoopDecision::Stop(self.finish(StopReason::Cancelled));
+            return super::CutLoopDecision::Stop(self.finish(super::StopReason::Cancelled));
         }
         if !self.state.cuts_active {
-            return CutLoopDecision::Stop(self.finish(StopReason::Disabled));
+            return super::CutLoopDecision::Stop(self.finish(super::StopReason::Disabled));
         }
 
         self.state.counters.rounds_completed =
@@ -77,7 +71,7 @@ impl CutLoopController {
             self.ledger.remaining_total_work =
                 self.ledger.remaining_total_work.saturating_sub(sep_work);
             self.state.counters.zero_rounds = self.state.counters.zero_rounds.saturating_add(1);
-            return CutLoopDecision::Stop(self.finish(StopReason::NoCutsFound));
+            return super::CutLoopDecision::Stop(self.finish(super::StopReason::NoCutsFound));
         }
         self.state.counters.zero_rounds = 0;
 
@@ -91,36 +85,36 @@ impl CutLoopController {
             self.state.last_bound = Some(b.clone());
         }
         if self.ledger.remaining_total_work == 0 {
-            return CutLoopDecision::Stop(self.finish(StopReason::BudgetExhausted));
+            return super::CutLoopDecision::Stop(self.finish(super::StopReason::BudgetExhausted));
         }
 
         let dom_lp_share =
-            (self.ledger.cumulative_lp_work.saturating_mul(5) / 8).max(TINY_WORK_FLOOR);
-        let cut_dominated = self.shape.mode == ContextMode::Root
+            (self.ledger.cumulative_lp_work.saturating_mul(5) / 8).max(super::TINY_WORK_FLOOR);
+        let cut_dominated = self.shape.mode == super::ContextMode::Root
             && self.state.counters.rounds_completed >= 2
             && tail_eval.tail_off
             && !tail_eval.strict_positive_gain
             && self.state.totals.work_spent > dom_lp_share;
         if cut_dominated {
-            return CutLoopDecision::Stop(self.finish(StopReason::BudgetExhausted));
+            return super::CutLoopDecision::Stop(self.finish(super::StopReason::BudgetExhausted));
         }
 
         let resolve_stall_cap = self
             .ledger
             .root_lp_work
             .saturating_mul(2)
-            .max(TINY_WORK_FLOOR);
+            .max(super::TINY_WORK_FLOOR);
         if !tail_eval.tail_off {
             self.state.counters.stagnant_rounds = 0;
             self.ledger.stagnant_lp_resolve_work = 0;
-        } else if self.shape.mode == ContextMode::Root && tail_eval.strict_positive_gain {
+        } else if self.shape.mode == super::ContextMode::Root && tail_eval.strict_positive_gain {
             self.state.counters.stagnant_rounds = 0;
             self.ledger.stagnant_lp_resolve_work = self
                 .ledger
                 .stagnant_lp_resolve_work
                 .saturating_add(lp_resolve_work);
             if self.ledger.stagnant_lp_resolve_work >= resolve_stall_cap {
-                return CutLoopDecision::Stop(self.finish(StopReason::TailOff));
+                return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
             }
             self.state.strategy = escalate_strategy(self.state.strategy);
         } else {
@@ -134,25 +128,25 @@ impl CutLoopController {
                 self.ledger
                     .root_lp_work
                     .max(self.cfg.policy.budget.work_cap_floor.sub_ticks() / 2)
-                    .max(TINY_WORK_FLOOR)
+                    .max(super::TINY_WORK_FLOOR)
             } else {
                 resolve_stall_cap
             };
             if self.state.counters.stagnant_rounds
                 >= self.cfg.policy.tail_off.stagnation_rounds.get()
-                || (self.shape.mode == ContextMode::Root
+                || (self.shape.mode == super::ContextMode::Root
                     && self.ledger.stagnant_lp_resolve_work >= zero_gain_resolve_cap)
             {
-                return CutLoopDecision::Stop(self.finish(StopReason::TailOff));
+                return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
             }
             self.state.strategy = escalate_strategy(self.state.strategy);
         }
 
         if self.state.counters.rounds_completed >= self.effective_max_rounds() {
-            return CutLoopDecision::Stop(self.finish(StopReason::MaxRounds));
+            return super::CutLoopDecision::Stop(self.finish(super::StopReason::MaxRounds));
         }
 
-        CutLoopDecision::Continue {
+        super::CutLoopDecision::Continue {
             strategy: self.state.strategy,
             next_budget: self.next_round_budget(),
         }
@@ -162,7 +156,10 @@ impl CutLoopController {
     ///
     /// Aggregates total cuts, nonzeros, and work across workers and advances `dst.counters.zero_rounds` by
     /// **at most 1** per round/epoch rather than summing worker round counts.
-    pub fn merge_workers(dst: &mut CutSchedulerState, workers: &[WorkerRoundSummary]) {
+    pub fn merge_workers(
+        dst: &mut super::CutSchedulerState,
+        workers: &[super::WorkerRoundSummary],
+    ) {
         let mut total_cuts = 0_usize;
         let mut total_nnz = 0_usize;
         let mut total_work = 0_u64;
@@ -193,7 +190,7 @@ impl CutLoopController {
     }
 
     fn step_family_cooldowns(&mut self, rel_gain: f64) {
-        let wake_early = rel_gain.is_finite() && rel_gain >= WAKE_REL_GAIN;
+        let wake_early = rel_gain.is_finite() && rel_gain >= super::WAKE_REL_GAIN;
         for slot in cut::SeparatorSlot::ALL {
             let idx = slot.bit() as usize;
             let ran = self
@@ -209,7 +206,7 @@ impl CutLoopController {
                 continue;
             }
             if let Some(track) = self.state.family_track_mut(slot) {
-                if track.zero_streak >= RETIRE_ZERO_ROUNDS {
+                if track.zero_streak >= super::RETIRE_ZERO_ROUNDS {
                     continue;
                 }
                 if track.cooldown_left > 0 {
@@ -335,9 +332,9 @@ impl CutLoopController {
         }
     }
 
-    fn finish(&mut self, reason: StopReason) -> BranchTransition {
+    fn finish(&mut self, reason: super::StopReason) -> super::BranchTransition {
         self.state.cuts_active = false;
-        BranchTransition {
+        super::BranchTransition {
             cuts_active: false,
             reason,
             rounds_completed: self.state.counters.rounds_completed,
@@ -355,21 +352,23 @@ struct TailOffEval {
 
 pub(super) fn compute_total_cut_work(
     policy: policy::CutsPolicy,
-    mode: ContextMode,
+    mode: super::ContextMode,
     root_lp_work: u64,
     roi_factor_ppm: u64,
 ) -> u64 {
     let floor_work = policy.budget.work_cap_floor.sub_ticks();
     match mode {
-        ContextMode::Root => {
+        super::ContextMode::Root => {
             let mult = u64::from(policy.budget.work_cap_multiple.get());
-            let lp_scaled = root_lp_work.saturating_mul(mult).max(TINY_WORK_FLOOR);
+            let lp_scaled = root_lp_work
+                .saturating_mul(mult)
+                .max(super::TINY_WORK_FLOOR);
             let raw = if floor_work == 0 {
                 lp_scaled
             } else {
                 let root_floor = root_lp_work
                     .saturating_mul(4)
-                    .clamp(TINY_WORK_FLOOR, floor_work);
+                    .clamp(super::TINY_WORK_FLOOR, floor_work);
                 lp_scaled.max(root_floor)
             };
             let scaled = u64::try_from(
@@ -377,14 +376,16 @@ pub(super) fn compute_total_cut_work(
             )
             .unwrap_or(raw);
 
-            scaled.max(TINY_WORK_FLOOR)
+            scaled.max(super::TINY_WORK_FLOOR)
         }
-        ContextMode::TreeNode { .. } => {
+        super::ContextMode::TreeNode { .. } => {
             let mult_work =
                 root_lp_work.saturating_mul(u64::from(policy.budget.work_cap_multiple.get()));
             let scaled_mult = mult_work.saturating_mul(roi_factor_ppm) / 1_000_000;
 
-            scaled_mult.max(floor_work).max(MIN_FAMILY_FLOOR_WORK)
+            scaled_mult
+                .max(floor_work)
+                .max(super::MIN_FAMILY_FLOOR_WORK)
         }
     }
 }
@@ -394,11 +395,11 @@ pub(super) fn compute_total_cut_work(
 #[must_use]
 pub fn smooth_row_roi_ppm(row_count: usize) -> u64 {
     let rows = u128::try_from(row_count).unwrap_or(u128::MAX);
-    let num = SMOOTH_ROI_PIVOT_ROWS.saturating_mul(1_000_000);
-    let den = SMOOTH_ROI_PIVOT_ROWS.saturating_add(rows).max(1);
-    let scaled = u64::try_from(num / den).unwrap_or(MIN_ROI_PPM);
+    let num = super::SMOOTH_ROI_PIVOT_ROWS.saturating_mul(1_000_000);
+    let den = super::SMOOTH_ROI_PIVOT_ROWS.saturating_add(rows).max(1);
+    let scaled = u64::try_from(num / den).unwrap_or(super::MIN_ROI_PPM);
 
-    scaled.clamp(MIN_ROI_PPM, 1_000_000)
+    scaled.clamp(super::MIN_ROI_PPM, 1_000_000)
 }
 
 const fn escalate_strategy(current: policy::CutStrategy) -> policy::CutStrategy {

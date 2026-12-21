@@ -6,10 +6,9 @@ use std::collections::BTreeMap;
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
-use super::RawClique;
-use super::cover::{FamilyMember, FamilyTag};
-use super::cover_index::CoverIndex;
-use super::fix::literal_node_id;
+use super::cover;
+use super::cover_index;
+use super::fix;
 use crate::working;
 
 pub(super) struct KnapsackRowMeta {
@@ -22,8 +21,8 @@ pub(super) fn emit_knapsack_cliques(
     bin_terms: &[(u32, i64)],
     norm_rhs: i128,
     meta: KnapsackRowMeta,
-    raw: &mut Vec<RawClique>,
-    index: &mut CoverIndex,
+    raw: &mut Vec<super::RawClique>,
+    index: &mut cover_index::CoverIndex,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
@@ -68,7 +67,7 @@ pub(super) fn emit_knapsack_cliques(
             lits.sort_unstable();
             lits.dedup();
             if lits.len() >= 2 {
-                raw.push(RawClique {
+                raw.push(super::RawClique {
                     members: lits,
                     sense: kernel::structure::CliqueSense::AtMostOne,
                     orig_id: meta.orig_id,
@@ -104,7 +103,7 @@ pub(super) fn emit_knapsack_cliques(
     let family = distinct
         .then(|| u32::try_from(index.families.len()).ok())
         .flatten();
-    let tag = |member| family.map(|family| FamilyTag { family, member });
+    let tag = |member| family.map(|family| cover::FamilyTag { family, member });
     let mut reach: Vec<usize> = Vec::new();
     let mut primary: Vec<_> = bin_weights
         .iter()
@@ -114,13 +113,13 @@ pub(super) fn emit_knapsack_cliques(
     primary.sort_unstable();
     primary.dedup();
     if primary.len() >= 2 {
-        raw.push(RawClique {
+        raw.push(super::RawClique {
             members: primary,
             sense: kernel::structure::CliqueSense::AtMostOne,
             orig_id: meta.orig_id,
             linear_row_idx: Some(meta.linear_row_idx),
             pure_at_most_one: false,
-            family: tag(FamilyMember::Primary),
+            family: tag(cover::FamilyMember::Primary),
         });
     }
     let mut m = cutoff;
@@ -158,13 +157,13 @@ pub(super) fn emit_knapsack_cliques(
         star.sort_unstable();
         star.dedup();
         if star.len() >= 2 {
-            raw.push(RawClique {
+            raw.push(super::RawClique {
                 members: star,
                 sense: kernel::structure::CliqueSense::AtMostOne,
                 orig_id: meta.orig_id,
                 linear_row_idx: Some(meta.linear_row_idx),
                 pure_at_most_one: false,
-                family: tag(FamilyMember::Star(reach.len())),
+                family: tag(cover::FamilyMember::Star(reach.len())),
             });
         }
         reach.push(m);
@@ -180,7 +179,7 @@ pub(super) fn emit_knapsack_cliques(
 
 pub(super) fn extract_cardinality_cliques(
     ws: &working::Working,
-    raw: &mut Vec<RawClique>,
+    raw: &mut Vec<super::RawClique>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
@@ -225,7 +224,7 @@ pub(super) fn extract_cardinality_cliques(
         members.sort_unstable();
         members.dedup();
         if members.len() >= 2 {
-            raw.push(RawClique {
+            raw.push(super::RawClique {
                 members,
                 sense,
                 orig_id: card.orig_id,
@@ -250,7 +249,7 @@ pub(super) fn find_subsuming_clique(
 ) -> Option<usize> {
     let mut best_list: Option<&[usize]> = None;
     for &lit in members {
-        let list = lit_to_kept.get(&literal_node_id(lit))?;
+        let list = lit_to_kept.get(&fix::literal_node_id(lit))?;
         if best_list.is_none_or(|cur| list.len() < cur.len()) {
             best_list = Some(list.as_slice());
         }

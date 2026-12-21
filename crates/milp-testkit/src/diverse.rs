@@ -7,11 +7,7 @@
 use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
 
-use crate::SplitMix64;
-use crate::oracle::{
-    ColumnSpec, HoldSpec, ObjectiveSpec, RowSpec, SmallMilp, check_integer_assignment,
-    eval_terms_i128, range_holds_i128,
-};
+use crate::{oracle, prng};
 
 /// Structural archetype for generated diverse MILP test fixtures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +54,7 @@ impl DiverseArchetype {
 /// Checks whether an integer assignment `point` satisfies all column bounds, linear rows,
 /// indicator constraints, and cardinality constraints of `spec` using exact `i128` arithmetic.
 #[must_use]
-pub fn check_mixed_witness_feasible(spec: &SmallMilp, point: &[i64]) -> bool {
+pub fn check_mixed_witness_feasible(spec: &oracle::SmallMilp, point: &[i64]) -> bool {
     if point.len() != spec.columns.len() {
         return false;
     }
@@ -68,8 +64,8 @@ pub fn check_mixed_witness_feasible(spec: &SmallMilp, point: &[i64]) -> bool {
         }
     }
     for row in &spec.rows {
-        let act = eval_terms_i128(&row.terms, point);
-        if !range_holds_i128(row.range, act) {
+        let act = oracle::eval_terms_i128(&row.terms, point);
+        if !oracle::range_holds_i128(row.range, act) {
             return false;
         }
     }
@@ -81,8 +77,8 @@ pub fn check_mixed_witness_feasible(spec: &SmallMilp, point: &[i64]) -> bool {
             constraint::ActiveOn::One => lit == 1,
             constraint::ActiveOn::Zero => lit == 0,
         };
-        let act = eval_terms_i128(&ind.terms, point);
-        let payload_ok = range_holds_i128(ind.range, act);
+        let act = oracle::eval_terms_i128(&ind.terms, point);
+        let payload_ok = oracle::range_holds_i128(ind.range, act);
         let ok = match ind.mode {
             constraint::IndicatorMode::If => !active || payload_ok,
             constraint::IndicatorMode::OnlyIf => !payload_ok || active,
@@ -120,7 +116,7 @@ pub fn check_mixed_witness_feasible(spec: &SmallMilp, point: &[i64]) -> bool {
 /// For pure-integer models within the enumeration budget (512 points), enumerates every feasible
 /// integer assignment. Otherwise falls back to `anchor` plus the all-zero vector when feasible.
 #[must_use]
-pub fn collect_witnesses(spec: &SmallMilp, anchor: &[i64]) -> Vec<Vec<i128>> {
+pub fn collect_witnesses(spec: &oracle::SmallMilp, anchor: &[i64]) -> Vec<Vec<i128>> {
     let has_cont = spec
         .columns
         .iter()
@@ -128,7 +124,7 @@ pub fn collect_witnesses(spec: &SmallMilp, anchor: &[i64]) -> Vec<Vec<i128>> {
     let mut witnesses: Vec<Vec<i128>> = Vec::new();
     if !has_cont && let Some(all_feas) = spec.enumerate_feasible_integer_points(512) {
         for pt in all_feas {
-            assert!(check_integer_assignment(spec, &pt));
+            assert!(oracle::check_integer_assignment(spec, &pt));
             witnesses.push(pt.into_iter().map(i128::from).collect());
         }
     }
@@ -143,7 +139,7 @@ pub fn collect_witnesses(spec: &SmallMilp, anchor: &[i64]) -> Vec<Vec<i128>> {
 }
 
 fn push_range_row_from_anchor(
-    rows: &mut Vec<RowSpec>,
+    rows: &mut Vec<oracle::RowSpec>,
     terms: Vec<(usize, i64)>,
     anchor: &[i64],
     kind: u64,
@@ -154,7 +150,7 @@ fn push_range_row_from_anchor(
     if terms.is_empty() {
         return;
     }
-    let Some(act) = i64::try_from(eval_terms_i128(&terms, anchor)).ok() else {
+    let Some(act) = i64::try_from(oracle::eval_terms_i128(&terms, anchor)).ok() else {
         return;
     };
     let s_lo = slack_lo.max(0);
@@ -186,13 +182,13 @@ fn push_range_row_from_anchor(
         }
         _ => domain::Range::Equal(act),
     };
-    rows.push(RowSpec { terms, range });
+    rows.push(oracle::RowSpec { terms, range });
 }
 
 fn build_pure_integer(
-    rng: &mut SplitMix64,
-    columns: &mut Vec<ColumnSpec>,
-    rows: &mut Vec<RowSpec>,
+    rng: &mut prng::SplitMix64,
+    columns: &mut Vec<oracle::ColumnSpec>,
+    rows: &mut Vec<oracle::RowSpec>,
     anchor: &mut Vec<i64>,
     point: &mut Vec<f64>,
 ) {
@@ -203,7 +199,7 @@ fn build_pure_integer(
         } else {
             (rng.range_i64(-2, 0), rng.range_i64(1, 3))
         };
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: lo,
             upper: hi,
             kind: column::Integrality::Integer,
@@ -242,9 +238,9 @@ fn build_pure_integer(
 }
 
 fn build_mixed_vub_flow(
-    rng: &mut SplitMix64,
-    columns: &mut Vec<ColumnSpec>,
-    rows: &mut Vec<RowSpec>,
+    rng: &mut prng::SplitMix64,
+    columns: &mut Vec<oracle::ColumnSpec>,
+    rows: &mut Vec<oracle::RowSpec>,
     anchor: &mut Vec<i64>,
     point: &mut Vec<f64>,
 ) {
@@ -252,7 +248,7 @@ fn build_mixed_vub_flow(
     let n_flow = rng.range_usize(1, 2);
     let cont_mode = rng.range_usize(0, 2);
     for _ in 0..n_bin {
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: 0,
             upper: 1,
             kind: column::Integrality::Integer,
@@ -271,7 +267,7 @@ fn build_mixed_vub_flow(
         let lo = if rng.range_usize(0, 3) == 0 { -2 } else { 0 };
         let y_lo = if b_val == 0 { lo.max(0) } else { 0 };
         let y_hi = if b_val == 0 { 0 } else { cap };
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: lo,
             upper: cap,
             kind,
@@ -282,13 +278,13 @@ fn build_mixed_vub_flow(
         // VUB: y_j - cap * b_j <= 0 (or complemented).
         let comp = rng.range_usize(0, 3) == 0;
         if !comp {
-            rows.push(RowSpec {
+            rows.push(oracle::RowSpec {
                 terms: vec![(n_bin + j, 1), (j, -cap)],
                 range: domain::Range::AtMost(0),
             });
         } else {
             let off = (y_a - cap * (1 - b_val)).max(0);
-            rows.push(RowSpec {
+            rows.push(oracle::RowSpec {
                 terms: vec![(n_bin + j, 1), (j, cap)],
                 range: domain::Range::AtMost(cap + off),
             });
@@ -296,7 +292,7 @@ fn build_mixed_vub_flow(
         if rng.range_usize(0, 1) == 0 {
             let vlb_f = rng.range_i64(1, 2);
             if y_a >= vlb_f * b_val {
-                rows.push(RowSpec {
+                rows.push(oracle::RowSpec {
                     terms: vec![(n_bin + j, 1), (j, -vlb_f)],
                     range: domain::Range::AtLeast(0),
                 });
@@ -320,9 +316,9 @@ fn build_mixed_vub_flow(
 }
 
 fn build_ranged_negative(
-    rng: &mut SplitMix64,
-    columns: &mut Vec<ColumnSpec>,
-    rows: &mut Vec<RowSpec>,
+    rng: &mut prng::SplitMix64,
+    columns: &mut Vec<oracle::ColumnSpec>,
+    rows: &mut Vec<oracle::RowSpec>,
     anchor: &mut Vec<i64>,
     point: &mut Vec<f64>,
 ) {
@@ -331,7 +327,7 @@ fn build_ranged_negative(
     for idx in 0..n_int {
         let lo = rng.range_i64(-3, 0);
         let hi = if idx == 0 { 1 } else { rng.range_i64(1, 3) };
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: lo,
             upper: hi,
             kind: column::Integrality::Integer,
@@ -343,7 +339,7 @@ fn build_ranged_negative(
     if has_cont {
         let lo = rng.range_i64(-2, 0);
         let hi = rng.range_i64(2, 5);
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: lo,
             upper: hi,
             kind: column::Integrality::Continuous,
@@ -370,9 +366,9 @@ fn build_ranged_negative(
 }
 
 fn build_extreme_rhs(
-    rng: &mut SplitMix64,
-    columns: &mut Vec<ColumnSpec>,
-    rows: &mut Vec<RowSpec>,
+    rng: &mut prng::SplitMix64,
+    columns: &mut Vec<oracle::ColumnSpec>,
+    rows: &mut Vec<oracle::RowSpec>,
     anchor: &mut Vec<i64>,
     point: &mut Vec<f64>,
 ) {
@@ -389,7 +385,7 @@ fn build_extreme_rhs(
         } else {
             (rng.range_i64(-1, 0), rng.range_i64(1, 3))
         };
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: lo,
             upper: hi,
             kind: column::Integrality::Integer,
@@ -399,7 +395,7 @@ fn build_extreme_rhs(
         point.push((lo as f64) + ((hi - lo) as f64) * frac);
     }
     if has_cont {
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: 0,
             upper: 5,
             kind: column::Integrality::Continuous,
@@ -442,15 +438,15 @@ fn build_extreme_rhs(
 }
 
 fn build_clique_parity(
-    rng: &mut SplitMix64,
-    columns: &mut Vec<ColumnSpec>,
-    rows: &mut Vec<RowSpec>,
+    rng: &mut prng::SplitMix64,
+    columns: &mut Vec<oracle::ColumnSpec>,
+    rows: &mut Vec<oracle::RowSpec>,
     anchor: &mut Vec<i64>,
     point: &mut Vec<f64>,
 ) {
     let n_bin = rng.range_usize(3, 5);
     for _ in 0..n_bin {
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: 0,
             upper: 1,
             kind: column::Integrality::Integer,
@@ -485,12 +481,12 @@ fn build_clique_parity(
         if rng.range_usize(0, 2) == 0 {
             let act =
                 pi * anchor.get(i).copied().unwrap_or(0) + pj * anchor.get(j).copied().unwrap_or(0);
-            rows.push(RowSpec {
+            rows.push(oracle::RowSpec {
                 terms: vec![(i, 2 * pi), (j, 2 * pj)],
                 range: domain::Range::AtMost((2 * rhs).max(2 * act + 1)),
             });
         } else {
-            rows.push(RowSpec {
+            rows.push(oracle::RowSpec {
                 terms: vec![(i, pi), (j, pj)],
                 range: domain::Range::AtMost(rhs),
             });
@@ -510,16 +506,16 @@ fn build_clique_parity(
 }
 
 fn build_gub_implied(
-    rng: &mut SplitMix64,
-    columns: &mut Vec<ColumnSpec>,
-    rows: &mut Vec<RowSpec>,
+    rng: &mut prng::SplitMix64,
+    columns: &mut Vec<oracle::ColumnSpec>,
+    rows: &mut Vec<oracle::RowSpec>,
     anchor: &mut Vec<i64>,
     point: &mut Vec<f64>,
 ) {
     let n_bin = rng.range_usize(2, 3);
     let active = rng.range_usize(0, n_bin - 1);
     for i in 0..n_bin {
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: 0,
             upper: 1,
             kind: column::Integrality::Integer,
@@ -530,7 +526,7 @@ fn build_gub_implied(
     let z_lo = rng.range_i64(-2, 0);
     let z_hi = rng.range_i64(6, 12);
     let z_cont = rng.range_usize(0, 1) == 0;
-    columns.push(ColumnSpec {
+    columns.push(oracle::ColumnSpec {
         lower: z_lo,
         upper: z_hi,
         kind: if z_cont {
@@ -550,7 +546,7 @@ fn build_gub_implied(
     } else {
         domain::Range::AtMost(1)
     };
-    rows.push(RowSpec {
+    rows.push(oracle::RowSpec {
         terms: gub_terms,
         range: gub_range,
     });
@@ -558,7 +554,7 @@ fn build_gub_implied(
         let coeff = rng.range_i64(2, 7);
         let sign = if rng.range_usize(0, 3) == 0 { -1 } else { 1 };
         let terms = vec![(z_idx, 1), (i, sign * coeff)];
-        let act = i64::try_from(eval_terms_i128(&terms, anchor)).unwrap_or(0);
+        let act = i64::try_from(oracle::eval_terms_i128(&terms, anchor)).unwrap_or(0);
         let rhs = if sign > 0 {
             act.max(z_hi - rng.range_i64(0, 2))
         } else {
@@ -569,18 +565,18 @@ fn build_gub_implied(
         } else {
             domain::Range::AtLeast(rhs)
         };
-        rows.push(RowSpec { terms, range });
+        rows.push(oracle::RowSpec { terms, range });
     }
 }
 
-/// Deterministically builds a feasible [`SmallMilp`], exact `i128` feasibility witnesses, and a
+/// Deterministically builds a feasible [`oracle::SmallMilp`], exact `i128` feasibility witnesses, and a
 /// fractional relaxation fallback point for `archetype` and `seed`.
 #[must_use]
 pub fn build_diverse_spec(
     archetype: DiverseArchetype,
     seed: u64,
-) -> (SmallMilp, Vec<Vec<i128>>, Vec<f64>) {
-    let mut rng = SplitMix64::new(seed);
+) -> (oracle::SmallMilp, Vec<Vec<i128>>, Vec<f64>) {
+    let mut rng = prng::SplitMix64::new(seed);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut anchor = Vec::new();
@@ -609,8 +605,8 @@ pub fn build_diverse_spec(
 
     if rows.is_empty() {
         let terms: Vec<(usize, i64)> = (0..columns.len()).map(|i| (i, 1)).collect();
-        let act = i64::try_from(eval_terms_i128(&terms, &anchor)).unwrap_or(0);
-        rows.push(RowSpec {
+        let act = i64::try_from(oracle::eval_terms_i128(&terms, &anchor)).unwrap_or(0);
+        rows.push(oracle::RowSpec {
             terms,
             range: domain::Range::AtMost(act.saturating_add(1)),
         });
@@ -619,13 +615,13 @@ pub fn build_diverse_spec(
     let obj_terms: Vec<(usize, i64)> = (0..columns.len())
         .map(|i| (i, rng.range_i64(-2, 2)))
         .collect();
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: format!("diverse_{archetype:?}"),
         columns,
         rows,
         indicators: Vec::new(),
         cardinalities: Vec::new(),
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: if rng.range_usize(0, 1) == 0 {
                 objective::Sense::Minimize
             } else {
@@ -633,7 +629,7 @@ pub fn build_diverse_spec(
             },
             terms: obj_terms,
             offset: 0,
-            hold: HoldSpec::Exact,
+            hold: oracle::HoldSpec::Exact,
         }],
         ties: Vec::new(),
     };
@@ -649,14 +645,12 @@ pub fn build_diverse_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::{DiverseArchetype, build_diverse_spec, check_mixed_witness_feasible};
-
     #[test]
     fn all_archetypes_produce_feasible_witnesses_and_valid_problems() {
-        for (idx, archetype) in DiverseArchetype::ALL.into_iter().enumerate() {
-            assert_eq!(DiverseArchetype::from_index(idx), archetype);
+        for (idx, archetype) in super::DiverseArchetype::ALL.into_iter().enumerate() {
+            assert_eq!(super::DiverseArchetype::from_index(idx), archetype);
             for seed in 0_u64..16 {
-                let (spec, witnesses, point) = build_diverse_spec(archetype, seed);
+                let (spec, witnesses, point) = super::build_diverse_spec(archetype, seed);
                 assert!(!witnesses.is_empty());
                 assert_eq!(point.len(), spec.columns.len());
                 assert!(spec.to_problem().is_some());
@@ -664,7 +658,7 @@ mod tests {
                     let as_i64: Vec<i64> =
                         w.iter().filter_map(|&v| i64::try_from(v).ok()).collect();
                     assert_eq!(as_i64.len(), w.len());
-                    assert!(check_mixed_witness_feasible(&spec, &as_i64));
+                    assert!(super::check_mixed_witness_feasible(&spec, &as_i64));
                 }
             }
         }

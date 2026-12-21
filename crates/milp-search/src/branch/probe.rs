@@ -122,7 +122,8 @@ pub(crate) fn probe_candidate_with_learning(
         });
     }
 
-    let (floor_val, ceil_val) = split_bounds_around_lp(cand.lp_value, lo, hi);
+    let (floor_val, ceil_val) =
+        milp_model::kernel::pseudocost::split_bounds_around_lp(cand.lp_value, lo, hi);
     let hold = req.lp_hold.unwrap_or_else(|| lp.hold());
     let before_sub = clock.spent_sub_ticks();
 
@@ -342,8 +343,6 @@ fn run_arm_inner(
         },
     })
 }
-
-use milp_model::kernel::pseudocost::split_bounds_around_lp;
 
 fn arm_gain(
     arm: &ProbeArmOutcome,

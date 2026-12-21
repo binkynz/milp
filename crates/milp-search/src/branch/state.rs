@@ -3,8 +3,6 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::ToPrimitive as _;
 
 use milp_core::problem::{self, column, objective};
@@ -177,10 +175,11 @@ impl ObjectiveState {
             return raw;
         }
         if let Some(grid) = self.objective_grid.filter(|&g| g > 1) {
-            let g_big = BigInt::from(grid);
-            let scaled = raw.to_big_rational() / BigRational::from_integer(g_big.clone());
+            let g_big = num_bigint::BigInt::from(grid);
+            let scaled =
+                raw.to_big_rational() / num_rational::BigRational::from_integer(g_big.clone());
             let snapped = scaled.ceil().to_integer() * g_big;
-            return number::Rational::from_big(BigRational::from_integer(snapped));
+            return number::Rational::from_big(num_rational::BigRational::from_integer(snapped));
         }
         if raw.as_i128().is_none() {
             number::Rational::from_big(raw.ceil_bigint().into())
@@ -206,15 +205,16 @@ impl ObjectiveState {
         let grid = self.objective_grid.filter(|&g| g > 1).unwrap_or(1);
         if grid == 1 {
             let ceil_big = incumbent.ceil_bigint();
-            return number::Rational::from_big(BigRational::from_integer(
-                ceil_big - BigInt::from(1),
+            return number::Rational::from_big(num_rational::BigRational::from_integer(
+                ceil_big - num_bigint::BigInt::from(1),
             ));
         }
-        let g_big = BigInt::from(grid);
-        let scaled = incumbent.to_big_rational() / BigRational::from_integer(g_big.clone());
-        let snapped = (scaled.ceil().to_integer() - BigInt::from(1)) * g_big;
+        let g_big = num_bigint::BigInt::from(grid);
+        let scaled =
+            incumbent.to_big_rational() / num_rational::BigRational::from_integer(g_big.clone());
+        let snapped = (scaled.ceil().to_integer() - num_bigint::BigInt::from(1)) * g_big;
 
-        number::Rational::from_big(BigRational::from_integer(snapped))
+        number::Rational::from_big(num_rational::BigRational::from_integer(snapped))
     }
 
     /// Returns the level-scoped validity (`Reach::Level(active_level)`) required for any
@@ -404,16 +404,16 @@ fn integer_ceil_i128(q: &number::Rational) -> Option<i128> {
 }
 
 fn ceil_grid_i128(q: &number::Rational, grid: i128) -> Option<i128> {
-    let g_big = BigInt::from(grid);
-    let scaled = q.to_big_rational() / BigRational::from_integer(g_big.clone());
+    let g_big = num_bigint::BigInt::from(grid);
+    let scaled = q.to_big_rational() / num_rational::BigRational::from_integer(g_big.clone());
     let snapped = scaled.ceil().to_integer() * g_big;
 
     snapped.to_i128()
 }
 
 fn floor_grid_i128(q: &number::Rational, grid: i128) -> Option<i128> {
-    let g_big = BigInt::from(grid);
-    let scaled = q.to_big_rational() / BigRational::from_integer(g_big.clone());
+    let g_big = num_bigint::BigInt::from(grid);
+    let scaled = q.to_big_rational() / num_rational::BigRational::from_integer(g_big.clone());
     let snapped = scaled.floor().to_integer() * g_big;
 
     snapped.to_i128()

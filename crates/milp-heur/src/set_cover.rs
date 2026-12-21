@@ -33,10 +33,6 @@ mod lagrangian;
 #[cfg(test)]
 mod tests;
 
-use self::cover_model::CoverModel;
-use self::finalize::{FinalizeCoverContext, finalize_ranked_solutions};
-use self::lagrangian::run_lagrangian_cover_search;
-
 pub(crate) struct SetCoverSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
@@ -83,7 +79,7 @@ pub(crate) fn run_set_cover_in_suite(
 
     let cover = {
         let mut setup_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        let extracted = CoverModel::extract(
+        let extracted = cover_model::CoverModel::extract(
             km,
             st,
             opts.local_boxes,
@@ -121,12 +117,13 @@ pub(crate) fn run_set_cover_in_suite(
 
     let solutions = {
         let mut search_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        let sols = run_lagrangian_cover_search(&cover, &mut rng, &mut search_frame, cancel);
+        let sols =
+            lagrangian::run_lagrangian_cover_search(&cover, &mut rng, &mut search_frame, cancel);
         let _ = search_frame.finish();
         sols
     };
 
-    let fctx = FinalizeCoverContext {
+    let fctx = finalize::FinalizeCoverContext {
         km,
         shared_model: opts.shared_model,
         st,
@@ -139,5 +136,5 @@ pub(crate) fn run_set_cover_in_suite(
         target,
         cancel,
     };
-    finalize_ranked_solutions(&fctx, solutions, opts.active_slot, cancel, clock)
+    finalize::finalize_ranked_solutions(&fctx, solutions, opts.active_slot, cancel, clock)
 }

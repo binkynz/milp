@@ -15,7 +15,6 @@
 
 use std::num::NonZeroU64;
 
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp::outcome;
@@ -60,11 +59,11 @@ pub enum Sense {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReferenceBound {
     /// Proven optimal objective; any deviation uses the symmetric Berthold gap.
-    Optimal(BigRational),
+    Optimal(num_rational::BigRational),
     /// Best known feasible objective in `sense`; incumbents equal to or better than `value` score `0`.
     BestKnown {
         /// Reference objective value in original problem coordinates.
-        value: BigRational,
+        value: num_rational::BigRational,
         /// Optimization sense of the primary objective.
         sense: Sense,
     },
@@ -83,9 +82,9 @@ pub enum Closure {
 #[derive(Clone, Copy, Debug)]
 pub struct Terminal<'a> {
     /// Reported incumbent objective, if any.
-    pub objective: Option<&'a BigRational>,
+    pub objective: Option<&'a num_rational::BigRational>,
     /// Reported dual bound, if any.
-    pub bound: Option<&'a BigRational>,
+    pub bound: Option<&'a num_rational::BigRational>,
     /// Proof status at stop.
     pub closure: Closure,
     /// Deterministic work units used by the run.
@@ -103,7 +102,10 @@ pub struct Integrals {
 
 /// Berthold gap function `γ(p, d)` evaluated exactly, rounded to `f64` for reporting.
 #[must_use]
-pub fn gap_function(primal: Option<&BigRational>, dual: Option<&BigRational>) -> f64 {
+pub fn gap_function(
+    primal: Option<&num_rational::BigRational>,
+    dual: Option<&num_rational::BigRational>,
+) -> f64 {
     let (Some(p), Some(d)) = (primal, dual) else {
         return 1.0;
     };
@@ -124,7 +126,7 @@ pub fn gap_function(primal: Option<&BigRational>, dual: Option<&BigRational>) ->
 /// [`ReferenceBound::BestKnown`] bound in the problem's optimization sense.
 #[must_use]
 pub fn primal_gap_function(
-    primal: Option<&BigRational>,
+    primal: Option<&num_rational::BigRational>,
     reference: Option<&ReferenceBound>,
 ) -> f64 {
     let (Some(p), Some(ref_bnd)) = (primal, reference) else {
@@ -152,8 +154,8 @@ pub struct GapRecorder {
     reference: Option<ReferenceBound>,
     horizon: Horizon,
     work: u64,
-    primal: Option<BigRational>,
-    dual: Option<BigRational>,
+    primal: Option<num_rational::BigRational>,
+    dual: Option<num_rational::BigRational>,
     gap: f64,
     primal_gap: f64,
     gap_area: f64,
@@ -206,7 +208,11 @@ impl GapRecorder {
         self.primal_gap = primal_gap_function(self.primal.as_ref(), self.reference.as_ref());
     }
 
-    fn set(&mut self, primal: Option<&BigRational>, dual: Option<&BigRational>) {
+    fn set(
+        &mut self,
+        primal: Option<&num_rational::BigRational>,
+        dual: Option<&num_rational::BigRational>,
+    ) {
         let mut changed = false;
         if let Some(p) = primal.filter(|p| self.primal.as_ref() != Some(*p)) {
             self.primal = Some(p.clone());
@@ -289,15 +295,13 @@ impl outcome::Observer for GapRecorder {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
 
     use milp::{exact, model, outcome};
 
     use crate::integral;
 
-    fn q(n: i64) -> BigRational {
-        BigRational::from_integer(BigInt::from(n))
+    fn q(n: i64) -> num_rational::BigRational {
+        num_rational::BigRational::from_integer(num_bigint::BigInt::from(n))
     }
 
     fn inc(rec: &mut integral::GapRecorder, value: i64, work: u64) {

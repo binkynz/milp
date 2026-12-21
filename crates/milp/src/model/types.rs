@@ -4,7 +4,6 @@ use thiserror::Error;
 
 use milp_core::problem::{constraint, objective};
 
-use super::Var;
 use crate::options;
 
 /// Integrality classification of a variable.
@@ -172,7 +171,7 @@ pub enum BuildError {
     OpenContinuousBound,
     /// Referenced a variable handle not present in this [`super::Model`].
     #[error("referenced variable does not belong to this model")]
-    UnknownVar(Var),
+    UnknownVar(super::Var),
     /// Native indicator constraint failed structural validation.
     #[error("invalid indicator constraint: {reason}")]
     InvalidIndicator {

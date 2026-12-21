@@ -12,11 +12,6 @@ use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 
-use self::extract::{
-    TwoVarRowContext, extract_two_var_vubs_and_implications, insert_unique_implication,
-    try_extract_unit_clique,
-};
-use self::gub::extract_structure_gubs;
 use crate::kernel::{model, trail};
 
 /// Polarity of a binary literal in structural tables.
@@ -499,27 +494,28 @@ impl Structure {
             if clk.is_frame_expired() {
                 continue;
             }
-            let is_unit_clique =
-                if let Some((sense, members)) = try_extract_unit_clique(terms, row.range, cols) {
-                    // Inserting sorts, dedups, and links every member into the column index.
-                    let inserted = members.len();
-                    let _ = out.cliques.insert(CliqueRecord {
-                        members,
-                        sense,
-                        support: Some(row.id),
-                        validity: root_validity,
-                    });
-                    clk.record(
-                        clock::CounterFamily::Detection,
-                        u64::try_from(inserted.max(1)).unwrap_or(u64::MAX),
-                    );
-                    true
-                } else {
-                    false
-                };
+            let is_unit_clique = if let Some((sense, members)) =
+                extract::try_extract_unit_clique(terms, row.range, cols)
+            {
+                // Inserting sorts, dedups, and links every member into the column index.
+                let inserted = members.len();
+                let _ = out.cliques.insert(CliqueRecord {
+                    members,
+                    sense,
+                    support: Some(row.id),
+                    validity: root_validity,
+                });
+                clk.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(inserted.max(1)).unwrap_or(u64::MAX),
+                );
+                true
+            } else {
+                false
+            };
             if terms.len() == 2 {
-                extract_two_var_vubs_and_implications(
-                    TwoVarRowContext {
+                extract::extract_two_var_vubs_and_implications(
+                    extract::TwoVarRowContext {
                         terms,
                         range: row.range,
                         row_id: row.id,
@@ -560,7 +556,7 @@ impl Structure {
                 let trig = trail::Literal::from_indicator(ind.literal, ind.active_on);
                 if only.coeff == 1 && ind.mode.includes_if() {
                     if let Some(v) = lo {
-                        insert_unique_implication(
+                        extract::insert_unique_implication(
                             &mut out.implications,
                             &mut seen_imps,
                             ImplicationEdge {
@@ -572,7 +568,7 @@ impl Structure {
                         );
                     }
                     if let Some(v) = hi {
-                        insert_unique_implication(
+                        extract::insert_unique_implication(
                             &mut out.implications,
                             &mut seen_imps,
                             ImplicationEdge {
@@ -631,7 +627,7 @@ impl Structure {
         // Do not expand all cliques pairwise into `implications` here: `Propagation`
         // handles cliques natively via `cliques_of(col)`, and O(|C|^2) expansion inflates
         // propagation clock work across set-partitioning and assignment models.
-        extract_structure_gubs(km, &mut out, root_validity, clk);
+        gub::extract_structure_gubs(km, &mut out, root_validity, clk);
         let _ = frame.finish();
 
         out
@@ -680,7 +676,7 @@ mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
 
-    use super::gub::{WeightedGubScratch, find_covering_clique, find_weighted_gub};
+    use super::gub;
     use crate::kernel::{model, structure, trail};
 
     #[test]
@@ -1055,7 +1051,7 @@ mod tests {
                     rest.push(other);
                 }
             }
-            if let Some(c_idx) = find_covering_clique(row_id, t.column, &rest, cliques, clock)
+            if let Some(c_idx) = gub::find_covering_clique(row_id, t.column, &rest, cliques, clock)
                 && let Some(rec) = cliques.records().get(c_idx)
             {
                 let key = (
@@ -1253,7 +1249,7 @@ mod tests {
                 };
                 let mut clk =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-                let fast = find_covering_clique(row_id, target, &bin_terms, &table, &mut clk);
+                let fast = gub::find_covering_clique(row_id, target, &bin_terms, &table, &mut clk);
                 let reference = sorting_covering_clique(row_id, target, &bin_terms, &table);
                 assert_eq!(fast, reference, "scale={scale}");
                 found += usize::from(fast.is_some());
@@ -1288,7 +1284,7 @@ mod tests {
     #[test]
     fn weighted_gub_single_pass_matches_per_target_reference() {
         let mut rng = Lcg(0x5eed);
-        let mut scratch = WeightedGubScratch::default();
+        let mut scratch = gub::WeightedGubScratch::default();
         let mut found = 0_usize;
         for scale in 1..=3_u32 {
             for _ in 0..400 {
@@ -1297,7 +1293,7 @@ mod tests {
                 let mut fast_clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
                 let mut ref_clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
                 let fast =
-                    find_weighted_gub(row_id, &bin_terms, &table, &mut scratch, &mut fast_clk);
+                    gub::find_weighted_gub(row_id, &bin_terms, &table, &mut scratch, &mut fast_clk);
                 let reference = reference_weighted_gub(row_id, &bin_terms, &table, &mut ref_clk);
                 assert_eq!(fast, reference, "scale={scale}");
                 assert!(fast_clk.spent_sub_ticks() <= ref_clk.spent_sub_ticks());
@@ -1308,7 +1304,7 @@ mod tests {
                     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
                     let cap = weights.charge_for(clock::CounterFamily::Detection, cap_ops);
                     let mut frame = clk.push_frame_sub_ticks(cap);
-                    let out = find_weighted_gub(
+                    let out = gub::find_weighted_gub(
                         row_id,
                         &bin_terms,
                         &table,
@@ -1349,10 +1345,11 @@ mod tests {
                         validity: structure::global_validity(),
                     });
                 }
-                let mut scratch = WeightedGubScratch::default();
+                let mut scratch = gub::WeightedGubScratch::default();
                 let mut clk =
                     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-                let out = find_weighted_gub(row_id, &bin_terms, &table, &mut scratch, &mut clk);
+                let out =
+                    gub::find_weighted_gub(row_id, &bin_terms, &table, &mut scratch, &mut clk);
                 assert!(out.is_some());
                 let per_term = clk.spent_sub_ticks() / u64::from(len * degree);
                 ratios.push(per_term);

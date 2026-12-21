@@ -5,7 +5,6 @@ use milp_core::space::validity;
 use milp_core::{domain, row_origin};
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
-use super::{SeparationEnv, SeparationScope};
 use crate::exact;
 /// Exact normalized `a^T x <= rhs` inequality extracted from a constraint or active rank-1 cut.
 #[non_exhaustive]
@@ -144,7 +143,7 @@ pub fn collect_base_inequalities(
 #[must_use]
 pub fn collect_cut_bases(
     active_cuts: &[ActiveCutSnapshot<'_>],
-    scope: SeparationScope<'_>,
+    scope: super::SeparationScope<'_>,
 ) -> Vec<BaseInequality> {
     let mut bases = Vec::new();
     for ac in active_cuts {
@@ -230,7 +229,7 @@ impl<'a> SupportBaseLookup<'a> {
     #[must_use]
     pub fn row_premises_from_support(
         &self,
-        env: &SeparationEnv<'_>,
+        env: &super::SeparationEnv<'_>,
         support: constraint::Id,
         members: &[structure::BinaryLiteral],
     ) -> Option<(Vec<(cp::RowPremise, i128)>, validity::Validity)> {

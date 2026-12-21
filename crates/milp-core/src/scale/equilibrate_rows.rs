@@ -1,8 +1,6 @@
 //! Spec finalization, free-side steering checks, large-RHS constant splitting, and slack/surplus
 //! row normalization.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::number;
@@ -145,14 +143,17 @@ pub(super) fn finalize_spec(
     let column_scales = cols
         .entries
         .into_iter()
-        .map(|entry| number::Rational::from_big(BigRational::from_integer(entry.scale)))
+        .map(|entry| {
+            number::Rational::from_big(num_rational::BigRational::from_integer(entry.scale))
+        })
         .collect();
     let obj_rescales = matrix
         .objs
         .into_iter()
         .zip(&model.objectives)
         .map(|(obj, raw_obj)| {
-            let sigma = number::Rational::from_big(BigRational::new(obj.mul, obj.div));
+            let sigma =
+                number::Rational::from_big(num_rational::BigRational::new(obj.mul, obj.div));
             let constant = number::Rational::from_decimal(&raw_obj.constant);
             scale::ObjectiveRescale::new(raw_obj.sense, sigma, constant)
         })
@@ -167,9 +168,9 @@ pub(super) fn finalize_spec(
     })
 }
 
-fn round_div_big(side: &BigInt, divisor: i64) -> BigInt {
-    let div_big = BigInt::from(divisor);
-    let half = BigInt::from(divisor / 2);
+fn round_div_big(side: &num_bigint::BigInt, divisor: i64) -> num_bigint::BigInt {
+    let div_big = num_bigint::BigInt::from(divisor);
+    let half = num_bigint::BigInt::from(divisor / 2);
     if side.is_negative() {
         -(((-side) + &half) / &div_big)
     } else {
@@ -242,7 +243,7 @@ fn row_needs_normalization(shape: &exact::RowShape, activity: Option<RowActivity
     };
     let limit = i128::from(domain::BOUND_LIMIT);
     let to_steered_i64 =
-        |v: &BigInt| -> Option<i64> { exact::big_within_i64(v, domain::BOUND_LIMIT) };
+        |v: &num_bigint::BigInt| -> Option<i64> { exact::big_within_i64(v, domain::BOUND_LIMIT) };
     let (own_lo, own_hi) = match shape {
         exact::RowShape::Equal(v) => {
             let Some(v) = to_steered_i64(v) else {
@@ -343,8 +344,8 @@ fn alloc_slack_col(
     Ok(idx)
 }
 
-fn split_side(row_name: &str, side: &BigInt) -> Result<(i64, i64), scale::ScaleError> {
-    let split_big = BigInt::from(CONST_SPLIT_MAG);
+fn split_side(row_name: &str, side: &num_bigint::BigInt) -> Result<(i64, i64), scale::ScaleError> {
+    let split_big = num_bigint::BigInt::from(CONST_SPLIT_MAG);
     let q = round_div_big(side, CONST_SPLIT_MAG);
     let q_i64 = exact::big_within_i64(&q, domain::COEFFICIENT_LIMIT).ok_or_else(|| {
         scale::ScaleError::Unrepresentable {
@@ -388,9 +389,9 @@ fn normalize_row(
     columns: &mut Vec<scale::ScaledColumn>,
     const_col: &mut Option<usize>,
 ) -> Result<domain::Range, scale::ScaleError> {
-    let bound_big = BigInt::from(domain::BOUND_LIMIT);
+    let bound_big = num_bigint::BigInt::from(domain::BOUND_LIMIT);
     let two_bound_big = &bound_big * 2;
-    let split_big = BigInt::from(CONST_SPLIT_MAG);
+    let split_big = num_bigint::BigInt::from(CONST_SPLIT_MAG);
 
     match shape {
         exact::RowShape::Equal(side) => {
@@ -508,7 +509,7 @@ fn shape_to_range(
     row_name: &str,
     shape: exact::RowShape,
 ) -> Result<domain::Range, scale::ScaleError> {
-    let check = |v: &BigInt| {
+    let check = |v: &num_bigint::BigInt| {
         v.to_i64()
             .ok_or_else(|| scale::ScaleError::Unrepresentable {
                 what: "row side",

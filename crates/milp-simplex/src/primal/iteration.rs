@@ -26,7 +26,7 @@ enum OptimalAction {
     Return(dual_iter::Exit),
 }
 
-use crate::primal::phase_transition::Phase1Finish;
+use crate::primal::phase_transition;
 
 impl primal::Primal {
     pub(super) fn pivots(
@@ -269,8 +269,8 @@ impl primal::Primal {
 
         if self.core.phase.mode() == phase::PhaseMode::PhaseI {
             return match self.finish_phase1(basis, state, env, (allowance, scope), clock)? {
-                Phase1Finish::Continue => Ok(OptimalAction::Continue),
-                Phase1Finish::Exit(exit) => Ok(OptimalAction::Return(exit)),
+                phase_transition::Phase1Finish::Continue => Ok(OptimalAction::Continue),
+                phase_transition::Phase1Finish::Exit(exit) => Ok(OptimalAction::Return(exit)),
             };
         }
 

@@ -9,9 +9,6 @@ use std::str::FromStr as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-
 use milp::{check, exact, model, outcome};
 pub use milp_testkit::SplitMix64;
 
@@ -23,19 +20,20 @@ pub mod oracle;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Converts a facade [`exact::Rational`] to [`BigRational`].
-pub fn to_big_rational(value: &exact::Rational) -> BigRational {
-    BigRational::from_str(&value.to_string()).expect("exact rational Display parses as BigRational")
+pub fn to_big_rational(value: &exact::Rational) -> num_rational::BigRational {
+    num_rational::BigRational::from_str(&value.to_string())
+        .expect("exact rational Display parses as BigRational")
 }
 
 /// Converts a [`BigRational`] into a facade [`exact::Rational`].
-pub fn to_facade_rational(value: &BigRational) -> exact::Rational {
+pub fn to_facade_rational(value: &num_rational::BigRational) -> exact::Rational {
     exact::Rational::from_str(&value.to_string())
         .expect("BigRational Display parses as exact rational")
 }
 
 /// Parses an integer or `num/den` ratio string into `BigRational`.
-pub fn big_rat(num: i64, den: i64) -> BigRational {
-    BigRational::new(BigInt::from(num), BigInt::from(den))
+pub fn big_rat(num: i64, den: i64) -> num_rational::BigRational {
+    num_rational::BigRational::new(num_bigint::BigInt::from(num), num_bigint::BigInt::from(den))
 }
 
 /// Verifies core invariants on any solve [`outcome::Outcome`] against `built`.

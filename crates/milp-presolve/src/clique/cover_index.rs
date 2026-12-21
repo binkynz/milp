@@ -6,9 +6,7 @@ use std::collections::BTreeSet;
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
-use super::cover::{
-    FamilyMember, FamilyTag, OpMeter, StarFamily, StarRun, ceil_log2, member_position, record_ops,
-};
+use super::cover;
 
 /// Covering-clique index over a [`kernel::structure::CliqueTable`].
 ///
@@ -18,7 +16,7 @@ use super::cover::{
 /// lookup then costs the families of its terms times a binary search, not the stars.
 #[derive(Default)]
 pub(crate) struct CoverIndex {
-    pub(super) families: Vec<StarFamily>,
+    pub(super) families: Vec<cover::StarFamily>,
     /// `(family, position)` per column slot, sorted by family.
     pub(super) family_of_col: Vec<Vec<(u32, u32)>>,
     /// `(largest clique, family)` for the families in which the column is heavy (twice its
@@ -60,8 +58,8 @@ impl CoverIndex {
             }
             count = count.saturating_add(1);
         }
-        record_ops(clock, count);
-        self.families.push(StarFamily {
+        cover::record_ops(clock, count);
+        self.families.push(cover::StarFamily {
             support,
             cutoff,
             stars: vec![None; reach.len()],
@@ -76,7 +74,7 @@ impl CoverIndex {
         &mut self,
         c_idx: usize,
         members: &[kernel::structure::BinaryLiteral],
-        family: Option<FamilyTag>,
+        family: Option<cover::FamilyTag>,
     ) {
         if let Some(tag) = family {
             let Some(fam) = usize::try_from(tag.family)
@@ -86,8 +84,8 @@ impl CoverIndex {
                 return;
             };
             match tag.member {
-                FamilyMember::Primary => fam.primary = Some(c_idx),
-                FamilyMember::Star(j) => {
+                cover::FamilyMember::Primary => fam.primary = Some(c_idx),
+                cover::FamilyMember::Star(j) => {
                     if let Some(slot) = fam.stars.get_mut(j) {
                         *slot = Some(c_idx);
                     }
@@ -130,7 +128,7 @@ impl CoverIndex {
                 if let Some(f) = first {
                     upto = Some((fam.runs.len(), f));
                 }
-                fam.runs.push(StarRun {
+                fam.runs.push(cover::StarRun {
                     end,
                     size: r.saturating_add(2),
                     second,
@@ -140,10 +138,10 @@ impl CoverIndex {
             }
         }
         for list in &mut self.heavy_of_col {
-            ops = ops.saturating_add(list.len().saturating_mul(ceil_log2(list.len())));
+            ops = ops.saturating_add(list.len().saturating_mul(cover::ceil_log2(list.len())));
             list.sort_unstable();
         }
-        record_ops(clock, ops);
+        cover::record_ops(clock, ops);
     }
 
     pub(super) fn plain_of(&self, slot: u32) -> &[usize] {
@@ -175,13 +173,13 @@ impl CoverIndex {
         slots: impl Iterator<Item = u32>,
         k: usize,
         min_size: usize,
-        meter: &mut OpMeter,
+        meter: &mut cover::OpMeter,
     ) -> Vec<u32> {
         let mut fewest: Vec<(usize, u32)> = Vec::with_capacity(k.saturating_add(1));
         for slot in slots {
             let list = self.heavy_of(slot);
             let len = list.partition_point(|&(Reverse(size), _)| size >= min_size);
-            meter.add(ceil_log2(list.len()).saturating_add(k));
+            meter.add(cover::ceil_log2(list.len()).saturating_add(k));
             let key = (len, slot);
             let at = fewest.partition_point(|&f| f <= key);
             if at < k {
@@ -206,7 +204,7 @@ impl CoverIndex {
             .ok()
             .and_then(|i| list.get(i))
             .and_then(|&(_, pos)| usize::try_from(pos).ok());
-        (at, ceil_log2(list.len()))
+        (at, cover::ceil_log2(list.len()))
     }
 }
 
@@ -262,7 +260,7 @@ pub(super) fn clique_cover_gap(
     let mut rejected = false;
     for (pos, &(slot, _)) in bin_terms.iter().enumerate() {
         probes = probes.saturating_add(1);
-        match member_position(rec, slot) {
+        match cover::member_position(rec, slot) {
             // Members are sorted by literal, so both polarities of a column are adjacent.
             Some(at) => {
                 let same = |i: Option<usize>| {
@@ -284,7 +282,7 @@ pub(super) fn clique_cover_gap(
         clock::CounterFamily::Detection,
         u64::try_from(
             probes
-                .saturating_mul(ceil_log2(rec.members.len()))
+                .saturating_mul(cover::ceil_log2(rec.members.len()))
                 .div_ceil(8)
                 .max(1),
         )

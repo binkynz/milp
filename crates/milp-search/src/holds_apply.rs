@@ -9,12 +9,6 @@ mod face_fixings;
 mod lower_hold;
 mod sweep;
 
-use self::face_fixings::{
-    apply_fixings_to_columns, canonicalize_face_fixings, collect_presolve_face_fixings,
-    collect_zero_row_face_fixings, map_reduced_fixing_to_parent,
-};
-use self::lower_hold::lower_single_hold;
-use self::sweep::{SweepOutcome, re_elide_level_rows, rebuild_problem, run_activity_sweep};
 use crate as search;
 use crate::branch::reduced_costs;
 
@@ -46,13 +40,13 @@ pub(crate) fn extract_optimal_face_fixings(
     let mut raw = Vec::new();
 
     if let Some(ps) = input.postsolve {
-        collect_presolve_face_fixings(ps, &mut raw);
+        face_fixings::collect_presolve_face_fixings(ps, &mut raw);
     }
 
     if input.exact_hold_satisfied {
         if let Some(rc_table) = input.safe_rc {
             for (red_col, side, val) in rc_table.exact_optimal_face_fixings(input.incumbent) {
-                map_reduced_fixing_to_parent(
+                face_fixings::map_reduced_fixing_to_parent(
                     input.problem,
                     input.postsolve,
                     red_col,
@@ -62,10 +56,10 @@ pub(crate) fn extract_optimal_face_fixings(
                 );
             }
         }
-        collect_zero_row_face_fixings(input.problem, input.active_level, &mut raw);
+        face_fixings::collect_zero_row_face_fixings(input.problem, input.active_level, &mut raw);
     }
 
-    canonicalize_face_fixings(input.problem, raw)
+    face_fixings::canonicalize_face_fixings(input.problem, raw)
 }
 
 /// Lowers `holds` and `face_fixings` onto `source`, eliding attached or redundant level rows,
@@ -79,7 +73,7 @@ pub(crate) fn apply_exact_holds_and_face_fixings(
     clock: &mut clock::DetClock,
 ) -> Result<HoldApplyOutcome, search::SearchError> {
     let mut cols: Vec<problem::column::Column> = source.columns().iter().map(|(_, c)| *c).collect();
-    if !apply_fixings_to_columns(&mut cols, face_fixings)? {
+    if !face_fixings::apply_fixings_to_columns(&mut cols, face_fixings)? {
         return Ok(HoldApplyOutcome::Infeasible);
     }
 
@@ -94,25 +88,25 @@ pub(crate) fn apply_exact_holds_and_face_fixings(
         .collect();
 
     for &(lvl_id, ref limit) in holds {
-        if !lower_single_hold(source, &mut cols, &mut constraints, lvl_id, limit)? {
+        if !lower_hold::lower_single_hold(source, &mut cols, &mut constraints, lvl_id, limit)? {
             return Ok(HoldApplyOutcome::Infeasible);
         }
     }
 
-    let mut tentative = rebuild_problem(source, cols, constraints, None)?;
-    match run_activity_sweep(&tentative, active_level, clock)? {
-        SweepOutcome::Infeasible => return Ok(HoldApplyOutcome::Infeasible),
-        SweepOutcome::Tightened(next_cols) => {
+    let mut tentative = sweep::rebuild_problem(source, cols, constraints, None)?;
+    match sweep::run_activity_sweep(&tentative, active_level, clock)? {
+        sweep::SweepOutcome::Infeasible => return Ok(HoldApplyOutcome::Infeasible),
+        sweep::SweepOutcome::Tightened(next_cols) => {
             let mut next_constraints: Vec<Option<problem::constraint::Constraint>> = tentative
                 .constraints()
                 .iter()
                 .map(|(_, c)| Some(c.clone()))
                 .collect();
             let mut clean_cols = next_cols;
-            if !re_elide_level_rows(&mut clean_cols, &mut next_constraints)? {
+            if !sweep::re_elide_level_rows(&mut clean_cols, &mut next_constraints)? {
                 return Ok(HoldApplyOutcome::Infeasible);
             }
-            tentative = rebuild_problem(
+            tentative = sweep::rebuild_problem(
                 &tentative,
                 clean_cols,
                 next_constraints,
@@ -126,8 +120,6 @@ pub(crate) fn apply_exact_holds_and_face_fixings(
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
 
     use milp_core::problem::{self, builder, objective};
     use milp_core::{clock, domain};
@@ -162,8 +154,10 @@ mod tests {
             .unwrap();
         let prob = mb.build().unwrap();
 
-        let lim =
-            number::Rational::from_big(BigRational::new(BigInt::from(3_i64), BigInt::from(2_i64)));
+        let lim = number::Rational::from_big(num_rational::BigRational::new(
+            num_bigint::BigInt::from(3_i64),
+            num_bigint::BigInt::from(2_i64),
+        ));
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let out = super::apply_exact_holds_and_face_fixings(
             &prob,
@@ -227,9 +221,9 @@ mod tests {
                 ))
                 .unwrap();
             let prob = mb.build().unwrap();
-            let lim = number::Rational::from_big(BigRational::new(
-                BigInt::from(numerator),
-                BigInt::from(2_i64),
+            let lim = number::Rational::from_big(num_rational::BigRational::new(
+                num_bigint::BigInt::from(numerator),
+                num_bigint::BigInt::from(2_i64),
             ));
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());

@@ -2,8 +2,6 @@
 
 use std::io;
 
-use super::Derivation;
-
 /// Chunked UTF-8 buffer of formatted VIPR 1.0 derivation lines.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lines {
@@ -21,7 +19,7 @@ impl Lines {
     }
 
     /// Formats a slice of derivations into a new `Lines` buffer.
-    pub fn from_derived(derived: &[Derivation]) -> Lines {
+    pub fn from_derived(derived: &[super::Derivation]) -> Lines {
         let mut lines = Lines::new();
         for line in derived {
             lines.push(line);
@@ -45,7 +43,7 @@ impl Lines {
     }
 
     /// Formats and appends `line` without enforcing a byte cap.
-    pub fn push(&mut self, line: &Derivation) {
+    pub fn push(&mut self, line: &super::Derivation) {
         self.push_line_unchecked(&format!("{line}"));
     }
 

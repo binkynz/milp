@@ -2,7 +2,6 @@
 
 use std::sync::atomic::AtomicBool;
 
-use super::DualBasis;
 use crate::basis::{self, inverse};
 use crate::dual::{devex_weight as pricing_weight, iteration, pricing};
 use crate::factor::{self, policy as factor_policy, route};
@@ -11,7 +10,7 @@ use crate::policy;
 use crate::session::{self, rowset, snapshot};
 use crate::{counter, scale, slot, state};
 
-impl<'b> DualBasis<'b> {
+impl<'b> super::DualBasis<'b> {
     pub(super) fn reweigh_loaded_basis(
         &mut self,
         coverage: pricing::Coverage,

@@ -10,11 +10,11 @@ pub mod writer;
 
 use std::fmt::Write as _;
 
-use sha2::{Digest as _, Sha256};
+use sha2::Digest as _;
 
 /// Computes the raw 32-byte SHA-256 digest of serialized certificate `bytes`.
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
+    sha2::Sha256::digest(bytes).into()
 }
 
 /// Formats a 32-byte SHA-256 digest as a lowercase 64-character hexadecimal string.
@@ -28,9 +28,6 @@ pub fn hex_digest(digest: &[u8; 32]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
-
     use milp_core::problem::{builder, constraint, objective, scalar, value};
     use milp_core::proof::vipr as core_vipr;
     use milp_core::space;
@@ -38,8 +35,8 @@ mod tests {
 
     use crate::vipr::{self, checker, writer};
 
-    fn rat(n: i64, d: i64) -> BigRational {
-        BigRational::new(BigInt::from(n), BigInt::from(d))
+    fn rat(n: i64, d: i64) -> num_rational::BigRational {
+        num_rational::BigRational::new(num_bigint::BigInt::from(n), num_bigint::BigInt::from(d))
     }
 
     fn core_rat(n: i128, d: i128) -> number::Rational {

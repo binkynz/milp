@@ -1,6 +1,5 @@
 //! Primal recomputation and residual checks for [`super::Recompute`].
 
-use super::{Recompute, neumaier_add};
 use crate::basis::{inverse, maintenance};
 use crate::factor::route;
 use crate::index::Key as _;
@@ -50,7 +49,7 @@ fn apply_scaled_col(
     }
 }
 
-impl Recompute {
+impl super::Recompute {
     /// `x_B = B⁻¹(−N x_N)`, with every nonbasic first moved onto the bound its status names.
     pub(crate) fn primal(
         &mut self,
@@ -150,7 +149,7 @@ impl Recompute {
                     if let (Some(sum), Some(comp)) =
                         (row_values.get_mut(slot), self.comp.get_mut(slot))
                     {
-                        neumaier_add(sum, comp, entry * times);
+                        super::neumaier_add(sum, comp, entry * times);
                     }
                 }
             } else {
@@ -166,7 +165,7 @@ impl Recompute {
             {
                 if side != 0 && value != 0.0 {
                     let term = (-1.0) * (-value);
-                    neumaier_add(sum, comp, term);
+                    super::neumaier_add(sum, comp, term);
                 }
             }
         } else {
@@ -187,7 +186,7 @@ impl Recompute {
                     .zip(self.comp.iter_mut())
                 {
                     if shift != 0.0 {
-                        neumaier_add(sum, comp, shift);
+                        super::neumaier_add(sum, comp, shift);
                     }
                 }
             } else {
@@ -230,7 +229,9 @@ impl Recompute {
             .values()
             .iter()
             .take(rows)
-            .fold(0.0, |residual, &value| Recompute::larger(residual, value));
+            .fold(0.0, |residual, &value| {
+                super::Recompute::larger(residual, value)
+            });
         self.rows.clear();
         Ok(maintenance::Residual::of(
             residual,
@@ -265,7 +266,7 @@ impl Recompute {
         let mut largest: f64 = 0.0;
         for col in 0..structurals {
             let value = *values.get(col).ok_or(missing)?;
-            largest = Recompute::larger(largest, value);
+            largest = super::Recompute::larger(largest, value);
             if value != 0.0 {
                 let line = u32::try_from(col).map_err(|_| missing)?;
                 let (col_rows, col_vals) = by_col.line_slices(line).ok_or(missing)?;
@@ -274,7 +275,7 @@ impl Recompute {
                         let slot = row.slot();
                         let sum = row_values.get_mut(slot).ok_or(missing)?;
                         let comp = self.comp.get_mut(slot).ok_or(missing)?;
-                        neumaier_add(sum, comp, sign * entry * value);
+                        super::neumaier_add(sum, comp, sign * entry * value);
                     }
                 } else {
                     for (&row, &entry) in col_rows.iter().zip(col_vals) {
@@ -285,12 +286,12 @@ impl Recompute {
         }
         for row in 0..rows {
             let value = *values.get(structurals.saturating_add(row)).ok_or(missing)?;
-            largest = Recompute::larger(largest, value);
+            largest = super::Recompute::larger(largest, value);
             if value != 0.0 {
                 if compensated {
                     let sum = row_values.get_mut(row).ok_or(missing)?;
                     let comp = self.comp.get_mut(row).ok_or(missing)?;
-                    neumaier_add(sum, comp, -sign * value);
+                    super::neumaier_add(sum, comp, -sign * value);
                 } else {
                     *row_values.get_mut(row).ok_or(missing)? += -value;
                 }
@@ -339,7 +340,7 @@ impl Recompute {
         for &var in state.partition().basic_slice() {
             let slot = var.slot();
             let value = *values.get(slot).ok_or(missing)?;
-            largest = Recompute::larger(largest, value);
+            largest = super::Recompute::larger(largest, value);
             if value != 0.0 {
                 if slot < structurals {
                     let line = u32::try_from(slot).map_err(|_| missing)?;
@@ -351,7 +352,7 @@ impl Recompute {
                             if let (Some(sum), Some(comp)) =
                                 (row_values.get_mut(row_slot), self.comp.get_mut(row_slot))
                             {
-                                neumaier_add(sum, comp, -(entry * value));
+                                super::neumaier_add(sum, comp, -(entry * value));
                             }
                         }
                     } else {
@@ -370,7 +371,7 @@ impl Recompute {
                         if let (Some(sum), Some(comp)) =
                             (row_values.get_mut(row_slot), self.comp.get_mut(row_slot))
                         {
-                            neumaier_add(sum, comp, value);
+                            super::neumaier_add(sum, comp, value);
                         }
                     } else if let Some(dst) = row_values.get_mut(row_slot) {
                         *dst += value;
@@ -388,9 +389,9 @@ impl Recompute {
             }
         }
 
-        let residual = row_values
-            .iter()
-            .fold(0.0, |residual, &value| Recompute::larger(residual, value));
+        let residual = row_values.iter().fold(0.0, |residual, &value| {
+            super::Recompute::larger(residual, value)
+        });
         self.rows.clear();
         self.charge(counter::Pass::over(
             u64::from(scaling.rows()).saturating_add(touched),

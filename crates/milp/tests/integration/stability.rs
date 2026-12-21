@@ -11,9 +11,7 @@ use milp::certificate;
 use milp::{check, exact, model, options, outcome};
 use milp_core::domain;
 use milp_core::problem::column as core_column;
-use milp_model::ablation::{
-    AblationOverrides, ComponentId, CutFamily, HeurRuleId, PresolveRuleId, SymmetryKind,
-};
+use milp_model::ablation;
 
 use crate::support;
 use crate::support::oracle;
@@ -1236,7 +1234,7 @@ fn check_ablation_case(
     label: &str,
     built: &model::BuiltModel,
     baseline: &outcome::Outcome,
-    ablation: &AblationOverrides,
+    ablation: &ablation::AblationOverrides,
 ) {
     let opts = options::Options::new().with_emphasis(options::Emphasis::Thorough);
     let out = built
@@ -1260,16 +1258,16 @@ fn ablation_disabling_presolve_rules_preserves_optimum() {
     for inst in &selected {
         let (built, baseline) = solve_and_verify_baseline(inst);
 
-        for rule in PresolveRuleId::ALL {
-            let mut ablation = AblationOverrides::new();
-            ablation.disable(ComponentId::Presolve(rule));
+        for rule in ablation::PresolveRuleId::ALL {
+            let mut ablation = ablation::AblationOverrides::new();
+            ablation.disable(ablation::ComponentId::Presolve(rule));
             let label = format!("{}_disable_presolve_{rule}", inst.name);
             check_ablation_case(&label, &built, &baseline, &ablation);
         }
 
-        let mut all_off = AblationOverrides::new();
-        for rule in PresolveRuleId::ALL {
-            all_off.disable(ComponentId::Presolve(rule));
+        let mut all_off = ablation::AblationOverrides::new();
+        for rule in ablation::PresolveRuleId::ALL {
+            all_off.disable(ablation::ComponentId::Presolve(rule));
         }
         check_ablation_case(
             &format!("{}_disable_all_presolve", inst.name),
@@ -1295,16 +1293,16 @@ fn ablation_disabling_cut_families_preserves_optimum() {
     for inst in &selected {
         let (built, baseline) = solve_and_verify_baseline(inst);
 
-        for family in CutFamily::ALL {
-            let mut ablation = AblationOverrides::new();
-            ablation.disable(ComponentId::Cut(family));
+        for family in ablation::CutFamily::ALL {
+            let mut ablation = ablation::AblationOverrides::new();
+            ablation.disable(ablation::ComponentId::Cut(family));
             let label = format!("{}_disable_cut_{family}", inst.name);
             check_ablation_case(&label, &built, &baseline, &ablation);
         }
 
-        let mut all_off = AblationOverrides::new();
-        for family in CutFamily::ALL {
-            all_off.disable(ComponentId::Cut(family));
+        let mut all_off = ablation::AblationOverrides::new();
+        for family in ablation::CutFamily::ALL {
+            all_off.disable(ablation::ComponentId::Cut(family));
         }
         check_ablation_case(
             &format!("{}_disable_all_cuts", inst.name),
@@ -1329,16 +1327,16 @@ fn ablation_disabling_heuristics_preserves_optimum() {
     for inst in &selected {
         let (built, baseline) = solve_and_verify_baseline(inst);
 
-        for heur in HeurRuleId::ALL {
-            let mut ablation = AblationOverrides::new();
-            ablation.disable(ComponentId::Heur(heur));
+        for heur in ablation::HeurRuleId::ALL {
+            let mut ablation = ablation::AblationOverrides::new();
+            ablation.disable(ablation::ComponentId::Heur(heur));
             let label = format!("{}_disable_heur_{heur}", inst.name);
             check_ablation_case(&label, &built, &baseline, &ablation);
         }
 
-        let mut all_off = AblationOverrides::new();
-        for heur in HeurRuleId::ALL {
-            all_off.disable(ComponentId::Heur(heur));
+        let mut all_off = ablation::AblationOverrides::new();
+        for heur in ablation::HeurRuleId::ALL {
+            all_off.disable(ablation::ComponentId::Heur(heur));
         }
         check_ablation_case(
             &format!("{}_disable_all_heuristics", inst.name),
@@ -1354,9 +1352,9 @@ fn ablation_symmetry_effort_scaling_and_determinism() {
     let inst = symmetric_packing_cover();
     let (built, baseline) = solve_and_verify_baseline(&inst);
 
-    for sym in SymmetryKind::ALL {
-        let mut ablation = AblationOverrides::new();
-        ablation.disable(ComponentId::Symmetry(sym));
+    for sym in ablation::SymmetryKind::ALL {
+        let mut ablation = ablation::AblationOverrides::new();
+        ablation.disable(ablation::ComponentId::Symmetry(sym));
         check_ablation_case(
             &format!("{}_disable_sym_{sym}", inst.name),
             &built,
@@ -1365,18 +1363,18 @@ fn ablation_symmetry_effort_scaling_and_determinism() {
         );
     }
 
-    let mut scaled = AblationOverrides::new();
-    for rule in PresolveRuleId::ALL {
-        scaled.set_scale(ComponentId::Presolve(rule), 250);
+    let mut scaled = ablation::AblationOverrides::new();
+    for rule in ablation::PresolveRuleId::ALL {
+        scaled.set_scale(ablation::ComponentId::Presolve(rule), 250);
     }
-    for family in CutFamily::ALL {
-        scaled.set_scale(ComponentId::Cut(family), 250);
+    for family in ablation::CutFamily::ALL {
+        scaled.set_scale(ablation::ComponentId::Cut(family), 250);
     }
-    for heur in HeurRuleId::ALL {
-        scaled.set_scale(ComponentId::Heur(heur), 250);
+    for heur in ablation::HeurRuleId::ALL {
+        scaled.set_scale(ablation::ComponentId::Heur(heur), 250);
     }
-    for sym in SymmetryKind::ALL {
-        scaled.set_scale(ComponentId::Symmetry(sym), 0);
+    for sym in ablation::SymmetryKind::ALL {
+        scaled.set_scale(ablation::ComponentId::Symmetry(sym), 0);
     }
 
     let opts = options::Options::new().with_emphasis(options::Emphasis::Thorough);

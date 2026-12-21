@@ -4,15 +4,8 @@ use milp_core::problem::column;
 use milp_model::kernel::structure;
 use milp_model::policy;
 
-use super::budget::FirstIndexCursor;
-use super::probe_eval::{
-    CandidateSelectionEnv, EvaluatedProbe, ProbeEvalContext, SelectedCandidate, UnprobedScoreEnv,
-};
-use super::{
-    IncumbentPresence, NEAR_BEST_ALPHA, NEAR_BEST_REL_EPS, PPM_SCALE, PRE_INCUMBENT_ABS_NUDGE,
-    PRE_INCUMBENT_FRAC_NUDGE, RankedCandidate, TIE_WEIGHT_CONFLICT, TIE_WEIGHT_INFER,
-    TIE_WEIGHT_LOCK,
-};
+use super::budget;
+use super::probe_eval;
 use crate::branch::{self, pseudocost, strong_cache, trail};
 
 /// Smoothly saturates gains above `cap` onto `[cap, 2 * cap)` while keeping `[0, cap]` exact and
@@ -35,7 +28,7 @@ pub(super) fn conditioned_cached_arm_gain(
     cand: &branch::BranchCandidate,
     dir: branch::BranchDirection,
     tables: (&branch::PseudocostTable, &pseudocost::SteeringTable),
-    ctx: ProbeEvalContext<'_>,
+    ctx: probe_eval::ProbeEvalContext<'_>,
 ) -> f64 {
     let step = pseudocost::fractional_step(cand.lp_value, dir);
     match arm {
@@ -70,7 +63,7 @@ pub(super) fn score_unprobed_conditioned(
     cand: &branch::BranchCandidate,
     entry: Option<&branch::PseudocostEntry>,
     st_col: Option<&pseudocost::SteeringColumn>,
-    env: UnprobedScoreEnv<'_>,
+    env: probe_eval::UnprobedScoreEnv<'_>,
 ) -> (f64, branch::BranchScoreOrigin) {
     let has_own = entry.is_some_and(|e| e.down_obs > 0 || e.up_obs > 0)
         || pseudocost::SteeringTable::side_mean_of(st_col, branch::BranchDirection::Down).is_some()
@@ -135,7 +128,7 @@ pub(super) fn apply_pre_incumbent_nudge(
         Option<&pseudocost::SteeringColumn>,
     )>,
     scoring_mode: policy::HybridBranchMode,
-    inc_presence: IncumbentPresence,
+    inc_presence: super::IncumbentPresence,
     primal_urgency: f64,
 ) -> f64 {
     if !base_score.is_finite() || base_score < 0.0 {
@@ -145,12 +138,13 @@ pub(super) fn apply_pre_incumbent_nudge(
         return base_score;
     }
     match inc_presence {
-        IncumbentPresence::Present => base_score,
-        IncumbentPresence::Absent => {
+        super::IncumbentPresence::Present => base_score,
+        super::IncumbentPresence::Absent => {
             let d_frac = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Down);
             let u_frac = pseudocost::fractional_step(cand.lp_value, branch::BranchDirection::Up);
             let frac_bal = (d_frac.min(u_frac) / 0.5).clamp(0.0, 1.0);
-            let cand_infer = (cand.inference_gain_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
+            let cand_infer =
+                (cand.inference_gain_ppm as f64 / super::PPM_SCALE as f64).clamp(0.0, 1.0);
             let infer_norm = match steering {
                 Some((st, st_col)) if st.has_inferences() => {
                     st.inference_norm_of(st_col).max(cand_infer)
@@ -162,8 +156,9 @@ pub(super) fn apply_pre_incumbent_nudge(
             } else {
                 1.0
             };
-            let rel_nudge = PRE_INCUMBENT_FRAC_NUDGE * urgency * frac_bal;
-            let abs_nudge = PRE_INCUMBENT_ABS_NUDGE * urgency * (frac_bal + 0.5 * infer_norm);
+            let rel_nudge = super::PRE_INCUMBENT_FRAC_NUDGE * urgency * frac_bal;
+            let abs_nudge =
+                super::PRE_INCUMBENT_ABS_NUDGE * urgency * (frac_bal + 0.5 * infer_norm);
             base_score * (1.0 + rel_nudge) + abs_nudge
         }
     }
@@ -182,7 +177,7 @@ pub(super) fn lock_impact_raw(col: column::Id, lock_table: Option<&structure::Lo
 pub(super) fn near_best_band_threshold(best_raw: f64, mode: policy::HybridBranchMode) -> f64 {
     match mode {
         policy::HybridBranchMode::ReliabilityConflictInference => {
-            (NEAR_BEST_ALPHA * best_raw * (1.0 - NEAR_BEST_REL_EPS)).max(0.0)
+            (super::NEAR_BEST_ALPHA * best_raw * (1.0 - super::NEAR_BEST_REL_EPS)).max(0.0)
         }
         policy::HybridBranchMode::Pseudocost => best_raw,
         _ => best_raw,
@@ -190,8 +185,8 @@ pub(super) fn near_best_band_threshold(best_raw: f64, mode: policy::HybridBranch
 }
 
 pub(super) fn is_preferred_candidate(
-    cand: &SelectedCandidate<'_>,
-    current: &SelectedCandidate<'_>,
+    cand: &probe_eval::SelectedCandidate<'_>,
+    current: &probe_eval::SelectedCandidate<'_>,
 ) -> bool {
     cand.tie_score
         .total_cmp(&current.tie_score)
@@ -211,9 +206,9 @@ pub(super) fn lookup_first_probe(
 }
 
 pub(super) fn compute_max_lock_over_open(
-    ranked_all: &[RankedCandidate<'_>],
+    ranked_all: &[super::RankedCandidate<'_>],
     trail: &trail::BranchTrail,
-    env: &CandidateSelectionEnv<'_>,
+    env: &probe_eval::CandidateSelectionEnv<'_>,
 ) -> u64 {
     let mut max_lock = 0_u64;
     if let Some(lt) = env.lock_table
@@ -230,13 +225,13 @@ pub(super) fn compute_max_lock_over_open(
 }
 
 pub(super) fn select_from_ranked_unprobed<'a>(
-    ranked_all: &[RankedCandidate<'a>],
+    ranked_all: &[super::RankedCandidate<'a>],
     trail: &trail::BranchTrail,
-    env: &CandidateSelectionEnv<'_>,
-) -> Option<SelectedCandidate<'a>> {
+    env: &probe_eval::CandidateSelectionEnv<'_>,
+) -> Option<probe_eval::SelectedCandidate<'a>> {
     let max_lock = compute_max_lock_over_open(ranked_all, trail, env);
     let mut band_threshold: Option<f64> = None;
-    let mut best: Option<SelectedCandidate<'a>> = None;
+    let mut best: Option<probe_eval::SelectedCandidate<'a>> = None;
 
     for r in ranked_all {
         if let Some(thresh) = band_threshold
@@ -254,7 +249,7 @@ pub(super) fn select_from_ranked_unprobed<'a>(
         }
         let st_col = env.steering.column(r.cand.col);
         let tie_score = compute_near_best_tie_score(r.cand, st_col, env, max_lock);
-        let cand = SelectedCandidate {
+        let cand = probe_eval::SelectedCandidate {
             cand: r.cand,
             raw_score: r.score,
             tie_score,
@@ -273,11 +268,11 @@ pub(super) fn select_from_ranked_unprobed<'a>(
 }
 
 pub(super) fn select_from_ranked_with_cached_probes<'a>(
-    ranked_all: &[RankedCandidate<'a>],
-    probed_scores: &[EvaluatedProbe],
+    ranked_all: &[super::RankedCandidate<'a>],
+    probed_scores: &[probe_eval::EvaluatedProbe],
     trail: &trail::BranchTrail,
-    env: &CandidateSelectionEnv<'_>,
-) -> Option<SelectedCandidate<'a>> {
+    env: &probe_eval::CandidateSelectionEnv<'_>,
+) -> Option<probe_eval::SelectedCandidate<'a>> {
     let mut probe_order: Vec<(column::Id, usize)> = probed_scores
         .iter()
         .enumerate()
@@ -300,7 +295,7 @@ pub(super) fn select_from_ranked_with_cached_probes<'a>(
     }
     let thresh = near_best_band_threshold(best_raw?, env.scoring.mode);
 
-    let mut best: Option<SelectedCandidate<'a>> = None;
+    let mut best: Option<probe_eval::SelectedCandidate<'a>> = None;
     for r in ranked_all {
         let probe_idx = lookup_first_probe(&probe_order, r.cand.col);
         let (raw_score, origin) = if let Some(ep) = probe_idx.and_then(|i| probed_scores.get(i)) {
@@ -319,7 +314,7 @@ pub(super) fn select_from_ranked_with_cached_probes<'a>(
         }
         let st_col = env.steering.column(r.cand.col);
         let tie_score = compute_near_best_tie_score(r.cand, st_col, env, max_lock);
-        let cand = SelectedCandidate {
+        let cand = probe_eval::SelectedCandidate {
             cand: r.cand,
             raw_score,
             tie_score,
@@ -340,11 +335,11 @@ pub(super) fn select_from_ranked_with_cached_probes<'a>(
 /// Selects the near-best open candidate directly from `ranked_all` when no live SB probes mutated
 /// `table` or `steering`, avoiding `open_eligible`/`evaluated` allocations and duplicate scoring.
 pub(super) fn select_near_best_from_ranked<'a>(
-    ranked_all: &[RankedCandidate<'a>],
-    probed_scores: &[EvaluatedProbe],
+    ranked_all: &[super::RankedCandidate<'a>],
+    probed_scores: &[probe_eval::EvaluatedProbe],
     trail: &trail::BranchTrail,
-    env: CandidateSelectionEnv<'_>,
-) -> Option<SelectedCandidate<'a>> {
+    env: probe_eval::CandidateSelectionEnv<'_>,
+) -> Option<probe_eval::SelectedCandidate<'a>> {
     if ranked_all.is_empty() {
         return None;
     }
@@ -357,20 +352,21 @@ pub(super) fn select_near_best_from_ranked<'a>(
 
 pub(super) fn select_near_best_candidate<'a>(
     candidates: &[&'a branch::BranchCandidate],
-    probed_scores: &[EvaluatedProbe],
-    env: CandidateSelectionEnv<'_>,
-) -> Option<SelectedCandidate<'a>> {
+    probed_scores: &[probe_eval::EvaluatedProbe],
+    env: probe_eval::CandidateSelectionEnv<'_>,
+) -> Option<probe_eval::SelectedCandidate<'a>> {
     if candidates.is_empty() {
         return None;
     }
     let global_priors = pseudocost::resolved_global_priors(env.table, Some(env.steering));
-    let mut probe_cursor = FirstIndexCursor::new(probed_scores.iter().map(|ep| ep.col));
+    let mut probe_cursor = budget::FirstIndexCursor::new(probed_scores.iter().map(|ep| ep.col));
     let mut max_lock = 0_u64;
     for &c in candidates {
         max_lock = max_lock.max(lock_impact_raw(c.col, env.lock_table));
     }
 
-    let mut evaluated: Vec<SelectedCandidate<'a>> = Vec::with_capacity(candidates.len());
+    let mut evaluated: Vec<probe_eval::SelectedCandidate<'a>> =
+        Vec::with_capacity(candidates.len());
     for &c in candidates {
         let probe_idx = probe_cursor.seek(c.col);
         let st_col = env.steering.column(c.col);
@@ -384,7 +380,7 @@ pub(super) fn select_near_best_candidate<'a>(
                 c,
                 env.table.entry(c.col),
                 st_col,
-                UnprobedScoreEnv {
+                probe_eval::UnprobedScoreEnv {
                     global_priors,
                     steering: env.steering,
                     scoring: env.scoring,
@@ -396,7 +392,7 @@ pub(super) fn select_near_best_candidate<'a>(
         };
 
         let tie_score = compute_near_best_tie_score(c, st_col, &env, max_lock);
-        evaluated.push(SelectedCandidate {
+        evaluated.push(probe_eval::SelectedCandidate {
             cand: c,
             raw_score,
             tie_score,
@@ -426,19 +422,19 @@ pub(super) fn select_near_best_candidate<'a>(
 pub(super) fn compute_near_best_tie_score(
     cand: &branch::BranchCandidate,
     st_col: Option<&pseudocost::SteeringColumn>,
-    env: &CandidateSelectionEnv<'_>,
+    env: &probe_eval::CandidateSelectionEnv<'_>,
     max_lock: u64,
 ) -> f64 {
     if matches!(env.scoring.mode, policy::HybridBranchMode::Pseudocost) {
         return 0.0;
     }
-    let cand_infer = (cand.inference_gain_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
+    let cand_infer = (cand.inference_gain_ppm as f64 / super::PPM_SCALE as f64).clamp(0.0, 1.0);
     let infer_norm = if env.steering.has_inferences() {
         env.steering.inference_norm_of(st_col).max(cand_infer)
     } else {
         cand_infer
     };
-    let cand_conflict = (cand.conflict_score_ppm as f64 / PPM_SCALE as f64).clamp(0.0, 1.0);
+    let cand_conflict = (cand.conflict_score_ppm as f64 / super::PPM_SCALE as f64).clamp(0.0, 1.0);
     let conflict_norm = if env.steering.has_conflicts() {
         env.steering.conflict_norm_of(st_col).max(cand_conflict)
     } else {
@@ -452,19 +448,19 @@ pub(super) fn compute_near_best_tie_score(
     };
 
     let (tie_infer, tie_conflict) = match env.inc_presence {
-        IncumbentPresence::Absent => (TIE_WEIGHT_INFER, TIE_WEIGHT_CONFLICT),
-        IncumbentPresence::Present => {
+        super::IncumbentPresence::Absent => (super::TIE_WEIGHT_INFER, super::TIE_WEIGHT_CONFLICT),
+        super::IncumbentPresence::Present => {
             let w_inf = f64::from(env.scoring.inference_weight_per_mille.get());
             let w_conf = f64::from(env.scoring.conflict_weight_per_mille.get());
             let w_sum = w_inf + w_conf;
             if w_sum > 0.0 {
-                let share = TIE_WEIGHT_INFER + TIE_WEIGHT_CONFLICT;
+                let share = super::TIE_WEIGHT_INFER + super::TIE_WEIGHT_CONFLICT;
                 (share * (w_inf / w_sum), share * (w_conf / w_sum))
             } else {
-                (TIE_WEIGHT_INFER, TIE_WEIGHT_CONFLICT)
+                (super::TIE_WEIGHT_INFER, super::TIE_WEIGHT_CONFLICT)
             }
         }
     };
 
-    tie_infer * infer_norm + tie_conflict * conflict_norm + TIE_WEIGHT_LOCK * lock_norm
+    tie_infer * infer_norm + tie_conflict * conflict_norm + super::TIE_WEIGHT_LOCK * lock_norm
 }

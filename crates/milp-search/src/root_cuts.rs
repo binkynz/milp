@@ -9,14 +9,6 @@ use milp_model::kernel::{cert_policy, metrics};
 use milp_model::lp_bridge::{basis, session, verify};
 use milp_model::policy;
 
-use self::aging::{compute_regime_round_cap, measured_root_lp_sub_ticks};
-use self::prepare::{StepFlow, deferred_purge_step, ensure_lp_primals_step};
-use self::purge::{
-    ExitPurgeOutcome, PurgeResolveEnv, flush_clock_and_check,
-    purge_basic_and_slack_root_cuts_at_exit,
-};
-use self::resolve_step::resolve_after_cuts_step;
-use self::separate_step::{SepRoundOutcome, SepRoundParams, separate_and_apply_round};
 use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
 
@@ -171,13 +163,13 @@ pub(crate) fn run_root_cut_loop(
     let mut state = match req_in.resume_state {
         Some(existing) => existing,
         None => {
-            let max_rounds = compute_regime_round_cap(
+            let max_rounds = aging::compute_regime_round_cap(
                 prob,
                 &mip_policy.search.cut_loop,
                 mip_policy.cuts.root_rounds.get(),
             );
             let measured_lp =
-                measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, targets.det_clock);
+                aging::measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, targets.det_clock);
             let mut sync_phase = RootCutSyncPhase::Steady;
             let root_lp_seed = if measured_lp > 0 {
                 measured_lp.min(max_lp_seed).max(1)
@@ -247,7 +239,7 @@ pub(crate) fn run_root_cut_loop(
 
     while state.counters.rounds_done < state.counters.max_rounds {
         let round_idx = state.counters.rounds_done;
-        let check = flush_clock_and_check(
+        let check = purge::flush_clock_and_check(
             muts.det_clock,
             muts.global_clock,
             lctx.mip_policy,
@@ -274,46 +266,51 @@ pub(crate) fn run_root_cut_loop(
         }
 
         // Honor deferred post-purge cleanup cleanly before applying the next pass when enabled.
-        match deferred_purge_step(&lctx, &mut muts, &mut state)? {
-            StepFlow::Continue => {}
-            StepFlow::Break => break,
-            StepFlow::Return(outcome) => return Ok(attach_resume_state(outcome, resumable, state)),
+        match prepare::deferred_purge_step(&lctx, &mut muts, &mut state)? {
+            prepare::StepFlow::Continue => {}
+            prepare::StepFlow::Break => break,
+            prepare::StepFlow::Return(outcome) => {
+                return Ok(attach_resume_state(outcome, resumable, state));
+            }
         }
 
         // Ensure we have current LP primal iterate before separation, bounding the solve
         // strictly by the hard global remaining budget when set.
-        match ensure_lp_primals_step(&lctx, &mut muts, &mut state)? {
-            StepFlow::Continue => {}
-            StepFlow::Break => break,
-            StepFlow::Return(outcome) => return Ok(attach_resume_state(outcome, resumable, state)),
+        match prepare::ensure_lp_primals_step(&lctx, &mut muts, &mut state)? {
+            prepare::StepFlow::Continue => {}
+            prepare::StepFlow::Break => break,
+            prepare::StepFlow::Return(outcome) => {
+                return Ok(attach_resume_state(outcome, resumable, state));
+            }
         }
 
         let Some(lp_primals) = state.last_primals.clone() else {
             break;
         };
 
-        let (added_this_round, nnz_this_round, sep_work_spent) = match separate_and_apply_round(
-            &lctx,
-            &mut muts,
-            &mut state,
-            &lp_primals,
-            SepRoundParams {
-                round_driver: &round_driver,
-                cut_settings,
-                ablation: req_in.ablation,
-                budget,
-                round_idx,
-            },
-        )? {
-            SepRoundOutcome::Continue {
-                added_this_round,
-                nnz_this_round,
-                work_spent,
-            } => (added_this_round, nnz_this_round, work_spent),
-            SepRoundOutcome::EarlyReturn(outcome) => {
-                return Ok(attach_resume_state(outcome, resumable, state));
-            }
-        };
+        let (added_this_round, nnz_this_round, sep_work_spent) =
+            match separate_step::separate_and_apply_round(
+                &lctx,
+                &mut muts,
+                &mut state,
+                &lp_primals,
+                separate_step::SepRoundParams {
+                    round_driver: &round_driver,
+                    cut_settings,
+                    ablation: req_in.ablation,
+                    budget,
+                    round_idx,
+                },
+            )? {
+                separate_step::SepRoundOutcome::Continue {
+                    added_this_round,
+                    nnz_this_round,
+                    work_spent,
+                } => (added_this_round, nnz_this_round, work_spent),
+                separate_step::SepRoundOutcome::EarlyReturn(outcome) => {
+                    return Ok(attach_resume_state(outcome, resumable, state));
+                }
+            };
 
         if added_this_round == 0 {
             let _ = state.controller.record_round_with_roi_work(
@@ -332,7 +329,7 @@ pub(crate) fn run_root_cut_loop(
             break;
         }
 
-        match resolve_after_cuts_step(
+        match resolve_step::resolve_after_cuts_step(
             &lctx,
             &mut muts,
             &mut state,
@@ -340,9 +337,11 @@ pub(crate) fn run_root_cut_loop(
             nnz_this_round,
             sep_work_spent,
         )? {
-            StepFlow::Continue => {}
-            StepFlow::Break => break,
-            StepFlow::Return(outcome) => return Ok(attach_resume_state(outcome, resumable, state)),
+            prepare::StepFlow::Continue => {}
+            prepare::StepFlow::Break => break,
+            prepare::StepFlow::Return(outcome) => {
+                return Ok(attach_resume_state(outcome, resumable, state));
+            }
         }
 
         if lctx
@@ -360,8 +359,8 @@ pub(crate) fn run_root_cut_loop(
     // Explicit end-of-root purge of Basic/stale root cuts before transitioning to B&B:
     // preserves the 0-pivot basis when only Basic rows were dropped without compaction, and
     // invokes resolve_after_purge cleanly only when non-basic cuts or compaction require it.
-    match purge_basic_and_slack_root_cuts_at_exit(
-        PurgeResolveEnv {
+    match purge::purge_basic_and_slack_root_cuts_at_exit(
+        purge::PurgeResolveEnv {
             ctx: lctx.ctx,
             mip_policy: lctx.mip_policy,
             initial_incumbent: lctx.initial_incumbent,
@@ -374,10 +373,10 @@ pub(crate) fn run_root_cut_loop(
         &mut state,
         (muts.det_clock, muts.global_clock, muts.delta, lctx.cancel),
     )? {
-        ExitPurgeOutcome::EarlyReturn(outcome) => {
+        purge::ExitPurgeOutcome::EarlyReturn(outcome) => {
             return Ok(attach_resume_state(outcome, resumable, state));
         }
-        ExitPurgeOutcome::Continue => {}
+        purge::ExitPurgeOutcome::Continue => {}
     }
 
     Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
@@ -411,12 +410,9 @@ mod tests {
     use milp_model::lp_bridge::{basis, session};
     use milp_model::policy;
 
-    use super::aging::{
-        deactivate_stale_cuts_and_age_pool, lp_sub_ticks_from_clock, measured_root_lp_sub_ticks,
-        resync_applied_order_after_compaction,
-    };
-    use super::phase::apply_oversize_pool_filtering;
-    use super::purge::{ExitPurgeOutcome, purge_basic_and_slack_root_cuts_at_exit};
+    use super::aging;
+    use super::phase;
+    use super::purge;
 
     fn sample_cut(
         prob_val: milp_core::space::validity::Validity,
@@ -436,12 +432,12 @@ mod tests {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
             clk.record(clock::CounterFamily::Engine, heur_lp);
-            let on_clock = lp_sub_ticks_from_clock(&clk);
+            let on_clock = aging::lp_sub_ticks_from_clock(&clk);
             assert!(on_clock > 0);
             for root_lp in [1_u64, 1_000, 1_000_000] {
-                assert_eq!(measured_root_lp_sub_ticks(root_lp, &clk), root_lp);
+                assert_eq!(aging::measured_root_lp_sub_ticks(root_lp, &clk), root_lp);
             }
-            assert_eq!(measured_root_lp_sub_ticks(0, &clk), on_clock);
+            assert_eq!(aging::measured_root_lp_sub_ticks(0, &clk), on_clock);
         }
     }
 
@@ -494,7 +490,7 @@ mod tests {
             BTreeMap::from([(ref_interior, 0), (ref_tail, 4)]);
 
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let (deactivated, _) = deactivate_stale_cuts_and_age_pool(
+        let (deactivated, _) = aging::deactivate_stale_cuts_and_age_pool(
             &mip,
             &mut lp,
             &mut cut_pool,
@@ -522,7 +518,7 @@ mod tests {
         slack_streaks.insert(ref_interior, 10);
         slack_streaks.insert(ref_tail, 0);
 
-        let (deact_int, _) = deactivate_stale_cuts_and_age_pool(
+        let (deact_int, _) = aging::deactivate_stale_cuts_and_age_pool(
             &mip,
             &mut lp,
             &mut cut_pool,
@@ -540,7 +536,7 @@ mod tests {
         );
 
         for _ in 0..10 {
-            let _ = deactivate_stale_cuts_and_age_pool(
+            let _ = aging::deactivate_stale_cuts_and_age_pool(
                 &mip,
                 &mut lp,
                 &mut cut_pool,
@@ -637,7 +633,7 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
 
         for _ in 0..10 {
-            let (deact, _) = deactivate_stale_cuts_and_age_pool(
+            let (deact, _) = aging::deactivate_stale_cuts_and_age_pool(
                 &mip_policy,
                 &mut lp,
                 &mut cut_pool,
@@ -653,7 +649,7 @@ mod tests {
         }
 
         slack_streaks.insert(r1, 3);
-        let (deact_3, _) = deactivate_stale_cuts_and_age_pool(
+        let (deact_3, _) = aging::deactivate_stale_cuts_and_age_pool(
             &mip_policy,
             &mut lp,
             &mut cut_pool,
@@ -666,7 +662,7 @@ mod tests {
         assert_eq!(deact_3, 0, "lp_age = 4 must retain streak-3 cut in LP");
 
         slack_streaks.insert(r1, 4);
-        let (deact_4, _) = deactivate_stale_cuts_and_age_pool(
+        let (deact_4, _) = aging::deactivate_stale_cuts_and_age_pool(
             &mip_policy,
             &mut lp,
             &mut cut_pool,
@@ -681,7 +677,7 @@ mod tests {
         assert!(cut_pool.entry(r1).is_some());
 
         slack_streaks.insert(r0, 4);
-        let (deact_r0, _) = deactivate_stale_cuts_and_age_pool(
+        let (deact_r0, _) = aging::deactivate_stale_cuts_and_age_pool(
             &mip_policy,
             &mut lp,
             &mut cut_pool,
@@ -744,7 +740,7 @@ mod tests {
         let mut applied_dyn_rows = BTreeMap::from([(local_id, r_local)]);
         let mut applied_order = vec![(mark_local, local_id, r_local)];
 
-        resync_applied_order_after_compaction(
+        aging::resync_applied_order_after_compaction(
             &lp,
             &cut_pool,
             &mut applied_dyn_rows,
@@ -809,7 +805,7 @@ mod tests {
             let mut cut_loop = policy::CutLoopPolicy::default();
             cut_loop.oversize_pool_trigger = policy::PositiveCount::const_new(4);
             cut_loop.oversize_efficacy_mult = policy::PositiveCount::const_new(mult);
-            let eff_cfg = apply_oversize_pool_filtering(base_cfg, cut_pool.len(), &cut_loop);
+            let eff_cfg = phase::apply_oversize_pool_filtering(base_cfg, cut_pool.len(), &cut_loop);
             let expected_floor = f64::from(mult) * eff_floor;
             let actual_floor = eff_cfg.structural.min_efficacy.approximate();
             assert!(
@@ -946,7 +942,7 @@ mod tests {
         };
 
         let lp_solves_before = delta.lp_solves;
-        let outcome = purge_basic_and_slack_root_cuts_at_exit(
+        let outcome = purge::purge_basic_and_slack_root_cuts_at_exit(
             super::purge::PurgeResolveEnv {
                 ctx: &ctx,
                 mip_policy: &mip,
@@ -961,7 +957,7 @@ mod tests {
             (&mut det_clock, &mut global_clock, &mut delta, None),
         )
         .expect("exit purge");
-        assert!(matches!(outcome, ExitPurgeOutcome::Continue));
+        assert!(matches!(outcome, purge::ExitPurgeOutcome::Continue));
         // Only Basic cut was deactivated without compaction -> 0 extra LP solves!
         assert_eq!(delta.lp_solves, lp_solves_before);
         assert_eq!(

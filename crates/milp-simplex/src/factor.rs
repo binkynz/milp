@@ -24,7 +24,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::route as reach;
-use crate::factor::scratch::Scratch;
 use crate::policy as simplex_policy;
 use crate::session;
 use crate::sparse::{self, scattered};
@@ -100,7 +99,7 @@ impl Factor {
             },
             workspace: Workspace {
                 elimination: elimination::Elimination::new(rows, structurals, dense_bump),
-                scratch: Scratch::new(rows),
+                scratch: scratch::Scratch::new(rows),
                 queue: reach::Queue::new(),
             },
             schedule: Schedule {
@@ -120,7 +119,7 @@ impl Factor {
             self.workspace.elimination.structurals(),
             self.workspace.elimination.dense_bump(),
         );
-        self.workspace.scratch = Scratch::new(rows);
+        self.workspace.scratch = scratch::Scratch::new(rows);
         self.schedule.density.resize(rows);
     }
 
@@ -645,7 +644,7 @@ struct Factors {
 #[derive(Clone, Debug, PartialEq)]
 struct Workspace {
     elimination: elimination::Elimination,
-    scratch: Scratch,
+    scratch: scratch::Scratch,
     queue: reach::Queue,
 }
 

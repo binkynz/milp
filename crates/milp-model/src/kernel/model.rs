@@ -13,7 +13,6 @@ use crate::policy;
 
 mod lower;
 mod store;
-use self::store::{ColumnIncidence, ConstraintStore, ModelStats, csr_col_slice, slice_range};
 
 /// Errors produced when lowering a [`milp_core::problem::Problem`] into [`Model`].
 #[non_exhaustive]
@@ -211,9 +210,9 @@ pub struct Model {
     columns: Vec<ColumnSpec>,
     levels: Vec<LevelSpec>,
     objective_terms: Vec<CsrTerm>,
-    constraints: ConstraintStore,
-    incidence: ColumnIncidence,
-    stats: ModelStats,
+    constraints: store::ConstraintStore,
+    incidence: store::ColumnIncidence,
+    stats: store::ModelStats,
 }
 
 impl Model {
@@ -328,7 +327,7 @@ impl Model {
             return &[];
         };
 
-        slice_range(&self.constraints.linear_terms, spec.start, spec.len)
+        store::slice_range(&self.constraints.linear_terms, spec.start, spec.len)
     }
 
     /// Sparse payload terms for indicator `ind_slot`.
@@ -338,7 +337,7 @@ impl Model {
             return &[];
         };
 
-        slice_range(&self.constraints.indicator_terms, spec.start, spec.len)
+        store::slice_range(&self.constraints.indicator_terms, spec.start, spec.len)
     }
 
     /// Binary member columns for cardinality `card_slot`.
@@ -348,7 +347,7 @@ impl Model {
             return &[];
         };
 
-        slice_range(&self.constraints.card_columns, spec.start, spec.len)
+        store::slice_range(&self.constraints.card_columns, spec.start, spec.len)
     }
 
     /// Linear objective terms for level slot `level_slot`.
@@ -358,13 +357,13 @@ impl Model {
             return &[];
         };
 
-        slice_range(&self.objective_terms, spec.start, spec.len)
+        store::slice_range(&self.objective_terms, spec.start, spec.len)
     }
 
     /// Linear rows incident to `col`.
     #[must_use]
     pub fn col_linear_entries(&self, col: column::Id) -> &[ColRowEntry] {
-        csr_col_slice(
+        store::csr_col_slice(
             &self.incidence.col_linear_offsets,
             &self.incidence.col_linear_entries,
             col.slot(),
@@ -374,7 +373,7 @@ impl Model {
     /// Indicator constraints controlled by literal column `col`.
     #[must_use]
     pub fn literal_indicator_slots(&self, col: column::Id) -> &[usize] {
-        csr_col_slice(
+        store::csr_col_slice(
             &self.incidence.lit_ind_offsets,
             &self.incidence.lit_ind_slots,
             col.slot(),
@@ -384,7 +383,7 @@ impl Model {
     /// Indicator constraints whose payload contains `col`.
     #[must_use]
     pub fn col_indicator_payload_entries(&self, col: column::Id) -> &[ColRowEntry] {
-        csr_col_slice(
+        store::csr_col_slice(
             &self.incidence.col_ind_payload_offsets,
             &self.incidence.col_ind_payload_entries,
             col.slot(),
@@ -394,7 +393,7 @@ impl Model {
     /// Cardinality constraints mentioning binary column `col`.
     #[must_use]
     pub fn col_cardinality_slots(&self, col: column::Id) -> &[usize] {
-        csr_col_slice(
+        store::csr_col_slice(
             &self.incidence.col_card_offsets,
             &self.incidence.col_card_slots,
             col.slot(),

@@ -7,8 +7,8 @@ use milp_heur as heur;
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
-use super::face_fixings::{fixed_col_value, tighten_column_side};
-use super::lower_hold::{ceil_div_i128, floor_div_i128};
+use super::face_fixings;
+use super::lower_hold;
 use crate as search;
 
 pub(super) enum SweepOutcome {
@@ -96,7 +96,7 @@ pub(super) fn re_elide_level_rows(
             if coeff == 0 {
                 continue;
             }
-            if let Some(fixed_val) = fixed_col_value(cols, col_id) {
+            if let Some(fixed_val) = face_fixings::fixed_col_value(cols, col_id) {
                 if let Some(prod) = i128::from(coeff).checked_mul(i128::from(fixed_val))
                     && let Some(next) = shift.checked_add(prod)
                 {
@@ -165,15 +165,21 @@ pub(super) fn re_elide_level_rows(
             && col.integrality() == problem::column::Integrality::Integer
         {
             let (side, val128) = if coeff > 0 {
-                (domain::Side::Upper, floor_div_i128(u, i128::from(coeff)))
+                (
+                    domain::Side::Upper,
+                    lower_hold::floor_div_i128(u, i128::from(coeff)),
+                )
             } else {
-                (domain::Side::Lower, ceil_div_i128(-u, -i128::from(coeff)))
+                (
+                    domain::Side::Lower,
+                    lower_hold::ceil_div_i128(-u, -i128::from(coeff)),
+                )
             };
             if let Ok(v64) = i64::try_from(val128)
                 && domain::Bounds::admits(val128)
                 && let Some(col_mut) = cols.get_mut(col_id.slot())
             {
-                if !tighten_column_side(col_mut, side, v64)? {
+                if !face_fixings::tighten_column_side(col_mut, side, v64)? {
                     return Ok(false);
                 }
                 *slot = None;

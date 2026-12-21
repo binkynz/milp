@@ -9,8 +9,7 @@ use milp_model::ablation;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::basis;
 
-use super::purge::flush_clock_and_check;
-use super::{CutLoopCtx, CutLoopMut, ResumableRootCutLoopState, RootCutLoopOutcome};
+use super::purge;
 use crate::branch::{candidate_lazy, reduced_costs};
 use crate::{self as search, cut_apply};
 
@@ -28,13 +27,13 @@ pub(super) enum SepRoundOutcome {
         nnz_this_round: usize,
         work_spent: u64,
     },
-    EarlyReturn(RootCutLoopOutcome),
+    EarlyReturn(super::RootCutLoopOutcome),
 }
 
 pub(super) fn separate_and_apply_round(
-    lctx: &CutLoopCtx<'_>,
-    muts: &mut CutLoopMut<'_>,
-    state: &mut ResumableRootCutLoopState,
+    lctx: &super::CutLoopCtx<'_>,
+    muts: &mut super::CutLoopMut<'_>,
+    state: &mut super::ResumableRootCutLoopState,
     lp_primals: &[f64],
     params: SepRoundParams<'_>,
 ) -> Result<SepRoundOutcome, search::SearchError> {
@@ -88,11 +87,13 @@ pub(super) fn separate_and_apply_round(
         if let Some(rem) = search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock) {
             if rem == 0 {
                 let best_dual_bound = state.root_node.bound.lower.clone();
-                return Ok(SepRoundOutcome::EarlyReturn(RootCutLoopOutcome::Stopped {
-                    reason: clock::StopReason::WorkLimit,
-                    best_dual_bound,
-                    state: None,
-                }));
+                return Ok(SepRoundOutcome::EarlyReturn(
+                    super::RootCutLoopOutcome::Stopped {
+                        reason: clock::StopReason::WorkLimit,
+                        best_dual_bound,
+                        state: None,
+                    },
+                ));
             }
             let mut rem_frame = muts.det_clock.push_stop_frame_sub_ticks(rem);
             let out = params.round_driver.run_with_controller(
@@ -123,18 +124,20 @@ pub(super) fn separate_and_apply_round(
         };
     muts.delta
         .record_phase_elapsed(metrics::Phase::RootCuts, t_cut, muts.det_clock);
-    if let clock::CheckOutcome::Stop(reason) = flush_clock_and_check(
+    if let clock::CheckOutcome::Stop(reason) = purge::flush_clock_and_check(
         muts.det_clock,
         muts.global_clock,
         lctx.mip_policy,
         lctx.cancel,
     ) {
         let best_dual_bound = state.root_node.bound.lower.clone();
-        return Ok(SepRoundOutcome::EarlyReturn(RootCutLoopOutcome::Stopped {
-            reason,
-            best_dual_bound,
-            state: None,
-        }));
+        return Ok(SepRoundOutcome::EarlyReturn(
+            super::RootCutLoopOutcome::Stopped {
+                reason,
+                best_dual_bound,
+                state: None,
+            },
+        ));
     }
 
     let mut active_rrefs: BTreeSet<row_origin::RowRef> =
@@ -213,7 +216,9 @@ pub(super) fn separate_and_apply_round(
                     muts.det_clock,
                 )? {
                     candidate_lazy::LazyCutApplyOutcome::ProvedInfeasible => {
-                        return Ok(SepRoundOutcome::EarlyReturn(RootCutLoopOutcome::Infeasible));
+                        return Ok(SepRoundOutcome::EarlyReturn(
+                            super::RootCutLoopOutcome::Infeasible,
+                        ));
                     }
                     candidate_lazy::LazyCutApplyOutcome::Applied { applied_refs, .. } => {
                         let applied = applied_refs.len();

@@ -5,18 +5,8 @@ use milp_heur as heur;
 use milp_model::kernel::{lp_cost, metrics};
 use milp_model::policy;
 
-use super::budgets::{
-    Stage4Budgets, compute_stage4_budgets, effective_stage4_phase_cap,
-    parallel_stage4_per_role_comp, pre_cut_heur_cap_sub, root_completion_cap_sub,
-    root_lp_reference_sub, rounding_price_sub, should_dispatch_parallel_stage4,
-    stage4_completion_cap_sub,
-};
-use super::schedule::{
-    CUTOFF_JUMP_RULES, DIVE_FRACTIONAL_RULES, IncumbentPresence, LnsRoleCost,
-    Stage4ConcurrentRoleInput, Stage4PassKind, Stage4ShareInput, Stage4WorkerRole,
-    lns_useful_need_sub_ticks, stage4_concurrent_roles, stage4_pass0_rules, stage4_rens_cap,
-    stage4_role_order, stage4_role_rules, stage4_role_share, stage4_worker_role_indices,
-};
+use super::budgets;
+use super::schedule;
 use crate as search;
 use crate::epoch;
 
@@ -49,13 +39,13 @@ fn root_stage_cap_bounds_pre_cut_and_stage4_floors_continuously() {
     for cap in [one_tick / 2, one_tick, four_ticks] {
         for n in [16_usize, 512, 16_384] {
             let km = chain_model(n);
-            let pre_cap = pre_cut_heur_cap_sub(&km, weights, Some(cap));
+            let pre_cap = budgets::pre_cut_heur_cap_sub(&km, weights, Some(cap));
             assert!(
                 pre_cap <= cap.max(1),
                 "pre-cut {pre_cap} > cap {cap} at n={n}"
             );
         }
-        let budgets = compute_stage4_budgets(high_lp, Some(cap));
+        let budgets = budgets::compute_stage4_budgets(high_lp, Some(cap));
         assert!(budgets.base_phase_cap <= cap);
         assert!(budgets.min_stage_floor <= cap);
         assert!(budgets.w_ref <= cap);
@@ -166,9 +156,9 @@ fn compute_stage4_budgets_track_the_root_lp_without_floor_or_ceiling() {
         wu(8_900_000),
         wu(64_000_000),
     ];
-    let mut prev: Option<(u64, Stage4Budgets)> = None;
+    let mut prev: Option<(u64, budgets::Stage4Budgets)> = None;
     for root_lp in ladder {
-        let b = compute_stage4_budgets(root_lp, None);
+        let b = budgets::compute_stage4_budgets(root_lp, None);
         assert_eq!(b.w_ref, root_lp);
         assert_eq!(b.base_phase_cap, root_lp.saturating_mul(4));
         assert_eq!(b.min_stage_floor, root_lp / 2);
@@ -191,13 +181,14 @@ fn compute_stage4_budgets_track_the_root_lp_without_floor_or_ceiling() {
 fn effective_stage4_phase_cap_accounts_for_half_prior_heur_without_incumbent() {
     let wu = clock::DetClock::work_units_to_sub_ticks;
     for lp in [wu(64_000), wu(2_000_000), wu(8_000_000)] {
-        let budgets = compute_stage4_budgets(lp, None);
+        let budgets = budgets::compute_stage4_budgets(lp, None);
         let prior = wu(4_700_000);
-        let absent = effective_stage4_phase_cap(&budgets, 1.0, false, prior, None);
+        let absent = budgets::effective_stage4_phase_cap(&budgets, 1.0, false, prior, None);
         assert_eq!(absent, budgets.base_phase_cap.saturating_sub(prior / 2));
-        let present = effective_stage4_phase_cap(&budgets, 1.0, true, prior, None);
+        let present = budgets::effective_stage4_phase_cap(&budgets, 1.0, true, prior, None);
         assert_eq!(present, budgets.base_phase_cap.saturating_sub(prior));
-        let clipped = effective_stage4_phase_cap(&budgets, 1.0, false, prior, Some(wu(500_000)));
+        let clipped =
+            budgets::effective_stage4_phase_cap(&budgets, 1.0, false, prior, Some(wu(500_000)));
         assert_eq!(clipped, wu(500_000).min(absent));
     }
 }
@@ -211,11 +202,11 @@ fn root_lp_reference_keeps_the_carried_cold_solve_across_restarts() {
     let mut m = metrics::Metrics::new();
     let cold = 9_000_000_000_u64;
     m.record_phase(metrics::Phase::RootLp, 500_000_000);
-    assert_eq!(root_lp_reference_sub(&m, &km, 0), 500_000_000);
+    assert_eq!(budgets::root_lp_reference_sub(&m, &km, 0), 500_000_000);
     m.merge_lp_cost(lp_cost::LpCostRecord::measured_anchored(cold, cold, nnz));
-    assert_eq!(root_lp_reference_sub(&m, &km, 0), cold);
+    assert_eq!(budgets::root_lp_reference_sub(&m, &km, 0), cold);
     assert_eq!(
-        root_lp_reference_sub(&m, &km, cold),
+        budgets::root_lp_reference_sub(&m, &km, cold),
         cold.saturating_add(500_000_000)
     );
     let mut halved = metrics::Metrics::new();
@@ -224,7 +215,7 @@ fn root_lp_reference_keeps_the_carried_cold_solve_across_restarts() {
         cold,
         nnz.saturating_mul(2),
     ));
-    assert_eq!(root_lp_reference_sub(&halved, &km, 0), cold / 2);
+    assert_eq!(budgets::root_lp_reference_sub(&halved, &km, 0), cold / 2);
 }
 
 /// Pass-0 rounding is priced as setup plus one sweep per polarity mode on the model: it
@@ -235,10 +226,10 @@ fn rounding_price_scales_with_model_size_without_plateau() {
     let mut prev: Option<(usize, u64)> = None;
     for n in [20_usize, 2_500, 25_000, 250_000] {
         let km = chain_model(n);
-        let price = rounding_price_sub(&km, weights);
+        let price = budgets::rounding_price_sub(&km, weights);
         let costs = epoch::TreeRuleCosts::for_model(&km, weights);
         assert_eq!(price, costs.sweep_call_sub_ticks(3), "n={n}");
-        assert_eq!(pre_cut_heur_cap_sub(&km, weights, None), price);
+        assert_eq!(budgets::pre_cut_heur_cap_sub(&km, weights, None), price);
         if let Some((prev_n, prev_price)) = prev {
             assert!(price > prev_price, "plateau at n={n}");
             assert!(
@@ -487,17 +478,17 @@ fn stage4_pass0_runs_when_positive_gap_is_below_one_percent() {
 #[test]
 fn stage4_pass0_groups_rounding_and_constructive_rules_first() {
     assert_eq!(
-        stage4_pass0_rules(IncumbentPresence::Present),
+        schedule::stage4_pass0_rules(schedule::IncumbentPresence::Present),
         &[heur::RuleFamily::Rounding, heur::RuleFamily::SetCover,]
     );
     // The LP-guided shift runs in the fractional dive role, ahead of the dive.
     assert_eq!(
-        DIVE_FRACTIONAL_RULES.first(),
+        schedule::DIVE_FRACTIONAL_RULES.first(),
         Some(&heur::RuleFamily::Shift)
     );
     // Without an incumbent, fix-and-propagate, implication-graph, and rapid constructive
     // rules keep running after the root LP.
-    let without = stage4_pass0_rules(IncumbentPresence::Absent);
+    let without = schedule::stage4_pass0_rules(schedule::IncumbentPresence::Absent);
     assert_eq!(without.first(), Some(&heur::RuleFamily::Rounding));
     for rule in [
         heur::RuleFamily::LockFixing,
@@ -512,10 +503,13 @@ fn stage4_pass0_groups_rounding_and_constructive_rules_first() {
     let wu = clock::DetClock::work_units_to_sub_ticks;
     let w_ref = wu(1_048_576);
     let phase_cap = wu(10_000_000);
-    assert_eq!(stage4_rens_cap(phase_cap, w_ref, false), w_ref / 4);
+    assert_eq!(
+        schedule::stage4_rens_cap(phase_cap, w_ref, false),
+        w_ref / 4
+    );
     // Without an incumbent RENS takes half the phase, however large.
     for phase in [wu(2_000_000), phase_cap, wu(64_000_000)] {
-        assert_eq!(stage4_rens_cap(phase, w_ref, true), phase / 2);
+        assert_eq!(schedule::stage4_rens_cap(phase, w_ref, true), phase / 2);
     }
 }
 
@@ -564,10 +558,10 @@ fn root_lns_admission_is_priced_and_continuous_across_ladders() {
         );
         prev_setup = setup;
         for (incumbent, k) in [
-            (IncumbentPresence::Absent, 1),
-            (IncumbentPresence::Present, 3),
+            (schedule::IncumbentPresence::Absent, 1),
+            (schedule::IncumbentPresence::Present, 3),
         ] {
-            let order = stage4_role_order(incumbent);
+            let order = schedule::stage4_role_order(incumbent);
             let mut prev_admitted = 0_usize;
             for w in [
                 2_048_u64,
@@ -582,39 +576,46 @@ fn root_lns_admission_is_priced_and_continuous_across_ladders() {
                 let w_ref = wu(w);
                 let phase_cap = w_ref.saturating_mul(4);
                 let prior = milp_heur::scheduler::LnsCostPrior::for_model(&weights, &km, w_ref);
-                let batch = stage4_concurrent_roles(Stage4ConcurrentRoleInput {
-                    order: &order,
-                    roles: &roles,
-                    incumbent,
-                    completed_mask: Stage4PassKind::Constructive.mask_bit(),
-                    lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
-                    pool_len: 2,
-                    phase_cap,
-                    rem_phase: phase_cap,
-                    w_ref,
-                    lns_cost: LnsRoleCost {
-                        sched: &sched,
-                        prior,
-                        submip: &policy::SubMipPolicy::default(),
-                    },
-                    setup_sub: 0,
-                });
+                let batch =
+                    schedule::stage4_concurrent_roles(schedule::Stage4ConcurrentRoleInput {
+                        order: &order,
+                        roles: &roles,
+                        incumbent,
+                        completed_mask: schedule::Stage4PassKind::Constructive.mask_bit(),
+                        lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
+                        pool_len: 2,
+                        phase_cap,
+                        rem_phase: phase_cap,
+                        w_ref,
+                        lns_cost: schedule::LnsRoleCost {
+                            sched: &sched,
+                            prior,
+                            submip: &policy::SubMipPolicy::default(),
+                        },
+                        setup_sub: 0,
+                    });
                 let total: u64 = batch.iter().map(|r| r.budget_sub_ticks).sum();
                 assert!(total <= phase_cap);
                 let mut rem = phase_cap;
                 let mut admitted = 0_usize;
                 let submip_default = policy::SubMipPolicy::default();
                 for role in order.iter().filter(|r| r.kind.runs_concurrently()) {
-                    let Some(rules) = stage4_role_rules(role.kind, incumbent, 2, &submip_default)
+                    let Some(rules) =
+                        schedule::stage4_role_rules(role.kind, incumbent, 2, &submip_default)
                     else {
                         continue;
                     };
                     let got = batch.iter().find(|b| b.kind == role.kind);
                     if role.kind.is_lns() {
-                        if role.kind == Stage4PassKind::LnsRens {
+                        if role.kind == schedule::Stage4PassKind::LnsRens {
                             assert_eq!(rules.len(), k);
                         }
-                        let need = lns_useful_need_sub_ticks(&sched, prior, rules, &submip_default);
+                        let need = schedule::lns_useful_need_sub_ticks(
+                            &sched,
+                            prior,
+                            rules,
+                            &submip_default,
+                        );
                         assert_eq!(got.is_some(), need <= rem, "n={n} w={w} K={k}");
                         if let Some(g) = got {
                             assert!(g.budget_sub_ticks >= need);
@@ -646,83 +647,93 @@ fn root_lns_need_is_capped_at_submip_work_cap_across_large_root_lp_ladder() {
             let w_ref = wu(root_lp_wu);
             let prior = heur::scheduler::LnsCostPrior::for_model(&weights, &km, w_ref);
             for (incumbent, k) in [
-                (IncumbentPresence::Absent, 1_usize),
-                (IncumbentPresence::Present, 3_usize),
+                (schedule::IncumbentPresence::Absent, 1_usize),
+                (schedule::IncumbentPresence::Present, 3_usize),
             ] {
-                let order = stage4_role_order(incumbent);
-                let rules = stage4_role_rules(Stage4PassKind::LnsRens, incumbent, 2, &submip)
-                    .expect("LnsRens rules");
+                let order = schedule::stage4_role_order(incumbent);
+                let rules = schedule::stage4_role_rules(
+                    schedule::Stage4PassKind::LnsRens,
+                    incumbent,
+                    2,
+                    &submip,
+                )
+                .expect("LnsRens rules");
                 assert_eq!(rules.len(), k);
-                let need = lns_useful_need_sub_ticks(&sched, prior, rules, &submip);
+                let need = schedule::lns_useful_need_sub_ticks(&sched, prior, rules, &submip);
                 assert!(
                     need <= cap,
                     "uncapped need leaked above submip_work_cap on n={n} root_lp={root_lp_wu}"
                 );
                 if root_lp_wu >= 1_500_000 {
                     assert_eq!(need, cap);
-                    if let Some(cd_rules) =
-                        stage4_role_rules(Stage4PassKind::CrossoverDins, incumbent, 2, &submip)
-                    {
+                    if let Some(cd_rules) = schedule::stage4_role_rules(
+                        schedule::Stage4PassKind::CrossoverDins,
+                        incumbent,
+                        2,
+                        &submip,
+                    ) {
                         assert_eq!(cd_rules.len(), 2);
                         assert_eq!(
-                            lns_useful_need_sub_ticks(&sched, prior, cd_rules, &submip),
+                            schedule::lns_useful_need_sub_ticks(&sched, prior, cd_rules, &submip),
                             cap
                         );
                     }
-                    assert!(should_dispatch_parallel_stage4(
+                    assert!(budgets::should_dispatch_parallel_stage4(
                         incumbent.is_present(),
                         wu(3_000_000),
                         need,
                     ));
                     let too_tight_rem = cap.saturating_sub(1);
-                    let masked_for_lns = Stage4PassKind::Constructive.mask_bit()
-                        | Stage4PassKind::Jump.mask_bit()
-                        | Stage4PassKind::DiveFractional.mask_bit()
-                        | Stage4PassKind::Pump.mask_bit()
-                        | Stage4PassKind::DiveSecondary.mask_bit();
-                    let rejected_batch = stage4_concurrent_roles(Stage4ConcurrentRoleInput {
-                        order: &order,
-                        roles: &roles,
-                        incumbent,
-                        completed_mask: masked_for_lns,
-                        lns_cap: cap,
-                        pool_len: 2,
-                        phase_cap: w_ref.saturating_mul(4),
-                        rem_phase: too_tight_rem,
-                        w_ref,
-                        lns_cost: LnsRoleCost {
-                            sched: &sched,
-                            prior,
-                            submip: &submip,
-                        },
-                        setup_sub: 0,
-                    });
+                    let masked_for_lns = schedule::Stage4PassKind::Constructive.mask_bit()
+                        | schedule::Stage4PassKind::Jump.mask_bit()
+                        | schedule::Stage4PassKind::DiveFractional.mask_bit()
+                        | schedule::Stage4PassKind::Pump.mask_bit()
+                        | schedule::Stage4PassKind::DiveSecondary.mask_bit();
+                    let rejected_batch =
+                        schedule::stage4_concurrent_roles(schedule::Stage4ConcurrentRoleInput {
+                            order: &order,
+                            roles: &roles,
+                            incumbent,
+                            completed_mask: masked_for_lns,
+                            lns_cap: cap,
+                            pool_len: 2,
+                            phase_cap: w_ref.saturating_mul(4),
+                            rem_phase: too_tight_rem,
+                            w_ref,
+                            lns_cost: schedule::LnsRoleCost {
+                                sched: &sched,
+                                prior,
+                                submip: &submip,
+                            },
+                            setup_sub: 0,
+                        });
                     assert!(
                         !rejected_batch
                             .iter()
-                            .any(|r| r.kind == Stage4PassKind::LnsRens)
+                            .any(|r| r.kind == schedule::Stage4PassKind::LnsRens)
                     );
                     let admitted_rem = wu(3_000_000);
-                    let batch = stage4_concurrent_roles(Stage4ConcurrentRoleInput {
-                        order: &order,
-                        roles: &roles,
-                        incumbent,
-                        completed_mask: masked_for_lns,
-                        lns_cap: cap,
-                        pool_len: 2,
-                        phase_cap: w_ref.saturating_mul(4),
-                        rem_phase: admitted_rem,
-                        w_ref,
-                        lns_cost: LnsRoleCost {
-                            sched: &sched,
-                            prior,
-                            submip: &submip,
-                        },
-                        setup_sub: 0,
-                    });
+                    let batch =
+                        schedule::stage4_concurrent_roles(schedule::Stage4ConcurrentRoleInput {
+                            order: &order,
+                            roles: &roles,
+                            incumbent,
+                            completed_mask: masked_for_lns,
+                            lns_cap: cap,
+                            pool_len: 2,
+                            phase_cap: w_ref.saturating_mul(4),
+                            rem_phase: admitted_rem,
+                            w_ref,
+                            lns_cost: schedule::LnsRoleCost {
+                                sched: &sched,
+                                prior,
+                                submip: &submip,
+                            },
+                            setup_sub: 0,
+                        });
                     let lns_role = batch
                         .iter()
-                        .find(|r| r.kind == Stage4PassKind::LnsRens)
+                        .find(|r| r.kind == schedule::Stage4PassKind::LnsRens)
                         .expect("capped need fits 3M WU phase budget");
                     assert!(lns_role.budget_sub_ticks >= need);
                     assert!(lns_role.budget_sub_ticks <= admitted_rem);
@@ -744,7 +755,7 @@ fn root_lns_need_is_capped_at_submip_work_cap_across_large_root_lp_ladder() {
     );
     let rules = [heur::RuleFamily::Rens];
     assert_eq!(
-        lns_useful_need_sub_ticks(&sched_exp, prior, &rules, &submip),
+        schedule::lns_useful_need_sub_ticks(&sched_exp, prior, &rules, &submip),
         cap
     );
 
@@ -752,31 +763,35 @@ fn root_lns_need_is_capped_at_submip_work_cap_across_large_root_lp_ladder() {
     disabled_submip.enabled = policy::Switch::Off;
     disabled_submip.submip_work_cap = policy::DetBudget::ZERO;
     assert!(
-        stage4_role_rules(
-            Stage4PassKind::LnsRens,
-            IncumbentPresence::Present,
+        schedule::stage4_role_rules(
+            schedule::Stage4PassKind::LnsRens,
+            schedule::IncumbentPresence::Present,
             2,
             &disabled_submip,
         )
         .is_none()
     );
     assert_eq!(
-        lns_useful_need_sub_ticks(&sched_exp, prior, &rules, &disabled_submip),
+        schedule::lns_useful_need_sub_ticks(&sched_exp, prior, &rules, &disabled_submip),
         0
     );
-    assert!(should_dispatch_parallel_stage4(true, wu(100_000), 0));
-    let order_present = stage4_role_order(IncumbentPresence::Present);
-    let batch_disabled = stage4_concurrent_roles(Stage4ConcurrentRoleInput {
+    assert!(budgets::should_dispatch_parallel_stage4(
+        true,
+        wu(100_000),
+        0
+    ));
+    let order_present = schedule::stage4_role_order(schedule::IncumbentPresence::Present);
+    let batch_disabled = schedule::stage4_concurrent_roles(schedule::Stage4ConcurrentRoleInput {
         order: &order_present,
         roles: &roles,
-        incumbent: IncumbentPresence::Present,
-        completed_mask: Stage4PassKind::Constructive.mask_bit(),
+        incumbent: schedule::IncumbentPresence::Present,
+        completed_mask: schedule::Stage4PassKind::Constructive.mask_bit(),
         lns_cap: 0,
         pool_len: 2,
         phase_cap: wu(16_000_000),
         rem_phase: wu(16_000_000),
         w_ref: wu(4_000_000),
-        lns_cost: LnsRoleCost {
+        lns_cost: schedule::LnsRoleCost {
             sched: &sched_exp,
             prior,
             submip: &disabled_submip,
@@ -804,18 +819,21 @@ fn lp_role_setup_is_added_only_to_lp_guided_roles_and_scales_with_model() {
             "setup must grow with the model ({n} columns)"
         );
         prev_setup = setup;
-        for incumbent in [IncumbentPresence::Absent, IncumbentPresence::Present] {
+        for incumbent in [
+            schedule::IncumbentPresence::Absent,
+            schedule::IncumbentPresence::Present,
+        ] {
             for kind in [
-                Stage4PassKind::Constructive,
-                Stage4PassKind::Jump,
-                Stage4PassKind::LnsRens,
-                Stage4PassKind::DiveFractional,
-                Stage4PassKind::Pump,
-                Stage4PassKind::DiveSecondary,
-                Stage4PassKind::CrossoverDins,
+                schedule::Stage4PassKind::Constructive,
+                schedule::Stage4PassKind::Jump,
+                schedule::Stage4PassKind::LnsRens,
+                schedule::Stage4PassKind::DiveFractional,
+                schedule::Stage4PassKind::Pump,
+                schedule::Stage4PassKind::DiveSecondary,
+                schedule::Stage4PassKind::CrossoverDins,
             ] {
                 let share = |setup_sub| {
-                    stage4_role_share(Stage4ShareInput {
+                    schedule::stage4_role_share(schedule::Stage4ShareInput {
                         roles: &roles,
                         kind,
                         incumbent,
@@ -827,9 +845,9 @@ fn lp_role_setup_is_added_only_to_lp_guided_roles_and_scales_with_model() {
                 };
                 let lp_guided = matches!(
                     kind,
-                    Stage4PassKind::DiveFractional
-                        | Stage4PassKind::Pump
-                        | Stage4PassKind::DiveSecondary
+                    schedule::Stage4PassKind::DiveFractional
+                        | schedule::Stage4PassKind::Pump
+                        | schedule::Stage4PassKind::DiveSecondary
                 );
                 let added = share(setup).saturating_sub(share(0));
                 assert_eq!(added, if lp_guided { setup } else { 0 }, "{kind:?}");
@@ -839,23 +857,23 @@ fn lp_role_setup_is_added_only_to_lp_guided_roles_and_scales_with_model() {
 }
 
 fn concurrent_roles(
-    incumbent: IncumbentPresence,
+    incumbent: schedule::IncumbentPresence,
     phase_cap: u64,
     w_ref: u64,
-) -> Vec<Stage4WorkerRole> {
+) -> Vec<schedule::Stage4WorkerRole> {
     let roles = policy::RootRolePolicy::default();
-    let order = stage4_role_order(incumbent);
-    stage4_concurrent_roles(Stage4ConcurrentRoleInput {
+    let order = schedule::stage4_role_order(incumbent);
+    schedule::stage4_concurrent_roles(schedule::Stage4ConcurrentRoleInput {
         order: &order,
         roles: &roles,
         incumbent,
-        completed_mask: Stage4PassKind::Constructive.mask_bit(),
+        completed_mask: schedule::Stage4PassKind::Constructive.mask_bit(),
         lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
         pool_len: 1,
         phase_cap,
         rem_phase: phase_cap,
         w_ref,
-        lns_cost: LnsRoleCost {
+        lns_cost: schedule::LnsRoleCost {
             sched: &heur::scheduler::HeurScheduler::default(),
             prior: ZERO_LNS_PRIOR,
             submip: &policy::SubMipPolicy::default(),
@@ -874,7 +892,10 @@ const ZERO_LNS_PRIOR: milp_heur::scheduler::LnsCostPrior = milp_heur::scheduler:
 fn stage4_role_shares_are_independent_of_worker_count_and_cover_every_role_once() {
     let wu = clock::DetClock::work_units_to_sub_ticks;
     let roles_policy = policy::RootRolePolicy::default();
-    for incumbent in [IncumbentPresence::Absent, IncumbentPresence::Present] {
+    for incumbent in [
+        schedule::IncumbentPresence::Absent,
+        schedule::IncumbentPresence::Present,
+    ] {
         let mut prev_total = 0_u64;
         for phase_cap in [wu(65_536), wu(500_000), wu(2_097_152), wu(12_000_000)] {
             let w_ref = phase_cap / 4;
@@ -889,7 +910,7 @@ fn stage4_role_shares_are_independent_of_worker_count_and_cover_every_role_once(
             prev_total = total;
             for role in &roles {
                 assert!(role.kind.runs_concurrently());
-                let sequential = stage4_role_share(Stage4ShareInput {
+                let sequential = schedule::stage4_role_share(schedule::Stage4ShareInput {
                     roles: &roles_policy,
                     kind: role.kind,
                     incumbent,
@@ -908,9 +929,11 @@ fn stage4_role_shares_are_independent_of_worker_count_and_cover_every_role_once(
                 let mut seen = vec![0_u32; roles.len()];
                 for w in 0..num_workers {
                     let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
-                    for idx in
-                        stage4_worker_role_indices(wid, num_workers.min(roles.len()), roles.len())
-                    {
+                    for idx in schedule::stage4_worker_role_indices(
+                        wid,
+                        num_workers.min(roles.len()),
+                        roles.len(),
+                    ) {
                         if let Some(slot) = seen.get_mut(idx) {
                             *slot += 1;
                         }
@@ -923,42 +946,55 @@ fn stage4_role_shares_are_independent_of_worker_count_and_cover_every_role_once(
             }
         }
         // Sequential-only roles remain for the main thread after the concurrent batch.
-        assert!(
-            stage4_role_order(incumbent)
-                .iter()
-                .any(|r| !r.kind.runs_concurrently() && r.kind != Stage4PassKind::Constructive)
-        );
+        assert!(schedule::stage4_role_order(incumbent).iter().any(
+            |r| !r.kind.runs_concurrently() && r.kind != schedule::Stage4PassKind::Constructive
+        ));
     }
 
-    let absent = concurrent_roles(IncumbentPresence::Absent, wu(8_388_608), wu(2_097_152));
+    let absent = concurrent_roles(
+        schedule::IncumbentPresence::Absent,
+        wu(8_388_608),
+        wu(2_097_152),
+    );
     let kinds: Vec<_> = absent.iter().map(|r| r.kind).collect();
     assert_eq!(
         kinds,
         [
-            Stage4PassKind::DiveFractional,
-            Stage4PassKind::Pump,
-            Stage4PassKind::LnsRens,
-            Stage4PassKind::Jump,
+            schedule::Stage4PassKind::DiveFractional,
+            schedule::Stage4PassKind::Pump,
+            schedule::Stage4PassKind::LnsRens,
+            schedule::Stage4PassKind::Jump,
         ]
     );
     assert_eq!(
         absent.last().map(|r| r.rules),
         Some(&[heur::RuleFamily::FeasibilityJump][..])
     );
-    let present = concurrent_roles(IncumbentPresence::Present, wu(8_388_608), wu(2_097_152));
+    let present = concurrent_roles(
+        schedule::IncumbentPresence::Present,
+        wu(8_388_608),
+        wu(2_097_152),
+    );
     assert_eq!(
         present.first().map(|r| r.kind),
-        Some(Stage4PassKind::LnsRens)
+        Some(schedule::Stage4PassKind::LnsRens)
     );
-    assert!(present.iter().any(|r| r.rules == CUTOFF_JUMP_RULES));
+    assert!(
+        present
+            .iter()
+            .any(|r| r.rules == schedule::CUTOFF_JUMP_RULES)
+    );
 }
 
 #[test]
 fn stage4_concurrent_batch_never_exceeds_the_remaining_phase_budget() {
     let wu = clock::DetClock::work_units_to_sub_ticks;
     let roles = policy::RootRolePolicy::default();
-    for incumbent in [IncumbentPresence::Absent, IncumbentPresence::Present] {
-        let order = stage4_role_order(incumbent);
+    for incumbent in [
+        schedule::IncumbentPresence::Absent,
+        schedule::IncumbentPresence::Present,
+    ] {
+        let order = schedule::stage4_role_order(incumbent);
         let phase_cap = wu(8_388_608);
         let full: u64 = concurrent_roles(incumbent, phase_cap, wu(2_097_152))
             .iter()
@@ -966,17 +1002,17 @@ fn stage4_concurrent_batch_never_exceeds_the_remaining_phase_budget() {
             .sum();
         // Ladder of remaining budgets from ample down to tighter than one role's share.
         for rem_phase in [full, full / 2, full / 4, full / 16] {
-            let batch = stage4_concurrent_roles(Stage4ConcurrentRoleInput {
+            let batch = schedule::stage4_concurrent_roles(schedule::Stage4ConcurrentRoleInput {
                 order: &order,
                 roles: &roles,
                 incumbent,
-                completed_mask: Stage4PassKind::Constructive.mask_bit(),
+                completed_mask: schedule::Stage4PassKind::Constructive.mask_bit(),
                 lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
                 pool_len: 1,
                 phase_cap,
                 rem_phase,
                 w_ref: wu(2_097_152),
-                lns_cost: LnsRoleCost {
+                lns_cost: schedule::LnsRoleCost {
                     sched: &heur::scheduler::HeurScheduler::default(),
                     prior: ZERO_LNS_PRIOR,
                     submip: &policy::SubMipPolicy::default(),
@@ -1015,10 +1051,10 @@ fn root_role_policy_shares_respect_weights_and_incumbent_caps() {
         roles.pump.cap_with_incumbent.sub_ticks() < roles.pump.cap_without_incumbent.sub_ticks()
     );
 
-    let lp_comp_cap = root_completion_cap_sub(&policy::LpBridgePolicy::default());
+    let lp_comp_cap = budgets::root_completion_cap_sub(&policy::LpBridgePolicy::default());
     let mut prev_comp = 0_u64;
     for phase_ticks in [0_u64, 512, 2_048, 8_192, 65_536] {
-        let comp = stage4_completion_cap_sub(
+        let comp = budgets::stage4_completion_cap_sub(
             policy::DetBudget::from_ticks(phase_ticks).sub_ticks(),
             lp_comp_cap,
         );
@@ -1034,7 +1070,7 @@ fn root_role_policy_shares_respect_weights_and_incumbent_caps() {
     mip_no_submip.heur.submip.submip_work_cap = policy::DetBudget::ZERO;
     assert_eq!(mip_no_submip.validate(), Ok(()));
     assert_eq!(
-        root_completion_cap_sub(&mip_no_submip.lp_bridge),
+        budgets::root_completion_cap_sub(&mip_no_submip.lp_bridge),
         lp_comp_cap
     );
     assert!(lp_comp_cap > 0);
@@ -1042,7 +1078,11 @@ fn root_role_policy_shares_respect_weights_and_incumbent_caps() {
     // Concurrent Stage-4 per-role completion headroom never exceeds `rem_stage4_comp` in
     // aggregate across completion-eligible roles and drops to 0 when `rem_stage4_comp == 0`.
     let phase_cap = wu(8_388_608);
-    let concurrent = concurrent_roles(IncumbentPresence::Present, phase_cap, wu(2_097_152));
+    let concurrent = concurrent_roles(
+        schedule::IncumbentPresence::Present,
+        phase_cap,
+        wu(2_097_152),
+    );
     let comp_eligible = u64::try_from(
         concurrent
             .iter()
@@ -1054,11 +1094,11 @@ fn root_role_policy_shares_respect_weights_and_incumbent_caps() {
     let sibling_cap = policy::LpBridgePolicy::default().node_work_cap.sub_ticks();
     for rem_comp in [0_u64, lp_comp_cap / 4, lp_comp_cap] {
         let per_role =
-            parallel_stage4_per_role_comp(&concurrent, sibling_cap, rem_comp, true, true);
+            budgets::parallel_stage4_per_role_comp(&concurrent, sibling_cap, rem_comp, true, true);
         assert!(per_role.saturating_mul(comp_eligible) <= rem_comp);
     }
     assert_eq!(
-        parallel_stage4_per_role_comp(&concurrent, sibling_cap, 0, true, true),
+        budgets::parallel_stage4_per_role_comp(&concurrent, sibling_cap, 0, true, true),
         0
     );
 }
@@ -1175,9 +1215,19 @@ fn stage4_suspends_resumably_on_work_limit_under_resumable_schedule() {
 fn stage4_dispatches_identically_under_single_and_double_work_budget() {
     let wu = clock::DetClock::work_units_to_sub_ticks;
     let min_lns = wu(32_768);
-    assert!(should_dispatch_parallel_stage4(false, wu(1_000), min_lns));
-    assert!(!should_dispatch_parallel_stage4(true, wu(1_000), min_lns));
-    assert!(should_dispatch_parallel_stage4(true, min_lns, min_lns));
+    assert!(budgets::should_dispatch_parallel_stage4(
+        false,
+        wu(1_000),
+        min_lns
+    ));
+    assert!(!budgets::should_dispatch_parallel_stage4(
+        true,
+        wu(1_000),
+        min_lns
+    ));
+    assert!(budgets::should_dispatch_parallel_stage4(
+        true, min_lns, min_lns
+    ));
 
     // 5-cycle binary problem: LP relaxation lower bound is 5/2 while integer optimum is 3,
     // ensuring Pass 0 never closes the gap before Stage 4 parallel worker dispatch.
@@ -1452,7 +1502,7 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
                 "adopted Stage 4 incumbent must match the last IncumbentAccepted event"
             );
             if spent_l < wu(limit_l) {
-                let expected_mask = Stage4PassKind::Constructive.mask_bit();
+                let expected_mask = schedule::Stage4PassKind::Constructive.mask_bit();
                 assert!(
                     matches!(
                         susp.point,

@@ -12,8 +12,6 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{ToPrimitive as _, Zero as _};
 
 use milp_core::problem;
@@ -341,7 +339,8 @@ impl Postsolve {
             });
         }
 
-        let mut out: Vec<BigRational> = vec![BigRational::zero(); map.orig_cols];
+        let mut out: Vec<num_rational::BigRational> =
+            vec![num_rational::BigRational::zero(); map.orig_cols];
         for (idx, &fate) in map.col_fates.iter().enumerate() {
             match fate {
                 Fate::Kept(red_id) => {
@@ -351,14 +350,16 @@ impl Postsolve {
                 }
                 Fate::Fixed { value, .. } => {
                     if let Some(dst) = out.get_mut(idx) {
-                        *dst = BigRational::from_integer(BigInt::from(value));
+                        *dst = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                            value,
+                        ));
                     }
                 }
                 Fate::Merged { .. } | Fate::MergedEliminated { .. } | Fate::Substituted(_) => {}
             }
         }
 
-        let zero = BigRational::zero();
+        let zero = num_rational::BigRational::zero();
         for step in map.transforms.iter().rev() {
             match step {
                 working::Transform::Merge(m) => {
@@ -366,9 +367,15 @@ impl Postsolve {
                         .get(m.rep as usize)
                         .cloned()
                         .unwrap_or_else(|| zero.clone());
-                    let rep_lo_r = BigRational::from_integer(BigInt::from(m.rep_lower));
-                    let lo_r = BigRational::from_integer(BigInt::from(m.absorbed_lower));
-                    let hi_r = BigRational::from_integer(BigInt::from(m.absorbed_upper));
+                    let rep_lo_r = num_rational::BigRational::from_integer(
+                        num_bigint::BigInt::from(m.rep_lower),
+                    );
+                    let lo_r = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                        m.absorbed_lower,
+                    ));
+                    let hi_r = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                        m.absorbed_upper,
+                    ));
                     let shifted = &rem - &rep_lo_r;
                     let take = if shifted <= lo_r {
                         lo_r
@@ -385,11 +392,18 @@ impl Postsolve {
                     }
                 }
                 working::Transform::Substitute(formula) => {
-                    let denom = BigRational::from_integer(BigInt::from(formula.denom));
-                    let mut num = BigRational::from_integer(BigInt::from(formula.rhs));
+                    let denom = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                        formula.denom,
+                    ));
+                    let mut num = num_rational::BigRational::from_integer(
+                        num_bigint::BigInt::from(formula.rhs),
+                    );
                     for &(slot, coeff) in &formula.terms {
                         if let Some(val) = out.get(slot as usize) {
-                            num += val * BigRational::from_integer(BigInt::from(coeff));
+                            num += val
+                                * num_rational::BigRational::from_integer(
+                                    num_bigint::BigInt::from(coeff),
+                                );
                         }
                     }
                     let val = num / denom;
@@ -579,19 +593,18 @@ impl space::Uncrush for Postsolve {
 mod tests {
     use milp_core::{problem, space};
 
-    use super::{Fate, Postsolve, PostsolveError, PostsolveMap};
     use crate::working;
 
     #[test]
     fn crush_returns_substitution_failed_on_i64_merge_overflow() {
         let c0 = problem::column::Id::new(0);
         let c1 = problem::column::Id::new(1);
-        let map = PostsolveMap {
+        let map = super::PostsolveMap {
             orig_cols: 2,
             reduced_cols: 1,
             col_fates: vec![
-                Fate::Kept(problem::column::Id::new(0)),
-                Fate::Merged {
+                super::Fate::Kept(problem::column::Id::new(0)),
+                super::Fate::Merged {
                     into: problem::column::Id::new(0),
                     upper: i64::MAX,
                 },
@@ -609,11 +622,11 @@ mod tests {
             obj_offsets: Vec::new(),
             runs: Vec::new(),
         };
-        let post = Postsolve::from_map(map, Vec::new());
+        let post = super::Postsolve::from_map(map, Vec::new());
         let orig = space::Point::new(vec![i64::MAX, 1]);
         assert_eq!(
             post.crush(&orig),
-            Err(PostsolveError::SubstitutionFailed { column: c0.slot() })
+            Err(super::PostsolveError::SubstitutionFailed { column: c0.slot() })
         );
     }
 }

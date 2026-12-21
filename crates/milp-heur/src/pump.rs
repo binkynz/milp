@@ -18,16 +18,12 @@ use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
 
-use crate::adapter_budget::split_mixed_integer_frame_budget_with_hint;
+use crate::adapter_budget;
 use crate::{self as heur, pump_lp, verify, walk_sat};
 
 mod repair;
 mod round;
 mod stage;
-
-use self::repair::{PumpCompletionState, PumpVerifyCtx};
-use self::round::perturb_seed_primals;
-use self::stage::{PumpStageBudget, PumpStageCtx, PumpStageMut, run_pump_stage};
 
 const PUMP_INITIAL_ALPHA_PPM: u32 = 500;
 const PUMP_ALPHA_DECAY_PER_MILLE: u32 = 750;
@@ -204,7 +200,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
     let mixed_split = (!opts.defer_completion)
         .then(|| {
-            split_mixed_integer_frame_budget_with_hint(
+            adapter_budget::split_mixed_integer_frame_budget_with_hint(
                 km,
                 lp_policy,
                 cfg.frame_budget_sub_ticks,
@@ -338,11 +334,11 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
     let has_continuous = verify::has_continuous_columns(km);
-    let mut comp_state = PumpCompletionState {
+    let mut comp_state = repair::PumpCompletionState {
         tried: BTreeSet::new(),
         best_near: None,
     };
-    let verify_ctx = PumpVerifyCtx {
+    let verify_ctx = repair::PumpVerifyCtx {
         km,
         lp_policy,
         comp_target,
@@ -383,7 +379,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             break;
         }
         if restart > 0 {
-            cur_lp = perturb_seed_primals(&seed_lp, &trial_trail, km, &mut restart_rng);
+            cur_lp = round::perturb_seed_primals(&seed_lp, &trial_trail, km, &mut restart_rng);
             clock.record(
                 clock::CounterFamily::Scan,
                 u64::try_from(seed_lp.len().div_ceil(8).max(1)).unwrap_or(1),
@@ -394,7 +390,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
                 break;
             }
-            let stage_ctx = PumpStageCtx {
+            let stage_ctx = stage::PumpStageCtx {
                 verify_ctx: &verify_ctx,
                 st,
                 opts: &opts,
@@ -407,7 +403,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 has_general_ints,
                 has_continuous,
             };
-            let stage_budget = PumpStageBudget {
+            let stage_budget = stage::PumpStageBudget {
                 frame_start,
                 frame_total_budget,
                 mixed_split,
@@ -417,7 +413,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 mid_repair_budget_sub,
                 nnz: nnz_u64,
             };
-            let mut stage_mut = PumpStageMut {
+            let mut stage_mut = stage::PumpStageMut {
                 trial_trail: &mut trial_trail,
                 prop: &mut prop,
                 lp_engine: &mut lp_engine,
@@ -427,7 +423,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 skeletons: &mut skeletons,
                 mid_repair_spent_sub: &mut mid_repair_spent_sub,
             };
-            if let Some(cand) = run_pump_stage(
+            if let Some(cand) = stage::run_pump_stage(
                 &stage_ctx,
                 &stage_budget,
                 &mut stage_mut,
@@ -498,8 +494,8 @@ mod tests {
     use milp_model::kernel::{model, structure};
     use milp_model::policy;
 
-    use super::repair::{pump_completion_cap_sub, quick_violated_local_repair};
-    use super::round::{PerturbContext, next_alpha_ppm, perturb_cycling_target};
+    use super::repair;
+    use super::round;
 
     fn run_feasibility_pump(
         km: &model::Model,
@@ -711,16 +707,22 @@ mod tests {
     fn pump_alpha_schedule_decays_smoothly_and_full_restart_escapes_cycles() {
         let mut a = super::PUMP_INITIAL_ALPHA_PPM;
         assert_eq!(a, 500);
-        a = next_alpha_ppm(a, 0, super::PUMP_ALPHA_DECAY_PER_MILLE);
+        a = round::next_alpha_ppm(a, 0, super::PUMP_ALPHA_DECAY_PER_MILLE);
         assert_eq!(a, 375);
-        a = next_alpha_ppm(a, 1, super::PUMP_ALPHA_DECAY_PER_MILLE);
+        a = round::next_alpha_ppm(a, 1, super::PUMP_ALPHA_DECAY_PER_MILLE);
         assert_eq!(a, 281);
         for stall in 2..6 {
-            a = next_alpha_ppm(a, stall, super::PUMP_ALPHA_DECAY_PER_MILLE);
+            a = round::next_alpha_ppm(a, stall, super::PUMP_ALPHA_DECAY_PER_MILLE);
             assert!(a > 0, "alpha must decay smoothly before stall {stall}");
         }
-        assert_eq!(next_alpha_ppm(a, 6, super::PUMP_ALPHA_DECAY_PER_MILLE), 0);
-        assert_eq!(next_alpha_ppm(0, 0, super::PUMP_ALPHA_DECAY_PER_MILLE), 0);
+        assert_eq!(
+            round::next_alpha_ppm(a, 6, super::PUMP_ALPHA_DECAY_PER_MILLE),
+            0
+        );
+        assert_eq!(
+            round::next_alpha_ppm(0, 0, super::PUMP_ALPHA_DECAY_PER_MILLE),
+            0
+        );
 
         for n in [4_usize, 8, 12] {
             let mut b = problem::builder::Builder::new();
@@ -741,8 +743,8 @@ mod tests {
             seed.push(1.0);
             let mut rng1 = clock::DeterministicRng::new(7, 0, 0, clock::WorkerId::new(0));
             let mut rng2 = clock::DeterministicRng::new(7, 0, 0, clock::WorkerId::new(0));
-            let p1 = super::perturb_seed_primals(&seed, &tr, &km, &mut rng1);
-            let p2 = super::perturb_seed_primals(&seed, &tr, &km, &mut rng2);
+            let p1 = super::round::perturb_seed_primals(&seed, &tr, &km, &mut rng1);
+            let p2 = super::round::perturb_seed_primals(&seed, &tr, &km, &mut rng2);
             assert_eq!(p1, p2);
             for slot in 0..n {
                 assert!(
@@ -759,7 +761,7 @@ mod tests {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
             let mut prng = clock::DeterministicRng::new(11, 0, 0, clock::WorkerId::new(0));
-            let mut ctx = PerturbContext {
+            let mut ctx = round::PerturbContext {
                 km: &km,
                 trial_trail: &tr,
                 cur_lp: &seed,
@@ -770,7 +772,7 @@ mod tests {
                 target: &mut target,
                 rng: &mut prng,
             };
-            perturb_cycling_target(&mut ctx, &mut clk);
+            round::perturb_cycling_target(&mut ctx, &mut clk);
             assert_ne!(
                 target, initial_target,
                 "full restart must escape stalled integer target on n={n}"
@@ -874,7 +876,7 @@ mod tests {
             crate::row_eval::IncrementalRows::from_model_widened_continuous(&km, &vals, &mut frame)
                 .expect("inc");
         assert_eq!(inc.total_violated(), 1);
-        quick_violated_local_repair(&km, tr.boxes(), &mut vals, &mut inc, &obj, &mut frame);
+        repair::quick_violated_local_repair(&km, tr.boxes(), &mut vals, &mut inc, &obj, &mut frame);
         let _ = frame.finish();
         assert!(inc.is_all_satisfied(), "vals={vals:?}");
         assert_eq!(vals, vec![1_i64, 0_i64, 1_i64]);
@@ -954,23 +956,29 @@ mod tests {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let big_cap = wu(4_194_304);
         assert_eq!(
-            pump_completion_cap_sub(100, big_cap, Some(wu(10_000))),
+            repair::pump_completion_cap_sub(100, big_cap, Some(wu(10_000))),
             wu(crate::adapter::SIBLING_COMPLETION_MIN_WU)
         );
         assert_eq!(
-            pump_completion_cap_sub(100, big_cap, Some(wu(100_000))),
+            repair::pump_completion_cap_sub(100, big_cap, Some(wu(100_000))),
             wu(400_000)
         );
         assert_eq!(
-            pump_completion_cap_sub(100, big_cap, Some(wu(1_000_000))),
+            repair::pump_completion_cap_sub(100, big_cap, Some(wu(1_000_000))),
             wu(4_000_000)
         );
         assert_eq!(
-            pump_completion_cap_sub(100, wu(50_000), Some(wu(100_000))),
+            repair::pump_completion_cap_sub(100, wu(50_000), Some(wu(100_000))),
             wu(50_000)
         );
-        assert_eq!(pump_completion_cap_sub(100, big_cap, None), wu(8_192));
-        assert_eq!(pump_completion_cap_sub(2_000, big_cap, None), wu(64_000));
+        assert_eq!(
+            repair::pump_completion_cap_sub(100, big_cap, None),
+            wu(8_192)
+        );
+        assert_eq!(
+            repair::pump_completion_cap_sub(2_000, big_cap, None),
+            wu(64_000)
+        );
 
         let mut b = problem::builder::Builder::new();
         let x0 = b.add_binary().expect("x0");

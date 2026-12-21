@@ -9,16 +9,9 @@ use milp_model::lp_bridge::session;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
-use super::records::{
-    LevelCarryover, LevelCertResult, LevelTelemetry, RootStopCarryover, RootStopCert,
-    RootStopOutcomeState, remap_pending_pseudocosts, select_surviving_tables,
-};
-use super::slice_policy::{Formulation, RestartStep, handoff_reduced_costs, retain_tables};
-use super::tree_loop::TreeResumeEnv;
-use super::{
-    CachedReducedState, ControlledSliceResult, ResumableBlockState, ResumableTreeState,
-    SingleLevelResult, SolvePhaseMode, StaticLexEmission,
-};
+use super::records;
+use super::slice_policy;
+use super::tree_loop;
 use crate::branch::{eval, pseudocost, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
@@ -27,9 +20,9 @@ use crate::{self as search, commit, holds, restart, root};
 /// Restarts the root on the committed global fixings, or resumes the restarted root stage a
 /// previous slice suspended, and resets the tree's root-derived state to the result.
 pub(super) fn run_root_restart(
-    tree: &mut ResumableTreeState,
+    tree: &mut super::ResumableTreeState,
     resume: Option<restart::SuspendedRestartRoot>,
-    env: &TreeResumeEnv<'_>,
+    env: &tree_loop::TreeResumeEnv<'_>,
     accounting: (
         &mut clock::GlobalClock,
         &mut metrics::Metrics,
@@ -37,15 +30,15 @@ pub(super) fn run_root_restart(
         &mut heur::scheduler::SchedulerDelta,
     ),
     observer: &mut dyn search::SearchObserver,
-) -> Result<RestartStep, search::SearchError> {
+) -> Result<slice_policy::RestartStep, search::SearchError> {
     let (global_clock, global_metrics, heur_scheduler, heur_delta) = accounting;
-    let cut_schedule = if env.mode == SolvePhaseMode::TreeQuantum {
+    let cut_schedule = if env.mode == super::SolvePhaseMode::TreeQuantum {
         root::RootCutSchedule::RunInStage3Resumable
     } else {
         root::RootCutSchedule::RunInStage3
     };
     let fresh = resume.is_none();
-    let formulation = Formulation::of(&tree.ctx_arc, &tree.root.initial_postsolve);
+    let formulation = slice_policy::Formulation::of(&tree.ctx_arc, &tree.root.initial_postsolve);
     let hooks = restart::RootRestartHooks {
         global_clock: &mut *global_clock,
         global_metrics: &mut *global_metrics,
@@ -89,13 +82,15 @@ pub(super) fn run_root_restart(
     );
     let (restarted, sym_status) = match outcome {
         restart::RootRestartOutcome::Skipped | restart::RootRestartOutcome::Closed => {
-            return Ok(RestartStep::Continue);
+            return Ok(slice_policy::RestartStep::Continue);
         }
-        restart::RootRestartOutcome::Infeasible => return Ok(RestartStep::Infeasible),
+        restart::RootRestartOutcome::Infeasible => {
+            return Ok(slice_policy::RestartStep::Infeasible);
+        }
         restart::RootRestartOutcome::Unbounded { ray } => {
             tree.coord.primal_dual.candidate_ray =
                 ray.or_else(|| tree.coord.primal_dual.candidate_ray.take());
-            return Ok(RestartStep::Unbounded);
+            return Ok(slice_policy::RestartStep::Unbounded);
         }
         restart::RootRestartOutcome::Restarted(restarted) => {
             let sym_status = restarted.symmetry_status;
@@ -145,7 +140,7 @@ pub(super) fn run_root_restart(
     tree.root.initial_root_dual = tree.coord.primal_dual.best_dual_bound.clone();
     tree.root.basis = None;
     tree.root.deferred_polish = None;
-    tree.rc_handoff.entry = handoff_reduced_costs(
+    tree.rc_handoff.entry = slice_policy::handoff_reduced_costs(
         formulation,
         tree.rc_handoff.root.take(),
         tree.rc_handoff.entry.take(),
@@ -162,7 +157,7 @@ pub(super) fn run_root_restart(
     tree.barrier_runner
         .sync_symmetry(tree.ctx_arc.symmetry.as_ref());
     if has_restarted {
-        tree.symmetry.lex_cuts = StaticLexEmission::Pending;
+        tree.symmetry.lex_cuts = super::StaticLexEmission::Pending;
         if sym_checked && tree.ctx_arc.symmetry.is_some() {
             let mut restart_sym_clk = clock::DetClock::new(
                 clock::WorkerId::MAIN,
@@ -177,15 +172,15 @@ pub(super) fn run_root_restart(
             let sd = restart_sym_clk.take_delta();
             global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
             global_clock.merge_deltas([sd]);
-            tree.symmetry.lex_cuts = StaticLexEmission::Emitted;
+            tree.symmetry.lex_cuts = super::StaticLexEmission::Emitted;
         }
     }
 
-    Ok(RestartStep::Continue)
+    Ok(slice_policy::RestartStep::Continue)
 }
 
 pub(super) fn maybe_polish_deferred_root_dual_bound(
-    tree: &mut ResumableTreeState,
+    tree: &mut super::ResumableTreeState,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     global_clock: &mut clock::GlobalClock,
@@ -300,10 +295,10 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
 
 pub(super) struct RootStopPayload<'a> {
     pub(super) active_level: problem::objective::LevelId,
-    pub(super) outcome: RootStopOutcomeState,
-    pub(super) carryover: RootStopCarryover,
-    pub(super) resumable: Option<ResumableBlockState>,
-    pub(super) cert: RootStopCert<'a>,
+    pub(super) outcome: records::RootStopOutcomeState,
+    pub(super) carryover: records::RootStopCarryover,
+    pub(super) resumable: Option<super::ResumableBlockState>,
+    pub(super) cert: records::RootStopCert<'a>,
 }
 
 pub(super) struct RootStopAccounting {
@@ -319,7 +314,7 @@ pub(super) fn finalize_root_stop_result(
     fixings_table: &reduced_costs::GlobalFixingTable,
     #[cfg(feature = "vipr")] mut accounting: RootStopAccounting,
     #[cfg(not(feature = "vipr"))] accounting: RootStopAccounting,
-) -> Result<ControlledSliceResult, search::SearchError> {
+) -> Result<super::ControlledSliceResult, search::SearchError> {
     let root_lazy_frac = ctx_arc
         .problems
         .original_problem
@@ -388,14 +383,14 @@ pub(super) fn finalize_root_stop_result(
     } else {
         crate::ViprStatus::NotRequested
     };
-    let keep_reduced = retain_tables(payload.carryover.table_retention, &ctx_arc);
-    let surviving = select_surviving_tables(
+    let keep_reduced = slice_policy::retain_tables(payload.carryover.table_retention, &ctx_arc);
+    let surviving = records::select_surviving_tables(
         keep_reduced,
         clone_state,
         fixings_table,
         payload.active_level,
     );
-    let cached_reduced = Some(CachedReducedState {
+    let cached_reduced = Some(super::CachedReducedState {
         ctx: ctx_arc,
         pseudocost_table: keep_reduced
             .then_some(payload.carryover.carried_pseudocost_table)
@@ -409,8 +404,8 @@ pub(super) fn finalize_root_stop_result(
 
     let resumable = payload.resumable.take();
 
-    Ok(ControlledSliceResult {
-        result: SingleLevelResult {
+    Ok(super::ControlledSliceResult {
+        result: super::SingleLevelResult {
             outcome: search::LevelOutcome {
                 level: payload.active_level,
                 status,
@@ -424,7 +419,7 @@ pub(super) fn finalize_root_stop_result(
             incumbent: payload.outcome.final_inc,
             ray: payload.outcome.infeasible_or_unbounded_ray,
             optimality: opt_w,
-            carryover: LevelCarryover {
+            carryover: records::LevelCarryover {
                 final_basis: surviving.final_basis,
                 surviving_cuts: surviving.surviving_cuts,
                 surviving_clauses: surviving.surviving_clauses,
@@ -439,12 +434,12 @@ pub(super) fn finalize_root_stop_result(
                 cached_reduced,
             },
             heur_delta: accounting.heur_delta,
-            telemetry: LevelTelemetry {
+            telemetry: records::LevelTelemetry {
                 metrics: accounting.global_metrics,
                 cumulative_sub_ticks: accounting.global_clock.cumulative_sub_ticks(),
                 cumulative_stats: accounting.global_clock.cumulative_stats(),
             },
-            cert: LevelCertResult {
+            cert: records::LevelCertResult {
                 vipr_status,
                 #[cfg(feature = "vipr")]
                 vipr_proof,
@@ -542,7 +537,7 @@ pub(super) fn map_pseudocosts_to_reduced(
         return Some(pending);
     }
     let fates = ps.column_fates()?;
-    remap_pending_pseudocosts(pending, |orig_col| {
+    records::remap_pending_pseudocosts(pending, |orig_col| {
         let &postsolve::Fate::Kept(red_col) = fates.get(orig_col.slot())? else {
             return None;
         };

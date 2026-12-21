@@ -435,19 +435,17 @@ mod test_support {
     use milp_heur as heur;
     use milp_model::kernel::metrics;
 
-    use crate::{Discovery, IncumbentRecord};
-
     pub(crate) fn incumbent(
         point: heur::PrimalCandidate,
         rank_objectives: Vec<number::Rational>,
-    ) -> IncumbentRecord {
-        IncumbentRecord::new(
+    ) -> crate::IncumbentRecord {
+        crate::IncumbentRecord::new(
             point,
             0,
             0,
             rank_objectives,
             space::lazy::Source::Heuristic,
-            Discovery::new(
+            crate::Discovery::new(
                 heur::ExecutionStage::Tree,
                 metrics::Phase::TreeHeuristics,
                 0,

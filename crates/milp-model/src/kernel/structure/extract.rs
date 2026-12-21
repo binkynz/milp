@@ -7,15 +7,12 @@ use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 use milp_core::util;
 
-use super::{
-    BinaryLiteral, BinaryPolarity, CliqueSense, ImplicationEdge, ImplicationTable, Structure,
-};
 use crate::kernel::{model, structure_vub, trail};
 
 pub(super) fn insert_unique_implication(
-    table: &mut ImplicationTable,
+    table: &mut super::ImplicationTable,
     seen: &mut BTreeSet<(column::Id, domain::Side, i64, column::Id, domain::Side, i64)>,
-    edge: ImplicationEdge,
+    edge: super::ImplicationEdge,
 ) {
     if edge.trigger.column == edge.implied.column {
         return;
@@ -37,7 +34,7 @@ pub(super) fn try_extract_unit_clique(
     terms: &[model::CsrTerm],
     range: domain::Range,
     cols: &[model::ColumnSpec],
-) -> Option<(CliqueSense, Vec<BinaryLiteral>)> {
+) -> Option<(super::CliqueSense, Vec<super::BinaryLiteral>)> {
     if terms.len() < 2 {
         return None;
     }
@@ -53,10 +50,16 @@ pub(super) fn try_extract_unit_clique(
         }
         if term.coeff == 1 {
             pos_count = pos_count.checked_add(1)?;
-            members.push(BinaryLiteral::new(term.column, BinaryPolarity::One));
+            members.push(super::BinaryLiteral::new(
+                term.column,
+                super::BinaryPolarity::One,
+            ));
         } else if term.coeff == -1 {
             neg_count = neg_count.checked_add(1)?;
-            members.push(BinaryLiteral::new(term.column, BinaryPolarity::Zero));
+            members.push(super::BinaryLiteral::new(
+                term.column,
+                super::BinaryPolarity::Zero,
+            ));
         } else {
             return None;
         }
@@ -68,9 +71,9 @@ pub(super) fn try_extract_unit_clique(
         && hi == Some(rhs_hi)
     {
         let sense = if lo == Some(rhs_hi) {
-            CliqueSense::ExactlyOne
+            super::CliqueSense::ExactlyOne
         } else {
-            CliqueSense::AtMostOne
+            super::CliqueSense::AtMostOne
         };
         return Some((sense, members));
     }
@@ -81,9 +84,9 @@ pub(super) fn try_extract_unit_clique(
         && lo == Some(rhs_lo)
     {
         let sense = if hi == Some(rhs_lo) {
-            CliqueSense::ExactlyOne
+            super::CliqueSense::ExactlyOne
         } else {
-            CliqueSense::AtMostOne
+            super::CliqueSense::AtMostOne
         };
         for m in &mut members {
             *m = m.negated();
@@ -105,7 +108,7 @@ pub(super) struct TwoVarRowContext<'a> {
 
 pub(super) fn extract_two_var_vubs_and_implications(
     ctx: TwoVarRowContext<'_>,
-    out: &mut Structure,
+    out: &mut super::Structure,
     seen_imps: &mut BTreeSet<(column::Id, domain::Side, i64, column::Id, domain::Side, i64)>,
 ) {
     let (Some(t0), Some(t1)) = (ctx.terms.first(), ctx.terms.get(1)) else {
@@ -185,7 +188,7 @@ pub(super) fn extract_two_var_vubs_and_implications(
                 insert_unique_implication(
                     &mut out.implications,
                     seen_imps,
-                    ImplicationEdge {
+                    super::ImplicationEdge {
                         trigger,
                         implied: trail::Literal::lower(var_term.column, val),
                         support: Some(ctx.row_id),
@@ -208,7 +211,7 @@ pub(super) fn extract_two_var_vubs_and_implications(
                 insert_unique_implication(
                     &mut out.implications,
                     seen_imps,
-                    ImplicationEdge {
+                    super::ImplicationEdge {
                         trigger,
                         implied: trail::Literal::upper(var_term.column, val),
                         support: Some(ctx.row_id),

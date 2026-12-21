@@ -8,9 +8,8 @@ use milp_heur as heur;
 use milp_model::kernel::{estimate, metrics};
 use milp_model::policy;
 
-use super::ActiveBlock;
-use super::decompose::problem_nnz;
-use super::reassemble::parent_ray;
+use super::decompose;
+use super::reassemble;
 use crate as search;
 use crate::{coordinator, holds, level_events, restart, vipr_bridge};
 
@@ -82,7 +81,7 @@ pub(super) struct LevelPassResult {
 
 pub(super) fn run_level_block_passes(
     ctx: &LevelRunContext<'_>,
-    blocks: &mut [ActiveBlock],
+    blocks: &mut [super::ActiveBlock],
     acc: &mut LevelAccumulators,
     observer: &mut dyn search::SearchObserver,
 ) -> Result<LevelPassResult, search::SearchError> {
@@ -336,7 +335,8 @@ pub(super) fn run_level_block_passes(
                         *slot = true;
                     }
                     if acc.final_ray.is_none() || level_inf_or_unb {
-                        acc.final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
+                        acc.final_ray =
+                            reassemble::parent_ray(res.ray, block.orig_col_map.as_deref());
                     }
                 }
                 search::SolveStatus::InfeasibleOrUnbounded => {
@@ -345,7 +345,8 @@ pub(super) fn run_level_block_passes(
                         *slot = true;
                     }
                     if acc.final_ray.is_none() {
-                        acc.final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
+                        acc.final_ray =
+                            reassemble::parent_ray(res.ray, block.orig_col_map.as_deref());
                     }
                 }
                 search::SolveStatus::FeasibleStopped { reason }
@@ -417,7 +418,7 @@ pub(super) fn run_level_block_passes(
 
 fn slice_policy_for_pass(
     pass: BlockPass,
-    block: &ActiveBlock,
+    block: &super::ActiveBlock,
     level_policy: &policy::MipPolicy,
     cumulative_sub_ticks: u64,
     exec_cap_sub: Option<u64>,
@@ -438,7 +439,7 @@ fn slice_policy_for_pass(
             )
         }
         BlockPass::TreeQuantum(Some(q_ticks)) => {
-            let block_nnz = problem_nnz(&block.working.current_problem);
+            let block_nnz = decompose::problem_nnz(&block.working.current_problem);
             let base_quantum_sub = policy::DetBudget::from_ticks(q_ticks).sub_ticks();
             let quantum_sub = base_quantum_sub.max(clock::DetClock::work_units_to_sub_ticks(
                 block_nnz.saturating_mul(q_ticks),

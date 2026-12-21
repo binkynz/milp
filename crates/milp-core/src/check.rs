@@ -25,8 +25,6 @@ mod scaled;
 #[cfg(test)]
 mod tests;
 
-use scaled::check_raw_scaled_bigint;
-
 /// Whether integer-variable integrality is enforced during verification.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -269,7 +267,7 @@ pub fn check_raw(
     }
 
     if point.iter().any(|x| x.as_ratio_i128().is_none()) {
-        return check_raw_scaled_bigint(model, point, None);
+        return scaled::check_raw_scaled_bigint(model, point, None);
     }
 
     for (r_idx, row) in model.rows.iter().enumerate() {

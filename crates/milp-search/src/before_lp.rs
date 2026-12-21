@@ -42,14 +42,12 @@
 
 use std::sync::Arc;
 
-use milp_core::clock::DetClock;
 use milp_core::{clock, domain, exec, problem};
 use milp_exact::number;
 use milp_heur::{self as heur, adapter, scheduler};
 use milp_model::kernel::{metrics, propagation, trail};
 use milp_model::policy;
 
-use self::stage::{StageRunRequest, clip_to_budget, outer_remaining, run_stage};
 use crate::branch::state;
 use crate::{self as search};
 
@@ -260,7 +258,8 @@ impl BeforeLpGate {
             .max(1);
         let raw_sum = raw_prop.saturating_add(raw_stage_sum);
         let headroom_allowance = if km.has_continuous_columns() {
-            DetClock::work_units_to_sub_ticks(adapter::SIBLING_COMPLETION_MIN_WU).saturating_mul(2)
+            clock::DetClock::work_units_to_sub_ticks(adapter::SIBLING_COMPLETION_MIN_WU)
+                .saturating_mul(2)
         } else {
             0
         };
@@ -347,9 +346,9 @@ impl BeforeLpGate {
                     cap.min(plan.total_cap_sub_ticks)
                 }),
         );
-        let prop_cap = clip_to_budget(
+        let prop_cap = stage::clip_to_budget(
             plan.propagation_sub_ticks,
-            outer_remaining(effective_outer_cap, main_clk.spent_sub_ticks()),
+            stage::outer_remaining(effective_outer_cap, main_clk.spent_sub_ticks()),
         );
         let (prop_res, implied_fixings) = {
             let mut frame = main_clk.push_bounded_frame_sub_ticks(
@@ -410,7 +409,7 @@ impl BeforeLpGate {
             {
                 break;
             }
-            if outer_remaining(effective_outer_cap, pipeline_spent) == Some(0) {
+            if stage::outer_remaining(effective_outer_cap, pipeline_spent) == Some(0) {
                 break;
             }
             let later_reserved_sub_ticks =
@@ -426,7 +425,7 @@ impl BeforeLpGate {
                             })
                             .fold(0_u64, u64::saturating_add)
                     });
-            let stage_req = StageRunRequest {
+            let stage_req = stage::StageRunRequest {
                 ctx: req.ctx,
                 mip_policy,
                 execution: req.execution,
@@ -438,7 +437,7 @@ impl BeforeLpGate {
                 exact_held: req.exact_held,
                 cancel,
             };
-            let stage_out = run_stage(
+            let stage_out = stage::run_stage(
                 stage_req,
                 global_clock,
                 (

@@ -16,7 +16,6 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use flate2::read::GzDecoder;
 use thiserror::Error;
 
 use milp_format::vipr;
@@ -201,7 +200,7 @@ impl NetlibEntry {
                 source,
             })?;
             let mut text = String::new();
-            GzDecoder::new(bytes.as_slice())
+            flate2::read::GzDecoder::new(bytes.as_slice())
                 .read_to_string(&mut text)
                 .map_err(|source| ManifestError::Io {
                     path: gz.display().to_string(),
@@ -234,7 +233,7 @@ impl NetlibEntry {
             }
             let compressed = if raw_path.extension().and_then(|e| e.to_str()) == Some("gz") {
                 let mut text = String::new();
-                GzDecoder::new(bytes.as_slice())
+                flate2::read::GzDecoder::new(bytes.as_slice())
                     .read_to_string(&mut text)
                     .map_err(|source| ManifestError::Io {
                         path: raw_path.display().to_string(),

@@ -641,7 +641,7 @@ mod tests {
     use milp_model::kernel::{cut, cut_proof as cp};
     use milp_model::policy;
 
-    use super::{CandidateSink, CutPassBudget, CutSink, PoolCutSink};
+    use super::CutSink;
     use crate::pool;
 
     fn sample_cut(col_indices: &[u32], upper: i64) -> cut::Cut {
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn candidate_sink_enforces_cut_and_nnz_limits() {
-        let mut sink = CandidateSink::new(policy::CertifiedMode::Off).with_limits(2, 3);
+        let mut sink = super::CandidateSink::new(policy::CertifiedMode::Off).with_limits(2, 3);
         assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), Ok(true));
         assert_eq!(sink.accepted_count(), 1);
         assert_eq!(sink.accepted_nnz(), 2);
@@ -681,10 +681,10 @@ mod tests {
     #[test]
     fn pool_cut_sink_checks_budget_before_inserting_into_pool() {
         let mut cut_pool = pool::CutPool::with_capacity(8);
-        let mut budget = CutPassBudget::new(1, 2, 100);
+        let mut budget = super::CutPassBudget::new(1, 2, 100);
 
         {
-            let mut sink = PoolCutSink::new(&mut cut_pool, &mut budget, 4);
+            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4);
             // Oversized cut must be rejected without entering the pool.
             assert_eq!(sink.push_cut(sample_cut(&[0, 1, 2], 1)), Ok(false));
             assert_eq!(sink.accepted_count(), 0);
@@ -694,7 +694,7 @@ mod tests {
         assert_eq!(cut_pool.len(), 0);
 
         {
-            let mut sink = PoolCutSink::new(&mut cut_pool, &mut budget, 4);
+            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4);
             // Cut fitting within budget is accepted and charged.
             assert_eq!(sink.push_cut(sample_cut(&[0, 1], 1)), Ok(true));
             assert_eq!(sink.accepted_count(), 1);
@@ -705,7 +705,7 @@ mod tests {
         assert_eq!(cut_pool.len(), 1);
 
         {
-            let mut sink = PoolCutSink::new(&mut cut_pool, &mut budget, 4);
+            let mut sink = super::PoolCutSink::new(&mut cut_pool, &mut budget, 4);
             // Subsequent cut exceeds remaining cut count and must not enter the pool.
             assert_eq!(sink.push_cut(sample_cut(&[2], 1)), Ok(false));
             assert_eq!(sink.accepted_count(), 0);

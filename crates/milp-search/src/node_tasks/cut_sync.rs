@@ -15,15 +15,14 @@ use milp_model::lp_bridge::{basis, session};
 #[cfg(feature = "vipr")]
 use milp_model::policy;
 
-use super::{EpochSharedView, WorkerSlot};
 #[cfg(feature = "vipr")]
 use crate::branch::state;
 use crate::branch::store;
 use crate::{self as search};
 
 pub(super) fn sync_worker_pool_cuts_for_node(
-    slot: &mut WorkerSlot,
-    view: &EpochSharedView,
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
     node_opt: Option<&store::StoredNode>,
 ) -> Result<(), search::SearchError> {
     if !view

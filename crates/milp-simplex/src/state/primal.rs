@@ -339,12 +339,11 @@ impl Clone for Moved {
 mod tests {
     use milp_core::index::Key as _;
 
-    use super::Moved;
     use crate::slot;
 
     #[test]
     fn moved_has_large_jump_detects_cancellation_risk() {
-        let mut moved = Moved::new(16);
+        let mut moved = super::Moved::new(16);
         assert!(!moved.has_large_jump(1.0e4));
 
         // Moderate move within tolerance does not trigger recompute.

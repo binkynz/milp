@@ -74,34 +74,35 @@ pub fn split_bounds_around_lp(lp_value: f64, lo: i64, hi: i64) -> (i64, i64) {
 mod tests {
     use milp_core::domain;
 
-    use super::split_bounds_around_lp;
-
     #[test]
     fn split_bounds_around_lp_clamps_interior_boundary_and_non_finite() {
-        assert_eq!(split_bounds_around_lp(2.4, 0, 5), (2, 3));
-        assert_eq!(split_bounds_around_lp(-10.0, 0, 5), (0, 1));
-        assert_eq!(split_bounds_around_lp(99.0, 0, 5), (4, 5));
-        assert_eq!(split_bounds_around_lp(f64::NAN, 0, 4), (2, 3));
-        assert_eq!(split_bounds_around_lp(f64::INFINITY, 3, 3), (3, 3));
+        assert_eq!(super::split_bounds_around_lp(2.4, 0, 5), (2, 3));
+        assert_eq!(super::split_bounds_around_lp(-10.0, 0, 5), (0, 1));
+        assert_eq!(super::split_bounds_around_lp(99.0, 0, 5), (4, 5));
+        assert_eq!(super::split_bounds_around_lp(f64::NAN, 0, 4), (2, 3));
+        assert_eq!(super::split_bounds_around_lp(f64::INFINITY, 3, 3), (3, 3));
     }
 
     #[test]
     fn split_bounds_around_lp_handles_fixed_finite_lp_and_wide_intervals() {
-        assert_eq!(split_bounds_around_lp(5.0, 3, 3), (3, 3));
-        assert_eq!(split_bounds_around_lp(1.0, 3, 3), (3, 3));
+        assert_eq!(super::split_bounds_around_lp(5.0, 3, 3), (3, 3));
+        assert_eq!(super::split_bounds_around_lp(1.0, 3, 3), (3, 3));
 
         let lim = domain::BOUND_LIMIT;
-        assert_eq!(split_bounds_around_lp(f64::NAN, -lim, lim), (0, 1));
-        assert_eq!(split_bounds_around_lp(f64::INFINITY, -lim, lim), (0, 1));
+        assert_eq!(super::split_bounds_around_lp(f64::NAN, -lim, lim), (0, 1));
         assert_eq!(
-            split_bounds_around_lp(f64::NAN, i64::MIN, i64::MAX),
+            super::split_bounds_around_lp(f64::INFINITY, -lim, lim),
+            (0, 1)
+        );
+        assert_eq!(
+            super::split_bounds_around_lp(f64::NAN, i64::MIN, i64::MAX),
             (-1, 0)
         );
         let large_hi = (1_i64 << 53) + 3;
-        let (f, c) = split_bounds_around_lp(large_hi as f64, 0, large_hi);
+        let (f, c) = super::split_bounds_around_lp(large_hi as f64, 0, large_hi);
         assert!(0 <= f && f < c && c <= large_hi);
         let two_pow_63 = 2.0_f64 * f64::from(1_u32 << 31) * f64::from(1_u32 << 31);
-        let (f2, c2) = split_bounds_around_lp(two_pow_63, 0, i64::MAX);
+        let (f2, c2) = super::split_bounds_around_lp(two_pow_63, 0, i64::MAX);
         assert_eq!((f2, c2), (i64::MAX - 1, i64::MAX));
     }
 }

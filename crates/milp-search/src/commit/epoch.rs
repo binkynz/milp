@@ -10,8 +10,7 @@ use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{estimate, metrics};
 use milp_model::policy;
 
-use super::records::record_node_overhead;
-use super::{CoordinatorState, crush_incumbent_for_pool, push_incumbent_kernel_pool};
+use super::records;
 use crate::branch::{self, learn, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
@@ -40,7 +39,7 @@ pub(crate) struct CommitTargets<'a> {
 /// conserving `GlobalLowerBound`, advancing `GlobalClock`, syncing learned clauses/cuts, and
 /// stitching VIPR proof fragments (`#[cfg(feature = "vipr")]`).
 pub(crate) fn commit_barrier_epoch(
-    coord: &mut CoordinatorState,
+    coord: &mut super::CoordinatorState,
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,
     mut results: Vec<node_tasks::WorkerTaskResult>,
@@ -89,7 +88,7 @@ pub(crate) fn commit_barrier_epoch(
         .cumulative_sub_ticks()
         .checked_sub(targets.global_metrics.total_phase_sub_ticks());
     for res in results {
-        record_node_overhead(targets.global_metrics, &res);
+        records::record_node_overhead(targets.global_metrics, &res);
         coord
             .tree
             .tree_estimate
@@ -128,8 +127,11 @@ pub(crate) fn commit_barrier_epoch(
 
         // Merge verified incumbent candidates deterministically.
         for cand in res.primal.candidates {
-            if let Some(crushed) = crush_incumbent_for_pool(ctx, &cand)
-                && push_incumbent_kernel_pool(&mut coord.primal_dual.incumbent_kernel_pool, crushed)
+            if let Some(crushed) = super::crush_incumbent_for_pool(ctx, &cand)
+                && super::push_incumbent_kernel_pool(
+                    &mut coord.primal_dual.incumbent_kernel_pool,
+                    crushed,
+                )
             {
                 coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
             }

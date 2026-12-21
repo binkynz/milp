@@ -18,7 +18,8 @@ use milp_model::kernel::{model, regime, structure, trail};
 use milp_model::policy;
 
 use crate as heur;
-use crate::{neighborhood_util::record_sort_ops, submip};
+use crate::neighborhood_util;
+use crate::submip;
 
 pub(crate) use crate::submip::SubMipStopMode;
 
@@ -77,7 +78,7 @@ fn sort_safety_cands(
     cands: &mut [(bool, u32, u64, problem::column::Id, i64)],
     clock: &mut clock::DetClock,
 ) {
-    record_sort_ops(cands.len(), clock);
+    neighborhood_util::record_sort_ops(cands.len(), clock);
     cands.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
@@ -194,9 +195,7 @@ fn append_local_box_tightenings(
 
 #[cfg(test)]
 mod tests {
-    use super::prop::{
-        TrialPropCtx, build_strict_cutoff_rows, prop_budget_sub_ticks, try_commit_fixing,
-    };
+    use super::prop;
 
     fn run_rens(
         km: &milp_model::kernel::model::Model,
@@ -256,7 +255,7 @@ mod tests {
         // Incumbent [0, 1, 0] has objective 4 + 5 = 9 (shifted = 5).
         // Strict cutoff row must enforce 3*x0 + 5*x1 + 2*cont <= 4 (step = 1).
         let inc_obj = number::Rational::from(9_i64);
-        let rows = build_strict_cutoff_rows(&km, 0, &inc_obj);
+        let rows = prop::build_strict_cutoff_rows(&km, 0, &inc_obj);
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows.first().map(|r| r.range),
@@ -293,7 +292,7 @@ mod tests {
         let mut trial_trail = milp_model::kernel::trail::Trail::from_model(&km);
         let mut prop_active = false;
         let mut prop_spent = 0_u64;
-        let mut ctx = TrialPropCtx {
+        let mut ctx = prop::TrialPropCtx {
             trial_trail: &mut trial_trail,
             prop: &mut prop,
             st: &st,
@@ -304,7 +303,7 @@ mod tests {
             clock: &mut clk,
         };
 
-        let committed = try_commit_fixing(&mut ctx, x0, 1);
+        let committed = prop::try_commit_fixing(&mut ctx, x0, 1);
         assert_eq!(committed, Some(true));
         assert_eq!(
             ctx.trial_trail.box_of(x0).and_then(|bx| bx.fixed_value()),
@@ -332,7 +331,7 @@ mod tests {
         let prob = b.build().expect("prob");
         let km = model::Model::from_problem(&prob).expect("km");
         let mut heur_pol = policy::HeurPolicy::default();
-        let prop_sub = prop_budget_sub_ticks(&km, &heur_pol);
+        let prop_sub = prop::prop_budget_sub_ticks(&km, &heur_pol);
         assert_eq!(prop_sub, clock::DetClock::work_units_to_sub_ticks(1_024));
         assert!(prop_sub <= clock::DetClock::work_units_to_sub_ticks(16_384));
 
@@ -353,10 +352,13 @@ mod tests {
         let expected_big = clock::DetClock::work_units_to_sub_ticks(
             u64::try_from(big_km.total_nnz() / 2).expect("nnz"),
         );
-        assert_eq!(prop_budget_sub_ticks(&big_km, &heur_pol), expected_big);
+        assert_eq!(
+            prop::prop_budget_sub_ticks(&big_km, &heur_pol),
+            expected_big
+        );
         heur_pol.submip.submip_work_cap = policy::DetBudget::from_ticks(16);
         assert_eq!(
-            prop_budget_sub_ticks(&big_km, &heur_pol),
+            prop::prop_budget_sub_ticks(&big_km, &heur_pol),
             heur_pol.submip.submip_work_cap.sub_ticks() / 8
         );
     }

@@ -2,8 +2,6 @@
 
 pub mod mps;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
@@ -60,7 +58,7 @@ pub enum Rejection {
 /// Independent exact checker for lowered [`problem::Problem`] and [`raw::RawModel`] MILP
 /// models.
 ///
-/// Uses checked `i128` accumulation with [`BigInt`]/[`BigRational`] overflow fallback for row
+/// Uses checked `i128` accumulation with [`num_bigint::BigInt`]/[`num_rational::BigRational`] overflow fallback for row
 /// activities and objective evaluation.
 pub struct MilpChecker;
 
@@ -70,15 +68,15 @@ impl MilpChecker {
     /// (in canonical column order).
     pub fn check_problem(
         prob: &problem::Problem,
-        values: &[BigRational],
-        claimed_objective: Option<&BigRational>,
-        proven_bound: Option<&BigRational>,
-    ) -> Result<BigRational, Rejection> {
+        values: &[num_rational::BigRational],
+        claimed_objective: Option<&num_rational::BigRational>,
+        proven_bound: Option<&num_rational::BigRational>,
+    ) -> Result<num_rational::BigRational, Rejection> {
         let level_values = Self::check_problem_levels(prob, values, &[], &[])?;
         let obj = level_values
             .first()
             .cloned()
-            .unwrap_or_else(BigRational::zero);
+            .unwrap_or_else(num_rational::BigRational::zero);
 
         if let Some(claimed) = claimed_objective
             && obj != *claimed
@@ -107,10 +105,10 @@ impl MilpChecker {
     /// Returns the exact recomputed value for each level in priority order.
     pub fn check_problem_levels(
         prob: &problem::Problem,
-        values: &[BigRational],
-        claimed_objectives: &[BigRational],
-        proven_bounds: &[Option<BigRational>],
-    ) -> Result<Vec<BigRational>, Rejection> {
+        values: &[num_rational::BigRational],
+        claimed_objectives: &[num_rational::BigRational],
+        proven_bounds: &[Option<num_rational::BigRational>],
+    ) -> Result<Vec<num_rational::BigRational>, Rejection> {
         let n = prob.columns().len();
         if values.len() != n {
             return Err(Rejection::Count {
@@ -121,7 +119,7 @@ impl MilpChecker {
 
         for ((id, col), value) in prob.columns().iter().zip(values) {
             if let Some(lower) = col.lower().finite() {
-                let lo = BigRational::from_integer(BigInt::from(lower));
+                let lo = num_rational::BigRational::from_integer(num_bigint::BigInt::from(lower));
                 if *value < lo {
                     return Err(Rejection::Column {
                         column: format!("c{}", id.slot()),
@@ -131,7 +129,7 @@ impl MilpChecker {
                 }
             }
             if let Some(upper) = col.upper().finite() {
-                let hi = BigRational::from_integer(BigInt::from(upper));
+                let hi = num_rational::BigRational::from_integer(num_bigint::BigInt::from(upper));
                 if *value > hi {
                     return Err(Rejection::Column {
                         column: format!("c{}", id.slot()),
@@ -175,7 +173,9 @@ impl MilpChecker {
                             values.len()
                         ),
                     })?;
-                    let target = BigRational::from_integer(BigInt::from(ind.active_on().value()));
+                    let target = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                        ind.active_on().value(),
+                    ));
                     let lit_active = *lit_val == target;
                     let activity = eval_linear_terms(
                         ind.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
@@ -231,13 +231,14 @@ impl MilpChecker {
                     reason: format!("unknown objective id {}", lvl.objective().slot()),
                 });
             };
-            let obj = eval_linear_terms(
-                obj_def
-                    .terms()
-                    .iter()
-                    .map(|&(col, coeff)| (col.slot(), coeff)),
-                values,
-            ) + BigRational::from_integer(BigInt::from(lvl.offset()));
+            let obj =
+                eval_linear_terms(
+                    obj_def
+                        .terms()
+                        .iter()
+                        .map(|&(col, coeff)| (col.slot(), coeff)),
+                    values,
+                ) + num_rational::BigRational::from_integer(num_bigint::BigInt::from(lvl.offset()));
 
             if let Some(claimed) = claimed_objectives.get(lvl_idx)
                 && obj != *claimed
@@ -267,10 +268,10 @@ impl MilpChecker {
     /// [`raw::RawModel`] for rational solution `values` (primary objective `0`).
     pub fn check_raw_model(
         model: &raw::RawModel,
-        values: &[BigRational],
-        claimed_objective: Option<&BigRational>,
-        proven_bound: Option<&BigRational>,
-    ) -> Result<BigRational, Rejection> {
+        values: &[num_rational::BigRational],
+        claimed_objective: Option<&num_rational::BigRational>,
+        proven_bound: Option<&num_rational::BigRational>,
+    ) -> Result<num_rational::BigRational, Rejection> {
         let n = model.columns.len();
         if values.len() != n {
             return Err(Rejection::Count {
@@ -340,7 +341,7 @@ impl MilpChecker {
                 eval_rational_terms(o.terms.iter().map(|(c, d)| (*c, d.rational())), values)
                     + o.constant.rational()
             }
-            None => BigRational::zero(),
+            None => num_rational::BigRational::zero(),
         };
 
         if let Some(claimed) = claimed_objective
@@ -393,12 +394,12 @@ impl MilpChecker {
 
 fn check_domain_range(
     slot: usize,
-    activity: BigRational,
+    activity: num_rational::BigRational,
     range: domain::Range,
 ) -> Result<(), Rejection> {
     let (lo, hi) = range.bounds();
     if let Some(lower) = lo {
-        let lower_rat = BigRational::from_integer(BigInt::from(lower));
+        let lower_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(lower));
         if activity < lower_rat {
             return Err(Rejection::Row {
                 row: format!("r{slot}"),
@@ -408,7 +409,7 @@ fn check_domain_range(
         }
     }
     if let Some(upper) = hi {
-        let upper_rat = BigRational::from_integer(BigInt::from(upper));
+        let upper_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(upper));
         if activity > upper_rat {
             return Err(Rejection::Row {
                 row: format!("r{slot}"),
@@ -426,8 +427,8 @@ fn check_farkas_orientation(
     farkas: &lp::FarkasProof,
     negate: bool,
 ) -> bool {
-    let mut rhs_sup = BigRational::zero();
-    let mut col_coeff = vec![BigRational::zero(); spec.columns.len()];
+    let mut rhs_sup = num_rational::BigRational::zero();
+    let mut col_coeff = vec![num_rational::BigRational::zero(); spec.columns.len()];
 
     for (row, weight) in farkas.multipliers() {
         let Some(row_spec) = spec.rows.get(row.index()) else {
@@ -443,16 +444,17 @@ fn check_farkas_orientation(
         let Some(bound) = side else {
             return false;
         };
-        rhs_sup += &y * BigRational::from_integer(BigInt::from(bound));
+        rhs_sup += &y * num_rational::BigRational::from_integer(num_bigint::BigInt::from(bound));
         for &(col_idx, coeff) in &row_spec.terms {
             let Some(acc) = col_coeff.get_mut(col_idx) else {
                 return false;
             };
-            *acc += &y * BigRational::from_integer(BigInt::from(coeff.get()));
+            *acc +=
+                &y * num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff.get()));
         }
     }
 
-    let mut box_sup = BigRational::zero();
+    let mut box_sup = num_rational::BigRational::zero();
     for (col_spec, coeff) in spec.columns.iter().zip(&col_coeff) {
         if coeff.is_zero() {
             continue;
@@ -466,17 +468,17 @@ fn check_farkas_orientation(
         let Some(limit) = bound else {
             return false;
         };
-        box_sup += neg_z * BigRational::from_integer(BigInt::from(limit));
+        box_sup += neg_z * num_rational::BigRational::from_integer(num_bigint::BigInt::from(limit));
     }
 
     (rhs_sup + box_sup).is_negative()
 }
 
 fn eval_rational_terms(
-    terms: impl Iterator<Item = (usize, BigRational)>,
-    values: &[BigRational],
-) -> BigRational {
-    let mut total = BigRational::zero();
+    terms: impl Iterator<Item = (usize, num_rational::BigRational)>,
+    values: &[num_rational::BigRational],
+) -> num_rational::BigRational {
+    let mut total = num_rational::BigRational::zero();
     for (slot, coeff) in terms {
         if coeff.is_zero() {
             continue;
@@ -496,10 +498,10 @@ fn eval_rational_terms(
 /// overflow.
 fn eval_linear_terms(
     terms: impl Iterator<Item = (usize, i64)>,
-    values: &[BigRational],
-) -> BigRational {
+    values: &[num_rational::BigRational],
+) -> num_rational::BigRational {
     let mut small = 0_i128;
-    let mut overflow: Option<BigRational> = None;
+    let mut overflow: Option<num_rational::BigRational> = None;
 
     for (slot, coeff) in terms {
         if coeff == 0 {
@@ -519,14 +521,16 @@ fn eval_linear_terms(
         {
             small = next;
         } else {
-            let total =
-                overflow.get_or_insert_with(|| BigRational::from_integer(BigInt::from(small)));
-            *total += BigRational::from_integer(BigInt::from(coeff)) * val;
+            let total = overflow.get_or_insert_with(|| {
+                num_rational::BigRational::from_integer(num_bigint::BigInt::from(small))
+            });
+            *total +=
+                num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff)) * val;
         }
     }
 
     match overflow {
         Some(total) => total,
-        None => BigRational::from_integer(BigInt::from(small)),
+        None => num_rational::BigRational::from_integer(num_bigint::BigInt::from(small)),
     }
 }

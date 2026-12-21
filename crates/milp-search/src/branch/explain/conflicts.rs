@@ -5,10 +5,6 @@ use milp_core::domain;
 use milp_core::problem::{column, constraint};
 use milp_model::kernel::{model, propagation, structure, trail as kernel_trail};
 
-use super::{
-    TermAntecedent, compute_row_extrema, explain_linear_conflict, negate_residual_term,
-    residual_bound_side,
-};
 use crate::branch::{trail, validity_guard};
 
 /// Extracts an initial conflicting clause from an infeasible constraint or structural witness.
@@ -42,7 +38,7 @@ fn explain_constraint_conflict(
     let level_scoped = validity_guard::constraint_is_level_scoped(km, cid);
     let (lits, tainted) = match km.constraint_slot(cid)? {
         model::ConstraintSlot::Linear(row_slot) => {
-            explain_linear_conflict(km, branch_trail, row_slot)?
+            super::explain_linear_conflict(km, branch_trail, row_slot)?
         }
         model::ConstraintSlot::Indicator(ind_slot) => {
             explain_indicator_conflict(km, branch_trail, ind_slot)?
@@ -69,7 +65,7 @@ fn explain_indicator_conflict(
     }
     let lit_box = branch_trail.box_of(ind.literal)?;
     let terms = km.indicator_terms(ind_slot);
-    let (min_act, free_min, max_act, free_max) = compute_row_extrema(terms, branch_trail)?;
+    let (min_act, free_min, max_act, free_max) = super::compute_row_extrema(terms, branch_trail)?;
     let (lo, hi) = ind.range.bounds();
 
     let active_lit = kernel_trail::Literal::from_indicator(ind.literal, ind.active_on);
@@ -90,10 +86,10 @@ fn explain_indicator_conflict(
                 if term.coeff == 0 {
                     continue;
                 }
-                let side_used = residual_bound_side(lower_violated, term.coeff);
-                match negate_residual_term(km, branch_trail, term.column, side_used)? {
-                    TermAntecedent::OmittedRootContinuous => {}
-                    TermAntecedent::Literal { lit, tainted: t } => {
+                let side_used = super::residual_bound_side(lower_violated, term.coeff);
+                match super::negate_residual_term(km, branch_trail, term.column, side_used)? {
+                    super::TermAntecedent::OmittedRootContinuous => {}
+                    super::TermAntecedent::Literal { lit, tainted: t } => {
                         tainted |= t;
                         lits.push(lit);
                     }
@@ -119,20 +115,20 @@ fn explain_indicator_conflict(
                     continue;
                 }
                 if lo.is_some() {
-                    let side_used = residual_bound_side(false, term.coeff);
-                    match negate_residual_term(km, branch_trail, term.column, side_used)? {
-                        TermAntecedent::OmittedRootContinuous => {}
-                        TermAntecedent::Literal { lit, tainted: t } => {
+                    let side_used = super::residual_bound_side(false, term.coeff);
+                    match super::negate_residual_term(km, branch_trail, term.column, side_used)? {
+                        super::TermAntecedent::OmittedRootContinuous => {}
+                        super::TermAntecedent::Literal { lit, tainted: t } => {
                             tainted |= t;
                             lits.push(lit);
                         }
                     }
                 }
                 if hi.is_some() {
-                    let side_used = residual_bound_side(true, term.coeff);
-                    match negate_residual_term(km, branch_trail, term.column, side_used)? {
-                        TermAntecedent::OmittedRootContinuous => {}
-                        TermAntecedent::Literal { lit, tainted: t } => {
+                    let side_used = super::residual_bound_side(true, term.coeff);
+                    match super::negate_residual_term(km, branch_trail, term.column, side_used)? {
+                        super::TermAntecedent::OmittedRootContinuous => {}
+                        super::TermAntecedent::Literal { lit, tainted: t } => {
                             tainted |= t;
                             lits.push(lit);
                         }

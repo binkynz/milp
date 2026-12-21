@@ -2,32 +2,29 @@
 
 use milp_core::problem::{column, constraint};
 
-use super::{
-    CardinalitySpec, ColRowEntry, ConstraintSlot, CsrTerm, IndicatorSpec, LinearRowSpec, ModelError,
-};
 use crate::policy;
 
 /// Lowered linear, indicator, and cardinality constraint tables with dense slot lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ConstraintStore {
-    pub(super) linear_rows: Vec<LinearRowSpec>,
-    pub(super) linear_terms: Vec<CsrTerm>,
-    pub(super) indicators: Vec<IndicatorSpec>,
-    pub(super) indicator_terms: Vec<CsrTerm>,
-    pub(super) cardinalities: Vec<CardinalitySpec>,
+    pub(super) linear_rows: Vec<super::LinearRowSpec>,
+    pub(super) linear_terms: Vec<super::CsrTerm>,
+    pub(super) indicators: Vec<super::IndicatorSpec>,
+    pub(super) indicator_terms: Vec<super::CsrTerm>,
+    pub(super) cardinalities: Vec<super::CardinalitySpec>,
     pub(super) card_columns: Vec<column::Id>,
-    pub(super) constraint_slots: Vec<Option<ConstraintSlot>>,
+    pub(super) constraint_slots: Vec<Option<super::ConstraintSlot>>,
 }
 
 /// Column-indexed CSR incidence tables across linear, indicator, and cardinality constraints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ColumnIncidence {
     pub(super) col_linear_offsets: Vec<usize>,
-    pub(super) col_linear_entries: Vec<ColRowEntry>,
+    pub(super) col_linear_entries: Vec<super::ColRowEntry>,
     pub(super) lit_ind_offsets: Vec<usize>,
     pub(super) lit_ind_slots: Vec<usize>,
     pub(super) col_ind_payload_offsets: Vec<usize>,
-    pub(super) col_ind_payload_entries: Vec<ColRowEntry>,
+    pub(super) col_ind_payload_entries: Vec<super::ColRowEntry>,
     pub(super) col_card_offsets: Vec<usize>,
     pub(super) col_card_slots: Vec<usize>,
 }
@@ -59,12 +56,14 @@ pub(super) fn csr_col_slice<'a, T>(
     entries.get(start..end).unwrap_or(&[])
 }
 
-pub(super) fn flatten_buckets<T>(buckets: Vec<Vec<T>>) -> Result<(Vec<usize>, Vec<T>), ModelError> {
+pub(super) fn flatten_buckets<T>(
+    buckets: Vec<Vec<T>>,
+) -> Result<(Vec<usize>, Vec<T>), super::ModelError> {
     let mut offsets = Vec::with_capacity(buckets.len().saturating_add(1));
     let total = buckets
         .iter()
         .try_fold(0_usize, |acc, b| acc.checked_add(b.len()))
-        .ok_or(ModelError::OffsetOverflow)?;
+        .ok_or(super::ModelError::OffsetOverflow)?;
     let mut entries = Vec::with_capacity(total);
     offsets.push(0);
     for bucket in buckets {
@@ -76,9 +75,9 @@ pub(super) fn flatten_buckets<T>(buckets: Vec<Vec<T>>) -> Result<(Vec<usize>, Ve
 }
 
 pub(super) fn record_constraint_slot(
-    table: &mut Vec<Option<ConstraintSlot>>,
+    table: &mut Vec<Option<super::ConstraintSlot>>,
     cid: constraint::Id,
-    slot: ConstraintSlot,
+    slot: super::ConstraintSlot,
 ) {
     let idx = cid.slot();
     if idx >= table.len() {

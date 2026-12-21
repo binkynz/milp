@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use num_rational::BigRational;
 use num_traits::ToPrimitive as _;
 
 use milp_core::problem::{self, objective};
@@ -74,7 +73,10 @@ pub struct LeafDerivRequest<'a> {
 /// Generic outcome produced by exact leaf derivation before lifting to DAG or fragment claims.
 enum LeafOutcome<R> {
     Absurd(R),
-    Bound { step: R, bound: BigRational },
+    Bound {
+        step: R,
+        bound: num_rational::BigRational,
+    },
 }
 
 struct LeafCoreInput<'a, B> {
@@ -448,7 +450,7 @@ fn collect_active_tightenings<R: Clone, B: basis::BoundTable<R>>(
     out
 }
 
-fn rational_floor_i64(r: &BigRational) -> Option<i64> {
+fn rational_floor_i64(r: &num_rational::BigRational) -> Option<i64> {
     let f = r.floor();
     if f.is_integer() {
         f.numer().to_i64()
@@ -457,7 +459,7 @@ fn rational_floor_i64(r: &BigRational) -> Option<i64> {
     }
 }
 
-fn rational_ceil_i64(r: &BigRational) -> Option<i64> {
+fn rational_ceil_i64(r: &num_rational::BigRational) -> Option<i64> {
     let c = r.ceil();
     if c.is_integer() {
         c.numer().to_i64()

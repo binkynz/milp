@@ -2,12 +2,11 @@
 
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
 use num_traits::Zero as _;
 
 use milp_core::{clock, domain};
 use milp_exact::{linear, number, value};
-use milp_lp::reconstruct::{DirectLinearSystem, RhsAcc, rational_from_scaled_numerator};
+use milp_lp::reconstruct;
 use milp_simplex::session as simplex_session;
 
 use crate::kernel::model;
@@ -66,7 +65,7 @@ pub(crate) fn reconstruct_basis_rationals(
         fixed.push(val);
     }
 
-    let mut system = DirectLinearSystem::with_capacity(basic_cols.len());
+    let mut system = reconstruct::DirectLinearSystem::with_capacity(basic_cols.len());
     let mut row_terms: Vec<(usize, i64)> = Vec::new();
     for (r_idx, r) in reduced_rows.iter().enumerate() {
         let Ok(raw_r_u32) = u32::try_from(r_idx) else {
@@ -84,7 +83,7 @@ pub(crate) fn reconstruct_basis_rationals(
             simplex_session::snapshot::Status::Upper => hi?,
             simplex_session::snapshot::Status::Basic => return None,
         };
-        let mut rhs = RhsAcc::new(rhs_i128);
+        let mut rhs = reconstruct::RhsAcc::new(rhs_i128);
         row_terms.clear();
         for &(c_idx, coeff) in &r.terms {
             match fixed.get(c_idx).copied().flatten() {
@@ -123,14 +122,15 @@ pub(crate) fn reconstruct_basis_rationals(
         };
         clock.record(clock::CounterFamily::Factorisation, fallback_ops);
     };
-    let record_success = |clock: &mut clock::DetClock, markowitz_ops: u64, common_den: &BigInt| {
-        let lift_steps = (common_den.bits() / 60).max(1);
-        let dixon_ops = lift_steps.saturating_mul(base_ops);
-        clock.record(
-            clock::CounterFamily::Factorisation,
-            markowitz_ops.max(dixon_ops),
-        );
-    };
+    let record_success =
+        |clock: &mut clock::DetClock, markowitz_ops: u64, common_den: &num_bigint::BigInt| {
+            let lift_steps = (common_den.bits() / 60).max(1);
+            let dixon_ops = lift_steps.saturating_mul(base_ops);
+            clock.record(
+                clock::CounterFamily::Factorisation,
+                markowitz_ops.max(dixon_ops),
+            );
+        };
 
     let mut out = Vec::with_capacity(cont_cols.len());
     if system.row_count() == basic_cols.len() {
@@ -158,7 +158,10 @@ pub(crate) fn reconstruct_basis_rationals(
                     let b_idx = basic_slot.get(c_idx).copied().flatten()?;
                     let (expected_idx, numer) = numer_iter.next()?;
                     debug_assert_eq!(expected_idx, b_idx);
-                    out.push(rational_from_scaled_numerator(numer, &common_den)?);
+                    out.push(reconstruct::rational_from_scaled_numerator(
+                        numer,
+                        &common_den,
+                    )?);
                 }
             }
         }
@@ -186,7 +189,10 @@ pub(crate) fn reconstruct_basis_rationals(
                 None => {
                     let b_idx = basic_slot.get(c_idx).copied().flatten()?;
                     let numer = numer_map.get(&b_idx)?.clone();
-                    out.push(rational_from_scaled_numerator(numer, &common_den)?);
+                    out.push(reconstruct::rational_from_scaled_numerator(
+                        numer,
+                        &common_den,
+                    )?);
                 }
             }
         }

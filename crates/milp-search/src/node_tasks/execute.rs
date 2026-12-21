@@ -3,33 +3,27 @@
 #[cfg(feature = "vipr")]
 use milp_cert::stitch;
 use milp_core::{clock, space};
-use milp_cuts::control::{CutLoopController, tree_policy};
+use milp_cuts::control;
+use milp_cuts::control::tree_policy;
 use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{cert_policy, estimate, metrics};
 use milp_model::policy;
 
-use super::gating::assignment_needs_local_boxes;
-use super::live_dive::build_worker_live_scheduler;
-use super::snapshot::is_better_frac_snapshot_key;
-use super::tree_heur_ctx::{
-    LiveLpAccess, TreeNodeHeurContext, build_node_local_boxes, record_box_build,
-};
-use super::{
-    EpochSharedView, FractionalNodeSnapshot, LazyNodeBoxes, PARALLEL_SLICE_MULTIPLIER,
-    WorkerPrimalOutput, WorkerSlot, WorkerTaskResult, WorkerTreeOutput, cut_sync,
-    incumbent_from_eval_candidate, live_dive, tree_heur,
-};
+use super::gating;
+use super::snapshot;
+use super::tree_heur_ctx;
+use super::{cut_sync, live_dive, tree_heur};
 use crate::branch::{self, eval, store, worker};
 use crate::{self as search, commit, epoch};
 
 /// Executes a single worker's epoch assignment cleanly under `DetClock::push_frame_sub_ticks`,
 /// synchronizing generation-stamped cuts, learned clauses, pseudocosts, and metered tree heuristics.
 pub(crate) fn execute_worker_assignment(
-    slot: &mut WorkerSlot,
+    slot: &mut super::WorkerSlot,
     assignment: &epoch::WorkerEpochAssignment,
-    view: &EpochSharedView,
+    view: &super::EpochSharedView,
     cancel: Option<&clock::CancelToken>,
-) -> Result<WorkerTaskResult, search::SearchError> {
+) -> Result<super::WorkerTaskResult, search::SearchError> {
     let worker_id = assignment.worker_id;
     let epoch_gen = u32::try_from(
         view.clock_ctx
@@ -49,7 +43,7 @@ pub(crate) fn execute_worker_assignment(
     let mut candidates = Vec::new();
     let mut separated_cuts = Vec::new();
     let mut last_primals = None;
-    let mut frac_snapshot: Option<FractionalNodeSnapshot> = None;
+    let mut frac_snapshot: Option<super::FractionalNodeSnapshot> = None;
 
     live_dive::sync_worker_local_pool_if_self_written(slot, view);
     cut_sync::sync_worker_pool_cuts_for_node(slot, view, assignment.node.as_ref())?;
@@ -82,7 +76,7 @@ pub(crate) fn execute_worker_assignment(
                 let mut local_queue = vec![root_node];
                 let mut first_node_in_batch = true;
                 let mut tree_heur_ran = false;
-                let mut live_sched = build_worker_live_scheduler(slot, view);
+                let mut live_sched = live_dive::build_worker_live_scheduler(slot, view);
                 let mut prev_node_id: Option<space::node::NodeId> = None;
 
                 while let Some(mut node) = local_queue.pop() {
@@ -111,7 +105,7 @@ pub(crate) fn execute_worker_assignment(
                                 &combined,
                                 &view.mip_policy.cuts,
                                 Some(&view.runtime.search_regime),
-                            ) && CutLoopController::is_node_eligible(
+                            ) && control::CutLoopController::is_node_eligible(
                                 &tree_policy::TreeCutEligibilityInput::new(
                                     view.mip_policy.cuts,
                                     node.tree.depth,
@@ -225,7 +219,7 @@ pub(crate) fn execute_worker_assignment(
                                     &mut local_queue,
                                 );
                             }
-                            if let Some(rec) = incumbent_from_eval_candidate(
+                            if let Some(rec) = super::incumbent_from_eval_candidate(
                                 &view.ctx,
                                 &incumbent.candidate,
                                 heur::CandidateSource::Rounding,
@@ -314,17 +308,17 @@ pub(crate) fn execute_worker_assignment(
                     if is_branched
                         && !step_paused
                         && let Some(ref primals) = last_primals
-                        && is_better_frac_snapshot_key(
+                        && snapshot::is_better_frac_snapshot_key(
                             node.tree.depth,
                             node.bound.lower.as_ref(),
                             frac_snapshot.as_ref(),
                         )
                     {
-                        frac_snapshot = Some(FractionalNodeSnapshot {
+                        frac_snapshot = Some(super::FractionalNodeSnapshot {
                             depth: node.tree.depth,
                             primals: primals.clone(),
                             lower_bound: node.bound.lower.clone(),
-                            local_boxes: LazyNodeBoxes::capture(slot, view, &node),
+                            local_boxes: super::LazyNodeBoxes::capture(slot, view, &node),
                         });
                     }
 
@@ -335,9 +329,9 @@ pub(crate) fn execute_worker_assignment(
                             .tree_heur
                             .is_some_and(|r| matches!(r, heur::RuleFamily::Dive(_)));
                         let live_lp = if assignment.kind == search::EpochTaskKind::NodeBatch {
-                            LiveLpAccess::ReuseWorkerLp
+                            tree_heur_ctx::LiveLpAccess::ReuseWorkerLp
                         } else {
-                            LiveLpAccess::Detached
+                            tree_heur_ctx::LiveLpAccess::Detached
                         };
                         let live_stop_cap = view.clock_ctx.remaining_work_sub_ticks.map(|r| {
                             r.saturating_sub(
@@ -348,17 +342,18 @@ pub(crate) fn execute_worker_assignment(
                                     .saturating_sub(batch_start),
                             )
                         });
-                        let local_boxes =
-                            assignment_needs_local_boxes(view, assignment).then(|| {
-                                let boxes = build_node_local_boxes(slot, view, &node);
-                                record_box_build(slot, view, &node);
+                        let local_boxes = gating::assignment_needs_local_boxes(view, assignment)
+                            .then(|| {
+                                let boxes =
+                                    tree_heur_ctx::build_node_local_boxes(slot, view, &node);
+                                tree_heur_ctx::record_box_build(slot, view, &node);
                                 boxes
                             });
                         let mut out = tree_heur::dispatch_worker_tree_heur(
                             slot,
                             view,
                             assignment,
-                            TreeNodeHeurContext {
+                            tree_heur_ctx::TreeNodeHeurContext {
                                 node_primals: last_primals.as_deref(),
                                 node_lower_bound: node.bound.lower.as_ref(),
                                 local_boxes: local_boxes.as_deref(),
@@ -424,9 +419,9 @@ pub(crate) fn execute_worker_assignment(
 
                     let batch_work_cap = if use_batch {
                         let mult = if view.bounds.incumbent_bound.is_some() {
-                            PARALLEL_SLICE_MULTIPLIER
+                            super::PARALLEL_SLICE_MULTIPLIER
                         } else {
-                            PARALLEL_SLICE_MULTIPLIER / 4
+                            super::PARALLEL_SLICE_MULTIPLIER / 4
                         };
                         assignment.work_cap_sub_ticks.saturating_mul(mult)
                     } else {
@@ -491,18 +486,18 @@ pub(crate) fn execute_worker_assignment(
                 slot.heur_suite.set_lp_cost_hint_sub_ticks(fallback_lp_hint);
             }
             let snap = view.primals.frac_snapshot.as_deref();
-            let snap_boxes = assignment_needs_local_boxes(view, assignment)
+            let snap_boxes = gating::assignment_needs_local_boxes(view, assignment)
                 .then(|| snap.map(|s| s.local_boxes.build(&mut slot.state.runtime.clock)))
                 .flatten();
             let mut out = tree_heur::dispatch_worker_tree_heur(
                 slot,
                 view,
                 assignment,
-                TreeNodeHeurContext {
+                tree_heur_ctx::TreeNodeHeurContext {
                     node_primals: snap.map(|s| s.primals.as_slice()),
                     node_lower_bound: snap.and_then(|s| s.lower_bound.as_ref()),
                     local_boxes: snap_boxes.as_deref(),
-                    live_lp: LiveLpAccess::Detached,
+                    live_lp: tree_heur_ctx::LiveLpAccess::Detached,
                     stop_sub_ticks: view.clock_ctx.remaining_work_sub_ticks,
                 },
                 cancel,
@@ -515,18 +510,18 @@ pub(crate) fn execute_worker_assignment(
     let epoch_delta = slot.state.flush_epoch_output();
     let clock_delta = slot.state.runtime.clock.take_delta();
 
-    let tree = WorkerTreeOutput {
+    let tree = super::WorkerTreeOutput {
         spawned,
         paused_task,
         tree_delta,
     };
-    let primal = WorkerPrimalOutput {
+    let primal = super::WorkerPrimalOutput {
         candidates,
         heur_delta,
         last_primals,
         frac_snapshot,
     };
-    Ok(WorkerTaskResult {
+    Ok(super::WorkerTaskResult {
         worker_id,
         epoch_delta,
         tree,

@@ -4,13 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use num_bigint::BigInt;
-
 use milp_core::problem::{self, builder, column, constraint, objective, scalar};
 use milp_core::{domain, raw as core_raw, scale};
 use milp_exact::{decimal, number};
 
-use super::{resolve_boxes, validate_column_entries};
 use crate::mps::{self, raw};
 
 pub(super) fn lower_to_problem(
@@ -85,7 +82,7 @@ fn try_direct_problem(
     model: &mps::Mps,
     options: mps::LoweringOptions,
 ) -> Result<(problem::Problem, Vec<String>, Vec<String>), mps::MpsProblemError> {
-    if let Err((col_name, row_idx, dangling)) = validate_column_entries(model) {
+    if let Err((col_name, row_idx, dangling)) = super::validate_column_entries(model) {
         return Err(if dangling {
             mps::MpsProblemError::Dangling {
                 what: "row",
@@ -99,7 +96,7 @@ fn try_direct_problem(
         return Err(mps::MpsProblemError::TooLarge);
     }
 
-    let mut boxes = resolve_boxes(model)?;
+    let mut boxes = super::resolve_boxes(model)?;
     if let scale::ScalePolicy::Compat(compat) = options.scale
         && compat.zero_lower_neg_upper == scale::ZeroLowerNegUpper::FreeLower
     {
@@ -370,7 +367,9 @@ fn is_binary_box(
     let lo_int = number::Rational::from_decimal(lo).ceil_bigint();
     let hi_int = number::Rational::from_decimal(hi).floor_bigint();
 
-    lo_int >= BigInt::from(0) && hi_int <= BigInt::from(1) && lo_int <= hi_int
+    lo_int >= num_bigint::BigInt::from(0)
+        && hi_int <= num_bigint::BigInt::from(1)
+        && lo_int <= hi_int
 }
 
 fn try_cardinality_from_linear(

@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use milp_core::invariant as core_invariant;
 
-use super::telemetry::LevelOutcome;
+use super::telemetry;
 use crate::{exact, exec, model};
 
 /// High-level search phase reported via [`ProgressEvent::StageEntered`].
@@ -80,7 +80,7 @@ pub enum ProgressEvent {
     /// Completed a lexicographic objective level.
     LevelSettled {
         /// Completed level summary.
-        outcome: LevelOutcome,
+        outcome: telemetry::LevelOutcome,
     },
 }
 

@@ -3,24 +3,24 @@
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure, trail};
 
-use super::rows::{EqZeroTable, JumpScores, StampSet};
-use super::scoring::{charge_dense_scan, charge_scan_backlog, evaluate_i64_obj};
+use super::rows;
+use super::scoring;
 use crate::{row_eval, verify};
 
 pub(super) fn collect_mixed_int_columns(
     km: &model::Model,
-    scores: &JumpScores,
+    scores: &rows::JumpScores,
     frame: &mut clock::ClockFrame<'_>,
 ) -> Vec<usize> {
     let cols = km.columns();
     let ncols = cols.len();
     // Flag-table allocation plus the final flag sweep (or integer fallback sweep).
-    charge_dense_scan(frame, ncols.saturating_mul(2));
+    scoring::charge_dense_scan(frame, ncols.saturating_mul(2));
     let mut in_mixed = vec![false; ncols];
     let mut scan_ops = 0_usize;
 
     for (r, _) in km.linear_rows().iter().enumerate() {
-        if charge_scan_backlog(frame, &mut scan_ops) {
+        if scoring::charge_scan_backlog(frame, &mut scan_ops) {
             break;
         }
         let terms = km.linear_terms(r);
@@ -49,7 +49,7 @@ pub(super) fn collect_mixed_int_columns(
         }
     }
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
-        if charge_scan_backlog(frame, &mut scan_ops) {
+        if scoring::charge_scan_backlog(frame, &mut scan_ops) {
             break;
         }
         let terms = km.indicator_terms(ind_slot);
@@ -85,7 +85,7 @@ pub(super) fn collect_mixed_int_columns(
             }
         }
     }
-    charge_dense_scan(frame, scan_ops);
+    scoring::charge_dense_scan(frame, scan_ops);
 
     let mut out: Vec<usize> = in_mixed
         .iter()
@@ -107,8 +107,8 @@ pub(super) fn gather_ind_neighbors(
     km: &model::Model,
     ind_slot: usize,
     exclude_col: usize,
-    scores: &JumpScores,
-    visited: &mut StampSet,
+    scores: &rows::JumpScores,
+    visited: &mut rows::StampSet,
     out: &mut Vec<usize>,
 ) -> u64 {
     let mut ops = 0_u64;
@@ -297,9 +297,9 @@ pub(super) fn choose_best_seed(
         clock::CounterFamily::Scan,
         u64::try_from(ncols.saturating_mul(3).div_ceil(16).max(1)).unwrap_or(1),
     );
-    let obj_p = evaluate_i64_obj(obj_coeffs, &seed_primary);
-    let obj_z = evaluate_i64_obj(obj_coeffs, &seed_zero);
-    let obj_c = evaluate_i64_obj(obj_coeffs, &seed_cost);
+    let obj_p = scoring::evaluate_i64_obj(obj_coeffs, &seed_primary);
+    let obj_z = scoring::evaluate_i64_obj(obj_coeffs, &seed_zero);
+    let obj_c = scoring::evaluate_i64_obj(obj_coeffs, &seed_cost);
 
     let candidates = [
         (viols[0], usize::from(!has_relaxation), obj_p, seed_primary),
@@ -317,12 +317,12 @@ pub(super) fn collect_eq_zeros(
     vals: &[i64],
     inc: &row_eval::IncrementalRows,
     frame: &mut clock::ClockFrame<'_>,
-) -> EqZeroTable {
+) -> rows::EqZeroTable {
     let mut entries: Vec<(usize, i64)> = Vec::new();
     let mut rows: Vec<(usize, usize, usize)> = Vec::new();
     let cols = km.columns();
     // Range/violation test on every linear row, including the rows skipped below.
-    charge_dense_scan(frame, km.num_linear());
+    scoring::charge_dense_scan(frame, km.num_linear());
 
     for (r, row) in km.linear_rows().iter().enumerate() {
         if frame.is_expired() {
@@ -369,5 +369,5 @@ pub(super) fn collect_eq_zeros(
         }
     }
 
-    EqZeroTable { entries, rows }
+    rows::EqZeroTable { entries, rows }
 }

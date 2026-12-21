@@ -5,8 +5,6 @@
 //! [`num_bigint::BigInt`] / [`num_rational::BigRational`] arithmetic so no rounding error can ever
 //! accept an infeasible solution or reject a valid one.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::raw;
@@ -18,8 +16,8 @@ use crate::checker;
 /// Exact row lower and upper sides derived directly from a parsed [`mps::Mps`] file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowSides {
-    lower: Option<BigRational>,
-    upper: Option<BigRational>,
+    lower: Option<num_rational::BigRational>,
+    upper: Option<num_rational::BigRational>,
 }
 
 impl RowSides {
@@ -36,17 +34,17 @@ impl RowSides {
     }
 
     /// Lower side of the row, or `None` if unbounded below.
-    pub fn lower(&self) -> Option<&BigRational> {
+    pub fn lower(&self) -> Option<&num_rational::BigRational> {
         self.lower.as_ref()
     }
 
     /// Upper side of the row, or `None` if unbounded above.
-    pub fn upper(&self) -> Option<&BigRational> {
+    pub fn upper(&self) -> Option<&num_rational::BigRational> {
         self.upper.as_ref()
     }
 
     /// Verifies that `activity` lies within `[lower, upper]`.
-    pub fn holds(&self, activity: &BigRational) -> Result<(), String> {
+    pub fn holds(&self, activity: &num_rational::BigRational) -> Result<(), String> {
         if let Some(lower) = &self.lower
             && activity < lower
         {
@@ -61,7 +59,11 @@ impl RowSides {
         Ok(())
     }
 
-    fn holds_scaled(&self, sum: &BigInt, den: &BigInt) -> Result<(), String> {
+    fn holds_scaled(
+        &self,
+        sum: &num_bigint::BigInt,
+        den: &num_bigint::BigInt,
+    ) -> Result<(), String> {
         if let Some(lower) = &self.lower
             && sum * lower.denom() < lower.numer() * den
         {
@@ -93,8 +95,8 @@ impl<'m> MpsChecker<'m> {
     /// file, and that its exact objective equals `claimed` in the file's own sense.
     pub fn check_point(
         &self,
-        values: &[BigRational],
-        claimed: &BigRational,
+        values: &[num_rational::BigRational],
+        claimed: &num_rational::BigRational,
     ) -> Result<(), checker::Rejection> {
         let value = self.check_feasible(values)?;
         if value != *claimed {
@@ -111,8 +113,8 @@ impl<'m> MpsChecker<'m> {
     /// in the file's own sense (including the negated objective RHS constant).
     pub fn check_feasible(
         &self,
-        values: &[BigRational],
-    ) -> Result<BigRational, checker::Rejection> {
+        values: &[num_rational::BigRational],
+    ) -> Result<num_rational::BigRational, checker::Rejection> {
         self.check_feasible_with_integrality(values, checker::Integrality::Kept)
     }
 
@@ -120,9 +122,9 @@ impl<'m> MpsChecker<'m> {
     /// and returns its exact objective value in the file's own sense.
     pub fn check_feasible_with_integrality(
         &self,
-        values: &[BigRational],
+        values: &[num_rational::BigRational],
         integrality: checker::Integrality,
-    ) -> Result<BigRational, checker::Rejection> {
+    ) -> Result<num_rational::BigRational, checker::Rejection> {
         let columns = self.file.columns();
         if values.len() != columns.len() {
             return Err(checker::Rejection::Count {
@@ -154,7 +156,8 @@ impl<'m> MpsChecker<'m> {
             {
                 let row_den = scaled_denom(&common_den, shift);
                 side.holds_scaled(sum, row_den.as_ref()).map_err(|reason| {
-                    let activity = BigRational::new(sum.clone(), row_den.into_owned());
+                    let activity =
+                        num_rational::BigRational::new(sum.clone(), row_den.into_owned());
                     checker::Rejection::Row {
                         row: row.name.clone(),
                         activity: activity.to_string(),
@@ -168,7 +171,10 @@ impl<'m> MpsChecker<'m> {
                 let shift = *row_shifts.get(idx)?;
                 let row_den = scaled_denom(&common_den, shift);
 
-                Some(BigRational::new(sum.clone(), row_den.into_owned()))
+                Some(num_rational::BigRational::new(
+                    sum.clone(),
+                    row_den.into_owned(),
+                ))
             });
 
             return Ok(self.objective_from_single_activity(obj_act.as_ref()));
@@ -191,8 +197,8 @@ impl<'m> MpsChecker<'m> {
     /// in the file's optimization sense.
     pub fn check_duality(
         &self,
-        objective: &BigRational,
-        bound: &BigRational,
+        objective: &num_rational::BigRational,
+        bound: &num_rational::BigRational,
     ) -> Result<(), checker::Rejection> {
         let ok = match self.file.sense() {
             mps::Sense::Minimise => bound <= objective,
@@ -215,7 +221,7 @@ impl<'m> MpsChecker<'m> {
     /// Verifies an exact improving recession ray `(column_slot, direction)` in file coordinates.
     pub fn check_ray(
         &self,
-        entries: &[(usize, BigRational)],
+        entries: &[(usize, num_rational::BigRational)],
         integrality: checker::Integrality,
     ) -> Result<(), checker::Rejection> {
         let refused = |reason: String| checker::Rejection::Certificate {
@@ -223,13 +229,13 @@ impl<'m> MpsChecker<'m> {
             reason,
         };
         let columns = self.file.columns();
-        let mut direction = vec![BigRational::zero(); columns.len()];
+        let mut direction = vec![num_rational::BigRational::zero(); columns.len()];
         for (slot, delta) in entries {
             *direction
                 .get_mut(*slot)
                 .ok_or_else(|| refused(format!("no column {slot}")))? = delta.clone();
         }
-        if direction.iter().all(BigRational::is_zero) {
+        if direction.iter().all(num_rational::BigRational::is_zero) {
             return Err(refused("ray moves no column".to_owned()));
         }
 
@@ -266,7 +272,7 @@ impl<'m> MpsChecker<'m> {
             .objective()
             .and_then(|row| activities.get(row))
             .cloned()
-            .unwrap_or_else(BigRational::zero);
+            .unwrap_or_else(num_rational::BigRational::zero);
         let improves = match self.file.sense() {
             mps::Sense::Minimise => obj_delta.is_negative(),
             mps::Sense::Maximise => obj_delta.is_positive(),
@@ -280,7 +286,7 @@ impl<'m> MpsChecker<'m> {
         Ok(())
     }
 
-    fn activities(&self, values: &[BigRational]) -> Vec<BigRational> {
+    fn activities(&self, values: &[num_rational::BigRational]) -> Vec<num_rational::BigRational> {
         // Fast i128 path when all column values and matrix entries are exact i64 integers.
         let int_values: Option<Vec<i64>> = values
             .iter()
@@ -300,12 +306,13 @@ impl<'m> MpsChecker<'m> {
                 .map(|(sum, shift)| {
                     let row_den = scaled_denom(&common_den, shift);
 
-                    BigRational::new(sum, row_den.into_owned())
+                    num_rational::BigRational::new(sum, row_den.into_owned())
                 })
                 .collect();
         }
 
-        let mut sums: Vec<BigRational> = vec![BigRational::zero(); self.file.rows().len()];
+        let mut sums: Vec<num_rational::BigRational> =
+            vec![num_rational::BigRational::zero(); self.file.rows().len()];
         for (column, value) in self.file.columns().iter().zip(values) {
             if value.is_zero() {
                 continue;
@@ -320,7 +327,7 @@ impl<'m> MpsChecker<'m> {
         sums
     }
 
-    fn activities_i128(&self, xs: &[i64]) -> Option<Vec<BigRational>> {
+    fn activities_i128(&self, xs: &[i64]) -> Option<Vec<num_rational::BigRational>> {
         let mut sums = vec![0_i128; self.file.rows().len()];
         for (column, &x) in self.file.columns().iter().zip(xs) {
             if x == 0 {
@@ -336,16 +343,16 @@ impl<'m> MpsChecker<'m> {
 
         Some(
             sums.into_iter()
-                .map(|v| BigRational::from_integer(BigInt::from(v)))
+                .map(|v| num_rational::BigRational::from_integer(num_bigint::BigInt::from(v)))
                 .collect(),
         )
     }
 
     fn activities_scaled_bigint(
         &self,
-        values: &[BigRational],
-    ) -> Option<(Vec<BigInt>, Vec<u32>, BigInt)> {
-        let mut common_den = BigInt::one();
+        values: &[num_rational::BigRational],
+    ) -> Option<(Vec<num_bigint::BigInt>, Vec<u32>, num_bigint::BigInt)> {
+        let mut common_den = num_bigint::BigInt::one();
         for v in values {
             if v.is_zero() || v.is_integer() {
                 continue;
@@ -356,11 +363,11 @@ impl<'m> MpsChecker<'m> {
             }
         }
 
-        let scaled_values: Vec<BigInt> = values
+        let scaled_values: Vec<num_bigint::BigInt> = values
             .iter()
             .map(|v| {
                 if v.is_zero() {
-                    BigInt::zero()
+                    num_bigint::BigInt::zero()
                 } else if v.is_integer() {
                     v.numer() * &common_den
                 } else {
@@ -394,7 +401,7 @@ impl<'m> MpsChecker<'m> {
             row_shifts.push(shift);
         }
 
-        let mut sums = vec![BigInt::zero(); n_rows];
+        let mut sums = vec![num_bigint::BigInt::zero(); n_rows];
         for (column, sx) in self.file.columns().iter().zip(&scaled_values) {
             if sx.is_zero() {
                 continue;
@@ -417,17 +424,23 @@ impl<'m> MpsChecker<'m> {
         Some((sums, row_shifts, common_den))
     }
 
-    fn objective_from_activities(&self, activities: &[BigRational]) -> BigRational {
+    fn objective_from_activities(
+        &self,
+        activities: &[num_rational::BigRational],
+    ) -> num_rational::BigRational {
         let Some(objective) = self.file.objective() else {
-            return BigRational::zero();
+            return num_rational::BigRational::zero();
         };
 
         self.objective_from_single_activity(activities.get(objective))
     }
 
-    fn objective_from_single_activity(&self, activity: Option<&BigRational>) -> BigRational {
+    fn objective_from_single_activity(
+        &self,
+        activity: Option<&num_rational::BigRational>,
+    ) -> num_rational::BigRational {
         let Some(objective) = self.file.objective() else {
-            return BigRational::zero();
+            return num_rational::BigRational::zero();
         };
         let constant = self
             .file
@@ -435,15 +448,17 @@ impl<'m> MpsChecker<'m> {
             .iter()
             .rev()
             .find(|entry| entry.row == objective)
-            .map_or_else(BigRational::zero, |entry| entry.value.rational());
+            .map_or_else(num_rational::BigRational::zero, |entry| {
+                entry.value.rational()
+            });
 
-        activity.map_or_else(BigRational::zero, |act| act - constant)
+        activity.map_or_else(num_rational::BigRational::zero, |act| act - constant)
     }
 }
 
-fn decimal_scaled_pow10(dec: &decimal::Decimal, shift: u32) -> Option<BigInt> {
+fn decimal_scaled_pow10(dec: &decimal::Decimal, shift: u32) -> Option<num_bigint::BigInt> {
     if dec.is_zero() {
-        return Some(BigInt::zero());
+        return Some(num_bigint::BigInt::zero());
     }
     let shift_i32 = i32::try_from(shift).ok()?;
     let total_exp = dec.exponent().checked_add(shift_i32)?;
@@ -453,13 +468,16 @@ fn decimal_scaled_pow10(dec: &decimal::Decimal, shift: u32) -> Option<BigInt> {
         && let Some(pow) = 10_i128.checked_pow(exp_u32)
         && let Some(prod) = m.checked_mul(pow)
     {
-        return Some(BigInt::from(prod));
+        return Some(num_bigint::BigInt::from(prod));
     }
 
-    Some(dec.mantissa() * BigInt::from(10_u32).pow(exp_u32))
+    Some(dec.mantissa() * num_bigint::BigInt::from(10_u32).pow(exp_u32))
 }
 
-fn scaled_denom(common_den: &BigInt, shift: u32) -> std::borrow::Cow<'_, BigInt> {
+fn scaled_denom(
+    common_den: &num_bigint::BigInt,
+    shift: u32,
+) -> std::borrow::Cow<'_, num_bigint::BigInt> {
     if shift == 0 {
         return std::borrow::Cow::Borrowed(common_den);
     }
@@ -469,7 +487,7 @@ fn scaled_denom(common_den: &BigInt, shift: u32) -> std::borrow::Cow<'_, BigInt>
         return std::borrow::Cow::Owned(common_den * pow);
     }
 
-    std::borrow::Cow::Owned(common_den * BigInt::from(10_u32).pow(shift))
+    std::borrow::Cow::Owned(common_den * num_bigint::BigInt::from(10_u32).pow(shift))
 }
 
 fn mps_error_to_rejection(err: mps::Error) -> checker::Rejection {
@@ -481,8 +499,8 @@ fn mps_error_to_rejection(err: mps::Error) -> checker::Rejection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ColumnLimits {
-    lower: Option<BigRational>,
-    upper: Option<BigRational>,
+    lower: Option<num_rational::BigRational>,
+    upper: Option<num_rational::BigRational>,
     kind: raw::RawVarKind,
 }
 
@@ -502,7 +520,11 @@ impl ColumnLimits {
             .collect())
     }
 
-    fn holds(&self, value: &BigRational, integrality: checker::Integrality) -> Result<(), String> {
+    fn holds(
+        &self,
+        value: &num_rational::BigRational,
+        integrality: checker::Integrality,
+    ) -> Result<(), String> {
         if let Some(lower) = &self.lower
             && value < lower
         {

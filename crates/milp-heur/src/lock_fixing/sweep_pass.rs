@@ -4,14 +4,13 @@ use milp_core::clock;
 use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
-use super::corners::evaluate_five_box_corners;
-use super::{LockFixingSuiteResult, OrderMetrics};
+use super::corners;
 use crate::{self as heur, interval_sweep, row_eval, verify};
 
 pub(super) struct InitSweepCtx<'a> {
     pub(super) km: &'a model::Model,
     pub(super) st: &'a structure::Structure,
-    pub(super) metrics: &'a OrderMetrics,
+    pub(super) metrics: &'a super::OrderMetrics,
     pub(super) base_boxes: &'a [trail::ColBox],
     pub(super) lp_policy: &'a policy::LpBridgePolicy,
     pub(super) target: verify::CompletionTarget,
@@ -26,7 +25,7 @@ pub(super) fn run_initial_sweep_pass(
     skeletons: &mut Vec<verify::PendingSkeleton>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<Option<LockFixingSuiteResult>, heur::HeurError> {
+) -> Result<Option<super::LockFixingSuiteResult>, heur::HeurError> {
     let init_sweep_rem = ctx.mixed_split.map(|(cap, _)| {
         cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(ctx.frame_start))
     });
@@ -49,7 +48,7 @@ pub(super) fn run_initial_sweep_pass(
     let has_continuous = verify::has_continuous_columns(ctx.km);
     let mut swept_sat_vals: Option<Vec<i64>> = None;
 
-    let mut best_corner = evaluate_five_box_corners(
+    let mut best_corner = corners::evaluate_five_box_corners(
         ctx.km,
         ctx.st,
         &ctx.metrics.obj_coeffs,
@@ -120,9 +119,9 @@ pub(super) fn run_initial_sweep_pass(
             clock,
         )? {
             verify::RuleOutcome::Candidate(cand) => {
-                return Ok(Some(LockFixingSuiteResult {
+                return Ok(Some(super::LockFixingSuiteResult {
                     candidate: Some(cand),
-                    ..LockFixingSuiteResult::default()
+                    ..super::LockFixingSuiteResult::default()
                 }));
             }
             verify::RuleOutcome::PendingSkeletons(list) => {

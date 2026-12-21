@@ -7,7 +7,6 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::session;
 use milp_model::{ablation, policy};
 
-use super::ResumableRootCutLoopState;
 use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
 
@@ -21,7 +20,7 @@ pub(crate) struct RootCutLoopRequest<'a> {
     pub(crate) exact_held: &'a [number::Rational],
     pub(crate) root_lp_sub_ticks: u64,
     pub(crate) resumable: bool,
-    pub(crate) resume_state: Option<Box<ResumableRootCutLoopState>>,
+    pub(crate) resume_state: Option<Box<super::ResumableRootCutLoopState>>,
     pub(crate) ablation: &'a ablation::AblationOverrides,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }

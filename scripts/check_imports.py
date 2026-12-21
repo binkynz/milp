@@ -17,6 +17,31 @@ HASH_COLLECTION_RE = re.compile(r"\b(?:HashMap|HashSet)\b")
 
 STD_ROOTS = {"std", "core", "alloc"}
 CRATE_LOCAL_ROOTS = {"crate", "super", "self"}
+EXEMPT_DERIVE_MACRO_PATHS = frozenset(
+    {
+        "thiserror::Error",
+        "serde::Serialize",
+        "serde::Deserialize",
+        "clap::Args",
+        "clap::Parser",
+        "clap::Subcommand",
+        "clap::ValueEnum",
+    }
+)
+EXEMPT_MODULE_PATHS = frozenset({"proptest::sample"})
+# Monotonic ratchet ceiling for remaining bare non-std type/enum/const/fn imports.
+MAX_BARE_NON_STD_IMPORTS = 10
+
+MOD_NAME_RE = re.compile(
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+TRAIT_NAME_RE = re.compile(
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+TYPE_NAME_RE = re.compile(
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:struct|enum|type)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+MACRO_NAME_RE = re.compile(r"\bmacro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def discover_workspace_crates() -> dict[str, str]:
@@ -393,28 +418,106 @@ def active_workspace_paths() -> tuple[list[pathlib.Path], bool]:
     return crate_dirs, include_fuzz
 
 
+def collect_bare_non_std_imports(
+    parsed_files: list[tuple[pathlib.Path, pathlib.Path, str, list[tuple[int, bool, tuple[str, ...], str]]]],
+) -> list[tuple[pathlib.Path, int, str]]:
+    """Return remaining bare non-`std` type/enum/const/free-fn imports.
+
+    Exempts `std`/`core`/`alloc`, `pub use`, `as _`, single-segment imports,
+    `self`/`*`/`super`, derive macros, workspace `macro_rules!`, traits (when
+    not shadowed by a type of the same name), and owning module imports.
+    """
+    decl_mods: set[str] = set()
+    decl_traits: set[str] = set()
+    decl_types: set[str] = set()
+    decl_macros: set[str] = set()
+
+    for crate_dir, rs_file, clean, _scoped_uses in parsed_files:
+        stem = rs_file.stem
+        if stem not in ("lib", "main", "mod"):
+            decl_mods.add(stem)
+        for part in rs_file.relative_to(crate_dir).parts[1:-1]:
+            decl_mods.add(part)
+        for m in MOD_NAME_RE.finditer(clean):
+            decl_mods.add(m.group(1))
+        for m in TRAIT_NAME_RE.finditer(clean):
+            decl_traits.add(m.group(1))
+        for m in TYPE_NAME_RE.finditer(clean):
+            decl_types.add(m.group(1))
+        for m in MACRO_NAME_RE.finditer(clean):
+            decl_macros.add(m.group(1))
+
+    hits: list[tuple[pathlib.Path, int, str]] = []
+    for _crate_dir, rs_file, _clean, scoped_uses in parsed_files:
+        rel = rs_file.relative_to(WORKSPACE_ROOT)
+        if "tests/ui" in rel.as_posix():
+            continue
+        for line_no, is_pub, _eff_mod, body in scoped_uses:
+            if is_pub:
+                continue
+            for segs, alias in expand_use_tree(body):
+                if not segs or segs[0] in STD_ROOTS or len(segs) == 1:
+                    continue
+                last = segs[-1]
+                if last in ("self", "*", "super") or alias == "_":
+                    continue
+                path = "::".join(segs)
+                if (
+                    path in EXEMPT_DERIVE_MACRO_PATHS
+                    or path in EXEMPT_MODULE_PATHS
+                    or last in decl_macros
+                ):
+                    continue
+                if last in decl_traits and last not in decl_types:
+                    continue
+                if last.isupper() and len(last) > 1:
+                    kind = "const"
+                elif last[0].isupper():
+                    kind = "type"
+                elif last not in decl_mods:
+                    kind = "fn"
+                else:
+                    continue
+                suffix = f" as {alias}" if alias else ""
+                hits.append(
+                    (
+                        rel,
+                        line_no,
+                        f"bare non-std {kind} import `{path}{suffix}`; qualify via owning module",
+                    )
+                )
+    return hits
+
+
 def main() -> int:
-    files_to_check: list[tuple[str, list[str], pathlib.Path]] = []
+    files_to_check: list[tuple[pathlib.Path, str, list[str], pathlib.Path]] = []
     crate_dirs, include_fuzz = active_workspace_paths()
     for crate_dir in crate_dirs:
         src_dir = crate_dir / "src"
         if src_dir.is_dir():
             for rs_file in sorted(src_dir.rglob("*.rs")):
-                files_to_check.append((crate_dir.name, src_module_path(crate_dir, rs_file), rs_file))
+                files_to_check.append(
+                    (crate_dir, crate_dir.name, src_module_path(crate_dir, rs_file), rs_file)
+                )
         for kind in ("tests", "examples"):
             kdir = crate_dir / kind
             if kdir.is_dir():
                 for rs_file in sorted(kdir.rglob("*.rs")):
                     tkey, mod_path = test_target_for_file(crate_dir, rs_file)
-                    files_to_check.append((tkey, mod_path, rs_file))
+                    files_to_check.append((crate_dir, tkey, mod_path, rs_file))
 
     fuzz_targets_dir = WORKSPACE_ROOT / "fuzz" / "fuzz_targets"
     if include_fuzz and fuzz_targets_dir.is_dir():
         for rs_file in sorted(fuzz_targets_dir.glob("*.rs")):
-            files_to_check.append((f"milp-fuzz::{rs_file.stem}", [], rs_file))
+            files_to_check.append(
+                (WORKSPACE_ROOT / "fuzz", f"milp-fuzz::{rs_file.stem}", [], rs_file)
+            )
 
     violations: list[tuple[pathlib.Path, int, str]] = []
-    for _root_key, mod_path, rs_file in files_to_check:
+    parsed_for_bare: list[
+        tuple[pathlib.Path, pathlib.Path, str, list[tuple[int, bool, tuple[str, ...], str]]]
+    ] = []
+    for crate_dir, _root_key, mod_path, rs_file in files_to_check:
         raw = rs_file.read_text(encoding="utf-8")
         clean = strip_comments_and_strings(raw)
         clean_lines = clean.splitlines()
@@ -438,6 +541,19 @@ def main() -> int:
             rel, raw.splitlines(), clean_lines, scoped_uses
         ):
             violations.append((rel_path, line_no, msg))
+        parsed_for_bare.append((crate_dir, rs_file, clean, scoped_uses))
+
+    bare_imports = collect_bare_non_std_imports(parsed_for_bare)
+    if len(bare_imports) > MAX_BARE_NON_STD_IMPORTS:
+        for rel_path, line_no, msg in bare_imports:
+            violations.append((rel_path, line_no, msg))
+        violations.append(
+            (
+                pathlib.Path("scripts/check_imports.py"),
+                1,
+                f"bare non-std import ratchet regressed: {len(bare_imports)} > {MAX_BARE_NON_STD_IMPORTS}",
+            )
+        )
 
     if violations:
         for rel, line_no, msg in violations:
@@ -447,7 +563,8 @@ def main() -> int:
 
     print(
         f"check_imports.py: PASS ({len(files_to_check)} files checked, "
-        f"{len(WORKSPACE_CRATES)} workspace crates discovered)"
+        f"{len(WORKSPACE_CRATES)} workspace crates discovered, "
+        f"bare_non_std_imports={len(bare_imports)}/{MAX_BARE_NON_STD_IMPORTS})"
     )
     return 0
 

@@ -17,15 +17,9 @@ use std::io;
 use std::io::Write as _;
 use std::path::Path;
 
-#[cfg(feature = "mps")]
-use flate2::Compression;
-#[cfg(feature = "mps")]
-use flate2::write::GzEncoder;
 use thiserror::Error;
 
 use milp_exact::number;
-
-use self::json::JsonParser;
 
 /// Supported primal solution serialization formats.
 #[non_exhaustive]
@@ -232,7 +226,7 @@ pub fn parse_sol(text: &str) -> Result<SolutionRecord, SolError> {
 /// mapping variable names to exact rational/decimal strings or JSON numbers). Rejects duplicate
 /// keys, unknown fields, and malformed JSON.
 pub fn parse_json(text: &str) -> Result<SolutionRecord, SolError> {
-    JsonParser::new(text).parse_record()
+    json::JsonParser::new(text).parse_record()
 }
 
 /// Reads and parses a `.sol`, `.sol.gz`, `.json`, or `.json.gz` file from `path`.
@@ -337,7 +331,7 @@ pub fn write_file(path: &Path, record: &SolutionRecord) -> Result<(), SolError> 
 
     #[cfg(feature = "mps")]
     {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(text.as_bytes()).map_err(io_err)?;
         let compressed = encoder.finish().map_err(io_err)?;
 

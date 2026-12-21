@@ -7,9 +7,9 @@ use super::super::clique;
 use super::super::record;
 use super::super::working;
 use super::coeff;
-use super::cover::{CoverKey, ceil_log2, common_cliques, cover_key};
-use super::fix::{leave_one_out, two_extremes};
-use super::tighten::{CliqueRowGroup, ColumnIndexCoverage, index_clique_columns};
+use super::cover;
+use super::fix;
+use super::tighten;
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -59,7 +59,7 @@ fn rows_cannot_drop_each_others_side_through_their_own_cliques_across_ladder() {
                 validity: kernel::structure::global_validity(),
             });
         }
-        let _ = clique::tighten_with_cliques(
+        let _ = clique::tighten::tighten_with_cliques(
             &mut ws,
             &cliques,
             space::Acceptance::Every,
@@ -449,7 +449,8 @@ fn gub_links_fix_targets_beyond_the_plain_row_span_across_ladder() {
 
             let before = clk.spent_sub_ticks();
             assert!(
-                clique::tighten_with_gub_links(&mut ws, &cliques, &gubs, None, &mut clk).unwrap()
+                clique::tighten::tighten_with_gub_links(&mut ws, &cliques, &gubs, None, &mut clk)
+                    .unwrap()
             );
             let charged = clk.spent_sub_ticks().saturating_sub(before);
             for &x in &targets {
@@ -515,7 +516,7 @@ fn gub_cover_search_matches_a_per_target_oracle_and_charges_list_lengths_across_
 
         let mut clk = test_clock();
         let index = plain_cover_index(&cliques);
-        let search = clique::CoverSearch {
+        let search = clique::cover::CoverSearch {
             row_id,
             cliques: &cliques,
             index: &index,
@@ -537,7 +538,7 @@ fn gub_cover_search_matches_a_per_target_oracle_and_charges_list_lengths_across_
             .iter()
             .map(|&c| cliques.cliques_of(problem::column::Id::new(c)))
             .collect();
-        assert_eq!(common_cliques(lists, &mut clk), naive);
+        assert_eq!(cover::common_cliques(lists, &mut clk), naive);
         let incidence: usize = slots
             .iter()
             .map(|&c| cliques.cliques_of(problem::column::Id::new(c)).len())
@@ -555,8 +556,8 @@ fn leave_one_out_extremes_match_a_rescan_across_ladder() {
         let weights: Vec<i128> = (0..k)
             .map(|i| i128::try_from((i * 7) % 5).unwrap() - 2)
             .collect();
-        let low = two_extremes(weights.iter().copied().enumerate(), |a, b| a < b);
-        let high = two_extremes(weights.iter().copied().enumerate(), |a, b| a > b);
+        let low = fix::two_extremes(weights.iter().copied().enumerate(), |a, b| a < b);
+        let high = fix::two_extremes(weights.iter().copied().enumerate(), |a, b| a > b);
         for pos in 0..k {
             let others = || {
                 weights
@@ -565,8 +566,8 @@ fn leave_one_out_extremes_match_a_rescan_across_ladder() {
                     .filter(move |&(p, _)| p != pos)
                     .map(|(_, &w)| w)
             };
-            assert_eq!(leave_one_out(low, pos), others().min(), "k={k}");
-            assert_eq!(leave_one_out(high, pos), others().max(), "k={k}");
+            assert_eq!(fix::leave_one_out(low, pos), others().min(), "k={k}");
+            assert_eq!(fix::leave_one_out(high, pos), others().max(), "k={k}");
         }
     }
 }
@@ -666,7 +667,7 @@ type GroupView = (
     Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)>,
 );
 
-fn group_views(groups: &[CliqueRowGroup]) -> Vec<GroupView> {
+fn group_views(groups: &[tighten::CliqueRowGroup]) -> Vec<GroupView> {
     groups
         .iter()
         .map(|g| {
@@ -859,8 +860,8 @@ fn row_clique_partition_matches_rescanning_oracle_and_charges_near_linear_work()
         for n in [100_usize, 1_000, 10_000] {
             let (ws, row_idx, table, mut clk) = precedence_knapsack_fixture(n, stride);
             let (col_cliques, coverage) =
-                index_clique_columns(ws.cols.boxes.len(), &table, None, &mut clk).unwrap();
-            assert_eq!(coverage, ColumnIndexCoverage::Indexed);
+                tighten::index_clique_columns(ws.cols.boxes.len(), &table, None, &mut clk).unwrap();
+            assert_eq!(coverage, tighten::ColumnIndexCoverage::Indexed);
             let row = ws.form.rows.get(row_idx).unwrap();
             assert!(
                 row.orig_id.is_some(),
@@ -921,13 +922,15 @@ fn row_clique_partition_and_index_stop_smoothly_on_expiry_or_cancellation() {
     let (ws, row_idx, table, mut clk) = precedence_knapsack_fixture(200, 2);
     let row = ws.form.rows.get(row_idx).unwrap();
     let (col_cliques, _) =
-        index_clique_columns(ws.cols.boxes.len(), &table, None, &mut clk).unwrap();
+        tighten::index_clique_columns(ws.cols.boxes.len(), &table, None, &mut clk).unwrap();
 
     // An exhausted frame skips the row instead of partitioning it.
     {
         let mut frame = clk.push_frame_sub_ticks(0);
         let expired = frame.clock_mut();
-        assert!(index_clique_columns(ws.cols.boxes.len(), &table, None, expired).is_none());
+        assert!(
+            tighten::index_clique_columns(ws.cols.boxes.len(), &table, None, expired).is_none()
+        );
         assert!(
             coeff::assign_row_clique_groups(
                 &ws,
@@ -944,7 +947,10 @@ fn row_clique_partition_and_index_stop_smoothly_on_expiry_or_cancellation() {
 
     let cancel = clock::CancelToken::new();
     cancel.cancel();
-    assert!(index_clique_columns(ws.cols.boxes.len(), &table, Some(&cancel), &mut clk).is_none());
+    assert!(
+        tighten::index_clique_columns(ws.cols.boxes.len(), &table, Some(&cancel), &mut clk)
+            .is_none()
+    );
     assert!(
         coeff::assign_row_clique_groups(
             &ws,
@@ -959,9 +965,9 @@ fn row_clique_partition_and_index_stop_smoothly_on_expiry_or_cancellation() {
     );
 
     // A table whose members lie outside the working columns indexes nothing.
-    let (empty_cols, coverage) = index_clique_columns(0, &table, None, &mut clk).unwrap();
+    let (empty_cols, coverage) = tighten::index_clique_columns(0, &table, None, &mut clk).unwrap();
     assert!(empty_cols.is_empty());
-    assert_eq!(coverage, ColumnIndexCoverage::Empty);
+    assert_eq!(coverage, tighten::ColumnIndexCoverage::Empty);
 }
 
 #[test]
@@ -1001,7 +1007,7 @@ fn implication_graph_matches_ordered_map_adjacency_across_scaling_ladder() {
                 .max()
                 .map_or(0, |m| usize::try_from(m).unwrap() + 1);
 
-            let graph = clique::ImplicationGraph::from_edges(edges);
+            let graph = clique::scc::ImplicationGraph::from_edges(edges);
             assert_eq!(graph.is_empty(), reference.is_empty());
             assert_eq!(graph.node_bound(), ref_bound);
             let ref_sources: Vec<u32> = reference.keys().copied().collect();
@@ -1015,7 +1021,7 @@ fn implication_graph_matches_ordered_map_adjacency_across_scaling_ladder() {
             }
         }
     }
-    let empty = clique::ImplicationGraph::from_edges(Vec::new());
+    let empty = clique::scc::ImplicationGraph::from_edges(Vec::new());
     assert!(empty.is_empty());
     assert_eq!(empty.node_bound(), 0);
     assert!(empty.sources().is_empty());
@@ -1192,14 +1198,14 @@ fn column_count(rec: &kernel::structure::CliqueRecord, col: u32) -> usize {
     rec.members.iter().filter(|m| m.column.get() == col).count()
 }
 
-/// Exhaustive scan of [`clique::CoverSearch::covering_clique`].
+/// Exhaustive scan of [`clique::cover::CoverSearch::covering_clique`].
 fn oracle_cover(
     cliques: &kernel::structure::CliqueTable,
     row_id: problem::constraint::Id,
     target: u32,
     terms: &[(u32, i64)],
 ) -> Option<usize> {
-    let mut best: Option<(CoverKey, std::cmp::Reverse<usize>)> = None;
+    let mut best: Option<(cover::CoverKey, std::cmp::Reverse<usize>)> = None;
     for (c_idx, rec) in cliques.records().iter().enumerate() {
         if rec.support == Some(row_id)
             || column_count(rec, target) > 0
@@ -1207,19 +1213,22 @@ fn oracle_cover(
         {
             continue;
         }
-        let cand = (cover_key(rec, terms.len(), 0), std::cmp::Reverse(c_idx));
+        let cand = (
+            cover::cover_key(rec, terms.len(), 0),
+            std::cmp::Reverse(c_idx),
+        );
         best = best.max(Some(cand));
     }
     best.map(|(_, std::cmp::Reverse(c_idx))| c_idx)
 }
 
-/// Exhaustive scan of [`clique::CoverSearch::leave_one_out_cover`].
+/// Exhaustive scan of [`clique::cover::CoverSearch::leave_one_out_cover`].
 fn oracle_leave_one_out(
     cliques: &kernel::structure::CliqueTable,
     row_id: problem::constraint::Id,
     terms: &[(u32, i64)],
 ) -> Option<(u32, usize)> {
-    let mut best: Option<(CoverKey, std::cmp::Reverse<(usize, u32)>)> = None;
+    let mut best: Option<(cover::CoverKey, std::cmp::Reverse<(usize, u32)>)> = None;
     for (c_idx, rec) in cliques.records().iter().enumerate() {
         if rec.support == Some(row_id) || terms.iter().any(|&(c, _)| column_count(rec, c) > 1) {
             continue;
@@ -1231,7 +1240,7 @@ fn oracle_leave_one_out(
         let &[&(t, a)] = missing.as_slice() else {
             continue;
         };
-        let key = cover_key(rec, terms.len() - 1, a.unsigned_abs());
+        let key = cover::cover_key(rec, terms.len() - 1, a.unsigned_abs());
         best = best.max(Some((key, std::cmp::Reverse((c_idx, t)))));
     }
     best.map(|(_, std::cmp::Reverse((c_idx, t)))| (t, c_idx))
@@ -1295,7 +1304,7 @@ fn star_family_cover_matches_exhaustive_oracle_across_ladder() {
                 for q in 0..120 {
                     let row = fx.rows.get(q % fx.rows.len()).unwrap();
                     let row_id = *ids.get(rng.below(ids.len())).unwrap();
-                    let search = clique::CoverSearch {
+                    let search = clique::cover::CoverSearch {
                         row_id,
                         cliques,
                         index: &analysis.cover,
@@ -1375,7 +1384,7 @@ fn star_family_cover_charge_is_sublinear_in_family_size() {
         );
         let cutoff = analysis.cover.families.first().unwrap().cutoff;
 
-        let search = clique::CoverSearch {
+        let search = clique::cover::CoverSearch {
             row_id: problem::constraint::Id::new(u32::MAX - 1),
             cliques: &analysis.cliques,
             index: &analysis.cover,
@@ -1398,7 +1407,7 @@ fn star_family_cover_charge_is_sublinear_in_family_size() {
         assert!(cover.is_some() && loo.is_some(), "n={n}");
     }
     let (n0, c0) = *charges.first().unwrap();
-    let log = |n: i64| u64::try_from(ceil_log2(usize::try_from(n).unwrap())).unwrap();
+    let log = |n: i64| u64::try_from(cover::ceil_log2(usize::try_from(n).unwrap())).unwrap();
     for &(n, c) in &charges {
         assert!(c * log(n0) <= c0 * log(n), "n={n}: {c} vs n={n0}: {c0}");
     }

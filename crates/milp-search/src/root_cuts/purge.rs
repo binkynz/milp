@@ -9,14 +9,13 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
-use super::aging::{reapply_trail_fixings_to_lp, resync_ledger};
-use super::{ResumableRootCutLoopState, RootCutLoopOutcome};
+use super::aging;
 use crate as search;
 use crate::branch::{eval, state, store, trail};
 
 pub(super) enum ExitPurgeOutcome {
     Continue,
-    EarlyReturn(RootCutLoopOutcome),
+    EarlyReturn(super::RootCutLoopOutcome),
 }
 
 pub(super) fn purge_basic_and_slack_root_cuts_at_exit(
@@ -24,7 +23,7 @@ pub(super) fn purge_basic_and_slack_root_cuts_at_exit(
     lp: &mut session::LpSession,
     root_trail: &trail::BranchTrail,
     cut_pool: &mut pool::CutPool,
-    state: &mut ResumableRootCutLoopState,
+    state: &mut super::ResumableRootCutLoopState,
     clock_ctx: (
         &mut clock::DetClock,
         &mut clock::GlobalClock,
@@ -84,8 +83,8 @@ pub(super) fn purge_basic_and_slack_root_cuts_at_exit(
         cut_pool.mark_dormant(rref);
     }
     if compacted {
-        reapply_trail_fixings_to_lp(&env.ctx.problems.problem, root_trail, lp)?;
-        resync_ledger(lp, cut_pool, &mut state.ledger, det_clock);
+        aging::reapply_trail_fixings_to_lp(&env.ctx.problems.problem, root_trail, lp)?;
+        aging::resync_ledger(lp, cut_pool, &mut state.ledger, det_clock);
     }
 
     if !all_basic_only || compacted || state.last_primals.is_none() {
@@ -112,7 +111,7 @@ pub(super) fn purge_basic_and_slack_root_cuts_at_exit(
 }
 
 pub(super) enum PurgeResolveResult {
-    StopOrClose(RootCutLoopOutcome),
+    StopOrClose(super::RootCutLoopOutcome),
     StopCutting,
     Resolved {
         primals: Option<Vec<f64>>,
@@ -168,7 +167,7 @@ pub(super) fn handle_cutoff_outcome(
     initial_incumbent: Option<&search::IncumbentRecord>,
     has_frac_lazy: bool,
     safe_bound: milp_simplex::bound::Safe,
-) -> Option<RootCutLoopOutcome> {
+) -> Option<super::RootCutLoopOutcome> {
     let exact_lb = ctx.objective.bound_from_safe(safe_bound.value());
     if node.bound.lower.as_ref().is_none_or(|old| exact_lb > *old) {
         node.bound.lower = Some(exact_lb);
@@ -181,7 +180,7 @@ pub(super) fn handle_cutoff_outcome(
             .as_ref()
             .is_some_and(|b| *b >= inc.point.objective)
     {
-        return Some(RootCutLoopOutcome::Optimal {
+        return Some(super::RootCutLoopOutcome::Optimal {
             incumbent: inc.clone(),
             dual_bound: node
                 .bound
@@ -201,7 +200,7 @@ pub(super) fn handle_unsolved_outcome(
     cause: milp_simplex::solve::Cause,
     bound: Option<milp_simplex::bound::Safe>,
     global_check: clock::CheckOutcome,
-) -> Option<RootCutLoopOutcome> {
+) -> Option<super::RootCutLoopOutcome> {
     if let Some(sb) = bound {
         let exact_lb = ctx.objective.bound_from_safe(sb.value());
         if node.bound.lower.as_ref().is_none_or(|old| exact_lb > *old) {
@@ -209,14 +208,14 @@ pub(super) fn handle_unsolved_outcome(
         }
     }
     if cause == milp_simplex::solve::Cause::Cancelled {
-        return Some(RootCutLoopOutcome::Stopped {
+        return Some(super::RootCutLoopOutcome::Stopped {
             reason: clock::StopReason::Cancelled,
             best_dual_bound: node.bound.lower.clone(),
             state: None,
         });
     }
     if let clock::CheckOutcome::Stop(reason) = global_check {
-        return Some(RootCutLoopOutcome::Stopped {
+        return Some(super::RootCutLoopOutcome::Stopped {
             reason,
             best_dual_bound: node.bound.lower.clone(),
             state: None,
@@ -259,7 +258,7 @@ pub(super) fn resolve_after_purge(
         flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
     {
         return Ok(PurgeResolveResult::StopOrClose(
-            RootCutLoopOutcome::Stopped {
+            super::RootCutLoopOutcome::Stopped {
                 reason,
                 best_dual_bound: node.bound.lower.clone(),
                 state: None,
@@ -282,7 +281,7 @@ pub(super) fn resolve_after_purge(
 
     match outcome {
         session::LpOutcome::Infeasible { .. } => Ok(PurgeResolveResult::StopOrClose(
-            RootCutLoopOutcome::Infeasible,
+            super::RootCutLoopOutcome::Infeasible,
         )),
         session::LpOutcome::Cutoff { safe_bound } => {
             if let Some(res) =
@@ -325,7 +324,7 @@ pub(super) fn resolve_after_purge(
                     .is_some_and(|lb| *lb >= inc.point.objective)
             {
                 return Ok(PurgeResolveResult::StopOrClose(
-                    RootCutLoopOutcome::Optimal {
+                    super::RootCutLoopOutcome::Optimal {
                         incumbent: inc.clone(),
                         dual_bound: node
                             .bound

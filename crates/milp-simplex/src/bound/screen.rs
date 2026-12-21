@@ -237,7 +237,6 @@ impl Residue {
 mod tests {
     use milp_exact::integer;
 
-    use super::{Hadamard, Residue};
     use crate::bound::effort;
 
     fn nz_bitmap<I: integer::Integer>(
@@ -262,26 +261,26 @@ mod tests {
         Some((row_count, words, nz_bits))
     }
 
-    impl Hadamard {
+    impl super::Hadamard {
         pub(crate) fn admits<I: integer::Integer>(matrix: &[I], width: usize) -> bool {
             let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
                 return false;
             };
-            Hadamard::admits_indexed(matrix, &nz_bits, (row_count, width, words))
+            super::Hadamard::admits_indexed(matrix, &nz_bits, (row_count, width, words))
         }
 
         pub(crate) fn square<'a, I: integer::Integer + 'a>(
             entries: impl Iterator<Item = &'a I>,
-        ) -> Option<Hadamard> {
+        ) -> Option<super::Hadamard> {
             let mut sum = I::ZERO;
             for entry in entries {
                 sum = sum.checked_add(&entry.checked_mul(entry)?)?;
             }
-            Hadamard::from_sum(&sum)
+            super::Hadamard::from_sum(&sum)
         }
     }
 
-    impl Residue {
+    impl super::Residue {
         pub(crate) fn contradicts<I: integer::Integer>(
             matrix: &[I],
             width: usize,
@@ -290,7 +289,7 @@ mod tests {
             let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
                 return false;
             };
-            Residue::contradicts_indexed(matrix, &nz_bits, (row_count, width, words), effort)
+            super::Residue::contradicts_indexed(matrix, &nz_bits, (row_count, width, words), effort)
         }
     }
 }

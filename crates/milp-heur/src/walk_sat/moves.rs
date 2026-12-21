@@ -2,21 +2,22 @@
 
 use milp_core::clock;
 
-use super::rows::{CutoffRow, ScoreView};
-use super::scoring::{charge_dense_scan, linear_row_saving};
-use super::seed::gather_ind_neighbors;
-use super::{JUMP_WEIGHT_CAP, WalkSatState};
+use super::rows;
+use super::scoring;
+use super::seed;
 use crate::verify;
 
-impl<'a> WalkSatState<'a> {
+impl<'a> super::WalkSatState<'a> {
     pub(super) fn total_violated(&self) -> usize {
         self.inc.total_violated().saturating_add(usize::from(
-            self.penalty.cutoff.is_some_and(CutoffRow::is_violated),
+            self.penalty
+                .cutoff
+                .is_some_and(rows::CutoffRow::is_violated),
         ))
     }
 
     pub(super) fn weighted_penalty(&self, frame: &mut clock::ClockFrame<'_>) -> u128 {
-        charge_dense_scan(frame, self.inc.violated_linear_rows().len());
+        scoring::charge_dense_scan(frame, self.inc.violated_linear_rows().len());
         let mut pen = 0_u128;
         for &r in self.inc.violated_linear_rows() {
             let w = u128::from(self.penalty.lin_weights.get(r).copied().unwrap_or(1));
@@ -43,7 +44,7 @@ impl<'a> WalkSatState<'a> {
             return 1;
         };
         let cur_val = self.vals.get(col).copied().unwrap_or(0);
-        let view = ScoreView {
+        let view = rows::ScoreView {
             km: self.prob.km,
             inc: &self.inc,
             lin_weights: &self.penalty.lin_weights,
@@ -122,8 +123,10 @@ impl<'a> WalkSatState<'a> {
                     } else if let Some(o_shift) =
                         self.penalty.scores.landings.get(other).copied().flatten()
                     {
-                        let s_after = linear_row_saving(range, w, after, term.coeff, o_shift);
-                        let s_before = linear_row_saving(range, w, before, term.coeff, o_shift);
+                        let s_after =
+                            scoring::linear_row_saving(range, w, after, term.coeff, o_shift);
+                        let s_before =
+                            scoring::linear_row_saving(range, w, before, term.coeff, o_shift);
                         self.penalty
                             .scores
                             .add_score(other, s_after.saturating_sub(s_before));
@@ -262,7 +265,7 @@ impl<'a> WalkSatState<'a> {
             };
             if let Some(w) = self.penalty.lin_weights.get_mut(r) {
                 *w = w.saturating_add(1);
-                if *w >= JUMP_WEIGHT_CAP {
+                if *w >= super::JUMP_WEIGHT_CAP {
                     hit_cap = true;
                 }
             }
@@ -275,13 +278,13 @@ impl<'a> WalkSatState<'a> {
             && cut.is_violated()
         {
             cut.weight = cut.weight.saturating_add(1);
-            if cut.weight >= JUMP_WEIGHT_CAP {
+            if cut.weight >= super::JUMP_WEIGHT_CAP {
                 hit_cap = true;
             }
         }
 
         if hit_cap {
-            charge_dense_scan(frame, self.penalty.lin_weights.len());
+            scoring::charge_dense_scan(frame, self.penalty.lin_weights.len());
             for w in &mut self.penalty.lin_weights {
                 *w = (*w / 2).max(1);
             }
@@ -331,7 +334,7 @@ impl<'a> WalkSatState<'a> {
                     && let Some(o_shift) =
                         self.penalty.scores.landings.get(other).copied().flatten()
                 {
-                    let ds = linear_row_saving(range, 1, act, term.coeff, o_shift);
+                    let ds = scoring::linear_row_saving(range, 1, act, term.coeff, o_shift);
                     self.penalty.scores.add_score(other, ds);
                 }
                 if chunk_work >= 1_024 {
@@ -358,8 +361,13 @@ impl<'a> WalkSatState<'a> {
                     && let Some(o_shift) =
                         self.penalty.scores.landings.get(other).copied().flatten()
                 {
-                    let ds =
-                        linear_row_saving((None, Some(cut.target)), 1, cut.act, t.coeff, o_shift);
+                    let ds = scoring::linear_row_saving(
+                        (None, Some(cut.target)),
+                        1,
+                        cut.act,
+                        t.coeff,
+                        o_shift,
+                    );
                     self.penalty.scores.add_score(other, ds);
                 }
                 if chunk_work >= 1_024 {
@@ -384,7 +392,7 @@ impl<'a> WalkSatState<'a> {
             self.scratch.visited.reset();
             let mut ind_card_neighbors = Vec::new();
             for &ind_slot in self.prob.km.literal_indicator_slots(col_id) {
-                work = work.saturating_add(gather_ind_neighbors(
+                work = work.saturating_add(seed::gather_ind_neighbors(
                     self.prob.km,
                     ind_slot,
                     col,
@@ -394,7 +402,7 @@ impl<'a> WalkSatState<'a> {
                 ));
             }
             for entry in self.prob.km.col_indicator_payload_entries(col_id) {
-                work = work.saturating_add(gather_ind_neighbors(
+                work = work.saturating_add(seed::gather_ind_neighbors(
                     self.prob.km,
                     entry.row_slot,
                     col,

@@ -3,7 +3,7 @@
 use milp_core::domain;
 use milp_core::problem::{self, builder, column, constraint, metadata, objective};
 
-use super::brute_force::{advance_assignment, check_integer_assignment};
+use super::brute_force;
 
 /// Column domain specification in [`SmallMilp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,10 +264,10 @@ impl SmallMilp {
         let mut current: Vec<i64> = self.columns.iter().map(|c| c.lower).collect();
         let mut feasible = Vec::new();
         loop {
-            if check_integer_assignment(self, &current) {
+            if brute_force::check_integer_assignment(self, &current) {
                 feasible.push(current.clone());
             }
-            if !advance_assignment(&mut current, &int_cols, &self.columns) {
+            if !brute_force::advance_assignment(&mut current, &int_cols, &self.columns) {
                 break;
             }
         }

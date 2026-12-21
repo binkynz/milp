@@ -7,7 +7,7 @@ use milp_model::kernel::metrics;
 use milp_model::{ablation, policy};
 use milp_presolve::{self as presolve, record as presolve_record};
 
-use super::root_restart::build_level_ctx;
+use super::root_restart;
 use crate as search;
 use crate::branch::{reduced_costs, state};
 use crate::commit;
@@ -134,7 +134,7 @@ pub(super) fn execute_restart(
     match presolve_out {
         presolve_record::Outcome::Infeasible { .. } => Ok(ExecuteRestartOutcome::Infeasible),
         presolve_record::Outcome::Reduced(reduced) => {
-            let next_ctx = build_level_ctx(
+            let next_ctx = root_restart::build_level_ctx(
                 Arc::new(reduced.problem),
                 Arc::clone(&ctx.problems.original_problem),
                 reduced.postsolve,
@@ -148,7 +148,7 @@ pub(super) fn execute_restart(
             })
         }
         presolve_record::Outcome::Stopped(stopped) => {
-            let next_ctx = build_level_ctx(
+            let next_ctx = root_restart::build_level_ctx(
                 Arc::new(stopped.partial.problem),
                 Arc::clone(&ctx.problems.original_problem),
                 stopped.partial.postsolve,
@@ -166,7 +166,7 @@ pub(super) fn execute_restart(
             structure: st,
             ..
         } => {
-            let next_ctx = build_level_ctx(
+            let next_ctx = root_restart::build_level_ctx(
                 Arc::new(*tightened_prob),
                 Arc::clone(&ctx.problems.original_problem),
                 *ps,

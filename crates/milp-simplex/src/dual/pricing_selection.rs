@@ -9,8 +9,6 @@ mod scoring;
 mod shortlist;
 
 pub(crate) use self::scoring::Choice;
-use self::scoring::{CrossBest, Order, Rows, Tally};
-use self::shortlist::{Shortlist, ShortlistFloor};
 use crate::counter::diagnostics as counter_diag;
 use crate::crossover;
 use crate::dual::{
@@ -137,9 +135,9 @@ impl Regime {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Selection {
     candidates: candidate::Candidates,
-    shortlist: Shortlist,
+    shortlist: shortlist::Shortlist,
     examined: u64,
-    tally: Tally,
+    tally: scoring::Tally,
     regime: Regime,
     allowance: Option<domain::Allowance>,
 }
@@ -155,9 +153,9 @@ impl Selection {
     pub(crate) fn new(rows: u32, chuzr: policy::Chuzr) -> Selection {
         Selection {
             candidates: candidate::Candidates::new(rows),
-            shortlist: Shortlist::new(rows),
+            shortlist: shortlist::Shortlist::new(rows),
             examined: 0,
-            tally: Tally::default(),
+            tally: scoring::Tally::default(),
             regime: Regime::new(chuzr),
             allowance: None,
         }
@@ -300,7 +298,7 @@ impl Selection {
 
     fn listed_from_shortlist(
         &mut self,
-        rows: &Rows<'_>,
+        rows: &scoring::Rows<'_>,
         excluded: &impl Fn(slot::Position) -> bool,
     ) -> Result<Option<Choice>, session::InvariantError> {
         let Some(floor) = self.shortlist.floor else {
@@ -389,7 +387,7 @@ impl Selection {
         self.shortlist.work_dirty = dirty;
         self.examined = self.examined.saturating_add(checked);
 
-        if failed || kept.len() > Shortlist::MAX_ENTRIES {
+        if failed || kept.len() > shortlist::Shortlist::MAX_ENTRIES {
             for &pos in &kept {
                 if let Some(flag) = self.shortlist.in_entries.get_mut(pos) {
                     *flag = false;
@@ -419,7 +417,7 @@ impl Selection {
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<pivot::Leaving>, session::InvariantError> {
-        let rows = Rows::new(state, weights, allowance, "pricing::listed");
+        let rows = scoring::Rows::new(state, weights, allowance, "pricing::listed");
         let examined = self.candidates.listed();
         if self.shortlist.is_active(examined)
             && let Some(top) = self.listed_from_shortlist(&rows, &excluded)?
@@ -430,14 +428,14 @@ impl Selection {
 
         self.shortlist.clear();
         let mut best: Option<Choice> = None;
-        let mut cross_best: Option<CrossBest> = None;
-        let mut ordered = Order::Free;
-        let collect_shortlist = examined >= Shortlist::MIN_LISTED;
+        let mut cross_best: Option<scoring::CrossBest> = None;
+        let mut ordered = scoring::Order::Free;
+        let collect_shortlist = examined >= shortlist::Shortlist::MIN_LISTED;
         let mut saw_excluded = false;
         let mut top_k = std::mem::take(&mut self.shortlist.top_k);
         top_k.clear();
         let mut kth_floor = (0.0_f64, slot::Var::from_slot(u32::MAX));
-        let mut dropped_floor = ShortlistFloor::zero();
+        let mut dropped_floor = shortlist::ShortlistFloor::zero();
 
         let retain_res = self.candidates.retain(|position| {
             let (var, infeasibility) = rows.row_infeasibility(position)?;
@@ -449,32 +447,32 @@ impl Selection {
                 return Ok(true);
             }
             if infeasibility.is_nan() {
-                ordered = Order::Positions;
+                ordered = scoring::Order::Positions;
             }
             let weight = rows.weight(position)?;
             let sq = infeasibility * infeasibility;
 
             if collect_shortlist {
-                let skip_bound = if top_k.len() == Shortlist::LIMIT
+                let skip_bound = if top_k.len() == shortlist::Shortlist::LIMIT
                     && kth_floor.0.is_finite()
-                    && kth_floor.0 >= Shortlist::SCORE_MIN
+                    && kth_floor.0 >= shortlist::Shortlist::SCORE_MIN
                 {
-                    Shortlist::SKIP_FACTOR * kth_floor.0
+                    shortlist::Shortlist::SKIP_FACTOR * kth_floor.0
                 } else {
                     0.0
                 };
                 if skip_bound > 0.0 && sq < skip_bound * weight {
-                    dropped_floor.raise(Shortlist::EVICT_SAFETY * kth_floor.0, None);
+                    dropped_floor.raise(shortlist::Shortlist::EVICT_SAFETY * kth_floor.0, None);
                 } else {
                     let score = Choice::score(infeasibility, weight);
                     if score.is_finite() {
                         let beats = |&(s, v, _): &(f64, slot::Var, slot::Position)| -> bool {
                             s > score || (s == score && v < var)
                         };
-                        if top_k.len() < Shortlist::LIMIT {
+                        if top_k.len() < shortlist::Shortlist::LIMIT {
                             let at = top_k.partition_point(beats);
                             top_k.insert(at, (score, var, position));
-                            if top_k.len() == Shortlist::LIMIT
+                            if top_k.len() == shortlist::Shortlist::LIMIT
                                 && let Some(&(s, v, _)) = top_k.last()
                             {
                                 kth_floor = (s, v);
@@ -493,7 +491,7 @@ impl Selection {
                             dropped_floor.raise(score, Some(var));
                         }
                     } else {
-                        dropped_floor = ShortlistFloor {
+                        dropped_floor = shortlist::ShortlistFloor {
                             score: f64::INFINITY,
                             var: None,
                         };
@@ -507,7 +505,7 @@ impl Selection {
             // cross-multiplication within `[1e-75, 1e75]`, falling back to exact `Choice::score`
             // division only on near-ties or out-of-range magnitudes.
             cross_best = Some(match cross_best {
-                None => CrossBest::first(position, var, infeasibility, weight, sq),
+                None => scoring::CrossBest::first(position, var, infeasibility, weight, sq),
                 Some(current) => current.consider(position, var, infeasibility, weight, sq),
             });
             Ok(true)
@@ -519,11 +517,11 @@ impl Selection {
         }
         self.examined = self.examined.saturating_add(examined);
         if !collect_shortlist && best.is_none() {
-            best = cross_best.map(CrossBest::into_choice);
+            best = cross_best.map(scoring::CrossBest::into_choice);
         }
 
         let chosen = match ordered {
-            Order::Free => {
+            scoring::Order::Free => {
                 if collect_shortlist
                     && !saw_excluded
                     && dropped_floor.score.is_finite()
@@ -531,7 +529,7 @@ impl Selection {
                 {
                     self.shortlist.ensure_allocated(self.candidates.rows());
                     for &(score, var, pos) in &top_k {
-                        if self.shortlist.entries.len() >= Shortlist::LIMIT {
+                        if self.shortlist.entries.len() >= shortlist::Shortlist::LIMIT {
                             break;
                         }
                         if dropped_floor.admits(score, var)
@@ -550,7 +548,7 @@ impl Selection {
                     .chose(best.map_or(pivot::Tie::Alone, |best| best.tie()));
                 best.map(Choice::leaving)
             }
-            Order::Positions => {
+            scoring::Order::Positions => {
                 self.shortlist.clear();
                 self.scan(state, weights, allowance, &excluded)?
             }
@@ -568,7 +566,7 @@ impl Selection {
         allowance: domain::Allowance,
         excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<(Option<pivot::Leaving>, u64), session::InvariantError> {
-        let rows = Rows::new(state, weights, allowance, "pricing::ranked");
+        let rows = scoring::Rows::new(state, weights, allowance, "pricing::ranked");
         let (work, built) = self.candidates.rank(|position| {
             let (var, infeasibility) = rows.row_infeasibility(position)?;
             if infeasibility == 0.0 {
@@ -619,7 +617,7 @@ impl Selection {
         excluded: impl Fn(slot::Position) -> bool,
     ) -> Result<Option<Choice>, session::InvariantError> {
         let mut best: Option<Choice> = None;
-        let rows = Rows::new(state, weights, allowance, "pricing::best_choice");
+        let rows = scoring::Rows::new(state, weights, allowance, "pricing::best_choice");
 
         for ((position, var), &weight) in state.partition().positions().zip(weights.values()) {
             if excluded(position) {
@@ -762,17 +760,17 @@ mod tests {
             .iter()
             .fold(
                 None,
-                |best: Option<super::CrossBest>, &(slot, infeas, weight)| {
+                |best: Option<super::scoring::CrossBest>, &(slot, infeas, weight)| {
                     let sq = infeas * infeas;
                     let pos = slot::Position::from_slot(slot);
                     let var = slot::Var::from_slot(slot);
                     Some(match best {
-                        None => super::CrossBest::first(pos, var, infeas, weight, sq),
+                        None => super::scoring::CrossBest::first(pos, var, infeas, weight, sq),
                         Some(cur) => cur.consider(pos, var, infeas, weight, sq),
                     })
                 },
             )
-            .map(super::CrossBest::into_choice);
+            .map(super::scoring::CrossBest::into_choice);
         assert_eq!(actual, expected);
     }
     #[test]

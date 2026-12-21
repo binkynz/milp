@@ -8,13 +8,12 @@ use milp_core::{clock, domain};
 use milp_model::kernel::{dive, propagation, pseudocost as kernel_pc, structure};
 use milp_model::policy;
 
-use super::WorkerRelaxation;
-use super::live_dive::{LiveDiveChoice, LiveDiveChoiceContext};
-use super::step::NodeRunSpec;
+use super::live_dive;
+use super::step;
 use crate::branch::{candidate, state, trail};
 
 pub(super) fn propagate_live_dive_step(
-    relax: &mut WorkerRelaxation,
+    relax: &mut super::WorkerRelaxation,
     st: &structure::Structure,
     level_id: objective::LevelId,
     rem_sub_ticks: u64,
@@ -51,10 +50,10 @@ pub(super) fn propagate_live_dive_step(
 }
 
 pub(super) fn collect_live_dive_choices(
-    ctx: &LiveDiveChoiceContext<'_>,
+    ctx: &live_dive::LiveDiveChoiceContext<'_>,
     open_int_cols: &mut Vec<usize>,
     clock: &mut clock::DetClock,
-) -> Vec<LiveDiveChoice> {
+) -> Vec<live_dive::LiveDiveChoice> {
     let km = &ctx.spec.ctx.problems.kernel_model;
     let st = &ctx.spec.ctx.problems.structure;
     let branch_trail = ctx.branch_trail;
@@ -178,7 +177,7 @@ pub(super) fn collect_live_dive_choices(
         } else {
             (domain::Side::Upper, fl, domain::Side::Lower, ce)
         };
-        choices.push(LiveDiveChoice {
+        choices.push(live_dive::LiveDiveChoice {
             score,
             col: c,
             primary_side,
@@ -198,7 +197,7 @@ pub(super) fn collect_live_dive_choices(
 }
 
 pub(super) fn verify_live_dive_integral(
-    spec: &NodeRunSpec<'_>,
+    spec: &step::NodeRunSpec<'_>,
     lp_policy: &policy::LpBridgePolicy,
     branch_trail: &trail::BranchTrail,
     primal: &[f64],

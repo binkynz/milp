@@ -7,7 +7,6 @@ use milp_exact::number;
 use milp_heur::{self as heur, polish, pool, suite};
 use milp_model::kernel::{metrics, model, regime};
 use milp_model::policy;
-use milp_search::SearchSubSolveRunner;
 
 fn run_rule(
     km: &model::Model,
@@ -31,7 +30,7 @@ fn run_rule(
         0,
         regime::RegimeConfig::default(),
     );
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     let req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Root,
         model: km,
@@ -96,7 +95,7 @@ fn polish_improves_suboptimal_incumbent_via_submip() {
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     let heur_pol = policy::HeurPolicy::default();
     let lp_pol = policy::LpBridgePolicy::default();
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     let improved = polish::run_polish(
         &km,
         polish::PolishRequest {

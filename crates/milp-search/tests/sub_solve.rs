@@ -7,7 +7,6 @@ use milp_exact::number;
 use milp_heur::{self as heur, submip};
 use milp_model::kernel::model;
 use milp_model::policy;
-use milp_search::SearchSubSolveRunner;
 
 fn build_knapsack_km() -> (model::Model, Vec<problem::column::Id>) {
     let mut b = problem::builder::Builder::new();
@@ -35,7 +34,7 @@ fn build_knapsack_km() -> (model::Model, Vec<problem::column::Id>) {
 #[test]
 fn recursion_guard_short_circuits_nonzero_submip_depth() {
     let (km, cols) = build_knapsack_km();
-    let runner = SearchSubSolveRunner::at_depth(1);
+    let runner = milp_search::SearchSubSolveRunner::at_depth(1);
     assert_eq!(runner.submip_depth(), 1);
     let spec = submip::SubMipSpec::from_fixed(
         vec![(*cols.first().expect("c0"), 0)],
@@ -62,7 +61,7 @@ fn recursion_guard_short_circuits_nonzero_submip_depth() {
 #[test]
 fn sequential_runner_solves_override_objective_feasibility_first_and_reports_reach() {
     let (km, cols) = build_knapsack_km();
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     assert_eq!(runner.submip_depth(), 0);
 
     // Fix x0 = 0, minimize override objective (favoring x1 + x2 with original obj cutoff < 6).
@@ -106,7 +105,7 @@ fn sequential_runner_solves_override_objective_feasibility_first_and_reports_rea
 #[test]
 fn sequential_runner_reports_presolve_infeasible_on_contradictory_fixings() {
     let (km, cols) = build_knapsack_km();
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     let spec = submip::SubMipSpec::from_fixed(
         vec![
             (*cols.first().expect("c0"), 0),
@@ -134,7 +133,7 @@ fn sequential_runner_reports_presolve_infeasible_on_contradictory_fixings() {
 #[test]
 fn sequential_runner_isolates_from_parent_vipr_policy() {
     let (km, cols) = build_knapsack_km();
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     let mut parent_mip = policy::MipPolicy::default();
     parent_mip.cert.mode = policy::CertifiedMode::Vipr;
     assert_eq!(parent_mip.cert.mode, policy::CertifiedMode::Vipr);
@@ -168,7 +167,7 @@ fn sequential_runner_charges_sub_ticks_without_node_overweight_and_ignores_misma
     use milp_model::lp_bridge::{basis, session};
 
     let (km, cols) = build_knapsack_km();
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     let spec = submip::SubMipSpec::from_fixed(
         vec![(*cols.first().expect("c0"), 0)],
         heur::CandidateSource::LocalBranching,

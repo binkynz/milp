@@ -4,7 +4,6 @@ use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 
-use super::FixOutcome;
 use crate::model::column;
 use crate::presolve::{aggregate, working};
 
@@ -111,7 +110,7 @@ impl working::Working {
                         };
                         let pick_upper = (forced_max && a > 0) || (forced_min && a < 0);
                         let target = if pick_upper { col.upper } else { col.lower };
-                        if self.try_fix_var(c_u32, target, None) == FixOutcome::Skipped {
+                        if self.try_fix_var(c_u32, target, None) == super::FixOutcome::Skipped {
                             all_fixed = false;
                         }
                     }

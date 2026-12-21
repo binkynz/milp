@@ -237,10 +237,8 @@ impl PresolvePacer {
 mod tests {
     use milp_core::clock;
 
-    use super::{PaceDecision, PaceStopReason, PacerConfig, PresolvePacer, RoundSnapshot};
-
-    fn config() -> PacerConfig {
-        PacerConfig {
+    fn config() -> super::PacerConfig {
+        super::PacerConfig {
             min_rounds_before_least: 1,
             least_removed_per_mille: 5,
             max_implication_only_rounds: 2,
@@ -249,56 +247,56 @@ mod tests {
 
     #[test]
     fn implication_credits_prevent_premature_stop_then_cap_grace_rounds() {
-        let mut pacer = PresolvePacer::new(config());
-        let base = RoundSnapshot {
+        let mut pacer = super::PresolvePacer::new(config());
+        let base = super::RoundSnapshot {
             live_nnz: 1_000,
             live_cols: 100,
-            ..RoundSnapshot::default()
+            ..super::RoundSnapshot::default()
         };
-        let with_imp_1 = RoundSnapshot {
+        let with_imp_1 = super::RoundSnapshot {
             implications: 4,
             spent_sub_ticks: 1_024,
             ..base
         };
         let p1 = pacer.finish_round(1, base, with_imp_1);
         assert_eq!(p1.implication_credits, 4);
-        assert_eq!(p1.decision, PaceDecision::Continue);
+        assert_eq!(p1.decision, super::PaceDecision::Continue);
 
-        let with_imp_2 = RoundSnapshot {
+        let with_imp_2 = super::RoundSnapshot {
             implications: 6,
             spent_sub_ticks: 2_048,
             ..base
         };
         assert_eq!(
             pacer.finish_round(2, with_imp_1, with_imp_2).decision,
-            PaceDecision::Continue
+            super::PaceDecision::Continue
         );
 
-        let with_imp_3 = RoundSnapshot {
+        let with_imp_3 = super::RoundSnapshot {
             implications: 8,
             spent_sub_ticks: 3_072,
             ..base
         };
         assert_eq!(
             pacer.finish_round(3, with_imp_2, with_imp_3).decision,
-            PaceDecision::Stop(PaceStopReason::TailYield)
+            super::PaceDecision::Stop(super::PaceStopReason::TailYield)
         );
     }
 
     #[test]
     fn stalling_round_stops_with_no_progress() {
-        let mut pacer = PresolvePacer::new(config());
-        let snap = RoundSnapshot {
+        let mut pacer = super::PresolvePacer::new(config());
+        let snap = super::RoundSnapshot {
             live_nnz: 500,
             live_cols: 50,
             records: 3,
             spent_sub_ticks: 4_096,
-            ..RoundSnapshot::default()
+            ..super::RoundSnapshot::default()
         };
         let progress = pacer.finish_round(2, snap, snap);
         assert_eq!(
             progress.decision,
-            PaceDecision::Stop(PaceStopReason::NoProgress)
+            super::PaceDecision::Stop(super::PaceStopReason::NoProgress)
         );
         assert!(!progress.modified_model());
     }
@@ -309,19 +307,19 @@ mod tests {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
             let mut stop = clk.push_stop_frame_sub_ticks(outer_limit);
-            let mut pacer = PresolvePacer::new(config());
-            let mut snaps = vec![RoundSnapshot {
+            let mut pacer = super::PresolvePacer::new(config());
+            let mut snaps = vec![super::RoundSnapshot {
                 live_nnz: 1_000,
                 live_cols: 200,
                 spent_sub_ticks: stop.view().spent_sub_ticks(),
-                ..RoundSnapshot::default()
+                ..super::RoundSnapshot::default()
             }];
             let deltas = [(10_usize, 1_usize, 0_usize), (0, 0, 3), (0, 0, 0)];
             let mut decisions = Vec::new();
             for (idx, (nnz_drop, col_drop, imp_gain)) in deltas.into_iter().enumerate() {
                 stop.record(clock::CounterFamily::Scan, 64);
-                let prev = *snaps.last().unwrap_or(&RoundSnapshot::default());
-                let next = RoundSnapshot {
+                let prev = *snaps.last().unwrap_or(&super::RoundSnapshot::default());
+                let next = super::RoundSnapshot {
                     live_nnz: prev.live_nnz.saturating_sub(nnz_drop),
                     live_cols: prev.live_cols.saturating_sub(col_drop),
                     implications: prev.implications.saturating_add(imp_gain),

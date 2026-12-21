@@ -151,9 +151,6 @@ mod mps_tests {
     use std::io::Write as _;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-
     use milp_format::mps;
 
     struct TempFile(std::path::PathBuf);
@@ -190,7 +187,7 @@ mod mps_tests {
 
     #[test]
     fn mps_rejects_truncated_gzip_duplicate_rows_and_duplicate_entries() {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder
             .write_all(b"NAME TINY\nROWS\n N OBJ\n L R1\nCOLUMNS\n X1 OBJ 1 R1 1\nRHS\n RHS1 R1 5\nENDATA\n")
             .unwrap();
@@ -363,16 +360,16 @@ ENDATA
 
 #[cfg(feature = "vipr")]
 mod vipr_tests {
-    use milp_format::vipr::checker::{Checker, Tokens, Verdict};
+    use milp_format::vipr::checker;
 
     #[test]
     fn vipr_rejects_huge_allocation_counts_without_oom() {
         let var_bomb = "VER 1.0\nVAR 999999999999999";
         assert!(var_bomb.len() <= 32);
-        assert!(Checker::new(var_bomb).parse_problem().is_err());
+        assert!(checker::Checker::new(var_bomb).parse_problem().is_err());
         assert!(matches!(
-            Checker::new(var_bomb).check(),
-            Verdict::Rejected(_)
+            checker::Checker::new(var_bomb).check(),
+            checker::Verdict::Rejected(_)
         ));
 
         for bomb in [
@@ -381,7 +378,10 @@ mod vipr_tests {
             "VER 1.0\nVAR 1 x\nINT 0\nOBJ min 0\nCON 0 0\nRTP infeas\nSOL 0\nDER 1\nd0 G 1 0 { lin 999999999999999 } -1",
         ] {
             assert!(
-                matches!(Checker::new(bomb).check(), Verdict::Rejected(_)),
+                matches!(
+                    checker::Checker::new(bomb).check(),
+                    checker::Verdict::Rejected(_)
+                ),
                 "expected rejection for allocation bomb: {bomb}"
             );
         }
@@ -408,7 +408,7 @@ mod vipr_tests {
         ];
 
         for literal in malformed {
-            let mut tokens = Tokens::new(literal);
+            let mut tokens = checker::Tokens::new(literal);
             assert!(
                 tokens.value().is_err(),
                 "expected malformed rational rejection for: {literal}"
@@ -417,7 +417,7 @@ mod vipr_tests {
 
         let max_valid = format!("0.{}", "1".repeat(4096));
         for literal in ["-5", "+5", "1.5", ".5", "-1/2", "1/-2", max_valid.as_str()] {
-            let mut tokens = Tokens::new(literal);
+            let mut tokens = checker::Tokens::new(literal);
             assert!(
                 tokens.value().is_ok(),
                 "expected valid rational acceptance for: {literal}"
@@ -452,7 +452,10 @@ DER 1
 D2 G 1 OBJ { rnd 1 1 1/2 } -1
 % trailing comment
 ";
-        assert_eq!(Checker::new(proof).check(), Verdict::Accepted);
+        assert_eq!(
+            checker::Checker::new(proof).check(),
+            checker::Verdict::Accepted
+        );
     }
 
     #[test]
@@ -479,7 +482,10 @@ D2 G 1 OBJ { rnd 1 1 1/2 } -1
 
         for proof in bad_proofs {
             assert!(
-                matches!(Checker::new(&proof).check(), Verdict::Rejected(_)),
+                matches!(
+                    checker::Checker::new(&proof).check(),
+                    checker::Verdict::Rejected(_)
+                ),
                 "expected rejection for malformed proof:\n{proof}"
             );
         }
@@ -500,7 +506,10 @@ D2 G 1 OBJ { rnd 1 1 1/2 } -1
 
         for proof in malformed {
             assert!(
-                matches!(Checker::new(&proof).check(), Verdict::Rejected(_)),
+                matches!(
+                    checker::Checker::new(&proof).check(),
+                    checker::Verdict::Rejected(_)
+                ),
                 "expected rejection for malformed proof:\n{proof}"
             );
         }
@@ -540,7 +549,10 @@ D2 G 1 OBJ { rnd 1 1 1/2 } -1
 
         for proof in bad_proofs {
             assert!(
-                matches!(Checker::new(&proof).check(), Verdict::Rejected(_)),
+                matches!(
+                    checker::Checker::new(&proof).check(),
+                    checker::Verdict::Rejected(_)
+                ),
                 "expected rejection for:\n{proof}"
             );
         }
@@ -550,6 +562,9 @@ D2 G 1 OBJ { rnd 1 1 1/2 } -1
         let huge_proof = format!(
             "VER 1.0\nVAR 1 x\nINT 0\nOBJ min 0\nCON 2 0\nC0 G 1 1 0 1\nC1 L 0 1 0 1\nRTP infeas\nSOL 0\nDER 1\nd0 G {big}/3 0 {{ lin 2 0 {big}/3 1 -{big}/3 }} -1"
         );
-        assert_eq!(Checker::new(&huge_proof).check(), Verdict::Accepted);
+        assert_eq!(
+            checker::Checker::new(&huge_proof).check(),
+            checker::Verdict::Accepted
+        );
     }
 }

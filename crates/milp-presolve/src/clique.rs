@@ -38,18 +38,8 @@ mod tests;
 mod tighten;
 
 pub(super) use coeff::{drop_redundant_row_side, verify_row_coeff_tighten_with_cliques};
-use cover::{CoverSearch, FamilyTag};
 pub(crate) use cover_index::CoverIndex;
-use cover_index::{binary_lit_to_trail, push_unique_implication};
-use extract::{
-    LinearImplicationCtx, ScalarBoundEdgeSpec, extract_linear_cliques,
-    populate_two_var_linear_implications, record_scalar_bound_implications,
-};
-use extract_cards::{extract_cardinality_cliques, find_subsuming_clique};
-use fix::{literal_node_id, negated_literal};
 pub(crate) use scc::harvest_implication_scc;
-use scc::{ImplicationGraph, harvest_tarjan_equivalences};
-use tighten::{tighten_with_cliques, tighten_with_gub_links};
 
 /// Candidate binary clique extracted before subsumption and table insertion.
 struct RawClique {
@@ -58,7 +48,7 @@ struct RawClique {
     orig_id: Option<problem::constraint::Id>,
     linear_row_idx: Option<usize>,
     pure_at_most_one: bool,
-    family: Option<FamilyTag>,
+    family: Option<cover::FamilyTag>,
 }
 
 /// Extracted root structural tables plus binary equivalence collapse result.
@@ -100,8 +90,8 @@ fn extract_dedup_cliques(
     let mut cover = CoverIndex::default();
     let root_val = kernel::structure::global_validity();
 
-    extract_linear_cliques(ws, &mut raw_cliques, &mut cover, cancel, clock);
-    extract_cardinality_cliques(ws, &mut raw_cliques, cancel, clock);
+    extract::extract_linear_cliques(ws, &mut raw_cliques, &mut cover, cancel, clock);
+    extract_cards::extract_cardinality_cliques(ws, &mut raw_cliques, cancel, clock);
 
     // Subsumption filter: keep maximal packing/partitioning cliques deterministically,
     // breaking same-length ties in favor of `ExactlyOne` over `AtMostOne`.
@@ -131,9 +121,13 @@ fn extract_dedup_cliques(
         if cand.members.len() < 2 {
             continue;
         }
-        if let Some(subsuming_len) =
-            find_subsuming_clique(&cand.members, &kept_cliques, &lit_to_kept, cancel, clock)
-        {
+        if let Some(subsuming_len) = extract_cards::find_subsuming_clique(
+            &cand.members,
+            &kept_cliques,
+            &lit_to_kept,
+            cancel,
+            clock,
+        ) {
             if can_retire_rows
                 && cand.pure_at_most_one
                 && let Some(r_idx) = cand.linear_row_idx
@@ -159,7 +153,7 @@ fn extract_dedup_cliques(
         cover.register(clique_idx, &cand.members, cand.family);
         for &m in &cand.members {
             lit_to_kept
-                .entry(literal_node_id(m))
+                .entry(fix::literal_node_id(m))
                 .or_default()
                 .push(kept_cliques.len());
         }
@@ -251,26 +245,26 @@ pub(super) fn run(
                 continue;
             };
             clock.record(clock::CounterFamily::Detection, 1);
-            let trig_a = literal_node_id(lit_a);
-            let trig_b = literal_node_id(lit_b);
+            let trig_a = fix::literal_node_id(lit_a);
+            let trig_b = fix::literal_node_id(lit_b);
             adj.push((trig_a, trig_b ^ 1));
             adj.push((trig_b, trig_a ^ 1));
-            push_unique_implication(
+            cover_index::push_unique_implication(
                 &mut implications,
                 &mut seen_imps,
                 kernel::structure::ImplicationEdge {
-                    trigger: binary_lit_to_trail(lit_a),
-                    implied: binary_lit_to_trail(negated_literal(lit_b)),
+                    trigger: cover_index::binary_lit_to_trail(lit_a),
+                    implied: cover_index::binary_lit_to_trail(fix::negated_literal(lit_b)),
                     support: *orig_id,
                     validity: root_val,
                 },
             );
-            push_unique_implication(
+            cover_index::push_unique_implication(
                 &mut implications,
                 &mut seen_imps,
                 kernel::structure::ImplicationEdge {
-                    trigger: binary_lit_to_trail(lit_b),
-                    implied: binary_lit_to_trail(negated_literal(lit_a)),
+                    trigger: cover_index::binary_lit_to_trail(lit_b),
+                    implied: cover_index::binary_lit_to_trail(fix::negated_literal(lit_a)),
                     support: *orig_id,
                     validity: root_val,
                 },
@@ -278,22 +272,22 @@ pub(super) fn run(
             if matches!(sense, kernel::structure::CliqueSense::ExactlyOne) {
                 adj.push((trig_a ^ 1, trig_b));
                 adj.push((trig_b ^ 1, trig_a));
-                push_unique_implication(
+                cover_index::push_unique_implication(
                     &mut implications,
                     &mut seen_imps,
                     kernel::structure::ImplicationEdge {
-                        trigger: binary_lit_to_trail(negated_literal(lit_a)),
-                        implied: binary_lit_to_trail(lit_b),
+                        trigger: cover_index::binary_lit_to_trail(fix::negated_literal(lit_a)),
+                        implied: cover_index::binary_lit_to_trail(lit_b),
                         support: *orig_id,
                         validity: root_val,
                     },
                 );
-                push_unique_implication(
+                cover_index::push_unique_implication(
                     &mut implications,
                     &mut seen_imps,
                     kernel::structure::ImplicationEdge {
-                        trigger: binary_lit_to_trail(negated_literal(lit_b)),
-                        implied: binary_lit_to_trail(lit_a),
+                        trigger: cover_index::binary_lit_to_trail(fix::negated_literal(lit_b)),
+                        implied: cover_index::binary_lit_to_trail(lit_a),
                         support: *orig_id,
                         validity: root_val,
                     },
@@ -327,7 +321,7 @@ pub(super) fn run(
             let Ok(i_u32) = u32::try_from(i) else {
                 break;
             };
-            let node_i = literal_node_id(lit_i);
+            let node_i = fix::literal_node_id(lit_i);
             let neg_i = node_i ^ 1;
             let p_i = p_base.saturating_add(i_u32);
             let s_i = s_base.saturating_add(i_u32);
@@ -347,13 +341,13 @@ pub(super) fn run(
     }
 
     // 2-variable linear binary-binary and VUB/VLB implications for probing & Tarjan SCC.
-    let mut imp_ctx = LinearImplicationCtx {
+    let mut imp_ctx = extract::LinearImplicationCtx {
         adj: &mut adj,
         implications: &mut implications,
         seen_imps: &mut seen_imps,
         root_val,
     };
-    populate_two_var_linear_implications(ws, &mut imp_ctx, cancel, clock);
+    extract::populate_two_var_linear_implications(ws, &mut imp_ctx, cancel, clock);
 
     // Native binary indicator unit implications: `(lit == active) => x_j bound/value`.
     for ind in &ws.form.indicators {
@@ -387,7 +381,7 @@ pub(super) fn run(
                         let dst = target.saturating_mul(2) | 1;
                         adj.push((trig, dst));
                         adj.push((dst ^ 1, trig ^ 1));
-                        push_unique_implication(
+                        cover_index::push_unique_implication(
                             &mut implications,
                             &mut seen_imps,
                             kernel::structure::ImplicationEdge {
@@ -404,7 +398,7 @@ pub(super) fn run(
                         let dst = target.saturating_mul(2);
                         adj.push((trig, dst));
                         adj.push((dst ^ 1, trig ^ 1));
-                        push_unique_implication(
+                        cover_index::push_unique_implication(
                             &mut implications,
                             &mut seen_imps,
                             kernel::structure::ImplicationEdge {
@@ -420,11 +414,11 @@ pub(super) fn run(
                     }
                 }
             } else {
-                record_scalar_bound_implications(
+                extract::record_scalar_bound_implications(
                     ws,
                     &mut implications,
                     &mut seen_imps,
-                    ScalarBoundEdgeSpec {
+                    extract::ScalarBoundEdgeSpec {
                         trigger: trig_lit,
                         var: target,
                         a_var: a,
@@ -437,20 +431,27 @@ pub(super) fn run(
         }
     }
 
-    let graph = ImplicationGraph::from_edges(adj);
+    let graph = scc::ImplicationGraph::from_edges(adj);
 
     // Run Tarjan SCC over `0..lit_count`: check `comp[x] == comp[!x]` (contradiction) and
     // contract equivalent literals `(target = source)` / `(target = 1 - source)` without losing
     // partial work discovered prior to any budget expiration!
     let tarjan_modified =
-        harvest_tarjan_equivalences(ws, lit_count, &graph, acceptance, cancel, clock)?;
+        scc::harvest_tarjan_equivalences(ws, lit_count, &graph, acceptance, cancel, clock)?;
     let mut modified = subsumption_modified | tarjan_modified;
 
     // Also run clique-partitioned activity check on linear rows for extra bound tightening!
     // If Tarjan modified columns/rows, defer clique coefficient tightening until the next
     // extraction so emitted `CoefficientTightened` records match replay-time cliques.
     if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
-        modified |= tighten_with_cliques(ws, &cliques, acceptance, tarjan_modified, cancel, clock)?;
+        modified |= tighten::tighten_with_cliques(
+            ws,
+            &cliques,
+            acceptance,
+            tarjan_modified,
+            cancel,
+            clock,
+        )?;
     }
 
     Ok(CliqueAnalysis {
@@ -484,7 +485,7 @@ pub(super) fn link_gubs(
     );
     if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
         analysis.modified |=
-            tighten_with_gub_links(ws, &analysis.cliques, &analysis.gubs, cancel, clock)?;
+            tighten::tighten_with_gub_links(ws, &analysis.cliques, &analysis.gubs, cancel, clock)?;
     }
     Ok(())
 }
@@ -556,7 +557,7 @@ fn extract_gub_links(
             continue;
         }
 
-        let search = CoverSearch {
+        let search = cover::CoverSearch {
             row_id,
             cliques,
             index,

@@ -3,9 +3,7 @@
 
 //! Integration tests verifying VIPR certification of cutting-plane derivations.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-use num_traits::Zero;
+use num_traits::Zero as _;
 use proptest::prelude::*;
 
 use milp_cert::{self as cert, basis as cert_basis, dag, leaf as cert_leaf};
@@ -24,10 +22,8 @@ use milp_format::vipr as format_vipr;
 use milp_model::kernel::{cut, cut_proof, model as kernel_model, structure};
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
-use milp_testkit::SplitMix64;
-use milp_testkit::diverse::{DiverseArchetype, build_diverse_spec};
-use milp_testkit::oracle::SmallMilp;
-use milp_testkit::proptest_config;
+use milp_testkit::diverse;
+use milp_testkit::oracle;
 #[cfg(feature = "vipr")]
 #[test]
 fn vipr_tree_fixed_binary_and_weighted_packings_pass_checker() {
@@ -1260,11 +1256,11 @@ fn vipr_conservation_chain_cuts_pass_checker_across_k_ladder() {
     }
 }
 
-fn eval_terms_bigint(terms: &[(usize, i64)], point: &[i128]) -> BigInt {
-    let mut sum = BigInt::zero();
+fn eval_terms_bigint(terms: &[(usize, i64)], point: &[i128]) -> num_bigint::BigInt {
+    let mut sum = num_bigint::BigInt::zero();
     for &(col, coeff) in terms {
         let val = point.get(col).copied().unwrap_or(0);
-        sum += BigInt::from(coeff) * BigInt::from(val);
+        sum += num_bigint::BigInt::from(coeff) * num_bigint::BigInt::from(val);
     }
     sum
 }
@@ -1290,7 +1286,7 @@ fn verify_cut_exact_and_vipr_checker(
         .iter()
         .map(|&(c, a)| (c.slot(), a))
         .collect();
-    let cut_upper_big = BigInt::from(cut_obj.upper());
+    let cut_upper_big = num_bigint::BigInt::from(cut_obj.upper());
     for w in witnesses {
         let lhs = eval_terms_bigint(&cut_terms_idx, w);
         assert!(
@@ -1372,8 +1368,14 @@ fn verify_cut_exact_and_vipr_checker(
         .expect("neg_row lower axiom")
         .0;
     let mut combine = vec![
-        (cut_step, BigRational::from_integer(BigInt::from(-1))),
-        (neg_step, BigRational::from_integer(BigInt::from(1))),
+        (
+            cut_step,
+            num_rational::BigRational::from_integer(num_bigint::BigInt::from(-1)),
+        ),
+        (
+            neg_step,
+            num_rational::BigRational::from_integer(num_bigint::BigInt::from(1)),
+        ),
     ];
     if let Some(zs) = z_row_slot {
         let z_step = proof_dag
@@ -1381,7 +1383,10 @@ fn verify_cut_exact_and_vipr_checker(
             .pick_row_axiom_for_side(zs, domain::Side::Lower)
             .expect("z_row lower axiom")
             .0;
-        combine.push((z_step, BigRational::from_integer(BigInt::from(1))));
+        combine.push((
+            z_step,
+            num_rational::BigRational::from_integer(num_bigint::BigInt::from(1)),
+        ));
     }
     let absurd = cert_basis::ProofSink::push_linear(
         &mut proof_dag,
@@ -1407,11 +1412,17 @@ fn verify_cut_exact_and_vipr_checker(
     );
 }
 
-fn arb_diverse_model()
--> impl Strategy<Value = (DiverseArchetype, SmallMilp, Vec<Vec<i128>>, Vec<f64>)> {
-    (0_usize..DiverseArchetype::ALL.len(), any::<u64>()).prop_map(|(kind, seed)| {
-        let archetype = DiverseArchetype::from_index(kind);
-        let (spec, witnesses, fallback_pt) = build_diverse_spec(archetype, seed);
+fn arb_diverse_model() -> impl Strategy<
+    Value = (
+        diverse::DiverseArchetype,
+        oracle::SmallMilp,
+        Vec<Vec<i128>>,
+        Vec<f64>,
+    ),
+> {
+    (0_usize..diverse::DiverseArchetype::ALL.len(), any::<u64>()).prop_map(|(kind, seed)| {
+        let archetype = diverse::DiverseArchetype::from_index(kind);
+        let (spec, witnesses, fallback_pt) = diverse::build_diverse_spec(archetype, seed);
         (archetype, spec, witnesses, fallback_pt)
     })
 }
@@ -1441,9 +1452,9 @@ fn all_nine_families_emit_vipr_checked_cuts_on_diverse_suite() {
     let lp_pol = policy::LpBridgePolicy::default();
     let rho_choices = [0.5_f64, -0.5, 0.25, 0.75, 1.0 / 3.0];
 
-    for archetype in DiverseArchetype::ALL {
+    for archetype in diverse::DiverseArchetype::ALL {
         for seed in 0_u64..SEEDS_PER_ARCHETYPE {
-            let (spec, witnesses, fallback_pt) = build_diverse_spec(archetype, seed);
+            let (spec, witnesses, fallback_pt) = diverse::build_diverse_spec(archetype, seed);
             let prob = spec.to_problem().expect("problem");
             let km = kernel_model::Model::from_problem(&prob).expect("kernel model");
             let mut clk =
@@ -1508,7 +1519,7 @@ fn all_nine_families_emit_vipr_checked_cuts_on_diverse_suite() {
                 if pt_tag == "frac"
                     && let Some(&r0) = linear_ids.first()
                 {
-                    let mut rng = SplitMix64::new(seed);
+                    let mut rng = milp_testkit::SplitMix64::new(seed);
                     let basic_col =
                         column::Id::new(rng.range_usize(0, prob.columns().len() - 1) as u32);
                     let col_statuses: Vec<Option<basis::BasisStatus>> = (0..prob.columns().len())
@@ -1579,7 +1590,7 @@ fn all_nine_families_emit_vipr_checked_cuts_on_diverse_suite() {
 }
 
 proptest! {
-    #![proptest_config(proptest_config(32))]
+    #![proptest_config(milp_testkit::proptest_config(32))]
 
     #[test]
     fn all_nine_families_vipr_derive_cut_and_checker_property(
@@ -1667,7 +1678,7 @@ proptest! {
             if pt_tag == "frac"
                 && let Some(&r0) = linear_ids.first()
             {
-                let mut rng = SplitMix64::new(seed);
+                let mut rng = milp_testkit::SplitMix64::new(seed);
                 let basic_col =
                     column::Id::new(rng.range_usize(0, prob.columns().len() - 1) as u32);
                 let col_statuses: Vec<Option<basis::BasisStatus>> = (0..prob.columns().len())

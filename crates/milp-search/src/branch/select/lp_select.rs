@@ -9,40 +9,27 @@ use milp_core::problem::column;
 use milp_exact::number;
 use milp_model::kernel::pseudocost as kpc;
 
-use super::budget::{
-    SbBudgetContext, adaptive_probe_policy, cached_arm_is_productive,
-    compute_sb_budget_with_context,
-};
-use super::probe_eval::{
-    CandidateSelectionEnv, EvaluatedProbe, ProbeEvalContext, UnprobedScoreEnv,
-    apply_arm_dominance_and_lift, build_branch_step, collect_eligible_candidates,
-    compute_top_unreliable_frac_ppm, evaluate_probe_arms, regime_adjusted_scoring,
-};
-use super::scoring::{
-    score_unprobed_conditioned, select_near_best_candidate, select_near_best_from_ranked,
-};
-use super::{
-    CandidateReliability, IncumbentPresence, LpSelectContext, LpSelectOutcome, LpSelectRuntime,
-    RankedCandidate, ReliabilitySelector, SB_HARD_WORK_MULT,
-};
+use super::budget;
+use super::probe_eval;
+use super::scoring;
 use crate::branch::{self, probe, pseudocost, strong_cache, trail};
 
-impl ReliabilitySelector {
+impl super::ReliabilitySelector {
     pub(crate) fn select_with_lp_with_learning(
         &mut self,
         input: branch::BranchInput<'_>,
-        lp_ctx: LpSelectContext,
-        rt: &mut LpSelectRuntime<'_>,
+        lp_ctx: super::LpSelectContext,
+        rt: &mut super::LpSelectRuntime<'_>,
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
-    ) -> Result<LpSelectOutcome, branch::BranchError> {
+    ) -> Result<super::LpSelectOutcome, branch::BranchError> {
         let lp = &mut *rt.lp;
         let trail = &mut *rt.trail;
         if input.candidates.is_empty() {
             return Err(branch::BranchError::EmptyCandidateSet);
         }
 
-        let eligible = collect_eligible_candidates(&input);
+        let eligible = probe_eval::collect_eligible_candidates(&input);
         let in_cooldown = self.table.in_cooldown();
         if in_cooldown {
             self.table.step_node();
@@ -55,33 +42,34 @@ impl ReliabilitySelector {
         );
         let inc_presence =
             if lp_ctx.cutoff.is_some() || self.search_regime.incumbent_state().is_present() {
-                IncumbentPresence::Present
+                super::IncumbentPresence::Present
             } else {
                 lp_ctx.incumbent_presence()
             };
-        let eff_scoring = regime_adjusted_scoring(&input.policy.scoring, &self.search_regime);
+        let eff_scoring =
+            probe_eval::regime_adjusted_scoring(&input.policy.scoring, &self.search_regime);
         let primal_urgency = self.search_regime.steering().primal_urgency;
         let pseudo_cap = self.pseudo_cutoff_cap(lp_ctx.parent_obj, lp_ctx.cutoff);
 
         let global_priors = pseudocost::resolved_global_priors(&self.table, Some(&self.steering));
-        let mut ranked_all: Vec<RankedCandidate<'_>> = eligible
+        let mut ranked_all: Vec<super::RankedCandidate<'_>> = eligible
             .iter()
             .copied()
             .map(|c| {
                 let entry = self.table.entry(c.col);
                 let st_col = self.steering.column(c.col);
                 let reliability = match entry {
-                    Some(e) if e.is_reliable(min_obs) => CandidateReliability::Reliable,
+                    Some(e) if e.is_reliable(min_obs) => super::CandidateReliability::Reliable,
                     Some(e) if e.down_obs > 0 && e.up_obs > 0 => {
-                        CandidateReliability::PartiallyObserved
+                        super::CandidateReliability::PartiallyObserved
                     }
-                    _ => CandidateReliability::Uninitialized,
+                    _ => super::CandidateReliability::Uninitialized,
                 };
-                let (s, origin) = score_unprobed_conditioned(
+                let (s, origin) = scoring::score_unprobed_conditioned(
                     c,
                     entry,
                     st_col,
-                    UnprobedScoreEnv {
+                    probe_eval::UnprobedScoreEnv {
                         global_priors,
                         steering: &self.steering,
                         scoring: &eff_scoring,
@@ -90,7 +78,7 @@ impl ReliabilitySelector {
                         pseudo_cap,
                     },
                 );
-                RankedCandidate {
+                super::RankedCandidate {
                     cand: c,
                     score: s,
                     origin,
@@ -108,7 +96,7 @@ impl ReliabilitySelector {
             .saturating_mul(2)
             .clamp(1, ranked_all.len().max(1));
         let top_unreliable_frac_ppm =
-            compute_top_unreliable_frac_ppm(&ranked_all, lookahead_window);
+            probe_eval::compute_top_unreliable_frac_ppm(&ranked_all, lookahead_window);
         let ranked_unreliable: Vec<&branch::BranchCandidate> = ranked_all
             .iter()
             .filter(|r| r.reliability.is_unreliable())
@@ -141,9 +129,9 @@ impl ReliabilitySelector {
                     .count()
             }
         };
-        let budget = compute_sb_budget_with_context(
+        let budget = budget::compute_sb_budget_with_context(
             &input,
-            SbBudgetContext {
+            budget::SbBudgetContext {
                 resolve_pass: lp_ctx.resolve_pass,
                 was_in_cooldown: suppress_sb_for_cooldown,
                 total_eligible: eligible.len(),
@@ -170,7 +158,7 @@ impl ReliabilitySelector {
         );
 
         let mut extra_fixings: Vec<branch::DomainBoundChange> = Vec::new();
-        let mut probed_scores: Vec<EvaluatedProbe> = Vec::new();
+        let mut probed_scores: Vec<probe_eval::EvaluatedProbe> = Vec::new();
         let mut live_sb_improved = false;
         let mut fails = 0_usize;
         let mut probes_done = 0_usize;
@@ -178,10 +166,10 @@ impl ReliabilitySelector {
 
         let mut active_hold = lp_ctx.lp_hold;
         let effective_probe_policy =
-            adaptive_probe_policy(input.policy.probe, input.depth, self.zero_gain_streak);
+            budget::adaptive_probe_policy(input.policy.probe, input.depth, self.zero_gain_streak);
 
         if budget.allow_sb {
-            let hard_cap = budget.work_cap.saturating_mul(SB_HARD_WORK_MULT);
+            let hard_cap = budget.work_cap.saturating_mul(super::SB_HARD_WORK_MULT);
             let mut sb_frame = clock.push_frame_sub_ticks(hard_cap);
             for cand in ranked_unreliable {
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -207,7 +195,7 @@ impl ReliabilitySelector {
                 let (floor_val, ceil_val) =
                     kpc::split_bounds_around_lp(cand.lp_value, cur_b.lower(), cur_b.upper());
                 sb_frame.clock_mut().record(clock::CounterFamily::Scan, 1);
-                let eval_ctx = ProbeEvalContext {
+                let eval_ctx = probe_eval::ProbeEvalContext {
                     parent_obj: lp_ctx.parent_obj,
                     pseudo_cap,
                     inc_presence,
@@ -225,7 +213,7 @@ impl ReliabilitySelector {
                             lp_stamp,
                         )) {
                     (
-                        evaluate_probe_arms(
+                        probe_eval::evaluate_probe_arms(
                             cand,
                             (hit.floor_val, hit.ceil_val),
                             (&hit.down, &hit.up),
@@ -270,7 +258,7 @@ impl ReliabilitySelector {
                     let down = strong_cache::CachedArmOutcome::from_probe_arm(&probe_out.down);
                     let up = strong_cache::CachedArmOutcome::from_probe_arm(&probe_out.up);
                     (
-                        evaluate_probe_arms(
+                        probe_eval::evaluate_probe_arms(
                             cand,
                             (probe_out.floor_val, probe_out.ceil_val),
                             (&down, &up),
@@ -282,7 +270,7 @@ impl ReliabilitySelector {
                     )
                 };
 
-                apply_arm_dominance_and_lift(
+                probe_eval::apply_arm_dominance_and_lift(
                     &mut evaluated,
                     &lp_ctx,
                     rt.dominance,
@@ -307,7 +295,7 @@ impl ReliabilitySelector {
                     };
                     self.record_sb_closure(cand.col, input.policy.sb_backoff);
                     self.probe_cache.evict_node(node_key);
-                    return Ok(LpSelectOutcome::PruneNode { reason });
+                    return Ok(super::LpSelectOutcome::PruneNode { reason });
                 }
 
                 if let Some(dom) = rt.dominance
@@ -319,7 +307,7 @@ impl ReliabilitySelector {
                 {
                     self.record_sb_closure(cand.col, input.policy.sb_backoff);
                     self.probe_cache.evict_node(node_key);
-                    return Ok(LpSelectOutcome::PruneNode {
+                    return Ok(super::LpSelectOutcome::PruneNode {
                         reason: branch::PruneReason::ObjectiveCutoff,
                     });
                 }
@@ -355,7 +343,7 @@ impl ReliabilitySelector {
                             .sb_rounds
                             .push(branch::SbRoundOutcome::ImprovedBoundOrCutoff);
                         self.probe_cache.evict_node(node_key);
-                        return Ok(LpSelectOutcome::PruneNode {
+                        return Ok(super::LpSelectOutcome::PruneNode {
                             reason: branch::PruneReason::Infeasible,
                         });
                     }
@@ -375,8 +363,8 @@ impl ReliabilitySelector {
                 }
 
                 if !from_cache
-                    && (cached_arm_is_productive(&evaluated.down, lp_ctx.parent_obj)
-                        || cached_arm_is_productive(&evaluated.up, lp_ctx.parent_obj))
+                    && (budget::cached_arm_is_productive(&evaluated.down, lp_ctx.parent_obj)
+                        || budget::cached_arm_is_productive(&evaluated.up, lp_ctx.parent_obj))
                 {
                     live_sb_improved = true;
                 }
@@ -430,7 +418,7 @@ impl ReliabilitySelector {
         }
 
         if !extra_fixings.is_empty() {
-            return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));
+            return Ok(super::LpSelectOutcome::TightenedResolve(extra_fixings));
         }
 
         if lp_ctx.lp_hold.is_none()
@@ -451,7 +439,7 @@ impl ReliabilitySelector {
             u64::try_from(eligible.len()).unwrap_or(u64::MAX),
         );
 
-        let sel_env = CandidateSelectionEnv {
+        let sel_env = probe_eval::CandidateSelectionEnv {
             table: &self.table,
             steering: &self.steering,
             scoring: &eff_scoring,
@@ -461,17 +449,17 @@ impl ReliabilitySelector {
             lock_table,
         };
         let winner = if probes_done == 0 {
-            select_near_best_from_ranked(&ranked_all, &probed_scores, trail, sel_env)
+            scoring::select_near_best_from_ranked(&ranked_all, &probed_scores, trail, sel_env)
         } else {
             let open_eligible: Vec<&branch::BranchCandidate> = eligible
                 .iter()
                 .copied()
                 .filter(|c| trail.bounds(c.col).is_some_and(|b| !b.is_fixed()))
                 .collect();
-            select_near_best_candidate(&open_eligible, &probed_scores, sel_env)
+            scoring::select_near_best_candidate(&open_eligible, &probed_scores, sel_env)
         };
         let Some(winner) = winner else {
-            return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));
+            return Ok(super::LpSelectOutcome::TightenedResolve(extra_fixings));
         };
         let score_ppm = pseudocost::float_to_clamped_ppm(winner.raw_score);
 
@@ -512,7 +500,7 @@ impl ReliabilitySelector {
         );
 
         self.probe_cache.evict_node(node_key);
-        let step = build_branch_step(
+        let step = probe_eval::build_branch_step(
             winner.cand,
             score_ppm,
             winner.origin,
@@ -521,6 +509,6 @@ impl ReliabilitySelector {
             extra_fixings,
         );
 
-        Ok(LpSelectOutcome::Branch(Box::new(step)))
+        Ok(super::LpSelectOutcome::Branch(Box::new(step)))
     }
 }

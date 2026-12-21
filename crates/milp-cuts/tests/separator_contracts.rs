@@ -8,22 +8,18 @@ use milp_core::problem::{column, constraint, objective};
 use milp_core::{clock, problem};
 use milp_cuts::control::{self as scheduler, round};
 use milp_cuts::env as separate;
-use milp_cuts::separator::{self, CandidateSink, CutPassBudget, CutSink, SeparatorView};
+use milp_cuts::exact;
+use milp_cuts::pool;
+use milp_cuts::separator;
+use milp_cuts::separator::CutSink as _;
+use milp_cuts::settings;
 use milp_cuts::test_support;
-use milp_cuts::{TableauRowOrigin, TableauVar, exact, pool, settings};
-use milp_model::ablation::{AblationOverrides, ComponentId, CutFamily};
+use milp_model::ablation;
 use milp_model::kernel::{cut, cut_proof as cp, model, structure};
 use milp_model::lp_bridge::basis;
 use milp_model::policy;
-use milp_testkit::SplitMix64;
-use milp_testkit::diverse::{
-    DiverseArchetype, build_diverse_spec, check_mixed_witness_feasible, collect_witnesses,
-};
-use milp_testkit::oracle::{
-    CardinalitySpec, ColumnSpec, HoldSpec, IndicatorSpec, ObjectiveSpec, RowSpec, SmallMilp,
-    eval_terms_i128,
-};
-use milp_testkit::proptest_config;
+use milp_testkit::diverse;
+use milp_testkit::oracle;
 
 fn verify_cut_metadata_and_witnesses(
     candidate: &cut::Cut,
@@ -108,7 +104,7 @@ fn prepare_context(
     (st, col_sides, row_sides, bases)
 }
 
-fn fractional_point_for(cols: &[ColumnSpec], seed: u64) -> Vec<f64> {
+fn fractional_point_for(cols: &[oracle::ColumnSpec], seed: u64) -> Vec<f64> {
     cols.iter()
         .enumerate()
         .map(|(idx, col)| {
@@ -132,24 +128,24 @@ fn build_mixed_spec(
     rhs_slack: i64,
     include_indicator: bool,
     include_card: bool,
-) -> (SmallMilp, Vec<Vec<i128>>) {
+) -> (oracle::SmallMilp, Vec<Vec<i128>>) {
     let mut columns = Vec::new();
     for _ in 0..n_bin {
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: 0,
             upper: 1,
             kind: column::Integrality::Integer,
         });
     }
     for _ in 0..n_int {
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: 0,
             upper: 2,
             kind: column::Integrality::Integer,
         });
     }
     if has_cont {
-        columns.push(ColumnSpec {
+        columns.push(oracle::ColumnSpec {
             lower: 0,
             upper: 4,
             kind: column::Integrality::Continuous,
@@ -175,8 +171,8 @@ fn build_mixed_spec(
     let row0_terms: Vec<(usize, i64)> = (0..total)
         .map(|i| (i, coeffs.get(i).copied().unwrap_or(2)))
         .collect();
-    let anchor_act0 = eval_terms_i128(&row0_terms, &anchor);
-    rows.push(RowSpec {
+    let anchor_act0 = oracle::eval_terms_i128(&row0_terms, &anchor);
+    rows.push(oracle::RowSpec {
         terms: row0_terms,
         range: domain::Range::AtMost(i64::try_from(anchor_act0).unwrap_or(0) + rhs_slack.max(0)),
     });
@@ -188,8 +184,8 @@ fn build_mixed_spec(
                 (i, c)
             })
             .collect();
-        let anchor_act1 = eval_terms_i128(&row1_terms, &anchor);
-        rows.push(RowSpec {
+        let anchor_act1 = oracle::eval_terms_i128(&row1_terms, &anchor);
+        rows.push(oracle::RowSpec {
             terms: row1_terms,
             range: domain::Range::AtLeast((i64::try_from(anchor_act1).unwrap_or(0) - 1).max(0)),
         });
@@ -199,7 +195,7 @@ fn build_mixed_spec(
         && n_bin >= 1
     {
         // VUB linking continuous variable to binary variable 0: x_cont <= 4 * b0 + 1.
-        rows.push(RowSpec {
+        rows.push(oracle::RowSpec {
             terms: vec![(ci, 1), (0, -4)],
             range: domain::Range::AtMost(1),
         });
@@ -207,7 +203,7 @@ fn build_mixed_spec(
 
     let mut indicators = Vec::new();
     if include_indicator && n_bin >= 2 {
-        indicators.push(IndicatorSpec {
+        indicators.push(oracle::IndicatorSpec {
             literal: 0,
             active_on: constraint::ActiveOn::One,
             mode: constraint::IndicatorMode::If,
@@ -223,7 +219,7 @@ fn build_mixed_spec(
             .iter()
             .filter(|&&i| anchor.get(i).copied().unwrap_or(0) != 0)
             .count() as u32;
-        cardinalities.push(CardinalitySpec {
+        cardinalities.push(oracle::CardinalitySpec {
             vars,
             sense: constraint::CardinalitySense::AtMost,
             rhs: active.saturating_add(1).min(n_bin as u32),
@@ -231,31 +227,31 @@ fn build_mixed_spec(
     }
 
     let obj_terms: Vec<(usize, i64)> = (0..total).map(|i| (i, 1)).collect();
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_mixed".to_owned(),
         columns,
         rows,
         indicators,
         cardinalities,
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: objective::Sense::Minimize,
             terms: obj_terms,
             offset: 0,
-            hold: HoldSpec::Exact,
+            hold: oracle::HoldSpec::Exact,
         }],
         ties: Vec::new(),
     };
 
     assert!(
-        check_mixed_witness_feasible(&spec, &anchor),
+        diverse::check_mixed_witness_feasible(&spec, &anchor),
         "anchor witness must satisfy generated spec"
     );
 
-    let witnesses = collect_witnesses(&spec, &anchor);
+    let witnesses = diverse::collect_witnesses(&spec, &anchor);
     (spec, witnesses)
 }
 
-fn arb_small_mixed_model() -> impl Strategy<Value = (SmallMilp, Vec<Vec<i128>>, u64)> {
+fn arb_small_mixed_model() -> impl Strategy<Value = (oracle::SmallMilp, Vec<Vec<i128>>, u64)> {
     (
         2_usize..=4,
         0_usize..=1,
@@ -285,7 +281,7 @@ fn arb_small_mixed_model() -> impl Strategy<Value = (SmallMilp, Vec<Vec<i128>>, 
 #[test]
 fn builtin_separators_table_matches_all_nine_families() {
     let table = separator::builtin_separators();
-    for (idx, family) in CutFamily::ALL.into_iter().enumerate() {
+    for (idx, family) in ablation::CutFamily::ALL.into_iter().enumerate() {
         assert_eq!(family.index(), idx);
         let sep = *table.get(family).expect("family entry present");
         assert_eq!(sep.family(), family);
@@ -297,7 +293,7 @@ fn builtin_separators_table_matches_all_nine_families() {
 }
 
 proptest! {
-    #![proptest_config(proptest_config(24))]
+    #![proptest_config(milp_testkit::proptest_config(24))]
 
     #[test]
     fn all_nine_families_satisfy_soundness_metadata_budget_and_determinism(
@@ -312,7 +308,7 @@ proptest! {
         let sep_table = separator::builtin_separators();
         let work_cap = clock::DetClock::work_units_to_sub_ticks(64_000);
 
-        for family in CutFamily::ALL {
+        for family in ablation::CutFamily::ALL {
             let slot = separator::family_to_slot(family);
             let sep = *sep_table.get(family).expect("separator");
             let env = separate::SeparationEnv::new(
@@ -325,9 +321,9 @@ proptest! {
             // Run 1 with bounded CutPassBudget.
             let mut clk1 =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-            let mut budget1 = CutPassBudget::new(4, 24, work_cap);
-            let mut sink1 = CandidateSink::new(policy::CertifiedMode::Off);
-            let mut view1 = SeparatorView::new(&env, &bases);
+            let mut budget1 = separator::CutPassBudget::new(4, 24, work_cap);
+            let mut sink1 = separator::CandidateSink::new(policy::CertifiedMode::Off);
+            let mut view1 = separator::SeparatorView::new(&env, &bases);
             let out1 = sep
                 .separate(&mut view1, &mut budget1, &mut sink1, &mut clk1)
                 .expect("separate run 1");
@@ -351,9 +347,9 @@ proptest! {
             // Run 2: strict determinism check.
             let mut clk2 =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-            let mut budget2 = CutPassBudget::new(4, 24, work_cap);
-            let mut sink2 = CandidateSink::new(policy::CertifiedMode::Off);
-            let mut view2 = SeparatorView::new(&env, &bases);
+            let mut budget2 = separator::CutPassBudget::new(4, 24, work_cap);
+            let mut sink2 = separator::CandidateSink::new(policy::CertifiedMode::Off);
+            let mut view2 = separator::SeparatorView::new(&env, &bases);
             let out2 = sep
                 .separate(&mut view2, &mut budget2, &mut sink2, &mut clk2)
                 .expect("separate run 2");
@@ -365,18 +361,18 @@ proptest! {
             // Zero-work and zero-cut budgets emit zero cuts.
             let mut clk0 =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-            let mut zero_work = CutPassBudget::new(4, 24, 0);
-            let mut sink0 = CandidateSink::new(policy::CertifiedMode::Off);
-            let mut view0 = SeparatorView::new(&env, &bases);
+            let mut zero_work = separator::CutPassBudget::new(4, 24, 0);
+            let mut sink0 = separator::CandidateSink::new(policy::CertifiedMode::Off);
+            let mut view0 = separator::SeparatorView::new(&env, &bases);
             let out0 = sep
                 .separate(&mut view0, &mut zero_work, &mut sink0, &mut clk0)
                 .expect("separate zero work");
             prop_assert_eq!(out0.emitted_cuts, 0);
             prop_assert_eq!(sink0.accepted_count(), 0);
 
-            let mut zero_cuts = CutPassBudget::new(0, 24, work_cap);
-            let mut sink_zc = CandidateSink::new(policy::CertifiedMode::Off);
-            let mut view_zc = SeparatorView::new(&env, &bases);
+            let mut zero_cuts = separator::CutPassBudget::new(0, 24, work_cap);
+            let mut sink_zc = separator::CandidateSink::new(policy::CertifiedMode::Off);
+            let mut view_zc = separator::SeparatorView::new(&env, &bases);
             let out_zc = sep
                 .separate(&mut view_zc, &mut zero_cuts, &mut sink_zc, &mut clk0)
                 .expect("separate zero cuts");
@@ -399,10 +395,10 @@ proptest! {
             .with_control(separate::PassControl::new(cut_settings, 64_000, None));
             let col_statuses = vec![Some(basis::BasisStatus::Lower); prob.columns().len()];
             let row_statuses = vec![Some(basis::BasisStatus::Basic); linear_ids.len()];
-            let rho = [(TableauRowOrigin::Problem(r0), 0.5_f64)];
+            let rho = [(milp_cuts::TableauRowOrigin::Problem(r0), 0.5_f64)];
             if let Some(gmi_cut) = test_support::separate_explicit_gomory_row(
                 &env,
-                TableauVar::ProblemRow(r0),
+                milp_cuts::TableauVar::ProblemRow(r0),
                 &rho,
                 &col_statuses,
                 &row_statuses,
@@ -420,7 +416,7 @@ proptest! {
     #[test]
     fn cut_round_honors_ablation_overrides_and_witness_soundness(
         (spec, witnesses, seed) in arb_small_mixed_model(),
-        disabled_idx in 0_usize..CutFamily::COUNT,
+        disabled_idx in 0_usize..ablation::CutFamily::COUNT,
     ) {
         let prob = spec.to_problem().expect("problem");
         let (st, col_sides, row_sides, _bases) = prepare_context(&prob);
@@ -428,12 +424,12 @@ proptest! {
         let mut cuts_pol = policy::CutsPolicy::default();
         cuts_pol.family_bits = settings::FamilyMask::ALL.bits();
         let cut_settings = settings::CutSettings::from_policy(cuts_pol);
-        let disabled_family = *CutFamily::ALL.get(disabled_idx).expect("family");
+        let disabled_family = *ablation::CutFamily::ALL.get(disabled_idx).expect("family");
         let disabled_slot = separator::family_to_slot(disabled_family);
 
-        let mut overrides = AblationOverrides::default();
-        overrides.disable(ComponentId::Cut(disabled_family));
-        overrides.set_scale(ComponentId::Cut(CutFamily::Mir), 500);
+        let mut overrides = ablation::AblationOverrides::default();
+        overrides.disable(ablation::ComponentId::Cut(disabled_family));
+        overrides.set_scale(ablation::ComponentId::Cut(ablation::CutFamily::Mir), 500);
 
         let sub_tick_cap = clock::DetClock::work_units_to_sub_ticks(64_000);
         let budget = scheduler::RoundBudget::new(16, 256, sub_tick_cap);
@@ -504,8 +500,8 @@ proptest! {
         }
 
         // Zero effort scale disables the family identically to `disable`.
-        let mut zero_scale = AblationOverrides::default();
-        zero_scale.set_scale(ComponentId::Cut(disabled_family), 0);
+        let mut zero_scale = ablation::AblationOverrides::default();
+        zero_scale.set_scale(ablation::ComponentId::Cut(disabled_family), 0);
         let mut cut_pool = pool::CutPool::with_capacity(64);
         let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let out_zero = driver.run_with_ablation(
@@ -533,11 +529,17 @@ proptest! {
     }
 }
 
-fn arb_diverse_model()
--> impl Strategy<Value = (DiverseArchetype, SmallMilp, Vec<Vec<i128>>, Vec<f64>)> {
-    (0_usize..DiverseArchetype::ALL.len(), any::<u64>()).prop_map(|(kind, seed)| {
-        let archetype = DiverseArchetype::from_index(kind);
-        let (spec, witnesses, point) = build_diverse_spec(archetype, seed);
+fn arb_diverse_model() -> impl Strategy<
+    Value = (
+        diverse::DiverseArchetype,
+        oracle::SmallMilp,
+        Vec<Vec<i128>>,
+        Vec<f64>,
+    ),
+> {
+    (0_usize..diverse::DiverseArchetype::ALL.len(), any::<u64>()).prop_map(|(kind, seed)| {
+        let archetype = diverse::DiverseArchetype::from_index(kind);
+        let (spec, witnesses, point) = diverse::build_diverse_spec(archetype, seed);
         (archetype, spec, witnesses, point)
     })
 }
@@ -553,13 +555,13 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
     let work_cap = clock::DetClock::work_units_to_sub_ticks(64_000);
     let rho_choices = [0.5_f64, -0.5, 0.25, 0.75, 1.0 / 3.0];
 
-    let mut off_counts = [0_usize; CutFamily::COUNT];
-    let mut vipr_counts = [0_usize; CutFamily::COUNT];
+    let mut off_counts = [0_usize; ablation::CutFamily::COUNT];
+    let mut vipr_counts = [0_usize; ablation::CutFamily::COUNT];
     let mut off_implied_uncertified = 0_usize;
 
-    for archetype in DiverseArchetype::ALL {
+    for archetype in diverse::DiverseArchetype::ALL {
         for seed in 0_u64..SEEDS_PER_ARCHETYPE {
-            let (spec, witnesses, point) = build_diverse_spec(archetype, seed);
+            let (spec, witnesses, point) = diverse::build_diverse_spec(archetype, seed);
             let prob = spec.to_problem().expect("problem");
             let (st, col_sides, row_sides, bases) = prepare_context(&prob);
 
@@ -578,7 +580,7 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
                     _ => unreachable!("unexpected CertifiedMode"),
                 };
 
-                for family in CutFamily::ALL {
+                for family in ablation::CutFamily::ALL {
                     let slot = separator::family_to_slot(family);
                     if slot == cut::SeparatorSlot::Gomory {
                         continue;
@@ -588,9 +590,9 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
                         clock::WorkerId::MAIN,
                         clock::FamilyWeights::default(),
                     );
-                    let mut budget = CutPassBudget::new(8, 64, work_cap);
-                    let mut sink = CandidateSink::new(mode);
-                    let mut view = SeparatorView::new(&env, &bases);
+                    let mut budget = separator::CutPassBudget::new(8, 64, work_cap);
+                    let mut sink = separator::CandidateSink::new(mode);
+                    let mut view = separator::SeparatorView::new(&env, &bases);
                     let out = sep
                         .separate(&mut view, &mut budget, &mut sink, &mut clk)
                         .expect("separate");
@@ -623,7 +625,7 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
                     .filter_map(|(cid, con)| con.as_linear().map(|_| cid))
                     .collect();
                 if let Some(&r0) = linear_ids.first() {
-                    let mut rng = SplitMix64::new(seed);
+                    let mut rng = milp_testkit::SplitMix64::new(seed);
                     let basic_col =
                         column::Id::new(rng.range_usize(0, prob.columns().len() - 1) as u32);
                     let col_statuses: Vec<Option<basis::BasisStatus>> = (0..prob.columns().len())
@@ -654,10 +656,10 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
                         .get(rng.range_usize(0, rho_choices.len() - 1))
                         .copied()
                         .unwrap_or(0.5);
-                    let rho = [(TableauRowOrigin::Problem(r0), rho_w)];
+                    let rho = [(milp_cuts::TableauRowOrigin::Problem(r0), rho_w)];
                     if let Some(gmi_cut) = test_support::separate_explicit_gomory_row(
                         &env,
-                        TableauVar::Column(basic_col),
+                        milp_cuts::TableauVar::Column(basic_col),
                         &rho,
                         &col_statuses,
                         &row_statuses,
@@ -677,7 +679,7 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
                             cut::SeparatorSlot::Gomory,
                             &witnesses,
                         );
-                        if let Some(c) = counts.get_mut(CutFamily::Gomory.index()) {
+                        if let Some(c) = counts.get_mut(ablation::CutFamily::Gomory.index()) {
                             *c = c.saturating_add(1);
                         }
                     }
@@ -686,7 +688,7 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
         }
     }
 
-    for family in CutFamily::ALL {
+    for family in ablation::CutFamily::ALL {
         let off = off_counts.get(family.index()).copied().unwrap_or(0);
         let vipr = vipr_counts.get(family.index()).copied().unwrap_or(0);
         eprintln!("family={family:?} off={off} vipr={vipr}");
@@ -703,7 +705,7 @@ fn all_nine_families_emit_cuts_on_diverse_suite() {
 }
 
 proptest! {
-    #![proptest_config(proptest_config(32))]
+    #![proptest_config(milp_testkit::proptest_config(32))]
 
     #[test]
     fn all_nine_families_vipr_diverse_models_zero_relaxed_and_exact_valid(
@@ -726,7 +728,7 @@ proptest! {
         .with_control(separate::PassControl::new(cut_settings, 64_000, None))
         .with_certified(policy::CertifiedMode::Vipr);
 
-        for family in CutFamily::ALL {
+        for family in ablation::CutFamily::ALL {
             let slot = separator::family_to_slot(family);
             // 1. Direct family separation under CertifiedMode::Vipr: zero Relaxed allowed.
             if slot != cut::SeparatorSlot::Gomory {
@@ -748,9 +750,9 @@ proptest! {
             let sep = *sep_table.get(family).expect("separator");
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-            let mut budget = CutPassBudget::new(8, 64, work_cap);
-            let mut sink = CandidateSink::new(policy::CertifiedMode::Vipr);
-            let mut view = SeparatorView::new(&env, &bases);
+            let mut budget = separator::CutPassBudget::new(8, 64, work_cap);
+            let mut sink = separator::CandidateSink::new(policy::CertifiedMode::Vipr);
+            let mut view = separator::SeparatorView::new(&env, &bases);
             let out = sep
                 .separate(&mut view, &mut budget, &mut sink, &mut clk)
                 .expect("vipr separate");
@@ -774,7 +776,7 @@ proptest! {
             .filter_map(|(cid, con)| con.as_linear().map(|_| cid))
             .collect();
         if let Some(&r0) = linear_ids.first() {
-            let mut rng = SplitMix64::new(seed);
+            let mut rng = milp_testkit::SplitMix64::new(seed);
             let basic_col = column::Id::new(rng.range_usize(0, prob.columns().len() - 1) as u32);
             let col_statuses: Vec<Option<basis::BasisStatus>> = (0..prob.columns().len())
                 .map(|i| {
@@ -805,10 +807,10 @@ proptest! {
                 .get(rng.range_usize(0, rho_choices.len() - 1))
                 .copied()
                 .unwrap_or(0.5);
-            let rho = [(TableauRowOrigin::Problem(r0), rho_w)];
+            let rho = [(milp_cuts::TableauRowOrigin::Problem(r0), rho_w)];
             if let Some(gmi_cut) = test_support::separate_explicit_gomory_row(
                 &env,
-                TableauVar::Column(basic_col),
+                milp_cuts::TableauVar::Column(basic_col),
                 &rho,
                 &col_statuses,
                 &row_statuses,

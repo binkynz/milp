@@ -6,8 +6,6 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 use milp_model::policy;
 
-use super::{FrontierQueue, IncumbentState, StoredNode};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlungePick {
     Plunge,
@@ -21,7 +19,7 @@ pub(super) enum OpenPickReason {
     Backtrack,
 }
 
-impl FrontierQueue {
+impl super::FrontierQueue {
     pub(super) fn first_live_last_child(&self) -> Option<space_node::NodeId> {
         self.plunge
             .last_children
@@ -77,7 +75,7 @@ impl FrontierQueue {
         else {
             return 1.0;
         };
-        if self.selection.incumbent_state == IncumbentState::Absent {
+        if self.selection.incumbent_state == super::IncumbentState::Absent {
             return 1.0;
         }
         let Some(best_lb) = self.effective_best_dual_bound() else {
@@ -158,7 +156,7 @@ impl FrontierQueue {
         base.saturating_mul(mult_pm).div_ceil(1_000).max(1)
     }
 
-    pub(super) fn compute_projection_score(&self, node: &StoredNode) -> f64 {
+    pub(super) fn compute_projection_score(&self, node: &super::StoredNode) -> f64 {
         let Some(lb) = node
             .bound
             .lower
@@ -200,7 +198,11 @@ impl FrontierQueue {
         if score.is_finite() { score } else { lb }
     }
 
-    pub(super) fn live_projection_score(&self, node: &StoredNode, reason: OpenPickReason) -> f64 {
+    pub(super) fn live_projection_score(
+        &self,
+        node: &super::StoredNode,
+        reason: OpenPickReason,
+    ) -> f64 {
         let Some(lb) = node
             .bound
             .lower
@@ -255,7 +257,7 @@ impl FrontierQueue {
         else {
             return true;
         };
-        if self.selection.incumbent_state == IncumbentState::Absent {
+        if self.selection.incumbent_state == super::IncumbentState::Absent {
             return true;
         }
         let span = inc - best_lb;
@@ -281,7 +283,7 @@ impl FrontierQueue {
     }
 
     pub(super) fn best_bound_dip_period(&self) -> u64 {
-        if self.selection.incumbent_state == IncumbentState::Absent {
+        if self.selection.incumbent_state == super::IncumbentState::Absent {
             return 4;
         }
         let gap = self.gap_fraction();
@@ -314,7 +316,7 @@ impl FrontierQueue {
             self.indices.by_projection.first().map(|k| k.id),
             self.indices.by_estimate.first().map(|k| k.id),
         ];
-        let mut best_node: Option<&StoredNode> = None;
+        let mut best_node: Option<&super::StoredNode> = None;
         let mut best_score = f64::INFINITY;
         for cid in candidates.into_iter().flatten() {
             let Some(node) = self.indices.nodes.get(&cid) else {

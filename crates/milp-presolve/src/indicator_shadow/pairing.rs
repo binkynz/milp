@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use milp_core::{clock, domain, problem};
 
 use super::super::{record, working};
-use super::implications::{collect_linear_two_var_implications, collect_singleton_implications};
+use super::implications;
 
 #[derive(Default)]
 struct LiteralBranchBucket {
@@ -78,10 +78,22 @@ pub(crate) fn pair_complementary_branches(
             u64::try_from(one_count.saturating_add(zero_count)).unwrap_or(u64::MAX),
         );
 
-        let mut one_bounds = collect_singleton_implications(ws, &bucket.ones);
-        let mut zero_bounds = collect_singleton_implications(ws, &bucket.zeros);
-        collect_linear_two_var_implications(ws, lit, &bucket.linear_rows, 1, &mut one_bounds);
-        collect_linear_two_var_implications(ws, lit, &bucket.linear_rows, 0, &mut zero_bounds);
+        let mut one_bounds = implications::collect_singleton_implications(ws, &bucket.ones);
+        let mut zero_bounds = implications::collect_singleton_implications(ws, &bucket.zeros);
+        implications::collect_linear_two_var_implications(
+            ws,
+            lit,
+            &bucket.linear_rows,
+            1,
+            &mut one_bounds,
+        );
+        implications::collect_linear_two_var_implications(
+            ws,
+            lit,
+            &bucket.linear_rows,
+            0,
+            &mut zero_bounds,
+        );
 
         let mut fixed_lit: Option<i64> = None;
         for &(lo1, hi1) in one_bounds.values() {

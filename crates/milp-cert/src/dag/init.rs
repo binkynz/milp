@@ -2,19 +2,16 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::One as _;
 
 use milp_core::problem::{self, column, constraint, objective};
 use milp_exact::number;
 use milp_format::vipr as format_vipr;
 
-use super::{ProofDag, StepScope};
 use crate::{self as cert, basis, derive};
 
-impl ProofDag {
-    /// Builds a [`ProofDag`] initialized with all column bounds and linear/cardinality
+impl super::ProofDag {
+    /// Builds a [`super::ProofDag`] initialized with all column bounds and linear/cardinality
     /// constraints of `problem` at `active_level`.
     pub fn from_problem(
         problem: &problem::Problem,
@@ -52,12 +49,12 @@ impl ProofDag {
             if let column::Side::Finite(lo) = col_def.lower() {
                 let line_idx = u64::try_from(constraints.len())
                     .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                let rat = BigRational::from_integer(BigInt::from(lo));
+                let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo));
                 constraints.push(format_vipr::writer::Constraint::new(
                     format!("B{slot}L"),
                     format_vipr::writer::Sense::AtLeast,
                     rat.clone(),
-                    Some(vec![(slot, BigRational::one())]),
+                    Some(vec![(slot, num_rational::BigRational::one())]),
                 ));
                 let step = derive::push_node_raw(
                     &mut nodes,
@@ -65,7 +62,7 @@ impl ProofDag {
                     basis::ProofNodeKind::Axiom {
                         line_index: line_idx,
                     },
-                    StepScope::Global,
+                    super::StepScope::Global,
                 )?;
                 if let Some(dst) = col_lower_axioms.get_mut(slot) {
                     *dst = Some(basis::ActiveBound::new(step, rat));
@@ -74,12 +71,12 @@ impl ProofDag {
             if let column::Side::Finite(hi) = col_def.upper() {
                 let line_idx = u64::try_from(constraints.len())
                     .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                let rat = BigRational::from_integer(BigInt::from(hi));
+                let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi));
                 constraints.push(format_vipr::writer::Constraint::new(
                     format!("B{slot}U"),
                     format_vipr::writer::Sense::AtMost,
                     rat.clone(),
-                    Some(vec![(slot, BigRational::one())]),
+                    Some(vec![(slot, num_rational::BigRational::one())]),
                 ));
                 let step = derive::push_node_raw(
                     &mut nodes,
@@ -87,7 +84,7 @@ impl ProofDag {
                     basis::ProofNodeKind::Axiom {
                         line_index: line_idx,
                     },
-                    StepScope::Global,
+                    super::StepScope::Global,
                 )?;
                 if let Some(dst) = col_upper_axioms.get_mut(slot) {
                     *dst = Some(basis::ActiveBound::new(step, rat));
@@ -103,35 +100,43 @@ impl ProofDag {
 
         for (cid, con) in problem.constraints().iter() {
             let r_slot = cid.slot();
-            let (terms, lo, hi): (Vec<(usize, BigRational)>, Option<i64>, Option<i64>) =
-                match con.kind() {
-                    constraint::ConstraintKind::Linear(lin) => {
-                        let t = lin
-                            .terms()
-                            .iter()
-                            .map(|&(c, coeff)| {
-                                (c.slot(), BigRational::from_integer(BigInt::from(coeff)))
-                            })
-                            .collect();
-                        let (l, h) = lin.range().bounds();
-                        (t, l, h)
-                    }
-                    constraint::ConstraintKind::Cardinality(card) => {
-                        let t = card
-                            .columns()
-                            .iter()
-                            .map(|&c| (c.slot(), BigRational::one()))
-                            .collect();
-                        let (l, h) = card.range().bounds();
-                        (t, l, h)
-                    }
-                    _ => return Err(cert::ViprError::UnsupportedConstraintKind(cid)),
-                };
+            let (terms, lo, hi): (
+                Vec<(usize, num_rational::BigRational)>,
+                Option<i64>,
+                Option<i64>,
+            ) = match con.kind() {
+                constraint::ConstraintKind::Linear(lin) => {
+                    let t = lin
+                        .terms()
+                        .iter()
+                        .map(|&(c, coeff)| {
+                            (
+                                c.slot(),
+                                num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                                    coeff,
+                                )),
+                            )
+                        })
+                        .collect();
+                    let (l, h) = lin.range().bounds();
+                    (t, l, h)
+                }
+                constraint::ConstraintKind::Cardinality(card) => {
+                    let t = card
+                        .columns()
+                        .iter()
+                        .map(|&c| (c.slot(), num_rational::BigRational::one()))
+                        .collect();
+                    let (l, h) = card.range().bounds();
+                    (t, l, h)
+                }
+                _ => return Err(cert::ViprError::UnsupportedConstraintKind(cid)),
+            };
             match (lo, hi) {
                 (Some(l), Some(u)) if l == u => {
                     let line_idx = u64::try_from(constraints.len())
                         .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat = BigRational::from_integer(BigInt::from(l));
+                    let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(l));
                     constraints.push(format_vipr::writer::Constraint::new(
                         format!("R{r_slot}"),
                         format_vipr::writer::Sense::Equal,
@@ -144,7 +149,7 @@ impl ProofDag {
                         basis::ProofNodeKind::Axiom {
                             line_index: line_idx,
                         },
-                        StepScope::Global,
+                        super::StepScope::Global,
                     )?;
                     if let Some(dst) = row_eq_axioms.get_mut(r_slot) {
                         *dst = Some((step, rat));
@@ -153,7 +158,8 @@ impl ProofDag {
                 (Some(l), Some(u)) => {
                     let line_lo = u64::try_from(constraints.len())
                         .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat_lo = BigRational::from_integer(BigInt::from(l));
+                    let rat_lo =
+                        num_rational::BigRational::from_integer(num_bigint::BigInt::from(l));
                     constraints.push(format_vipr::writer::Constraint::new(
                         format!("R{r_slot}L"),
                         format_vipr::writer::Sense::AtLeast,
@@ -166,7 +172,7 @@ impl ProofDag {
                         basis::ProofNodeKind::Axiom {
                             line_index: line_lo,
                         },
-                        StepScope::Global,
+                        super::StepScope::Global,
                     )?;
                     if let Some(dst) = row_lower_axioms.get_mut(r_slot) {
                         *dst = Some((step_lo, rat_lo));
@@ -174,7 +180,8 @@ impl ProofDag {
 
                     let line_hi = u64::try_from(constraints.len())
                         .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat_hi = BigRational::from_integer(BigInt::from(u));
+                    let rat_hi =
+                        num_rational::BigRational::from_integer(num_bigint::BigInt::from(u));
                     constraints.push(format_vipr::writer::Constraint::new(
                         format!("R{r_slot}U"),
                         format_vipr::writer::Sense::AtMost,
@@ -187,7 +194,7 @@ impl ProofDag {
                         basis::ProofNodeKind::Axiom {
                             line_index: line_hi,
                         },
-                        StepScope::Global,
+                        super::StepScope::Global,
                     )?;
                     if let Some(dst) = row_upper_axioms.get_mut(r_slot) {
                         *dst = Some((step_hi, rat_hi));
@@ -196,7 +203,7 @@ impl ProofDag {
                 (Some(l), None) => {
                     let line_idx = u64::try_from(constraints.len())
                         .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat = BigRational::from_integer(BigInt::from(l));
+                    let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(l));
                     constraints.push(format_vipr::writer::Constraint::new(
                         format!("R{r_slot}"),
                         format_vipr::writer::Sense::AtLeast,
@@ -209,7 +216,7 @@ impl ProofDag {
                         basis::ProofNodeKind::Axiom {
                             line_index: line_idx,
                         },
-                        StepScope::Global,
+                        super::StepScope::Global,
                     )?;
                     if let Some(dst) = row_lower_axioms.get_mut(r_slot) {
                         *dst = Some((step, rat));
@@ -218,7 +225,7 @@ impl ProofDag {
                 (None, Some(u)) => {
                     let line_idx = u64::try_from(constraints.len())
                         .map_err(|_| cert::ViprError::CapacityOverflow)?;
-                    let rat = BigRational::from_integer(BigInt::from(u));
+                    let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(u));
                     constraints.push(format_vipr::writer::Constraint::new(
                         format!("R{r_slot}"),
                         format_vipr::writer::Sense::AtMost,
@@ -231,7 +238,7 @@ impl ProofDag {
                         basis::ProofNodeKind::Axiom {
                             line_index: line_idx,
                         },
-                        StepScope::Global,
+                        super::StepScope::Global,
                     )?;
                     if let Some(dst) = row_upper_axioms.get_mut(r_slot) {
                         *dst = Some((step, rat));
@@ -241,11 +248,16 @@ impl ProofDag {
             }
         }
 
-        let obj_terms: Vec<(usize, BigRational)> = obj
+        let obj_terms: Vec<(usize, num_rational::BigRational)> = obj
             .terms()
             .iter()
             .filter(|&&(_, c)| c != 0)
-            .map(|&(col, coeff)| (col.slot(), BigRational::from_integer(BigInt::from(coeff))))
+            .map(|&(col, coeff)| {
+                (
+                    col.slot(),
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff)),
+                )
+            })
             .collect();
         let initial_con_count =
             u64::try_from(constraints.len()).map_err(|_| cert::ViprError::CapacityOverflow)?;
@@ -263,7 +275,9 @@ impl ProofDag {
                 && lvl.offset() % g == 0
                 && obj_terms.iter().all(|(col, coeff)| {
                     integer_cols.get(*col).copied().unwrap_or(false)
-                        && (coeff / BigRational::from_integer(BigInt::from(g))).is_integer()
+                        && (coeff
+                            / num_rational::BigRational::from_integer(num_bigint::BigInt::from(g)))
+                        .is_integer()
                 })
         });
 
@@ -299,17 +313,17 @@ impl ProofDag {
     pub fn assume_gridded_cutoff(
         &mut self,
         incumbent_with_offset: &number::Rational,
-    ) -> Result<Option<(basis::ProofStepId, BigRational)>, cert::ViprError> {
+    ) -> Result<Option<(basis::ProofStepId, num_rational::BigRational)>, cert::ViprError> {
         let Some(grid) = self.basis.objective_grid() else {
             return Ok(None);
         };
         let inc_no_offset = incumbent_with_offset.to_big_rational() - self.basis.objective_offset();
-        let g_rat = BigRational::from_integer(BigInt::from(grid));
+        let g_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(grid));
         let scaled_inc = &inc_no_offset / &g_rat;
         if !scaled_inc.is_integer() {
             return Ok(None);
         }
-        let k_rhs = scaled_inc - BigRational::one();
+        let k_rhs = scaled_inc - num_rational::BigRational::one();
         let unscaled_rhs = &k_rhs * &g_rat;
         if let Some(existing) = self.cutoff_premises.last()
             && existing.k_rhs <= k_rhs
@@ -319,7 +333,7 @@ impl ProofDag {
         let scaled_terms = if grid == 1 {
             None
         } else {
-            let inv_g = BigRational::one() / &g_rat;
+            let inv_g = num_rational::BigRational::one() / &g_rat;
             Some(
                 self.basis
                     .objective_terms()
@@ -336,7 +350,7 @@ impl ProofDag {
                     scaled_terms,
                 ),
             },
-            StepScope::Cutoff,
+            super::StepScope::Cutoff,
         )?;
         let cutoff_step = if grid == 1 {
             below_asm
@@ -350,7 +364,7 @@ impl ProofDag {
                     ),
                     terms: vec![(below_asm, g_rat)],
                 },
-                StepScope::Cutoff,
+                super::StepScope::Cutoff,
             )?
         };
         self.cutoff_premises.push(basis::CutoffPremise::new(
@@ -377,11 +391,11 @@ impl ProofDag {
             return Ok(proved);
         };
         let premises = self.cutoff_premises.clone();
-        let g_rat = BigRational::from_integer(BigInt::from(grid));
+        let g_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(grid));
         let scaled_terms = if grid == 1 {
             None
         } else {
-            let inv_g = BigRational::one() / &g_rat;
+            let inv_g = num_rational::BigRational::one() / &g_rat;
             Some(
                 self.basis
                     .objective_terms()
@@ -393,7 +407,7 @@ impl ProofDag {
 
         let premise_count = premises.len();
         for (idx, premise) in premises.into_iter().rev().enumerate() {
-            let above_k = &premise.k_rhs + BigRational::one();
+            let above_k = &premise.k_rhs + num_rational::BigRational::one();
             let above_rhs = &above_k * &g_rat;
             let above_asm = self.push_with_scope(
                 basis::ProofNodeKind::Assumption {
@@ -403,7 +417,7 @@ impl ProofDag {
                         scaled_terms.clone(),
                     ),
                 },
-                StepScope::Cutoff,
+                super::StepScope::Cutoff,
             )?;
             let above_derived = if grid == 1 {
                 above_asm
@@ -415,7 +429,7 @@ impl ProofDag {
                         ),
                         terms: vec![(above_asm, g_rat.clone())],
                     },
-                    StepScope::Cutoff,
+                    super::StepScope::Cutoff,
                 )?
             };
 
@@ -424,9 +438,9 @@ impl ProofDag {
                 basis::ProvedClaim::Bound { bound, .. } => bound.min(&above_rhs).clone(),
             };
             let scope = if idx + 1 == premise_count {
-                StepScope::Global
+                super::StepScope::Global
             } else {
-                StepScope::Cutoff
+                super::StepScope::Cutoff
             };
 
             let step = self.push_with_scope(

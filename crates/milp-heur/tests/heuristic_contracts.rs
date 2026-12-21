@@ -9,30 +9,29 @@
 
 use proptest::prelude::*;
 
-use milp_core::check::{self, CheckMode};
+use milp_core::check;
 use milp_core::{clock, domain, problem, space};
-use milp_heur::adapter::RuleAdapter;
-use milp_heur::suite::{HeurSuite, SuiteStageRequest};
-use milp_heur::{
-    self as heur, ExecutionStage, HeurContext, HeurOutcome, HeurRunInput, PrimalHeuristic,
-    RuleFamily, pool,
-};
-use milp_model::ablation::{AblationOverrides, ComponentId, HeurRuleId};
+use milp_heur as heur;
+use milp_heur::PrimalHeuristic as _;
+use milp_heur::adapter;
+use milp_heur::pool;
+use milp_heur::suite;
+use milp_model::ablation;
 use milp_model::kernel::{metrics, model, regime, structure};
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const TEST_RULES: [RuleFamily; 8] = [
-    RuleFamily::Rounding,
-    RuleFamily::LockFixing,
-    RuleFamily::Shift,
-    RuleFamily::DepGraph,
-    RuleFamily::RapidClique,
-    RuleFamily::IntervalSweep,
-    RuleFamily::SetCover,
-    RuleFamily::FeasibilityJump,
+const TEST_RULES: [milp_heur::RuleFamily; 8] = [
+    milp_heur::RuleFamily::Rounding,
+    milp_heur::RuleFamily::LockFixing,
+    milp_heur::RuleFamily::Shift,
+    milp_heur::RuleFamily::DepGraph,
+    milp_heur::RuleFamily::RapidClique,
+    milp_heur::RuleFamily::IntervalSweep,
+    milp_heur::RuleFamily::SetCover,
+    milp_heur::RuleFamily::FeasibilityJump,
 ];
 
 fn build_knapsack_problem(
@@ -83,7 +82,7 @@ fn build_mixed_problem() -> problem::Problem {
 }
 
 fn check_candidate_exact(prob: &problem::Problem, cand: &heur::PrimalCandidate) -> TestResult {
-    let levels = check::check_problem(prob, &cand.values, CheckMode::Integral)?;
+    let levels = check::check_problem(prob, &cand.values, check::CheckMode::Integral)?;
     assert_eq!(
         levels.first(),
         Some(&cand.objective),
@@ -91,7 +90,8 @@ fn check_candidate_exact(prob: &problem::Problem, cand: &heur::PrimalCandidate) 
     );
     if let Some(rescale) = prob.rescale() {
         let orig_values = rescale.unscale_primal(&cand.values)?;
-        let orig_levels = check::check_problem_original(prob, &orig_values, CheckMode::Integral)?;
+        let orig_levels =
+            check::check_problem_original(prob, &orig_values, check::CheckMode::Integral)?;
         let orig_obj = rescale.unscale_objective(0, &cand.objective)?;
         assert_eq!(
             orig_levels.first(),
@@ -99,7 +99,8 @@ fn check_candidate_exact(prob: &problem::Problem, cand: &heur::PrimalCandidate) 
             "candidate objective must match original-space exact verifier"
         );
     } else {
-        let orig_levels = check::check_problem_original(prob, &cand.values, CheckMode::Integral)?;
+        let orig_levels =
+            check::check_problem_original(prob, &cand.values, check::CheckMode::Integral)?;
         assert_eq!(
             orig_levels.first(),
             Some(&cand.objective),
@@ -109,11 +110,14 @@ fn check_candidate_exact(prob: &problem::Problem, cand: &heur::PrimalCandidate) 
     Ok(())
 }
 
-fn check_outcome_exact_feasible(prob: &problem::Problem, outcome: &HeurOutcome) -> TestResult {
+fn check_outcome_exact_feasible(
+    prob: &problem::Problem,
+    outcome: &milp_heur::HeurOutcome,
+) -> TestResult {
     match outcome {
-        HeurOutcome::NoCandidate => Ok(()),
-        HeurOutcome::Candidate(cand) => check_candidate_exact(prob, cand),
-        HeurOutcome::Multiple(list) => {
+        milp_heur::HeurOutcome::NoCandidate => Ok(()),
+        milp_heur::HeurOutcome::Candidate(cand) => check_candidate_exact(prob, cand),
+        milp_heur::HeurOutcome::Multiple(list) => {
             for cand in list {
                 check_candidate_exact(prob, cand)?;
             }
@@ -124,22 +128,23 @@ fn check_outcome_exact_feasible(prob: &problem::Problem, outcome: &HeurOutcome) 
 }
 
 fn run_rule_via_trait(
-    rule: RuleFamily,
-    stage: ExecutionStage,
+    rule: milp_heur::RuleFamily,
+    stage: milp_heur::ExecutionStage,
     km: &model::Model,
     relaxation: Option<&space::Relaxed>,
     st: &structure::Structure,
     cand_pool: &pool::CandidatePool,
     budget_wu: u64,
-) -> TestResult<(HeurOutcome, u64)> {
+) -> TestResult<(milp_heur::HeurOutcome, u64)> {
     let heur_policy = policy::HeurPolicy::default();
     let lp_policy = policy::LpBridgePolicy::default();
-    let mut adapter = RuleAdapter::new(rule, lp_policy);
+    let mut adapter = adapter::RuleAdapter::new(rule, lp_policy);
     let budget =
         policy::DetBudget::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(budget_wu));
     let incumbent = cand_pool.best().map(|e| e.candidate.values.as_slice());
-    let input = HeurRunInput::new(stage, km, relaxation, incumbent, &heur_policy, budget);
-    let mut ctx = HeurContext::new(input, cand_pool, st);
+    let input =
+        milp_heur::HeurRunInput::new(stage, km, relaxation, incumbent, &heur_policy, budget);
+    let mut ctx = milp_heur::HeurContext::new(input, cand_pool, st);
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     let mut frame = clk.push_frame(budget.as_cap());
     let res = adapter.execute(&mut ctx, frame.clock_mut())?;
@@ -644,13 +649,13 @@ fn build_generated_problem(spec: &GeneratedInstance) -> TestResult<Option<proble
 
 #[test]
 fn rule_family_and_ablation_ids_round_trip() {
-    assert_eq!(RuleFamily::COUNT, HeurRuleId::COUNT);
-    for rule in RuleFamily::ALL {
+    assert_eq!(milp_heur::RuleFamily::COUNT, ablation::HeurRuleId::COUNT);
+    for rule in milp_heur::RuleFamily::ALL {
         let id = rule.to_ablation_id();
-        assert_eq!(RuleFamily::from_ablation_id(id), rule);
+        assert_eq!(milp_heur::RuleFamily::from_ablation_id(id), rule);
         assert_eq!(id.index(), rule.index());
         assert_eq!(id.name(), rule.name());
-        assert_eq!(rule.component_id(), ComponentId::Heur(id));
+        assert_eq!(rule.component_id(), ablation::ComponentId::Heur(id));
     }
 }
 
@@ -662,17 +667,17 @@ fn suite_ablation_disables_rules_and_scales_zero_budget() -> TestResult {
     let hp = policy::HeurPolicy::default();
     let lp = policy::LpBridgePolicy::default();
 
-    let mut overrides = AblationOverrides::default();
+    let mut overrides = ablation::AblationOverrides::default();
     for rule in TEST_RULES {
         overrides.disable(rule.component_id());
     }
 
-    let mut suite = HeurSuite::new(hp, lp);
+    let mut suite = suite::HeurSuite::new(hp, lp);
     suite.set_ablation_overrides(overrides);
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     let found = suite.run_stage(
-        SuiteStageRequest {
-            stage: ExecutionStage::PreLp,
+        suite::SuiteStageRequest {
+            stage: milp_heur::ExecutionStage::PreLp,
             model: &km,
             relaxation: None,
             structure: None,
@@ -691,12 +696,12 @@ fn suite_ablation_disables_rules_and_scales_zero_budget() -> TestResult {
     assert_eq!(suite.last_stage_work().total_sub_ticks, 0);
 
     // Zero per-mille effort scale also suppresses rule execution.
-    let mut zero_scale = AblationOverrides::default();
-    zero_scale.set_scale(RuleFamily::LockFixing.component_id(), 0);
+    let mut zero_scale = ablation::AblationOverrides::default();
+    zero_scale.set_scale(milp_heur::RuleFamily::LockFixing.component_id(), 0);
     suite.set_ablation_overrides(zero_scale);
     let found_zero = suite.run_stage(
-        SuiteStageRequest {
-            stage: ExecutionStage::PreLp,
+        suite::SuiteStageRequest {
+            stage: milp_heur::ExecutionStage::PreLp,
             model: &km,
             relaxation: None,
             structure: None,
@@ -704,7 +709,7 @@ fn suite_ablation_disables_rules_and_scales_zero_budget() -> TestResult {
             metrics: &m,
             stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(32_768)),
             cancel: None,
-            selected_rules: Some(&[RuleFamily::LockFixing]),
+            selected_rules: Some(&[milp_heur::RuleFamily::LockFixing]),
             active_slot: 0,
             sub_presolver: None,
             sub_solver: None,
@@ -725,21 +730,21 @@ fn suite_ablation_scales_budget_deterministically() -> TestResult {
     let lp = policy::LpBridgePolicy::default();
     let stage_budget = clock::DetClock::work_units_to_sub_ticks(16_384);
 
-    let mut suite = HeurSuite::new(hp, lp);
-    let mut overrides = AblationOverrides::default();
-    overrides.set_scale(RuleFamily::FeasibilityJump.component_id(), 100);
+    let mut suite = suite::HeurSuite::new(hp, lp);
+    let mut overrides = ablation::AblationOverrides::default();
+    overrides.set_scale(milp_heur::RuleFamily::FeasibilityJump.component_id(), 100);
     suite.set_ablation_overrides(overrides);
     assert_eq!(
         suite
             .scheduler
-            .scale_rule_budget(RuleFamily::FeasibilityJump, stage_budget),
+            .scale_rule_budget(milp_heur::RuleFamily::FeasibilityJump, stage_budget),
         stage_budget / 10
     );
 
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     let found = suite.run_stage(
-        SuiteStageRequest {
-            stage: ExecutionStage::PreLp,
+        suite::SuiteStageRequest {
+            stage: milp_heur::ExecutionStage::PreLp,
             model: &km,
             relaxation: None,
             structure: None,
@@ -747,7 +752,7 @@ fn suite_ablation_scales_budget_deterministically() -> TestResult {
             metrics: &m,
             stage_budget_sub_ticks: Some(stage_budget),
             cancel: None,
-            selected_rules: Some(&[RuleFamily::FeasibilityJump]),
+            selected_rules: Some(&[milp_heur::RuleFamily::FeasibilityJump]),
             active_slot: 0,
             sub_presolver: None,
             sub_solver: None,
@@ -755,7 +760,7 @@ fn suite_ablation_scales_budget_deterministically() -> TestResult {
         &mut clk,
     )?;
     for cand in &found {
-        let levels = check::check_problem(&prob, &cand.values, CheckMode::Integral)?;
+        let levels = check::check_problem(&prob, &cand.values, check::CheckMode::Integral)?;
         assert_eq!(levels.first(), Some(&cand.objective));
     }
     assert!(
@@ -766,15 +771,15 @@ fn suite_ablation_scales_budget_deterministically() -> TestResult {
 }
 
 fn run_suite_rules(
-    stage: ExecutionStage,
+    stage: milp_heur::ExecutionStage,
     km: &model::Model,
     mut live_lp: Option<LiveLpFixture>,
-    rules: &[RuleFamily],
+    rules: &[milp_heur::RuleFamily],
     seed_pool: &[heur::PrimalCandidate],
     stage_budget: u64,
 ) -> TestResult<(Vec<heur::PrimalCandidate>, u64)> {
     let m = metrics::Metrics::new();
-    let mut suite = HeurSuite::new(
+    let mut suite = suite::HeurSuite::new(
         policy::HeurPolicy::default(),
         policy::LpBridgePolicy::default(),
     );
@@ -792,7 +797,7 @@ fn run_suite_rules(
     }
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     let found = suite.run_rules_with_live_lp(
-        SuiteStageRequest {
+        suite::SuiteStageRequest {
             stage,
             model: km,
             relaxation: rel.as_ref(),
@@ -844,7 +849,7 @@ proptest! {
 
         let (out1, spent1) = run_rule_via_trait(
             rule,
-            ExecutionStage::PreLp,
+            milp_heur::ExecutionStage::PreLp,
             &km,
             None,
             &st,
@@ -854,7 +859,7 @@ proptest! {
         .map_err(|err| TestCaseError::fail(err.to_string()))?;
         let (out2, spent2) = run_rule_via_trait(
             rule,
-            ExecutionStage::PreLp,
+            milp_heur::ExecutionStage::PreLp,
             &km,
             None,
             &st,
@@ -881,11 +886,11 @@ proptest! {
     #[test]
     fn all_rules_diverse_families_exact_and_deterministic(
         spec in instance_strategy(),
-        rule_idx in 0_usize..RuleFamily::COUNT,
+        rule_idx in 0_usize..milp_heur::RuleFamily::COUNT,
         use_suite in any::<bool>(),
         use_lp in any::<bool>(),
     ) {
-        let Some(&rule) = RuleFamily::ALL.get(rule_idx) else {
+        let Some(&rule) = milp_heur::RuleFamily::ALL.get(rule_idx) else {
             prop_assert!(false, "rule index out of bounds");
             return Ok(());
         };
@@ -900,11 +905,11 @@ proptest! {
         let want_lp = use_lp
             || matches!(
                 rule,
-                RuleFamily::Rens
-                    | RuleFamily::Rins
-                    | RuleFamily::Dins
-                    | RuleFamily::FeasibilityPump
-                    | RuleFamily::Dive(_)
+                milp_heur::RuleFamily::Rens
+                    | milp_heur::RuleFamily::Rins
+                    | milp_heur::RuleFamily::Dins
+                    | milp_heur::RuleFamily::FeasibilityPump
+                    | milp_heur::RuleFamily::Dive(_)
             );
         let lp1 = if want_lp {
             solve_live_lp_fixture(&prob, &km, &lp)
@@ -918,29 +923,29 @@ proptest! {
         };
         let has_lp = lp1.is_some();
         let stage = match rule {
-            RuleFamily::Polish => ExecutionStage::Polish,
-            _ if has_lp => ExecutionStage::Root,
-            _ => ExecutionStage::PreLp,
+            milp_heur::RuleFamily::Polish => milp_heur::ExecutionStage::Polish,
+            _ if has_lp => milp_heur::ExecutionStage::Root,
+            _ => milp_heur::ExecutionStage::PreLp,
         };
         let budget_wu = 16_384_u64;
         let cap_sub = clock::DetClock::work_units_to_sub_ticks(budget_wu);
 
         let needs_incumbent = matches!(
             rule,
-            RuleFamily::CutoffJump
-                | RuleFamily::Rins
-                | RuleFamily::Crossover
-                | RuleFamily::Dins
-                | RuleFamily::LocalBranching
-                | RuleFamily::Proximity
-                | RuleFamily::Polish
+            milp_heur::RuleFamily::CutoffJump
+                | milp_heur::RuleFamily::Rins
+                | milp_heur::RuleFamily::Crossover
+                | milp_heur::RuleFamily::Dins
+                | milp_heur::RuleFamily::LocalBranching
+                | milp_heur::RuleFamily::Proximity
+                | milp_heur::RuleFamily::Polish
         );
         let seed_cands = if needs_incumbent {
             run_suite_rules(
-                ExecutionStage::PreLp,
+                milp_heur::ExecutionStage::PreLp,
                 &km,
                 None,
-                &[RuleFamily::Rounding, RuleFamily::Shift, RuleFamily::FeasibilityJump],
+                &[milp_heur::RuleFamily::Rounding, milp_heur::RuleFamily::Shift, milp_heur::RuleFamily::FeasibilityJump],
                 &[],
                 clock::DetClock::work_units_to_sub_ticks(8_192),
             )
@@ -1045,9 +1050,9 @@ proptest! {
             None
         };
         let stage = if lp1.is_some() {
-            ExecutionStage::Root
+            milp_heur::ExecutionStage::Root
         } else {
-            ExecutionStage::PreLp
+            milp_heur::ExecutionStage::PreLp
         };
         let stage_budget = clock::DetClock::work_units_to_sub_ticks(32_768);
 
@@ -1055,7 +1060,7 @@ proptest! {
             stage,
             &km,
             lp1,
-            &RuleFamily::ALL,
+            &milp_heur::RuleFamily::ALL,
             &[],
             stage_budget,
         )
@@ -1064,7 +1069,7 @@ proptest! {
             stage,
             &km,
             lp2,
-            &RuleFamily::ALL,
+            &milp_heur::RuleFamily::ALL,
             &[],
             stage_budget,
         )
@@ -1114,18 +1119,18 @@ fn semi_unbounded_dive_undo_repro_exact_and_deterministic() -> TestResult {
     assert!(lp1.is_some(), "expected optimal live LP fixture for lp1");
     assert!(lp2.is_some(), "expected optimal live LP fixture for lp2");
     let (found1, spent1) = run_suite_rules(
-        ExecutionStage::Root,
+        milp_heur::ExecutionStage::Root,
         &km,
         lp1,
-        &RuleFamily::ALL,
+        &milp_heur::RuleFamily::ALL,
         &[],
         stage_budget,
     )?;
     let (found2, spent2) = run_suite_rules(
-        ExecutionStage::Root,
+        milp_heur::ExecutionStage::Root,
         &km,
         lp2,
-        &RuleFamily::ALL,
+        &milp_heur::RuleFamily::ALL,
         &[],
         stage_budget,
     )?;

@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
 use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_exact::integer;
@@ -12,7 +11,7 @@ use crate::scale::exact;
 use crate::{domain, raw, scale};
 
 pub(super) fn matrix_exceeds_coeff_limit(matrix: &exact::MatrixScalingState) -> bool {
-    let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
+    let coeff_big = num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT);
     matrix
         .rows
         .iter()
@@ -41,11 +40,11 @@ pub(super) fn refute_integer_floor(
         .iter()
         .zip(&model.objectives)
         .map(|(obj, raw_obj)| ("cost", raw_obj.name.as_str(), &obj.terms));
-    let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
+    let coeff_big = num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT);
 
     for (what, name, terms) in rows.chain(objs) {
-        let mut gcd = BigInt::zero();
-        let mut widest: Option<&BigInt> = None;
+        let mut gcd = num_bigint::BigInt::zero();
+        let mut widest: Option<&num_bigint::BigInt> = None;
         for (c, v) in terms {
             if !cols
                 .entries
@@ -82,12 +81,12 @@ pub(super) fn run_coupled_column_scaling(
     abort: Option<&AtomicBool>,
 ) -> Result<(), scale::ScaleError> {
     let num_cols = cols.entries.len();
-    let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
-    let bound_big = BigInt::from(domain::BOUND_LIMIT);
+    let coeff_big = num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT);
+    let bound_big = num_bigint::BigInt::from(domain::BOUND_LIMIT);
 
     // Pass 1: column GCD reduction on continuous columns exceeding COEFFICIENT_LIMIT.
-    let mut col_gcds = vec![BigInt::zero(); num_cols];
-    let mut col_max = vec![BigInt::zero(); num_cols];
+    let mut col_gcds = vec![num_bigint::BigInt::zero(); num_cols];
+    let mut col_max = vec![num_bigint::BigInt::zero(); num_cols];
     for (idx, terms) in matrix
         .rows
         .iter()
@@ -111,7 +110,7 @@ pub(super) fn run_coupled_column_scaling(
         }
     }
 
-    let mut col_divs = vec![BigInt::one(); num_cols];
+    let mut col_divs = vec![num_bigint::BigInt::one(); num_cols];
     for (c, (g, max_abs)) in col_gcds.iter().zip(&col_max).enumerate() {
         if c & 0xFF == 0 {
             exact::check_abort(abort)?;
@@ -120,20 +119,20 @@ pub(super) fn run_coupled_column_scaling(
             .entries
             .get(c)
             .is_some_and(|entry| entry.kind.is_continuous());
-        if !is_cont || *max_abs <= coeff_big || *g <= BigInt::one() {
+        if !is_cont || *max_abs <= coeff_big || *g <= num_bigint::BigInt::one() {
             continue;
         }
-        let need = (max_abs + &coeff_big - BigInt::one()) / &coeff_big;
+        let need = (max_abs + &coeff_big - num_bigint::BigInt::one()) / &coeff_big;
         let max_b = col_max_bound(cols, c);
         let max_s = if max_b.is_zero() {
             g.clone()
         } else {
             &bound_big / &max_b
         };
-        let mut cur = BigInt::one();
+        let mut cur = num_bigint::BigInt::one();
         let mut rem = g.clone();
         for factor in [10_u32, 2, 5, 3, 7] {
-            let bf = BigInt::from(factor);
+            let bf = num_bigint::BigInt::from(factor);
             while cur < need && (&rem % &bf).is_zero() && (&cur * &bf) <= max_s {
                 cur *= &bf;
                 rem /= &bf;
@@ -146,7 +145,7 @@ pub(super) fn run_coupled_column_scaling(
         } else {
             cur
         };
-        if div > BigInt::one() {
+        if div > num_bigint::BigInt::one() {
             if let Some(slot) = col_divs.get_mut(c) {
                 *slot = div.clone();
             }
@@ -165,7 +164,7 @@ pub(super) fn run_coupled_column_scaling(
         }
         for (c, val) in terms {
             if let Some(d) = col_divs.get(*c)
-                && *d > BigInt::one()
+                && *d > num_bigint::BigInt::one()
             {
                 *val /= d;
             }
@@ -204,7 +203,7 @@ pub(super) fn run_coupled_column_scaling(
         for c in offending_cols {
             exact::check_abort(abort)?;
             for base in [10_u32, 2, 5] {
-                let d = BigInt::from(base);
+                let d = num_bigint::BigInt::from(base);
                 loop {
                     exact::check_abort(abort)?;
                     let max_abs_c = max_col_entry(matrix, c);
@@ -234,21 +233,21 @@ pub(super) fn run_coupled_column_scaling(
     Ok(())
 }
 
-fn col_max_bound(cols: &exact::ColumnScalingState, c: usize) -> BigInt {
+fn col_max_bound(cols: &exact::ColumnScalingState, c: usize) -> num_bigint::BigInt {
     let Some(entry) = cols.entries.get(c) else {
-        return BigInt::zero();
+        return num_bigint::BigInt::zero();
     };
     entry
         .lower
         .as_ref()
-        .map(BigInt::abs)
+        .map(num_bigint::BigInt::abs)
         .into_iter()
-        .chain(entry.upper.as_ref().map(BigInt::abs))
+        .chain(entry.upper.as_ref().map(num_bigint::BigInt::abs))
         .max()
-        .unwrap_or_else(BigInt::zero)
+        .unwrap_or_else(num_bigint::BigInt::zero)
 }
 
-fn apply_col_scale(cols: &mut exact::ColumnScalingState, c: usize, factor: &BigInt) {
+fn apply_col_scale(cols: &mut exact::ColumnScalingState, c: usize, factor: &num_bigint::BigInt) {
     let Some(entry) = cols.entries.get_mut(c) else {
         return;
     };
@@ -261,7 +260,7 @@ fn apply_col_scale(cols: &mut exact::ColumnScalingState, c: usize, factor: &BigI
     }
 }
 
-fn max_col_entry(matrix: &exact::MatrixScalingState, c: usize) -> BigInt {
+fn max_col_entry(matrix: &exact::MatrixScalingState, c: usize) -> num_bigint::BigInt {
     let row_max = matrix
         .col_rows
         .get(c)
@@ -289,20 +288,23 @@ fn max_col_entry(matrix: &exact::MatrixScalingState, c: usize) -> BigInt {
                 .map(|(_, v)| v.abs())
         });
 
-    row_max.chain(obj_max).max().unwrap_or_else(BigInt::zero)
+    row_max
+        .chain(obj_max)
+        .max()
+        .unwrap_or_else(num_bigint::BigInt::zero)
 }
 
 struct CoupledPlan {
-    rows: Vec<(usize, BigInt)>,
-    objs: Vec<(usize, BigInt)>,
+    rows: Vec<(usize, num_bigint::BigInt)>,
+    objs: Vec<(usize, num_bigint::BigInt)>,
 }
 
 fn plan_coupled_step(
     matrix: &exact::MatrixScalingState,
     c: usize,
-    d: &BigInt,
-    coeff_big: &BigInt,
-    bound_big: &BigInt,
+    d: &num_bigint::BigInt,
+    coeff_big: &num_bigint::BigInt,
+    bound_big: &num_bigint::BigInt,
 ) -> Option<CoupledPlan> {
     let mut row_plan = Vec::new();
     for &(r, term_pos) in matrix.col_rows.get(c)? {
@@ -373,7 +375,7 @@ fn apply_coupled_step(
     cols: &mut exact::ColumnScalingState,
     matrix: &mut exact::MatrixScalingState,
     c: usize,
-    d: &BigInt,
+    d: &num_bigint::BigInt,
     plan: &CoupledPlan,
 ) {
     for (r, r_mul) in &plan.rows {

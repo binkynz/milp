@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, problem};
 
-use super::{DetectionContext, EdgeColor, GraphError, TieAction, VertexRole, accumulate_terms};
 use crate::util;
 
 /// Exact canonical signature assigning initial vertex partition cells.
@@ -38,7 +37,7 @@ pub(super) enum VertexSignature {
 }
 
 pub(super) struct EdgeListBuilder {
-    adj: Vec<Vec<(u32, EdgeColor)>>,
+    adj: Vec<Vec<(u32, super::EdgeColor)>>,
 }
 
 impl EdgeListBuilder {
@@ -48,7 +47,7 @@ impl EdgeListBuilder {
         }
     }
 
-    pub(super) fn add_undirected(&mut self, u: usize, v: usize, color: EdgeColor) {
+    pub(super) fn add_undirected(&mut self, u: usize, v: usize, color: super::EdgeColor) {
         let (Ok(u32_u), Ok(u32_v)) = (u32::try_from(u), u32::try_from(v)) else {
             return;
         };
@@ -63,7 +62,7 @@ impl EdgeListBuilder {
     pub(super) fn into_csr(
         mut self,
         clock: &mut clock::DetClock,
-    ) -> (Vec<usize>, Vec<u32>, Vec<EdgeColor>) {
+    ) -> (Vec<usize>, Vec<u32>, Vec<super::EdgeColor>) {
         let mut offsets = Vec::with_capacity(self.adj.len().saturating_add(1));
         let mut targets = Vec::new();
         let mut colors = Vec::new();
@@ -90,7 +89,7 @@ impl EdgeListBuilder {
 
 pub(super) fn collect_freeze_masks(
     problem: &problem::Problem,
-    ctx: DetectionContext<'_>,
+    ctx: super::DetectionContext<'_>,
 ) -> (Vec<bool>, Vec<bool>) {
     let num_cols = problem.columns().len();
     let num_cons = problem.constraints().len();
@@ -139,7 +138,7 @@ pub(super) fn collect_freeze_masks(
         }
     }
 
-    if matches!(ctx.tie_action, TieAction::Fixing) {
+    if matches!(ctx.tie_action, super::TieAction::Fixing) {
         for entry in problem.tie().entries() {
             if let Some(slot) = frozen_cols.get_mut(entry.column().slot()) {
                 *slot = true;
@@ -150,8 +149,11 @@ pub(super) fn collect_freeze_masks(
     (frozen_cols, frozen_cons)
 }
 
-pub(super) fn collect_tie_coords(problem: &problem::Problem, tie_action: TieAction) -> Vec<u32> {
-    if !matches!(tie_action, TieAction::Permuting) {
+pub(super) fn collect_tie_coords(
+    problem: &problem::Problem,
+    tie_action: super::TieAction,
+) -> Vec<u32> {
+    if !matches!(tie_action, super::TieAction::Permuting) {
         return Vec::new();
     }
     let mut coords: Vec<u32> = problem
@@ -169,7 +171,7 @@ pub(super) fn collect_tie_coords(problem: &problem::Problem, tie_action: TieActi
 pub(super) fn canonical_objective_profiles(
     problem: &problem::Problem,
     clock: &mut clock::DetClock,
-) -> Result<Vec<u32>, GraphError> {
+) -> Result<Vec<u32>, super::GraphError> {
     let num_cols = problem.columns().len();
     let mut per_col: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_cols];
 
@@ -179,7 +181,7 @@ pub(super) fn canonical_objective_profiles(
             let entry = by_col.entry(col.slot()).or_insert(0);
             *entry = (*entry)
                 .checked_add(i128::from(coeff))
-                .ok_or(GraphError::CoefficientOverflow)?;
+                .ok_or(super::GraphError::CoefficientOverflow)?;
         }
         clock.record(
             clock::CounterFamily::Detection,
@@ -189,7 +191,8 @@ pub(super) fn canonical_objective_profiles(
             if coeff_wide == 0 {
                 continue;
             }
-            let coeff = i64::try_from(coeff_wide).map_err(|_| GraphError::CoefficientOverflow)?;
+            let coeff =
+                i64::try_from(coeff_wide).map_err(|_| super::GraphError::CoefficientOverflow)?;
             if let Some(list) = per_col.get_mut(slot) {
                 list.push((obj_idx, coeff));
             }
@@ -211,7 +214,7 @@ pub(super) fn populate_column_vertices(
     problem: &problem::Problem,
     frozen_cols: &[bool],
     col_obj_profiles: &[u32],
-    roles: &mut Vec<VertexRole>,
+    roles: &mut Vec<super::VertexRole>,
     sigs: &mut Vec<VertexSignature>,
     clock: &mut clock::DetClock,
 ) {
@@ -225,7 +228,7 @@ pub(super) fn populate_column_vertices(
         } else {
             None
         };
-        roles.push(VertexRole::Column(slot));
+        roles.push(super::VertexRole::Column(slot));
         sigs.push(VertexSignature::Column {
             lower,
             upper,
@@ -242,7 +245,7 @@ pub(super) fn populate_column_vertices(
 
 pub(super) struct GraphBuildOut<'a> {
     pub(super) v_cursor: &'a mut usize,
-    pub(super) roles: &'a mut Vec<VertexRole>,
+    pub(super) roles: &'a mut Vec<super::VertexRole>,
     pub(super) sigs: &'a mut Vec<VertexSignature>,
     pub(super) edges: &'a mut EdgeListBuilder,
 }
@@ -253,7 +256,7 @@ pub(super) fn populate_linear_vertices(
     frozen_cons: &[bool],
     out: &mut GraphBuildOut<'_>,
     clock: &mut clock::DetClock,
-) -> Result<(), GraphError> {
+) -> Result<(), super::GraphError> {
     for &c_slot in linear_slots {
         let Some(cid) = u32::try_from(c_slot).ok().map(problem::constraint::Id::new) else {
             continue;
@@ -272,17 +275,17 @@ pub(super) fn populate_linear_vertices(
         } else {
             None
         };
-        out.roles.push(VertexRole::LinearConstraint(c_slot));
+        out.roles.push(super::VertexRole::LinearConstraint(c_slot));
         out.sigs.push(VertexSignature::LinearConstraint {
             lower,
             upper,
             frozen_id,
         });
 
-        let summed = accumulate_terms(row.terms())?;
+        let summed = super::accumulate_terms(row.terms())?;
         for (col_slot, coeff) in summed {
             out.edges
-                .add_undirected(v_idx, col_slot, EdgeColor::Linear(coeff));
+                .add_undirected(v_idx, col_slot, super::EdgeColor::Linear(coeff));
         }
         clock.record(
             clock::CounterFamily::Detection,
@@ -299,7 +302,7 @@ pub(super) fn populate_indicator_vertices(
     frozen_cons: &[bool],
     out: &mut GraphBuildOut<'_>,
     clock: &mut clock::DetClock,
-) -> Result<(), GraphError> {
+) -> Result<(), super::GraphError> {
     for &c_slot in ind_slots {
         let Some(cid) = u32::try_from(c_slot).ok().map(problem::constraint::Id::new) else {
             continue;
@@ -318,7 +321,8 @@ pub(super) fn populate_indicator_vertices(
         } else {
             None
         };
-        out.roles.push(VertexRole::IndicatorConstraint(c_slot));
+        out.roles
+            .push(super::VertexRole::IndicatorConstraint(c_slot));
         out.sigs.push(VertexSignature::IndicatorConstraint {
             active_on: encode_active_on(ind.active_on()),
             mode: encode_indicator_mode(ind.mode()),
@@ -328,12 +332,12 @@ pub(super) fn populate_indicator_vertices(
         });
 
         let lit_slot = ind.literal().slot();
-        let mut by_col: BTreeMap<usize, i64> = accumulate_terms(ind.terms())?;
+        let mut by_col: BTreeMap<usize, i64> = super::accumulate_terms(ind.terms())?;
         let lit_coeff = by_col.remove(&lit_slot).unwrap_or(0);
         out.edges.add_undirected(
             v_idx,
             lit_slot,
-            EdgeColor::Indicator {
+            super::EdgeColor::Indicator {
                 is_literal: true,
                 coeff: lit_coeff,
             },
@@ -342,7 +346,7 @@ pub(super) fn populate_indicator_vertices(
             out.edges.add_undirected(
                 v_idx,
                 col_slot,
-                EdgeColor::Indicator {
+                super::EdgeColor::Indicator {
                     is_literal: false,
                     coeff,
                 },
@@ -381,7 +385,8 @@ pub(super) fn populate_cardinality_vertices(
         } else {
             None
         };
-        out.roles.push(VertexRole::CardinalityConstraint(c_slot));
+        out.roles
+            .push(super::VertexRole::CardinalityConstraint(c_slot));
         out.sigs.push(VertexSignature::CardinalityConstraint {
             sense: encode_card_sense(card.sense()),
             rhs: card.rhs(),
@@ -395,7 +400,7 @@ pub(super) fn populate_cardinality_vertices(
         }
         for (col_slot, mult) in counts {
             out.edges
-                .add_undirected(v_idx, col_slot, EdgeColor::Cardinality(mult));
+                .add_undirected(v_idx, col_slot, super::EdgeColor::Cardinality(mult));
         }
         clock.record(
             clock::CounterFamily::Detection,
@@ -406,14 +411,14 @@ pub(super) fn populate_cardinality_vertices(
 
 pub(super) fn populate_tie_vertices(
     problem: &problem::Problem,
-    tie_action: TieAction,
+    tie_action: super::TieAction,
     tie_coords: &[u32],
-    roles: &mut Vec<VertexRole>,
+    roles: &mut Vec<super::VertexRole>,
     sigs: &mut Vec<VertexSignature>,
     edges: &mut EdgeListBuilder,
     clock: &mut clock::DetClock,
-) -> Result<(), GraphError> {
-    if !matches!(tie_action, TieAction::Permuting) || tie_coords.is_empty() {
+) -> Result<(), super::GraphError> {
+    if !matches!(tie_action, super::TieAction::Permuting) || tie_coords.is_empty() {
         return Ok(());
     }
 
@@ -421,7 +426,7 @@ pub(super) fn populate_tie_vertices(
     for &coord in tie_coords {
         let v_idx = roles.len();
         coord_to_vertex.insert(coord, v_idx);
-        roles.push(VertexRole::TieCoordinate(coord));
+        roles.push(super::VertexRole::TieCoordinate(coord));
         sigs.push(VertexSignature::TieCoordinate(coord));
     }
 
@@ -434,15 +439,15 @@ pub(super) fn populate_tie_vertices(
         let val = acc.entry((v_idx, slot)).or_insert(0);
         *val = (*val)
             .checked_add(i128::from(entry.scale()))
-            .ok_or(GraphError::CoefficientOverflow)?;
+            .ok_or(super::GraphError::CoefficientOverflow)?;
     }
 
     for ((v_idx, col_slot), sum_wide) in acc {
         if sum_wide == 0 {
             continue;
         }
-        let scale = i64::try_from(sum_wide).map_err(|_| GraphError::CoefficientOverflow)?;
-        edges.add_undirected(v_idx, col_slot, EdgeColor::Tie(scale));
+        let scale = i64::try_from(sum_wide).map_err(|_| super::GraphError::CoefficientOverflow)?;
+        edges.add_undirected(v_idx, col_slot, super::EdgeColor::Tie(scale));
     }
 
     clock.record(

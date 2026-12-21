@@ -16,8 +16,6 @@ mod init;
 
 use std::sync::Arc;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::One as _;
 
 use milp_core::domain;
@@ -76,7 +74,7 @@ impl basis::ProofSink for DagScopedSink<'_> {
     fn push_linear(
         &mut self,
         constraint: basis::ViprConstraintSpec,
-        terms: Vec<(Self::Ref, BigRational)>,
+        terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError> {
         self.dag.push_with_scope(
             basis::ProofNodeKind::Linear { constraint, terms },
@@ -87,7 +85,7 @@ impl basis::ProofSink for DagScopedSink<'_> {
     fn push_rounded(
         &mut self,
         constraint: basis::ViprConstraintSpec,
-        terms: Vec<(Self::Ref, BigRational)>,
+        terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError> {
         self.dag.push_with_scope(
             basis::ProofNodeKind::Rounded { constraint, terms },
@@ -136,7 +134,7 @@ impl basis::ProofSink for ProofDag {
     fn push_linear(
         &mut self,
         constraint: basis::ViprConstraintSpec,
-        terms: Vec<(Self::Ref, BigRational)>,
+        terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError> {
         self.push(basis::ProofNodeKind::Linear { constraint, terms })
     }
@@ -144,7 +142,7 @@ impl basis::ProofSink for ProofDag {
     fn push_rounded(
         &mut self,
         constraint: basis::ViprConstraintSpec,
-        terms: Vec<(Self::Ref, BigRational)>,
+        terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError> {
         self.push(basis::ProofNodeKind::Rounded { constraint, terms })
     }
@@ -196,7 +194,7 @@ impl ProofDag {
 
     /// Returns the constant objective offset of the certified level.
     #[must_use]
-    pub fn objective_offset(&self) -> &BigRational {
+    pub fn objective_offset(&self) -> &num_rational::BigRational {
         self.basis.objective_offset()
     }
 
@@ -213,7 +211,7 @@ impl ProofDag {
 
     /// Returns the tightest currently active gridded cutoff `(cutoff_step, unscaled_rhs)`, if any.
     #[must_use]
-    pub fn active_cutoff(&self) -> Option<(basis::ProofStepId, BigRational)> {
+    pub fn active_cutoff(&self) -> Option<(basis::ProofStepId, num_rational::BigRational)> {
         self.cutoff_premises
             .last()
             .map(|p| (p.cutoff_step, p.unscaled_rhs.clone()))
@@ -315,8 +313,8 @@ impl ProofDag {
             basis::ProofNodeKind::Assumption {
                 constraint: basis::ViprConstraintSpec::new(
                     sense,
-                    BigRational::from_integer(BigInt::from(val)),
-                    Some(vec![(col.slot(), BigRational::one())]),
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(val)),
+                    Some(vec![(col.slot(), num_rational::BigRational::one())]),
                 ),
             },
             scope,

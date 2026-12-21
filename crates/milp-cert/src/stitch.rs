@@ -8,9 +8,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-
 use milp_core::space::node as space_node;
 use milp_core::{clock, domain};
 use milp_model::kernel::cut;
@@ -57,14 +54,14 @@ pub enum FragStepKind {
         /// Derived constraint.
         constraint: basis::ViprConstraintSpec,
         /// Positive linear combination terms.
-        terms: Vec<(FragStepRef, BigRational)>,
+        terms: Vec<(FragStepRef, num_rational::BigRational)>,
     },
     /// Chvátal-Gomory rounded linear combination (`rnd`).
     Rounded {
         /// Derived rounded constraint.
         constraint: basis::ViprConstraintSpec,
         /// Linear combination terms prior to rounding.
-        terms: Vec<(FragStepRef, BigRational)>,
+        terms: Vec<(FragStepRef, num_rational::BigRational)>,
     },
     /// Disjunction elimination (`uns`) uniting two complementary assumption consequences.
     Unsplit {
@@ -102,7 +99,7 @@ pub enum FragProvedClaim {
         /// Local or global step proving `c^T x >= bound`.
         step: FragStepRef,
         /// Proven exact rational objective lower bound.
-        bound: BigRational,
+        bound: num_rational::BigRational,
     },
 }
 
@@ -111,9 +108,9 @@ pub enum FragProvedClaim {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FragmentActiveBounds {
     /// Tightest lower bound per column slot.
-    pub lower: Vec<Option<(FragStepRef, BigRational)>>,
+    pub lower: Vec<Option<(FragStepRef, num_rational::BigRational)>>,
     /// Tightest upper bound per column slot.
-    pub upper: Vec<Option<(FragStepRef, BigRational)>>,
+    pub upper: Vec<Option<(FragStepRef, num_rational::BigRational)>>,
 }
 
 impl FragmentActiveBounds {
@@ -142,7 +139,7 @@ impl FragmentActiveBounds {
 
     /// Tightens column `col` on `side` with fragment step `step` at integer `value` if stronger.
     pub fn tighten(&mut self, col: usize, side: domain::Side, step: FragStepRef, value: i64) {
-        let rat = BigRational::from_integer(BigInt::from(value));
+        let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(value));
         match side {
             domain::Side::Lower => {
                 if let Some(slot) = self.lower.get_mut(col) {
@@ -169,14 +166,14 @@ impl basis::BoundTable<FragStepRef> for FragmentActiveBounds {
         self.lower.len().min(self.upper.len())
     }
 
-    fn lower_bound(&self, col_slot: usize) -> Option<(FragStepRef, &BigRational)> {
+    fn lower_bound(&self, col_slot: usize) -> Option<(FragStepRef, &num_rational::BigRational)> {
         self.lower
             .get(col_slot)
             .and_then(|o| o.as_ref())
             .map(|(r, v)| (*r, v))
     }
 
-    fn upper_bound(&self, col_slot: usize) -> Option<(FragStepRef, &BigRational)> {
+    fn upper_bound(&self, col_slot: usize) -> Option<(FragStepRef, &num_rational::BigRational)> {
         self.upper
             .get(col_slot)
             .and_then(|o| o.as_ref())
@@ -206,7 +203,7 @@ pub struct FragBranchRecord {
 pub struct ViprEpochSnapshot {
     basis: Arc<basis::ProblemBasis>,
     committed_len: u32,
-    active_cutoff: Option<(basis::ProofStepId, BigRational)>,
+    active_cutoff: Option<(basis::ProofStepId, num_rational::BigRational)>,
     task_bounds: BTreeMap<clock::WorkerId, basis::NodeActiveBounds>,
 }
 
@@ -216,7 +213,7 @@ impl ViprEpochSnapshot {
     pub const fn new(
         basis: Arc<basis::ProblemBasis>,
         committed_len: u32,
-        active_cutoff: Option<(basis::ProofStepId, BigRational)>,
+        active_cutoff: Option<(basis::ProofStepId, num_rational::BigRational)>,
         task_bounds: BTreeMap<clock::WorkerId, basis::NodeActiveBounds>,
     ) -> Self {
         Self {
@@ -241,7 +238,7 @@ impl ViprEpochSnapshot {
 
     /// Returns the active cutoff `(step, unscaled_rhs)` if an incumbent was active at snapshot.
     #[must_use]
-    pub fn active_cutoff(&self) -> Option<(basis::ProofStepId, &BigRational)> {
+    pub fn active_cutoff(&self) -> Option<(basis::ProofStepId, &num_rational::BigRational)> {
         self.active_cutoff.as_ref().map(|(s, r)| (*s, r))
     }
 
@@ -335,7 +332,7 @@ pub struct FragmentBuilder {
     worker: clock::WorkerId,
     basis: Arc<basis::ProblemBasis>,
     committed_len: u32,
-    active_cutoff: Option<(basis::ProofStepId, BigRational)>,
+    active_cutoff: Option<(basis::ProofStepId, num_rational::BigRational)>,
     nodes: Vec<FragStep>,
     tree_nodes: BTreeMap<space_node::NodeId, FragBranchRecord>,
     current_scope: dag::StepScope,
@@ -356,7 +353,7 @@ impl FragmentBuilder {
 
     /// Returns the active global cutoff step at snapshot time, if present.
     #[must_use]
-    pub fn active_cutoff(&self) -> Option<(basis::ProofStepId, &BigRational)> {
+    pub fn active_cutoff(&self) -> Option<(basis::ProofStepId, &num_rational::BigRational)> {
         self.active_cutoff.as_ref().map(|(s, r)| (*s, r))
     }
 
@@ -432,8 +429,11 @@ impl FragmentBuilder {
             FragStepKind::Assumption {
                 constraint: basis::ViprConstraintSpec::new(
                     basis::ViprSense::AtMost,
-                    BigRational::from_integer(BigInt::from(floor)),
-                    Some(vec![(col_slot, BigRational::from_integer(BigInt::from(1)))]),
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(floor)),
+                    Some(vec![(
+                        col_slot,
+                        num_rational::BigRational::from_integer(num_bigint::BigInt::from(1)),
+                    )]),
                 ),
                 scope: dag::StepScope::Node(left_child),
             },
@@ -446,8 +446,11 @@ impl FragmentBuilder {
             FragStepKind::Assumption {
                 constraint: basis::ViprConstraintSpec::new(
                     basis::ViprSense::AtLeast,
-                    BigRational::from_integer(BigInt::from(ceil_val)),
-                    Some(vec![(col_slot, BigRational::from_integer(BigInt::from(1)))]),
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(ceil_val)),
+                    Some(vec![(
+                        col_slot,
+                        num_rational::BigRational::from_integer(num_bigint::BigInt::from(1)),
+                    )]),
                 ),
                 scope: dag::StepScope::Node(right_child),
             },
@@ -547,7 +550,7 @@ impl basis::ProofSink for FragmentBuilder {
     fn push_linear(
         &mut self,
         constraint: basis::ViprConstraintSpec,
-        terms: Vec<(Self::Ref, BigRational)>,
+        terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError> {
         let scope = self.current_scope;
         self.push_raw(FragStepKind::Linear { constraint, terms }, scope)
@@ -556,7 +559,7 @@ impl basis::ProofSink for FragmentBuilder {
     fn push_rounded(
         &mut self,
         constraint: basis::ViprConstraintSpec,
-        terms: Vec<(Self::Ref, BigRational)>,
+        terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError> {
         let scope = self.current_scope;
         self.push_raw(FragStepKind::Rounded { constraint, terms }, scope)

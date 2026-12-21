@@ -493,10 +493,9 @@ impl Coverage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, Pricing};
 
-    impl Pricing {
-        pub(crate) fn switch(&mut self, mode: Mode) {
+    impl super::Pricing {
+        pub(crate) fn switch(&mut self, mode: super::Mode) {
             self.weights.switch(mode);
             self.rewritten();
         }

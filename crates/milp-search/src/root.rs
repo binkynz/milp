@@ -10,17 +10,7 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use self::budgets::{
-    apply_before_lp_fixings_to_trail, effective_root_stage_cap_sub, merge_best_incumbent_for_ctx,
-    record_verified_incumbent, resume_point_lb,
-};
-use self::heur_init::init_root_heur_suite;
 pub(crate) use self::schedule::lp_role_setup_sub_ticks;
-use self::stage_before_lp::{BeforeLpStageOutcome, run_stage_before_lp};
-use self::stage_cuts::{CutsStageOutcome, Stage4Entry, Stage4ResumeState, run_stage_cuts};
-use self::stage_handoff::run_stage_handoff;
-use self::stage_heuristics::{HeuristicsStageOutcome, run_stage_heuristics};
-use self::stage_par_root::{ParRootEntry, ParRootStageOutcome, Stage3Entry, run_stage_par_root};
 pub(crate) use self::types::{
     ResumableRootCutSession, RootModelState, RootPrimalDual, RootResumePoint, RootStageResume,
     RootStageSchedule, RootTreeHandoff,
@@ -168,14 +158,15 @@ pub(crate) fn run_root_stage(
     let mut resumed_completion = heur_verify::CompletionAccount::default();
     let mut candidate_ray: Option<proof::Ray> = None;
     let mut resume_point = req_in.state.resume.map(|r| {
-        best_incumbent = merge_best_incumbent_for_ctx(ctx, best_incumbent.take(), r.incumbent);
+        best_incumbent =
+            budgets::merge_best_incumbent_for_ctx(ctx, best_incumbent.take(), r.incumbent);
         resumed_completion = r.completion;
         candidate_ray = r.candidate_ray;
         r.point
     });
     let mut verified_incumbents: Vec<search::IncumbentRecord> = Vec::new();
     if let Some(ref inc) = best_incumbent {
-        record_verified_incumbent(&mut verified_incumbents, inc.clone());
+        budgets::record_verified_incumbent(&mut verified_incumbents, inc.clone());
     }
     let prior_root_lp_sub_ticks = req_in.state.prior_root_lp_sub_ticks;
     targets
@@ -185,7 +176,7 @@ pub(crate) fn run_root_stage(
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(mip_policy, targets.global_clock, req_in.cancel)
     {
-        let resumed_lb = resume_point.as_ref().and_then(resume_point_lb);
+        let resumed_lb = resume_point.as_ref().and_then(budgets::resume_point_lb);
         let suspended = resume_point.map(|point| {
             Box::new(SuspendedRootStage {
                 point,
@@ -204,7 +195,7 @@ pub(crate) fn run_root_stage(
         });
     }
 
-    let root_stage_cap_sub = effective_root_stage_cap_sub(mip_policy);
+    let root_stage_cap_sub = budgets::effective_root_stage_cap_sub(mip_policy);
     let mut main_clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let has_frac_lazy = ctx
@@ -258,7 +249,7 @@ pub(crate) fn run_root_stage(
             parallel_pass_done,
             primary_lp,
         }) => {
-            let suite_driver = init_root_heur_suite(
+            let suite_driver = heur_init::init_root_heur_suite(
                 ctx,
                 mip_policy,
                 rmut.heur_scheduler,
@@ -268,7 +259,7 @@ pub(crate) fn run_root_stage(
                 rmut.best_incumbent.as_ref(),
             );
             let warm_heur_basis = root_basis.clone();
-            Stage4Entry {
+            stage_cuts::Stage4Entry {
                 before_lp_fixings,
                 lowered,
                 final_root_node: *final_root_node,
@@ -280,7 +271,7 @@ pub(crate) fn run_root_stage(
                 suite_driver,
                 warm_heur_basis,
                 primary_lp_opt: primary_lp,
-                resume: Stage4ResumeState {
+                resume: stage_cuts::Stage4ResumeState {
                     root_heur_spent,
                     completed_mask: stage4_completed_mask,
                     stage_used,
@@ -309,7 +300,7 @@ pub(crate) fn run_root_stage(
                         None => {
                             let mut t =
                                 trail::BranchTrail::from_model(km, ctx.objective.base_validity);
-                            apply_before_lp_fixings_to_trail(&mut t, &before_lp_fixings);
+                            budgets::apply_before_lp_fixings_to_trail(&mut t, &before_lp_fixings);
                             let mut lp = session::LpSession::from_lowered(
                                 Arc::clone(&lowered),
                                 mip_policy.lp_bridge,
@@ -335,7 +326,7 @@ pub(crate) fn run_root_stage(
                             rn
                         }
                     };
-                    let suite_driver = init_root_heur_suite(
+                    let suite_driver = heur_init::init_root_heur_suite(
                         ctx,
                         mip_policy,
                         rmut.heur_scheduler,
@@ -345,7 +336,7 @@ pub(crate) fn run_root_stage(
                         rmut.best_incumbent.as_ref(),
                     );
                     (
-                        Stage3Entry {
+                        stage_par_root::Stage3Entry {
                             before_lp_fixings,
                             lowered,
                             primary_lp,
@@ -371,7 +362,7 @@ pub(crate) fn run_root_stage(
                             root_basis,
                             root_lb,
                             root_heur_spent,
-                        }) => ParRootEntry {
+                        }) => stage_par_root::ParRootEntry {
                             before_lp_fixings,
                             resumed_lowered: lowered,
                             resumed_basis: root_basis,
@@ -380,27 +371,38 @@ pub(crate) fn run_root_stage(
                             pre_lp_seed: None,
                             root_heur_spent,
                         },
-                        _ => match run_stage_before_lp(&rctx, &mut rmut)? {
-                            BeforeLpStageOutcome::Continue(blp) => ParRootEntry {
-                                before_lp_fixings: blp.before_lp_fixings,
-                                resumed_lowered: None,
-                                resumed_basis: None,
-                                resumed_lb: None,
-                                warm_basis,
-                                pre_lp_seed: blp.pre_lp_seed,
-                                root_heur_spent: blp.root_heur_spent,
-                            },
-                            BeforeLpStageOutcome::EarlyReturn(out) => return Ok(*out),
+                        _ => match stage_before_lp::run_stage_before_lp(&rctx, &mut rmut)? {
+                            stage_before_lp::BeforeLpStageOutcome::Continue(blp) => {
+                                stage_par_root::ParRootEntry {
+                                    before_lp_fixings: blp.before_lp_fixings,
+                                    resumed_lowered: None,
+                                    resumed_basis: None,
+                                    resumed_lb: None,
+                                    warm_basis,
+                                    pre_lp_seed: blp.pre_lp_seed,
+                                    root_heur_spent: blp.root_heur_spent,
+                                }
+                            }
+                            stage_before_lp::BeforeLpStageOutcome::EarlyReturn(out) => {
+                                return Ok(*out);
+                            }
                         },
                     };
-                    match run_stage_par_root(&rctx, &mut rmut, par_entry, &mut node_allocator)? {
-                        ParRootStageOutcome::ContinueToCuts(entry) => (*entry, false, None),
-                        ParRootStageOutcome::EarlyReturn(out) => return Ok(*out),
+                    match stage_par_root::run_stage_par_root(
+                        &rctx,
+                        &mut rmut,
+                        par_entry,
+                        &mut node_allocator,
+                    )? {
+                        stage_par_root::ParRootStageOutcome::ContinueToCuts(entry) => {
+                            (*entry, false, None)
+                        }
+                        stage_par_root::ParRootStageOutcome::EarlyReturn(out) => return Ok(*out),
                     }
                 }
             };
 
-            match run_stage_cuts(
+            match stage_cuts::run_stage_cuts(
                 &rctx,
                 &mut rmut,
                 stage3_entry,
@@ -408,16 +410,17 @@ pub(crate) fn run_root_stage(
                 resumed_cut_state,
                 &mut node_allocator,
             )? {
-                CutsStageOutcome::ContinueToHeuristics(entry) => *entry,
-                CutsStageOutcome::EarlyReturn(out) => return Ok(*out),
+                stage_cuts::CutsStageOutcome::ContinueToHeuristics(entry) => *entry,
+                stage_cuts::CutsStageOutcome::EarlyReturn(out) => return Ok(*out),
             }
         }
     };
 
-    let handoff_entry = match run_stage_heuristics(&rctx, &mut rmut, stage4_entry)? {
-        HeuristicsStageOutcome::ContinueToHandoff(entry) => *entry,
-        HeuristicsStageOutcome::EarlyReturn(out) => return Ok(*out),
-    };
+    let handoff_entry =
+        match stage_heuristics::run_stage_heuristics(&rctx, &mut rmut, stage4_entry)? {
+            stage_heuristics::HeuristicsStageOutcome::ContinueToHandoff(entry) => *entry,
+            stage_heuristics::HeuristicsStageOutcome::EarlyReturn(out) => return Ok(*out),
+        };
 
-    run_stage_handoff(&rctx, &mut rmut, handoff_entry)
+    stage_handoff::run_stage_handoff(&rctx, &mut rmut, handoff_entry)
 }

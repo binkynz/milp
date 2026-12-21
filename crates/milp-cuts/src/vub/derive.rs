@@ -8,10 +8,7 @@ use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 use milp_model::kernel::{cut_proof as cp, structure};
 
-use super::{ceil_div_i128, iter_all_vubs};
-use crate::env::{
-    self, ModelContext, SeparationScope, column_bound_is_global, is_global_binary_column,
-};
+use crate::env;
 use crate::exact;
 type DerivedVubKey = (column::Id, column::Id, i128, i128);
 type DerivedVubPremise = (Vec<(cp::RowPremise, i128)>, validity::Validity);
@@ -74,7 +71,8 @@ impl DerivedVubIndex {
         Self::from_bases_budgeted(
             problem,
             col_sides,
-            SeparationScope::root(scope_validity, objective::LevelId::new(0)).with_lineage(lineage),
+            env::SeparationScope::root(scope_validity, objective::LevelId::new(0))
+                .with_lineage(lineage),
             bases,
             DerivedWorkMeter::new(u64::MAX, &mut work, None),
         )
@@ -86,7 +84,7 @@ impl DerivedVubIndex {
     pub fn from_bases_budgeted(
         problem: &problem::Problem,
         col_sides: &[exact::BoundSides],
-        scope: SeparationScope<'_>,
+        scope: env::SeparationScope<'_>,
         bases: &[env::BaseInequality],
         meter: DerivedWorkMeter<'_>,
     ) -> Option<Self> {
@@ -143,7 +141,7 @@ impl DerivedVubIndex {
                     continue;
                 }
                 let is_divisible = upper % abs_var == 0 && a_bin % abs_var == 0;
-                if !is_divisible && !is_global_binary_column(problem, bin) {
+                if !is_divisible && !env::is_global_binary_column(problem, bin) {
                     continue;
                 }
                 let Some(scaled_rows) = super::scale_vub_rows_ceil(&base.rows, abs_var) else {
@@ -159,7 +157,7 @@ impl DerivedVubIndex {
                     break 'bases;
                 }
                 *meter.work = meter.work.saturating_add(record_ops);
-                let Some(validity) = (if is_global_binary_column(problem, bin) {
+                let Some(validity) = (if env::is_global_binary_column(problem, bin) {
                     Some(base.validity)
                 } else {
                     env::join_validity(base.validity, scope.validity, scope.lineage)
@@ -168,12 +166,12 @@ impl DerivedVubIndex {
                 };
 
                 if a_var > 0 {
-                    let Some(u0) = ceil_div_i128(upper, abs_var) else {
+                    let Some(u0) = super::ceil_div_i128(upper, abs_var) else {
                         continue;
                     };
                     let Some(u1) = upper
                         .checked_sub(a_bin)
-                        .and_then(|n| ceil_div_i128(n, abs_var))
+                        .and_then(|n| super::ceil_div_i128(n, abs_var))
                     else {
                         continue;
                     };
@@ -259,7 +257,7 @@ impl DerivedVubIndex {
         // over every record already held for that variable.
         let mut held: BTreeMap<DerivedVubKey, Vec<validity::Validity>> = BTreeMap::new();
         let mut seeded: BTreeSet<column::Id> = BTreeSet::new();
-        for (idx, vub) in iter_all_vubs(problem, vubs).enumerate() {
+        for (idx, vub) in super::iter_all_vubs(problem, vubs).enumerate() {
             if clock::CancelToken::any_cancelled(cancel) {
                 return None;
             }
@@ -405,9 +403,9 @@ impl DerivedVubIndex {
     /// [`structure::ImplicationTable`] under `meter`.
     pub fn seed_implications(
         &mut self,
-        model: ModelContext<'_>,
+        model: env::ModelContext<'_>,
         col_sides: &[exact::BoundSides],
-        scope: SeparationScope<'_>,
+        scope: env::SeparationScope<'_>,
         meter: DerivedWorkMeter<'_>,
     ) -> Option<u64> {
         let problem = model.problem;
@@ -426,7 +424,7 @@ impl DerivedVubIndex {
         }
 
         let mut seen_vub: BTreeSet<(DerivedVubKey, ValidityOrdKey)> =
-            iter_all_vubs(problem, &self.table)
+            super::iter_all_vubs(problem, &self.table)
                 .map(|e| {
                     (
                         (e.variable, e.binary, e.factor, e.offset),
@@ -435,7 +433,7 @@ impl DerivedVubIndex {
                 })
                 .collect();
         let mut seen_vlb: BTreeSet<(DerivedVubKey, ValidityOrdKey)> =
-            iter_all_vubs(problem, &self.vlb_table)
+            super::iter_all_vubs(problem, &self.vlb_table)
                 .map(|e| {
                     (
                         (e.variable, e.binary, e.factor, e.offset),
@@ -475,7 +473,7 @@ impl DerivedVubIndex {
             else {
                 continue;
             };
-            if !is_global_binary_column(problem, trig_col) {
+            if !env::is_global_binary_column(problem, trig_col) {
                 let Some(local_joined) = env::join_validity(joined, scope.validity, scope.lineage)
                 else {
                     continue;
@@ -490,7 +488,7 @@ impl DerivedVubIndex {
                     if edge.implied.value >= glob_u {
                         continue;
                     }
-                    if !column_bound_is_global(problem, var, domain::Side::Upper, glob_u) {
+                    if !env::column_bound_is_global(problem, var, domain::Side::Upper, glob_u) {
                         let Some(local_joined) =
                             env::join_validity(joined, scope.validity, scope.lineage)
                         else {
@@ -532,7 +530,7 @@ impl DerivedVubIndex {
                     if edge.implied.value <= glob_l {
                         continue;
                     }
-                    if !column_bound_is_global(problem, var, domain::Side::Lower, glob_l) {
+                    if !env::column_bound_is_global(problem, var, domain::Side::Lower, glob_l) {
                         let Some(local_joined) =
                             env::join_validity(joined, scope.validity, scope.lineage)
                         else {
@@ -572,8 +570,10 @@ impl DerivedVubIndex {
     /// Returns `true` when either the VUB or VLB derived table contains at least one entry.
     #[must_use]
     pub fn has_any(&self, problem: &problem::Problem) -> bool {
-        iter_all_vubs(problem, &self.table).next().is_some()
-            || iter_all_vubs(problem, &self.vlb_table).next().is_some()
+        super::iter_all_vubs(problem, &self.table).next().is_some()
+            || super::iter_all_vubs(problem, &self.vlb_table)
+                .next()
+                .is_some()
     }
 
     pub(crate) fn lookup(

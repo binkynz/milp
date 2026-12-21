@@ -6,24 +6,19 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
-use super::steering::{
-    Pass2ResumeOutcome, ROOT_PARALLEL_THRESHOLD_TICKS, SINGLE_THREAD_LP_BURST_TICKS,
-    SteeringRequest, can_short_circuit_to_cuts, run_single_thread_steering_heuristics,
-    solve_pass2_with_optional_presolve_resume,
-};
-use super::{ParRootContinuation, ParRootOutcome, ParRootRequest, ParRootState, ParRootTargets};
+use super::steering;
 use crate::{self as search, pure_lp, root_cuts};
 
 pub(super) enum OpeningOutcome {
-    Done(ParRootOutcome),
-    Continue(Box<ParRootState>),
+    Done(super::ParRootOutcome),
+    Continue(Box<super::ParRootState>),
 }
 
 pub(super) fn run_opening_lp(
-    req_in: &ParRootRequest<'_>,
-    targets: &mut ParRootTargets<'_>,
+    req_in: &super::ParRootRequest<'_>,
+    targets: &mut super::ParRootTargets<'_>,
     pre_lp_seed: Option<&[i64]>,
-    acc: ParRootState,
+    acc: super::ParRootState,
     effective_workers: usize,
 ) -> Result<OpeningOutcome, search::SearchError> {
     let ctx = req_in.ctx;
@@ -42,7 +37,7 @@ pub(super) fn run_opening_lp(
     let par_pol = &mip_policy.search.par_root;
     let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
     let prob = &ctx.problems.problem;
-    let ParRootState {
+    let super::ParRootState {
         mut best_incumbent,
         mut best_safe_bound,
         mut best_basis,
@@ -59,7 +54,7 @@ pub(super) fn run_opening_lp(
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, global_clock, cancel)
         {
-            return Ok(OpeningOutcome::Done(ParRootOutcome::Stopped {
+            return Ok(OpeningOutcome::Done(super::ParRootOutcome::Stopped {
                 reason,
                 best_dual_bound: best_safe_bound,
                 incumbent: best_incumbent,
@@ -72,16 +67,16 @@ pub(super) fn run_opening_lp(
         let burst_cap =
             if (par_pol.enabled.is_on() && effective_workers > 1) || best_incumbent.is_none() {
                 let burst_ticks = if par_pol.enabled.is_on() && effective_workers > 1 {
-                    ROOT_PARALLEL_THRESHOLD_TICKS
+                    steering::ROOT_PARALLEL_THRESHOLD_TICKS
                 } else {
-                    SINGLE_THREAD_LP_BURST_TICKS
+                    steering::SINGLE_THREAD_LP_BURST_TICKS
                 };
                 Some(policy::DetBudget::from_ticks(burst_ticks).sub_ticks())
             } else {
                 None
             };
         let warm_cap = Some(burst_cap.unwrap_or_else(|| {
-            policy::DetBudget::from_ticks(SINGLE_THREAD_LP_BURST_TICKS).sub_ticks()
+            policy::DetBudget::from_ticks(steering::SINGLE_THREAD_LP_BURST_TICKS).sub_ticks()
         }));
         let warm_req = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), warm_cap);
         let warm_out = if let Some(rem) = global_rem {
@@ -113,7 +108,7 @@ pub(super) fn run_opening_lp(
                 search::check_budget(mip_policy, global_clock, cancel)
             {
                 primary_lp.discard_pending_presolve_warm();
-                return Ok(OpeningOutcome::Done(ParRootOutcome::Stopped {
+                return Ok(OpeningOutcome::Done(super::ParRootOutcome::Stopped {
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
@@ -162,7 +157,7 @@ pub(super) fn run_opening_lp(
                 search::check_budget(mip_policy, global_clock, cancel)
             {
                 primary_lp.discard_pending_presolve_warm();
-                return Ok(OpeningOutcome::Done(ParRootOutcome::Stopped {
+                return Ok(OpeningOutcome::Done(super::ParRootOutcome::Stopped {
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
@@ -214,7 +209,7 @@ pub(super) fn run_opening_lp(
 
             match out {
                 session::LpOutcome::Infeasible { verified: true, .. } => {
-                    return Ok(OpeningOutcome::Done(ParRootOutcome::Infeasible));
+                    return Ok(OpeningOutcome::Done(super::ParRootOutcome::Infeasible));
                 }
                 session::LpOutcome::Infeasible {
                     verified: false, ..
@@ -293,10 +288,10 @@ pub(super) fn run_opening_lp(
                             if let Some(rc) = primary_lp.take_reduced_costs() {
                                 best_reduced_costs = Some(rc);
                             }
-                            return Ok(OpeningOutcome::Done(ParRootOutcome::Unbounded {
+                            return Ok(OpeningOutcome::Done(super::ParRootOutcome::Unbounded {
                                 ray: Some(ray.clone()),
                                 incumbent: best_incumbent.clone(),
-                                continuation: Box::new(ParRootContinuation {
+                                continuation: Box::new(super::ParRootContinuation {
                                     primals: Some(primal.clone()),
                                     steering_primals: Some(primal.clone()),
                                     basis: best_basis,
@@ -315,8 +310,8 @@ pub(super) fn run_opening_lp(
                     settled_primals = Some(primal.clone());
                     steering_primals = Some(primal.clone());
                     if par_pol.enabled.is_off() || effective_workers == 1 {
-                        return Ok(OpeningOutcome::Done(ParRootOutcome::ContinueToCuts(
-                            Box::new(ParRootContinuation {
+                        return Ok(OpeningOutcome::Done(super::ParRootOutcome::ContinueToCuts(
+                            Box::new(super::ParRootContinuation {
                                 primals: settled_primals,
                                 steering_primals,
                                 basis: best_basis,
@@ -371,7 +366,7 @@ pub(super) fn run_opening_lp(
                         }
                     }
                     if cause == milp_simplex::solve::Cause::Cancelled {
-                        return Ok(OpeningOutcome::Done(ParRootOutcome::Stopped {
+                        return Ok(OpeningOutcome::Done(super::ParRootOutcome::Stopped {
                             reason: clock::StopReason::Cancelled,
                             best_dual_bound: best_safe_bound,
                             incumbent: best_incumbent,
@@ -394,17 +389,21 @@ pub(super) fn run_opening_lp(
                 search::check_budget(mip_policy, global_clock, cancel)
             {
                 primary_lp.discard_pending_presolve_warm();
-                return Ok(OpeningOutcome::Done(ParRootOutcome::Stopped {
+                return Ok(OpeningOutcome::Done(super::ParRootOutcome::Stopped {
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
                     candidate_ray,
                 }));
             }
-            if can_short_circuit_to_cuts(prob, best_safe_bound.as_ref(), best_incumbent.as_ref()) {
+            if steering::can_short_circuit_to_cuts(
+                prob,
+                best_safe_bound.as_ref(),
+                best_incumbent.as_ref(),
+            ) {
                 primary_lp.discard_pending_presolve_warm();
-                return Ok(OpeningOutcome::Done(ParRootOutcome::ContinueToCuts(
-                    Box::new(ParRootContinuation {
+                return Ok(OpeningOutcome::Done(super::ParRootOutcome::ContinueToCuts(
+                    Box::new(super::ParRootContinuation {
                         primals: settled_primals,
                         steering_primals,
                         basis: best_basis,
@@ -415,8 +414,8 @@ pub(super) fn run_opening_lp(
                     }),
                 )));
             }
-            best_incumbent = run_single_thread_steering_heuristics(
-                SteeringRequest {
+            best_incumbent = steering::run_single_thread_steering_heuristics(
+                steering::SteeringRequest {
                     ctx,
                     mip_policy,
                     steering_primals: steering_primals.as_deref(),
@@ -439,17 +438,21 @@ pub(super) fn run_opening_lp(
                 search::check_budget(mip_policy, global_clock, cancel)
             {
                 primary_lp.discard_pending_presolve_warm();
-                return Ok(OpeningOutcome::Done(ParRootOutcome::Stopped {
+                return Ok(OpeningOutcome::Done(super::ParRootOutcome::Stopped {
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
                     candidate_ray,
                 }));
             }
-            if can_short_circuit_to_cuts(prob, best_safe_bound.as_ref(), best_incumbent.as_ref()) {
+            if steering::can_short_circuit_to_cuts(
+                prob,
+                best_safe_bound.as_ref(),
+                best_incumbent.as_ref(),
+            ) {
                 primary_lp.discard_pending_presolve_warm();
-                return Ok(OpeningOutcome::Done(ParRootOutcome::ContinueToCuts(
-                    Box::new(ParRootContinuation {
+                return Ok(OpeningOutcome::Done(super::ParRootOutcome::ContinueToCuts(
+                    Box::new(super::ParRootContinuation {
                         primals: settled_primals,
                         steering_primals,
                         basis: best_basis,
@@ -463,7 +466,7 @@ pub(super) fn run_opening_lp(
             let t1 = det_clock.spent_sub_ticks();
             let rem_after = search::remaining_work_sub_ticks(mip_policy, global_clock);
             let req2 = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
-            let pass2 = solve_pass2_with_optional_presolve_resume(
+            let pass2 = steering::solve_pass2_with_optional_presolve_resume(
                 primary_lp,
                 req2,
                 rem_after,
@@ -484,7 +487,7 @@ pub(super) fn run_opening_lp(
             )));
             match out2 {
                 session::LpOutcome::Infeasible { verified: true, .. } => {
-                    return Ok(OpeningOutcome::Done(ParRootOutcome::Infeasible));
+                    return Ok(OpeningOutcome::Done(super::ParRootOutcome::Infeasible));
                 }
                 session::LpOutcome::Infeasible {
                     verified: false, ..
@@ -564,10 +567,10 @@ pub(super) fn run_opening_lp(
                             if let Some(rc) = primary_lp.take_reduced_costs() {
                                 best_reduced_costs = Some(rc);
                             }
-                            return Ok(OpeningOutcome::Done(ParRootOutcome::Unbounded {
+                            return Ok(OpeningOutcome::Done(super::ParRootOutcome::Unbounded {
                                 ray: Some(ray.clone()),
                                 incumbent: best_incumbent.clone(),
-                                continuation: Box::new(ParRootContinuation {
+                                continuation: Box::new(super::ParRootContinuation {
                                     primals: Some(primal.clone()),
                                     steering_primals: Some(primal.clone()),
                                     basis: best_basis,
@@ -589,16 +592,16 @@ pub(super) fn run_opening_lp(
                 }
                 session::LpOutcome::Unsolved { cause, bound } => {
                     let allow_post_cert = match pass2_mode {
-                        Pass2ResumeOutcome::Standard => true,
-                        Pass2ResumeOutcome::ResumedActive => {
+                        steering::Pass2ResumeOutcome::Standard => true,
+                        steering::Pass2ResumeOutcome::ResumedActive => {
                             search::remaining_work_sub_ticks(mip_policy, global_clock) != Some(0)
                         }
-                        Pass2ResumeOutcome::ResumedBudget(_)
-                        | Pass2ResumeOutcome::ResumedExpired => false,
+                        steering::Pass2ResumeOutcome::ResumedBudget(_)
+                        | steering::Pass2ResumeOutcome::ResumedExpired => false,
                     };
                     let effective_bound = if let Some(sb) = bound {
                         Some(sb.value())
-                    } else if let Pass2ResumeOutcome::ResumedBudget(lifted) = pass2_mode {
+                    } else if let steering::Pass2ResumeOutcome::ResumedBudget(lifted) = pass2_mode {
                         lifted
                     } else if allow_post_cert
                         && cause != milp_simplex::solve::Cause::Cancelled
@@ -640,7 +643,7 @@ pub(super) fn run_opening_lp(
                         }
                     }
                     if cause == milp_simplex::solve::Cause::Cancelled {
-                        return Ok(OpeningOutcome::Done(ParRootOutcome::Stopped {
+                        return Ok(OpeningOutcome::Done(super::ParRootOutcome::Stopped {
                             reason: clock::StopReason::Cancelled,
                             best_dual_bound: best_safe_bound,
                             incumbent: best_incumbent,
@@ -656,7 +659,7 @@ pub(super) fn run_opening_lp(
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, global_clock, cancel)
             {
-                return Ok(OpeningOutcome::Done(ParRootOutcome::Stopped {
+                return Ok(OpeningOutcome::Done(super::ParRootOutcome::Stopped {
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
@@ -666,7 +669,7 @@ pub(super) fn run_opening_lp(
         }
     }
 
-    Ok(OpeningOutcome::Continue(Box::new(ParRootState {
+    Ok(OpeningOutcome::Continue(Box::new(super::ParRootState {
         best_incumbent,
         best_safe_bound,
         best_basis,

@@ -1,6 +1,5 @@
 //! Variable placement, bound flips, and primal basis exchanges over a `Partition`.
 
-use super::{Partition, Status};
 use crate::index::Key as _;
 use crate::model::column;
 use crate::session;
@@ -12,7 +11,7 @@ use crate::{scale, slot};
 // its status names, and the basics move with every change to the nonbasics or to the basis.
 pub(crate) struct Placement<'s> {
     domain: &'s mut domain::Domain,
-    partition: &'s mut Partition,
+    partition: &'s mut super::Partition,
     nonbasic: &'s mut nonbasic::Nonbasic,
     primal: &'s mut primal::Primal,
     price: &'s price::Price,
@@ -23,14 +22,14 @@ pub(crate) struct Placement<'s> {
 pub(crate) struct PrimalExchange {
     pub(crate) position: slot::Position,
     pub(crate) entering: slot::Var,
-    pub(crate) side: Status,
+    pub(crate) side: super::Status,
     pub(crate) movement_sign: f64,
 }
 
 impl<'s> Placement<'s> {
     pub(in crate::state) fn new(
         domain: &'s mut domain::Domain,
-        partition: &'s mut Partition,
+        partition: &'s mut super::Partition,
         nonbasic: &'s mut nonbasic::Nonbasic,
         primal: &'s mut primal::Primal,
         price: &'s price::Price,
@@ -63,9 +62,9 @@ impl<'s> Placement<'s> {
         let basic = self.partition.is_basic(var)?;
         if !basic && (was_fixed || bounds.is_fixed()) {
             let side = if self.price.reduced(var)? >= 0.0 {
-                Status::Lower
+                super::Status::Lower
             } else {
-                Status::Upper
+                super::Status::Upper
             };
             self.partition.rest(var, side)?;
         }
@@ -80,7 +79,10 @@ impl<'s> Placement<'s> {
     }
 
     // A whole new basis, as a snapshot describes it; the factor is the caller's to rebuild.
-    pub(crate) fn restore(&mut self, partition: Partition) -> Result<(), session::InvariantError> {
+    pub(crate) fn restore(
+        &mut self,
+        partition: super::Partition,
+    ) -> Result<(), session::InvariantError> {
         *self.partition = partition;
         self.nonbasic.refill(self.partition)?;
         self.moved.lose();
@@ -118,7 +120,7 @@ impl<'s> Placement<'s> {
     pub(crate) fn set_side_preserving_value(
         &mut self,
         var: slot::Var,
-        side: Status,
+        side: super::Status,
     ) -> Result<(), session::InvariantError> {
         self.partition.rest(var, side)
     }
@@ -153,8 +155,8 @@ impl<'s> Placement<'s> {
 
         let d = self.price.reduced(var)?;
         let side = match self.partition.status(var)? {
-            Status::Lower if d < -tolerance => Status::Upper,
-            Status::Upper if d > tolerance => Status::Lower,
+            super::Status::Lower if d < -tolerance => super::Status::Upper,
+            super::Status::Upper if d > tolerance => super::Status::Lower,
             _ => return Ok(false),
         };
         self.partition.rest(var, side)?;
@@ -169,7 +171,7 @@ impl<'s> Placement<'s> {
         &mut self,
         var: slot::Var,
         column: &scattered::Scattered<slot::Position>,
-        side: Status,
+        side: super::Status,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "state::flip_primal",
@@ -193,9 +195,9 @@ impl<'s> Placement<'s> {
     ) -> Result<u32, session::InvariantError> {
         for &var in vars {
             let side = match self.partition.status(var)? {
-                Status::Lower => Status::Upper,
-                Status::Upper => Status::Lower,
-                Status::Basic(_) => {
+                super::Status::Lower => super::Status::Upper,
+                super::Status::Upper => super::Status::Lower,
+                super::Status::Basic(_) => {
                     return Err(session::InvariantError {
                         at: "state::flip on a basic",
                     });
@@ -218,7 +220,7 @@ impl<'s> Placement<'s> {
         position: slot::Position,
         entering: slot::Var,
         column: &scattered::Scattered<slot::Position>,
-        side: Status,
+        side: super::Status,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "state::pivot" };
         if self.partition.is_basic(entering)? {
@@ -289,7 +291,7 @@ impl<'s> Placement<'s> {
     pub(crate) fn rest(
         &mut self,
         var: slot::Var,
-        side: Status,
+        side: super::Status,
     ) -> Result<(), session::InvariantError> {
         self.partition.rest(var, side)?;
         let (before, after) = self.settle_moving(var)?;

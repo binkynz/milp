@@ -2,21 +2,16 @@
 
 use milp_model::kernel::cut;
 
-use super::{
-    AUXILIARY_FAMILY_SHARE, CONDITIONAL_FAMILY_SHARE, COOLDOWN_ZERO_ROUNDS, CUT_TO_LP_RATE_DEN,
-    CUT_TO_LP_RATE_NUM, ContextMode, CutLoopController, EXPLORATION_FAMILY_DIVISOR_CAP,
-    EXPLORATION_ROUNDS, MAX_COOLDOWN_EXP, MAX_STARVED_GRACE_ROUNDS, MIN_FAMILY_FLOOR_WORK,
-    PRIMARY_FAMILY_SHARE_NUM, RETIRE_ZERO_ROUNDS, ROOT_BASE_FLOOR, RoundBudget,
-    STRUCTURAL_FAMILY_SHARE, TINY_WORK_FLOOR,
-};
 use crate::settings;
 
-impl CutLoopController {
+impl super::CutLoopController {
     /// Root work a family is funded with: its measured cost per accepted cut while its latest
     /// yielding round moved the bound past tail-off, else zero.
     #[must_use]
     pub fn funding_floor(&self, slot: cut::SeparatorSlot) -> u64 {
-        if self.shape.mode != ContextMode::Root || !self.scheduling.funded_families.contains(slot) {
+        if self.shape.mode != super::ContextMode::Root
+            || !self.scheduling.funded_families.contains(slot)
+        {
             return 0;
         }
         self.scheduling
@@ -104,16 +99,16 @@ impl CutLoopController {
         }
     }
 
-    /// Returns the current round [`RoundBudget`] combining smooth ROI scaling, cut cap, and
+    /// Returns the current round [`super::RoundBudget`] combining smooth ROI scaling, cut cap, and
     /// nonzero limits without any abrupt row-count cutoffs.
     #[must_use]
-    pub fn next_round_budget(&self) -> RoundBudget {
+    pub fn next_round_budget(&self) -> super::RoundBudget {
         if !self.state.cuts_active || self.ledger.remaining_total_work == 0 {
-            return RoundBudget::new(0, 0, 0);
+            return super::RoundBudget::new(0, 0, 0);
         }
         let base_cuts = u64::from(self.cfg.policy.budget.cuts_cap.get());
         let cuts_scaled = match self.shape.mode {
-            ContextMode::Root => {
+            super::ContextMode::Root => {
                 // Allow up to ~1.5% (`rows / 64`) of LP rows per root round, floored at
                 // `base_cuts` and capped at `2 * base_cuts` so large LPs tighten smoothly
                 // without bloating small or medium models.
@@ -121,7 +116,7 @@ impl CutLoopController {
                 let root_target = prop.clamp(base_cuts, base_cuts.saturating_mul(2));
                 usize::try_from(root_target).unwrap_or(128).max(1)
             }
-            ContextMode::TreeNode { .. } => {
+            super::ContextMode::TreeNode { .. } => {
                 let scaled = base_cuts.saturating_mul(self.shape.roi_factor_ppm) / 1_000_000;
                 usize::try_from(scaled).unwrap_or(64).max(1)
             }
@@ -134,15 +129,15 @@ impl CutLoopController {
             .saturating_mul(usize::try_from(self.cfg.policy.budget.nnz_mult.get()).unwrap_or(8));
 
         let (floor, raw_round_budget) = match self.shape.mode {
-            ContextMode::Root => {
+            super::ContextMode::Root => {
                 let lp_anchor = self.ledger.lp_work_rolling.max(self.ledger.lp_work_initial);
-                let floor = (lp_anchor / 2).clamp(TINY_WORK_FLOOR, ROOT_BASE_FLOOR);
+                let floor = (lp_anchor / 2).clamp(super::TINY_WORK_FLOOR, super::ROOT_BASE_FLOOR);
                 let lp_cut_equiv =
-                    lp_anchor.saturating_mul(CUT_TO_LP_RATE_NUM) / CUT_TO_LP_RATE_DEN;
+                    lp_anchor.saturating_mul(super::CUT_TO_LP_RATE_NUM) / super::CUT_TO_LP_RATE_DEN;
                 let raw = lp_cut_equiv.saturating_add(floor);
                 (floor, raw)
             }
-            ContextMode::TreeNode { .. } => {
+            super::ContextMode::TreeNode { .. } => {
                 let rounds_left = u64::from(
                     self.effective_max_rounds()
                         .saturating_sub(self.state.counters.rounds_completed)
@@ -151,12 +146,12 @@ impl CutLoopController {
                 let horizon = rounds_left.min(4);
                 let raw = (self.ledger.remaining_total_work / horizon).max(
                     self.ledger.remaining_total_work.min(
-                        MIN_FAMILY_FLOOR_WORK
+                        super::MIN_FAMILY_FLOOR_WORK
                             .saturating_mul(u64::from(self.cfg.families.count().max(1))),
                     ),
                 );
                 let floor = (self.cfg.policy.budget.work_cap_floor.sub_ticks() / 4)
-                    .max(MIN_FAMILY_FLOOR_WORK);
+                    .max(super::MIN_FAMILY_FLOOR_WORK);
                 (floor, raw)
             }
         };
@@ -164,8 +159,9 @@ impl CutLoopController {
             .ledger
             .cumulative_lp_work
             .max(self.ledger.lp_work_initial);
-        let lp_ref_cut =
-            (lp_ref.saturating_mul(CUT_TO_LP_RATE_NUM) / CUT_TO_LP_RATE_DEN).max(floor);
+        let lp_ref_cut = (lp_ref.saturating_mul(super::CUT_TO_LP_RATE_NUM)
+            / super::CUT_TO_LP_RATE_DEN)
+            .max(floor);
         let per_round_work = if self.state.totals.work_spent <= lp_ref_cut {
             raw_round_budget
         } else {
@@ -183,7 +179,7 @@ impl CutLoopController {
             .fold(0_u64, u64::saturating_add)
             .min(self.ledger.remaining_total_work);
 
-        RoundBudget::new(cuts_scaled, nnz_cap.max(1), per_round_work.max(funded))
+        super::RoundBudget::new(cuts_scaled, nnz_cap.max(1), per_round_work.max(funded))
     }
 
     /// Records per-family yields observed during a round so unproductive separators enter a bounded
@@ -231,7 +227,7 @@ impl CutLoopController {
                     .family_starved_grace
                     .get(idx)
                     .copied()
-                    .is_some_and(|g| g < MAX_STARVED_GRACE_ROUNDS);
+                    .is_some_and(|g| g < super::MAX_STARVED_GRACE_ROUNDS);
                 if self.scheduling.starved_families.contains(slot) && grace_avail {
                     if let Some(grace) = self.scheduling.family_starved_grace.get_mut(idx) {
                         *grace = grace.saturating_add(1);
@@ -242,13 +238,13 @@ impl CutLoopController {
                     }
                 } else if let Some(track) = self.state.family_track_mut(slot) {
                     track.zero_streak = track.zero_streak.saturating_add(1);
-                    if track.zero_streak >= RETIRE_ZERO_ROUNDS {
+                    if track.zero_streak >= super::RETIRE_ZERO_ROUNDS {
                         track.cooldown_left = 0;
-                    } else if track.zero_streak >= COOLDOWN_ZERO_ROUNDS {
+                    } else if track.zero_streak >= super::COOLDOWN_ZERO_ROUNDS {
                         let exp = track
                             .zero_streak
-                            .saturating_sub(COOLDOWN_ZERO_ROUNDS)
-                            .min(MAX_COOLDOWN_EXP);
+                            .saturating_sub(super::COOLDOWN_ZERO_ROUNDS)
+                            .min(super::MAX_COOLDOWN_EXP);
                         track.cooldown_left = 1_u32 << exp;
                     }
                 }
@@ -301,7 +297,7 @@ impl CutLoopController {
                     let track = self.state.family_track(**slot);
                     let streak = track.zero_streak;
                     let cd_left = track.cooldown_left;
-                    let resting = streak >= RETIRE_ZERO_ROUNDS
+                    let resting = streak >= super::RETIRE_ZERO_ROUNDS
                         || cd_left > 0
                         || (**slot == cut::SeparatorSlot::Gomory && !self.allows_gomory());
                     let pure_int_empty = matches!(
@@ -316,9 +312,9 @@ impl CutLoopController {
         )
         .unwrap_or(1)
         .max(1);
-        let per_floor = (total_round_work / funded_count).min(MIN_FAMILY_FLOOR_WORK);
-        let exploration = self.state.counters.rounds_completed < EXPLORATION_ROUNDS;
-        let explore_divisor = funded_count.clamp(1, EXPLORATION_FAMILY_DIVISOR_CAP);
+        let per_floor = (total_round_work / funded_count).min(super::MIN_FAMILY_FLOOR_WORK);
+        let exploration = self.state.counters.rounds_completed < super::EXPLORATION_ROUNDS;
+        let explore_divisor = funded_count.clamp(1, super::EXPLORATION_FAMILY_DIVISOR_CAP);
         let equal_share = (total_round_work / explore_divisor).max(per_floor);
 
         // Smooth distribution: divide surplus proportionally by base weight + yield + dual gain
@@ -330,12 +326,16 @@ impl CutLoopController {
             let base_w = match slot {
                 cut::SeparatorSlot::Mir
                 | cut::SeparatorSlot::Knapsack
-                | cut::SeparatorSlot::Gomory => PRIMARY_FAMILY_SHARE_NUM,
+                | cut::SeparatorSlot::Gomory => super::PRIMARY_FAMILY_SHARE_NUM,
                 cut::SeparatorSlot::Clique | cut::SeparatorSlot::ZeroHalf => {
-                    STRUCTURAL_FAMILY_SHARE
+                    super::STRUCTURAL_FAMILY_SHARE
                 }
-                cut::SeparatorSlot::Flow | cut::SeparatorSlot::StrongCg => CONDITIONAL_FAMILY_SHARE,
-                cut::SeparatorSlot::Implied | cut::SeparatorSlot::Cglp => AUXILIARY_FAMILY_SHARE,
+                cut::SeparatorSlot::Flow | cut::SeparatorSlot::StrongCg => {
+                    super::CONDITIONAL_FAMILY_SHARE
+                }
+                cut::SeparatorSlot::Implied | cut::SeparatorSlot::Cglp => {
+                    super::AUXILIARY_FAMILY_SHARE
+                }
             };
             let is_pure_int = matches!(
                 slot,
@@ -346,7 +346,7 @@ impl CutLoopController {
             let track = self.state.family_track(slot);
             let streak_u32 = track.zero_streak;
             let cd_left = track.cooldown_left;
-            let resting = streak_u32 >= RETIRE_ZERO_ROUNDS
+            let resting = streak_u32 >= super::RETIRE_ZERO_ROUNDS
                 || cd_left > 0
                 || (slot == cut::SeparatorSlot::Gomory && !self.allows_gomory());
             let streak = u64::from(streak_u32);
@@ -355,12 +355,12 @@ impl CutLoopController {
             let (raw_w, raw_floor) = if resting {
                 (0, 0)
             } else if (self.state.counters.rounds_completed == 0
-                && streak_u32 < COOLDOWN_ZERO_ROUNDS)
+                && streak_u32 < super::COOLDOWN_ZERO_ROUNDS)
                 || streak == 0
             {
                 let bonus_cap = match self.shape.mode {
-                    ContextMode::Root => 16_u64,
-                    ContextMode::TreeNode { .. } => 128_u64,
+                    super::ContextMode::Root => 16_u64,
+                    super::ContextMode::TreeNode { .. } => 128_u64,
                 };
                 let gain_bonus = (dual_gain / 25).min(400);
                 let bonus = applied

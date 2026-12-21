@@ -16,11 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::space::validity;
 use milp_model::kernel::{cut_proof as cp, structure};
 
-use self::emit::{
-    CliqueProofSpec, build_clique_cut, build_triangle_clique_cut, separate_odd_cycles,
-    shared_clique_rows,
-};
-use self::graph::ConflictAdj;
 use crate::env as separate;
 
 const MIN_VIOL: f64 = 1e-6;
@@ -37,7 +32,7 @@ pub fn separate(
     }
 
     let mut work = 0_u64;
-    let Some(graph) = ConflictAdj::from_structure_and_bases(env, bases, &mut work) else {
+    let Some(graph) = graph::ConflictAdj::from_structure_and_bases(env, bases, &mut work) else {
         return separate::SeparationResult::cancelled(Vec::new(), work);
     };
     let min_eff = env.control.settings.structural.min_efficacy.approximate();
@@ -74,10 +69,10 @@ pub fn separate(
         if sum > 1.0 + min_viol {
             let key = (entry.members.clone(), 1_i128);
             if !seen_cuts.contains(&key)
-                && let Some(cut_obj) = build_clique_cut(
+                && let Some(cut_obj) = emit::build_clique_cut(
                     env,
                     &key.0,
-                    CliqueProofSpec {
+                    emit::CliqueProofSpec {
                         rows: &entry.rows,
                         col_premises: &entry.col_premises,
                         divisor: entry.divisor,
@@ -195,13 +190,13 @@ pub fn separate(
 
         if clique.len() >= 3 && sum > 1.0 + min_viol {
             clique.sort();
-            let common_rows = shared_clique_rows(&graph, &clique);
+            let common_rows = emit::shared_clique_rows(&graph, &clique);
             if seen_cuts.insert((clique.clone(), 1)) {
                 if !common_rows.is_empty() {
-                    if let Some(cut_obj) = build_clique_cut(
+                    if let Some(cut_obj) = emit::build_clique_cut(
                         env,
                         &clique,
-                        CliqueProofSpec {
+                        emit::CliqueProofSpec {
                             rows: &common_rows,
                             col_premises: &[],
                             divisor: 1,
@@ -213,15 +208,16 @@ pub fn separate(
                         cuts.push(cut_obj);
                     }
                 } else if clique.len() == 3 {
-                    if let Some(cut_obj) = build_triangle_clique_cut(env, &clique, &graph, min_eff)
+                    if let Some(cut_obj) =
+                        emit::build_triangle_clique_cut(env, &clique, &graph, min_eff)
                     {
                         cuts.push(cut_obj);
                     }
                 } else if !env.is_certified_vipr()
-                    && let Some(cut_obj) = build_clique_cut(
+                    && let Some(cut_obj) = emit::build_clique_cut(
                         env,
                         &clique,
-                        CliqueProofSpec {
+                        emit::CliqueProofSpec {
                             rows: &[],
                             col_premises: &[],
                             divisor: 1,
@@ -239,7 +235,7 @@ pub fn separate(
 
     // Pass 3: separate violated odd-cycle cuts via shortest-path BFS on the bipartite double cover.
     if !env.is_cancelled() && work < env.control.budget {
-        let odd_cuts = separate_odd_cycles(
+        let odd_cuts = emit::separate_odd_cycles(
             env,
             &graph,
             &candidates,

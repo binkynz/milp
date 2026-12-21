@@ -6,10 +6,6 @@ use milp_core::{domain, problem};
 use milp_model::kernel;
 
 use super::super::{math, record};
-use super::{
-    Formula, Guard, ParallelMerge, Transform, WorkingCardinality, WorkingIndicator,
-    WorkingObjective, WorkingRow,
-};
 
 /// Column domains, integrality, elimination state, protection guards, and lock counts.
 #[derive(Clone, Debug)]
@@ -25,7 +21,7 @@ pub struct ColumnStore {
     /// True once a column has been fixed, substituted, merged, or dominated.
     pub eliminated: Vec<bool>,
     /// Column protection guards (e.g. non-eliminable holds/lazy/tie columns).
-    pub col_guards: Vec<Guard>,
+    pub col_guards: Vec<super::Guard>,
     /// Recomputed global constraint+objective lock counts across ALL active forms.
     pub locks: Vec<kernel::structure::LockCounts>,
     /// Columns appearing in pinned objective level rows or tie orders.
@@ -51,13 +47,13 @@ pub struct FormulationStore {
     /// Reference constraint count of original problem.
     pub num_orig_constraints: usize,
     /// Working linear constraints.
-    pub rows: Vec<WorkingRow>,
+    pub rows: Vec<super::WorkingRow>,
     /// Working native indicator constraints.
-    pub indicators: Vec<WorkingIndicator>,
+    pub indicators: Vec<super::WorkingIndicator>,
     /// Working native cardinality constraints.
-    pub cardinalities: Vec<WorkingCardinality>,
+    pub cardinalities: Vec<super::WorkingCardinality>,
     /// Working objectives preserving exact multi-level objective shifts.
-    pub objectives: Vec<WorkingObjective>,
+    pub objectives: Vec<super::WorkingObjective>,
     /// Original constraint slot -> owning working row index.
     pub orig_row_map: Vec<Option<usize>>,
     /// Synthesized row slot (`BinaryEquivalent` order) -> working row index.
@@ -75,7 +71,7 @@ pub struct FormulationStore {
 #[derive(Clone, Debug, Default)]
 pub struct TransformLog {
     /// Combined chronological variable-elimination transforms (substitutions and merges).
-    pub transforms: Vec<Transform>,
+    pub transforms: Vec<super::Transform>,
     /// Column fixing reason for eliminated fixed columns.
     pub col_fixings: Vec<Option<record::Fixing>>,
     /// Dominated fixed value assignment records `(col_slot, value)`.
@@ -94,34 +90,34 @@ impl TransformLog {
     }
 
     /// Appends an affine substitution transform in chronological elimination order.
-    pub fn push_substitute(&mut self, formula: Formula) {
-        self.transforms.push(Transform::Substitute(formula));
+    pub fn push_substitute(&mut self, formula: super::Formula) {
+        self.transforms.push(super::Transform::Substitute(formula));
     }
 
     /// Appends a parallel column merge transform in chronological elimination order.
-    pub fn push_merge(&mut self, merge: ParallelMerge) {
-        self.transforms.push(Transform::Merge(merge));
+    pub fn push_merge(&mut self, merge: super::ParallelMerge) {
+        self.transforms.push(super::Transform::Merge(merge));
     }
 
     /// Iterates over recorded substitution formulas in chronological elimination order.
-    pub fn substitutions(&self) -> impl Iterator<Item = &Formula> {
+    pub fn substitutions(&self) -> impl Iterator<Item = &super::Formula> {
         self.transforms.iter().filter_map(|t| match t {
-            Transform::Substitute(f) => Some(f),
-            Transform::Merge(_) => None,
+            super::Transform::Substitute(f) => Some(f),
+            super::Transform::Merge(_) => None,
         })
     }
 
     /// Iterates over recorded parallel merges in chronological elimination order.
-    pub fn merges(&self) -> impl Iterator<Item = &ParallelMerge> {
+    pub fn merges(&self) -> impl Iterator<Item = &super::ParallelMerge> {
         self.transforms.iter().filter_map(|t| match t {
-            Transform::Merge(m) => Some(m),
-            Transform::Substitute(_) => None,
+            super::Transform::Merge(m) => Some(m),
+            super::Transform::Substitute(_) => None,
         })
     }
 
     /// Materializes a cloned vector of recorded substitution formulas in elimination order.
     #[must_use]
-    pub fn substitutions_vec(&self) -> Vec<Formula> {
+    pub fn substitutions_vec(&self) -> Vec<super::Formula> {
         self.substitutions().cloned().collect()
     }
 
@@ -212,13 +208,13 @@ impl super::Working {
 
     /// Borrows working linear rows.
     #[must_use]
-    pub fn rows(&self) -> &[WorkingRow] {
+    pub fn rows(&self) -> &[super::WorkingRow] {
         &self.form.rows
     }
 
     /// Borrows working native indicators.
     #[must_use]
-    pub fn indicators(&self) -> &[WorkingIndicator] {
+    pub fn indicators(&self) -> &[super::WorkingIndicator] {
         &self.form.indicators
     }
 
@@ -230,27 +226,27 @@ impl super::Working {
 
     /// Borrows chronological variable-elimination transforms.
     #[must_use]
-    pub fn transforms(&self) -> &[Transform] {
+    pub fn transforms(&self) -> &[super::Transform] {
         &self.xform.transforms
     }
 
     /// Records a parallel column merge transform.
-    pub fn push_merge(&mut self, merge: ParallelMerge) {
+    pub fn push_merge(&mut self, merge: super::ParallelMerge) {
         self.xform.push_merge(merge);
     }
 
     /// Records an affine substitution transform.
-    pub fn push_substitute(&mut self, formula: Formula) {
+    pub fn push_substitute(&mut self, formula: super::Formula) {
         self.xform.push_substitute(formula);
     }
 
     /// Iterates over recorded parallel merges in elimination order.
-    pub fn merges(&self) -> impl Iterator<Item = &ParallelMerge> {
+    pub fn merges(&self) -> impl Iterator<Item = &super::ParallelMerge> {
         self.xform.merges()
     }
 
     /// Iterates over recorded substitution formulas in elimination order.
-    pub fn substitutions(&self) -> impl Iterator<Item = &Formula> {
+    pub fn substitutions(&self) -> impl Iterator<Item = &super::Formula> {
         self.xform.substitutions()
     }
 

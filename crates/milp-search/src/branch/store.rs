@@ -20,11 +20,6 @@ mod state;
 pub use self::node::{
     NodeAllocator, NodeBoundMeta, NodeTreeMeta, PausedTask, PausedTaskKind, StoredNode,
 };
-use self::selection::{PlungePick, ordered_f64_bits};
-use self::state::{
-    DfsKey, EstimateKey, ExactBoundOrd, FrontierIndices, LowerKey, MemoryDfsGuard, OpenTreeStats,
-    PlungeTracker, ProjectionKey, SelectionState,
-};
 
 /// Default open-node watermark above which selection temporarily switches to DFS plunging.
 pub const DEFAULT_MEMORY_SWITCH_NODES: usize = 16_384;
@@ -59,11 +54,11 @@ pub(crate) struct SelectionContext {
 #[derive(Clone, Debug)]
 pub struct FrontierQueue {
     policy: policy::NodeSelectionPolicy,
-    selection: SelectionState,
-    indices: FrontierIndices,
-    memory: MemoryDfsGuard,
-    plunge: PlungeTracker,
-    stats: OpenTreeStats,
+    selection: state::SelectionState,
+    indices: state::FrontierIndices,
+    memory: state::MemoryDfsGuard,
+    plunge: state::PlungeTracker,
+    stats: state::OpenTreeStats,
 }
 
 impl FrontierQueue {
@@ -72,11 +67,11 @@ impl FrontierQueue {
     pub fn new(policy: policy::NodeSelectionPolicy) -> Self {
         Self {
             policy,
-            selection: SelectionState::default(),
-            indices: FrontierIndices::default(),
-            memory: MemoryDfsGuard::default(),
-            plunge: PlungeTracker::default(),
-            stats: OpenTreeStats::default(),
+            selection: state::SelectionState::default(),
+            indices: state::FrontierIndices::default(),
+            memory: state::MemoryDfsGuard::default(),
+            plunge: state::PlungeTracker::default(),
+            stats: state::OpenTreeStats::default(),
         }
     }
 
@@ -154,7 +149,7 @@ impl FrontierQueue {
         let seq = self.plunge.insert_seq;
         self.plunge.insert_seq = self.plunge.insert_seq.saturating_add(1);
 
-        let est_bits = ordered_f64_bits(node.bound.estimate.to_f64_lossy());
+        let est_bits = selection::ordered_f64_bits(node.bound.estimate.to_f64_lossy());
         if let Some(lb) = node
             .bound
             .lower
@@ -173,29 +168,29 @@ impl FrontierQueue {
                 }
             }
         }
-        let proj_bits = ordered_f64_bits(self.compute_projection_score(&node));
+        let proj_bits = selection::ordered_f64_bits(self.compute_projection_score(&node));
         node.proj_bits = proj_bits;
         node.dfs_seq = seq;
-        let lower = ExactBoundOrd(node.bound.lower.clone());
-        self.indices.by_lower.insert(LowerKey {
+        let lower = state::ExactBoundOrd(node.bound.lower.clone());
+        self.indices.by_lower.insert(state::LowerKey {
             lower: lower.clone(),
             depth: Reverse(node.tree.depth),
             est_bits,
             id,
         });
-        self.indices.by_estimate.insert(EstimateKey {
+        self.indices.by_estimate.insert(state::EstimateKey {
             approx_bits: est_bits,
             depth: Reverse(node.tree.depth),
             lower: lower.clone(),
             id,
         });
-        self.indices.by_projection.insert(ProjectionKey {
+        self.indices.by_projection.insert(state::ProjectionKey {
             proj_bits,
             depth: Reverse(node.tree.depth),
             lower: lower.clone(),
             id,
         });
-        self.indices.by_dfs.insert(DfsKey {
+        self.indices.by_dfs.insert(state::DfsKey {
             neg_depth: u32::MAX.saturating_sub(node.tree.depth),
             est_bits,
             lower,
@@ -244,12 +239,12 @@ impl FrontierQueue {
             })
             .flatten();
         match pick {
-            PlungePick::Plunge => {
+            selection::PlungePick::Plunge => {
                 self.plunge.plunge_run = self.plunge.plunge_run.saturating_add(1);
                 self.plunge.last_popped_id = Some(id);
                 self.plunge.last_children = [None, None];
             }
-            PlungePick::Dip => {
+            selection::PlungePick::Dip => {
                 self.plunge.plunge_run = 0;
                 self.plunge.dip_count = self.plunge.dip_count.saturating_add(1);
                 if self.first_live_last_child().is_none() {
@@ -257,7 +252,7 @@ impl FrontierQueue {
                     self.plunge.last_children = [None, None];
                 }
             }
-            PlungePick::Backtrack => {
+            selection::PlungePick::Backtrack => {
                 self.plunge.plunge_run = 0;
                 self.plunge.dip_count = self.plunge.dip_count.saturating_add(1);
                 self.plunge.last_popped_id = Some(id);
@@ -313,28 +308,28 @@ impl FrontierQueue {
         self.stats
             .open_bounds
             .remove(estimate::bound_value(node.bound.lower.as_ref()));
-        let est_bits = ordered_f64_bits(node.bound.estimate.to_f64_lossy());
-        let lower = ExactBoundOrd(node.bound.lower.clone());
-        self.indices.by_lower.remove(&LowerKey {
+        let est_bits = selection::ordered_f64_bits(node.bound.estimate.to_f64_lossy());
+        let lower = state::ExactBoundOrd(node.bound.lower.clone());
+        self.indices.by_lower.remove(&state::LowerKey {
             lower: lower.clone(),
             depth: Reverse(node.tree.depth),
             est_bits,
             id: node.id,
         });
-        self.indices.by_estimate.remove(&EstimateKey {
+        self.indices.by_estimate.remove(&state::EstimateKey {
             approx_bits: est_bits,
             depth: Reverse(node.tree.depth),
             lower: lower.clone(),
             id: node.id,
         });
-        self.indices.by_projection.remove(&ProjectionKey {
+        self.indices.by_projection.remove(&state::ProjectionKey {
             proj_bits: node.proj_bits,
             depth: Reverse(node.tree.depth),
             lower: lower.clone(),
             id: node.id,
         });
         let neg_depth = u32::MAX.saturating_sub(node.tree.depth);
-        self.indices.by_dfs.remove(&DfsKey {
+        self.indices.by_dfs.remove(&state::DfsKey {
             neg_depth,
             est_bits,
             lower,
@@ -354,7 +349,7 @@ mod tests {
     use milp_exact::number;
     use milp_model::policy;
 
-    use super::selection::OpenPickReason;
+    use super::selection;
     use crate::branch::store;
 
     fn sample_node(id_seq: u32, depth: u32, lb: i128, est: i128) -> store::StoredNode {
@@ -790,10 +785,10 @@ mod tests {
                 nodes_processed: 100,
                 dual_stall_epochs: stall_epochs,
             });
-            let s_lo = q.live_projection_score(&n_lo, OpenPickReason::Backtrack);
-            let s_hi = q.live_projection_score(&n_hi, OpenPickReason::Backtrack);
-            let d_lo = q.live_projection_score(&n_lo, OpenPickReason::PeriodicDip);
-            let d_hi = q.live_projection_score(&n_hi, OpenPickReason::PeriodicDip);
+            let s_lo = q.live_projection_score(&n_lo, selection::OpenPickReason::Backtrack);
+            let s_hi = q.live_projection_score(&n_hi, selection::OpenPickReason::Backtrack);
+            let d_lo = q.live_projection_score(&n_lo, selection::OpenPickReason::PeriodicDip);
+            let d_hi = q.live_projection_score(&n_hi, selection::OpenPickReason::PeriodicDip);
             assert!(s_lo.is_finite() && s_hi.is_finite() && d_lo.is_finite() && d_hi.is_finite());
             let gap_scores = s_lo - s_hi;
             if let Some(prev) = prev_diff {

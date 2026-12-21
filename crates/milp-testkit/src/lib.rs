@@ -151,12 +151,10 @@ macro_rules! contract_suite {
 
 #[cfg(test)]
 mod tests {
-    use crate::{SplitMix64, proptest_config};
-
     #[test]
     fn splitmix_is_deterministic_and_bounded() {
-        let mut a = SplitMix64::new(42);
-        let mut b = SplitMix64::new(42);
+        let mut a = crate::SplitMix64::new(42);
+        let mut b = crate::SplitMix64::new(42);
         for _ in 0..32 {
             assert_eq!(a.next_u64(), b.next_u64());
             let v = a.range_i64(-3, 5);
@@ -173,7 +171,7 @@ mod tests {
 
     #[test]
     fn proptest_config_sets_cases_and_disables_persistence_by_default() {
-        let cfg = proptest_config(19);
+        let cfg = crate::proptest_config(19);
         assert!(cfg.cases > 0);
         if std::env::var("MILP_PROPTEST_PERSIST").as_deref() != Ok("1") {
             assert!(cfg.failure_persistence.is_none());

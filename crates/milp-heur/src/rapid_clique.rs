@@ -18,8 +18,6 @@ use milp_core::{clock, problem};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
-use self::dfs::{DfsContext, DfsState, PartialSnapshot, dfs_clauses};
-use self::tracker::ClauseTracker;
 use crate as heur;
 use crate::{interval_sweep, row_eval, verify};
 
@@ -70,7 +68,7 @@ pub(crate) fn run_rapid_clique_in_suite(
 
     let mut tracker = {
         let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        let Some(t) = ClauseTracker::build(km, st, &mut frame) else {
+        let Some(t) = tracker::ClauseTracker::build(km, st, &mut frame) else {
             let _ = frame.finish();
             return Ok(verify::RuleOutcome::None);
         };
@@ -126,7 +124,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         prop.rollback_to(base_prop_mark);
         tracker.reset_states_from_trail(&cur_trail, clock);
 
-        let mut best_partial: Option<PartialSnapshot> = None;
+        let mut best_partial: Option<dfs::PartialSnapshot> = None;
         let mut leaf_cand: Option<heur::PrimalCandidate> = None;
         let dfs_cap_sub = u64::try_from(km.total_nnz().max(1))
             .unwrap_or(1)
@@ -138,7 +136,7 @@ pub(crate) fn run_rapid_clique_in_suite(
             dfs_cap_sub
         };
         let backtracks_left = usize::MAX;
-        let mut state = DfsState {
+        let mut state = dfs::DfsState {
             tracker: &mut tracker,
             cur_trail: &mut cur_trail,
             prop: &mut prop,
@@ -146,7 +144,7 @@ pub(crate) fn run_rapid_clique_in_suite(
             best_partial: &mut best_partial,
             leaf_cand: &mut leaf_cand,
         };
-        let dfs_ctx = DfsContext {
+        let dfs_ctx = dfs::DfsContext {
             km,
             st,
             level_id,
@@ -158,7 +156,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         };
         let solved = {
             let mut dfs_frame = clock.push_frame_sub_ticks(per_pass_cap_sub);
-            let ok = dfs_clauses(&dfs_ctx, &mut state, dfs_frame.clock_mut());
+            let ok = dfs::dfs_clauses(&dfs_ctx, &mut state, dfs_frame.clock_mut());
             let _ = dfs_frame.finish();
             ok
         };
@@ -330,7 +328,7 @@ mod tests {
             let km = build_sparse_partition_model(triples);
             let cols: Vec<_> = km.columns().iter().map(|c| c.id).collect();
             let mut cur = trail::Trail::from_model(&km);
-            let mut snap = super::PartialSnapshot::capture(&cur);
+            let mut snap = super::dfs::PartialSnapshot::capture(&cur);
             let mut descent_ops = 0_u64;
             for &col in &cols {
                 let lit = trail::Literal::upper(col, 0);
@@ -370,7 +368,8 @@ mod tests {
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
             let st = milp_model::kernel::structure::Structure::extract_from_model(&km, &mut clk);
             let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            let mut tracker = super::ClauseTracker::build(&km, &st, &mut frame).expect("tracker");
+            let mut tracker =
+                super::tracker::ClauseTracker::build(&km, &st, &mut frame).expect("tracker");
             let mut rng = 0x5eed_u64.wrapping_add(u64::try_from(k).unwrap_or(0));
             for round in 0..(20 * k) {
                 let len = 1 + usize::try_from(lcg_next(&mut rng) % 12).unwrap_or(0);
@@ -420,7 +419,7 @@ mod tests {
             let km = build_sparse_partition_model(8 * k);
             let ids: Vec<_> = km.columns().iter().map(|c| c.id).collect();
             let mut cur = trail::Trail::from_model(&km);
-            let mut snap = super::PartialSnapshot::capture(&cur);
+            let mut snap = super::dfs::PartialSnapshot::capture(&cur);
             assert_eq!(snap.boxes.as_slice(), cur.boxes());
             let mut marks: Vec<trail::TrailMark> = Vec::new();
             let mut rng = 0x00c0_ffee_u64.wrapping_add(u64::try_from(k).unwrap_or(0));
@@ -734,7 +733,7 @@ mod tests {
             let st = milp_model::kernel::structure::Structure::extract_from_model(&km, &mut clk);
             let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(10_000));
             let mut tracker =
-                super::ClauseTracker::build(&km, &st, &mut frame).expect("tracker built");
+                super::tracker::ClauseTracker::build(&km, &st, &mut frame).expect("tracker built");
 
             for _ in 0..count {
                 tracker.add_nogood(&[(0, 1), (1, 1)], &mut frame);

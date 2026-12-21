@@ -305,10 +305,9 @@ impl Clone for Upper {
 
 #[cfg(test)]
 mod tests {
-    use super::Upper;
     use crate::{session, slot};
 
-    impl Upper {
+    impl super::Upper {
         pub(crate) fn rank(&self, row: slot::Row) -> Option<u32> {
             self.order.rank(row)
         }
@@ -330,7 +329,7 @@ mod tests {
         use crate::index::Key as _;
         use crate::sparse::scattered;
 
-        let mut u = Upper::new();
+        let mut u = super::Upper::new();
         u.reset(2);
         let r0 = slot::Row::from_slot(0);
         let r1 = slot::Row::from_slot(1);

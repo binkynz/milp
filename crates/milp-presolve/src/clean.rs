@@ -13,7 +13,6 @@ mod trivial;
 use milp_core::{clock, domain, problem, space};
 
 pub use self::cardinality::reduce_cardinalities;
-use self::trivial::{contradiction_for_row, eliminate_trivial_columns};
 use super::{math, record, working};
 
 /// Runs one fixpoint round of sparse dirty-queue cleanup, GCD scaling, implied integer
@@ -60,7 +59,7 @@ pub fn run(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(false);
         }
-        any_change |= eliminate_trivial_columns(ws, acceptance, cancel, clock);
+        any_change |= trivial::eliminate_trivial_columns(ws, acceptance, cancel, clock);
 
         if !any_change && ws.dirty.dirty_rows.is_empty() {
             break;
@@ -99,7 +98,7 @@ fn process_dirty_rows(
         match ws.fold_linear_row_in_place(r_idx) {
             Some(working::BoundUpdate::Updated) => progress = true,
             Some(working::BoundUpdate::Infeasible) => {
-                return Err(contradiction_for_row(ws, r_idx, 0, 0));
+                return Err(trivial::contradiction_for_row(ws, r_idx, 0, 0));
             }
             Some(working::BoundUpdate::Unchanged) => {}
             None => {}
@@ -162,7 +161,7 @@ fn process_dirty_rows(
         };
         match scale_res {
             math::ScaleResult::Infeasible => {
-                let c = contradiction_for_row(ws, r_idx, 0, 0);
+                let c = trivial::contradiction_for_row(ws, r_idx, 0, 0);
                 ws.record_contradiction(c.clone());
                 return Err(c);
             }

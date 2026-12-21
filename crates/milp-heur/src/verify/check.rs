@@ -1,7 +1,5 @@
 //! Exact rational and integer candidate verification plus metered row violation counting.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
 use milp_core::{check, clock, problem};
@@ -9,10 +7,8 @@ use milp_exact::number;
 use milp_model::kernel::model;
 use milp_model::lp_bridge::verify as lp_verify;
 
-use super::completion_stage::CompletionTarget;
-use super::objective::{
-    evaluate_level_objective_exact, has_continuous_columns, in_endpoint_box_i64,
-};
+use super::completion_stage;
+use super::objective;
 use crate as heur;
 
 /// Verifies `values` against every column bound, integrality rule, linear
@@ -31,7 +27,7 @@ pub fn verify_rational_candidate(
         km,
         problem_ref,
         values,
-        CompletionTarget::new(source, rule, false, 0),
+        completion_stage::CompletionTarget::new(source, rule, false, 0),
         clock,
     )
 }
@@ -40,7 +36,7 @@ pub(crate) fn verify_rational_candidate_at(
     km: &model::Model,
     problem_ref: Option<&problem::Problem>,
     values: Vec<number::Rational>,
-    target: CompletionTarget,
+    target: completion_stage::CompletionTarget,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     if values.len() != km.num_cols() {
@@ -56,12 +52,12 @@ pub(crate) fn verify_rational_candidate_at(
         }
         let br = val.to_big_rational();
         if let Some(lo) = spec.lower.finite()
-            && br < BigRational::from_integer(BigInt::from(lo))
+            && br < num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo))
         {
             return Ok(None);
         }
         if let Some(hi) = spec.upper.finite()
-            && br > BigRational::from_integer(BigInt::from(hi))
+            && br > num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi))
         {
             return Ok(None);
         }
@@ -90,7 +86,7 @@ pub(crate) fn verify_rational_candidate_at(
         return Ok(None);
     }
 
-    let objective = evaluate_level_objective_exact(km, target.active_slot, &values);
+    let objective = objective::evaluate_level_objective_exact(km, target.active_slot, &values);
 
     Ok(Some(heur::PrimalCandidate {
         values,
@@ -119,7 +115,7 @@ pub(crate) fn verify_integer_values_at(
     rule: Option<heur::RuleFamily>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    if vals.len() != km.num_cols() || has_continuous_columns(km) {
+    if vals.len() != km.num_cols() || objective::has_continuous_columns(km) {
         return Ok(None);
     }
 
@@ -130,7 +126,7 @@ pub(crate) fn verify_integer_values_at(
         km,
         None,
         rationals,
-        CompletionTarget::new(source, rule, false, active_slot),
+        completion_stage::CompletionTarget::new(source, rule, false, active_slot),
         clock,
     )
 }
@@ -141,7 +137,7 @@ pub(crate) fn verify_integer_values_at(
 pub(crate) fn verify_full_i64_point_at(
     km: &model::Model,
     vals: &[i64],
-    target: CompletionTarget,
+    target: completion_stage::CompletionTarget,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     if vals.len() != km.num_cols()
@@ -230,7 +226,7 @@ fn count_violations_inner(
             return None;
         }
         scan_ops = scan_ops.saturating_add(1);
-        if in_scope(spec) && !in_endpoint_box_i64(spec.lower, spec.upper, val) {
+        if in_scope(spec) && !objective::in_endpoint_box_i64(spec.lower, spec.upper, val) {
             violations = violations.saturating_add(1);
             if stop_on_first {
                 flush_scan_ops(&mut scan_ops, clock);
@@ -275,16 +271,17 @@ fn count_violations_inner(
         let ok = match act {
             Some(a) => row.range.contains(a),
             None => {
-                let mut big_act = BigInt::zero();
+                let mut big_act = num_bigint::BigInt::zero();
                 for term in terms {
                     let v = vals.get(term.column.slot()).copied().unwrap_or(0);
                     if v != 0 && term.coeff != 0 {
-                        big_act += BigInt::from(term.coeff) * BigInt::from(v);
+                        big_act +=
+                            num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
                     }
                 }
                 let (lo, hi) = row.range.bounds();
-                lo.is_none_or(|l| big_act >= BigInt::from(l))
-                    && hi.is_none_or(|h| big_act <= BigInt::from(h))
+                lo.is_none_or(|l| big_act >= num_bigint::BigInt::from(l))
+                    && hi.is_none_or(|h| big_act <= num_bigint::BigInt::from(h))
             }
         };
         if !ok {
@@ -377,16 +374,17 @@ fn count_violations_inner(
         let payload_holds = match act {
             Some(a) => ind.range.contains(a),
             None => {
-                let mut big_act = BigInt::zero();
+                let mut big_act = num_bigint::BigInt::zero();
                 for term in terms {
                     let v = vals.get(term.column.slot()).copied().unwrap_or(0);
                     if v != 0 && term.coeff != 0 {
-                        big_act += BigInt::from(term.coeff) * BigInt::from(v);
+                        big_act +=
+                            num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
                     }
                 }
                 let (lo, hi) = ind.range.bounds();
-                lo.is_none_or(|l| big_act >= BigInt::from(l))
-                    && hi.is_none_or(|h| big_act <= BigInt::from(h))
+                lo.is_none_or(|l| big_act >= num_bigint::BigInt::from(l))
+                    && hi.is_none_or(|h| big_act <= num_bigint::BigInt::from(h))
             }
         };
         let holds = match ind.mode {

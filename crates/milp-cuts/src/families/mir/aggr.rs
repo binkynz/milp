@@ -23,7 +23,6 @@ mod seed;
 mod telescope;
 
 pub(crate) use self::chain::collect_conservation_chain_bases;
-use self::seed::{aggregate_seed, continuous_penalty};
 
 pub(super) const AGGR_CHAIN_DEPTH: usize = 2;
 const MAX_TRIPLET_WEIGHT: i128 = 1_000_000_000;
@@ -97,7 +96,7 @@ pub(super) fn collect_aggregated_bases(
                 .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
             {
                 cont_count = cont_count.saturating_add(1);
-                if let Some((is_unbounded, _)) = continuous_penalty(env, col, coeff, val) {
+                if let Some((is_unbounded, _)) = seed::continuous_penalty(env, col, coeff, val) {
                     bad_cont = bad_cont.saturating_add(1);
                     if is_unbounded {
                         unbounded = true;
@@ -176,7 +175,7 @@ pub(super) fn collect_aggregated_bases(
             .max(1);
         let seed_share = aggr_deadline.saturating_sub(*work).div_ceil(rem_seeds);
         let seed_deadline = (*work).saturating_add(seed_share).min(aggr_deadline);
-        let Some(agg) = aggregate_seed(env, seed, bases, &index, work, seed_deadline) else {
+        let Some(agg) = seed::aggregate_seed(env, seed, bases, &index, work, seed_deadline) else {
             continue;
         };
         aggregated.push(agg);
@@ -415,7 +414,7 @@ fn collect_triplet_targets(
         }
         let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
         let (is_unbounded, score) =
-            continuous_penalty(env, col, coeff, val).unwrap_or((false, 0.0));
+            seed::continuous_penalty(env, col, coeff, val).unwrap_or((false, 0.0));
         ranked.push((is_unbounded, score, coeff.unsigned_abs(), col, coeff));
     }
     ranked.sort_by(|l, r| {
@@ -595,7 +594,7 @@ pub(super) fn score_aggregated_candidate(
             .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
         {
             let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
-            if continuous_penalty(env, col, coeff, val).is_some() {
+            if seed::continuous_penalty(env, col, coeff, val).is_some() {
                 bad_cont = bad_cont.saturating_add(1);
             }
         }
@@ -605,21 +604,25 @@ pub(super) fn score_aggregated_candidate(
             u64::try_from(cand.derivation.len().saturating_mul(6).max(24)).unwrap_or(24),
         )
         .min(budget);
-    let best_eff_sq =
-        mir::MirTransformed::from_base_with_mode(env, bases, cand, mir::PremiseMode::SteeringOnly)
-            .and_then(|t| {
-                let st = mir::MirSteering::from_transformed(&t, env.relaxation.point)?;
-                let scored = mir::select_divisor_steering(
-                    env,
-                    &t,
-                    &st,
-                    &AGGR_SCORE_SCALES,
-                    work,
-                    score_budget,
-                );
-                scored.first().map(|&(eff_sq, _, _)| eff_sq)
-            })
-            .unwrap_or(0.0);
+    let best_eff_sq = mir::transform::MirTransformed::from_base_with_mode(
+        env,
+        bases,
+        cand,
+        mir::transform::PremiseMode::SteeringOnly,
+    )
+    .and_then(|t| {
+        let st = mir::steering::MirSteering::from_transformed(&t, env.relaxation.point)?;
+        let scored = mir::steering::select_divisor_steering(
+            env,
+            &t,
+            &st,
+            &AGGR_SCORE_SCALES,
+            work,
+            score_budget,
+        );
+        scored.first().map(|&(eff_sq, _, _)| eff_sq)
+    })
+    .unwrap_or(0.0);
 
     (best_eff_sq, bad_cont)
 }

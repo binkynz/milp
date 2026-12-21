@@ -3,24 +3,17 @@
 use std::cmp::Ordering;
 
 use milp_core::clock;
-use milp_model::kernel::{dive::DiveArm, regime};
+use milp_model::kernel::dive;
+use milp_model::kernel::regime;
 use milp_model::policy;
 
-use super::account::{
-    LiveDiveGrant, LnsCostPrior, PlannedTreeRule, RuleAccount, RuleEligibility, RuleScoreContext,
-    SnapshotFreshness, TreeSelectionRequest, capped_lns_useful, is_rule_policy_enabled,
-    scale_sub_ticks, tree_lp_axis_sub_ticks,
-};
-use super::{
-    DEFAULT_EXPLORATION_COEFF, DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU, DEFAULT_STD_COOLDOWN_MULT,
-    HeurScheduler, MAX_COOLDOWN_SHIFT,
-};
+use super::account;
 use crate as heur;
 
-impl HeurScheduler {
+impl super::HeurScheduler {
     /// Orders `rules` by hits plus a Laplace prior per unit of expected useful work (`LnsCostPrior`),
     /// breaking ties canonically by [`heur::RuleFamily::index`].
-    pub fn rank_lns_rules(&self, rules: &mut [heur::RuleFamily], prior: LnsCostPrior) {
+    pub fn rank_lns_rules(&self, rules: &mut [heur::RuleFamily], prior: account::LnsCostPrior) {
         let key = |rule: heur::RuleFamily| {
             let acc = self.account(rule);
             let useful = self.lns_useful_cost_sub_ticks(rule, prior).max(1);
@@ -35,13 +28,13 @@ impl HeurScheduler {
         });
     }
 
-    /// Selects the highest-scoring enabled [`DiveArm`] using [`HeurScheduler`]'s unified
+    /// Selects the highest-scoring enabled [`dive::DiveArm`] using [`super::HeurScheduler`]'s unified
     /// ROI EMA, Laplace prior, `0.20 / sqrt(calls + 1)` exploration bonus, and exponential miss
     /// backoff with canonical `arm.index()` tie-breaking.
     #[must_use]
-    pub fn select_dive_arm(&self, live: bool, enabled_mask: u8) -> Option<DiveArm> {
-        let mut best: Option<(f64, DiveArm)> = None;
-        for arm in DiveArm::ALL {
+    pub fn select_dive_arm(&self, live: bool, enabled_mask: u8) -> Option<dive::DiveArm> {
+        let mut best: Option<(f64, dive::DiveArm)> = None;
+        for arm in dive::DiveArm::ALL {
             let idx = arm.index();
             if (enabled_mask & (1_u8 << idx)) == 0
                 || !self.is_rule_enabled(heur::RuleFamily::Dive(arm))
@@ -63,11 +56,11 @@ impl HeurScheduler {
         best.map(|(_, arm)| arm)
     }
 
-    /// Ranks all eight [`DiveArm`]s deterministically, placing the top-scoring arm first.
+    /// Ranks all eight [`dive::DiveArm`]s deterministically, placing the top-scoring arm first.
     #[must_use]
-    pub fn rank_dive_arms(&self, live: bool) -> [DiveArm; 8] {
-        let mut out = DiveArm::ALL;
-        let score_of = |arm: DiveArm| {
+    pub fn rank_dive_arms(&self, live: bool) -> [dive::DiveArm; 8] {
+        let mut out = dive::DiveArm::ALL;
+        let score_of = |arm: dive::DiveArm| {
             let acc = if live {
                 self.live_dive_account(arm)
             } else {
@@ -83,7 +76,7 @@ impl HeurScheduler {
         out
     }
 
-    fn score_dive_arm_account(&self, acc: RuleAccount) -> f64 {
+    fn score_dive_arm_account(&self, acc: account::RuleAccount) -> f64 {
         let avg_sub = acc
             .work_spent_sub_ticks
             .checked_div(acc.calls)
@@ -93,7 +86,7 @@ impl HeurScheduler {
         let cost_norm = 1.0 / (1.0 + 0.05 * avg_wu.log2().max(1.0));
         let laplace_rate =
             ((acc.successes.saturating_add(1)) as f64) / ((acc.calls.saturating_add(2)) as f64);
-        let explore_bonus = DEFAULT_EXPLORATION_COEFF / ((acc.calls as f64) + 1.0).sqrt();
+        let explore_bonus = super::DEFAULT_EXPLORATION_COEFF / ((acc.calls as f64) + 1.0).sqrt();
         let shift = i32::try_from(
             acc.consecutive_misses
                 .min(self.config.max_miss_backoff_shift),
@@ -103,7 +96,7 @@ impl HeurScheduler {
         ((0.65 * acc.ema_roi + 0.35 * laplace_rate + explore_bonus) * cost_norm * backoff).max(0.0)
     }
 
-    fn tree_cooldown_account(&self, rule: heur::RuleFamily) -> RuleAccount {
+    fn tree_cooldown_account(&self, rule: heur::RuleFamily) -> account::RuleAccount {
         match rule {
             heur::RuleFamily::Dive(_) => self.dive_family_account,
             _ => self.account(rule),
@@ -116,10 +109,12 @@ impl HeurScheduler {
         submip: &policy::SubMipPolicy,
     ) -> u64 {
         match rule.lns_class() {
-            heur::LnsClass::Lns => capped_lns_useful(expected_cost_sub_ticks, submip).max(1),
+            heur::LnsClass::Lns => {
+                account::capped_lns_useful(expected_cost_sub_ticks, submip).max(1)
+            }
             heur::LnsClass::Standard => expected_cost_sub_ticks
                 .max(1)
-                .saturating_mul(DEFAULT_STD_COOLDOWN_MULT),
+                .saturating_mul(super::DEFAULT_STD_COOLDOWN_MULT),
         }
     }
 
@@ -140,7 +135,7 @@ impl HeurScheduler {
         let shift = acc
             .consecutive_misses
             .min(max_shift)
-            .min(MAX_COOLDOWN_SHIFT);
+            .min(super::MAX_COOLDOWN_SHIFT);
         base.checked_shl(shift).unwrap_or(u64::MAX)
     }
 
@@ -170,7 +165,7 @@ impl HeurScheduler {
         &self,
         rule: heur::RuleFamily,
         regime: &regime::SearchRegime,
-        ctx: RuleScoreContext,
+        ctx: account::RuleScoreContext,
     ) -> f64 {
         let acc = self.account(rule);
         self.score_account_for_rule(acc, rule, regime, ctx)
@@ -178,16 +173,16 @@ impl HeurScheduler {
 
     fn score_account_for_rule(
         &self,
-        acc: RuleAccount,
+        acc: account::RuleAccount,
         rule: heur::RuleFamily,
         regime: &regime::SearchRegime,
-        ctx: RuleScoreContext,
+        ctx: account::RuleScoreContext,
     ) -> f64 {
         let w = regime.steering();
-        let elig = RuleEligibility::of(rule);
+        let elig = account::RuleEligibility::of(rule);
 
         let role_weight = match elig {
-            RuleEligibility::Constructive => {
+            account::RuleEligibility::Constructive => {
                 let fast_prior = if acc.calls == 0
                     && matches!(
                         rule,
@@ -202,7 +197,7 @@ impl HeurScheduler {
                 };
                 fast_prior * (0.52 + 0.42 * w.primal_urgency + 0.28 * w.primal_weight)
             }
-            RuleEligibility::Discovery => {
+            account::RuleEligibility::Discovery => {
                 let gap_decay = if regime.incumbent_state().is_absent() {
                     1.0
                 } else {
@@ -218,7 +213,7 @@ impl HeurScheduler {
                     * gap_decay
                     * pre_inc_rens_scale
             }
-            RuleEligibility::Improvement => {
+            account::RuleEligibility::Improvement => {
                 if regime.incumbent_state().is_absent() {
                     return 0.0;
                 }
@@ -227,10 +222,10 @@ impl HeurScheduler {
                     + 0.25 * aggr_norm * w.dual_urgency
                     + 0.15 * w.dual_weight
             }
-            RuleEligibility::PostSearchOnly => return 0.0,
+            account::RuleEligibility::PostSearchOnly => return 0.0,
         };
 
-        let explore_bonus = DEFAULT_EXPLORATION_COEFF / ((acc.calls as f64) + 1.0).sqrt();
+        let explore_bonus = super::DEFAULT_EXPLORATION_COEFF / ((acc.calls as f64) + 1.0).sqrt();
         let laplace_rate =
             ((acc.successes.saturating_add(1)) as f64) / ((acc.calls.saturating_add(2)) as f64);
         let cost_wu = clock::DetClock::sub_ticks_to_work_units(ctx.expected_cost_sub_ticks.max(1))
@@ -260,20 +255,23 @@ impl HeurScheduler {
     /// Selects the highest-ranked due and affordable tree heuristic rule without head-of-line
     /// blocking of cheap `Standard` rules, unifying all 8 periodic `Dive` arms.
     #[must_use]
-    pub fn select_best_tree_rule(&self, req: &TreeSelectionRequest<'_>) -> Option<PlannedTreeRule> {
+    pub fn select_best_tree_rule(
+        &self,
+        req: &account::TreeSelectionRequest<'_>,
+    ) -> Option<account::PlannedTreeRule> {
         if req.heur_policy.enabled.is_off() || req.regime.is_gap_closed() {
             return None;
         }
         let incumbent_state = req.regime.incumbent_state();
         let effective_pool_len = self.incumbent_pool_len.max(req.incumbent_pool_len);
 
-        let mut best_lns: Option<PlannedTreeRule> = None;
-        let mut best_std: Option<PlannedTreeRule> = None;
+        let mut best_lns: Option<account::PlannedTreeRule> = None;
+        let mut best_std: Option<account::PlannedTreeRule> = None;
 
         for candidate_rule in heur::RuleFamily::ALL {
             let (rule, score_acc) = match candidate_rule {
                 // Collapse all 8 periodic Dive arms into one unified-selector entry.
-                heur::RuleFamily::Dive(DiveArm::Fractional) => {
+                heur::RuleFamily::Dive(dive::DiveArm::Fractional) => {
                     let Some(arm) = self.select_dive_arm(false, u8::MAX) else {
                         continue;
                     };
@@ -293,17 +291,19 @@ impl HeurScheduler {
             if req.class_filter.is_some_and(|filter| lns_class != filter) {
                 continue;
             }
-            if !is_rule_policy_enabled(rule, req.heur_policy) || !self.is_rule_enabled(rule) {
+            if !account::is_rule_policy_enabled(rule, req.heur_policy)
+                || !self.is_rule_enabled(rule)
+            {
                 continue;
             }
-            if !RuleEligibility::of(rule).is_eligible(incumbent_state) {
+            if !account::RuleEligibility::of(rule).is_eligible(incumbent_state) {
                 continue;
             }
             if rule == heur::RuleFamily::Crossover && effective_pool_len < 2 {
                 continue;
             }
             if rule == heur::RuleFamily::Rens
-                && req.frac_snapshot_freshness != SnapshotFreshness::Fresh
+                && req.frac_snapshot_freshness != account::SnapshotFreshness::Fresh
             {
                 continue;
             }
@@ -312,7 +312,7 @@ impl HeurScheduler {
                 heur::LnsClass::Lns => req.cost_model.lns_need_sub_ticks(rule).max(1),
                 heur::LnsClass::Standard => req.cost_model.min_useful_sub_ticks(rule).max(1),
             };
-            let due_lp_sub = tree_lp_axis_sub_ticks(
+            let due_lp_sub = account::tree_lp_axis_sub_ticks(
                 lns_class == heur::LnsClass::Lns,
                 req.node_lp_sub_ticks,
                 req.root_lp_sub_ticks,
@@ -352,18 +352,18 @@ impl HeurScheduler {
                 score_acc,
                 rule,
                 req.regime,
-                RuleScoreContext {
+                account::RuleScoreContext {
                     lp_axis_sub_ticks: due_lp_sub,
                     cooldown_sub_ticks: base_cooldown,
                     expected_cost_sub_ticks,
                 },
             );
-            let planned = PlannedTreeRule {
+            let planned = account::PlannedTreeRule {
                 rule,
                 cap_sub_ticks,
                 score,
             };
-            let wins_over = |cur: &PlannedTreeRule| {
+            let wins_over = |cur: &account::PlannedTreeRule| {
                 planned.score.total_cmp(&cur.score) == Ordering::Greater
                     || (planned.score.total_cmp(&cur.score) == Ordering::Equal
                         && planned.rule.index() < cur.rule.index())
@@ -405,11 +405,13 @@ impl HeurScheduler {
         node_lp_sub_ticks: u64,
         regime: &regime::SearchRegime,
         heur_policy: &policy::HeurPolicy,
-    ) -> Option<LiveDiveGrant> {
+    ) -> Option<account::LiveDiveGrant> {
         if heur_policy.enabled.is_off()
             || regime.is_gap_closed()
             || node_lp_sub_ticks
-                < clock::DetClock::work_units_to_sub_ticks(DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU)
+                < clock::DetClock::work_units_to_sub_ticks(
+                    super::DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU,
+                )
         {
             return None;
         }
@@ -421,7 +423,7 @@ impl HeurScheduler {
             self.credits.live_dive_sub_ticks = self
                 .credits
                 .live_dive_sub_ticks
-                .saturating_add(scale_sub_ticks(lp_delta, live_share))
+                .saturating_add(account::scale_sub_ticks(lp_delta, live_share))
                 .min(self.config.live_dive_max_sub_ticks.saturating_mul(2));
             self.credits.last_live_dive_lp_sub_ticks = node_lp_sub_ticks;
         }
@@ -437,7 +439,7 @@ impl HeurScheduler {
         if self.credits.live_dive_sub_ticks < min_cost {
             return None;
         }
-        let desired = scale_sub_ticks(
+        let desired = account::scale_sub_ticks(
             self.credits.live_dive_sub_ticks,
             (0.40 + 0.40 * w.primal_urgency).clamp(0.25, 0.85),
         )
@@ -452,7 +454,7 @@ impl HeurScheduler {
             return None;
         }
         self.credits.live_dive_sub_ticks = self.credits.live_dive_sub_ticks.saturating_sub(budget);
-        Some(LiveDiveGrant {
+        Some(account::LiveDiveGrant {
             arm,
             budget_sub_ticks: budget,
         })

@@ -6,9 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
-
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn milp_bin() -> &'static str {
@@ -129,7 +126,7 @@ fn solve_check_and_verify_roundtrip_on_plain_and_gzipped_mps() {
     let vipr_path = dir.join("tiny.vipr");
 
     fs::write(&lp_path, SAMPLE_LP_MPS).unwrap();
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     enc.write_all(SAMPLE_MILP_MPS.as_bytes()).unwrap();
     fs::write(&mip_gz_path, enc.finish().unwrap()).unwrap();
 

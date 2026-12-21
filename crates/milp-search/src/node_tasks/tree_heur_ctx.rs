@@ -5,9 +5,8 @@ use milp_exact::number;
 use milp_heur::{self as heur, suite};
 use milp_model::kernel::{metrics, trail};
 
-use super::live_dive::eval_relaxed_obj_f64;
-use super::snapshot::tighten_box;
-use super::{EpochSharedView, WorkerSlot, cutoff_rule_for_ctx, incumbent_from_eval_candidate};
+use super::live_dive;
+use super::snapshot;
 use crate::branch::{self, candidate, reduced_costs, store};
 use crate::{self as search};
 
@@ -26,8 +25,8 @@ pub(super) struct TreeNodeHeurContext<'a> {
 }
 
 pub(super) fn build_node_local_boxes(
-    slot: &WorkerSlot,
-    view: &EpochSharedView,
+    slot: &super::WorkerSlot,
+    view: &super::EpochSharedView,
     node: &store::StoredNode,
 ) -> Vec<trail::ColBox> {
     dense_node_boxes(
@@ -44,10 +43,10 @@ pub(super) fn dense_node_boxes(
 ) -> Vec<trail::ColBox> {
     let mut boxes = kernel_trail.boxes().to_vec();
     for gf in global_fixings {
-        tighten_box(&mut boxes, gf.column, gf.side, gf.value);
+        snapshot::tighten_box(&mut boxes, gf.column, gf.side, gf.value);
     }
     for d in deltas {
-        tighten_box(&mut boxes, d.column, d.side, d.value);
+        snapshot::tighten_box(&mut boxes, d.column, d.side, d.value);
     }
 
     boxes
@@ -55,8 +54,8 @@ pub(super) fn dense_node_boxes(
 
 /// Charges [`build_node_local_boxes`]: one Scan op per column, global fixing and node delta.
 pub(super) fn record_box_build(
-    slot: &mut WorkerSlot,
-    view: &EpochSharedView,
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
     node: &store::StoredNode,
 ) {
     let ops = slot
@@ -73,8 +72,8 @@ pub(super) fn record_box_build(
 }
 
 pub(super) fn resolve_tree_heur_relaxation(
-    view: &EpochSharedView,
-    slot: &WorkerSlot,
+    view: &super::EpochSharedView,
+    slot: &super::WorkerSlot,
     node_ctx: &TreeNodeHeurContext<'_>,
 ) -> (Option<space::Relaxed>, Option<f64>) {
     let relaxed = node_ctx
@@ -93,7 +92,7 @@ pub(super) fn resolve_tree_heur_relaxation(
         .or(slot.heur_runtime.last_dual_bound_f64)
         .or_else(|| {
             view.primals.root_primals.as_deref().map(|p| {
-                eval_relaxed_obj_f64(
+                live_dive::eval_relaxed_obj_f64(
                     &view.ctx.problems.kernel_model,
                     view.ctx.objective.active_slot,
                     p,
@@ -105,7 +104,10 @@ pub(super) fn resolve_tree_heur_relaxation(
 }
 
 /// Completion headroom of one tree heuristic stage: one completion attempt of the slot's suite.
-pub(super) fn tree_comp_headroom(view: &EpochSharedView, suite_ref: &suite::HeurSuite) -> u64 {
+pub(super) fn tree_comp_headroom(
+    view: &super::EpochSharedView,
+    suite_ref: &suite::HeurSuite,
+) -> u64 {
     if heur::verify::has_continuous_columns(&view.ctx.problems.kernel_model) {
         suite_ref
             .completion_attempt_cap_sub(&view.ctx.problems.kernel_model, &view.clock_ctx.metrics)
@@ -117,7 +119,7 @@ pub(super) fn tree_comp_headroom(view: &EpochSharedView, suite_ref: &suite::Heur
 /// Records heuristic work of a tree epoch slot: sub-MIP work under [`metrics::Phase::SubMip`],
 /// the rest under `heur_phase`.
 pub(super) fn record_tree_heur_metrics(
-    slot: &mut WorkerSlot,
+    slot: &mut super::WorkerSlot,
     heur_phase: metrics::Phase,
     spent: u64,
     sw: suite::StageWorkSummary,
@@ -145,8 +147,8 @@ pub(super) fn record_tree_heur_metrics(
 }
 
 pub(super) fn evaluate_tree_candidates(
-    slot: &mut WorkerSlot,
-    view: &EpochSharedView,
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
     cands: Vec<heur::PrimalCandidate>,
     cancel: Option<&clock::CancelToken>,
 ) -> Vec<search::IncumbentRecord> {
@@ -162,7 +164,7 @@ pub(super) fn evaluate_tree_candidates(
             incumbent_bound: view.bounds.incumbent_bound.as_ref(),
             incumbent_rank: view.bounds.incumbent_rank.as_ref(),
             held_limits: view.bounds.held_limits.as_slice(),
-            cutoff_rule: cutoff_rule_for_ctx(&view.ctx),
+            cutoff_rule: super::cutoff_rule_for_ctx(&view.ctx),
             source: space::lazy::Source::Heuristic,
         };
         let eval_res = candidate::CandidateEvaluator::evaluate(
@@ -172,7 +174,7 @@ pub(super) fn evaluate_tree_candidates(
             &mut slot.state.runtime.clock,
         );
         if let Some(inc_state) = eval_res.incumbent
-            && let Some(rec) = incumbent_from_eval_candidate(
+            && let Some(rec) = super::incumbent_from_eval_candidate(
                 &view.ctx,
                 &inc_state.candidate,
                 cand.source,
@@ -194,7 +196,10 @@ pub(super) fn evaluate_tree_candidates(
     accepted
 }
 
-pub(super) fn cumulative_node_lp_sub(slot: &WorkerSlot, view: &EpochSharedView) -> u64 {
+pub(super) fn cumulative_node_lp_sub(
+    slot: &super::WorkerSlot,
+    view: &super::EpochSharedView,
+) -> u64 {
     view.clock_ctx
         .metrics
         .phase_sub_ticks(metrics::Phase::NodeLp)

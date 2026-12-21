@@ -116,7 +116,6 @@ pub(super) fn collect_linear_two_var_implications(
 mod tests {
     use milp_core::{clock, domain, problem};
 
-    use super::{collect_linear_two_var_implications, collect_singleton_implications};
     use crate::working;
 
     #[test]
@@ -143,11 +142,11 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
 
-        let ind_map = collect_singleton_implications(&ws, &[0]);
+        let ind_map = super::collect_singleton_implications(&ws, &[0]);
         assert_eq!(ind_map.get(&1).copied(), Some((Some(2), None)));
 
         let mut lin_map = std::collections::BTreeMap::new();
-        collect_linear_two_var_implications(&ws, 0, &[0], 1, &mut lin_map);
+        super::collect_linear_two_var_implications(&ws, 0, &[0], 1, &mut lin_map);
         assert_eq!(lin_map.get(&2).copied(), Some((None, Some(2))));
     }
 }

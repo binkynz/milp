@@ -26,7 +26,7 @@ pub(super) fn up_lift_group_items(
 ) -> Option<bool> {
     let mut added = false;
     for &(lit, w) in items {
-        let alpha = knapsack::dp_up_lift(dp, window.rhs, window.cap_cur, w)?;
+        let alpha = knapsack::lift::dp_up_lift(dp, window.rhs, window.cap_cur, w)?;
         if window.has_f1 && alpha >= window.dp_len_i128 {
             return None;
         }
@@ -57,7 +57,7 @@ pub(super) fn rebuild_dp_without_group(
     }
     for &(_, beta, weight) in f1_lifted {
         if let Ok(step) = usize::try_from(beta) {
-            knapsack::dp_insert(&mut dp_without_g, step, weight);
+            knapsack::lift::dp_insert(&mut dp_without_g, step, weight);
             *work = work.saturating_add(dp_scan_ops(dp_len));
         }
     }

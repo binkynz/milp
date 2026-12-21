@@ -15,8 +15,6 @@ mod lp_select;
 mod probe_eval;
 mod scoring;
 
-use self::probe_eval::compute_effective_reliability_threshold;
-
 pub(super) const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 =
     clock::DetClock::work_units_to_sub_ticks(4_096);
 pub(super) const MIN_SB_WORK_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(2_048);
@@ -233,7 +231,7 @@ impl ReliabilitySelector {
         metrics: &metrics::Metrics,
         policy_threshold: u32,
     ) -> u32 {
-        compute_effective_reliability_threshold(metrics, policy_threshold)
+        probe_eval::compute_effective_reliability_threshold(metrics, policy_threshold)
     }
 
     /// Derives the bounded scale-aware pre-incumbent pseudo-cutoff scale when `cutoff == None`.
@@ -450,18 +448,9 @@ mod tests {
     use milp_model::kernel::structure;
     use milp_model::policy;
 
-    use super::budget::{
-        FirstIndexCursor, SbBudget, SbBudgetContext, adaptive_probe_policy,
-        cached_arm_is_productive, compute_sb_budget_with_context, decay_probe_policy,
-    };
-    use super::probe_eval::{
-        CandidateSelectionEnv, EvaluatedProbe, ProbeEvalContext, UnprobedScoreEnv,
-        apply_arm_dominance_and_lift, evaluate_probe_arms,
-    };
-    use super::scoring::{
-        conditioned_cached_arm_gain, score_unprobed_conditioned, select_near_best_candidate,
-        select_near_best_from_ranked,
-    };
+    use super::budget;
+    use super::probe_eval;
+    use super::scoring;
     use crate::branch::{self, probe, pseudocost, select, state, strong_cache, test_helpers};
 
     impl select::ReliabilitySelector {
@@ -488,10 +477,10 @@ mod tests {
             } else {
                 super::IncumbentPresence::Absent
             };
-            let Some(winner) = select_near_best_candidate(
+            let Some(winner) = scoring::select_near_best_candidate(
                 &eligible,
                 &[],
-                CandidateSelectionEnv {
+                probe_eval::CandidateSelectionEnv {
                     table: &self.table,
                     steering: &self.steering,
                     scoring: &eff_scoring,
@@ -559,7 +548,7 @@ mod tests {
         was_in_cooldown: bool,
         total_eligible: usize,
         unreliable_count: usize,
-    ) -> SbBudget {
+    ) -> budget::SbBudget {
         compute_sb_budget_with_streak(
             input,
             resolve_pass,
@@ -577,7 +566,7 @@ mod tests {
         total_eligible: usize,
         unreliable_count: usize,
         zero_gain_streak: u32,
-    ) -> SbBudget {
+    ) -> budget::SbBudget {
         let top_unreliable_frac_ppm = if unreliable_count == 0 {
             0
         } else {
@@ -587,9 +576,9 @@ mod tests {
                 / u64::try_from(total_eligible.max(1)).unwrap_or(1))
             .min(super::PPM_SCALE)
         };
-        compute_sb_budget_with_context(
+        budget::compute_sb_budget_with_context(
             input,
-            SbBudgetContext {
+            budget::SbBudgetContext {
                 resolve_pass,
                 was_in_cooldown,
                 total_eligible,
@@ -603,7 +592,7 @@ mod tests {
     }
 
     fn arm_is_productive(arm: &probe::ProbeArmOutcome, parent_obj: f64) -> bool {
-        cached_arm_is_productive(
+        budget::cached_arm_is_productive(
             &strong_cache::CachedArmOutcome::from_probe_arm(arm),
             parent_obj,
         )
@@ -617,7 +606,7 @@ mod tests {
             let mut queries: Vec<u32> = (0..4 * k).collect();
             queries.extend(keys.iter().copied());
             queries.sort_unstable();
-            let mut cursor = FirstIndexCursor::new(keys.iter().copied());
+            let mut cursor = budget::FirstIndexCursor::new(keys.iter().copied());
             for q in queries {
                 let naive = keys.iter().position(|&key| key == q);
                 assert_eq!(cursor.seek(q), naive, "k={k} q={q}");
@@ -1681,9 +1670,9 @@ mod tests {
     #[test]
     fn adaptive_probe_policy_uses_max_pivots_at_shallow_depths() {
         let def = policy::BranchProbePolicy::default();
-        let root = adaptive_probe_policy(def, 0, 0);
-        let mid = adaptive_probe_policy(def, 8, 0);
-        let deep = adaptive_probe_policy(def, 64, 0);
+        let root = budget::adaptive_probe_policy(def, 0, 0);
+        let mid = budget::adaptive_probe_policy(def, 8, 0);
+        let deep = budget::adaptive_probe_policy(def, 64, 0);
         assert_eq!(root.base_pivots, def.max_pivots);
         assert!(mid.base_pivots.get() < root.base_pivots.get());
         assert!(deep.base_pivots.get() < mid.base_pivots.get());
@@ -1694,7 +1683,7 @@ mod tests {
     fn decayed_probe_policy_never_drops_below_min_pivots_or_collapses_max_pivots() {
         let def = policy::BranchProbePolicy::default();
         for streak in [0, 1, 2, 5, 8, 16] {
-            let decayed = decay_probe_policy(def, streak);
+            let decayed = budget::decay_probe_policy(def, streak);
             assert!(
                 decayed.base_pivots.get() >= select::DEFAULT_PROBE_MIN_PIVOTS,
                 "streak {streak} decayed base_pivots to {}",
@@ -1785,9 +1774,9 @@ mod tests {
 
         // Only 2 of 4 fractional candidates unreliable: scaling over 100 total integer columns keeps
         // full probe budget compared to scaling over 4 fractional columns.
-        let small_denom = compute_sb_budget_with_context(
+        let small_denom = budget::compute_sb_budget_with_context(
             &input,
-            SbBudgetContext {
+            budget::SbBudgetContext {
                 resolve_pass: 0,
                 was_in_cooldown: false,
                 total_eligible: 4,
@@ -1798,9 +1787,9 @@ mod tests {
                 top_unreliable_frac_ppm: 0,
             },
         );
-        let wide_denom = compute_sb_budget_with_context(
+        let wide_denom = budget::compute_sb_budget_with_context(
             &input,
-            SbBudgetContext {
+            budget::SbBudgetContext {
                 resolve_pass: 0,
                 was_in_cooldown: false,
                 total_eligible: 4,
@@ -1813,9 +1802,9 @@ mod tests {
         );
         assert!(wide_denom.max_probes > small_denom.max_probes);
 
-        let multi_worker = compute_sb_budget_with_context(
+        let multi_worker = budget::compute_sb_budget_with_context(
             &input,
-            SbBudgetContext {
+            budget::SbBudgetContext {
                 resolve_pass: 0,
                 was_in_cooldown: false,
                 total_eligible: 4,
@@ -1859,9 +1848,9 @@ mod tests {
                 candidates: &cands,
                 metrics: &m,
             };
-            compute_sb_budget_with_context(
+            budget::compute_sb_budget_with_context(
                 &input,
-                SbBudgetContext {
+                budget::SbBudgetContext {
                     resolve_pass: 0,
                     was_in_cooldown: false,
                     total_eligible: 4,
@@ -1987,7 +1976,7 @@ mod tests {
             candidates: &cands,
             metrics: &metrics,
         };
-        let mk_ctx = |frac| SbBudgetContext {
+        let mk_ctx = |frac| budget::SbBudgetContext {
             resolve_pass: 0,
             was_in_cooldown: false,
             total_eligible: 16,
@@ -1997,8 +1986,8 @@ mod tests {
             active_workers: 1,
             top_unreliable_frac_ppm: frac,
         };
-        let sparse = compute_sb_budget_with_context(&input, mk_ctx(1_000_000));
-        let seasoned = compute_sb_budget_with_context(&input, mk_ctx(0));
+        let sparse = budget::compute_sb_budget_with_context(&input, mk_ctx(1_000_000));
+        let seasoned = budget::compute_sb_budget_with_context(&input, mk_ctx(0));
         assert!(sparse.eff_lookahead > seasoned.eff_lookahead);
         assert!(seasoned.eff_lookahead >= 1);
     }
@@ -2266,10 +2255,10 @@ mod tests {
             );
         }
         let cand_refs: Vec<&branch::BranchCandidate> = candidates.iter().collect();
-        let lock_win = select_near_best_candidate(
+        let lock_win = scoring::select_near_best_candidate(
             &cand_refs,
             &[],
-            CandidateSelectionEnv {
+            probe_eval::CandidateSelectionEnv {
                 table: sel.table(),
                 steering: sel.steering(),
                 scoring: &pol.scoring,
@@ -2329,7 +2318,7 @@ mod tests {
             safe_bound: None,
             gain: g,
         };
-        let ctx_absent = ProbeEvalContext {
+        let ctx_absent = probe_eval::ProbeEvalContext {
             parent_obj: 1.0,
             pseudo_cap: cap,
             inc_presence: select::IncumbentPresence::Absent,
@@ -2343,7 +2332,7 @@ mod tests {
         let f_down = strong_cache::CachedArmOutcome::from_probe_arm(&fathomed_arm);
         let opt_400 = strong_cache::CachedArmOutcome::from_probe_arm(&mk_opt(400.0));
         let opt_200 = strong_cache::CachedArmOutcome::from_probe_arm(&mk_opt(200.0));
-        let ev_fathomed = evaluate_probe_arms(
+        let ev_fathomed = probe_eval::evaluate_probe_arms(
             candidates.first().unwrap(),
             (0, 1),
             (&f_down, &opt_200),
@@ -2351,7 +2340,7 @@ mod tests {
             tables,
             ctx_absent,
         );
-        let ev_400 = evaluate_probe_arms(
+        let ev_400 = probe_eval::evaluate_probe_arms(
             candidates.get(1).unwrap(),
             (0, 1),
             (&opt_400, &opt_200),
@@ -2364,7 +2353,7 @@ mod tests {
         // Symmetric smooth pseudo-cutoff: (1000, 1000) > (500, 500) unprobed, big-M (1e9, 0.01) < balanced (5, 5).
         let p_big_m = mk_probe(column::Id::new(0), mk_opt(1e9), mk_opt(0.01));
         let p_bal = mk_probe(column::Id::new(1), mk_opt(5.0), mk_opt(5.0));
-        let ev_big_m = evaluate_probe_arms(
+        let ev_big_m = probe_eval::evaluate_probe_arms(
             candidates.first().unwrap(),
             (0, 1),
             (
@@ -2375,7 +2364,7 @@ mod tests {
             tables,
             ctx_absent,
         );
-        let ev_bal = evaluate_probe_arms(
+        let ev_bal = probe_eval::evaluate_probe_arms(
             candidates.get(1).unwrap(),
             (0, 1),
             (
@@ -2406,7 +2395,7 @@ mod tests {
             pol.scoring,
         );
         let opt_1000 = strong_cache::CachedArmOutcome::from_probe_arm(&mk_opt(1000.0));
-        let probed_eval = evaluate_probe_arms(
+        let probed_eval = probe_eval::evaluate_probe_arms(
             &c_probed,
             (0, 1),
             (&opt_1000, &opt_1000),
@@ -2414,10 +2403,10 @@ mod tests {
             (sym_sel.table(), sym_sel.steering()),
             ctx_absent,
         );
-        let winner = select_near_best_candidate(
+        let winner = scoring::select_near_best_candidate(
             &[&c_probed, &c_unprobed],
             &[probed_eval],
-            CandidateSelectionEnv {
+            probe_eval::CandidateSelectionEnv {
                 table: sym_sel.table(),
                 steering: sym_sel.steering(),
                 scoring: &pol.scoring,
@@ -2594,14 +2583,14 @@ mod tests {
         let unsolved = strong_cache::CachedArmOutcome::Unsolved {
             partial_bound: None,
         };
-        let ctx_present = ProbeEvalContext {
+        let ctx_present = probe_eval::ProbeEvalContext {
             parent_obj: 10.0,
             pseudo_cap: None,
             inc_presence: select::IncumbentPresence::Present,
             primal_urgency: 0.5,
             scoring: &pol.scoring,
         };
-        let gain_zero = conditioned_cached_arm_gain(
+        let gain_zero = scoring::conditioned_cached_arm_gain(
             &unsolved,
             None,
             &cand,
@@ -2620,7 +2609,7 @@ mod tests {
         let mut small_steering = pseudocost::SteeringTable::new();
         small_steering.observe_per_unit(other, branch::BranchDirection::Down, 0.25);
 
-        let gain_steering = conditioned_cached_arm_gain(
+        let gain_steering = scoring::conditioned_cached_arm_gain(
             &unsolved,
             None,
             &cand,
@@ -2744,7 +2733,7 @@ mod tests {
             safe_bound: Some(number::Rational::from(4_i64)),
             gain: 4.0,
         };
-        let mut ev_allowed = EvaluatedProbe {
+        let mut ev_allowed = probe_eval::EvaluatedProbe {
             col: cand.col,
             floor_val: 0,
             ceil_val: 1,
@@ -2753,7 +2742,7 @@ mod tests {
             conditioned_score: 1.0,
         };
         let inc_4 = number::Rational::from(4_i64);
-        apply_arm_dominance_and_lift(
+        probe_eval::apply_arm_dominance_and_lift(
             &mut ev_allowed,
             &lp_ctx,
             Some(select::DominanceTarget {
@@ -2766,7 +2755,7 @@ mod tests {
         assert!(ev_allowed.up.is_fathomed());
         assert_eq!(proof_bounds.lifted_node_lb, Some(inc_4.clone()));
 
-        let mut ev_forbidden = EvaluatedProbe {
+        let mut ev_forbidden = probe_eval::EvaluatedProbe {
             col: cand.col,
             floor_val: 0,
             ceil_val: 1,
@@ -2775,7 +2764,7 @@ mod tests {
             conditioned_score: 1.0,
         };
         let mut pb_forbid = select::StrongBranchProofBounds::default();
-        apply_arm_dominance_and_lift(
+        probe_eval::apply_arm_dominance_and_lift(
             &mut ev_forbidden,
             &lp_ctx,
             Some(select::DominanceTarget {
@@ -3128,11 +3117,11 @@ mod tests {
                             .map(|c| {
                                 let entry = sel.table().entry(c.col);
                                 let st_col = sel.steering().column(c.col);
-                                let (score, origin) = score_unprobed_conditioned(
+                                let (score, origin) = scoring::score_unprobed_conditioned(
                                     c,
                                     entry,
                                     st_col,
-                                    UnprobedScoreEnv {
+                                    probe_eval::UnprobedScoreEnv {
                                         global_priors,
                                         steering: sel.steering(),
                                         scoring: &pol.scoring,
@@ -3160,7 +3149,7 @@ mod tests {
                             .collect();
 
                         // Case A: no cached probes (`probed_scores` empty).
-                        let env_a = CandidateSelectionEnv {
+                        let env_a = probe_eval::CandidateSelectionEnv {
                             table: sel.table(),
                             steering: sel.steering(),
                             scoring: &pol.scoring,
@@ -3169,7 +3158,7 @@ mod tests {
                             pseudo_cap,
                             lock_table: Some(&extracted_struct.locks),
                         };
-                        let env_b = CandidateSelectionEnv {
+                        let env_b = probe_eval::CandidateSelectionEnv {
                             table: sel.table(),
                             steering: sel.steering(),
                             scoring: &pol.scoring,
@@ -3179,9 +3168,11 @@ mod tests {
                             lock_table: Some(&extracted_struct.locks),
                         };
                         let fast_empty =
-                            select_near_best_from_ranked(&ranked_all, &[], &trail, env_a).unwrap();
+                            scoring::select_near_best_from_ranked(&ranked_all, &[], &trail, env_a)
+                                .unwrap();
                         let ref_empty =
-                            select_near_best_candidate(&open_eligible, &[], env_b).unwrap();
+                            scoring::select_near_best_candidate(&open_eligible, &[], env_b)
+                                .unwrap();
                         assert_eq!(fast_empty.cand.col, ref_empty.cand.col);
                         assert_eq!(
                             fast_empty.raw_score.to_bits(),
@@ -3195,7 +3186,7 @@ mod tests {
                         assert_eq!(fast_empty.probe_idx, ref_empty.probe_idx);
 
                         // Case B: cached probes lift col[4] and drop col[1].
-                        let eval_ctx = ProbeEvalContext {
+                        let eval_ctx = probe_eval::ProbeEvalContext {
                             parent_obj: 1.0,
                             pseudo_cap,
                             inc_presence,
@@ -3203,7 +3194,7 @@ mod tests {
                             scoring: &pol.scoring,
                         };
                         let cached_probes = vec![
-                            evaluate_probe_arms(
+                            probe_eval::evaluate_probe_arms(
                                 candidates.get(4).unwrap(),
                                 (0, 1),
                                 (&opt_arm(15.0), &opt_arm(15.0)),
@@ -3211,7 +3202,7 @@ mod tests {
                                 (sel.table(), sel.steering()),
                                 eval_ctx,
                             ),
-                            evaluate_probe_arms(
+                            probe_eval::evaluate_probe_arms(
                                 candidates.get(1).unwrap(),
                                 (0, 1),
                                 (&opt_arm(0.1), &opt_arm(0.1)),
@@ -3220,7 +3211,7 @@ mod tests {
                                 eval_ctx,
                             ),
                         ];
-                        let env_ca = CandidateSelectionEnv {
+                        let env_ca = probe_eval::CandidateSelectionEnv {
                             table: sel.table(),
                             steering: sel.steering(),
                             scoring: &pol.scoring,
@@ -3229,7 +3220,7 @@ mod tests {
                             pseudo_cap,
                             lock_table: Some(&extracted_struct.locks),
                         };
-                        let env_cb = CandidateSelectionEnv {
+                        let env_cb = probe_eval::CandidateSelectionEnv {
                             table: sel.table(),
                             steering: sel.steering(),
                             scoring: &pol.scoring,
@@ -3238,16 +3229,19 @@ mod tests {
                             pseudo_cap,
                             lock_table: Some(&extracted_struct.locks),
                         };
-                        let fast_cached = select_near_best_from_ranked(
+                        let fast_cached = scoring::select_near_best_from_ranked(
                             &ranked_all,
                             &cached_probes,
                             &trail,
                             env_ca,
                         )
                         .unwrap();
-                        let ref_cached =
-                            select_near_best_candidate(&open_eligible, &cached_probes, env_cb)
-                                .unwrap();
+                        let ref_cached = scoring::select_near_best_candidate(
+                            &open_eligible,
+                            &cached_probes,
+                            env_cb,
+                        )
+                        .unwrap();
                         assert_eq!(fast_cached.cand.col, ref_cached.cand.col);
                         assert_eq!(
                             fast_cached.raw_score.to_bits(),

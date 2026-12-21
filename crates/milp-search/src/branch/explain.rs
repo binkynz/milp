@@ -602,7 +602,7 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_model::kernel::{model, trail as kernel_trail};
 
-    use super::propagate::{build_symmetry_branch_path, propagation_work_units};
+    use super::propagate;
     use crate::branch::{explain, trail};
 
     #[test]
@@ -742,18 +742,18 @@ mod tests {
 
     #[test]
     fn propagation_budgets_scale_smoothly_and_cap_sub_phases() {
-        let (root_prop, root_sym, root_cl) = propagation_work_units(0);
+        let (root_prop, root_sym, root_cl) = propagate::propagation_work_units(0);
         assert_eq!(root_prop, 12_288);
         assert_eq!(root_sym, 4_096);
         assert_eq!(root_cl, 4_096);
 
-        let (d1_prop, d1_sym, d1_cl) = propagation_work_units(1);
+        let (d1_prop, d1_sym, d1_cl) = propagate::propagation_work_units(1);
         assert_eq!(d1_prop, 1_075);
         assert!(d1_sym < d1_prop && d1_sym >= 256);
         assert!(d1_cl < d1_prop && d1_cl >= 256);
 
-        let (d8_prop, _, _) = propagation_work_units(8);
-        let (deep_prop, deep_sym, deep_cl) = propagation_work_units(10_000);
+        let (d8_prop, _, _) = propagate::propagation_work_units(8);
+        let (deep_prop, deep_sym, deep_cl) = propagate::propagation_work_units(10_000);
         assert!(d1_prop >= d8_prop && d8_prop >= deep_prop);
         assert_eq!(deep_prop, 256);
         assert_eq!(deep_sym, 256);
@@ -852,7 +852,7 @@ mod tests {
         };
         assert!(explain::tighten_and_propagate_node(&mut st, &mut clk).unwrap());
         assert_eq!(st.engine.trail.depth(), 2);
-        let bp = build_symmetry_branch_path(&node, &ctx.problems.kernel_model);
+        let bp = propagate::build_symmetry_branch_path(&node, &ctx.problems.kernel_model);
         assert_eq!(bp.len(), 2);
         assert_eq!(bp.first().unwrap().branched_val, 1);
         assert_eq!(bp.get(1).unwrap().branched_val, 0);
@@ -1790,13 +1790,13 @@ mod tests {
         let mut right = mk_child(2, x0, domain::Side::Lower, 1);
         let mut other = mk_child(3, x1, domain::Side::Lower, 1);
         assert!(
-            !build_symmetry_branch_path(&left, &km)
+            !propagate::build_symmetry_branch_path(&left, &km)
                 .first()
                 .unwrap()
                 .sibling_explored
         );
         assert!(
-            !build_symmetry_branch_path(&right, &km)
+            !propagate::build_symmetry_branch_path(&right, &km)
                 .first()
                 .unwrap()
                 .sibling_explored
@@ -1813,13 +1813,13 @@ mod tests {
             1,
         ));
         assert!(
-            build_symmetry_branch_path(&right, &km)
+            propagate::build_symmetry_branch_path(&right, &km)
                 .first()
                 .unwrap()
                 .sibling_explored
         );
         assert!(
-            !build_symmetry_branch_path(&other, &km)
+            !propagate::build_symmetry_branch_path(&other, &km)
                 .first()
                 .unwrap()
                 .sibling_explored

@@ -2,25 +2,23 @@
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::{decimal, number, rational};
 
-use super::{Violation, check_row_rational};
 use crate::raw;
 
-fn check_abort(abort: Option<&AtomicBool>) -> Result<(), Violation> {
+fn check_abort(abort: Option<&AtomicBool>) -> Result<(), super::Violation> {
     if abort.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
-        return Err(Violation::Aborted);
+        return Err(super::Violation::Aborted);
     }
 
     Ok(())
 }
 
-fn decimal_scaled_pow10(dec: &decimal::Decimal, extra_exp: i32) -> Option<BigInt> {
+fn decimal_scaled_pow10(dec: &decimal::Decimal, extra_exp: i32) -> Option<num_bigint::BigInt> {
     if dec.is_zero() {
-        return Some(BigInt::zero());
+        return Some(num_bigint::BigInt::zero());
     }
     let total_exp = dec.exponent().checked_add(extra_exp)?;
     let exp_u32 = u32::try_from(total_exp).ok()?;
@@ -34,22 +32,22 @@ fn decimal_scaled_pow10(dec: &decimal::Decimal, extra_exp: i32) -> Option<BigInt
         return Some(mant * pow);
     }
 
-    Some(mant * BigInt::from(10_u32).pow(exp_u32))
+    Some(mant * num_bigint::BigInt::from(10_u32).pow(exp_u32))
 }
 
 fn common_terms_denom<'a>(
     terms: impl Iterator<Item = &'a (usize, decimal::Decimal)>,
     point: &[number::Rational],
     abort: Option<&AtomicBool>,
-) -> Result<BigInt, Violation> {
+) -> Result<num_bigint::BigInt, super::Violation> {
     let num_columns = point.len();
-    let mut common_den = BigInt::one();
+    let mut common_den = num_bigint::BigInt::one();
     for (idx, (col, coeff)) in terms.enumerate() {
         if idx & 0xFF == 0 {
             check_abort(abort)?;
         }
         let Some(x) = point.get(*col) else {
-            return Err(Violation::UnknownColumn {
+            return Err(super::Violation::UnknownColumn {
                 column: *col,
                 num_columns,
             });
@@ -58,7 +56,7 @@ fn common_terms_denom<'a>(
             continue;
         }
         if let Some((_, d)) = x.as_ratio_i128() {
-            let d_big = BigInt::from(d);
+            let d_big = num_bigint::BigInt::from(d);
             if !(&common_den % &d_big).is_zero() {
                 common_den = rational::Rational::lcm(&common_den, &d_big);
             }
@@ -77,18 +75,18 @@ fn common_terms_denom<'a>(
 fn accumulate_scaled_dot_local<'a>(
     terms: impl Iterator<Item = &'a (usize, decimal::Decimal)>,
     point: &[number::Rational],
-    common_den: &BigInt,
+    common_den: &num_bigint::BigInt,
     shift_exp: i32,
     abort: Option<&AtomicBool>,
-) -> Result<Option<BigInt>, Violation> {
+) -> Result<Option<num_bigint::BigInt>, super::Violation> {
     let num_columns = point.len();
-    let mut acc = BigInt::zero();
+    let mut acc = num_bigint::BigInt::zero();
     for (idx, (col, coeff)) in terms.enumerate() {
         if idx & 0xFF == 0 {
             check_abort(abort)?;
         }
         let Some(x) = point.get(*col) else {
-            return Err(Violation::UnknownColumn {
+            return Err(super::Violation::UnknownColumn {
                 column: *col,
                 num_columns,
             });
@@ -121,7 +119,7 @@ pub(super) fn check_raw_scaled_bigint(
     model: &raw::RawModel,
     point: &[number::Rational],
     abort: Option<&AtomicBool>,
-) -> Result<Vec<number::Rational>, Violation> {
+) -> Result<Vec<number::Rational>, super::Violation> {
     let num_columns = point.len();
 
     for (r_idx, row) in model.rows.iter().enumerate() {
@@ -137,7 +135,7 @@ pub(super) fn check_raw_scaled_bigint(
             .unwrap_or(0);
         let shift_exp = (-min_exp).max(0);
         if shift_exp > 36 {
-            check_row_rational(r_idx, row, point)?;
+            super::check_row_rational(r_idx, row, point)?;
             continue;
         }
 
@@ -145,7 +143,7 @@ pub(super) fn check_raw_scaled_bigint(
         let Some(act_num) =
             accumulate_scaled_dot_local(row.terms.iter(), point, &row_den, shift_exp, abort)?
         else {
-            check_row_rational(r_idx, row, point)?;
+            super::check_row_rational(r_idx, row, point)?;
             continue;
         };
 
@@ -171,7 +169,7 @@ pub(super) fn check_raw_scaled_bigint(
             }
         }
         if violated {
-            check_row_rational(r_idx, row, point)?;
+            super::check_row_rational(r_idx, row, point)?;
         }
     }
 
@@ -194,12 +192,12 @@ pub(super) fn check_raw_scaled_bigint(
                 && let Some(const_scaled) = decimal_scaled_pow10(&obj.constant, shift_exp)
                 && let Ok(pow_exp) = u32::try_from(shift_exp)
             {
-                let row_scale = BigInt::from(10_u32).pow(pow_exp);
+                let row_scale = num_bigint::BigInt::from(10_u32).pow(pow_exp);
                 let total_num = dot + const_scaled * &obj_den;
                 let total_den = obj_den * row_scale;
                 Some(
                     number::Rational::from_bigint_parts(total_num, total_den)
-                        .map_err(|_| Violation::InvalidDenominator)?,
+                        .map_err(|_| super::Violation::InvalidDenominator)?,
                 )
             } else {
                 None
@@ -214,7 +212,7 @@ pub(super) fn check_raw_scaled_bigint(
         let mut value = number::Rational::from_decimal(&obj.constant);
         for (col, coeff) in &obj.terms {
             let Some(x) = point.get(*col) else {
-                return Err(Violation::UnknownColumn {
+                return Err(super::Violation::UnknownColumn {
                     column: *col,
                     num_columns,
                 });

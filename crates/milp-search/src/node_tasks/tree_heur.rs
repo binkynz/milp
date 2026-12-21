@@ -3,14 +3,14 @@
 use milp_core::clock;
 use milp_exact::number;
 use milp_heur::{self as heur, dive, scheduler, suite};
-use milp_model::kernel::{cert_policy, dive::DiveArm, metrics, regime};
+use milp_model::kernel::{cert_policy, metrics, regime};
 
-use super::{EpochSharedView, WorkerSlot, live_dive, tree_heur_ctx};
+use super::{live_dive, tree_heur_ctx};
 use crate::{self as search, epoch};
 
 pub(super) fn run_deferred_root_pass(
-    slot: &mut WorkerSlot,
-    view: &EpochSharedView,
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
     node_ctx: tree_heur_ctx::TreeNodeHeurContext<'_>,
     budget_sub_ticks: u64,
     cancel: Option<&clock::CancelToken>,
@@ -18,7 +18,7 @@ pub(super) fn run_deferred_root_pass(
     const DEFERRED_ROOT_RULES: &[heur::RuleFamily] = &[
         heur::RuleFamily::FeasibilityPump,
         heur::RuleFamily::FeasibilityJump,
-        heur::RuleFamily::Dive(DiveArm::Coefficient),
+        heur::RuleFamily::Dive(milp_model::kernel::dive::DiveArm::Coefficient),
     ];
 
     let mut out = live_dive::TreeHeurOutput {
@@ -202,8 +202,8 @@ pub(super) fn run_deferred_root_pass(
 }
 
 pub(super) fn dispatch_worker_tree_heur(
-    slot: &mut WorkerSlot,
-    view: &EpochSharedView,
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
     assignment: &epoch::WorkerEpochAssignment,
     mut node_ctx: tree_heur_ctx::TreeNodeHeurContext<'_>,
     cancel: Option<&clock::CancelToken>,
@@ -261,7 +261,7 @@ pub(super) fn dispatch_worker_tree_heur(
 }
 
 /// One useful tree call of the LNS `rule`; `0` for Standard rules.
-pub(super) fn tree_lns_need(view: &EpochSharedView, rule: heur::RuleFamily) -> u64 {
+pub(super) fn tree_lns_need(view: &super::EpochSharedView, rule: heur::RuleFamily) -> u64 {
     if rule.lns_class() == heur::LnsClass::Lns {
         epoch::tree_lns_need_sub_ticks(
             rule,
@@ -279,8 +279,8 @@ pub(super) fn tree_lns_need(view: &EpochSharedView, rule: heur::RuleFamily) -> u
 }
 
 pub(super) fn run_tree_heur_pass(
-    slot: &mut WorkerSlot,
-    view: &EpochSharedView,
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
     heur_rule: heur::RuleFamily,
     node_ctx: tree_heur_ctx::TreeNodeHeurContext<'_>,
     budget_sub_ticks: u64,
@@ -461,7 +461,7 @@ pub(super) fn run_tree_heur_pass(
 }
 
 pub(super) fn compute_tree_heur_budget(
-    view: &EpochSharedView,
+    view: &super::EpochSharedView,
     heur_rule: heur::RuleFamily,
     lns_need_sub_ticks: u64,
     phase_rem_cap_sub_ticks: Option<u64>,
@@ -500,7 +500,10 @@ pub(super) fn compute_tree_heur_budget(
 }
 
 /// Smallest useful and largest tree budget of `rule`.
-pub(super) fn standard_rule_bounds(view: &EpochSharedView, rule: heur::RuleFamily) -> (u64, u64) {
+pub(super) fn standard_rule_bounds(
+    view: &super::EpochSharedView,
+    rule: heur::RuleFamily,
+) -> (u64, u64) {
     let costs = epoch::TreeRuleCosts::for_model(
         &view.ctx.problems.kernel_model,
         view.mip_policy.execution.family_weights(),

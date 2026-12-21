@@ -7,10 +7,6 @@ use milp_core::space::node as space_node;
 use milp_core::{clock, domain, row_origin};
 use milp_model::kernel::{cut, cut_proof};
 
-use super::{
-    assert_vipr_accepted, binary_cover_problem, core_rat, global_combined_cut_proof, rat_i,
-    simple_infeasible_box_problem, vipr_policy,
-};
 use crate::{self as cert, basis, dag, derive_cut, emit, leaf, stitch};
 
 /// Builds raw unreduced `min x0 + x1 s.t. coeff*x0 + coeff*x1 <= rhs, x0, x1 in {0, 1}`
@@ -211,7 +207,7 @@ fn derive_linear_spec(
 
 #[test]
 fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
-    let (prob, x0, x1, c0, lvl) = binary_cover_problem();
+    let (prob, x0, x1, c0, lvl) = super::binary_cover_problem();
     let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
     let basis_arc = Arc::clone(d.basis());
     let active = basis::NodeActiveBounds::from_dag(&d);
@@ -344,7 +340,7 @@ fn split_cut_rejects_mismatched_arm_terms_and_invalid_parameters() {
 
 #[test]
 fn derive_cut_rejects_rank2_cut_premises_in_linear_and_split_rules() {
-    let (prob, x0, x1, c0, lvl) = binary_cover_problem();
+    let (prob, x0, x1, c0, lvl) = super::binary_cover_problem();
     let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
     let cut_premise =
         cut_proof::RowPremise::cut(row_origin::RowRef::Pool(row_origin::PoolRef::new(0)), 1);
@@ -463,11 +459,11 @@ fn derive_cut_rejects_invalid_and_undersized_cg_divisors_and_verifies_valid_gcd_
     .expect("valid GCD CG cut");
     assert!(matches!(
         d.get(valid_step).map(|n| &n.kind),
-        Some(basis::ProofNodeKind::Rounded { constraint, .. }) if constraint.rhs == rat_i(1)
+        Some(basis::ProofNodeKind::Rounded { constraint, .. }) if constraint.rhs == super::rat_i(1)
     ));
     let obj_step = d
         .push(basis::ProofNodeKind::Linear {
-            constraint: basis::ViprConstraintSpec::objective_at_least(rat_i(0)),
+            constraint: basis::ViprConstraintSpec::objective_at_least(super::rat_i(0)),
             terms: vec![
                 (
                     d.basis()
@@ -477,7 +473,7 @@ fn derive_cut_rejects_invalid_and_undersized_cg_divisors_and_verifies_valid_gcd_
                         .and_then(|o| o.as_ref())
                         .expect("x0 lb")
                         .step,
-                    rat_i(1),
+                    super::rat_i(1),
                 ),
                 (
                     d.basis()
@@ -487,17 +483,17 @@ fn derive_cut_rejects_invalid_and_undersized_cg_divisors_and_verifies_valid_gcd_
                         .and_then(|o| o.as_ref())
                         .expect("x1 lb")
                         .step,
-                    rat_i(1),
+                    super::rat_i(1),
                 ),
             ],
         })
         .expect("obj bound");
     let claim = basis::ProvedClaim::Bound {
         step: obj_step,
-        bound: rat_i(0),
+        bound: super::rat_i(0),
     };
     let bytes = emit::emit_vipr_bytes(&d, Some(&claim), None, 1 << 20).expect("emit");
-    assert_vipr_accepted(&bytes);
+    super::assert_vipr_accepted(&bytes);
 
     // Also test composite GCD divisor 7000 on 7000*x0 + 7000*x1 <= 10000 -> x0 + x1 <= 1.
     let (cprob, cx0, cx1, cc0, clvl) = scaled_upper_problem(7000, 10000);
@@ -528,7 +524,7 @@ fn derive_cut_rejects_invalid_and_undersized_cg_divisors_and_verifies_valid_gcd_
     // Strengthen contradiction: combine x0 + x1 <= 1 with x0 >= 0, x1 >= 0 (valid cut step check).
     assert!(matches!(
         cd.get(c_step).map(|n| &n.kind),
-        Some(basis::ProofNodeKind::Rounded { constraint, .. }) if constraint.rhs == rat_i(1)
+        Some(basis::ProofNodeKind::Rounded { constraint, .. }) if constraint.rhs == super::rat_i(1)
     ));
     // Emit infeasible VIPR proof whose contradiction strictly depends on the GCD-divisor CG cut
     // from unreduced `7000*x0 + 7000*x1 <= 10000` combined with `x0 + x1 >= 2`.
@@ -598,7 +594,7 @@ fn derive_cut_rejects_invalid_and_undersized_cg_divisors_and_verifies_valid_gcd_
     let absurd_step = id
         .push(basis::ProofNodeKind::Linear {
             constraint: basis::ViprConstraintSpec::absurd(),
-            terms: vec![(c1_step, rat_i(1)), (i_cut_step, rat_i(-1))],
+            terms: vec![(c1_step, super::rat_i(1)), (i_cut_step, super::rat_i(-1))],
         })
         .expect("absurd from cg cut");
     let i_bytes = emit::emit_vipr_bytes(
@@ -608,7 +604,7 @@ fn derive_cut_rejects_invalid_and_undersized_cg_divisors_and_verifies_valid_gcd_
         1 << 20,
     )
     .expect("emit infeas cg proof");
-    assert_vipr_accepted(&i_bytes);
+    super::assert_vipr_accepted(&i_bytes);
 
     // 2. Rounding cut involving a continuous variable must be rejected.
     let (mprob, mx0, mx1, mc0, mlvl) = mixed_scaled_problem();
@@ -631,7 +627,7 @@ fn derive_cut_rejects_invalid_and_undersized_cg_divisors_and_verifies_valid_gcd_
 #[test]
 fn derive_cut_rejects_wrong_side_row_premises_and_accepts_equality_both_sides() {
     // AtLeast-only row rejects Side::Upper.
-    let (prob_ge, x0, x1, c_ge, lvl_ge) = binary_cover_problem();
+    let (prob_ge, x0, x1, c_ge, lvl_ge) = super::binary_cover_problem();
     let mut d_ge = dag::ProofDag::from_problem(&prob_ge, lvl_ge).expect("dag ge");
     let wrong_upper = cut_proof::RowPremise::problem(c_ge, domain::Side::Upper, 1, 1);
     assert_eq!(
@@ -707,8 +703,8 @@ fn derive_cut_rejects_wrong_side_row_premises_and_accepts_equality_both_sides() 
     .expect("eq upper side");
     let obj_bound = d_eq
         .push(basis::ProofNodeKind::Linear {
-            constraint: basis::ViprConstraintSpec::objective_at_least(rat_i(1)),
-            terms: vec![(s_lo, rat_i(-1))],
+            constraint: basis::ViprConstraintSpec::objective_at_least(super::rat_i(1)),
+            terms: vec![(s_lo, super::rat_i(-1))],
         })
         .expect("obj from eq lower");
     assert!(d_eq.get(s_hi).is_some());
@@ -716,19 +712,19 @@ fn derive_cut_rejects_wrong_side_row_premises_and_accepts_equality_both_sides() 
         &d_eq,
         Some(&basis::ProvedClaim::Bound {
             step: obj_bound,
-            bound: rat_i(1),
+            bound: super::rat_i(1),
         }),
         None,
         1 << 20,
     )
     .expect("emit eq");
-    assert_vipr_accepted(&bytes);
+    super::assert_vipr_accepted(&bytes);
 }
 
 #[test]
 fn multi_epoch_multi_level_stitch_verifies_and_is_order_independent() {
-    let (prob, x0, x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let lp_pol = pol.lp_bridge;
     let r_id = cert::root_node_id();
     let n1 = space_node::NodeId::new(0, 1);
@@ -783,13 +779,13 @@ fn multi_epoch_multi_level_stitch_verifies_and_is_order_independent() {
         };
         rec.stitch_fragments(batch).expect("stitch e2");
 
-        let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
-        let inc_obj = core_rat(1, 1);
+        let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
+        let inc_obj = super::core_rat(1, 1);
         let emitted = rec
             .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
             .expect("emit");
         assert!(emitted.proven);
-        assert_vipr_accepted(&emitted.bytes);
+        super::assert_vipr_accepted(&emitted.bytes);
         emitted.bytes
     };
 
@@ -800,8 +796,8 @@ fn multi_epoch_multi_level_stitch_verifies_and_is_order_independent() {
 
 #[test]
 fn stitch_rejects_stale_prefix_and_partial_tree_reports_unproven() {
-    let (prob, x0, x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let r_id = cert::root_node_id();
     let n1 = space_node::NodeId::new(0, 1);
     let n2 = space_node::NodeId::new(0, 2);
@@ -868,16 +864,16 @@ fn stitch_rejects_stale_prefix_and_partial_tree_reports_unproven() {
 #[test]
 fn gridded_cutoff_with_grid_gt_one_verifies_end_to_end() {
     let (prob, _x0, _x1, lvl) = grid_two_problem();
-    let pol = vipr_policy();
+    let pol = super::vipr_policy();
     let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("recorder");
     assert_eq!(rec.dag().objective_grid(), Some(2));
 
-    let inc_obj = core_rat(2, 1);
+    let inc_obj = super::core_rat(2, 1);
     let (cutoff_step, rhs) = rec
         .assume_gridded_cutoff(&inc_obj)
         .expect("cutoff")
         .expect("gridded cutoff created");
-    assert_eq!(rhs, rat_i(0));
+    assert_eq!(rhs, super::rat_i(0));
     assert_eq!(
         rec.dag().step_scope(cutoff_step),
         Some(dag::StepScope::Cutoff)
@@ -902,18 +898,18 @@ fn gridded_cutoff_with_grid_gt_one_verifies_end_to_end() {
     rec.record_leaf(cert::root_node_id(), claim)
         .expect("record root");
 
-    let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
+    let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
     let emitted = rec
         .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
         .expect("emit with grid=2 discharge");
     assert!(emitted.proven);
-    assert_vipr_accepted(&emitted.bytes);
+    super::assert_vipr_accepted(&emitted.bytes);
 }
 
 #[test]
 fn live_bytes_and_proof_cap_enforced_across_stitch_cutoff_leaf_and_collapse() {
     let (prob, x0, _x1, lvl) = grid_two_problem();
-    let pol = vipr_policy();
+    let pol = super::vipr_policy();
     let r_id = cert::root_node_id();
     let n1 = space_node::NodeId::new(0, 1);
     let n2 = space_node::NodeId::new(0, 2);
@@ -936,7 +932,7 @@ fn live_bytes_and_proof_cap_enforced_across_stitch_cutoff_leaf_and_collapse() {
     // 2. Cap tightly above initial live_bytes rejects assume_gridded_cutoff.
     let mut rec_cut = cert::ViprRecorder::new(&prob, lvl, &pol, tight_cap).expect("rec_cut");
     assert_eq!(
-        rec_cut.assume_gridded_cutoff(&core_rat(2, 1)),
+        rec_cut.assume_gridded_cutoff(&super::core_rat(2, 1)),
         Err(cert::ViprError::ProofCapExceeded { cap: tight_cap })
     );
 
@@ -1029,8 +1025,8 @@ fn live_bytes_and_proof_cap_enforced_across_stitch_cutoff_leaf_and_collapse() {
         .expect("leaf");
         rec_collapse.record_leaf(nid, c).expect("leaf fits");
     }
-    let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
-    let inc_obj = core_rat(2, 1);
+    let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
+    let inc_obj = super::core_rat(2, 1);
     assert_eq!(
         rec_collapse.finish_and_emit(Some(&inc_vals), Some(&inc_obj), None),
         Err(cert::ViprError::ProofCapExceeded {
@@ -1041,8 +1037,8 @@ fn live_bytes_and_proof_cap_enforced_across_stitch_cutoff_leaf_and_collapse() {
 
 #[test]
 fn cached_leaf_model_reuses_identical_problem_and_rebuilds_on_switch() {
-    let (prob_a, x0_a, _x1_a, _c0_a, lvl_a) = binary_cover_problem();
-    let (prob_b, _x0_b, _c0_b, _c1_b, lvl_b) = simple_infeasible_box_problem();
+    let (prob_a, x0_a, _x1_a, _c0_a, lvl_a) = super::binary_cover_problem();
+    let (prob_b, _x0_b, _c0_b, _c1_b, lvl_b) = super::simple_infeasible_box_problem();
     // Same shape as prob_a (2 binary vars, 1 linear >= constraint), different RHS and objective.
     let (prob_same_shape, _sx0, _sx1, _sc0, lvl_s) = {
         let mut b = builder::Builder::new();
@@ -1076,7 +1072,7 @@ fn cached_leaf_model_reuses_identical_problem_and_rebuilds_on_switch() {
         (b.build().expect("build"), x0, x1, c0, lvl)
     };
 
-    let pol = vipr_policy();
+    let pol = super::vipr_policy();
     let cached_a = leaf::CachedLeafModel::from_problem(&prob_a).expect("cached_a");
     assert!(cached_a.matches_problem(&prob_a));
     assert!(!cached_a.matches_problem(&prob_b));
@@ -1110,13 +1106,13 @@ fn cached_leaf_model_reuses_identical_problem_and_rebuilds_on_switch() {
             .expect("leaf");
             rec.record_leaf(nid, claim).expect("record leaf");
         }
-        let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
-        let inc_obj = core_rat(1, 1);
+        let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
+        let inc_obj = super::core_rat(1, 1);
         let emitted = rec
             .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
             .expect("emit");
         assert!(emitted.proven);
-        assert_vipr_accepted(&emitted.bytes);
+        super::assert_vipr_accepted(&emitted.bytes);
         emitted.bytes
     };
     // Repeated runs reusing cached_a produce byte-for-byte identical verified certificates.
@@ -1146,7 +1142,7 @@ fn cached_leaf_model_reuses_identical_problem_and_rebuilds_on_switch() {
         .finish_and_emit(None, None, Some(&claim_b))
         .expect("emit prob_b");
     assert!(emitted_b.proven);
-    assert_vipr_accepted(&emitted_b.bytes);
+    super::assert_vipr_accepted(&emitted_b.bytes);
 
     // 3. Passing stale cached_a for prob_same_shape (same dimensions, different obj/RHS) cleanly
     //    rebuilds and proves exact objective bound 8 (not prob_a's 1).
@@ -1167,16 +1163,16 @@ fn cached_leaf_model_reuses_identical_problem_and_rebuilds_on_switch() {
             >= usize::try_from(rec_s.dag().initial_con_count()).expect("con count fits")
     );
     match &claim_s {
-        basis::ProvedClaim::Bound { bound, .. } => assert_eq!(*bound, rat_i(8)),
+        basis::ProvedClaim::Bound { bound, .. } => assert_eq!(*bound, super::rat_i(8)),
         other => panic!("expected Bound(8) for prob_same_shape, got {other:?}"),
     }
-    let inc_vals_s = [core_rat(1, 1), core_rat(1, 1)];
-    let inc_obj_s = core_rat(8, 1);
+    let inc_vals_s = [super::core_rat(1, 1), super::core_rat(1, 1)];
+    let inc_obj_s = super::core_rat(8, 1);
     let emitted_s = rec_s
         .finish_and_emit(Some(&inc_vals_s), Some(&inc_obj_s), Some(&claim_s))
         .expect("emit prob_same_shape");
     assert!(emitted_s.proven);
-    assert_vipr_accepted(&emitted_s.bytes);
+    super::assert_vipr_accepted(&emitted_s.bytes);
 }
 
 #[test]
@@ -1204,7 +1200,7 @@ fn rounded_cut_from_equality_row_passes_exact_checker() {
     let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
     let active = basis::NodeActiveBounds::from_dag(&d);
     let rp = cut_proof::RowPremise::problem(c0, domain::Side::Upper, 1, 3);
-    let proof = global_combined_cut_proof(cut_proof::CombinedProof::new(
+    let proof = super::global_combined_cut_proof(cut_proof::CombinedProof::new(
         vec![(rp, 1)],
         Vec::new(),
         2,
@@ -1216,7 +1212,7 @@ fn rounded_cut_from_equality_row_passes_exact_checker() {
         .record_cut(&cut_obj, &active, dag::StepScope::Global)
         .expect("record cut from equality");
     let rec_bytes = emit::emit_vipr_bytes(&d, None, None, 1 << 20).expect("emit");
-    assert_vipr_accepted(&rec_bytes);
+    super::assert_vipr_accepted(&rec_bytes);
     assert!(matches!(
         d.get(cut_step).map(|n| &n.kind),
         Some(basis::ProofNodeKind::Rounded { .. })
@@ -1267,7 +1263,7 @@ fn record_branch_overflow_leaves_no_orphaned_assumption() {
         )
         .expect("lvl");
     let prob = b.build().expect("build");
-    let pol = vipr_policy();
+    let pol = super::vipr_policy();
     let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
     let len_before = rec.dag().nodes().len();
 
@@ -1284,8 +1280,8 @@ fn record_branch_overflow_leaves_no_orphaned_assumption() {
 
 #[test]
 fn record_branch_proof_cap_exceeded_leaves_dag_unchanged() {
-    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let base = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("base");
     let tight_cap = base.live_bytes().saturating_add(10);
     let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, tight_cap).expect("rec");
@@ -1335,8 +1331,8 @@ fn record_branch_proof_cap_exceeded_leaves_dag_unchanged() {
 
 #[test]
 fn record_branch_accounts_dag_mut_before_pre_push_cap_check() {
-    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let base = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("base");
     let root_bounds = base
         .node_bounds(cert::root_node_id())
@@ -1383,15 +1379,15 @@ fn record_branch_accounts_dag_mut_before_pre_push_cap_check() {
 fn remap_ref_enforces_cross_scope_isolation() {
     use basis::ProofSink as _;
 
-    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let r_id = cert::root_node_id();
     let n1 = space_node::NodeId::new(0, 1);
     let n2 = space_node::NodeId::new(0, 2);
 
     let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
     let (cutoff_step, _) = rec
-        .assume_gridded_cutoff(&core_rat(2, 1))
+        .assume_gridded_cutoff(&super::core_rat(2, 1))
         .expect("cutoff")
         .expect("gridded cutoff");
     rec.record_branch(r_id, x0, 0, n1, n2).expect("branch");
@@ -1401,7 +1397,8 @@ fn remap_ref_enforces_cross_scope_isolation() {
         .and_then(|e| e.as_ref())
         .map(|ab| ab.step)
         .expect("n1 asm");
-    let spec = basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, rat_i(1), Some(Vec::new()));
+    let spec =
+        basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, super::rat_i(1), Some(Vec::new()));
 
     // 1. Global -> Cutoff must be rejected.
     {
@@ -1412,7 +1409,7 @@ fn remap_ref_enforces_cross_scope_isolation() {
         frag.set_scope(dag::StepScope::Global);
         frag.push_linear(
             spec.clone(),
-            vec![(stitch::FragStepRef::Global(cutoff_step), rat_i(1))],
+            vec![(stitch::FragStepRef::Global(cutoff_step), super::rat_i(1))],
         )
         .expect("push");
         assert!(matches!(
@@ -1430,7 +1427,7 @@ fn remap_ref_enforces_cross_scope_isolation() {
         frag.set_scope(dag::StepScope::Global);
         frag.push_linear(
             spec.clone(),
-            vec![(stitch::FragStepRef::Global(n1_asm), rat_i(1))],
+            vec![(stitch::FragStepRef::Global(n1_asm), super::rat_i(1))],
         )
         .expect("push");
         assert!(matches!(
@@ -1448,7 +1445,7 @@ fn remap_ref_enforces_cross_scope_isolation() {
         frag.set_scope(dag::StepScope::Cutoff);
         frag.push_linear(
             spec.clone(),
-            vec![(stitch::FragStepRef::Global(n1_asm), rat_i(1))],
+            vec![(stitch::FragStepRef::Global(n1_asm), super::rat_i(1))],
         )
         .expect("push");
         assert!(matches!(
@@ -1466,7 +1463,7 @@ fn remap_ref_enforces_cross_scope_isolation() {
         frag.set_scope(dag::StepScope::Node(n2));
         frag.push_linear(
             spec.clone(),
-            vec![(stitch::FragStepRef::Global(n1_asm), rat_i(1))],
+            vec![(stitch::FragStepRef::Global(n1_asm), super::rat_i(1))],
         )
         .expect("push");
         assert!(matches!(
@@ -1489,7 +1486,7 @@ fn remap_ref_enforces_cross_scope_isolation() {
         frag.set_scope(src_scope);
         let local0 = frag.push_assumption(spec.clone()).expect("push local0");
         frag.set_scope(dst_scope);
-        frag.push_linear(spec.clone(), vec![(local0, rat_i(1))])
+        frag.push_linear(spec.clone(), vec![(local0, super::rat_i(1))])
             .expect("push local1");
         assert!(
             matches!(
@@ -1517,13 +1514,13 @@ fn remap_ref_enforces_cross_scope_isolation() {
             .push_linear(
                 spec.clone(),
                 vec![
-                    (stitch::FragStepRef::Global(n1_asm), rat_i(1)),
-                    (arm0, rat_i(1)),
+                    (stitch::FragStepRef::Global(n1_asm), super::rat_i(1)),
+                    (arm0, super::rat_i(1)),
                 ],
             )
             .expect("d0");
         let d1 = frag
-            .push_linear(spec.clone(), vec![(arm1, rat_i(1))])
+            .push_linear(spec.clone(), vec![(arm1, super::rat_i(1))])
             .expect("d1");
         frag.push_unsplit(spec.clone(), d0, arm0, d1, arm1)
             .expect("unsplit same node");
@@ -1540,7 +1537,7 @@ fn remap_ref_enforces_cross_scope_isolation() {
         frag.set_scope(dag::StepScope::Node(n1_child));
         frag.push_linear(
             spec.clone(),
-            vec![(stitch::FragStepRef::Global(n1_asm), rat_i(1))],
+            vec![(stitch::FragStepRef::Global(n1_asm), super::rat_i(1))],
         )
         .expect("child->ancestor");
         rec.stitch_fragments(vec![frag.finish()])
@@ -1566,8 +1563,8 @@ fn remap_ref_enforces_cross_scope_isolation() {
 
 #[test]
 fn merge_fragment_tree_rejects_closed_or_branched_parent() {
-    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let r_id = cert::root_node_id();
     let n1 = space_node::NodeId::new(0, 1);
     let n2 = space_node::NodeId::new(0, 2);
@@ -1634,8 +1631,8 @@ fn merge_fragment_tree_rejects_closed_or_branched_parent() {
 
 #[test]
 fn merge_fragment_tree_rejects_cross_node_and_conflicting_parent() {
-    let (prob, x0, _x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let r_id = cert::root_node_id();
     let n1 = space_node::NodeId::new(0, 1);
     let n2 = space_node::NodeId::new(0, 2);
@@ -1760,14 +1757,14 @@ fn merge_fragment_tree_rejects_cross_node_and_conflicting_parent() {
 
 #[test]
 fn discharge_cutoff_tags_intermediate_cutoff_and_final_global() {
-    let (prob, _x0, _x1, _c0, lvl) = binary_cover_problem();
+    let (prob, _x0, _x1, _c0, lvl) = super::binary_cover_problem();
     let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
     let (_, _) = d
-        .assume_gridded_cutoff(&core_rat(3, 1))
+        .assume_gridded_cutoff(&super::core_rat(3, 1))
         .expect("cutoff 1")
         .expect("created 1");
     let (c2, _) = d
-        .assume_gridded_cutoff(&core_rat(2, 1))
+        .assume_gridded_cutoff(&super::core_rat(2, 1))
         .expect("cutoff 2")
         .expect("created 2");
     let active = basis::NodeActiveBounds::from_dag(&d);
@@ -1776,7 +1773,7 @@ fn discharge_cutoff_tags_intermediate_cutoff_and_final_global() {
         .unwrap_or(basis::ProvedClaim::Absurd(c2));
 
     let discharged = d
-        .discharge_cutoff(claim, &core_rat(2, 1))
+        .discharge_cutoff(claim, &super::core_rat(2, 1))
         .expect("discharge");
     let unsplit_steps: Vec<(basis::ProofStepId, Option<dag::StepScope>)> = d
         .nodes()
@@ -1802,10 +1799,10 @@ fn discharge_cutoff_tags_intermediate_cutoff_and_final_global() {
 
 #[test]
 fn finish_and_emit_discharges_fallback_root_claim() {
-    let (prob, _x0, _x1, _c0, lvl) = binary_cover_problem();
-    let pol = vipr_policy();
+    let (prob, _x0, _x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
     let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec");
-    let inc_obj = core_rat(1, 1);
+    let inc_obj = super::core_rat(1, 1);
     let _ = rec
         .assume_gridded_cutoff(&inc_obj)
         .expect("cutoff")
@@ -1827,12 +1824,12 @@ fn finish_and_emit_discharges_fallback_root_claim() {
     .expect("fallback claim");
     assert!(!rec.has_leaf_claim(cert::root_node_id()));
 
-    let inc_vals = [core_rat(1, 1), core_rat(0, 1)];
+    let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
     let emitted = rec
         .finish_and_emit(Some(&inc_vals), Some(&inc_obj), Some(&fallback))
         .expect("emit with fallback");
     assert!(emitted.proven);
-    assert_vipr_accepted(&emitted.bytes);
+    super::assert_vipr_accepted(&emitted.bytes);
 }
 
 #[test]
@@ -1882,8 +1879,8 @@ fn derive_any_crossed_bound_with_propagates_sink_error() {
 
     let step = basis::ProofStepId::new(0);
     let active = basis::NodeActiveBounds {
-        lower: vec![Some(basis::ActiveBound::new(step, rat_i(2)))],
-        upper: vec![Some(basis::ActiveBound::new(step, rat_i(1)))],
+        lower: vec![Some(basis::ActiveBound::new(step, super::rat_i(2)))],
+        upper: vec![Some(basis::ActiveBound::new(step, super::rat_i(1)))],
     };
     let mut sink = FailingSink;
     let err = crate::derive::derive_any_crossed_bound_with(&active, &mut sink);
@@ -1913,7 +1910,7 @@ fn derive_cut_sums_duplicate_cut_terms_and_cancels_zero_sums() {
         basis::ProofNodeKind::Rounded { constraint, .. } => {
             assert_eq!(
                 constraint.terms.as_deref(),
-                Some(&[(x0.slot(), rat_i(1)), (x1.slot(), rat_i(1))][..])
+                Some(&[(x0.slot(), super::rat_i(1)), (x1.slot(), super::rat_i(1))][..])
             );
         }
         other => panic!("expected Rounded proof node, got {other:?}"),
@@ -1935,7 +1932,7 @@ fn derive_cut_sums_duplicate_cut_terms_and_cancels_zero_sums() {
         basis::ProofNodeKind::Rounded { constraint, .. } => {
             assert_eq!(
                 constraint.terms.as_deref(),
-                Some(&[(x0.slot(), rat_i(1)), (x1.slot(), rat_i(1))][..])
+                Some(&[(x0.slot(), super::rat_i(1)), (x1.slot(), super::rat_i(1))][..])
             );
         }
         other => panic!("expected Rounded proof node, got {other:?}"),

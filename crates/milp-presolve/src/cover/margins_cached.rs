@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use super::margins;
-use super::{SortedBounds, sorted_bounds_get};
 use crate::{disjunctive_eval, math, working};
 
 #[derive(Clone, Copy)]
@@ -42,8 +41,8 @@ fn col_effects_get(
 pub(super) fn build_col_switch_effects(
     ws: &working::Working,
     active_switches: &[(usize, u32, i64)],
-    off_maps: &[SortedBounds],
-    on_maps: &[SortedBounds],
+    off_maps: &[super::SortedBounds],
+    on_maps: &[super::SortedBounds],
 ) -> (ColSwitchEffects, Vec<usize>, usize) {
     let mut raw: Vec<(u32, usize, bool, (i64, i64))> = Vec::new();
     let mut ops = 0_usize;
@@ -131,7 +130,7 @@ pub(super) fn build_cached_cover_row(
             continue;
         };
         let (eff_lo, eff_hi, lo_open, hi_open) =
-            effective_col_box(b, o, sorted_bounds_get(overrides, col));
+            effective_col_box(b, o, super::sorted_bounds_get(overrides, col));
         let coeff = i128::from(a);
         if a > 0 {
             if lo_open {
@@ -230,7 +229,8 @@ pub(super) fn compute_cover_margins_cached(
         let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
-        let (eff_lo, eff_hi, _, _) = effective_col_box(b, o, sorted_bounds_get(ctx.overrides, col));
+        let (eff_lo, eff_hi, _, _) =
+            effective_col_box(b, o, super::sorted_bounds_get(ctx.overrides, col));
         let global_extreme = margins::term_bound(a, (eff_lo, eff_hi), goal);
 
         let Some(effects) = col_effects_get(ctx.col_effects, col) else {
@@ -362,8 +362,8 @@ pub(super) fn merge_override_and_touch(
 pub(super) fn collect_candidate_rows(
     ws: &working::Working,
     active_switches: &[(usize, u32, i64)],
-    off_maps: &[SortedBounds],
-    on_maps: &[SortedBounds],
+    off_maps: &[super::SortedBounds],
+    on_maps: &[super::SortedBounds],
 ) -> Vec<usize> {
     let mut candidate_rows = Vec::new();
     for &(s_idx, _, _) in active_switches {

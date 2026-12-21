@@ -8,20 +8,16 @@ use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_exact::integer;
 
-use super::chain::{
-    ChainCandidateMap, ChainIndex, ChainState, EndpointSub, RowTightness, StartSeed,
-    is_linking_col, matching_bound_for_coeff,
-};
-use super::{CONSERVATION_SLACK_CAP, MAX_CHAIN_COEFF, MAX_CONSERVATION_DYNAMISM, MAX_STEP_MULT};
+use super::chain;
 use crate::{env as separate, exact};
 
 pub(super) fn telescope_from_start(
     env: &separate::SeparationEnv<'_>,
-    idx: &ChainIndex<'_>,
-    seed: StartSeed,
+    idx: &chain::ChainIndex<'_>,
+    seed: chain::StartSeed,
     work: &mut u64,
     budget: u64,
-    candidates: &mut ChainCandidateMap,
+    candidates: &mut chain::ChainCandidateMap,
 ) {
     let Some(start_base) = idx.bases.get(seed.base_idx) else {
         return;
@@ -30,7 +26,7 @@ pub(super) fn telescope_from_start(
     let mut cur_conts: BTreeMap<column::Id, i128> = BTreeMap::new();
     for (col, coeff) in start_base.derivation.terms() {
         cur_terms.insert(col, coeff);
-        if is_linking_col(env, idx.nonzero_obj, col) {
+        if chain::is_linking_col(env, idx.nonzero_obj, col) {
             cur_conts.insert(col, coeff);
         }
     }
@@ -57,7 +53,7 @@ pub(super) fn telescope_from_start(
         let Some(&next_occ) = occ.iter().find(|o| !visited.contains(&o.eq_idx)) else {
             break;
         };
-        if idx.eq_tight.get(next_occ.eq_idx).copied() != Some(RowTightness::Tight) {
+        if idx.eq_tight.get(next_occ.eq_idx).copied() != Some(chain::RowTightness::Tight) {
             break;
         }
         visited.insert(next_occ.eq_idx);
@@ -100,7 +96,11 @@ pub(super) fn telescope_from_start(
         let Some(f_next) = c_cur.checked_abs().map(|v| v / g_i128) else {
             break;
         };
-        if f_cur <= 0 || f_next <= 0 || f_cur > MAX_STEP_MULT || f_next > MAX_STEP_MULT {
+        if f_cur <= 0
+            || f_next <= 0
+            || f_cur > super::MAX_STEP_MULT
+            || f_next > super::MAX_STEP_MULT
+        {
             break;
         }
 
@@ -118,7 +118,7 @@ pub(super) fn telescope_from_start(
             let mut overflowed = false;
             for v in cur_terms.values_mut() {
                 if let Some(nv) = v.checked_mul(f_cur)
-                    && nv.saturating_abs() <= MAX_CHAIN_COEFF
+                    && nv.saturating_abs() <= super::MAX_CHAIN_COEFF
                 {
                     *v = nv;
                 } else {
@@ -193,11 +193,11 @@ pub(super) fn telescope_from_start(
                 combine_ok = false;
                 break;
             };
-            if next_c.saturating_abs() > MAX_CHAIN_COEFF {
+            if next_c.saturating_abs() > super::MAX_CHAIN_COEFF {
                 combine_ok = false;
                 break;
             }
-            let is_cont = is_linking_col(env, idx.nonzero_obj, col);
+            let is_cont = chain::is_linking_col(env, idx.nonzero_obj, col);
             if next_c == 0 {
                 cur_terms.remove(&col);
                 if is_cont {
@@ -218,7 +218,7 @@ pub(super) fn telescope_from_start(
         if cur_conts.is_empty() {
             let _ = try_record_conservation_base(
                 env,
-                ChainState {
+                chain::ChainState {
                     terms: &cur_terms,
                     upper: cur_upper,
                     rows: &cur_rows,
@@ -232,7 +232,7 @@ pub(super) fn telescope_from_start(
         }
 
         let start_col_opt = seed.endpoint.map(|(c, _, _)| c);
-        let mut start_sub: Option<EndpointSub> = None;
+        let mut start_sub: Option<chain::EndpointSub> = None;
         let mut other_conts: Vec<(column::Id, i128)> = Vec::with_capacity(cur_conts.len());
         for (&c, &v) in &cur_conts {
             if Some(c) == start_col_opt
@@ -244,7 +244,7 @@ pub(super) fn telescope_from_start(
                     // Start endpoint re-appeared with an incompatible sign; cannot substitute tightly.
                     return;
                 }
-                start_sub = Some(EndpointSub {
+                start_sub = Some(chain::EndpointSub {
                     col: c,
                     coeff: v,
                     side: side_s,
@@ -260,7 +260,7 @@ pub(super) fn telescope_from_start(
                 if start_sub.is_some() {
                     let _ = try_record_conservation_base(
                         env,
-                        ChainState {
+                        chain::ChainState {
                             terms: &cur_terms,
                             upper: cur_upper,
                             rows: &cur_rows,
@@ -274,8 +274,8 @@ pub(super) fn telescope_from_start(
                 break;
             }
             [(z_k, c_k)] => {
-                if let Some((side_k, bound_k)) = matching_bound_for_coeff(env, *z_k, *c_k) {
-                    let end_sub = EndpointSub {
+                if let Some((side_k, bound_k)) = chain::matching_bound_for_coeff(env, *z_k, *c_k) {
+                    let end_sub = chain::EndpointSub {
                         col: *z_k,
                         coeff: *c_k,
                         side: side_k,
@@ -283,7 +283,7 @@ pub(super) fn telescope_from_start(
                     };
                     if try_record_conservation_base(
                         env,
-                        ChainState {
+                        chain::ChainState {
                             terms: &cur_terms,
                             upper: cur_upper,
                             rows: &cur_rows,
@@ -309,10 +309,10 @@ pub(super) fn telescope_from_start(
 
 fn try_record_conservation_base(
     env: &separate::SeparationEnv<'_>,
-    state: ChainState<'_>,
-    subs: [Option<EndpointSub>; 2],
+    state: chain::ChainState<'_>,
+    subs: [Option<chain::EndpointSub>; 2],
     work: &mut u64,
-    candidates: &mut ChainCandidateMap,
+    candidates: &mut chain::ChainCandidateMap,
 ) -> bool {
     let mut upper = state.upper;
     let mut validity = state.validity;
@@ -361,11 +361,11 @@ fn try_record_conservation_base(
     }
     *work = work.saturating_add(u64::try_from(terms.len()).unwrap_or(1).div_ceil(4).max(1));
 
-    if terms.len() < 2 || min_abs == 0 || (max_abs / min_abs) > MAX_CONSERVATION_DYNAMISM {
+    if terms.len() < 2 || min_abs == 0 || (max_abs / min_abs) > super::MAX_CONSERVATION_DYNAMISM {
         return false;
     }
     let slack = ((upper as f64) - act).max(0.0);
-    if !slack.is_finite() || slack >= CONSERVATION_SLACK_CAP {
+    if !slack.is_finite() || slack >= super::CONSERVATION_SLACK_CAP {
         return false;
     }
     let key = (terms.clone(), upper);

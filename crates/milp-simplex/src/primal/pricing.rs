@@ -13,9 +13,6 @@ mod score;
 
 use milp_core::clock;
 
-use self::score::{
-    ScoreTable, insert_ranked, scan_contiguous_chunk8, score_candidate, update_best,
-};
 use crate::basis::{self, unscaled};
 use crate::index::Key as _;
 use crate::primal::{ratio, weights};
@@ -276,7 +273,7 @@ impl Pricing {
         }
 
         let domain = env.state.domain();
-        let table = ScoreTable {
+        let table = score::ScoreTable {
             state: env.state,
             sides: env.state.partition().side_slice(),
             reduced: env.state.price().reduced_slice(),
@@ -304,9 +301,9 @@ impl Pricing {
             if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
                 continue;
             }
-            if let Some((cand, score)) = score_candidate(var, &table, env.dual_tol)? {
-                update_best(&mut best, cand, score);
-                insert_ranked(
+            if let Some((cand, score)) = score::score_candidate(var, &table, env.dual_tol)? {
+                score::update_best(&mut best, cand, score);
+                score::insert_ranked(
                     &mut refreshed,
                     &mut refreshed_scores,
                     &mut refreshed_len,
@@ -352,7 +349,7 @@ impl Pricing {
                 self.cursor = if end_u32 >= scope_len { 0 } else { end_u32 };
                 self.sweep_remaining = self.sweep_remaining.saturating_sub(chunk);
                 self.scans.record(u64::from(chunk));
-                scan_contiguous_chunk8(
+                score::scan_contiguous_chunk8(
                     start,
                     (
                         table.sides.get(start..end).ok_or(missing)?,
@@ -374,9 +371,10 @@ impl Pricing {
                     if !scope.allows(var, env.structurals) || self.is_tabu_col(var) {
                         continue;
                     }
-                    if let Some((cand, score)) = score_candidate(var, &table, env.dual_tol)? {
-                        update_best(&mut best, cand, score);
-                        insert_ranked(
+                    if let Some((cand, score)) = score::score_candidate(var, &table, env.dual_tol)?
+                    {
+                        score::update_best(&mut best, cand, score);
+                        score::insert_ranked(
                             &mut refreshed,
                             &mut refreshed_scores,
                             &mut refreshed_len,
@@ -421,7 +419,7 @@ impl Pricing {
         let total_vars = env.state.partition().vars();
         let scope_len = scope.candidate_len(total_vars, env.structurals);
         let domain = env.state.domain();
-        let table = ScoreTable {
+        let table = score::ScoreTable {
             state: env.state,
             sides: env.state.partition().side_slice(),
             reduced: env.state.price().reduced_slice(),
@@ -453,7 +451,7 @@ impl Pricing {
                 }
                 continue;
             }
-            if let Some((cand, _)) = score_candidate(var, &table, env.dual_tol)? {
+            if let Some((cand, _)) = score::score_candidate(var, &table, env.dual_tol)? {
                 self.scans.flush_to_clock(clock);
                 return Ok(PickOutcome::Found(cand));
             }
@@ -516,12 +514,11 @@ impl Pricing {
 
 #[cfg(test)]
 mod tests {
-    use super::Pricing;
     use crate::primal::weights;
     use crate::state::partition;
     use crate::{scale, session, state};
 
-    impl Pricing {
+    impl super::Pricing {
         pub(crate) fn weights_ref(&self) -> &weights::EdgeWeights {
             &self.weights
         }

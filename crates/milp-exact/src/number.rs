@@ -2,7 +2,7 @@
 //!
 //! [`Rational`] stores reduced fractions `numer / denom` with `denom > 0` inline whenever both
 //! numerator and denominator fit in `i128` (and `0` canonically as `0 / 1`), spilling
-//! transparently to a boxed [`BigRational`] when operands exceed 128 bits and normalizing back to
+//! transparently to a boxed [`num_rational::BigRational`] when operands exceed 128 bits and normalizing back to
 //! the inline representation whenever the reduced result fits in `i128`.
 //!
 //! Arithmetic avoids panicking division by exposing [`Rational::checked_div`] instead of `Div`,
@@ -18,8 +18,6 @@ use std::cmp::Ordering;
 use std::error;
 use std::fmt;
 
-use num_bigint::{BigInt, Sign};
-use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use crate::{decimal, integer, rational, value};
@@ -27,7 +25,7 @@ use crate::{decimal, integer, rational, value};
 #[derive(Clone, Debug)]
 pub(super) enum Repr {
     Small { numer: i128, denom: i128 },
-    Big(Box<BigRational>),
+    Big(Box<num_rational::BigRational>),
 }
 
 /// Exact canonical rational number with an inline `i128 / i128` fast path.
@@ -112,7 +110,10 @@ impl Rational {
 
     /// Constructs a canonical [`Rational`] from arbitrary-precision `numer / denom`, accelerating
     /// reduction with Lehmer GCD and returning [`NumericError::ZeroDenominator`] if `denom == 0`.
-    pub fn from_bigint_parts(numer: BigInt, denom: BigInt) -> Result<Self, NumericError> {
+    pub fn from_bigint_parts(
+        numer: num_bigint::BigInt,
+        denom: num_bigint::BigInt,
+    ) -> Result<Self, NumericError> {
         let mut scratch = rational::GcdScratch::new();
 
         Self::from_bigint_parts_with_scratch(numer, denom, &mut scratch)
@@ -121,8 +122,8 @@ impl Rational {
     /// Constructs a canonical reduced [`Rational`] from arbitrary-precision `(numer, denom)`
     /// while reusing `scratch` across batches of GCD reductions.
     pub fn from_bigint_parts_with_scratch(
-        numer: BigInt,
-        denom: BigInt,
+        numer: num_bigint::BigInt,
+        denom: num_bigint::BigInt,
         scratch: &mut rational::GcdScratch,
     ) -> Result<Self, NumericError> {
         if denom.is_zero() {
@@ -140,12 +141,14 @@ impl Rational {
         let d_abs = denom.into_parts().1;
         if d_abs.is_one() {
             let signed_n = if negative {
-                BigInt::from_biguint(Sign::Minus, n_abs)
+                num_bigint::BigInt::from_biguint(num_bigint::Sign::Minus, n_abs)
             } else {
-                BigInt::from_biguint(Sign::Plus, n_abs)
+                num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, n_abs)
             };
 
-            return Ok(Rational::from_big(BigRational::from_integer(signed_n)));
+            return Ok(Rational::from_big(num_rational::BigRational::from_integer(
+                signed_n,
+            )));
         }
 
         let g = rational::gcd_biguint_ref_with_scratch(&n_abs, &d_abs, scratch);
@@ -154,18 +157,22 @@ impl Rational {
         } else {
             (n_abs / &g, d_abs / &g)
         };
-        let sign = if negative { Sign::Minus } else { Sign::Plus };
-        let reduced_n = BigInt::from_biguint(sign, rn_abs);
-        let reduced_d = BigInt::from_biguint(Sign::Plus, rd_abs);
+        let sign = if negative {
+            num_bigint::Sign::Minus
+        } else {
+            num_bigint::Sign::Plus
+        };
+        let reduced_n = num_bigint::BigInt::from_biguint(sign, rn_abs);
+        let reduced_d = num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, rd_abs);
 
-        Ok(Rational::from_big(BigRational::new_raw(
+        Ok(Rational::from_big(num_rational::BigRational::new_raw(
             reduced_n, reduced_d,
         )))
     }
 
-    /// Converts a [`BigRational`] into a canonical [`Rational`], normalizing inline whenever both
+    /// Converts a [`num_rational::BigRational`] into a canonical [`Rational`], normalizing inline whenever both
     /// reduced components fit in `i128`.
-    pub fn from_big(value: BigRational) -> Self {
+    pub fn from_big(value: num_rational::BigRational) -> Self {
         if value.is_zero() {
             return Rational::zero();
         }
@@ -232,35 +239,47 @@ impl Rational {
             }
         }
 
-        let numer_abs = BigInt::from_biguint(Sign::Plus, ops::limbs_to_biguint(mag_limbs));
+        let numer_abs = num_bigint::BigInt::from_biguint(
+            num_bigint::Sign::Plus,
+            ops::limbs_to_biguint(mag_limbs),
+        );
         let numer = if negative { -numer_abs } else { numer_abs };
-        let denom = BigInt::from_biguint(Sign::Plus, ops::limbs_to_biguint(den_limbs)) << exp;
+        let denom = num_bigint::BigInt::from_biguint(
+            num_bigint::Sign::Plus,
+            ops::limbs_to_biguint(den_limbs),
+        ) << exp;
 
-        Rational::from_big(BigRational::new(numer, denom))
+        Rational::from_big(num_rational::BigRational::new(numer, denom))
     }
 
-    /// Returns this value as an owned [`BigRational`].
-    pub fn to_big_rational(&self) -> BigRational {
+    /// Returns this value as an owned [`num_rational::BigRational`].
+    pub fn to_big_rational(&self) -> num_rational::BigRational {
         match &self.repr {
             Repr::Small { numer, denom } => {
                 if *denom == 1 {
-                    BigRational::from_integer(BigInt::from(*numer))
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(*numer))
                 } else {
-                    BigRational::new_raw(BigInt::from(*numer), BigInt::from(*denom))
+                    num_rational::BigRational::new_raw(
+                        num_bigint::BigInt::from(*numer),
+                        num_bigint::BigInt::from(*denom),
+                    )
                 }
             }
             Repr::Big(value) => (**value).clone(),
         }
     }
 
-    /// Consumes `self` and returns it as a [`BigRational`].
-    pub fn into_big_rational(self) -> BigRational {
+    /// Consumes `self` and returns it as a [`num_rational::BigRational`].
+    pub fn into_big_rational(self) -> num_rational::BigRational {
         match self.repr {
             Repr::Small { numer, denom } => {
                 if denom == 1 {
-                    BigRational::from_integer(BigInt::from(numer))
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(numer))
                 } else {
-                    BigRational::new_raw(BigInt::from(numer), BigInt::from(denom))
+                    num_rational::BigRational::new_raw(
+                        num_bigint::BigInt::from(numer),
+                        num_bigint::BigInt::from(denom),
+                    )
                 }
             }
             Repr::Big(value) => *value,
@@ -328,9 +347,9 @@ impl Rational {
                         denom: *denom,
                     },
                 },
-                None => Rational::from_big(BigRational::new_raw(
-                    -BigInt::from(*numer),
-                    BigInt::from(*denom),
+                None => Rational::from_big(num_rational::BigRational::new_raw(
+                    -num_bigint::BigInt::from(*numer),
+                    num_bigint::BigInt::from(*denom),
                 )),
             },
             Repr::Big(value) => Rational::from_big(value.abs()),
@@ -347,30 +366,31 @@ impl Rational {
                         denom: *denom,
                     },
                 },
-                None => Rational::from_big(BigRational::new_raw(
-                    -BigInt::from(*numer),
-                    BigInt::from(*denom),
+                None => Rational::from_big(num_rational::BigRational::new_raw(
+                    -num_bigint::BigInt::from(*numer),
+                    num_bigint::BigInt::from(*denom),
                 )),
             },
             Repr::Big(value) => Rational::from_big(-value.as_ref()),
         }
     }
 
-    /// Returns `floor(self)` as an exact [`BigInt`].
-    pub fn floor_bigint(&self) -> BigInt {
+    /// Returns `floor(self)` as an exact [`num_bigint::BigInt`].
+    pub fn floor_bigint(&self) -> num_bigint::BigInt {
         match &self.repr {
-            Repr::Small { numer, denom } => BigInt::from(numer.div_euclid(*denom)),
+            Repr::Small { numer, denom } => num_bigint::BigInt::from(numer.div_euclid(*denom)),
             Repr::Big(value) => value.floor().to_integer(),
         }
     }
 
-    /// Returns `ceil(self)` as an exact [`BigInt`].
-    pub fn ceil_bigint(&self) -> BigInt {
+    /// Returns `ceil(self)` as an exact [`num_bigint::BigInt`].
+    pub fn ceil_bigint(&self) -> num_bigint::BigInt {
         match &self.repr {
             Repr::Small { numer, denom } => {
                 let quotient = numer.div_euclid(*denom);
                 let remainder = numer.rem_euclid(*denom);
-                BigInt::from(quotient) + BigInt::from(i8::from(remainder != 0))
+                num_bigint::BigInt::from(quotient)
+                    + num_bigint::BigInt::from(i8::from(remainder != 0))
             }
             Repr::Big(value) => value.ceil().to_integer(),
         }
@@ -447,13 +467,13 @@ impl Rational {
                 },
             };
         }
-        let big_num = BigInt::from(numer);
+        let big_num = num_bigint::BigInt::from(numer);
         let signed_big = if negative { -big_num } else { big_num };
 
         Rational {
-            repr: Repr::Big(Box::new(BigRational::new_raw(
+            repr: Repr::Big(Box::new(num_rational::BigRational::new_raw(
                 signed_big,
-                BigInt::from(denom),
+                num_bigint::BigInt::from(denom),
             ))),
         }
     }

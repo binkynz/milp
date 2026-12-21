@@ -1,7 +1,5 @@
 //! Nested deadline stacks, read-only clock views, RAII deadline frames, and dummy isolation
-//! guards for [`DetClock`].
-
-use super::{CounterFamily, DetClock, QuantizedCap, UnweightedStats, WorkTicks};
+//! guards for [`super::DetClock`].
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FrameEntry {
@@ -13,7 +11,7 @@ struct FrameEntry {
 /// Caps applied by one pushed [`ClockFrame`].
 ///
 /// A budget cap is a planning budget derived from the model, the policy, or committed work; it
-/// both bounds expiry and is visible through [`DetClock::frame_budget_remaining_sub_ticks`]. A
+/// both bounds expiry and is visible through [`super::DetClock::frame_budget_remaining_sub_ticks`]. A
 /// stop cap is a hard stop derived from an outer limit that may itself depend on the global work
 /// limit (`limit - spent`); it bounds expiry only and is never visible to algorithmic decisions,
 /// so work started before the stop behaves identically under any larger limit.
@@ -102,13 +100,13 @@ fn min_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ClockLane {
     pub(super) sub_ticks: u64,
-    pub(super) stats: UnweightedStats,
+    pub(super) stats: super::UnweightedStats,
     pub(super) flushed_sub_ticks: u64,
-    pub(super) flushed_stats: UnweightedStats,
+    pub(super) flushed_stats: super::UnweightedStats,
     pub(super) stack: ClockStack,
 }
 
-/// Read-only algorithmic view over a worker's [`DetClock`].
+/// Read-only algorithmic view over a worker's [`super::DetClock`].
 ///
 /// Intentionally exposes only cumulative work spent (`spent_sub_ticks`, `spent_ticks`,
 /// `spent_ticks_f64`, `family_count`, `stats`), keeping root limits, frame deadlines, remaining
@@ -116,7 +114,7 @@ pub(super) struct ClockLane {
 #[derive(Clone, Copy, Debug)]
 pub struct ClockView<'a> {
     pub(super) spent_sub_ticks: u64,
-    pub(super) stats: &'a UnweightedStats,
+    pub(super) stats: &'a super::UnweightedStats,
 }
 
 impl ClockView<'_> {
@@ -126,33 +124,33 @@ impl ClockView<'_> {
     }
 
     /// Returns cumulative whole work ticks spent on the active clock lane.
-    pub const fn spent_ticks(&self) -> WorkTicks {
-        WorkTicks::from_sub_ticks(self.spent_sub_ticks)
+    pub const fn spent_ticks(&self) -> super::WorkTicks {
+        super::WorkTicks::from_sub_ticks(self.spent_sub_ticks)
     }
 
     /// Returns floating-point work ticks spent on the active lane for steering only.
     pub fn spent_ticks_f64(&self) -> f64 {
-        (self.spent_sub_ticks as f64) / (DetClock::SUB_TICKS_PER_TICK as f64)
+        (self.spent_sub_ticks as f64) / (super::DetClock::SUB_TICKS_PER_TICK as f64)
     }
 
     /// Returns the unweighted operation count recorded for `family`.
-    pub const fn family_count(&self, family: CounterFamily) -> u64 {
+    pub const fn family_count(&self, family: super::CounterFamily) -> u64 {
         self.stats.get(family)
     }
 
     /// Returns the worker's unweighted operation statistics.
-    pub const fn stats(&self) -> &UnweightedStats {
+    pub const fn stats(&self) -> &super::UnweightedStats {
         self.stats
     }
 }
 
-/// RAII nested deadline frame on a worker's [`DetClock`].
+/// RAII nested deadline frame on a worker's [`super::DetClock`].
 ///
 /// Dropping or calling [`ClockFrame::finish`] automatically pops the frame and restores the
 /// enclosing [`ClockStack`] depth.
 #[derive(Debug)]
 pub struct ClockFrame<'a> {
-    pub(super) clock: &'a mut DetClock,
+    pub(super) clock: &'a mut super::DetClock,
     pub(super) prev_len: usize,
     pub(super) start_sub_ticks: u64,
     pub(super) deadline_sub_ticks: u64,
@@ -160,7 +158,7 @@ pub struct ClockFrame<'a> {
 
 impl ClockFrame<'_> {
     /// Records `count` operations in `family` on the underlying worker clock.
-    pub fn record(&mut self, family: CounterFamily, count: u64) {
+    pub fn record(&mut self, family: super::CounterFamily, count: u64) {
         self.clock.record(family, count);
     }
 
@@ -197,7 +195,7 @@ impl ClockFrame<'_> {
     }
 
     /// Opens a nested child frame clamped to `min(self.deadline, now + cap.sub_ticks())`.
-    pub fn push_frame(&mut self, cap: QuantizedCap) -> ClockFrame<'_> {
+    pub fn push_frame(&mut self, cap: super::QuantizedCap) -> ClockFrame<'_> {
         self.clock.push_frame(cap)
     }
 
@@ -206,12 +204,12 @@ impl ClockFrame<'_> {
         self.clock.push_frame_sub_ticks(own_cap_sub_ticks)
     }
 
-    /// Opens a nested stop-only child frame (see [`DetClock::push_stop_frame_sub_ticks`]).
+    /// Opens a nested stop-only child frame (see [`super::DetClock::push_stop_frame_sub_ticks`]).
     pub fn push_stop_frame_sub_ticks(&mut self, stop_sub_ticks: u64) -> ClockFrame<'_> {
         self.clock.push_stop_frame_sub_ticks(stop_sub_ticks)
     }
 
-    /// Returns [`DetClock::frame_budget_remaining_sub_ticks`] of the underlying worker clock.
+    /// Returns [`super::DetClock::frame_budget_remaining_sub_ticks`] of the underlying worker clock.
     pub fn budget_remaining_sub_ticks(&self) -> Option<u64> {
         self.clock.frame_budget_remaining_sub_ticks()
     }
@@ -221,8 +219,8 @@ impl ClockFrame<'_> {
         self.clock.enter_dummy()
     }
 
-    /// Returns a mutable reference to the underlying [`DetClock`].
-    pub fn clock_mut(&mut self) -> &mut DetClock {
+    /// Returns a mutable reference to the underlying [`super::DetClock`].
+    pub fn clock_mut(&mut self) -> &mut super::DetClock {
         self.clock
     }
 
@@ -247,7 +245,7 @@ impl Drop for ClockFrame<'_> {
 /// suspended solver clock lane bit-for-bit.
 #[derive(Debug)]
 pub struct DummyClockGuard<'a> {
-    pub(super) clock: &'a mut DetClock,
+    pub(super) clock: &'a mut super::DetClock,
     pub(super) finished: bool,
 }
 
@@ -262,8 +260,8 @@ impl DummyClockGuard<'_> {
         self.clock.view()
     }
 
-    /// Returns a mutable reference to the underlying [`DetClock`] in dummy mode.
-    pub fn clock_mut(&mut self) -> &mut DetClock {
+    /// Returns a mutable reference to the underlying [`super::DetClock`] in dummy mode.
+    pub fn clock_mut(&mut self) -> &mut super::DetClock {
         self.clock
     }
 

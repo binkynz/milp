@@ -1,6 +1,6 @@
 //! Steepest-edge row scoring, division-free cross-multiplication comparison, and CHUZR tally.
 
-use super::shortlist::Shortlist;
+use super::shortlist;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{devex_weight as weight, pivot};
 use crate::index::Key as _;
@@ -186,10 +186,10 @@ impl CrossBest {
         if self.in_band && cand_in_band {
             let lhs = sq * self.weight;
             let rhs = self.sq * weight;
-            if lhs < rhs * (1.0 - Shortlist::TIE_REL_EPS) {
+            if lhs < rhs * (1.0 - shortlist::Shortlist::TIE_REL_EPS) {
                 return self;
             }
-            if lhs > rhs * (1.0 + Shortlist::TIE_REL_EPS) {
+            if lhs > rhs * (1.0 + shortlist::Shortlist::TIE_REL_EPS) {
                 return CrossBest::first(position, var, infeasibility, weight, sq);
             }
         }

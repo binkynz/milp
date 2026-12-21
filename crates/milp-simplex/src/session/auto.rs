@@ -392,7 +392,6 @@ pub(in crate::session) fn exceeds_sift_upper_bound(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{ColdSiftShape, exceeds_sift_upper_bound};
     use crate::{model, policy};
 
     /// Evaluates the `O(1)` upper bound guarding cold sifting candidate scans.
@@ -400,7 +399,7 @@ pub(crate) mod tests {
         model: &model::Model,
         settings: &policy::SimplexPolicy,
     ) -> bool {
-        exceeds_sift_upper_bound(model, &settings.sifting)
+        super::exceeds_sift_upper_bound(model, &settings.sifting)
     }
 
     /// Evaluates whether `EstWorkDirect / (setup_overhead + EstWorkSift) > break_even_ratio` in
@@ -419,7 +418,7 @@ pub(crate) mod tests {
         settings: &policy::SimplexPolicy,
         counts: (u64, u64, u64),
     ) -> bool {
-        ColdSiftShape::from_model(model, &settings.sifting)
+        super::ColdSiftShape::from_model(model, &settings.sifting)
             .is_some_and(|shape| shape.should_sift(&settings.sifting, counts, false))
     }
 
@@ -429,7 +428,7 @@ pub(crate) mod tests {
         settings: &policy::SimplexPolicy,
         counts: (u64, u64, u64),
     ) -> bool {
-        ColdSiftShape::from_model(model, &settings.sifting)
+        super::ColdSiftShape::from_model(model, &settings.sifting)
             .is_some_and(|shape| shape.should_sift(&settings.sifting, counts, true))
     }
 }

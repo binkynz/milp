@@ -1,14 +1,20 @@
 //! State initialization, crash placement, cold primal repositioning, and post-fault renewal.
 
-use super::{State, cost, crash, domain, nonbasic, partition, price, primal};
+use super::cost;
+use super::crash;
+use super::domain;
+use super::nonbasic;
+use super::partition;
+use super::price;
+use super::primal;
 use crate::index::Key as _;
 use crate::model::{self, column, objective};
 use crate::session;
 use crate::{policy, scale, slot};
 
-impl State {
-    pub(crate) fn slack(model: &model::Model, scaling: &scale::Scaling) -> State {
-        State::from_partition(
+impl super::State {
+    pub(crate) fn slack(model: &model::Model, scaling: &scale::Scaling) -> super::State {
+        super::State::from_partition(
             model,
             scaling,
             partition::Partition::slack(model.columns(), model.rows()),
@@ -16,18 +22,18 @@ impl State {
         )
     }
 
-    pub(crate) fn crash(model: &model::Model, scaling: &scale::Scaling) -> State {
+    pub(crate) fn crash(model: &model::Model, scaling: &scale::Scaling) -> super::State {
         let placed = crash::crash(model, scaling);
-        State::from_placed(model, scaling, &placed)
+        super::State::from_placed(model, scaling, &placed)
     }
 
-    pub(crate) fn crash_auto(model: &model::Model, scaling: &scale::Scaling) -> State {
+    pub(crate) fn crash_auto(model: &model::Model, scaling: &scale::Scaling) -> super::State {
         let placed = crash::crash(model, scaling);
         let placed_count = placed.iter().filter(|entry| entry.is_some()).count();
         if placed_count > 0 && placed_count.saturating_mul(4) >= model.rows() as usize {
-            State::from_placed(model, scaling, &placed)
+            super::State::from_placed(model, scaling, &placed)
         } else {
-            State::slack(model, scaling)
+            super::State::slack(model, scaling)
         }
     }
 
@@ -35,12 +41,12 @@ impl State {
         model: &model::Model,
         scaling: &scale::Scaling,
         placed: &[Option<slot::Var>],
-    ) -> State {
-        match State::try_from_placed(model, scaling, placed) {
+    ) -> super::State {
+        match super::State::try_from_placed(model, scaling, placed) {
             Ok(state) => state,
             Err(err) => {
                 debug_assert!(false, "crash partition invariant failed at {}", err.at);
-                State::slack(model, scaling)
+                super::State::slack(model, scaling)
             }
         }
     }
@@ -49,7 +55,7 @@ impl State {
         model: &model::Model,
         scaling: &scale::Scaling,
         placed: &[Option<slot::Var>],
-    ) -> Result<State, session::InvariantError> {
+    ) -> Result<super::State, session::InvariantError> {
         let mut partition = partition::Partition::crash(model.columns(), model.rows(), placed);
         let mut raw_cost = vec![0_i64; model.columns() as usize];
         if let Some(entries) = model.objective(objective::Id::new(0)) {
@@ -94,7 +100,9 @@ impl State {
         // Cold crash construction must not bill initial refill work as pivot upkeep.
         nonbasic.clear_upkeep();
 
-        Ok(State::from_partition(model, scaling, partition, nonbasic))
+        Ok(super::State::from_partition(
+            model, scaling, partition, nonbasic,
+        ))
     }
 
     /// Moves nonbasic variables to their nearest owned bound endpoint (`|l| <= |u|` when both
@@ -156,12 +164,12 @@ impl State {
         scaling: &scale::Scaling,
         partition: partition::Partition,
         nonbasic: nonbasic::Nonbasic,
-    ) -> State {
+    ) -> super::State {
         let vars = model.columns().saturating_add(model.rows());
         let mut costs = cost::Costs::new(vars);
         costs.activate(model, scaling, objective::Id::new(0));
 
-        State {
+        super::State {
             domain: domain::Domain::new(model, scaling),
             partition,
             nonbasic,
@@ -180,25 +188,25 @@ impl State {
     pub(crate) fn renewed(
         model: &model::Model,
         scaling: &scale::Scaling,
-        old: &State,
-    ) -> Result<State, session::InvariantError> {
-        let (state, _) = State::renewed_with_crash(model, scaling, old, policy::Crash::Off)?;
+        old: &super::State,
+    ) -> Result<super::State, session::InvariantError> {
+        let (state, _) = super::State::renewed_with_crash(model, scaling, old, policy::Crash::Off)?;
         Ok(state)
     }
 
     pub(crate) fn renewed_with_crash(
         model: &model::Model,
         scaling: &scale::Scaling,
-        old: &State,
+        old: &super::State,
         crash: policy::Crash,
-    ) -> Result<(State, bool), session::InvariantError> {
+    ) -> Result<(super::State, bool), session::InvariantError> {
         let has_deactivated =
             (0..model.rows()).any(|r| old.rows.deactivated(slot::Row::from_slot(r)));
         let mut state = match crash {
-            policy::Crash::Off => State::slack(model, scaling),
-            _ if has_deactivated => State::slack(model, scaling),
-            policy::Crash::Triangular => State::crash(model, scaling),
-            policy::Crash::Auto => State::crash_auto(model, scaling),
+            policy::Crash::Off => super::State::slack(model, scaling),
+            _ if has_deactivated => super::State::slack(model, scaling),
+            policy::Crash::Triangular => super::State::crash(model, scaling),
+            policy::Crash::Auto => super::State::crash_auto(model, scaling),
         };
         state.rows = old.rows.clone();
         if !state.activate(model, scaling, old.costs.objective()) {

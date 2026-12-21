@@ -10,11 +10,6 @@ use milp_model::kernel::metrics;
 use milp_model::{ablation, policy};
 use milp_presolve::postsolve;
 
-use self::decompose::{build_initial_blocks, policy_for_level};
-use self::finalize::{FinalizeContext, finalize_levels_outcome};
-use self::loop_step::{LevelAccumulators, LevelRunContext, run_level_block_passes};
-use self::reassemble::{combine_with_fixed_offset, level_incumbent_trail};
-use self::transition::{TransitionContext, TransitionTables, advance_blocks_to_next_level};
 use crate as search;
 use crate::branch::reduced_costs;
 use crate::{coordinator, holds, level_events, vipr_bridge};
@@ -87,7 +82,7 @@ pub(crate) fn solve_all_levels_with_ablation(
     }
 
     let num_levels = level_defs.len();
-    let first_policy = policy_for_level(mip_policy, level_overrides, first_id);
+    let first_policy = decompose::policy_for_level(mip_policy, level_overrides, first_id);
 
     let (
         mut blocks,
@@ -95,7 +90,7 @@ pub(crate) fn solve_all_levels_with_ablation(
         mut all_fixed_obj_offsets,
         cumulative_sub_ticks,
         cumulative_stats,
-    ) = match build_initial_blocks(problem, &level_defs, first_policy, warm_starts) {
+    ) = match decompose::build_initial_blocks(problem, &level_defs, first_policy, warm_starts) {
         InitialBlocks::Infeasible => {
             return Ok(level_events::infeasible_outcome(first_id, 0, 0));
         }
@@ -125,7 +120,7 @@ pub(crate) fn solve_all_levels_with_ablation(
     total_heur.set_ablation_overrides(ablation_ov.clone());
     let mut lex_coordinator = holds::LexLevelCoordinator::new(first_id);
 
-    let mut acc = LevelAccumulators {
+    let mut acc = loop_step::LevelAccumulators {
         cumulative_sub_ticks,
         cumulative_stats,
         total_metrics,
@@ -144,7 +139,7 @@ pub(crate) fn solve_all_levels_with_ablation(
 
     for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
         let is_last = lvl_idx + 1 == num_levels;
-        let level_policy = policy_for_level(mip_policy, level_overrides, lvl_id);
+        let level_policy = decompose::policy_for_level(mip_policy, level_overrides, lvl_id);
         let lex_pol = &level_policy.search.lex_hold;
         if lvl_idx > 0 && !lex_pol.quiet_sublevel_logs.is_on() {
             observer.on_event(&search::SearchEvent::StageEntered {
@@ -199,8 +194,8 @@ pub(crate) fn solve_all_levels_with_ablation(
             && blocks.first().is_some_and(|b| b.orig_col_map.is_none())
             && fixed_parent_cols.iter().all(Option::is_none);
 
-        let pass_res = run_level_block_passes(
-            &LevelRunContext {
+        let pass_res = loop_step::run_level_block_passes(
+            &loop_step::LevelRunContext {
                 mip_policy,
                 level_policy,
                 execution,
@@ -217,14 +212,17 @@ pub(crate) fn solve_all_levels_with_ablation(
         )?;
         let mut level_work = pass_res.level_work;
 
-        let comb_inc = combine_with_fixed_offset(
+        let comb_inc = reassemble::combine_with_fixed_offset(
             fixed_offset_here,
             &pass_res.block_readings,
             blocks.is_empty(),
         );
-        let comb_dual =
-            combine_with_fixed_offset(fixed_offset_here, &pass_res.block_duals, blocks.is_empty());
-        let level_trail = level_incumbent_trail(
+        let comb_dual = reassemble::combine_with_fixed_offset(
+            fixed_offset_here,
+            &pass_res.block_duals,
+            blocks.is_empty(),
+        );
+        let level_trail = reassemble::level_incumbent_trail(
             &blocks,
             level_outcomes
                 .last()
@@ -341,8 +339,8 @@ pub(crate) fn solve_all_levels_with_ablation(
                 holds::HoldKind::Dropped => search::HoldState::DroppedUnsettled { level: lvl_id },
             };
 
-            let transition = advance_blocks_to_next_level(
-                &TransitionContext {
+            let transition = transition::advance_blocks_to_next_level(
+                &transition::TransitionContext {
                     problem,
                     level_defs: &level_defs,
                     mip_policy,
@@ -355,7 +353,7 @@ pub(crate) fn solve_all_levels_with_ablation(
                     kind,
                     comb_inc: comb_inc.as_ref(),
                 },
-                TransitionTables {
+                transition::TransitionTables {
                     blocks,
                     fixed_parent_cols: &mut fixed_parent_cols,
                     all_fixed_obj_offsets: &mut all_fixed_obj_offsets,
@@ -398,8 +396,8 @@ pub(crate) fn solve_all_levels_with_ablation(
         }
     }
 
-    finalize_levels_outcome(
-        FinalizeContext {
+    finalize::finalize_levels_outcome(
+        finalize::FinalizeContext {
             problem,
             level_defs: &level_defs,
             mip_policy,
@@ -1288,7 +1286,7 @@ mod tests {
         let level_defs: Vec<_> = prob.objectives().levels().map(|(id, l)| (id, *l)).collect();
 
         let super::InitialBlocks::Ready { blocks, .. } =
-            super::build_initial_blocks(&prob, &level_defs, &mip_policy, &[])
+            super::decompose::build_initial_blocks(&prob, &level_defs, &mip_policy, &[])
         else {
             panic!("expected Ready initial blocks");
         };

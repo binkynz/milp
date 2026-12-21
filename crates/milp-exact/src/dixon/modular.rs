@@ -686,8 +686,6 @@ fn inv_mod<P: PrimeSpec>(a: u64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Factor, PrimaryPrime, fold_u128};
-
     #[test]
     fn asymmetric_column_sparse_factor_avoids_dense_column_fill_in() {
         // Asymmetric column-sparse LP-style matrix: 10 rows of length 6 touching dense columns
@@ -719,20 +717,20 @@ mod tests {
             row.sort_unstable_by_key(|&(c, _)| c);
             rows.push(row);
         }
-        let factor = Factor::build::<PrimaryPrime>(n, rows.clone(), None).unwrap();
+        let factor = super::Factor::build::<super::PrimaryPrime>(n, rows.clone(), None).unwrap();
         let fill = factor.lower.entries.len() + factor.upper.entries.len();
         assert!(fill < 260, "fill={fill}");
         let rhs: Vec<u64> = (0..n).map(|i| (i as u64) + 1).collect();
         let (mut work, mut x) = (vec![0_u64; n], vec![0_u64; n]);
         factor
-            .solve_into::<PrimaryPrime>(&rhs, &mut work, &mut x)
+            .solve_into::<super::PrimaryPrime>(&rhs, &mut work, &mut x)
             .unwrap();
         for (row, &expected) in rows.iter().zip(&rhs) {
             let mut acc = 0_u128;
             for &(c, v) in row {
                 acc += u128::from(v) * u128::from(x.get(c as usize).copied().unwrap());
             }
-            assert_eq!(fold_u128::<PrimaryPrime>(acc), expected);
+            assert_eq!(super::fold_u128::<super::PrimaryPrime>(acc), expected);
         }
     }
 }

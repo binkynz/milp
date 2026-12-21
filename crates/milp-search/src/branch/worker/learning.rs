@@ -6,7 +6,6 @@ use milp_exact::number;
 use milp_model::kernel::{metrics, model, structure, trail as kernel_trail};
 use milp_model::lp_bridge::basis;
 
-use super::{NodeStepKind, WorkerState};
 use crate::branch::{self, pseudocost, select, spawn, store, trail};
 
 pub(super) const INFER_DYNAMIC_CAP_PPM: u64 = 500_000;
@@ -17,10 +16,10 @@ pub(super) const INFER_TOTAL_CAP_PPM: u64 = 1_000_000;
 /// interrupted fixed-integer completion LP that the next visit resumes.
 pub(super) fn build_paused_step_kind(
     node: &store::StoredNode,
-    worker: &mut WorkerState,
+    worker: &mut super::WorkerState,
     node_lb: Option<&number::Rational>,
     completion_basis: Option<basis::BasisState>,
-) -> NodeStepKind {
+) -> super::NodeStepKind {
     let pause_basis = worker
         .relaxation
         .lp
@@ -35,7 +34,7 @@ pub(super) fn build_paused_step_kind(
         updated.bound.lower = Some(lb.clone());
     }
 
-    NodeStepKind::Paused {
+    super::NodeStepKind::Paused {
         task: store::PausedTask::new(
             worker.runtime.worker_id,
             node.id,
@@ -51,7 +50,7 @@ pub(super) fn build_paused_step_kind(
 pub(super) fn record_child_lp_pseudocost(
     node: &store::StoredNode,
     child_obj: f64,
-    worker: &mut WorkerState,
+    worker: &mut super::WorkerState,
 ) {
     if node.tree.depth == 0 {
         return;
@@ -182,7 +181,7 @@ pub(super) fn plunge_direction(
 /// decision replayed on top of the cached parent path (a plunge step), so the count is exact.
 pub(super) fn record_branch_inferences(
     node: &store::StoredNode,
-    worker: &mut WorkerState,
+    worker: &mut super::WorkerState,
     inferred: u64,
 ) {
     let fresh = node

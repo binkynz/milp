@@ -7,7 +7,6 @@ use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::{cut, cut_proof as pf, structure};
 
-use super::{CliqueImpliedCtx, MAX_DYNAMISM, VarBoundRelation};
 use crate::env as separate;
 use crate::exact;
 
@@ -21,7 +20,7 @@ pub(super) struct CliqueAnchorTarget<'a> {
 fn vub_rows_exact_linear(
     env: &separate::SeparationEnv<'_>,
     col: column::Id,
-    rel: &VarBoundRelation,
+    rel: &super::relations::VarBoundRelation,
     scope: validity::Validity,
 ) -> bool {
     let Some(cap) = rel.hi_off.checked_sub(rel.lo_off) else {
@@ -106,10 +105,10 @@ pub(super) fn emit_lower_anchored_clique_vub(
     env: &separate::SeparationEnv<'_>,
     target: &CliqueAnchorTarget<'_>,
     glob_lo: i64,
-    by_lit: &BTreeMap<structure::BinaryLiteral, &VarBoundRelation>,
-    ctx: &mut CliqueImpliedCtx<'_>,
+    by_lit: &BTreeMap<structure::BinaryLiteral, &super::relations::VarBoundRelation>,
+    ctx: &mut super::CliqueImpliedCtx<'_>,
 ) {
-    let mut matched: Vec<&VarBoundRelation> = Vec::new();
+    let mut matched: Vec<&super::relations::VarBoundRelation> = Vec::new();
     for m in &target.rec.members {
         if let Some(rel) = by_lit.get(m)
             && rel.lo_off == i128::from(glob_lo)
@@ -210,7 +209,7 @@ pub(super) fn emit_lower_anchored_clique_vub(
     };
     if let Some(cut) =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)
-        && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+        && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
     {
         let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
         let eff = cut.efficacy(env.relaxation.point);
@@ -224,10 +223,14 @@ pub(super) fn emit_upper_anchored_clique_vub(
     env: &separate::SeparationEnv<'_>,
     target: &CliqueAnchorTarget<'_>,
     glob_hi: i64,
-    by_lit: &BTreeMap<structure::BinaryLiteral, &VarBoundRelation>,
-    ctx: &mut CliqueImpliedCtx<'_>,
+    by_lit: &BTreeMap<structure::BinaryLiteral, &super::relations::VarBoundRelation>,
+    ctx: &mut super::CliqueImpliedCtx<'_>,
 ) {
-    let mut matched: Vec<(structure::BinaryLiteral, &VarBoundRelation, i128)> = Vec::new();
+    let mut matched: Vec<(
+        structure::BinaryLiteral,
+        &super::relations::VarBoundRelation,
+        i128,
+    )> = Vec::new();
     for m in &target.rec.members {
         if let Some(rel) = by_lit.get(&m.negated())
             && rel.hi_off == i128::from(glob_hi)
@@ -295,7 +298,7 @@ pub(super) fn emit_upper_anchored_clique_vub(
                 env,
                 &[],
                 proof,
-            ) && cut_obj.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+            ) && cut_obj.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
             {
                 let viol = cut_obj.activity(env.relaxation.point) - (cut_obj.upper() as f64);
                 let eff = cut_obj.efficacy(env.relaxation.point);
@@ -339,9 +342,17 @@ fn emit_upper_pair_split_cut(
     env: &separate::SeparationEnv<'_>,
     target: &CliqueAnchorTarget<'_>,
     glob_hi: i64,
-    (lit_a, rel_a, cap_a): (structure::BinaryLiteral, &VarBoundRelation, i128),
-    (lit_b, rel_b, cap_b): (structure::BinaryLiteral, &VarBoundRelation, i128),
-    ctx: &mut CliqueImpliedCtx<'_>,
+    (lit_a, rel_a, cap_a): (
+        structure::BinaryLiteral,
+        &super::relations::VarBoundRelation,
+        i128,
+    ),
+    (lit_b, rel_b, cap_b): (
+        structure::BinaryLiteral,
+        &super::relations::VarBoundRelation,
+        i128,
+    ),
+    ctx: &mut super::CliqueImpliedCtx<'_>,
 ) {
     let Some(val) = separate::join_validity(target.base_val, rel_a.validity, env.scope.lineage)
         .and_then(|v| separate::join_validity(v, rel_b.validity, env.scope.lineage))
@@ -409,7 +420,7 @@ fn emit_upper_pair_split_cut(
     let proof = pf::CutProof::split(val, pf::SplitProof::new(vec![(lit_a.column, 1)], 0, arms));
     if let Some(cut) =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)
-        && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+        && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
     {
         let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
         let eff = cut.efficacy(env.relaxation.point);

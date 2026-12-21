@@ -9,11 +9,9 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, direct};
 use milp_model::policy;
 
-use super::budgets::{
-    is_better_incumbent, parallel_stage4_per_role_comp, record_verified_incumbent, root_heur_regime,
-};
-use super::heur_pass::RootIncumbentTargets;
-use super::schedule::{Stage4WorkerRole, stage4_worker_role_indices};
+use super::budgets;
+use super::heur_pass;
+use super::schedule;
 use crate::branch::state;
 use crate::{self as search, commit, node_tasks};
 
@@ -47,7 +45,7 @@ pub(super) struct Stage4Relaxation<'a> {
 
 pub(super) struct Stage4WorkPlan<'a> {
     pub(super) pool_entries: &'a [heur::PrimalCandidate],
-    pub(super) roles: &'a [Stage4WorkerRole],
+    pub(super) roles: &'a [schedule::Stage4WorkerRole],
     pub(super) w_ref: u64,
     pub(super) rem_stage4_comp: u64,
     pub(super) remaining_root_cap: Option<u64>,
@@ -65,10 +63,10 @@ pub(super) struct Stage4ParallelContext<'a> {
 
 pub(super) fn run_parallel_stage4_workers(
     par: Stage4ParallelContext<'_>,
-    targets: RootIncumbentTargets<'_>,
+    targets: heur_pass::RootIncumbentTargets<'_>,
     (global_clock, global_metrics): (&mut clock::GlobalClock, &mut metrics::Metrics),
 ) -> Result<Stage4ParallelSpend, search::SearchError> {
-    let RootIncumbentTargets {
+    let heur_pass::RootIncumbentTargets {
         suite: suite_driver,
         heur_scheduler,
         heur_delta,
@@ -96,7 +94,7 @@ pub(super) fn run_parallel_stage4_workers(
     } else {
         0
     };
-    let comp_headroom = parallel_stage4_per_role_comp(
+    let comp_headroom = budgets::parallel_stage4_per_role_comp(
         par.plan.roles,
         sibling_cap,
         par.plan.rem_stage4_comp,
@@ -115,14 +113,14 @@ pub(super) fn run_parallel_stage4_workers(
     let mip_policy = *par.mip_policy;
     let metrics_snap = global_metrics.clone();
     let cancel_owned = par.cancel.cloned();
-    let search_regime = root_heur_regime(
+    let search_regime = budgets::root_heur_regime(
         par.relax.root_lb,
         par.relax.best_incumbent,
         global_metrics,
         heur_scheduler,
     );
     let base_scheduler = heur_scheduler.clone();
-    let roles: Arc<[Stage4WorkerRole]> = Arc::from(par.plan.roles);
+    let roles: Arc<[schedule::Stage4WorkerRole]> = Arc::from(par.plan.roles);
     let workers = num_workers.min(roles.len()).max(1);
     let worker_stop = global_rem.map(|rem| {
         rem.div_ceil(u64::try_from(workers.max(1)).unwrap_or(1))
@@ -171,7 +169,7 @@ pub(super) fn run_parallel_stage4_workers(
             let mut comp_spent_sub_ticks = 0_u64;
             let mut sub_mip_sub_ticks = 0_u64;
             let mut heur_lp_sub_ticks = 0_u64;
-            for role_idx in stage4_worker_role_indices(wid, workers, roles.len()) {
+            for role_idx in schedule::stage4_worker_role_indices(wid, workers, roles.len()) {
                 let Some(role) = roles.get(role_idx).copied() else {
                     continue;
                 };
@@ -317,13 +315,13 @@ pub(super) fn run_parallel_stage4_workers(
         heur_delta.merge(&w.heur_delta);
         if batch_ok {
             for rec in w.candidates {
-                record_verified_incumbent(verified_pool, rec.clone());
+                budgets::record_verified_incumbent(verified_pool, rec.clone());
                 if let Some(crushed) = commit::crush_incumbent_for_pool(par.ctx, &rec) {
                     suite_driver
                         .pool
                         .insert(&par.ctx.problems.kernel_model, crushed);
                 }
-                if is_better_incumbent(par.ctx, &rec, best_incumbent.as_ref()) {
+                if budgets::is_better_incumbent(par.ctx, &rec, best_incumbent.as_ref()) {
                     commit::announce_incumbent(
                         observer,
                         par.ctx.objective.active_level,

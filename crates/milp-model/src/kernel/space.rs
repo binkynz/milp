@@ -208,13 +208,11 @@ mod tests {
     use milp_core::index::Key as _;
     use milp_core::problem::{column, constraint};
 
-    use super::{Col, Orig, Row, SpaceMap, SubMip, Working};
-
     #[test]
     fn col_and_row_preserve_raw_ids_and_slots() {
-        let orig_c: Col<Orig> = Col::new(column::Id::new(3));
-        let work_c: Col<Working> = Col::from_slot(1);
-        let sub_r: Row<SubMip> = Row::new(constraint::Id::new(7));
+        let orig_c: super::Col<super::Orig> = super::Col::new(column::Id::new(3));
+        let work_c: super::Col<super::Working> = super::Col::from_slot(1);
+        let sub_r: super::Row<super::SubMip> = super::Row::new(constraint::Id::new(7));
 
         assert_eq!(orig_c.raw(), column::Id::new(3));
         assert_eq!(orig_c.get(), 3);
@@ -226,17 +224,18 @@ mod tests {
 
     #[test]
     fn space_map_round_trips_and_iterates_in_slot_order() {
-        let mut map: SpaceMap<Col<Orig>, Col<Working>> = SpaceMap::with_capacity(4);
-        let k0 = map.push(Some(Col::new(column::Id::new(10))));
+        let mut map: super::SpaceMap<super::Col<super::Orig>, super::Col<super::Working>> =
+            super::SpaceMap::with_capacity(4);
+        let k0 = map.push(Some(super::Col::new(column::Id::new(10))));
         let k1 = map.push(None);
-        let k2 = map.push(Some(Col::new(column::Id::new(12))));
+        let k2 = map.push(Some(super::Col::new(column::Id::new(12))));
         assert_eq!(map.len(), 3);
         assert!(!map.is_empty());
-        assert_eq!(map.get(k0), Some(Col::new(column::Id::new(10))));
+        assert_eq!(map.get(k0), Some(super::Col::new(column::Id::new(10))));
         assert_eq!(map.get(k1), None);
-        assert_eq!(map.get(k2), Some(Col::new(column::Id::new(12))));
-        assert!(map.set(k1, Some(Col::new(column::Id::new(11)))));
-        assert!(!map.set(Col::new(column::Id::new(99)), None));
+        assert_eq!(map.get(k2), Some(super::Col::new(column::Id::new(12))));
+        assert!(map.set(k1, Some(super::Col::new(column::Id::new(11)))));
+        assert!(!map.set(super::Col::new(column::Id::new(99)), None));
 
         let collected: Vec<(u32, u32)> =
             map.iter_mapped().map(|(a, b)| (a.get(), b.get())).collect();

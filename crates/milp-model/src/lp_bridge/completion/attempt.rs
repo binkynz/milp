@@ -7,10 +7,6 @@ use milp_core::{clock, domain};
 use milp_exact::{linear, number, value};
 use milp_simplex::{policy as simplex_policy, session as simplex_session, solve};
 
-use super::{
-    ColdCompletionBasis, CompletionAttemptCtx, CompletionStatus, ReducedRow,
-    verify_indicators_and_cardinalities_exact,
-};
 use crate::kernel::model;
 use crate::lp_bridge::{completion_working, verify};
 
@@ -21,7 +17,7 @@ pub(super) enum RetryPolicy {
 }
 
 pub(super) enum ReduceRowOutcome {
-    Active(ReducedRow),
+    Active(super::ReducedRow),
     Trivial,
     Infeasible,
     Undecided,
@@ -86,20 +82,20 @@ pub(super) fn reduce_constraint_row(
         return ReduceRowOutcome::Undecided;
     };
 
-    ReduceRowOutcome::Active(ReducedRow {
+    ReduceRowOutcome::Active(super::ReducedRow {
         terms: r_terms,
         range: reduced_range,
     })
 }
 
 pub(super) fn run_completion_attempt(
-    ctx: &CompletionAttemptCtx<'_>,
+    ctx: &super::CompletionAttemptCtx<'_>,
     simplex_pol: simplex_policy::SimplexPolicy,
-    warm: Option<&ColdCompletionBasis>,
-    resume: &mut Option<ColdCompletionBasis>,
+    warm: Option<&super::ColdCompletionBasis>,
+    resume: &mut Option<super::ColdCompletionBasis>,
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
-) -> (CompletionStatus, RetryPolicy) {
+) -> (super::CompletionStatus, RetryPolicy) {
     let mut sess = simplex_session::Session::new(Arc::clone(ctx.sm), simplex_pol);
     if let Some(basis) = warm {
         // A basis that no longer fits only costs warmth: the session keeps its own start.
@@ -113,30 +109,30 @@ pub(super) fn run_completion_attempt(
     let basis_snap = match sess.solve_with_clock(sreq, cancel, clock) {
         Ok(solve::Outcome::Optimal(_)) => sess.basis(simplex_session::snapshot::Weights::Drop),
         Ok(solve::Outcome::Infeasible(_)) => {
-            return (CompletionStatus::Infeasible, RetryPolicy::Done);
+            return (super::CompletionStatus::Infeasible, RetryPolicy::Done);
         }
         Ok(solve::Outcome::Unsolved(u)) if matches!(u.cause, solve::Cause::Numerical(_)) => {
-            return (CompletionStatus::Undecided, RetryPolicy::RetryStrict);
+            return (super::CompletionStatus::Undecided, RetryPolicy::RetryStrict);
         }
         Ok(solve::Outcome::Unsolved(u)) if matches!(u.cause, solve::Cause::Budget) => {
-            *resume = Some(ColdCompletionBasis {
+            *resume = Some(super::ColdCompletionBasis {
                 model: Arc::clone(ctx.sm),
                 snapshot: sess.basis(simplex_session::snapshot::Weights::Keep),
             });
-            return (CompletionStatus::Undecided, RetryPolicy::Done);
+            return (super::CompletionStatus::Undecided, RetryPolicy::Done);
         }
         Ok(solve::Outcome::Cutoff(_) | solve::Outcome::Unsolved(_)) | Ok(_) | Err(_) => {
-            return (CompletionStatus::Undecided, RetryPolicy::Done);
+            return (super::CompletionStatus::Undecided, RetryPolicy::Done);
         }
     };
 
     if clock.is_frame_expired() {
-        return (CompletionStatus::Undecided, RetryPolicy::Done);
+        return (super::CompletionStatus::Undecided, RetryPolicy::Done);
     }
     let elapsed_sub = clock.spent_sub_ticks().saturating_sub(ctx.start_sub);
     let rem_sub = ctx.budget.work_cap.sub_ticks().saturating_sub(elapsed_sub);
     if rem_sub == 0 {
-        return (CompletionStatus::Undecided, RetryPolicy::Done);
+        return (super::CompletionStatus::Undecided, RetryPolicy::Done);
     }
     let factor_rate = u64::from(clock.weights().rate(clock::CounterFamily::Factorisation)).max(1);
     let dixon_limit = linear::Limit::Steps((rem_sub / factor_rate).max(1));
@@ -152,7 +148,7 @@ pub(super) fn run_completion_attempt(
         } else {
             RetryPolicy::RetryStrict
         };
-        return (CompletionStatus::Undecided, retry);
+        return (super::CompletionStatus::Undecided, retry);
     };
 
     let mut full_values: Vec<number::Rational> = Vec::with_capacity(ctx.km.num_cols());
@@ -163,10 +159,10 @@ pub(super) fn run_completion_attempt(
             ))),
             None => {
                 let Some(c_idx) = ctx.col_to_cont.get(slot).copied().flatten() else {
-                    return (CompletionStatus::Undecided, RetryPolicy::RetryStrict);
+                    return (super::CompletionStatus::Undecided, RetryPolicy::RetryStrict);
                 };
                 let Some(val) = cont_rationals.get(c_idx).cloned() else {
-                    return (CompletionStatus::Undecided, RetryPolicy::RetryStrict);
+                    return (super::CompletionStatus::Undecided, RetryPolicy::RetryStrict);
                 };
                 full_values.push(val);
             }
@@ -178,13 +174,15 @@ pub(super) fn run_completion_attempt(
         u64::try_from(ctx.km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
     );
     match verify::verify_exact_rational_candidate(ctx.km, &full_values, clock) {
-        Ok(()) if verify_indicators_and_cardinalities_exact(ctx.km, &full_values, clock) => (
-            CompletionStatus::OptimalExact {
-                values: full_values,
-            },
-            RetryPolicy::Done,
-        ),
-        Ok(()) | Err(_) => (CompletionStatus::Undecided, RetryPolicy::RetryStrict),
+        Ok(()) if super::verify_indicators_and_cardinalities_exact(ctx.km, &full_values, clock) => {
+            (
+                super::CompletionStatus::OptimalExact {
+                    values: full_values,
+                },
+                RetryPolicy::Done,
+            )
+        }
+        Ok(()) | Err(_) => (super::CompletionStatus::Undecided, RetryPolicy::RetryStrict),
     }
 }
 
@@ -206,7 +204,7 @@ pub(super) fn zero_continuous_candidate(km: &model::Model, cont_cols: &[usize]) 
 }
 
 pub(super) fn reduced_rows_satisfied_by_i64(
-    reduced_rows: &[ReducedRow],
+    reduced_rows: &[super::ReducedRow],
     cont_vals: &[i64],
 ) -> bool {
     for row in reduced_rows {

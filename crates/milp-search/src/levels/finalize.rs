@@ -3,9 +3,8 @@
 use milp_core::{clock, exec, problem};
 use milp_model::policy;
 
-use super::ActiveBlock;
-use super::loop_step::LevelAccumulators;
-use super::reassemble::{collect_parent_tie_fixings, reassemble_parent_incumbent};
+use super::loop_step;
+use super::reassemble;
 use crate as search;
 use crate::{commit, holds, tie_passes};
 
@@ -21,17 +20,17 @@ pub(super) struct FinalizeContext<'a> {
 
 pub(super) fn finalize_levels_outcome(
     fctx: FinalizeContext<'_>,
-    blocks: &[ActiveBlock],
+    blocks: &[super::ActiveBlock],
     fixed_parent_cols: &[Option<i64>],
     hold_table: &holds::HoldTable,
     level_outcomes: Vec<search::LevelOutcome>,
-    mut acc: LevelAccumulators,
+    mut acc: loop_step::LevelAccumulators,
 ) -> Result<search::SolveOutcome, search::SearchError> {
     let num_levels = fctx.level_defs.len();
     let global_lex_pol = &fctx.mip_policy.search.lex_hold;
     let mut final_status = fctx.final_status;
 
-    let mut assembled_incumbent = reassemble_parent_incumbent(
+    let mut assembled_incumbent = reassemble::reassemble_parent_incumbent(
         fctx.problem,
         blocks,
         fixed_parent_cols,
@@ -65,7 +64,7 @@ pub(super) fn finalize_levels_outcome(
             .last()
             .map_or_else(|| problem::objective::LevelId::new(0), |(id, _)| *id);
         let exact_all = hold_table.exact_holds_for_component(0, num_levels);
-        let tie_fixings = collect_parent_tie_fixings(
+        let tie_fixings = reassemble::collect_parent_tie_fixings(
             blocks,
             fixed_parent_cols,
             last_lvl_id,

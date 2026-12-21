@@ -18,8 +18,6 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::{clock, domain, problem, proof, raw, scale as core_scale};
@@ -298,16 +296,16 @@ fn improving_ray(
     costs: &[(problem::column::Id, i64)],
     values: &[number::Rational],
 ) -> Option<proof::Ray> {
-    let values: Vec<BigRational> = values
+    let values: Vec<num_rational::BigRational> = values
         .iter()
         .map(number::Rational::to_big_rational)
         .collect();
     let gain = costs
         .iter()
-        .fold(BigRational::zero(), |acc, &(column, cost)| {
-            values
-                .get(column.slot())
-                .map_or(acc.clone(), |value| acc + value * BigInt::from(cost))
+        .fold(num_rational::BigRational::zero(), |acc, &(column, cost)| {
+            values.get(column.slot()).map_or(acc.clone(), |value| {
+                acc + value * num_bigint::BigInt::from(cost)
+            })
         });
     if !gain.is_negative() {
         return None;

@@ -1,33 +1,32 @@
 //! Bounded power-of-two alternating row/column matrix equilibration.
 
-use super::{Columns, Scaling, Width};
 use crate::index::{self, Key as _};
 use crate::sparse;
 use crate::{model, policy, slot};
 
-impl Scaling {
+impl super::Scaling {
     pub(crate) fn equilibrated_with(
         model: &model::Model,
         config: policy::Equilibration,
-    ) -> Scaling {
-        let initial_width = Width::of(model);
-        let box_cols = Columns::new(model, initial_width);
+    ) -> super::Scaling {
+        let initial_width = super::Width::of(model);
+        let box_cols = super::Columns::new(model, initial_width);
         let col_count = model.columns();
         let row_count = model.rows();
         let by_row = model.by_row();
 
         let max_spread =
-            Scaling::row_exponent_spread(row_count, by_row, |var| box_cols.exponent(var));
+            super::Scaling::row_exponent_spread(row_count, by_row, |var| box_cols.exponent(var));
         if max_spread <= config.spread_threshold {
-            return Scaling::assemble(model, initial_width, box_cols);
+            return super::Scaling::assemble(model, initial_width, box_cols);
         }
 
         let limit = if model.steered() {
             policy::WIDE_COLUMN_SCALE_LIMIT
         } else {
             match initial_width {
-                Width::Narrow | Width::Scaled => policy::COLUMN_SCALE_LIMIT,
-                Width::Wide => policy::WIDE_COLUMN_SCALE_LIMIT,
+                super::Width::Narrow | super::Width::Scaled => policy::COLUMN_SCALE_LIMIT,
+                super::Width::Wide => policy::WIDE_COLUMN_SCALE_LIMIT,
             }
         };
 
@@ -63,7 +62,7 @@ impl Scaling {
             // wide upper box; keeping their equilibration floor at `0` avoids forcing unnecessary
             // upward column shifts, while doubly-steered free columns keep wide-box protection.
             let min_raw = if finite_max > 0 {
-                Scaling::floor_log2(finite_max) - config.box_slack_bits
+                super::Scaling::floor_log2(finite_max) - config.box_slack_bits
             } else {
                 0
             };
@@ -88,7 +87,7 @@ impl Scaling {
                             continue;
                         }
                         let col_k = col_exp.get(var.slot()).copied().unwrap_or(0);
-                        let mag = Scaling::floor_log2(coeff.unsigned_abs()) + col_k;
+                        let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) + col_k;
                         bounds =
                             Some(bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
                     }
@@ -106,7 +105,7 @@ impl Scaling {
                         if coeff == 0 {
                             continue;
                         }
-                        let mag = Scaling::floor_log2(coeff.unsigned_abs()) - r_e;
+                        let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) - r_e;
                         if let Some(slot) = col_bounds.get_mut(var.slot()) {
                             *slot = Some(
                                 slot.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))),
@@ -131,7 +130,7 @@ impl Scaling {
                 }
             }
 
-            let spread = Scaling::row_exponent_spread(row_count, by_row, |var| {
+            let spread = super::Scaling::row_exponent_spread(row_count, by_row, |var| {
                 col_exp.get(var.slot()).copied().unwrap_or(0)
             });
             if pass + 1 >= config.min_passes
@@ -144,7 +143,7 @@ impl Scaling {
 
         // Keep `max(row_exp) - least <= max_row_least_span` so exact bound shifts fit `i128` and
         // `Evaluation::LARGEST_SHIFT` even across lowered-exponent retries.
-        let tentative = Columns {
+        let tentative = super::Columns {
             exponents: col_exp
                 .iter()
                 .copied()
@@ -154,7 +153,9 @@ impl Scaling {
                 }),
         };
         let max_row_exp = (0..row_count)
-            .map(|row| Scaling::row_exponents(&tentative, by_row.line(row).into_iter().flatten()).0)
+            .map(|row| {
+                super::Scaling::row_exponents(&tentative, by_row.line(row).into_iter().flatten()).0
+            })
             .max()
             .unwrap_or(0);
         let safe_floor = (max_row_exp - config.max_row_least_span).min(0);
@@ -164,10 +165,10 @@ impl Scaling {
 
         let width = if col_exp.iter().any(|&k| k > policy::STRICT_COLUMN_LIMIT) {
             if model.steered() {
-                Width::Wide
+                super::Width::Wide
             } else {
                 match initial_width {
-                    Width::Narrow => Width::Scaled,
+                    super::Width::Narrow => super::Width::Scaled,
                     other => other,
                 }
             }
@@ -182,7 +183,7 @@ impl Scaling {
                 all
             });
 
-        Scaling::assemble(model, width, Columns { exponents })
+        super::Scaling::assemble(model, width, super::Columns { exponents })
     }
 
     pub(super) fn row_exponent_spread(
@@ -198,7 +199,7 @@ impl Scaling {
                     if coeff == 0 {
                         continue;
                     }
-                    let mag = Scaling::floor_log2(coeff.unsigned_abs()) + col_exponent(var);
+                    let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) + col_exponent(var);
                     row_bounds =
                         Some(row_bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
                 }

@@ -9,8 +9,6 @@ mod primal;
 #[cfg(test)]
 mod tests;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::domain;
@@ -65,9 +63,9 @@ impl SignClass {
         }
     }
 
-    /// Classifies a [`BigInt`] value by sign.
+    /// Classifies a [`num_bigint::BigInt`] value by sign.
     #[must_use]
-    pub fn of_big(v: &BigInt) -> Self {
+    pub fn of_big(v: &num_bigint::BigInt) -> Self {
         if v.is_zero() {
             Self::Zero
         } else if v.is_positive() {
@@ -166,11 +164,11 @@ pub enum PrimalCheck {
     /// Common-denominator scaled integer numerators (avoids per-entry GCD until needed).
     Scaled {
         /// Numerators corresponding to `common_den`.
-        primal_nums: Vec<BigInt>,
+        primal_nums: Vec<num_bigint::BigInt>,
         /// Objective numerator corresponding to `common_den`.
-        objective_min_num: BigInt,
+        objective_min_num: num_bigint::BigInt,
         /// Strictly positive shared denominator.
-        common_den: BigInt,
+        common_den: num_bigint::BigInt,
     },
 }
 
@@ -318,7 +316,7 @@ pub(crate) const fn nonbasic_row_side(
 }
 
 /// Negates `nums` and `den` when `den < 0` so the shared denominator becomes non-negative.
-pub fn normalize_positive_den(nums: &mut [BigInt], den: &mut BigInt) {
+pub fn normalize_positive_den(nums: &mut [num_bigint::BigInt], den: &mut num_bigint::BigInt) {
     if den.is_negative() {
         *den = -&*den;
         for num in nums {
@@ -337,13 +335,19 @@ pub fn rational_from_i128_pair(num: i128, den: i128) -> number::Rational {
         return number::Rational::one();
     }
     number::Rational::new(num, den).unwrap_or_else(|_| {
-        number::Rational::from_big(BigRational::new(BigInt::from(num), BigInt::from(den)))
+        number::Rational::from_big(num_rational::BigRational::new(
+            num_bigint::BigInt::from(num),
+            num_bigint::BigInt::from(den),
+        ))
     })
 }
 
-/// Converts a `(num, den)` [`BigInt`] pair (`den != 0`) to a canonical [`number::Rational`].
+/// Converts a `(num, den)` [`num_bigint::BigInt`] pair (`den != 0`) to a canonical [`number::Rational`].
 #[must_use]
-pub fn rational_from_big_pair(num: &BigInt, den: &BigInt) -> number::Rational {
+pub fn rational_from_big_pair(
+    num: &num_bigint::BigInt,
+    den: &num_bigint::BigInt,
+) -> number::Rational {
     let mut scratch = rational::GcdScratch::new();
     rational_from_big_pair_with_scratch(num, den, &mut scratch)
 }
@@ -351,8 +355,8 @@ pub fn rational_from_big_pair(num: &BigInt, den: &BigInt) -> number::Rational {
 /// Converts a `(num, den)` [`BigInt`] pair (`den != 0`) using a reusable [`rational::GcdScratch`].
 #[must_use]
 pub(crate) fn rational_from_big_pair_with_scratch(
-    num: &BigInt,
-    den: &BigInt,
+    num: &num_bigint::BigInt,
+    den: &num_bigint::BigInt,
     scratch: &mut rational::GcdScratch,
 ) -> number::Rational {
     if num.is_zero() {
@@ -368,15 +372,17 @@ pub(crate) fn rational_from_big_pair_with_scratch(
     }
 
     number::Rational::from_bigint_parts_with_scratch(num.clone(), den.clone(), scratch)
-        .unwrap_or_else(|_| number::Rational::from_big(BigRational::new(num.clone(), den.clone())))
+        .unwrap_or_else(|_| {
+            number::Rational::from_big(num_rational::BigRational::new(num.clone(), den.clone()))
+        })
 }
 
 /// Converts an owned `num` and borrowed `den` (`den != 0`) using a reusable
 /// [`rational::GcdScratch`].
 #[must_use]
 pub(crate) fn rational_from_owned_big_pair_with_scratch(
-    num: BigInt,
-    den: &BigInt,
+    num: num_bigint::BigInt,
+    den: &num_bigint::BigInt,
     scratch: &mut rational::GcdScratch,
 ) -> number::Rational {
     if num.is_zero() {
@@ -392,6 +398,7 @@ pub(crate) fn rational_from_owned_big_pair_with_scratch(
     }
 
     let num_clone = num.clone();
-    number::Rational::from_bigint_parts_with_scratch(num, den.clone(), scratch)
-        .unwrap_or_else(|_| number::Rational::from_big(BigRational::new(num_clone, den.clone())))
+    number::Rational::from_bigint_parts_with_scratch(num, den.clone(), scratch).unwrap_or_else(
+        |_| number::Rational::from_big(num_rational::BigRational::new(num_clone, den.clone())),
+    )
 }

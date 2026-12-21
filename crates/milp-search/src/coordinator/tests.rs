@@ -6,7 +6,7 @@ use milp_heur as heur;
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use super::slice_policy::{Formulation, handoff_reduced_costs};
+use super::slice_policy;
 use crate::branch;
 
 #[test]
@@ -15,16 +15,19 @@ fn entry_reduced_costs_outlive_every_root_restart_across_ladder() {
         // Tables are tagged by the generation that priced them; generation 0 is the entry.
         let mut current = Some(0_u32);
         let mut entry = None;
-        let mut formulation = Formulation::Entry;
+        let mut formulation = slice_policy::Formulation::Entry;
         for generation in 1..=restarts {
-            entry = handoff_reduced_costs(formulation, current.take(), entry.take());
+            entry = slice_policy::handoff_reduced_costs(formulation, current.take(), entry.take());
             current = Some(generation);
-            formulation = Formulation::Restarted;
+            formulation = slice_policy::Formulation::Restarted;
         }
-        assert_eq!(handoff_reduced_costs(formulation, current, entry), Some(0));
+        assert_eq!(
+            slice_policy::handoff_reduced_costs(formulation, current, entry),
+            Some(0)
+        );
     }
     assert_eq!(
-        handoff_reduced_costs(Formulation::Entry, Some(0_u32), None),
+        slice_policy::handoff_reduced_costs(slice_policy::Formulation::Entry, Some(0_u32), None),
         Some(0)
     );
 }

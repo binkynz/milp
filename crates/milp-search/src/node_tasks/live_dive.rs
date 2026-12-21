@@ -6,9 +6,8 @@ use milp_exact::number;
 use milp_heur::{self as heur, scheduler, suite, verify};
 use milp_model::kernel::{metrics, regime};
 
-use super::gating::global_dual_bound_for_live_dive;
-use super::tree_heur_ctx::{cumulative_node_lp_sub, record_tree_heur_metrics};
-use super::{EpochSharedView, WorkerSlot, incumbent_from_eval_candidate};
+use super::gating;
+use super::tree_heur_ctx;
 use crate::branch::{dive_runner::NodeDiveRunner, store, worker};
 use crate::{self as search, commit, epoch};
 
@@ -17,7 +16,7 @@ pub(super) struct TreeHeurOutput {
     pub(super) candidates: Vec<search::IncumbentRecord>,
 }
 
-pub(super) fn live_dive_regime(view: &EpochSharedView) -> regime::SearchRegime {
+pub(super) fn live_dive_regime(view: &super::EpochSharedView) -> regime::SearchRegime {
     let allow_tie_improvement = view.ctx.objective.position == objective::Position::Earlier
         || view.ctx.objective.active_slot.saturating_add(1)
             < view.ctx.problems.problem.objectives().levels().count();
@@ -32,8 +31,8 @@ pub(super) fn live_dive_regime(view: &EpochSharedView) -> regime::SearchRegime {
 }
 
 pub(super) fn build_worker_live_scheduler(
-    slot: &WorkerSlot,
-    view: &EpochSharedView,
+    slot: &super::WorkerSlot,
+    view: &super::EpochSharedView,
 ) -> scheduler::HeurScheduler {
     let mut sched = (*view.runtime.heur_scheduler).clone();
     if slot.heur_runtime.live_dive_spent_sub_ticks > sched.live_dive_work_sub_ticks() {
@@ -58,8 +57,8 @@ pub(super) fn build_worker_live_scheduler(
 }
 
 pub(super) fn maybe_run_live_node_dive(
-    slot: &mut WorkerSlot,
-    view: &EpochSharedView,
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
     spec: &worker::NodeRunSpec<'_>,
     node_state: (&store::StoredNode, &[f64]),
     live_sched: &mut scheduler::HeurScheduler,
@@ -74,8 +73,8 @@ pub(super) fn maybe_run_live_node_dive(
     if stop_sub_ticks == Some(0) {
         return Ok(out);
     }
-    let node_lp_sub = cumulative_node_lp_sub(slot, view);
-    let dual_bound = global_dual_bound_for_live_dive(view);
+    let node_lp_sub = tree_heur_ctx::cumulative_node_lp_sub(slot, view);
+    let dual_bound = gating::global_dual_bound_for_live_dive(view);
     let search_regime = live_dive_regime(view);
     let Some(grant) =
         live_sched.grant_live_dive_credit(node_lp_sub, &search_regime, &view.mip_policy.heur)
@@ -115,7 +114,7 @@ pub(super) fn maybe_run_live_node_dive(
         .saturating_add(dive_res.spent_sub_ticks);
 
     if dive_res.spent_sub_ticks > 0 {
-        record_tree_heur_metrics(
+        tree_heur_ctx::record_tree_heur_metrics(
             slot,
             metrics::Phase::TreeHeuristics,
             dive_res.spent_sub_ticks,
@@ -128,7 +127,7 @@ pub(super) fn maybe_run_live_node_dive(
     }
 
     if let Some(inc_state) = dive_res.candidate
-        && let Some(rec) = incumbent_from_eval_candidate(
+        && let Some(rec) = super::incumbent_from_eval_candidate(
             &view.ctx,
             &inc_state.candidate,
             heur::CandidateSource::Diving,
@@ -183,8 +182,8 @@ pub(super) fn maybe_run_live_node_dive(
 }
 
 pub(super) fn sync_worker_local_pool_if_self_written(
-    slot: &mut WorkerSlot,
-    view: &EpochSharedView,
+    slot: &mut super::WorkerSlot,
+    view: &super::EpochSharedView,
 ) {
     if slot.cursors.local_pool_rev != view.tables.pool.rev
         && view.tables.pool.table.is_none()
@@ -202,7 +201,7 @@ pub(super) fn sync_worker_local_pool_if_self_written(
     }
 }
 
-pub(super) fn sync_worker_epoch_state(slot: &mut WorkerSlot, view: &EpochSharedView) {
+pub(super) fn sync_worker_epoch_state(slot: &mut super::WorkerSlot, view: &super::EpochSharedView) {
     slot.state
         .set_tree_cut_global_dual_bound(view.bounds.best_dual_bound.as_ref());
     slot.state.sync_regime(view.runtime.search_regime);

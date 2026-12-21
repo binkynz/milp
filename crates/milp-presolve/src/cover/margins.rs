@@ -2,7 +2,6 @@
 
 use milp_core::problem;
 
-use super::{SortedBounds, sorted_bounds_get};
 use crate::{record, working};
 
 #[derive(Clone, Copy)]
@@ -14,8 +13,8 @@ pub(super) enum SideGoal {
 pub(super) struct CoverSwitchTable<'a> {
     pub(super) budget_k: usize,
     pub(super) active_switches: &'a [(usize, u32, i64)],
-    pub(super) off_maps: &'a [SortedBounds],
-    pub(super) on_maps: &'a [SortedBounds],
+    pub(super) off_maps: &'a [super::SortedBounds],
+    pub(super) on_maps: &'a [super::SortedBounds],
     pub(super) cover_source: Option<problem::constraint::Id>,
 }
 
@@ -52,7 +51,7 @@ pub(super) fn compute_cover_margins(
         let (Some(&b), Some(&o)) = (ws.cols.boxes.get(idx), ws.cols.opens.get(idx)) else {
             continue;
         };
-        let ov_b = overrides.and_then(|mp| sorted_bounds_get(mp, col));
+        let ov_b = overrides.and_then(|mp| super::sorted_bounds_get(mp, col));
         let (eff_lo, eff_hi, lo_open, hi_open) = match ov_b {
             Some((ol, oh)) => (
                 if o.lower_open { ol } else { b.lower().max(ol) },
@@ -76,12 +75,12 @@ pub(super) fn compute_cover_margins(
         for (pos, &(s_idx, _, _)) in active_switches.iter().enumerate() {
             let off_b = off_maps
                 .get(s_idx)
-                .and_then(|mp| sorted_bounds_get(mp, col))
+                .and_then(|mp| super::sorted_bounds_get(mp, col))
                 .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
                 .unwrap_or((eff_lo, eff_hi));
             let on_b = on_maps
                 .get(s_idx)
-                .and_then(|mp| sorted_bounds_get(mp, col))
+                .and_then(|mp| super::sorted_bounds_get(mp, col))
                 .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
                 .unwrap_or((eff_lo, eff_hi));
 

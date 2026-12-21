@@ -9,14 +9,10 @@ use milp_heur as heur;
 use milp_model::kernel::{cert_policy, conflict, memory, metrics};
 use milp_model::policy;
 
-use super::metrics_merge::merge_into_metrics;
-use super::records::{LevelCarryover, LevelCertResult, LevelTelemetry, run_bounded_symmetry};
+use super::metrics_merge;
+use super::records;
 use super::root_helpers;
-use super::slice_policy::{Formulation, RestartStep, handoff_reduced_costs};
-use super::{
-    ControlledSliceResult, ResumableBlockState, ResumableTreeState, SingleLevelResult,
-    SolvePhaseMode, StaticLexEmission,
-};
+use super::slice_policy;
 use crate::branch::store;
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
@@ -26,7 +22,7 @@ pub(super) struct TreeResumeEnv<'a> {
     #[cfg(feature = "vipr")]
     pub(super) prob: &'a problem::Problem,
     pub(super) active_level: problem::objective::LevelId,
-    pub(super) mode: SolvePhaseMode,
+    pub(super) mode: super::SolvePhaseMode,
     pub(super) table_retention: restart::TableRetention,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) cancel: Option<&'a clock::CancelToken>,
@@ -35,17 +31,17 @@ pub(super) struct TreeResumeEnv<'a> {
 }
 
 pub(super) fn resume_tree_search(
-    tree_state: ResumableTreeState,
+    tree_state: super::ResumableTreeState,
     env: TreeResumeEnv<'_>,
     global_clock: clock::GlobalClock,
     global_metrics: metrics::Metrics,
     heur_scheduler: heur::scheduler::HeurScheduler,
     heur_delta: heur::scheduler::SchedulerDelta,
     observer: &mut dyn search::SearchObserver,
-) -> Result<ControlledSliceResult, search::SearchError> {
+) -> Result<super::ControlledSliceResult, search::SearchError> {
     run_tree_search_loop(
         tree_state,
-        RestartStep::Continue,
+        slice_policy::RestartStep::Continue,
         env,
         global_clock,
         global_metrics,
@@ -55,8 +51,8 @@ pub(super) fn resume_tree_search(
 }
 
 pub(super) fn run_tree_search_loop(
-    mut tree: ResumableTreeState,
-    initial_restart: RestartStep,
+    mut tree: super::ResumableTreeState,
+    initial_restart: slice_policy::RestartStep,
     env: TreeResumeEnv<'_>,
     mut global_clock: clock::GlobalClock,
     mut global_metrics: metrics::Metrics,
@@ -65,7 +61,7 @@ pub(super) fn run_tree_search_loop(
         heur::scheduler::SchedulerDelta,
     ),
     observer: &mut dyn search::SearchObserver,
-) -> Result<ControlledSliceResult, search::SearchError> {
+) -> Result<super::ControlledSliceResult, search::SearchError> {
     let (mut heur_scheduler, mut heur_delta) = heur;
     let mip_policy = env.mip_policy;
     let cancel = env.cancel;
@@ -89,9 +85,9 @@ pub(super) fn run_tree_search_loop(
         .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
 
     let mut exit: Option<restart::TreeExit> = match initial_restart {
-        RestartStep::Continue => None,
-        RestartStep::Infeasible => Some(restart::TreeExit::Infeasible),
-        RestartStep::Unbounded => Some(restart::TreeExit::Unbounded),
+        slice_policy::RestartStep::Continue => None,
+        slice_policy::RestartStep::Infeasible => Some(restart::TreeExit::Infeasible),
+        slice_policy::RestartStep::Unbounded => Some(restart::TreeExit::Unbounded),
     };
 
     loop {
@@ -141,7 +137,7 @@ pub(super) fn run_tree_search_loop(
         }
 
         let mut combined_metrics = tree.prior.metrics.clone();
-        merge_into_metrics(&mut combined_metrics, &global_metrics);
+        metrics_merge::merge_into_metrics(&mut combined_metrics, &global_metrics);
 
         if let Some(node_cap) = mip_policy.search.budgets.node_limit
             && combined_metrics.nodes_processed() >= node_cap.get()
@@ -179,7 +175,7 @@ pub(super) fn run_tree_search_loop(
             let mut sym_clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
             let rem_sym = search::remaining_work_sub_ticks(mip_policy, &global_clock);
-            let sym_det = run_bounded_symmetry(
+            let sym_det = records::run_bounded_symmetry(
                 &tree.ctx_arc.problems.problem,
                 mip_policy,
                 rem_sym,
@@ -192,14 +188,14 @@ pub(super) fn run_tree_search_loop(
                 tree.ctx_arc = Arc::new(cloned_ctx);
                 tree.barrier_runner
                     .sync_symmetry(tree.ctx_arc.symmetry.as_ref());
-                if tree.symmetry.lex_cuts == StaticLexEmission::Pending {
+                if tree.symmetry.lex_cuts == super::StaticLexEmission::Pending {
                     root_helpers::emit_static_lex_cuts_into_coord(
                         &mut tree.coord,
                         &tree.ctx_arc,
                         mip_policy,
                         &mut sym_clk,
                     );
-                    tree.symmetry.lex_cuts = StaticLexEmission::Emitted;
+                    tree.symmetry.lex_cuts = super::StaticLexEmission::Emitted;
                 }
             }
             let sd = sym_clk.take_delta();
@@ -379,7 +375,7 @@ pub(super) fn run_tree_search_loop(
         tree.barrier_runner.sync_steering(&mut tree.steering);
 
         let mut post_commit_metrics = tree.prior.metrics.clone();
-        merge_into_metrics(&mut post_commit_metrics, &global_metrics);
+        metrics_merge::merge_into_metrics(&mut post_commit_metrics, &global_metrics);
         let post_commit_regime =
             epoch::epoch_regime(&tree.coord, &post_commit_metrics, &heur_scheduler);
         let ref_work_sub = post_commit_metrics
@@ -529,7 +525,7 @@ pub(super) fn run_tree_search_loop(
     }
 
     if let Some(restart::TreeExit::Stopped(reason)) = exit
-        && env.mode == SolvePhaseMode::TreeQuantum
+        && env.mode == super::SolvePhaseMode::TreeQuantum
     {
         let status =
             commit::strict_anytime_stop_status(tree.coord.primal_dual.incumbent.as_ref(), reason);
@@ -544,11 +540,11 @@ pub(super) fn run_tree_search_loop(
         let final_basis = tree.root.basis.clone();
         let root_postsolve = Some(Arc::clone(&tree.root.initial_postsolve));
         let nodes_explored = global_metrics.nodes_processed();
-        merge_into_metrics(&mut tree.prior.metrics, &global_metrics);
+        metrics_merge::merge_into_metrics(&mut tree.prior.metrics, &global_metrics);
         tree.prior.heur = heur_scheduler.clone();
 
-        return Ok(ControlledSliceResult {
-            result: SingleLevelResult {
+        return Ok(super::ControlledSliceResult {
+            result: super::SingleLevelResult {
                 outcome: search::LevelOutcome {
                     level: active_level,
                     status,
@@ -562,7 +558,7 @@ pub(super) fn run_tree_search_loop(
                 incumbent: inc_clone,
                 ray: None,
                 optimality: None,
-                carryover: LevelCarryover {
+                carryover: records::LevelCarryover {
                     final_basis,
                     surviving_cuts: pool::CutPool::with_capacity(0),
                     surviving_clauses: conflict::ConflictStore::with_limits(1, 1),
@@ -573,12 +569,12 @@ pub(super) fn run_tree_search_loop(
                     cached_reduced: None,
                 },
                 heur_delta,
-                telemetry: LevelTelemetry {
+                telemetry: records::LevelTelemetry {
                     metrics: global_metrics,
                     cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                     cumulative_stats: global_clock.cumulative_stats(),
                 },
-                cert: LevelCertResult {
+                cert: records::LevelCertResult {
                     #[cfg(feature = "vipr")]
                     vipr_status: vipr_bridge::stopped_vipr_status(
                         tree.prior.vipr_recorder.as_ref(),
@@ -593,7 +589,7 @@ pub(super) fn run_tree_search_loop(
                     vipr_proof: None,
                 },
             },
-            resumable: Some(ResumableBlockState::TreeSearch(Box::new(tree))),
+            resumable: Some(super::ResumableBlockState::TreeSearch(Box::new(tree))),
         });
     }
 
@@ -610,8 +606,8 @@ pub(super) fn run_tree_search_loop(
             mip_policy,
             root: restart::TreeRootState {
                 basis: tree.root.basis,
-                reduced_costs: handoff_reduced_costs(
-                    Formulation::of(&tree.ctx_arc, &tree.root.initial_postsolve),
+                reduced_costs: slice_policy::handoff_reduced_costs(
+                    slice_policy::Formulation::of(&tree.ctx_arc, &tree.root.initial_postsolve),
                     tree.rc_handoff.root,
                     tree.rc_handoff.entry,
                 ),
@@ -634,7 +630,7 @@ pub(super) fn run_tree_search_loop(
         observer,
     )?;
 
-    Ok(ControlledSliceResult {
+    Ok(super::ControlledSliceResult {
         result,
         resumable: None,
     })

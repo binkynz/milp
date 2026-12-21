@@ -1,12 +1,11 @@
 //! Forward triangular solves (`U x = y`) over the row-wise upper factor.
 
-use super::Upper;
 use crate::factor::route;
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::{policy, session, slot};
 
-impl Upper {
+impl super::Upper {
     // U x = y, last pivot first. A reached set is worked through in the same order as the
     // sweep, so both give the same bits, and so is a walk, which takes the rows the pattern
     // holds through the queue as they are written: a row outside it holds zero, which the sweep

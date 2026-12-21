@@ -3,15 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-
 use milp_core::{clock, domain, problem};
 use milp_exact::number;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, model as simplex_model, session, solve};
 
-use super::{DirectError, LoweredModel};
 use crate::kernel::model;
 use crate::lp_bridge::basis;
 use crate::policy;
@@ -22,7 +18,7 @@ pub struct LeafSolveRequest<'a> {
     /// Canonical kernel model backing `lowered`.
     pub model: &'a model::Model,
     /// Lowered simplex model matching `model`.
-    pub lowered: &'a LoweredModel,
+    pub lowered: &'a super::LoweredModel,
     /// Active objective level identifier.
     pub active_level: problem::objective::LevelId,
     /// LP bridge policy governing simplex tolerances and budgets.
@@ -38,7 +34,7 @@ impl<'a> LeafSolveRequest<'a> {
     #[must_use]
     pub const fn new(
         model: &'a model::Model,
-        lowered: &'a LoweredModel,
+        lowered: &'a super::LoweredModel,
         active_level: problem::objective::LevelId,
         lp_policy: &'a policy::LpBridgePolicy,
         tightenings: &'a [(problem::column::Id, domain::Side, i64)],
@@ -76,14 +72,14 @@ pub enum LeafSolveOutcome {
 pub fn solve_leaf_lp(
     request: &LeafSolveRequest<'_>,
     clock: &mut clock::DetClock,
-) -> Result<LeafSolveOutcome, DirectError> {
+) -> Result<LeafSolveOutcome, super::DirectError> {
     let km = request.model;
     let lowered = request.lowered;
     let obj_slot = km
         .levels()
         .iter()
         .position(|lvl| lvl.id == request.active_level)
-        .ok_or(DirectError::InvalidObjectiveSlot {
+        .ok_or(super::DirectError::InvalidObjectiveSlot {
             slot: 0,
             available: lowered.objective_ids.len(),
         })?;
@@ -106,16 +102,14 @@ pub fn solve_leaf_lp(
         request.lp_policy.to_simplex_policy(),
     );
     if obj_slot > 0 {
-        let &oid =
-            lowered
-                .objective_ids
-                .get(obj_slot)
-                .ok_or(DirectError::InvalidObjectiveSlot {
-                    slot: obj_slot,
-                    available: lowered.objective_ids.len(),
-                })?;
+        let &oid = lowered.objective_ids.get(obj_slot).ok_or(
+            super::DirectError::InvalidObjectiveSlot {
+                slot: obj_slot,
+                available: lowered.objective_ids.len(),
+            },
+        )?;
         sess.activate(oid)
-            .map_err(|_| DirectError::InvalidObjectiveSlot {
+            .map_err(|_| super::DirectError::InvalidObjectiveSlot {
                 slot: obj_slot,
                 available: lowered.objective_ids.len(),
             })?;
@@ -125,7 +119,7 @@ pub fn solve_leaf_lp(
             Ok(()) | Err(simplex_snapshot::Error::Foreign) => {}
             Err(error) => {
                 let _ = dummy.finish();
-                return Err(DirectError::Snapshot { error });
+                return Err(super::DirectError::Snapshot { error });
             }
         }
     }
@@ -133,10 +127,10 @@ pub fn solve_leaf_lp(
         let &sid = lowered
             .col_map
             .get(col.slot())
-            .ok_or(DirectError::UnexpectedOutcome)?;
+            .ok_or(super::DirectError::UnexpectedOutcome)?;
         match sess
             .tighten(sid, side, val)
-            .map_err(|_| DirectError::UnexpectedOutcome)?
+            .map_err(|_| super::DirectError::UnexpectedOutcome)?
         {
             bound::Tightened::Empty => {
                 let _ = dummy.finish();
@@ -174,7 +168,7 @@ pub fn solve_leaf_lp(
                     Ok(None) => None,
                     Err(_) => {
                         let _ = dummy.finish();
-                        return Err(DirectError::UnexpectedOutcome);
+                        return Err(super::DirectError::UnexpectedOutcome);
                     }
                 };
                 RawLeaf::Optimal(duals)
@@ -204,11 +198,11 @@ pub fn solve_leaf_lp(
 fn multipliers_to_constraint_rationals(
     mults: &[(simplex_model::row::Id, bound::Multiplier)],
     row_to_cid: &BTreeMap<simplex_model::row::Id, problem::constraint::Id>,
-) -> Result<Vec<(problem::constraint::Id, number::Rational)>, DirectError> {
+) -> Result<Vec<(problem::constraint::Id, number::Rational)>, super::DirectError> {
     let mut out = Vec::with_capacity(mults.len());
     for &(rid, mult) in mults {
         let Some(&cid) = row_to_cid.get(&rid) else {
-            return Err(DirectError::UnknownRowReference);
+            return Err(super::DirectError::UnknownRowReference);
         };
         out.push((cid, multiplier_to_rational(mult)?));
     }
@@ -216,24 +210,25 @@ fn multipliers_to_constraint_rationals(
     Ok(out)
 }
 
-fn multiplier_to_rational(mult: bound::Multiplier) -> Result<number::Rational, DirectError> {
-    let num = BigInt::from(mult.numerator());
+fn multiplier_to_rational(mult: bound::Multiplier) -> Result<number::Rational, super::DirectError> {
+    let num = num_bigint::BigInt::from(mult.numerator());
     let exp = mult.exponent();
     let rational = if exp >= 0 {
-        let shift = usize::try_from(exp).map_err(|_| DirectError::MultiplierExponentOverflow)?;
+        let shift =
+            usize::try_from(exp).map_err(|_| super::DirectError::MultiplierExponentOverflow)?;
         if shift > 1024 {
-            return Err(DirectError::MultiplierExponentOverflow);
+            return Err(super::DirectError::MultiplierExponentOverflow);
         }
-        let den = BigInt::from(1_u8) << shift;
-        BigRational::new(num, den)
+        let den = num_bigint::BigInt::from(1_u8) << shift;
+        num_rational::BigRational::new(num, den)
     } else {
         let shift = usize::try_from(-i32::from(exp))
-            .map_err(|_| DirectError::MultiplierExponentOverflow)?;
+            .map_err(|_| super::DirectError::MultiplierExponentOverflow)?;
         if shift > 1024 {
-            return Err(DirectError::MultiplierExponentOverflow);
+            return Err(super::DirectError::MultiplierExponentOverflow);
         }
-        let scale = BigInt::from(1_u8) << shift;
-        BigRational::from_integer(num * scale)
+        let scale = num_bigint::BigInt::from(1_u8) << shift;
+        num_rational::BigRational::from_integer(num * scale)
     };
 
     Ok(number::Rational::from_big(rational))

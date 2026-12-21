@@ -6,12 +6,7 @@ use milp_model::kernel::cert_policy;
 use milp_model::policy;
 use milp_presolve::component;
 
-use super::project::{
-    HoldProjectionInput, adjust_single_child_holds, compose_orig_col_map, project_holds_to_slices,
-    project_incumbent_to_slice, project_warm_starts, record_fixed_columns,
-    try_fold_unconstrained_slice,
-};
-use super::{ActiveBlock, InitialBlocks};
+use super::project;
 use crate::holds;
 
 pub(super) fn policy_for_level<'a>(
@@ -71,7 +66,7 @@ pub(super) fn build_initial_blocks(
     level_defs: &[(problem::objective::LevelId, problem::objective::Level)],
     mip_policy: &policy::MipPolicy,
     warm_starts: &[Vec<number::Rational>],
-) -> InitialBlocks {
+) -> super::InitialBlocks {
     let n_orig = problem.columns().len();
     let num_levels = level_defs.len();
     let mut fixed_parent_cols = vec![None; n_orig];
@@ -80,7 +75,7 @@ pub(super) fn build_initial_blocks(
 
     if can_auto_split_from(problem, level_defs, mip_policy, 0) {
         match component::decompose_macro_problem(problem, &mut prep_clk) {
-            component::ProblemDecomposition::Infeasible => return InitialBlocks::Infeasible,
+            component::ProblemDecomposition::Infeasible => return super::InitialBlocks::Infeasible,
             component::ProblemDecomposition::AllFixed {
                 fixed,
                 fixed_obj_offsets,
@@ -93,7 +88,7 @@ pub(super) fn build_initial_blocks(
                 let delta = prep_clk.take_delta();
                 let mut gc = clock::GlobalClock::new(mip_policy.execution.family_weights());
                 gc.merge_deltas([delta]);
-                return InitialBlocks::Ready {
+                return super::InitialBlocks::Ready {
                     blocks: Vec::new(),
                     fixed_parent_cols,
                     all_fixed_obj_offsets: fixed_obj_offsets,
@@ -122,7 +117,7 @@ pub(super) fn build_initial_blocks(
                     let mut folded_offsets = vec![0_i128; num_levels];
                     let mut blocks = Vec::new();
                     for slice in slices {
-                        if try_fold_unconstrained_slice(
+                        if project::try_fold_unconstrained_slice(
                             &slice,
                             0,
                             None,
@@ -131,8 +126,8 @@ pub(super) fn build_initial_blocks(
                         ) {
                             continue;
                         }
-                        let child_ws = project_warm_starts(warm_starts, &slice.orig_cols);
-                        blocks.push(ActiveBlock {
+                        let child_ws = project::project_warm_starts(warm_starts, &slice.orig_cols);
+                        blocks.push(super::ActiveBlock {
                             orig_col_map: Some(slice.orig_cols),
                             working: holds::LexWorkingClone::new(slice.problem, mip_policy),
                             warm_starts: child_ws,
@@ -148,7 +143,7 @@ pub(super) fn build_initial_blocks(
                     let delta = prep_clk.take_delta();
                     let mut gc = clock::GlobalClock::new(mip_policy.execution.family_weights());
                     gc.merge_deltas([delta]);
-                    return InitialBlocks::Ready {
+                    return super::InitialBlocks::Ready {
                         blocks,
                         fixed_parent_cols: cand_fixed,
                         all_fixed_obj_offsets: folded_offsets,
@@ -161,7 +156,7 @@ pub(super) fn build_initial_blocks(
         }
     }
 
-    let block = ActiveBlock {
+    let block = super::ActiveBlock {
         orig_col_map: None,
         working: holds::LexWorkingClone::new(problem.clone(), mip_policy),
         warm_starts: warm_starts.to_vec(),
@@ -174,7 +169,7 @@ pub(super) fn build_initial_blocks(
         settled_optimal: false,
     };
 
-    InitialBlocks::Ready {
+    super::InitialBlocks::Ready {
         blocks: vec![block],
         fixed_parent_cols,
         all_fixed_obj_offsets: vec![0; num_levels],
@@ -192,12 +187,12 @@ pub(super) struct SplitContext<'a> {
 
 pub(super) enum SplitAction {
     Infeasible,
-    Unsplit(Box<ActiveBlock>),
-    Children(Vec<ActiveBlock>),
+    Unsplit(Box<super::ActiveBlock>),
+    Children(Vec<super::ActiveBlock>),
 }
 
 pub(super) fn try_split_block_after_level(
-    block: ActiveBlock,
+    block: super::ActiveBlock,
     split_ctx: &SplitContext<'_>,
     fixed_parent_cols: &mut [Option<i64>],
     all_fixed_obj_offsets: &mut [i128],
@@ -212,7 +207,7 @@ pub(super) fn try_split_block_after_level(
             fixed,
             fixed_obj_offsets,
         } => {
-            record_fixed_columns(&block.orig_col_map, &fixed, fixed_parent_cols);
+            project::record_fixed_columns(&block.orig_col_map, &fixed, fixed_parent_cols);
             for (dst, add) in all_fixed_obj_offsets
                 .iter_mut()
                 .zip(fixed_obj_offsets.iter().copied())
@@ -238,11 +233,11 @@ pub(super) fn try_split_block_after_level(
 
             let mut cand_fixed = fixed_parent_cols.to_vec();
             let mut cand_offsets = all_fixed_obj_offsets.to_vec();
-            record_fixed_columns(&block.orig_col_map, &fixed, &mut cand_fixed);
+            project::record_fixed_columns(&block.orig_col_map, &fixed, &mut cand_fixed);
             let cand_offsets_before_fold = cand_offsets.clone();
             let mut kept_slices = Vec::with_capacity(slices.len());
             for slice in slices {
-                if !try_fold_unconstrained_slice(
+                if !project::try_fold_unconstrained_slice(
                     &slice,
                     split_ctx.next_lvl_idx,
                     block.orig_col_map.as_deref(),
@@ -260,7 +255,7 @@ pub(super) fn try_split_block_after_level(
             }
 
             if kept_slices.len() == 1 {
-                let child_holds = adjust_single_child_holds(
+                let child_holds = project::adjust_single_child_holds(
                     &block.local_exact_holds,
                     &cand_offsets_before_fold,
                     &cand_offsets,
@@ -268,9 +263,11 @@ pub(super) fn try_split_block_after_level(
                 let Some(slice) = kept_slices.into_iter().next() else {
                     return SplitAction::Unsplit(Box::new(block));
                 };
-                let composed_map = compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
-                let mut child_ws = project_warm_starts(&block.warm_starts, &slice.orig_cols);
-                let child_inc = project_incumbent_to_slice(
+                let composed_map =
+                    project::compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
+                let mut child_ws =
+                    project::project_warm_starts(&block.warm_starts, &slice.orig_cols);
+                let child_inc = project::project_incumbent_to_slice(
                     &slice,
                     block.working.carried_incumbent.as_ref(),
                     split_ctx.next_lvl_idx,
@@ -281,7 +278,7 @@ pub(super) fn try_split_block_after_level(
 
                 fixed_parent_cols.copy_from_slice(&cand_fixed);
                 all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
-                return SplitAction::Children(vec![ActiveBlock {
+                return SplitAction::Children(vec![super::ActiveBlock {
                     orig_col_map: Some(composed_map),
                     working,
                     warm_starts: child_ws,
@@ -313,8 +310,9 @@ pub(super) fn try_split_block_after_level(
             let mut child_ws_list = Vec::with_capacity(kept_slices.len());
             let mut child_incs = Vec::with_capacity(kept_slices.len());
             for slice in &kept_slices {
-                let mut child_ws = project_warm_starts(&block.warm_starts, &slice.orig_cols);
-                let Some(child_inc) = project_incumbent_to_slice(
+                let mut child_ws =
+                    project::project_warm_starts(&block.warm_starts, &slice.orig_cols);
+                let Some(child_inc) = project::project_incumbent_to_slice(
                     slice,
                     Some(parent_inc),
                     split_ctx.next_lvl_idx,
@@ -326,17 +324,19 @@ pub(super) fn try_split_block_after_level(
                 child_incs.push(child_inc);
             }
 
-            let Some(per_slice_holds) = project_holds_to_slices(HoldProjectionInput {
-                parent_prob: &block.working.base_problem,
-                parent_holds: &block.local_exact_holds,
-                kept_slices: &kept_slices,
-                child_incs: &child_incs,
-                offsets_before: &cand_offsets_before_fold,
-                offsets_after: &cand_offsets,
-                current_lvl_id: split_ctx.lvl_id,
-                exact_hold_satisfied: split_ctx.exact_hold_satisfied,
-                last_reading: block.last_reading.as_ref(),
-            }) else {
+            let Some(per_slice_holds) =
+                project::project_holds_to_slices(project::HoldProjectionInput {
+                    parent_prob: &block.working.base_problem,
+                    parent_holds: &block.local_exact_holds,
+                    kept_slices: &kept_slices,
+                    child_incs: &child_incs,
+                    offsets_before: &cand_offsets_before_fold,
+                    offsets_after: &cand_offsets,
+                    current_lvl_id: split_ctx.lvl_id,
+                    exact_hold_satisfied: split_ctx.exact_hold_satisfied,
+                    last_reading: block.last_reading.as_ref(),
+                })
+            else {
                 return SplitAction::Unsplit(Box::new(block));
             };
 
@@ -346,10 +346,11 @@ pub(super) fn try_split_block_after_level(
                 .zip(child_incs)
                 .zip(child_ws_list.into_iter().zip(per_slice_holds))
             {
-                let composed_map = compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
+                let composed_map =
+                    project::compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
                 let mut working = holds::LexWorkingClone::new(slice.problem, split_ctx.mip_policy);
                 working.carried_incumbent = Some(child_inc);
-                out.push(ActiveBlock {
+                out.push(super::ActiveBlock {
                     orig_col_map: Some(composed_map),
                     working,
                     warm_starts: child_ws,

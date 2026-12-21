@@ -5,13 +5,12 @@ use milp_core::problem::{column, constraint};
 use milp_model::kernel::model;
 use milp_model::lp_bridge::{basis, session};
 
-use super::IntegralNodeRequest;
 use crate::branch::{self, spawn, store, trail};
 
 /// Spawns midpoint branching children when an LP-integral relaxation point failed feasibility or
 /// indicator checks while unfixed discrete variables remain open in `trail`.
 pub fn fallback_branch_rejected_integral(
-    req: IntegralNodeRequest<'_>,
+    req: super::IntegralNodeRequest<'_>,
     primals: &[f64],
     trail: &trail::BranchTrail,
     lp: &mut session::LpSession,

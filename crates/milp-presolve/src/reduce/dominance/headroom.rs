@@ -6,13 +6,12 @@ use milp_core::{clock, domain, problem};
 
 use super::super::super::{math, working};
 use super::super::{self as reduce, witness};
-use super::{DominanceScope, DominanceShift, flush_dom_cand_work};
 
 pub(super) fn dominator_headroom_ok(
     ws: &working::Working,
-    shift: DominanceShift,
+    shift: super::DominanceShift,
     (col_i, col_j): (u32, u32),
-    scope: DominanceScope,
+    scope: super::DominanceScope,
     row_span_cache: &mut BTreeMap<usize, Option<math::Span>>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -29,20 +28,20 @@ pub(super) fn dominator_headroom_ok(
         return Some(false);
     };
     let target_sum = match shift {
-        DominanceShift::DecreaseFirst => {
+        super::DominanceShift::DecreaseFirst => {
             if o_j.upper_open {
                 return Some(true);
             }
-            if matches!(scope, DominanceScope::OpenOnly) {
+            if matches!(scope, super::DominanceScope::OpenOnly) {
                 return Some(false);
             }
             i128::from(b_j.upper()).checked_add(i128::from(b_i.lower()))
         }
-        DominanceShift::IncreaseFirst => {
+        super::DominanceShift::IncreaseFirst => {
             if o_j.lower_open {
                 return Some(true);
             }
-            if matches!(scope, DominanceScope::OpenOnly) {
+            if matches!(scope, super::DominanceScope::OpenOnly) {
                 return Some(false);
             }
             i128::from(b_j.lower()).checked_add(i128::from(b_i.upper()))
@@ -71,7 +70,7 @@ pub(super) fn dominator_headroom_ok(
     for &r_idx in shorter {
         merge_work = merge_work.saturating_add(1);
         if merge_work >= 16 {
-            flush_dom_cand_work(&mut merge_work, clock);
+            super::flush_dom_cand_work(&mut merge_work, clock);
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return None;
             }
@@ -104,11 +103,11 @@ pub(super) fn dominator_headroom_ok(
             clock,
         );
         if ok {
-            flush_dom_cand_work(&mut merge_work, clock);
+            super::flush_dom_cand_work(&mut merge_work, clock);
             return Some(true);
         }
     }
-    flush_dom_cand_work(&mut merge_work, clock);
+    super::flush_dom_cand_work(&mut merge_work, clock);
 
     Some(false)
 }
@@ -120,7 +119,7 @@ enum DominancePairIntegrality {
 }
 
 struct HeadroomRowCtx {
-    shift: DominanceShift,
+    shift: super::DominanceShift,
     r_idx: usize,
     col_i: u32,
     a_i: i64,
@@ -281,7 +280,7 @@ fn headroom_row_proves(
     };
 
     match shift {
-        DominanceShift::DecreaseFirst => {
+        super::DominanceShift::DecreaseFirst => {
             if a_i > 0
                 && a_j > 0
                 && let Some(u) = row.upper
@@ -313,7 +312,7 @@ fn headroom_row_proves(
                 }
             }
         }
-        DominanceShift::IncreaseFirst => {
+        super::DominanceShift::IncreaseFirst => {
             if a_i > 0
                 && a_j > 0
                 && let Some(l) = row.lower

@@ -1,10 +1,5 @@
 //! Epoch coordinator restart and solution polishing sub-policies.
 
-use super::{
-    BoundCount, DetBudget, PerMille, PolicyError, PolishMode, PositiveCount, Switch,
-    TreeMemoryBytes,
-};
-
 /// Mid-tree restart frequency, sensitivity, and presolve escalation policy.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -12,25 +7,25 @@ use super::{
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct RestartPolicy {
     /// Maximum mid-tree restarts per objective level.
-    pub max_restarts: BoundCount,
+    pub max_restarts: super::BoundCount,
     /// Minimum dual-bound/fixing progress fraction needed before scheduling restarts.
-    pub progress_per_mille: PerMille,
+    pub progress_per_mille: super::PerMille,
     /// Smooth square-root scaling factor for restart trigger spacing.
-    pub sqrt_scale_per_mille: PerMille,
+    pub sqrt_scale_per_mille: super::PerMille,
     /// Equality row ratio threshold modifying restart sensitivity.
-    pub eq_ratio_per_mille: PerMille,
+    pub eq_ratio_per_mille: super::PerMille,
     /// Escalate presolve reductions across tree restarts.
-    pub presolve_escalation: Switch,
+    pub presolve_escalation: super::Switch,
 }
 
 impl Default for RestartPolicy {
     fn default() -> Self {
         Self {
-            max_restarts: BoundCount::const_new(8),
-            progress_per_mille: PerMille::const_clamped(300),
-            sqrt_scale_per_mille: PerMille::const_clamped(150),
-            eq_ratio_per_mille: PerMille::const_clamped(900),
-            presolve_escalation: Switch::On,
+            max_restarts: super::BoundCount::const_new(8),
+            progress_per_mille: super::PerMille::const_clamped(300),
+            sqrt_scale_per_mille: super::PerMille::const_clamped(150),
+            eq_ratio_per_mille: super::PerMille::const_clamped(900),
+            presolve_escalation: super::Switch::On,
         }
     }
 }
@@ -42,13 +37,13 @@ impl Default for RestartPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct PolishTriggers {
     /// Relative gap threshold triggering automatic polishing.
-    pub rel_gap_per_mille: Option<PerMille>,
+    pub rel_gap_per_mille: Option<super::PerMille>,
     /// Minimum incumbent solution count before automatic polishing activates.
-    pub after_solutions: Option<PositiveCount>,
+    pub after_solutions: Option<super::PositiveCount>,
     /// Minimum processed tree nodes before automatic polishing activates.
-    pub after_nodes: Option<PositiveCount>,
+    pub after_nodes: Option<super::PositiveCount>,
     /// Minimum cumulative deterministic work before automatic polishing activates.
-    pub after_work: Option<DetBudget>,
+    pub after_work: Option<super::DetBudget>,
 }
 
 impl PolishTriggers {
@@ -62,11 +57,11 @@ impl PolishTriggers {
     }
 
     /// Validates that any configured work threshold is strictly positive.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
+    pub const fn validate(&self) -> Result<(), super::PolicyError> {
         if let Some(work) = self.after_work
             && work.sub_ticks() == 0
         {
-            return Err(PolicyError::ZeroCount {
+            return Err(super::PolicyError::ZeroCount {
                 field: "search.epoch.polish.after_work",
             });
         }
@@ -81,7 +76,7 @@ impl Default for PolishTriggers {
             rel_gap_per_mille: None,
             after_solutions: None,
             after_nodes: None,
-            after_work: Some(DetBudget::from_ticks(1_000)),
+            after_work: Some(super::DetBudget::from_ticks(1_000)),
         }
     }
 }
@@ -98,26 +93,26 @@ pub enum PolishPolicy {
         /// Activation conditions checked before launching polishing.
         triggers: PolishTriggers,
         /// Deterministic work ceiling for each solution polishing pass.
-        budget: DetBudget,
+        budget: super::DetBudget,
     },
     /// Always reserve a bounded polish pass when an incumbent is present.
     On {
         /// Deterministic work ceiling for each solution polishing pass.
-        budget: DetBudget,
+        budget: super::DetBudget,
     },
 }
 
 impl PolishPolicy {
     /// Default deterministic work ceiling for each solution polishing pass.
-    pub const DEFAULT_BUDGET: DetBudget = DetBudget::from_ticks(256);
+    pub const DEFAULT_BUDGET: super::DetBudget = super::DetBudget::from_ticks(256);
 
     /// Returns the mode tag matching this polishing policy.
     #[must_use]
-    pub const fn mode(self) -> PolishMode {
+    pub const fn mode(self) -> super::PolishMode {
         match self {
-            Self::Off => PolishMode::Off,
-            Self::Auto { .. } => PolishMode::Auto,
-            Self::On { .. } => PolishMode::On,
+            Self::Off => super::PolishMode::Off,
+            Self::Auto { .. } => super::PolishMode::Auto,
+            Self::On { .. } => super::PolishMode::On,
         }
     }
 
@@ -129,7 +124,7 @@ impl PolishPolicy {
 
     /// Returns the polishing pass budget when polishing is active.
     #[must_use]
-    pub const fn budget(self) -> Option<DetBudget> {
+    pub const fn budget(self) -> Option<super::DetBudget> {
         match self {
             Self::Off => None,
             Self::Auto { budget, .. } | Self::On { budget } => Some(budget),
@@ -137,12 +132,12 @@ impl PolishPolicy {
     }
 
     /// Validates active polishing budget and trigger invariants.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
+    pub const fn validate(&self) -> Result<(), super::PolicyError> {
         match self {
             Self::Off => Ok(()),
             Self::Auto { triggers, budget } => {
                 if budget.sub_ticks() == 0 {
-                    return Err(PolicyError::ZeroCount {
+                    return Err(super::PolicyError::ZeroCount {
                         field: "search.epoch.polish.budget",
                     });
                 }
@@ -150,7 +145,7 @@ impl PolishPolicy {
             }
             Self::On { budget } => {
                 if budget.sub_ticks() == 0 {
-                    return Err(PolicyError::ZeroCount {
+                    return Err(super::PolicyError::ZeroCount {
                         field: "search.epoch.polish.budget",
                     });
                 }
@@ -176,26 +171,26 @@ impl Default for PolishPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct EpochCoordinatorPolicy {
     /// Decompose independent connected constraint components prior to tree search.
-    pub component_decomposition: Switch,
+    pub component_decomposition: super::Switch,
     /// Tighten implied binary bounds cleanly during coordinator updates.
-    pub binary_bound_clamp: Switch,
+    pub binary_bound_clamp: super::Switch,
     /// Soft byte limit on stored tree nodes and active pool buffers.
-    pub tree_memory_limit: TreeMemoryBytes,
+    pub tree_memory_limit: super::TreeMemoryBytes,
     /// Target deterministic work budget per tree synchronization epoch.
-    pub epoch_work_budget: DetBudget,
+    pub epoch_work_budget: super::DetBudget,
     /// Mid-tree restart frequency, sensitivity, and presolve escalation controls.
     pub restart: RestartPolicy,
     /// Publish valid global cuts and learned conflict clauses monotonically across epoch barriers.
-    pub delta_sync_cuts_and_clauses: Switch,
+    pub delta_sync_cuts_and_clauses: super::Switch,
     /// End-of-search solution polishing gate and pass budget.
     pub polish: PolishPolicy,
 }
 
 impl EpochCoordinatorPolicy {
     /// Validates epoch work slice and polishing budget invariants.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
+    pub const fn validate(&self) -> Result<(), super::PolicyError> {
         if self.epoch_work_budget.sub_ticks() == 0 {
-            return Err(PolicyError::ZeroCount {
+            return Err(super::PolicyError::ZeroCount {
                 field: "search.epoch.epoch_work_budget",
             });
         }
@@ -207,12 +202,12 @@ impl EpochCoordinatorPolicy {
 impl Default for EpochCoordinatorPolicy {
     fn default() -> Self {
         Self {
-            component_decomposition: Switch::On,
-            binary_bound_clamp: Switch::On,
-            tree_memory_limit: TreeMemoryBytes::DEFAULT_4_GIB,
-            epoch_work_budget: DetBudget::from_ticks(8),
+            component_decomposition: super::Switch::On,
+            binary_bound_clamp: super::Switch::On,
+            tree_memory_limit: super::TreeMemoryBytes::DEFAULT_4_GIB,
+            epoch_work_budget: super::DetBudget::from_ticks(8),
             restart: RestartPolicy::default(),
-            delta_sync_cuts_and_clauses: Switch::On,
+            delta_sync_cuts_and_clauses: super::Switch::On,
             polish: PolishPolicy::default(),
         }
     }

@@ -119,7 +119,6 @@ impl<K: EnumIndex, V: Default, const N: usize> Default for EnumTable<K, V, N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EnumIndex, EnumTable};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Sample {
@@ -128,7 +127,7 @@ mod tests {
         Third,
     }
 
-    impl EnumIndex for Sample {
+    impl super::EnumIndex for Sample {
         const COUNT: usize = 3;
 
         fn index(self) -> usize {
@@ -155,7 +154,7 @@ mod tests {
         }
     }
 
-    impl EnumIndex for OutOfBounds {
+    impl super::EnumIndex for OutOfBounds {
         const COUNT: usize = 2;
 
         fn index(self) -> usize {
@@ -165,7 +164,7 @@ mod tests {
 
     #[test]
     fn new_from_fn_get_mut_and_iter_follow_canonical_order() {
-        let mut table = EnumTable::<Sample, u32, 3>::new([10, 20, 30]);
+        let mut table = super::EnumTable::<Sample, u32, 3>::new([10, 20, 30]);
         assert_eq!(table.get(Sample::First).ok(), Some(&10));
         assert_eq!(table.get(Sample::Second).ok(), Some(&20));
         assert_eq!(table.get(Sample::Third).ok(), Some(&30));
@@ -179,10 +178,10 @@ mod tests {
         let collected: Vec<u32> = table.iter().copied().collect();
         assert_eq!(collected, vec![11, 100, 31]);
 
-        let built = EnumTable::<Sample, usize, 3>::from_fn(|i| i * 3);
+        let built = super::EnumTable::<Sample, usize, 3>::from_fn(|i| i * 3);
         assert_eq!(built.iter().copied().collect::<Vec<_>>(), vec![0, 3, 6]);
         assert_eq!(
-            EnumTable::<Sample, u32, 3>::default()
+            super::EnumTable::<Sample, u32, 3>::default()
                 .iter()
                 .copied()
                 .collect::<Vec<_>>(),
@@ -192,7 +191,7 @@ mod tests {
 
     #[test]
     fn out_of_range_index_returns_invariant_error() {
-        let mut table = EnumTable::<OutOfBounds, u32, 2>::new([1, 2]);
+        let mut table = super::EnumTable::<OutOfBounds, u32, 2>::new([1, 2]);
         assert!(table.get(OutOfBounds).is_err());
         assert!(table.get_mut(OutOfBounds).is_err());
     }

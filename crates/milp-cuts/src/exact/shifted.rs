@@ -2,8 +2,6 @@
 
 use milp_core::problem::column;
 
-use super::Shift;
-
 /// Integer variable with exact finite bounds, row coefficient, active bound shift, and LP value.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ShiftedIntVar {
@@ -16,7 +14,7 @@ pub(crate) struct ShiftedIntVar {
     /// Exact linear coefficient in the current base inequality.
     pub(crate) coeff: i128,
     /// Active shift bound (either lower or upper).
-    pub(crate) shift: Shift,
+    pub(crate) shift: super::Shift,
     /// Current LP primal value of `col`.
     pub(crate) val: f64,
 }
@@ -31,9 +29,9 @@ impl ShiftedIntVar {
         val: f64,
     ) -> Option<Self> {
         let shift = match (lower, upper) {
-            (Some(lo), Some(hi)) => Shift::nearer(lo, hi, val),
-            (Some(lo), None) => Shift::Lower(lo),
-            (None, Some(hi)) => Shift::Upper(hi),
+            (Some(lo), Some(hi)) => super::Shift::nearer(lo, hi, val),
+            (Some(lo), None) => super::Shift::Lower(lo),
+            (None, Some(hi)) => super::Shift::Upper(hi),
             (None, None) => return None,
         };
 
@@ -65,8 +63,8 @@ impl ShiftedIntVar {
     /// Nonnegative LP distance from the active shift bound.
     pub(crate) fn distance(&self) -> f64 {
         match self.shift {
-            Shift::Lower(lo) => (self.val - (lo as f64)).max(0.0),
-            Shift::Upper(hi) => ((hi as f64) - self.val).max(0.0),
+            super::Shift::Lower(lo) => (self.val - (lo as f64)).max(0.0),
+            super::Shift::Upper(hi) => ((hi as f64) - self.val).max(0.0),
         }
     }
 
@@ -81,8 +79,8 @@ impl ShiftedIntVar {
     /// Returns a copy shifted to the opposite finite bound, if available.
     pub(crate) fn complemented(self) -> Option<Self> {
         let shift = match self.shift {
-            Shift::Lower(_) => Shift::Upper(self.upper?),
-            Shift::Upper(_) => Shift::Lower(self.lower?),
+            super::Shift::Lower(_) => super::Shift::Upper(self.upper?),
+            super::Shift::Upper(_) => super::Shift::Lower(self.lower?),
         };
         Some(Self { shift, ..self })
     }

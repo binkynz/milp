@@ -5,10 +5,11 @@ use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::cert_policy;
 
-use super::EpochSharedView;
 use crate::epoch;
 
-pub(super) fn global_dual_bound_for_live_dive(view: &EpochSharedView) -> Option<&number::Rational> {
+pub(super) fn global_dual_bound_for_live_dive(
+    view: &super::EpochSharedView,
+) -> Option<&number::Rational> {
     let allow_tie_improvement = view.ctx.objective.position == objective::Position::Earlier
         || view.ctx.objective.active_slot.saturating_add(1)
             < view.ctx.problems.problem.objectives().levels().count();
@@ -23,7 +24,7 @@ pub(super) fn global_dual_bound_for_live_dive(view: &EpochSharedView) -> Option<
 }
 
 pub(super) fn assignment_needs_local_boxes(
-    view: &EpochSharedView,
+    view: &super::EpochSharedView,
     assignment: &epoch::WorkerEpochAssignment,
 ) -> bool {
     view.mip_policy.heur.enabled.is_on()

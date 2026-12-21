@@ -3,8 +3,6 @@
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use proptest::prelude::*;
 
@@ -16,8 +14,11 @@ fn hash_of(value: &number::Rational) -> u64 {
     hasher.finish()
 }
 
-fn big(numer: i128, denom: i128) -> BigRational {
-    BigRational::new(BigInt::from(numer), BigInt::from(denom))
+fn big(numer: i128, denom: i128) -> num_rational::BigRational {
+    num_rational::BigRational::new(
+        num_bigint::BigInt::from(numer),
+        num_bigint::BigInt::from(denom),
+    )
 }
 
 #[test]
@@ -70,7 +71,10 @@ fn canonical_invariants_and_i128_min_max_edges() {
     assert_eq!(min_denom.as_ratio_i128(), None);
     assert_eq!(
         min_denom.to_big_rational(),
-        BigRational::new(BigInt::from(-1), -BigInt::from(i128::MIN))
+        num_rational::BigRational::new(
+            num_bigint::BigInt::from(-1),
+            -num_bigint::BigInt::from(i128::MIN)
+        )
     );
 
     let half_min = number::Rational::new(i128::MIN, -2).unwrap();
@@ -88,16 +92,16 @@ fn from_bigint_parts_with_scratch_covers_zero_sign_inline_and_reuse() {
 
     assert_eq!(
         number::Rational::from_bigint_parts_with_scratch(
-            BigInt::from(5),
-            BigInt::zero(),
+            num_bigint::BigInt::from(5),
+            num_bigint::BigInt::zero(),
             &mut scratch,
         ),
         Err(number::NumericError::ZeroDenominator)
     );
 
-    let big_neg_den: BigInt = -(BigInt::one() << 200_u32);
+    let big_neg_den: num_bigint::BigInt = -(num_bigint::BigInt::one() << 200_u32);
     let zero = number::Rational::from_bigint_parts_with_scratch(
-        BigInt::zero(),
+        num_bigint::BigInt::zero(),
         big_neg_den.clone(),
         &mut scratch,
     )
@@ -107,14 +111,15 @@ fn from_bigint_parts_with_scratch_covers_zero_sign_inline_and_reuse() {
 
     // Inline negative-denominator normalization and >128-bit negative-denominator normalization.
     let small_neg_den = number::Rational::from_bigint_parts_with_scratch(
-        BigInt::from(6),
-        BigInt::from(-9),
+        num_bigint::BigInt::from(6),
+        num_bigint::BigInt::from(-9),
         &mut scratch,
     )
     .unwrap();
     assert_eq!(small_neg_den.as_ratio_i128(), Some((-2, 3)));
 
-    let big_pos_num: BigInt = (BigInt::one() << 140_u32) + BigInt::from(3);
+    let big_pos_num: num_bigint::BigInt =
+        (num_bigint::BigInt::one() << 140_u32) + num_bigint::BigInt::from(3);
     let big_signed = number::Rational::from_bigint_parts_with_scratch(
         big_pos_num.clone(),
         big_neg_den.clone(),
@@ -123,13 +128,13 @@ fn from_bigint_parts_with_scratch_covers_zero_sign_inline_and_reuse() {
     .unwrap();
     assert_eq!(
         big_signed.to_big_rational(),
-        BigRational::new(big_pos_num, big_neg_den)
+        num_rational::BigRational::new(big_pos_num, big_neg_den)
     );
 
     // d_abs == 1 with numer = 2^127 and denom = -1 normalizes back to inline i128::MIN.
     let i128_min_from_big = number::Rational::from_bigint_parts_with_scratch(
-        BigInt::one() << 127_u32,
-        BigInt::from(-1),
+        num_bigint::BigInt::one() << 127_u32,
+        num_bigint::BigInt::from(-1),
         &mut scratch,
     )
     .unwrap();
@@ -137,7 +142,8 @@ fn from_bigint_parts_with_scratch_covers_zero_sign_inline_and_reuse() {
     assert_eq!(i128_min_from_big.as_i128(), Some(i128::MIN));
 
     // Common factor g > 1 reduces >128-bit components back into inline i128.
-    let common_factor: BigInt = (BigInt::one() << 140_u32) + BigInt::from(19);
+    let common_factor: num_bigint::BigInt =
+        (num_bigint::BigInt::one() << 140_u32) + num_bigint::BigInt::from(19);
     let reduced_inline = number::Rational::from_bigint_parts_with_scratch(
         &common_factor * 7_i64,
         &common_factor * 11_i64,
@@ -148,7 +154,8 @@ fn from_bigint_parts_with_scratch_covers_zero_sign_inline_and_reuse() {
 
     // Reusing the same GcdScratch across mixed bit widths matches from_bigint_parts.
     for bits in [0_u32, 64, 128, 130, 260] {
-        let base: BigInt = (BigInt::one() << bits) + BigInt::from(15);
+        let base: num_bigint::BigInt =
+            (num_bigint::BigInt::one() << bits) + num_bigint::BigInt::from(15);
         let n = &base * -21_i64;
         let d = &base * -35_i64;
         let with_scratch =
@@ -161,15 +168,17 @@ fn from_bigint_parts_with_scratch_covers_zero_sign_inline_and_reuse() {
 
 #[test]
 fn small_and_big_eq_ord_hash_agree_after_normalization() {
-    let big_one = BigRational::from_integer(BigInt::from(1));
-    let huge = BigRational::from_integer(BigInt::from(1) << 200);
+    let big_one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
+    let huge = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1) << 200);
     let recovered = number::Rational::from_big(&huge + &big_one) - number::Rational::from_big(huge);
 
     assert_eq!(recovered.as_i128(), Some(1));
     assert_eq!(recovered, number::Rational::one());
     assert_eq!(hash_of(&recovered), hash_of(&number::Rational::one()));
 
-    let big_val = number::Rational::from_big(BigRational::from_integer(BigInt::from(1) << 150));
+    let big_val = number::Rational::from_big(num_rational::BigRational::from_integer(
+        num_bigint::BigInt::from(1) << 150,
+    ));
     let neg_big_val = -big_val.clone();
     let small_val = number::Rational::new(7, 3).unwrap();
     let ordered = BTreeSet::from([
@@ -209,7 +218,10 @@ fn from_value_and_from_decimal_are_lossless() {
     let very_wide = value::Value::fraction(wide_num, 0, wide_den).unwrap();
     assert_eq!(
         number::Rational::from_value(very_wide).to_big_rational(),
-        BigRational::new(BigInt::from(3) << 200, BigInt::from(5))
+        num_rational::BigRational::new(
+            num_bigint::BigInt::from(3) << 200,
+            num_bigint::BigInt::from(5)
+        )
     );
     assert_eq!(
         number::Rational::from_value(value::Value::ZERO),
@@ -224,7 +236,7 @@ fn from_value_and_from_decimal_are_lossless() {
     let big_dec: decimal::Decimal = "1e60".parse().unwrap();
     assert_eq!(
         number::Rational::from(&big_dec).to_big_rational(),
-        BigRational::from_integer(BigInt::from(10).pow(60))
+        num_rational::BigRational::from_integer(num_bigint::BigInt::from(10).pow(60))
     );
 }
 
@@ -239,17 +251,17 @@ fn checked_div_floor_ceil_and_from_str() {
         number::Rational::zero()
     );
 
-    assert_eq!(b.floor_bigint(), BigInt::from(-2));
-    assert_eq!(b.ceil_bigint(), BigInt::from(-1));
-    assert_eq!(a.floor_bigint(), BigInt::from(0));
-    assert_eq!(a.ceil_bigint(), BigInt::from(1));
+    assert_eq!(b.floor_bigint(), num_bigint::BigInt::from(-2));
+    assert_eq!(b.ceil_bigint(), num_bigint::BigInt::from(-1));
+    assert_eq!(a.floor_bigint(), num_bigint::BigInt::from(0));
+    assert_eq!(a.ceil_bigint(), num_bigint::BigInt::from(1));
     assert_eq!(
         number::Rational::from(i128::MIN).floor_bigint(),
-        BigInt::from(i128::MIN)
+        num_bigint::BigInt::from(i128::MIN)
     );
     assert_eq!(
         number::Rational::from(i128::MIN).ceil_bigint(),
-        BigInt::from(i128::MIN)
+        num_bigint::BigInt::from(i128::MIN)
     );
 
     assert_eq!(
@@ -269,11 +281,14 @@ fn checked_div_floor_ceil_and_from_str() {
         Some((1, 100))
     );
     assert_eq!(
-        format!("{}/3", BigInt::from(1) << 150)
+        format!("{}/3", num_bigint::BigInt::from(1) << 150)
             .parse::<number::Rational>()
             .unwrap()
             .to_big_rational(),
-        BigRational::new(BigInt::from(1) << 150, BigInt::from(3))
+        num_rational::BigRational::new(
+            num_bigint::BigInt::from(1) << 150,
+            num_bigint::BigInt::from(3)
+        )
     );
     assert_eq!(
         "1/0".parse::<number::Rational>(),
@@ -290,9 +305,9 @@ fn checked_div_floor_ceil_and_from_str() {
         );
     }
 
-    let big_ratio = number::Rational::from_big(BigRational::new(
-        (BigInt::from(1) << 1500) * BigInt::from(3),
-        BigInt::from(1) << 1499,
+    let big_ratio = number::Rational::from_big(num_rational::BigRational::new(
+        (num_bigint::BigInt::from(1) << 1500) * num_bigint::BigInt::from(3),
+        num_bigint::BigInt::from(1) << 1499,
     ));
     assert!((big_ratio.to_f64_lossy() - 6.0).abs() < 1e-12);
 }
@@ -310,7 +325,10 @@ fn send_and_sync_compile_and_transfer() {
 fn from_value_preserves_full_odd_denominator_when_shift_overflows_u128() {
     // 1 / (3 * 2^127): u128::checked_shl(127) previously truncated bit 1 of 3.
     let val = value::Value::fraction(wide::Wide::ONE, 127, wide::Wide::from_i128(3)).unwrap();
-    let expected = BigRational::new(BigInt::from(1), BigInt::from(3) << 127_u32);
+    let expected = num_rational::BigRational::new(
+        num_bigint::BigInt::from(1),
+        num_bigint::BigInt::from(3) << 127_u32,
+    );
     assert_eq!(
         number::Rational::from_value(val).to_big_rational(),
         expected
@@ -324,7 +342,10 @@ fn from_value_preserves_full_odd_denominator_when_shift_overflows_u128() {
         wide::Wide::from_i128(big_odd_i128),
     )
     .unwrap();
-    let expected_wide = BigRational::new(BigInt::from(-1), BigInt::from(big_odd_i128) << 50_u32);
+    let expected_wide = num_rational::BigRational::new(
+        num_bigint::BigInt::from(-1),
+        num_bigint::BigInt::from(big_odd_i128) << 50_u32,
+    );
     assert_eq!(
         number::Rational::from_value(val_wide).to_big_rational(),
         expected_wide
@@ -333,7 +354,10 @@ fn from_value_preserves_full_odd_denominator_when_shift_overflows_u128() {
     // Exact boundary that fits in u128: (2^100 + 1) * 2^27 has 128 bits.
     let val_fit =
         value::Value::fraction(wide::Wide::ONE, 27, wide::Wide::from_i128(big_odd_i128)).unwrap();
-    let expected_fit = BigRational::new(BigInt::from(1), BigInt::from(big_odd_i128) << 27_u32);
+    let expected_fit = num_rational::BigRational::new(
+        num_bigint::BigInt::from(1),
+        num_bigint::BigInt::from(big_odd_i128) << 27_u32,
+    );
     assert_eq!(
         number::Rational::from_value(val_fit).to_big_rational(),
         expected_fit
@@ -344,14 +368,14 @@ fn from_value_preserves_full_odd_denominator_when_shift_overflows_u128() {
     assert_eq!(min_rat.as_i128(), Some(i128::MIN));
     assert_eq!(
         min_rat.negated().to_big_rational(),
-        BigRational::from_integer(-BigInt::from(i128::MIN))
+        num_rational::BigRational::from_integer(-num_bigint::BigInt::from(i128::MIN))
     );
     assert_eq!(
         min_rat.abs().to_big_rational(),
-        BigRational::from_integer(-BigInt::from(i128::MIN))
+        num_rational::BigRational::from_integer(-num_bigint::BigInt::from(i128::MIN))
     );
-    assert_eq!(min_rat.floor_bigint(), BigInt::from(i128::MIN));
-    assert_eq!(min_rat.ceil_bigint(), BigInt::from(i128::MIN));
+    assert_eq!(min_rat.floor_bigint(), num_bigint::BigInt::from(i128::MIN));
+    assert_eq!(min_rat.ceil_bigint(), num_bigint::BigInt::from(i128::MIN));
     assert_eq!(
         number::Rational::one().checked_div(&number::Rational::zero()),
         None
@@ -367,7 +391,10 @@ fn from_value_preserves_full_odd_denominator_when_shift_overflows_u128() {
     let inv_min = number::Rational::one().checked_div(&min_rat).unwrap();
     assert_eq!(
         inv_min.to_big_rational(),
-        BigRational::new(BigInt::from(1), BigInt::from(i128::MIN))
+        num_rational::BigRational::new(
+            num_bigint::BigInt::from(1),
+            num_bigint::BigInt::from(i128::MIN)
+        )
     );
 }
 
@@ -401,9 +428,9 @@ proptest! {
             prop_assert!((r1.to_f64_lossy() - approx).abs() <= approx.abs() * 1e-12 + 1e-300);
         }
 
-        let scale = number::Rational::from_big(BigRational::from_integer(BigInt::from(1) << shift));
+        let scale = number::Rational::from_big(num_rational::BigRational::from_integer(num_bigint::BigInt::from(1) << shift));
         let s1 = &r1 * &scale;
-        let sb1 = &b1 * BigRational::from_integer(BigInt::from(1) << shift);
+        let sb1 = &b1 * num_rational::BigRational::from_integer(num_bigint::BigInt::from(1) << shift);
         prop_assert_eq!(&s1.to_big_rational(), &sb1);
         prop_assert_eq!(s1.cmp(&r2), sb1.cmp(&b2));
         prop_assert_eq!(r2.cmp(&s1), b2.cmp(&sb1));

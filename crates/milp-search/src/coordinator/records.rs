@@ -15,7 +15,6 @@ use milp_model::lp_bridge::basis;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
-use super::{CachedReducedState, DeferredRootPolish, StaticLexEmission};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{self as search, branch, restart};
@@ -24,7 +23,7 @@ use crate::{self as search, branch, restart};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SymmetryRuntime {
     pub(crate) first_branch_done: bool,
-    pub(crate) lex_cuts: StaticLexEmission,
+    pub(crate) lex_cuts: super::StaticLexEmission,
     pub(crate) next_periodic_nodes: u64,
 }
 
@@ -32,7 +31,7 @@ impl Default for SymmetryRuntime {
     fn default() -> Self {
         Self {
             first_branch_done: false,
-            lex_cuts: StaticLexEmission::Pending,
+            lex_cuts: super::StaticLexEmission::Pending,
             next_periodic_nodes: 0,
         }
     }
@@ -57,7 +56,7 @@ pub(crate) struct ReducedCostHandoff {
 /// Root-stage basis, deferred polish snapshot, postsolve map, dual bound, and sub-MIP spend.
 pub(crate) struct RootCarryover {
     pub(crate) basis: Option<basis::BasisState>,
-    pub(crate) deferred_polish: Option<DeferredRootPolish>,
+    pub(crate) deferred_polish: Option<super::DeferredRootPolish>,
     pub(crate) initial_postsolve: Arc<postsolve::Postsolve>,
     pub(crate) initial_root_dual: Option<number::Rational>,
     pub(crate) sub_mip_sub_ticks: u64,
@@ -80,7 +79,7 @@ pub(crate) struct LevelCarryover {
     pub(crate) surviving_pseudocosts: Option<branch::pseudocost::PendingPseudocostUpdates>,
     pub(crate) root_postsolve: Option<Arc<postsolve::Postsolve>>,
     pub(crate) root_reduced_costs: Option<branch::reduced_costs::SafeReducedCostTable>,
-    pub(crate) cached_reduced: Option<CachedReducedState>,
+    pub(crate) cached_reduced: Option<super::CachedReducedState>,
 }
 
 /// Level execution metrics and cumulative deterministic work totals.

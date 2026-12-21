@@ -1,17 +1,13 @@
-//! Brute-force enumerator and exact constraint/objective evaluators for [`SmallMilp`].
+//! Brute-force enumerator and exact constraint/objective evaluators for [`spec::SmallMilp`].
 
 use std::cmp::Ordering;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
 
-use super::spec::{
-    CardinalitySpec, ColumnSpec, HoldSpec, IndicatorSpec, ObjectiveSpec, SmallMilp, TieDirection,
-};
+use super::spec;
 
 /// Exact outcome returned by [`BruteForce`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,9 +17,9 @@ pub enum OracleOutcome {
     /// Optimal lexicographic objective vector and one exact primal witness achieving it.
     Optimal {
         /// Exact optimal values for each objective level.
-        objectives: Vec<BigRational>,
+        objectives: Vec<num_rational::BigRational>,
         /// Exact primal witness values in column order.
-        values: Vec<BigRational>,
+        values: Vec<num_rational::BigRational>,
     },
     /// Enumeration aborted because the Cartesian product exceeded `max_assignments` or continuous
     /// completion was undecided or incompatible with multi-level / reverse indicators.
@@ -54,7 +50,7 @@ pub enum SubstitutedRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContinuousResult {
     /// Exact primal completion across all columns (integer and continuous).
-    Optimal(Vec<BigRational>),
+    Optimal(Vec<num_rational::BigRational>),
     /// Continuous completion is infeasible for this integer assignment.
     Infeasible,
     /// Continuous completion could not be decided.
@@ -84,9 +80,9 @@ impl BruteForce {
 
     /// Solves `milp` exactly by brute-force integer enumeration, delegating continuous completions
     /// (when continuous columns exist) to `complete_lp`.
-    pub fn solve_with<F>(&self, milp: &SmallMilp, mut complete_lp: F) -> OracleOutcome
+    pub fn solve_with<F>(&self, milp: &spec::SmallMilp, mut complete_lp: F) -> OracleOutcome
     where
-        F: FnMut(&SmallMilp, &[i64], &[usize], &[Option<usize>]) -> ContinuousResult,
+        F: FnMut(&spec::SmallMilp, &[i64], &[usize], &[Option<usize>]) -> ContinuousResult,
     {
         let Some(card) = milp.integer_cardinality() else {
             return OracleOutcome::Incomplete;
@@ -111,7 +107,7 @@ impl BruteForce {
 
     /// Solves a pure-integer `milp` exactly without needing a continuous LP solver.
     #[must_use]
-    pub fn solve_pure_integer(&self, milp: &SmallMilp) -> OracleOutcome {
+    pub fn solve_pure_integer(&self, milp: &spec::SmallMilp) -> OracleOutcome {
         let Some(mut feasible) = milp.enumerate_feasible_integer_points(self.max_assignments)
         else {
             return OracleOutcome::Incomplete;
@@ -139,20 +135,29 @@ impl BruteForce {
             let Some(opt_val) = best_val else {
                 return OracleOutcome::Infeasible;
             };
-            let opt_rat = BigRational::from_integer(BigInt::from(opt_val));
+            let opt_rat =
+                num_rational::BigRational::from_integer(num_bigint::BigInt::from(opt_val));
             let tol = match obj_spec.hold {
-                HoldSpec::Exact => BigRational::zero(),
-                HoldSpec::Absolute(v) => BigRational::from_integer(BigInt::from(v)),
-                HoldSpec::Relative(num, den) => {
+                spec::HoldSpec::Exact => num_rational::BigRational::zero(),
+                spec::HoldSpec::Absolute(v) => {
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
+                }
+                spec::HoldSpec::Relative(num, den) => {
                     if num == 0 || opt_rat.is_zero() {
-                        BigRational::zero()
+                        num_rational::BigRational::zero()
                     } else {
-                        opt_rat.abs() * BigRational::new(BigInt::from(num), BigInt::from(den))
+                        opt_rat.abs()
+                            * num_rational::BigRational::new(
+                                num_bigint::BigInt::from(num),
+                                num_bigint::BigInt::from(den),
+                            )
                     }
                 }
             };
             feasible.retain(|pt| {
-                let val = BigRational::from_integer(BigInt::from(eval_obj_i128(obj_spec, pt)));
+                let val = num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                    eval_obj_i128(obj_spec, pt),
+                ));
                 match obj_spec.sense {
                     objective::Sense::Minimize => val <= &opt_rat + &tol,
                     objective::Sense::Maximize => val >= &opt_rat - &tol,
@@ -171,24 +176,28 @@ impl BruteForce {
         };
 
         let objectives = if milp.objectives.is_empty() {
-            vec![BigRational::zero()]
+            vec![num_rational::BigRational::zero()]
         } else {
             milp.objectives
                 .iter()
-                .map(|o| BigRational::from_integer(BigInt::from(eval_obj_i128(o, &chosen))))
+                .map(|o| {
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                        eval_obj_i128(o, &chosen),
+                    ))
+                })
                 .collect()
         };
         let values = chosen
             .into_iter()
-            .map(|v| BigRational::from_integer(BigInt::from(v)))
+            .map(|v| num_rational::BigRational::from_integer(num_bigint::BigInt::from(v)))
             .collect();
 
         OracleOutcome::Optimal { objectives, values }
     }
 
-    fn solve_mixed_with<F>(&self, milp: &SmallMilp, complete_lp: &mut F) -> OracleOutcome
+    fn solve_mixed_with<F>(&self, milp: &spec::SmallMilp, complete_lp: &mut F) -> OracleOutcome
     where
-        F: FnMut(&SmallMilp, &[i64], &[usize], &[Option<usize>]) -> ContinuousResult,
+        F: FnMut(&spec::SmallMilp, &[i64], &[usize], &[Option<usize>]) -> ContinuousResult,
     {
         if milp.objectives.len() > 1 || !milp.ties.is_empty() {
             return OracleOutcome::Incomplete;
@@ -227,8 +236,8 @@ impl BruteForce {
         }
 
         let mut current: Vec<i64> = milp.columns.iter().map(|c| c.lower).collect();
-        let mut best_obj: Option<BigRational> = None;
-        let mut best_vals: Option<Vec<BigRational>> = None;
+        let mut best_obj: Option<num_rational::BigRational> = None;
+        let mut best_vals: Option<Vec<num_rational::BigRational>> = None;
         let obj_spec = milp.objectives.first();
         let sense = obj_spec.map_or(objective::Sense::Minimize, |o| o.sense);
 
@@ -238,8 +247,9 @@ impl BruteForce {
                     ContinuousResult::Infeasible => {}
                     ContinuousResult::Incomplete => return OracleOutcome::Incomplete,
                     ContinuousResult::Optimal(full_vals) => {
-                        let obj = obj_spec
-                            .map_or_else(BigRational::zero, |o| eval_obj_rational(o, &full_vals));
+                        let obj = obj_spec.map_or_else(num_rational::BigRational::zero, |o| {
+                            eval_obj_rational(o, &full_vals)
+                        });
                         let is_better = match (&best_obj, sense) {
                             (None, _) => true,
                             (Some(cur), objective::Sense::Minimize) => obj < *cur,
@@ -327,7 +337,7 @@ pub fn substitute_linear_row(
 
 /// Checks whether all pure-integer cardinality constraints hold for `int_vals`.
 #[must_use]
-pub fn check_integer_only_constraints(milp: &SmallMilp, int_vals: &[i64]) -> bool {
+pub fn check_integer_only_constraints(milp: &spec::SmallMilp, int_vals: &[i64]) -> bool {
     milp.cardinalities
         .iter()
         .all(|card| eval_cardinality(card, int_vals))
@@ -335,7 +345,7 @@ pub fn check_integer_only_constraints(milp: &SmallMilp, int_vals: &[i64]) -> boo
 
 /// Checks whether all linear, indicator, and cardinality constraints hold for integer `values`.
 #[must_use]
-pub fn check_integer_assignment(milp: &SmallMilp, values: &[i64]) -> bool {
+pub fn check_integer_assignment(milp: &spec::SmallMilp, values: &[i64]) -> bool {
     for row in &milp.rows {
         let sum = eval_terms_i128(&row.terms, values);
         if !range_holds_i128(row.range, sum) {
@@ -357,7 +367,7 @@ pub fn check_integer_assignment(milp: &SmallMilp, values: &[i64]) -> bool {
 
 /// Evaluates an indicator constraint on an integer assignment.
 #[must_use]
-pub fn eval_indicator_integer(ind: &IndicatorSpec, values: &[i64]) -> bool {
+pub fn eval_indicator_integer(ind: &spec::IndicatorSpec, values: &[i64]) -> bool {
     let lit_val = values.get(ind.literal).copied().unwrap_or(0);
     let active = match ind.active_on {
         constraint::ActiveOn::Zero => lit_val == 0,
@@ -374,7 +384,7 @@ pub fn eval_indicator_integer(ind: &IndicatorSpec, values: &[i64]) -> bool {
 
 /// Evaluates a binary cardinality constraint on an integer assignment.
 #[must_use]
-pub fn eval_cardinality(card: &CardinalitySpec, values: &[i64]) -> bool {
+pub fn eval_cardinality(card: &spec::CardinalitySpec, values: &[i64]) -> bool {
     let sum: i128 = card
         .vars
         .iter()
@@ -399,17 +409,20 @@ pub fn eval_terms_i128(terms: &[(usize, i64)], values: &[i64]) -> i128 {
 
 /// Evaluates an objective level specification on integer values in `i128`.
 #[must_use]
-pub fn eval_obj_i128(spec: &ObjectiveSpec, values: &[i64]) -> i128 {
+pub fn eval_obj_i128(spec: &spec::ObjectiveSpec, values: &[i64]) -> i128 {
     eval_terms_i128(&spec.terms, values) + i128::from(spec.offset)
 }
 
 /// Evaluates an objective level specification on exact rational values.
 #[must_use]
-pub fn eval_obj_rational(spec: &ObjectiveSpec, values: &[BigRational]) -> BigRational {
-    let mut sum = BigRational::from_integer(BigInt::from(spec.offset));
+pub fn eval_obj_rational(
+    spec: &spec::ObjectiveSpec,
+    values: &[num_rational::BigRational],
+) -> num_rational::BigRational {
+    let mut sum = num_rational::BigRational::from_integer(num_bigint::BigInt::from(spec.offset));
     for &(col, coeff) in &spec.terms {
         if let Some(xv) = values.get(col) {
-            sum += xv * BigRational::from_integer(BigInt::from(coeff));
+            sum += xv * num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
         }
     }
     sum
@@ -417,13 +430,13 @@ pub fn eval_obj_rational(spec: &ObjectiveSpec, values: &[BigRational]) -> BigRat
 
 /// Compares two integer assignments under `milp.ties`.
 #[must_use]
-pub fn compare_ties_i64(milp: &SmallMilp, a: &[i64], b: &[i64]) -> Ordering {
+pub fn compare_ties_i64(milp: &spec::SmallMilp, a: &[i64], b: &[i64]) -> Ordering {
     for tie in &milp.ties {
         let va = a.get(tie.var).copied().unwrap_or(0);
         let vb = b.get(tie.var).copied().unwrap_or(0);
         let ord = match tie.direction {
-            TieDirection::Minimize => va.cmp(&vb),
-            TieDirection::Maximize => vb.cmp(&va),
+            spec::TieDirection::Minimize => va.cmp(&vb),
+            spec::TieDirection::Maximize => vb.cmp(&va),
         };
         if ord != Ordering::Equal {
             return ord;
@@ -450,7 +463,7 @@ pub fn range_holds_i128(range: domain::Range, activity: i128) -> bool {
 }
 
 /// Advances an odometer over `cols` within `[spec.lower, spec.upper]`.
-pub fn advance_assignment(values: &mut [i64], cols: &[usize], specs: &[ColumnSpec]) -> bool {
+pub fn advance_assignment(values: &mut [i64], cols: &[usize], specs: &[spec::ColumnSpec]) -> bool {
     for &idx in cols.iter().rev() {
         let (Some(slot), Some(spec)) = (values.get_mut(idx), specs.get(idx)) else {
             return false;

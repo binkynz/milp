@@ -6,15 +6,15 @@ use milp_model::ablation;
 use milp_model::kernel::{conflict, metrics, regime};
 use milp_model::policy;
 
-use super::{NodeRunSpec, PendingWorkerOutput, WorkerRelaxation, WorkerState, pseudocost};
+use super::pseudocost;
 use crate::branch::{explain, store};
 
 pub(super) fn build_propagate_state<'a>(
-    spec: &'a NodeRunSpec<'a>,
+    spec: &'a super::NodeRunSpec<'a>,
     node: &'a store::StoredNode,
-    relaxation: &'a mut WorkerRelaxation,
+    relaxation: &'a mut super::WorkerRelaxation,
     mip: policy::MipPolicy,
-    pending: &'a mut PendingWorkerOutput,
+    pending: &'a mut super::PendingWorkerOutput,
     clauses: Option<&'a mut conflict::ConflictStore>,
 ) -> explain::PropagateNodeState<'a> {
     let nodes_explored = spec
@@ -45,7 +45,7 @@ pub(super) fn build_propagate_state<'a>(
     }
 }
 
-impl WorkerState {
+impl super::WorkerState {
     /// Synchronizes coordinator best global dual bound into worker-local tree cut controller.
     pub(crate) fn set_tree_cut_global_dual_bound(&mut self, bound: Option<&number::Rational>) {
         self.tree_cuts.set_global_dual_bound(bound);

@@ -242,14 +242,14 @@ pub(crate) fn run_dive_with_live_lp(
     if let Some(live) = live_lp {
         let live_mark = live.mark();
         let live_hold = live.hold();
-        let res = run_dive_with_session(
+        let res = session_loop::run_dive_with_session(
             km,
             st,
             req,
             opts,
-            DiveLpHandle {
+            session_loop::DiveLpHandle {
                 session: live,
-                ownership: DiveLpOwnership::Live,
+                ownership: session_loop::DiveLpOwnership::Live,
             },
             cancel,
             clock,
@@ -262,14 +262,14 @@ pub(crate) fn run_dive_with_live_lp(
         Some(lowered) => session::LpSession::from_lowered(Arc::clone(lowered), *req.lp_policy),
         None => session::LpSession::from_kernel_model(km, *req.lp_policy)?,
     };
-    run_dive_with_session(
+    session_loop::run_dive_with_session(
         km,
         st,
         req,
         opts,
-        DiveLpHandle {
+        session_loop::DiveLpHandle {
             session: &mut owned,
-            ownership: DiveLpOwnership::Owned,
+            ownership: session_loop::DiveLpOwnership::Owned,
         },
         cancel,
         clock,
@@ -280,8 +280,6 @@ mod branch;
 mod session_loop;
 mod tail;
 
-use self::session_loop::{DiveLpHandle, DiveLpOwnership, run_dive_with_session};
-
 #[cfg(test)]
 mod tests {
     use milp_core::{clock, domain, problem};
@@ -289,11 +287,8 @@ mod tests {
     use milp_model::kernel::{model, pseudocost, structure, trail};
     use milp_model::policy;
 
-    use super::branch::{
-        BranchScoreInput, collect_branch_candidates, cutoff_from_incumbent, open_integer_columns,
-        order_top_choices,
-    };
-    use super::tail::{TailCompleteInput, tail_complete};
+    use super::branch;
+    use super::tail;
     use crate as heur;
     use crate::dive_hints;
 
@@ -416,9 +411,9 @@ mod tests {
         // Without incumbent or root_point, Linesearch falls back to fractionality (not constant 1.0).
         let primal = [0.4, 0.1, 0.3];
         let obj_coeffs = [1.0, 5.0, 9.0];
-        let mut open = open_integer_columns(&km, &cur_trail, &mut clk);
-        let mut no_ray_choices = collect_branch_candidates(
-            &BranchScoreInput {
+        let mut open = branch::open_integer_columns(&km, &cur_trail, &mut clk);
+        let mut no_ray_choices = branch::collect_branch_candidates(
+            &branch::BranchScoreInput {
                 km: &km,
                 st: &st,
                 arm: milp_model::kernel::dive::DiveArm::Linesearch,
@@ -434,14 +429,14 @@ mod tests {
             &mut open,
             &mut clk,
         );
-        order_top_choices(&mut no_ray_choices, 1);
+        branch::order_top_choices(&mut no_ray_choices, 1);
         assert_eq!(no_ray_choices.first().map(|c| c.col), Some(1));
 
         // With root_point moving x0 up (0.1 -> 0.8), x0 has smaller ray step than x2 (0.25 -> 0.3).
         let root_p = [0.1, 0.1, 0.25];
         let primal_ray = [0.8, 0.1, 0.3];
-        let mut ray_choices = collect_branch_candidates(
-            &BranchScoreInput {
+        let mut ray_choices = branch::collect_branch_candidates(
+            &branch::BranchScoreInput {
                 km: &km,
                 st: &st,
                 arm: milp_model::kernel::dive::DiveArm::Linesearch,
@@ -457,7 +452,7 @@ mod tests {
             &mut open,
             &mut clk,
         );
-        order_top_choices(&mut ray_choices, 1);
+        branch::order_top_choices(&mut ray_choices, 1);
         assert_eq!(
             ray_choices
                 .first()
@@ -701,7 +696,7 @@ mod tests {
         let mut cutoff_clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         assert_eq!(
-            cutoff_from_incumbent(&km, 0, &inc, &mut cutoff_clk),
+            branch::cutoff_from_incumbent(&km, 0, &inc, &mut cutoff_clk),
             Some(2)
         );
 
@@ -766,10 +761,13 @@ mod tests {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         assert_eq!(
-            cutoff_from_incumbent(&km, 0, &[0.0, 2.25], &mut clk),
+            branch::cutoff_from_incumbent(&km, 0, &[0.0, 2.25], &mut clk),
             Some(3)
         );
-        assert_eq!(cutoff_from_incumbent(&km, 0, &[0.0], &mut clk), None);
+        assert_eq!(
+            branch::cutoff_from_incumbent(&km, 0, &[0.0], &mut clk),
+            None
+        );
     }
 
     #[test]
@@ -793,11 +791,11 @@ mod tests {
         let up_pc = vec![1.0; n];
         let down_pc = vec![1.0; n];
 
-        let mut open = open_integer_columns(&km, &cur_trail, &mut clk);
+        let mut open = branch::open_integer_columns(&km, &cur_trail, &mut clk);
         let before_polish = clk.family_count(clock::CounterFamily::Polish);
         let before_scan = clk.family_count(clock::CounterFamily::Scan);
-        let choices = collect_branch_candidates(
-            &BranchScoreInput {
+        let choices = branch::collect_branch_candidates(
+            &branch::BranchScoreInput {
                 km: &km,
                 st: &st,
                 arm: milp_model::kernel::dive::DiveArm::Fractional,
@@ -843,7 +841,7 @@ mod tests {
             let mut cur_trail = trail::Trail::from_model(&km);
             let primal = vec![0.5; n];
             let ones = vec![1.0; n];
-            let mut open = open_integer_columns(&km, &cur_trail, &mut clk);
+            let mut open = branch::open_integer_columns(&km, &cur_trail, &mut clk);
             assert_eq!(open.len(), n);
 
             // Fix the first three quarters, as a dive committing decisions would.
@@ -856,7 +854,7 @@ mod tests {
                 });
                 assert_eq!(outcome, Ok(trail::TightenOutcome::Tightened));
             }
-            let inp = BranchScoreInput {
+            let inp = branch::BranchScoreInput {
                 km: &km,
                 st: &st,
                 arm: milp_model::kernel::dive::DiveArm::Fractional,
@@ -873,7 +871,7 @@ mod tests {
 
             // The first step after the fixes still inspects the stale list once and compacts it.
             let before = scan(&clk);
-            let first = collect_branch_candidates(&inp, &mut open, &mut clk);
+            let first = branch::collect_branch_candidates(&inp, &mut open, &mut clk);
             assert_eq!(first.len(), n - fixed);
             assert_eq!(open.len(), n - fixed);
             let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
@@ -882,7 +880,7 @@ mod tests {
 
             // Later steps pay for the open columns only, never the full column count.
             let before = scan(&clk);
-            let second = collect_branch_candidates(&inp, &mut open, &mut clk);
+            let second = branch::collect_branch_candidates(&inp, &mut open, &mut clk);
             assert_eq!(second.len(), n - fixed);
             assert_eq!(scan(&clk) - before, 2 * open_u64);
         }
@@ -988,7 +986,7 @@ mod tests {
         let primal = [0.8_f64, 0.3_f64, 0.6_f64];
         let obj_i64 = [1_i64, 1_i64, 2_i64];
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let mut inp = TailCompleteInput {
+        let mut inp = tail::TailCompleteInput {
             km: &km,
             st: &st,
             level_id: problem::objective::LevelId::new(0),
@@ -1008,7 +1006,7 @@ mod tests {
             sweep_cap: None,
             cancel: None,
         };
-        let out = tail_complete(&mut inp, frame.clock_mut()).expect("tail_complete ok");
+        let out = tail::tail_complete(&mut inp, frame.clock_mut()).expect("tail_complete ok");
         let _ = frame.finish();
         assert!(matches!(out, crate::verify::RuleOutcome::Candidate(_)));
     }

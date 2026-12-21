@@ -2,8 +2,6 @@
 
 use milp_model::kernel::regime;
 
-use super::TreeFamilyTracker;
-
 /// Continuous dual-emphasis scaling factor in `[0.35, 1.35]` derived from [`regime::SearchRegime`].
 #[must_use]
 pub fn regime_scale(search_regime: Option<&regime::SearchRegime>) -> f64 {
@@ -29,7 +27,7 @@ impl FamilySlotState {
     };
 }
 
-impl TreeFamilyTracker {
+impl super::TreeFamilyTracker {
     /// Merges per-family cooldown streaks, sample counts, and sample-weighted efficacy EMAs from
     /// `other` into `self` deterministically.
     pub fn merge_from(&mut self, other: &Self) {

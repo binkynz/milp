@@ -4,7 +4,6 @@ use milp_core::{clock, domain, problem};
 use milp_exact::number;
 use milp_model::kernel::model;
 
-use super::{ProjectedSubModel, SubMipSpec};
 use crate::{self as heur, verify};
 
 fn shift_linear_terms_and_range(
@@ -133,7 +132,7 @@ fn side_to_endpoint(side: problem::column::Side) -> domain::Endpoint {
 pub(super) fn compute_cutoff_bound_i64(
     orig_km: &model::Model,
     fixed_dense: &[Option<i64>],
-    spec: &SubMipSpec,
+    spec: &super::SubMipSpec,
 ) -> Option<i64> {
     if spec.override_objective.is_some() {
         return None;
@@ -172,10 +171,10 @@ pub(super) fn compute_cutoff_bound_i64(
 
 pub(super) fn build_sub_model(
     km: &model::Model,
-    spec: &SubMipSpec,
+    spec: &super::SubMipSpec,
     extra_cols: &[problem::column::Column],
     frame: &mut clock::ClockFrame<'_>,
-) -> Result<Option<ProjectedSubModel>, heur::HeurError> {
+) -> Result<Option<super::ProjectedSubModel>, heur::HeurError> {
     let base_cols = km.num_cols();
     let total_cols = base_cols.saturating_add(extra_cols.len());
     let mut fixed_dense = vec![None; base_cols];
@@ -634,7 +633,7 @@ pub(super) fn build_sub_model(
         .unwrap_or(u64::MAX),
     );
 
-    Ok(Some(ProjectedSubModel {
+    Ok(Some(super::ProjectedSubModel {
         sub_prob: prob,
         fixed_dense,
         new_to_old,

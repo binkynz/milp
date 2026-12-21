@@ -2,7 +2,6 @@
 
 use milp_core::clock;
 
-use super::{FixingOrigin, SymmetryFixing, fix_bound};
 use crate::{factors, orbitope, orbitope_fix};
 
 /// Applies exact `S_k` orbitopal fixing rules on binary column bounds `bounds`.
@@ -12,7 +11,7 @@ use crate::{factors, orbitope, orbitope_fix};
 pub fn tighten_orbitope_boxes(
     spec: &orbitope::OrbitopalSpec,
     bounds: &mut [(i64, i64)],
-    fixings: &mut Vec<SymmetryFixing>,
+    fixings: &mut Vec<super::SymmetryFixing>,
     clock: &mut clock::DetClock,
 ) -> bool {
     let mut changed = true;
@@ -42,7 +41,7 @@ pub fn tighten_orbitope_boxes(
 pub fn tighten_lex_boxes(
     lex: &factors::LexFactor,
     bounds: &mut [(i64, i64)],
-    fixings: &mut Vec<SymmetryFixing>,
+    fixings: &mut Vec<super::SymmetryFixing>,
     clock: &mut clock::DetClock,
 ) -> bool {
     let mut changed = true;
@@ -71,11 +70,11 @@ pub fn tighten_lex_boxes(
                         return false;
                     }
                     if lo_b > lo_a
-                        && !fix_bound(
+                        && !super::fix_bound(
                             col,
                             lo_b,
                             hi_a,
-                            FixingOrigin::StaticLex,
+                            super::FixingOrigin::StaticLex,
                             bounds,
                             fixings,
                             &mut changed,
@@ -84,11 +83,11 @@ pub fn tighten_lex_boxes(
                         return false;
                     }
                     if hi_a < hi_b
-                        && !fix_bound(
+                        && !super::fix_bound(
                             img,
                             lo_b,
                             hi_a,
-                            FixingOrigin::StaticLex,
+                            super::FixingOrigin::StaticLex,
                             bounds,
                             fixings,
                             &mut changed,
@@ -101,11 +100,11 @@ pub fn tighten_lex_boxes(
                         return false;
                     }
                     if hi_b < hi_a
-                        && !fix_bound(
+                        && !super::fix_bound(
                             col,
                             lo_a,
                             hi_b,
-                            FixingOrigin::StaticLex,
+                            super::FixingOrigin::StaticLex,
                             bounds,
                             fixings,
                             &mut changed,
@@ -114,11 +113,11 @@ pub fn tighten_lex_boxes(
                         return false;
                     }
                     if lo_a > lo_b
-                        && !fix_bound(
+                        && !super::fix_bound(
                             img,
                             lo_a,
                             hi_b,
-                            FixingOrigin::StaticLex,
+                            super::FixingOrigin::StaticLex,
                             bounds,
                             fixings,
                             &mut changed,

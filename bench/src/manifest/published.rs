@@ -1,7 +1,5 @@
 //! Exact published-bound comparators for Netlib and MIPLIB 2017 benchmarks.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::decimal;
@@ -24,27 +22,28 @@ pub enum KochVerdict {
 impl KochReference {
     const REQUIRED_DIGITS: u32 = 30;
 
-    /// Parses the published decimal string as an exact [`BigRational`].
-    pub fn value(&self) -> BigRational {
+    /// Parses the published decimal string as an exact [`num_rational::BigRational`].
+    pub fn value(&self) -> num_rational::BigRational {
         self.printed
             .parse::<decimal::Decimal>()
             .map(|d| d.rational())
-            .unwrap_or_else(|_| BigRational::zero())
+            .unwrap_or_else(|_| num_rational::BigRational::zero())
     }
 
     /// Compares `exact` against this published value under the 30-significant-digit rule
     /// (exact equality when fewer than 30 significant digits are published).
-    pub fn compare(&self, exact: &BigRational) -> KochVerdict {
+    pub fn compare(&self, exact: &num_rational::BigRational) -> KochVerdict {
         let printed = self.value();
         let (significant, power) = Self::digits(&self.printed);
         let diff = (exact - &printed).abs();
         let unit = |digit: u32| {
             let exp = power - i64::from(digit);
-            let ten = BigInt::from(10).pow(u32::try_from(exp.unsigned_abs()).unwrap_or(0));
+            let ten =
+                num_bigint::BigInt::from(10).pow(u32::try_from(exp.unsigned_abs()).unwrap_or(0));
             if exp >= 0 {
-                BigRational::from_integer(ten)
+                num_rational::BigRational::from_integer(ten)
             } else {
-                BigRational::new(BigInt::from(1), ten)
+                num_rational::BigRational::new(num_bigint::BigInt::from(1), ten)
             }
         };
         let digits = (0..=40).rev().find(|&d| diff <= unit(d)).unwrap_or(0);
@@ -83,16 +82,17 @@ impl KochReference {
 }
 
 /// Formats `value` to `digits` significant decimal digits as `0.d...e<power>`.
-pub fn format_significant_decimal(value: &BigRational, digits: u32) -> String {
+pub fn format_significant_decimal(value: &num_rational::BigRational, digits: u32) -> String {
     if value.is_zero() {
         return "0".to_owned();
     }
     let sign = if value.is_negative() { "-" } else { "" };
     let mut scaled = value.abs();
     let mut power = 0_i64;
-    let one = BigRational::from_integer(BigInt::from(1));
-    let ten = BigRational::from_integer(BigInt::from(10));
-    let tenth = BigRational::new(BigInt::from(1), BigInt::from(10));
+    let one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
+    let ten = num_rational::BigRational::from_integer(num_bigint::BigInt::from(10));
+    let tenth =
+        num_rational::BigRational::new(num_bigint::BigInt::from(1), num_bigint::BigInt::from(10));
     while scaled >= one {
         scaled /= &ten;
         power += 1;
@@ -101,7 +101,8 @@ pub fn format_significant_decimal(value: &BigRational, digits: u32) -> String {
         scaled *= &ten;
         power -= 1;
     }
-    let shifted = scaled * BigRational::from_integer(BigInt::from(10).pow(digits));
+    let shifted =
+        scaled * num_rational::BigRational::from_integer(num_bigint::BigInt::from(10).pow(digits));
     format!("{sign}0.{}e{power}", shifted.to_integer())
 }
 
@@ -109,8 +110,8 @@ pub fn format_significant_decimal(value: &BigRational, digits: u32) -> String {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishedBound {
-    Optimal(BigRational),
-    Best(BigRational),
+    Optimal(num_rational::BigRational),
+    Best(num_rational::BigRational),
     Infeasible,
     Unbounded,
     Unknown,
@@ -141,7 +142,7 @@ impl PublishedBound {
     }
 
     /// Reference objective value if published.
-    pub fn value(&self) -> Option<&BigRational> {
+    pub fn value(&self) -> Option<&num_rational::BigRational> {
         match self {
             PublishedBound::Optimal(v) | PublishedBound::Best(v) => Some(v),
             PublishedBound::Infeasible | PublishedBound::Unbounded | PublishedBound::Unknown => {
@@ -151,9 +152,9 @@ impl PublishedBound {
     }
 
     /// Relative `1e-6` tolerance matching floating-point published tables (`max(|v|, 1) / 10^6`).
-    pub fn tolerance(&self) -> Option<BigRational> {
-        let one = BigRational::from_integer(BigInt::from(1));
-        let million = BigRational::from_integer(BigInt::from(1_000_000));
+    pub fn tolerance(&self) -> Option<num_rational::BigRational> {
+        let one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
+        let million = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1_000_000));
         self.value().map(|v| v.abs().max(one) / million)
     }
 
@@ -162,10 +163,10 @@ impl PublishedBound {
         &self,
         sense: mps::Sense,
         status: &str,
-        objective: Option<&BigRational>,
-        bound: Option<&BigRational>,
+        objective: Option<&num_rational::BigRational>,
+        bound: Option<&num_rational::BigRational>,
     ) -> MiplibVerdict {
-        let orient = |v: &BigRational| match sense {
+        let orient = |v: &num_rational::BigRational| match sense {
             mps::Sense::Minimise => v.clone(),
             mps::Sense::Maximise => -v,
         };
@@ -237,14 +238,12 @@ impl PublishedBound {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
 
     use milp_core::{check, scale};
     use milp_exact::number;
     use milp_format::mps;
 
-    fn solve_and_check_exact(text: &str) -> BigRational {
+    fn solve_and_check_exact(text: &str) -> num_rational::BigRational {
         let parsed = mps::Mps::parse(text).unwrap();
         let raw_model = mps::to_raw(&parsed).unwrap();
         let spec =
@@ -281,7 +280,7 @@ BOUNDS
  UP BND       X2        4
 ENDATA
 ";
-        let expected = BigRational::from_integer(BigInt::from(10006));
+        let expected = num_rational::BigRational::from_integer(num_bigint::BigInt::from(10006));
         assert_eq!(solve_and_check_exact(text), expected);
     }
 
@@ -309,7 +308,7 @@ BOUNDS
  UP BND       X2        3
 ENDATA
 ";
-        let expected = BigRational::from_integer(BigInt::from(29));
+        let expected = num_rational::BigRational::from_integer(num_bigint::BigInt::from(29));
         assert_eq!(solve_and_check_exact(text), expected);
     }
 
@@ -360,7 +359,10 @@ BOUNDS
  UP BND       X2        300000000
 ENDATA
 ";
-        let expected = BigRational::new(BigInt::from(2_000_000_001_i64), BigInt::from(10));
+        let expected = num_rational::BigRational::new(
+            num_bigint::BigInt::from(2_000_000_001_i64),
+            num_bigint::BigInt::from(10),
+        );
         let x_opt = [
             number::Rational::from_big(expected.clone()),
             number::Rational::default(),

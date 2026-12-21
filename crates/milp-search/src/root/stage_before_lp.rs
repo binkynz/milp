@@ -2,9 +2,8 @@
 
 use milp_core::{clock, problem};
 
-use super::budgets::{is_better_incumbent, record_verified_incumbent};
-use super::parallel::delta_root_heur_spent;
-use super::{RootResumePoint, RootStageCtx, RootStageMut, RootStageOutcome, SuspendedRootStage};
+use super::budgets;
+use super::parallel;
 use crate::{self as search, before_lp};
 
 pub(super) struct BeforeLpReady {
@@ -15,12 +14,12 @@ pub(super) struct BeforeLpReady {
 
 pub(super) enum BeforeLpStageOutcome {
     Continue(BeforeLpReady),
-    EarlyReturn(Box<RootStageOutcome>),
+    EarlyReturn(Box<super::RootStageOutcome>),
 }
 
 pub(super) fn run_stage_before_lp(
-    rctx: &RootStageCtx<'_>,
-    rmut: &mut RootStageMut<'_>,
+    rctx: &super::RootStageCtx<'_>,
+    rmut: &mut super::RootStageMut<'_>,
 ) -> Result<BeforeLpStageOutcome, search::SearchError> {
     let km = &rctx.ctx.problems.kernel_model;
     let active_level = rctx.ctx.objective.active_level;
@@ -55,7 +54,8 @@ pub(super) fn run_stage_before_lp(
             },
             rmut.global_clock,
         )?;
-        blf_heur_spent = blf_heur_spent.saturating_add(delta_root_heur_spent(&gate_out.delta));
+        blf_heur_spent =
+            blf_heur_spent.saturating_add(parallel::delta_root_heur_spent(&gate_out.delta));
         rmut.global_metrics.merge_delta(&gate_out.delta);
         rmut.heur_scheduler.merge_delta(&gate_out.heur_delta);
         rmut.heur_delta.merge(&gate_out.heur_delta);
@@ -63,7 +63,7 @@ pub(super) fn run_stage_before_lp(
         blf_seed = gate_out.pre_lp_seed;
         if gate_out.proved_infeasible {
             return Ok(BeforeLpStageOutcome::EarlyReturn(Box::new(
-                RootStageOutcome::Infeasible,
+                super::RootStageOutcome::Infeasible,
             )));
         }
         if let Some(inc) = gate_out.best_candidate
@@ -72,8 +72,8 @@ pub(super) fn run_stage_before_lp(
                 clock::CheckOutcome::Continue
             )
         {
-            record_verified_incumbent(rmut.verified_incumbents, inc.clone());
-            if is_better_incumbent(rctx.ctx, &inc, rmut.best_incumbent.as_ref()) {
+            budgets::record_verified_incumbent(rmut.verified_incumbents, inc.clone());
+            if budgets::is_better_incumbent(rctx.ctx, &inc, rmut.best_incumbent.as_ref()) {
                 rmut.observer
                     .on_event(&search::SearchEvent::IncumbentAccepted {
                         level: active_level,
@@ -89,8 +89,8 @@ pub(super) fn run_stage_before_lp(
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(rctx.mip_policy, rmut.global_clock, rctx.cancel)
     {
-        let suspended = Some(Box::new(SuspendedRootStage {
-            point: RootResumePoint::ParRoot {
+        let suspended = Some(Box::new(super::SuspendedRootStage {
+            point: super::RootResumePoint::ParRoot {
                 before_lp_fixings: blf,
                 lowered: None,
                 root_basis: None,
@@ -102,7 +102,7 @@ pub(super) fn run_stage_before_lp(
             candidate_ray: rmut.candidate_ray.clone(),
         }));
         return Ok(BeforeLpStageOutcome::EarlyReturn(Box::new(
-            RootStageOutcome::Stopped {
+            super::RootStageOutcome::Stopped {
                 reason,
                 best_dual_bound: None,
                 incumbent: rmut.best_incumbent.clone(),

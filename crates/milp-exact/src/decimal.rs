@@ -9,19 +9,17 @@ use std::error;
 use std::fmt;
 use std::str::FromStr;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Mantissa {
     Small(i128),
-    Big(Box<BigInt>),
+    Big(Box<num_bigint::BigInt>),
 }
 
 impl Mantissa {
     #[inline]
-    fn from_bigint(value: BigInt) -> Mantissa {
+    fn from_bigint(value: num_bigint::BigInt) -> Mantissa {
         match value.to_i128() {
             Some(small) => Mantissa::Small(small),
             None => Mantissa::Big(Box::new(value)),
@@ -45,9 +43,9 @@ impl Mantissa {
     }
 
     #[inline]
-    fn to_bigint(&self) -> BigInt {
+    fn to_bigint(&self) -> num_bigint::BigInt {
         match self {
-            Mantissa::Small(v) => BigInt::from(*v),
+            Mantissa::Small(v) => num_bigint::BigInt::from(*v),
             Mantissa::Big(b) => (**b).clone(),
         }
     }
@@ -57,7 +55,7 @@ impl Mantissa {
         match self {
             Mantissa::Small(v) => match v.checked_neg() {
                 Some(neg) => Mantissa::Small(neg),
-                None => Mantissa::Big(Box::new(-BigInt::from(*v))),
+                None => Mantissa::Big(Box::new(-num_bigint::BigInt::from(*v))),
             },
             Mantissa::Big(b) => Mantissa::from_bigint(-b.as_ref()),
         }
@@ -68,7 +66,7 @@ impl Mantissa {
         match self {
             Mantissa::Small(v) => match v.checked_abs() {
                 Some(abs) => Mantissa::Small(abs),
-                None => Mantissa::Big(Box::new(BigInt::from(*v).abs())),
+                None => Mantissa::Big(Box::new(num_bigint::BigInt::from(*v).abs())),
             },
             Mantissa::Big(b) => Mantissa::from_bigint(b.abs()),
         }
@@ -78,7 +76,7 @@ impl Mantissa {
 /// Exact normalized decimal value `mantissa * 10^exponent`.
 ///
 /// Values whose mantissa fits in `i128` (up to 38 decimal digits) avoid heap allocation entirely;
-/// wider mantissas spill transparently to a boxed [`BigInt`].
+/// wider mantissas spill transparently to a boxed [`num_bigint::BigInt`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Decimal {
     mantissa: Mantissa,
@@ -96,7 +94,7 @@ impl Decimal {
         i32::try_from(exponent).map_err(|_| Error::Exponent { exponent })
     }
 
-    fn normalised(mantissa: BigInt, exponent: i64) -> Result<Decimal, Error> {
+    fn normalised(mantissa: num_bigint::BigInt, exponent: i64) -> Result<Decimal, Error> {
         let mut exponent = exponent;
         if mantissa.is_zero() {
             return Ok(Decimal {
@@ -121,7 +119,7 @@ impl Decimal {
         }
 
         let mut mantissa = mantissa;
-        let ten = BigInt::from(10);
+        let ten = num_bigint::BigInt::from(10);
         while (&mantissa % &ten).is_zero() {
             mantissa /= &ten;
             exponent = exponent
@@ -153,8 +151,8 @@ impl Decimal {
         }
     }
 
-    /// Returns the normalized mantissa as a [`BigInt`].
-    pub fn mantissa(&self) -> BigInt {
+    /// Returns the normalized mantissa as a [`num_bigint::BigInt`].
+    pub fn mantissa(&self) -> num_bigint::BigInt {
         self.mantissa.to_bigint()
     }
 
@@ -252,7 +250,8 @@ impl Decimal {
         }
 
         let aligned = |value: &Decimal| {
-            value.mantissa.to_bigint() * BigInt::from(10).pow(value.exponent.abs_diff(exponent))
+            value.mantissa.to_bigint()
+                * num_bigint::BigInt::from(10).pow(value.exponent.abs_diff(exponent))
         };
 
         Decimal::normalised(aligned(self) + aligned(other), i64::from(exponent))
@@ -277,14 +276,14 @@ impl Decimal {
         self.to_string().parse().ok()
     }
 
-    /// Converts `self` into an exact reduced [`BigRational`].
-    pub fn rational(&self) -> BigRational {
-        let power = BigInt::from(10).pow(self.exponent.unsigned_abs());
+    /// Converts `self` into an exact reduced [`num_rational::BigRational`].
+    pub fn rational(&self) -> num_rational::BigRational {
+        let power = num_bigint::BigInt::from(10).pow(self.exponent.unsigned_abs());
 
         if self.exponent >= 0 {
-            BigRational::from_integer(self.mantissa.to_bigint() * power)
+            num_rational::BigRational::from_integer(self.mantissa.to_bigint() * power)
         } else {
-            BigRational::new(self.mantissa.to_bigint(), power)
+            num_rational::BigRational::new(self.mantissa.to_bigint(), power)
         }
     }
 }
@@ -445,14 +444,14 @@ impl FromStr for Decimal {
             } else if negative && value == i128::MIN.unsigned_abs() {
                 Mantissa::Small(i128::MIN)
             } else {
-                let mag = BigInt::from(value);
+                let mag = num_bigint::BigInt::from(value);
                 Mantissa::from_bigint(if negative { -mag } else { mag })
             }
         } else {
             let mut buf = Vec::with_capacity(total_digits);
             buf.extend_from_slice(sig_whole);
             buf.extend_from_slice(sig_frac);
-            let mag = BigInt::parse_bytes(&buf, 10).ok_or_else(invalid)?;
+            let mag = num_bigint::BigInt::parse_bytes(&buf, 10).ok_or_else(invalid)?;
             Mantissa::from_bigint(if negative { -mag } else { mag })
         };
 
@@ -519,8 +518,6 @@ impl error::Error for Error {}
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-
     use crate::decimal;
 
     #[test]
@@ -551,7 +548,10 @@ mod tests {
     fn parses_u128_and_bigint_mantissa_paths() {
         let max_38 = "9".repeat(38);
         let parsed_38: decimal::Decimal = max_38.parse().unwrap();
-        assert_eq!(parsed_38.mantissa(), max_38.parse::<BigInt>().unwrap());
+        assert_eq!(
+            parsed_38.mantissa(),
+            max_38.parse::<num_bigint::BigInt>().unwrap()
+        );
         assert_eq!(parsed_38.exponent(), 0);
         assert_eq!(parsed_38.to_string(), max_38);
 
@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(
             parsed_frac_38.mantissa(),
             "-12345678901234567890123456789012345678"
-                .parse::<BigInt>()
+                .parse::<num_bigint::BigInt>()
                 .unwrap()
         );
         assert_eq!(parsed_frac_38.exponent(), -41);
@@ -568,7 +568,10 @@ mod tests {
 
         let digits_39 = format!("{}1", "9".repeat(38));
         let parsed_39: decimal::Decimal = digits_39.parse().unwrap();
-        assert_eq!(parsed_39.mantissa(), digits_39.parse::<BigInt>().unwrap());
+        assert_eq!(
+            parsed_39.mantissa(),
+            digits_39.parse::<num_bigint::BigInt>().unwrap()
+        );
         assert_eq!(parsed_39.exponent(), 0);
         assert_eq!(parsed_39.to_string(), digits_39);
 
@@ -577,7 +580,7 @@ mod tests {
             "12345678901234567890", "0000012345678901234567891"
         );
         let expected_mantissa = "-123456789012345678900000012345678901234567891"
-            .parse::<BigInt>()
+            .parse::<num_bigint::BigInt>()
             .unwrap();
         let parsed_45: decimal::Decimal = digits_45.parse().unwrap();
         assert_eq!(parsed_45.mantissa(), expected_mantissa);
@@ -591,7 +594,7 @@ mod tests {
         assert_eq!(
             parsed_45_trailing.mantissa(),
             "-12345678901234567890000001234567890123456789"
-                .parse::<BigInt>()
+                .parse::<num_bigint::BigInt>()
                 .unwrap()
         );
         assert_eq!(parsed_45_trailing.exponent(), -19);
@@ -631,7 +634,11 @@ mod tests {
         ];
         for (text, mantissa, exponent, printed) in cases {
             let decimal: decimal::Decimal = text.parse().unwrap();
-            assert_eq!(decimal.mantissa(), BigInt::from(mantissa), "{text}");
+            assert_eq!(
+                decimal.mantissa(),
+                num_bigint::BigInt::from(mantissa),
+                "{text}"
+            );
             assert_eq!(decimal.exponent(), exponent, "{text}");
             assert_eq!(decimal.to_string(), printed, "{text}");
         }
@@ -698,7 +705,7 @@ mod tests {
             .unwrap()
             .add(&"8.75".parse().unwrap())
             .unwrap();
-        assert_eq!(round.mantissa(), BigInt::from(1));
+        assert_eq!(round.mantissa(), num_bigint::BigInt::from(1));
         assert_eq!(round.exponent(), 1);
 
         let cancelled = "-1e1000"
@@ -714,7 +721,7 @@ mod tests {
             .unwrap()
             .add(&"9e999".parse().unwrap())
             .unwrap();
-        assert_eq!(at_limit.mantissa(), BigInt::from(1));
+        assert_eq!(at_limit.mantissa(), num_bigint::BigInt::from(1));
         assert_eq!(at_limit.exponent(), 1000);
 
         let overflow_i128 = "5e1000"
@@ -728,7 +735,7 @@ mod tests {
 
         let nines_40: decimal::Decimal = "9".repeat(40).parse().unwrap();
         let power_40 = nines_40.add(&decimal::Decimal::integer(1)).unwrap();
-        assert_eq!(power_40.mantissa(), BigInt::from(1));
+        assert_eq!(power_40.mantissa(), num_bigint::BigInt::from(1));
         assert_eq!(power_40.exponent(), 40);
 
         let big_a: decimal::Decimal = format!("1{}12300", "0".repeat(35)).parse().unwrap();
@@ -736,7 +743,9 @@ mod tests {
         let big_sum = big_a.add(&big_b).unwrap();
         assert_eq!(
             big_sum.mantissa(),
-            format!("2{}1", "0".repeat(34)).parse::<BigInt>().unwrap()
+            format!("2{}1", "0".repeat(34))
+                .parse::<num_bigint::BigInt>()
+                .unwrap()
         );
         assert_eq!(big_sum.exponent(), 5);
 

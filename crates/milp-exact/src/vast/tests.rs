@@ -1,24 +1,23 @@
 use std::cmp::Ordering;
 
-use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{Signed as _, Zero as _};
 use proptest::prelude::*;
 
 use crate::integer::{self, Integer as _};
 use crate::{vast as vast_mod, wide};
 
-fn big(value: vast_mod::Vast) -> BigInt {
+fn big(value: vast_mod::Vast) -> num_bigint::BigInt {
     let bytes: Vec<u8> = value
         .limbs
         .iter()
         .flat_map(|limb| limb.to_le_bytes())
         .collect();
     let sign = match value.signum() {
-        Ordering::Less => Sign::Minus,
-        Ordering::Equal => Sign::NoSign,
-        Ordering::Greater => Sign::Plus,
+        Ordering::Less => num_bigint::Sign::Minus,
+        Ordering::Equal => num_bigint::Sign::NoSign,
+        Ordering::Greater => num_bigint::Sign::Plus,
     };
-    BigInt::from_biguint(sign, BigUint::from_bytes_le(&bytes))
+    num_bigint::BigInt::from_biguint(sign, num_bigint::BigUint::from_bytes_le(&bytes))
 }
 
 fn magnitude_key(value: vast_mod::Vast) -> [u64; vast_mod::LIMBS] {
@@ -28,7 +27,7 @@ fn magnitude_key(value: vast_mod::Vast) -> [u64; vast_mod::LIMBS] {
 }
 
 // The value, where it lies in the 3,584-bit range.
-fn vast(value: &BigInt) -> Option<vast_mod::Vast> {
+fn vast(value: &num_bigint::BigInt) -> Option<vast_mod::Vast> {
     let digits = value.magnitude().to_u64_digits();
     if digits.len() > vast_mod::LIMBS {
         return None;
@@ -41,8 +40,8 @@ fn vast(value: &BigInt) -> Option<vast_mod::Vast> {
     vast_mod::Vast::from_mag_strict(limbs, len, value.is_negative())
 }
 
-fn modulo(value: &BigInt, bits: u32) -> BigInt {
-    let modulus = BigInt::from(1_u32) << bits;
+fn modulo(value: &num_bigint::BigInt, bits: u32) -> num_bigint::BigInt {
+    let modulus = num_bigint::BigInt::from(1_u32) << bits;
     ((value % &modulus) + &modulus) % &modulus
 }
 
@@ -56,9 +55,9 @@ fn value(limbs: usize) -> impl Strategy<Value = vast_mod::Vast> {
         any::<bool>(),
     )
         .prop_map(|(digits, negative)| {
-            let magnitude = BigInt::from_biguint(
-                Sign::Plus,
-                BigUint::new(
+            let magnitude = num_bigint::BigInt::from_biguint(
+                num_bigint::Sign::Plus,
+                num_bigint::BigUint::new(
                     digits
                         .iter()
                         .flat_map(|&digit| [digit as u32, (digit >> 32) as u32])
@@ -78,7 +77,7 @@ fn small_values_agree_with_i128_and_wide() {
         assert_eq!(x.signum(), a.cmp(&0));
         assert_eq!(vast_mod::Vast::from_wide(wide::Wide::from_i128(a)), x);
         assert_eq!(x.narrow(), Some(wide::Wide::from_i128(a)));
-        assert_eq!(big(x), BigInt::from(a));
+        assert_eq!(big(x), num_bigint::BigInt::from(a));
     }
     assert_eq!(vast_mod::Vast::ONE.checked_shl(3583), None);
     assert_eq!(
@@ -94,7 +93,7 @@ fn small_values_agree_with_i128_and_wide() {
 
 #[test]
 fn narrowing_keeps_exactly_the_384_bit_range() {
-    let top = BigInt::from(1_u32) << 383_u32;
+    let top = num_bigint::BigInt::from(1_u32) << 383_u32;
     for (value, fits) in [
         (&top - 1_u32, true),
         (-top.clone(), true),
@@ -111,13 +110,13 @@ fn narrowing_keeps_exactly_the_384_bit_range() {
 
 #[test]
 fn the_extremes_overflow_where_big_integers_leave_the_range() {
-    let half = vast(&-(BigInt::from(1_u32) << 3582_u32)).unwrap();
+    let half = vast(&-(num_bigint::BigInt::from(1_u32) << 3582_u32)).unwrap();
     let least = half.checked_add(&half).unwrap();
-    assert_eq!(big(least), -(BigInt::from(1_u32) << 3583_u32));
+    assert_eq!(big(least), -(num_bigint::BigInt::from(1_u32) << 3583_u32));
     assert_eq!(least.checked_neg(), None);
     assert_eq!(least.checked_sub(&vast_mod::Vast::ONE), None);
     assert_eq!(least.gcd(&vast_mod::Vast::ZERO), None);
-    let most = vast(&((BigInt::from(1_u32) << 3583_u32) - 1)).unwrap();
+    let most = vast(&((num_bigint::BigInt::from(1_u32) << 3583_u32) - 1)).unwrap();
     assert_eq!(most.checked_add(&vast_mod::Vast::ONE), None);
     assert_eq!(most.checked_mul_i128(2), None);
     assert_eq!(most.checked_mul(&most), None);
@@ -125,19 +124,19 @@ fn the_extremes_overflow_where_big_integers_leave_the_range() {
 
 #[test]
 fn checked_sub_handles_signs_equal_operands_and_max_span_boundaries() {
-    let two_to_3582 = BigInt::from(1_u32) << 3582_u32;
-    let two_to_3583 = BigInt::from(1_u32) << 3583_u32;
+    let two_to_3582 = num_bigint::BigInt::from(1_u32) << 3582_u32;
+    let two_to_3583 = num_bigint::BigInt::from(1_u32) << 3583_u32;
     let half = vast(&-&two_to_3582).unwrap();
     let least = half.checked_add(&half).unwrap();
     let most = vast(&(&two_to_3583 - 1_u32)).unwrap();
     let one = vast_mod::Vast::ONE;
     let neg_one = vast_mod::Vast::from_i128(-1);
     let boundary_neg_limb =
-        vast(&(-(BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 1) - 1)))).unwrap();
+        vast(&(-(num_bigint::BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 1) - 1)))).unwrap();
     let boundary_pos_limb =
-        vast(&((BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 1) - 1)) - 1)).unwrap();
+        vast(&((num_bigint::BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 1) - 1)) - 1)).unwrap();
     let below_max_span =
-        vast(&((BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 2) - 1)) - 1)).unwrap();
+        vast(&((num_bigint::BigInt::from(1_u32) << (64 * (vast_mod::LIMBS - 2) - 1)) - 1)).unwrap();
     let cross_64 = vast_mod::Vast::from_i128(1).checked_shl(64).unwrap();
     let cross_64_plus = cross_64.checked_add(&one).unwrap();
 
@@ -201,8 +200,8 @@ fn checked_sub_handles_signs_equal_operands_and_max_span_boundaries() {
 
 #[test]
 fn checked_mul_handles_signs_zeros_and_limb_boundaries() {
-    let two_to_3583 = BigInt::from(1_u32) << 3583_u32;
-    let half = vast(&-(BigInt::from(1_u32) << 3582_u32)).unwrap();
+    let two_to_3583 = num_bigint::BigInt::from(1_u32) << 3583_u32;
+    let half = vast(&-(num_bigint::BigInt::from(1_u32) << 3582_u32)).unwrap();
     let least = half.checked_add(&half).unwrap();
     let most = vast(&(&two_to_3583 - 1_u32)).unwrap();
     let neg_one = vast_mod::Vast::from_i128(-1);
@@ -250,12 +249,12 @@ fn checked_mul_handles_signs_zeros_and_limb_boundaries() {
     assert_eq!(p_1792.checked_mul(&n_1791), None);
     let below_1792 = p_1792.checked_sub(&vast_mod::Vast::ONE).unwrap();
     let neg_below_1792 = below_1792.checked_neg().unwrap();
-    let expected_below = ((BigInt::from(1_u32) << 1792_u32) - 1_u32) << 1791_u32;
+    let expected_below = ((num_bigint::BigInt::from(1_u32) << 1792_u32) - 1_u32) << 1791_u32;
     assert_eq!(below_1792.checked_mul(&p_1791), vast(&expected_below));
     assert_eq!(neg_below_1792.checked_mul(&p_1791), vast(&-expected_below));
     assert_eq!(
         p_1791.checked_mul(&p_1791),
-        vast(&(BigInt::from(1_u32) << 3582_u32))
+        vast(&(num_bigint::BigInt::from(1_u32) << 3582_u32))
     );
 
     // Limb-count guard: used_first + used_second - 2 == LIMBS overflows immediately, while
@@ -265,21 +264,21 @@ fn checked_mul_handles_signs_zeros_and_limb_boundaries() {
     assert_eq!(half_limbs.checked_mul(&half_limbs), None);
     assert_eq!(
         half_limbs.checked_mul(&high_limbs),
-        vast(&(BigInt::from(1_u32) << (64 * 55_u32)))
+        vast(&(num_bigint::BigInt::from(1_u32) << (64 * 55_u32)))
     );
     assert_eq!(
         half_limbs.checked_neg().unwrap().checked_mul(&high_limbs),
-        vast(&-(BigInt::from(1_u32) << (64 * 55_u32)))
+        vast(&-(num_bigint::BigInt::from(1_u32) << (64 * 55_u32)))
     );
-    let below_sign_val = (BigInt::from(1_u32) << (64 * 28 + 63)) - 1_u32;
+    let below_sign_val = (num_bigint::BigInt::from(1_u32) << (64 * 28 + 63)) - 1_u32;
     let below_sign = vast(&below_sign_val).unwrap();
     assert_eq!(
         below_sign.checked_mul(&high_limbs),
         vast(&(&below_sign_val << (64 * 27_u32)))
     );
-    let overflow_sign = vast(&(BigInt::from(1_u32) << (64 * 28 + 63))).unwrap();
+    let overflow_sign = vast(&(num_bigint::BigInt::from(1_u32) << (64 * 28 + 63))).unwrap();
     assert_eq!(overflow_sign.checked_mul(&high_limbs), None);
-    let overflow_high = vast(&((BigInt::from(1_u32) << (64 * 29)) - 1_u32)).unwrap();
+    let overflow_high = vast(&((num_bigint::BigInt::from(1_u32) << (64 * 29)) - 1_u32)).unwrap();
     let high_two = vast_mod::Vast::ONE.checked_shl(64 * 27 + 1).unwrap();
     assert_eq!(overflow_high.checked_mul(&high_two), None);
 }
@@ -313,20 +312,20 @@ proptest! {
         let bits = shift.min(3583);
         prop_assert_eq!(big(a.low(bits)), modulo(&x, bits));
         let bits = shift.clamp(1, 3584);
-        let half = BigInt::from(1_u32) << (bits - 1);
+        let half = num_bigint::BigInt::from(1_u32) << (bits - 1);
         let residue = modulo(&x, bits);
-        let extended = if residue >= half { residue - (BigInt::from(1_u32) << bits) } else { residue };
+        let extended = if residue >= half { residue - (num_bigint::BigInt::from(1_u32) << bits) } else { residue };
         prop_assert_eq!(big(a.sign_extended(bits)), extended);
         if !x.is_zero() {
             prop_assert_eq!(u64::from(a.trailing_zeros()), x.trailing_zeros().unwrap());
         }
         prop_assert_eq!(a.cmp_magnitude(&b), x.abs().cmp(&y.abs()));
         let p = crate::integer::MERSENNE_61;
-        let p_big = BigInt::from(p);
+        let p_big = num_bigint::BigInt::from(p);
         let expected_mod = ((&x % &p_big) + &p_big) % &p_big;
-        prop_assert_eq!(BigInt::from(a.residue(p)), expected_mod);
+        prop_assert_eq!(num_bigint::BigInt::from(a.residue(p)), expected_mod);
         for d in [1_u64, 2, 7, 1_000_000_007, u64::MAX] {
-            let d_big = BigInt::from(d);
+            let d_big = num_bigint::BigInt::from(d);
             let rem = &x % &d_big;
             let expected = if rem.is_zero() { vast(&(&x / &d_big)) } else { None };
             prop_assert_eq!(a.exact_div_u64(d), expected);
@@ -380,8 +379,8 @@ proptest! {
 
 #[test]
 fn wrapping_mul_low_agrees_with_big_integers() {
-    let a = vast(&((BigInt::from(1_u32) << 300_u32) + 123_456_789_u32)).unwrap();
-    let b = vast(&-((BigInt::from(1_u32) << 250_u32) + 987_654_321_u32)).unwrap();
+    let a = vast(&((num_bigint::BigInt::from(1_u32) << 300_u32) + 123_456_789_u32)).unwrap();
+    let b = vast(&-((num_bigint::BigInt::from(1_u32) << 250_u32) + 987_654_321_u32)).unwrap();
     let (x, y) = (big(a), big(b));
     assert_eq!(a.wrapping_mul_low(&b, 0), vast_mod::Vast::ZERO);
     for bits in [1_u32, 63, 64, 65, 192, 513, 1280, 3584] {

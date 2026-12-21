@@ -9,21 +9,10 @@ use milp_heur as heur;
 use milp_model::kernel::{lp_cost, metrics};
 use milp_model::lp_bridge::{basis, direct, session, verify};
 
-use super::budgets::{
-    apply_before_lp_fixings_to_trail, is_better_incumbent, merge_best_bound,
-    merge_best_incumbent_for_ctx, pre_cut_heur_cap_sub, record_verified_incumbent,
-    root_completion_cap_sub, root_heur_regime,
-};
-use super::heur_init::init_root_heur_suite;
-use super::heur_pass::{
-    RootHeurPassContext, RootIncumbentTargets, build_safe_reduced_cost_table, run_root_heur_pass,
-    try_certify_unbounded_at_incumbent,
-};
-use super::parallel::delta_root_heur_spent;
-use super::{
-    ResumableRootCutSession, RootCutSchedule, RootResumePoint, RootStageCtx, RootStageMut,
-    RootStageOutcome, SuspendedRootStage,
-};
+use super::budgets;
+use super::heur_init;
+use super::heur_pass;
+use super::parallel;
 use crate::branch::{eval, store, trail};
 use crate::{self as search, node_tasks, par_root, root_cuts};
 
@@ -54,12 +43,12 @@ pub(super) struct Stage3Entry {
 
 pub(super) enum ParRootStageOutcome {
     ContinueToCuts(Box<Stage3Entry>),
-    EarlyReturn(Box<RootStageOutcome>),
+    EarlyReturn(Box<super::RootStageOutcome>),
 }
 
 pub(super) fn run_stage_par_root(
-    rctx: &RootStageCtx<'_>,
-    rmut: &mut RootStageMut<'_>,
+    rctx: &super::RootStageCtx<'_>,
+    rmut: &mut super::RootStageMut<'_>,
     entry: ParRootEntry<'_>,
     node_allocator: &mut store::NodeAllocator,
 ) -> Result<ParRootStageOutcome, search::SearchError> {
@@ -87,7 +76,7 @@ pub(super) fn run_stage_par_root(
     });
     let mut root_delta = metrics::MetricsDelta::new();
     let mut root_trail = trail::BranchTrail::from_model(km, ctx.objective.base_validity);
-    apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings);
+    budgets::apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings);
 
     let lowered = match resumed_lowered {
         Some(low) => low,
@@ -130,13 +119,13 @@ pub(super) fn run_stage_par_root(
 
     let clk_delta = rmut.main_clk.take_delta();
     rmut.global_clock.merge_deltas([clk_delta]);
-    root_heur_spent = root_heur_spent.saturating_add(delta_root_heur_spent(&root_delta));
+    root_heur_spent = root_heur_spent.saturating_add(parallel::delta_root_heur_spent(&root_delta));
     rmut.global_metrics.merge_delta(&root_delta);
 
     let (lp_primals, steering_primals, root_basis, mut root_lb, root_rc_raw) = match par_out {
         par_root::ParRootOutcome::Infeasible => {
             return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-                RootStageOutcome::Infeasible,
+                super::RootStageOutcome::Infeasible,
             )));
         }
         par_root::ParRootOutcome::Unbounded {
@@ -145,10 +134,10 @@ pub(super) fn run_stage_par_root(
             continuation,
         } => {
             if let Some(ref inc) = incumbent {
-                record_verified_incumbent(rmut.verified_incumbents, inc.clone());
+                budgets::record_verified_incumbent(rmut.verified_incumbents, inc.clone());
             }
             *rmut.best_incumbent =
-                merge_best_incumbent_for_ctx(ctx, rmut.best_incumbent.take(), incumbent);
+                budgets::merge_best_incumbent_for_ctx(ctx, rmut.best_incumbent.take(), incumbent);
             if ray.is_some() {
                 *rmut.candidate_ray = ray;
             } else if continuation.candidate_ray.is_some() {
@@ -156,7 +145,7 @@ pub(super) fn run_stage_par_root(
             }
             if let Some(ref inc) = *rmut.best_incumbent
                 && let Some(ref cand_ray) = *rmut.candidate_ray
-                && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                && let Some(orig_ray) = heur_pass::try_certify_unbounded_at_incumbent(
                     ctx,
                     active_level,
                     Some(cand_ray),
@@ -167,13 +156,13 @@ pub(super) fn run_stage_par_root(
                 )
             {
                 return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-                    RootStageOutcome::Unbounded {
+                    super::RootStageOutcome::Unbounded {
                         ray: Some(orig_ray),
                         incumbent: Some(inc.clone()),
                     },
                 )));
             }
-            let merged_lb = merge_best_bound(resumed_lb, continuation.safe_bound);
+            let merged_lb = budgets::merge_best_bound(resumed_lb, continuation.safe_bound);
             (
                 continuation.primals,
                 continuation.steering_primals,
@@ -192,8 +181,8 @@ pub(super) fn run_stage_par_root(
                 *rmut.candidate_ray = par_ray;
             }
             let merged_inc =
-                merge_best_incumbent_for_ctx(ctx, rmut.best_incumbent.take(), incumbent);
-            let merged_lb = merge_best_bound(resumed_lb, best_dual_bound);
+                budgets::merge_best_incumbent_for_ctx(ctx, rmut.best_incumbent.take(), incumbent);
+            let merged_lb = budgets::merge_best_bound(resumed_lb, best_dual_bound);
             if !matches!(
                 reason,
                 clock::StopReason::WorkLimit | clock::StopReason::Cancelled
@@ -212,8 +201,8 @@ pub(super) fn run_stage_par_root(
             let partial_basis = primary_lp.capture_basis(basis::CaptureWeights::from(
                 mip_policy.search.lex_hold.carry_warm_basis,
             ));
-            let suspended = Some(Box::new(SuspendedRootStage {
-                point: RootResumePoint::ParRoot {
+            let suspended = Some(Box::new(super::SuspendedRootStage {
+                point: super::RootResumePoint::ParRoot {
                     before_lp_fixings,
                     lowered: Some(lowered),
                     root_basis: Some(partial_basis),
@@ -225,7 +214,7 @@ pub(super) fn run_stage_par_root(
                 candidate_ray: rmut.candidate_ray.clone(),
             }));
             return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-                RootStageOutcome::Stopped {
+                super::RootStageOutcome::Stopped {
                     reason,
                     best_dual_bound: merged_lb,
                     incumbent: merged_inc,
@@ -240,13 +229,16 @@ pub(super) fn run_stage_par_root(
                 *rmut.candidate_ray = cont.candidate_ray;
             }
             if let Some(ref inc) = cont.incumbent {
-                record_verified_incumbent(rmut.verified_incumbents, inc.clone());
+                budgets::record_verified_incumbent(rmut.verified_incumbents, inc.clone());
             }
-            *rmut.best_incumbent =
-                merge_best_incumbent_for_ctx(ctx, rmut.best_incumbent.take(), cont.incumbent);
+            *rmut.best_incumbent = budgets::merge_best_incumbent_for_ctx(
+                ctx,
+                rmut.best_incumbent.take(),
+                cont.incumbent,
+            );
             if let Some(ref inc) = *rmut.best_incumbent
                 && let Some(ref ray) = *rmut.candidate_ray
-                && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                && let Some(orig_ray) = heur_pass::try_certify_unbounded_at_incumbent(
                     ctx,
                     active_level,
                     Some(ray),
@@ -257,13 +249,13 @@ pub(super) fn run_stage_par_root(
                 )
             {
                 return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-                    RootStageOutcome::Unbounded {
+                    super::RootStageOutcome::Unbounded {
                         ray: Some(orig_ray),
                         incumbent: Some(inc.clone()),
                     },
                 )));
             }
-            let merged_lb = merge_best_bound(resumed_lb, cont.safe_bound);
+            let merged_lb = budgets::merge_best_bound(resumed_lb, cont.safe_bound);
             (
                 cont.primals,
                 cont.steering_primals,
@@ -382,8 +374,8 @@ pub(super) fn run_stage_par_root(
                     ),
                 ) {
                     let obj_rat = inc.point.objective.clone();
-                    record_verified_incumbent(rmut.verified_incumbents, inc.clone());
-                    if is_better_incumbent(ctx, &inc, rmut.best_incumbent.as_ref()) {
+                    budgets::record_verified_incumbent(rmut.verified_incumbents, inc.clone());
+                    if budgets::is_better_incumbent(ctx, &inc, rmut.best_incumbent.as_ref()) {
                         rmut.observer
                             .on_event(&search::SearchEvent::IncumbentAccepted {
                                 level: active_level,
@@ -395,7 +387,7 @@ pub(super) fn run_stage_par_root(
                     }
                     if let Some(ref inc_fin) = *rmut.best_incumbent
                         && let Some(ref ray) = *rmut.candidate_ray
-                        && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+                        && let Some(orig_ray) = heur_pass::try_certify_unbounded_at_incumbent(
                             ctx,
                             active_level,
                             Some(ray),
@@ -406,7 +398,7 @@ pub(super) fn run_stage_par_root(
                         )
                     {
                         return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-                            RootStageOutcome::Unbounded {
+                            super::RootStageOutcome::Unbounded {
                                 ray: Some(orig_ray),
                                 incumbent: Some(inc_fin.clone()),
                             },
@@ -437,10 +429,10 @@ pub(super) fn run_stage_par_root(
                             .is_some_and(|lb| *lb >= inc_fin.point.objective)
                     {
                         return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-                            RootStageOutcome::Optimal {
+                            super::RootStageOutcome::Optimal {
                                 dual_bound: inc_fin.point.objective.clone(),
                                 incumbent: inc_fin.clone(),
-                                root_reduced_costs: build_safe_reduced_cost_table(
+                                root_reduced_costs: heur_pass::build_safe_reduced_cost_table(
                                     ctx,
                                     root_rc_raw.as_ref(),
                                     rmut.fixings,
@@ -454,16 +446,16 @@ pub(super) fn run_stage_par_root(
         }
     }
 
-    if rctx.schedule.cut_schedule != RootCutSchedule::DeferToNextSlice
+    if rctx.schedule.cut_schedule != super::RootCutSchedule::DeferToNextSlice
         && !rctx.has_frac_lazy
         && let (Some(lb), Some(inc)) = (&root_lb, rmut.best_incumbent.as_ref())
         && *lb >= inc.point.objective
     {
         return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-            RootStageOutcome::Optimal {
+            super::RootStageOutcome::Optimal {
                 dual_bound: inc.point.objective.clone(),
                 incumbent: inc.clone(),
-                root_reduced_costs: build_safe_reduced_cost_table(
+                root_reduced_costs: heur_pass::build_safe_reduced_cost_table(
                     ctx,
                     root_rc_raw.as_ref(),
                     rmut.fixings,
@@ -473,7 +465,7 @@ pub(super) fn run_stage_par_root(
         )));
     }
 
-    let mut suite_driver = init_root_heur_suite(
+    let mut suite_driver = heur_init::init_root_heur_suite(
         ctx,
         mip_policy,
         rmut.heur_scheduler,
@@ -494,7 +486,7 @@ pub(super) fn run_stage_par_root(
             clock::CheckOutcome::Stop(_)
         )
     {
-        let pre_cut_cap = pre_cut_heur_cap_sub(
+        let pre_cut_cap = budgets::pre_cut_heur_cap_sub(
             km,
             mip_policy.execution.family_weights(),
             rctx.root_stage_cap_sub,
@@ -506,19 +498,19 @@ pub(super) fn run_stage_par_root(
         let pre_cut_comp_cap = if rctx.root_stage_cap_sub.is_none() {
             suite_driver
                 .completion_attempt_cap_sub(km, rmut.global_metrics)
-                .min(root_completion_cap_sub(&mip_policy.lp_bridge))
+                .min(budgets::root_completion_cap_sub(&mip_policy.lp_bridge))
         } else {
             0
         };
         let relaxed_pre = space::Relaxed::new(prims.to_vec());
-        let pre_regime = root_heur_regime(
+        let pre_regime = budgets::root_heur_regime(
             root_lb.as_ref(),
             rmut.best_incumbent.as_ref(),
             rmut.global_metrics,
             rmut.heur_scheduler,
         );
-        let (_, spent) = run_root_heur_pass(
-            &RootHeurPassContext {
+        let (_, spent) = heur_pass::run_root_heur_pass(
+            &heur_pass::RootHeurPassContext {
                 ctx,
                 mip_policy,
                 km,
@@ -531,7 +523,7 @@ pub(super) fn run_stage_par_root(
                 selected_rules: fast_rules,
                 cancel: rctx.cancel,
             },
-            RootIncumbentTargets {
+            heur_pass::RootIncumbentTargets {
                 suite: &mut suite_driver,
                 heur_scheduler: rmut.heur_scheduler,
                 heur_delta: rmut.heur_delta,
@@ -545,7 +537,7 @@ pub(super) fn run_stage_par_root(
         root_heur_spent = root_heur_spent.saturating_add(spent);
         if let Some(ref inc) = *rmut.best_incumbent
             && let Some(ref ray) = *rmut.candidate_ray
-            && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+            && let Some(orig_ray) = heur_pass::try_certify_unbounded_at_incumbent(
                 ctx,
                 active_level,
                 Some(ray),
@@ -556,7 +548,7 @@ pub(super) fn run_stage_par_root(
             )
         {
             return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-                RootStageOutcome::Unbounded {
+                super::RootStageOutcome::Unbounded {
                     ray: Some(orig_ray),
                     incumbent: Some(inc.clone()),
                 },
@@ -567,10 +559,10 @@ pub(super) fn run_stage_par_root(
             && !rctx.has_frac_lazy
         {
             return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-                RootStageOutcome::Optimal {
+                super::RootStageOutcome::Optimal {
                     dual_bound: inc.point.objective.clone(),
                     incumbent: inc.clone(),
-                    root_reduced_costs: build_safe_reduced_cost_table(
+                    root_reduced_costs: heur_pass::build_safe_reduced_cost_table(
                         ctx,
                         root_rc_raw.as_ref(),
                         rmut.fixings,
@@ -581,15 +573,15 @@ pub(super) fn run_stage_par_root(
         }
     }
 
-    if rctx.schedule.cut_schedule == RootCutSchedule::DeferToNextSlice {
-        let rc_table = build_safe_reduced_cost_table(
+    if rctx.schedule.cut_schedule == super::RootCutSchedule::DeferToNextSlice {
+        let rc_table = heur_pass::build_safe_reduced_cost_table(
             ctx,
             root_rc_raw.as_ref(),
             rmut.fixings,
             &before_lp_fixings,
         );
-        let suspended = Some(Box::new(SuspendedRootStage {
-            point: RootResumePoint::RootCuts {
+        let suspended = Some(Box::new(super::SuspendedRootStage {
+            point: super::RootResumePoint::RootCuts {
                 before_lp_fixings,
                 lowered,
                 lp_primals,
@@ -598,7 +590,7 @@ pub(super) fn run_stage_par_root(
                 root_lb: root_lb.clone(),
                 root_rc_raw,
                 root_heur_spent,
-                cut_session: Some(Box::new(ResumableRootCutSession {
+                cut_session: Some(Box::new(super::ResumableRootCutSession {
                     primary_lp: Box::new(primary_lp),
                     root_trail,
                     cut_loop_state: None,
@@ -609,7 +601,7 @@ pub(super) fn run_stage_par_root(
             candidate_ray: rmut.candidate_ray.clone(),
         }));
         return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
-            RootStageOutcome::Stopped {
+            super::RootStageOutcome::Stopped {
                 reason: clock::StopReason::WorkLimit,
                 best_dual_bound: root_lb,
                 incumbent: rmut.best_incumbent.clone(),

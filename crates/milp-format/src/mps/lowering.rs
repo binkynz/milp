@@ -11,7 +11,6 @@ mod problem;
 
 use std::collections::BTreeSet;
 
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _};
 
 use milp_core::problem::{self as core_problem, metadata};
@@ -138,7 +137,7 @@ enum ZeroThreshold {
 // negation, is no limit anything can meet, and the caller refuses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::mps) struct Threshold {
-    infinity: BigRational,
+    infinity: num_rational::BigRational,
     zero: ZeroThreshold,
     limit_u128: Option<u128>,
 }

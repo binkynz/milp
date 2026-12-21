@@ -28,7 +28,6 @@ pub use self::bounds::{
     BoundSides, Shift, SideAuthority, read_col_bound_sides, read_row_bound_sides,
     read_session_col_bound_sides, read_session_row_bound_sides,
 };
-use self::coarsen::update_proof_for_coarsening;
 pub(crate) use self::coarsen::{certifiable_combined_proof, is_combined_proof_certifiable};
 pub use self::mir::MirRounding;
 pub(crate) use self::shifted::ShiftedIntVar;
@@ -387,7 +386,7 @@ impl Derivation {
     ) -> Option<cut::Cut> {
         let (reduced, gcd_div, gcd_mode) = self.gcd_reduce(ctx.problem)?;
         let all_reduced_int = reduced.all_integer(ctx.problem);
-        let gcd_proof = update_proof_for_coarsening(
+        let gcd_proof = coarsen::update_proof_for_coarsening(
             &proof,
             gcd_div,
             gcd_mode == pf::RoundMode::IntegerRounded,

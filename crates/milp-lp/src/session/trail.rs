@@ -1,14 +1,13 @@
 //! Incremental bound tightening and undo-trail restoration for [`super::ExactLpSession`].
 
-use num_rational::BigRational;
 use num_traits::ToPrimitive as _;
 
 use milp_core::domain;
 use milp_exact::number;
 use milp_simplex::{bound as simplex_bound, policy as simplex_policy, session as simplex_session};
 
-use super::model::{SessionModel, rebuild_simplex_session};
-use crate::{LpError, Mark, MirrorObjective, MirrorRow, Side, Tightened, Var, scale};
+use super::model;
+use crate::scale;
 
 #[derive(Clone)]
 pub(super) struct TrailEntry {
@@ -22,13 +21,13 @@ pub(super) struct TrailEntry {
 #[derive(Clone)]
 struct RescaledSnapshot {
     full_bounds: Vec<(Option<i64>, Option<i64>)>,
-    rows: Vec<MirrorRow>,
-    obj: MirrorObjective,
+    rows: Vec<crate::MirrorRow>,
+    obj: crate::MirrorObjective,
     col_scales: Vec<number::Rational>,
 }
 
 pub(super) struct TrailState<'a> {
-    pub(super) model: &'a mut SessionModel,
+    pub(super) model: &'a mut model::SessionModel,
     pub(super) session: &'a mut simplex_session::Session,
     pub(super) policy: simplex_policy::SimplexPolicy,
     pub(super) trail: &'a mut Vec<TrailEntry>,
@@ -37,10 +36,10 @@ pub(super) struct TrailState<'a> {
 
 pub(super) fn tighten_bound(
     state: TrailState<'_>,
-    var: Var,
-    side: Side,
+    var: crate::Var,
+    side: crate::Side,
     value: &number::Rational,
-) -> Result<Tightened, LpError> {
+) -> Result<crate::Tightened, crate::LpError> {
     let TrailState {
         model,
         session,
@@ -53,25 +52,28 @@ pub(super) fn tighten_bound(
         .prime_bounds()
         .get(idx)
         .copied()
-        .ok_or(LpError::UnknownVar(var))?;
+        .ok_or(crate::LpError::UnknownVar(var))?;
     let col_scale = model
         .col_scales()
         .get(idx)
         .cloned()
-        .ok_or(LpError::UnknownVar(var))?;
+        .ok_or(crate::LpError::UnknownVar(var))?;
 
     let scaled = value * &col_scale;
     if let Some(scaled_i64) = scaled.as_i128().and_then(|v| i64::try_from(v).ok())
         && domain::Bounds::admits(i128::from(scaled_i64))
     {
-        let sid = *model.col_ids().get(idx).ok_or(LpError::UnknownVar(var))?;
+        let sid = *model
+            .col_ids()
+            .get(idx)
+            .ok_or(crate::LpError::UnknownVar(var))?;
         let res = session
             .tighten(sid, side.to_core(), scaled_i64)
             .map_err(|err| match err {
-                simplex_bound::Error::Widens { .. } => LpError::WidensBound {
+                simplex_bound::Error::Widens { .. } => crate::LpError::WidensBound {
                     reason: "bound does not tighten active side",
                 },
-                other => LpError::Simplex {
+                other => crate::LpError::Simplex {
                     detail: other.to_string(),
                 },
             })?;
@@ -86,75 +88,78 @@ pub(super) fn tighten_bound(
                     prev_rescaled: None,
                 });
                 let next_pair = match side {
-                    Side::Lower => (Some(scaled_i64), cur_pair.1),
-                    Side::Upper => (cur_pair.0, Some(scaled_i64)),
+                    crate::Side::Lower => (Some(scaled_i64), cur_pair.1),
+                    crate::Side::Upper => (cur_pair.0, Some(scaled_i64)),
                 };
                 model.set_prime_bounds(idx, next_pair);
-                Ok(Tightened::Applied)
+                Ok(crate::Tightened::Applied)
             }
-            simplex_bound::Tightened::Unchanged => Ok(Tightened::Unchanged),
-            simplex_bound::Tightened::Empty => Ok(Tightened::Empty),
+            simplex_bound::Tightened::Unchanged => Ok(crate::Tightened::Unchanged),
+            simplex_bound::Tightened::Empty => Ok(crate::Tightened::Empty),
         };
     }
 
-    let (cur_lo, cur_hi) = model.unscaled_bounds(var).ok_or(LpError::UnknownVar(var))?;
+    let (cur_lo, cur_hi) = model
+        .unscaled_bounds(var)
+        .ok_or(crate::LpError::UnknownVar(var))?;
     match side {
-        Side::Lower => {
+        crate::Side::Lower => {
             if let Some(ref lo) = cur_lo
                 && value < lo
             {
-                return Err(LpError::WidensBound {
+                return Err(crate::LpError::WidensBound {
                     reason: "lower bound is smaller than current lower bound",
                 });
             }
             if cur_lo.as_ref() == Some(value) {
-                return Ok(Tightened::Unchanged);
+                return Ok(crate::Tightened::Unchanged);
             }
             if let Some(ref hi) = cur_hi
                 && value > hi
             {
-                return Ok(Tightened::Empty);
+                return Ok(crate::Tightened::Empty);
             }
         }
-        Side::Upper => {
+        crate::Side::Upper => {
             if let Some(ref hi) = cur_hi
                 && value > hi
             {
-                return Err(LpError::WidensBound {
+                return Err(crate::LpError::WidensBound {
                     reason: "upper bound is larger than current upper bound",
                 });
             }
             if cur_hi.as_ref() == Some(value) {
-                return Ok(Tightened::Unchanged);
+                return Ok(crate::Tightened::Unchanged);
             }
             if let Some(ref lo) = cur_lo
                 && value < lo
             {
-                return Ok(Tightened::Empty);
+                return Ok(crate::Tightened::Empty);
             }
         }
     }
 
     // Fractional bound relative to active column scale: rescale column `idx` by denominator `d`.
     let target_big = scaled.to_big_rational();
-    let mult_rat =
-        number::Rational::from_big(BigRational::from_integer(target_big.denom().clone()));
+    let mult_rat = number::Rational::from_big(num_rational::BigRational::from_integer(
+        target_big.denom().clone(),
+    ));
     let new_scale = &col_scale * &mult_rat;
 
-    let new_lo = if side == Side::Lower {
+    let new_lo = if side == crate::Side::Lower {
         target_big
             .numer()
             .to_i64()
-            .ok_or(LpError::Overflow)
+            .ok_or(crate::LpError::Overflow)
             .map(Some)?
     } else {
         scale_existing_ep(cur_pair.0, &mult_rat)?
     };
-    let new_hi = if side == Side::Upper {
+    let new_hi = if side == crate::Side::Upper {
         target_big
             .numer()
             .to_i64()
-            .ok_or(LpError::Overflow)
+            .ok_or(crate::LpError::Overflow)
             .map(Some)?
     } else {
         scale_existing_ep(cur_pair.1, &mult_rat)?
@@ -173,7 +178,7 @@ pub(super) fn tighten_bound(
     let next_obj = scale::rescale_objective_for_col(model.objective(), idx, &mult_rat)?;
     // Fresh model lineage after column rescaling starts from the rebuilt session's initial basis.
     let (rebuilt, col_ids, row_ids) =
-        rebuild_simplex_session(&next_bounds, &next_rows, &next_obj, policy)?;
+        model::rebuild_simplex_session(&next_bounds, &next_rows, &next_obj, policy)?;
 
     let prev = model.swap_rescaled(next_bounds, next_rows, next_obj, next_scales);
     trail.push(TrailEntry {
@@ -193,20 +198,20 @@ pub(super) fn tighten_bound(
     *pivots_offset = pivots_offset.saturating_add(session.counters().pivots);
     *session = rebuilt;
 
-    Ok(Tightened::Applied)
+    Ok(crate::Tightened::Applied)
 }
 
 pub(super) fn restore(
     solver_id: u64,
-    model: &mut SessionModel,
+    model: &mut model::SessionModel,
     session: &mut simplex_session::Session,
     policy: simplex_policy::SimplexPolicy,
     trail: &mut Vec<TrailEntry>,
     pivots_offset: &mut u64,
-    mark: Mark,
-) -> Result<(), LpError> {
+    mark: crate::Mark,
+) -> Result<(), crate::LpError> {
     if mark.solver_id() != solver_id || mark.top_len() > trail.len() {
-        return Err(LpError::StaleMark);
+        return Err(crate::LpError::StaleMark);
     }
     let target_len = mark.top_len();
     let same_scale = mark.scale_gen() == model.scale_gen()
@@ -217,7 +222,7 @@ pub(super) fn restore(
     if same_scale {
         session
             .undo(mark.simplex_mark())
-            .map_err(|_| LpError::StaleMark)?;
+            .map_err(|_| crate::LpError::StaleMark)?;
         while trail.len() > target_len {
             if let Some(entry) = trail.pop() {
                 model.set_prime_bounds(entry.var_idx, entry.prev_scaled_bounds);
@@ -245,7 +250,7 @@ pub(super) fn restore(
     }
 
     // Fresh model lineage after column rescaling starts from the rebuilt session's initial basis.
-    let (rebuilt, col_ids, row_ids) = rebuild_simplex_session(
+    let (rebuilt, col_ids, row_ids) = model::rebuild_simplex_session(
         model.prime_bounds(),
         model.rows(),
         model.objective(),
@@ -258,12 +263,15 @@ pub(super) fn restore(
     Ok(())
 }
 
-fn scale_existing_ep(ep: Option<i64>, mult: &number::Rational) -> Result<Option<i64>, LpError> {
+fn scale_existing_ep(
+    ep: Option<i64>,
+    mult: &number::Rational,
+) -> Result<Option<i64>, crate::LpError> {
     ep.map(|v| {
         (number::Rational::from(i128::from(v)) * mult)
             .as_i128()
             .and_then(|x| i64::try_from(x).ok())
-            .ok_or(LpError::Overflow)
+            .ok_or(crate::LpError::Overflow)
     })
     .transpose()
 }

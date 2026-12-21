@@ -3,8 +3,6 @@
 use std::cmp;
 use std::collections::BTreeSet;
 
-use super::{TraceEvent, TraceMode, TraceStatus};
-
 /// Ordered cell layout and `(len, start, cell)` work queue for 1-WL refinement.
 pub(super) struct CellLayout {
     pub(super) perm: Vec<u32>,
@@ -306,15 +304,15 @@ impl PartitionTrail {
 
 /// Baseline trace buffer paired with the active recording or comparison mode.
 pub(super) struct TraceState {
-    baseline: Vec<TraceEvent>,
-    mode: TraceMode,
+    baseline: Vec<super::TraceEvent>,
+    mode: super::TraceMode,
 }
 
 impl TraceState {
     pub(super) const fn new() -> Self {
         Self {
             baseline: Vec::new(),
-            mode: TraceMode::Ignore,
+            mode: super::TraceMode::Ignore,
         }
     }
 
@@ -325,54 +323,54 @@ impl TraceState {
 
     pub(super) fn begin_record(&mut self) {
         self.baseline.clear();
-        self.mode = TraceMode::Record;
+        self.mode = super::TraceMode::Record;
     }
 
     pub(super) fn begin_record_preserve(&mut self) {
-        self.mode = TraceMode::Record;
+        self.mode = super::TraceMode::Record;
     }
 
     pub(super) fn begin_match_at(&mut self, cursor: usize) {
-        self.mode = TraceMode::Match {
+        self.mode = super::TraceMode::Match {
             cursor,
-            status: TraceStatus::Equal,
+            status: super::TraceStatus::Equal,
         };
     }
 
     #[must_use]
-    pub(super) const fn status(&self) -> TraceStatus {
+    pub(super) const fn status(&self) -> super::TraceStatus {
         match self.mode {
-            TraceMode::Match { status, .. } => status,
-            TraceMode::Ignore | TraceMode::Record => TraceStatus::Equal,
+            super::TraceMode::Match { status, .. } => status,
+            super::TraceMode::Ignore | super::TraceMode::Record => super::TraceStatus::Equal,
         }
     }
 
     #[must_use]
-    pub(super) const fn mode(&self) -> TraceMode {
+    pub(super) const fn mode(&self) -> super::TraceMode {
         self.mode
     }
 
-    pub(super) fn restore_mode(&mut self, mode: TraceMode) {
+    pub(super) fn restore_mode(&mut self, mode: super::TraceMode) {
         self.mode = mode;
     }
 
-    pub(super) fn record_or_match(&mut self, event: TraceEvent) {
+    pub(super) fn record_or_match(&mut self, event: super::TraceEvent) {
         match &mut self.mode {
-            TraceMode::Ignore => {}
-            TraceMode::Record => self.baseline.push(event),
-            TraceMode::Match { cursor, status } => {
-                if !matches!(*status, TraceStatus::Equal) {
+            super::TraceMode::Ignore => {}
+            super::TraceMode::Record => self.baseline.push(event),
+            super::TraceMode::Match { cursor, status } => {
+                if !matches!(*status, super::TraceStatus::Equal) {
                     return;
                 }
                 let Some(&expected) = self.baseline.get(*cursor) else {
-                    *status = TraceStatus::StrictlyBetter;
+                    *status = super::TraceStatus::StrictlyBetter;
                     return;
                 };
                 *cursor = cursor.saturating_add(1);
                 match event.cmp(&expected) {
                     cmp::Ordering::Equal => {}
-                    cmp::Ordering::Less => *status = TraceStatus::StrictlyWorse,
-                    cmp::Ordering::Greater => *status = TraceStatus::StrictlyBetter,
+                    cmp::Ordering::Less => *status = super::TraceStatus::StrictlyWorse,
+                    cmp::Ordering::Greater => *status = super::TraceStatus::StrictlyBetter,
                 }
             }
         }

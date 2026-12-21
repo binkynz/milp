@@ -3,7 +3,6 @@
 use milp_core::{clock, domain, problem};
 
 use super::super::super::{clique, indicator_shadow, math, working};
-use super::is_open_linear_row;
 
 struct TightenedRowPayload {
     terms: Vec<(u32, i64)>,
@@ -110,7 +109,7 @@ pub(in crate::replay) fn replay_coefficient_tightened(
         let Some(row) = ws.form.rows.get(r_idx).cloned() else {
             return false;
         };
-        if !is_open_linear_row(&row)
+        if !super::is_open_linear_row(&row)
             || ws.cols.eliminated.get(col_slot as usize).copied() != Some(false)
         {
             return false;

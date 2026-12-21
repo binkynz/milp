@@ -5,9 +5,12 @@ use std::collections::{BTreeSet, VecDeque};
 use milp_core::{clock, domain, problem};
 use milp_model::{ablation, policy};
 
-use super::{
-    apply_ablation_policy, detect_symmetries, factors, graph, orbitope, propagate, search, verify,
-};
+use super::factors;
+use super::graph;
+use super::orbitope;
+use super::propagate;
+use super::search;
+use super::verify;
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -99,7 +102,7 @@ fn covering_orbitope_stays_feasible_with_lex_enabled() {
     let prob = b.build().unwrap();
 
     let mut clk = test_clock();
-    let mut det = detect_symmetries(
+    let mut det = super::detect_symmetries(
         &prob,
         policy::SymmetryPolicy::default(),
         graph::DetectionContext::default(),
@@ -275,7 +278,7 @@ fn overflowing_duplicate_terms_return_error() {
             graph::GraphError::CoefficientOverflow
         );
         assert_eq!(
-            detect_symmetries(
+            super::detect_symmetries(
                 &prob,
                 policy::SymmetryPolicy::default(),
                 graph::DetectionContext::default(),
@@ -443,7 +446,7 @@ fn ablation_overrides_disable_matching_symmetry_kinds() {
     ov.disable(ablation::ComponentId::Symmetry(
         ablation::SymmetryKind::Orbitopal,
     ));
-    let p1 = apply_ablation_policy(base, &ov);
+    let p1 = super::apply_ablation_policy(base, &ov);
     assert!(p1.orbitopal.is_off());
     assert!(p1.lex.is_on());
     assert!(p1.orbital.is_on());
@@ -452,7 +455,7 @@ fn ablation_overrides_disable_matching_symmetry_kinds() {
         ablation::ComponentId::Symmetry(ablation::SymmetryKind::StaticLex),
         0,
     );
-    let p2 = apply_ablation_policy(base, &ov);
+    let p2 = super::apply_ablation_policy(base, &ov);
     assert!(p2.orbitopal.is_off());
     assert!(p2.lex.is_off());
     assert!(p2.orbital.is_on());
@@ -460,7 +463,7 @@ fn ablation_overrides_disable_matching_symmetry_kinds() {
     ov.disable(ablation::ComponentId::Symmetry(
         ablation::SymmetryKind::DynamicOrbital,
     ));
-    let p3 = apply_ablation_policy(base, &ov);
+    let p3 = super::apply_ablation_policy(base, &ov);
     assert!(p3.orbitopal.is_off());
     assert!(p3.lex.is_off());
     assert!(p3.orbital.is_off());
@@ -510,7 +513,7 @@ fn orbitope_with_disjoint_block_emits_decoupled_generators() {
     let prob = b.build().unwrap();
 
     let mut clk = test_clock();
-    let det = detect_symmetries(
+    let det = super::detect_symmetries(
         &prob,
         policy::SymmetryPolicy::default(),
         graph::DetectionContext::default(),
@@ -715,7 +718,7 @@ fn detected_generators_and_orbitope_actions_preserve_all_binary_assignments() {
         .unwrap();
     let prob = b.build().unwrap();
     let mut clk = test_clock();
-    let det = detect_symmetries(
+    let det = super::detect_symmetries(
         &prob,
         policy::SymmetryPolicy::default(),
         graph::DetectionContext::default(),

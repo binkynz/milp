@@ -6,7 +6,6 @@ use milp_heur as heur;
 use milp_model::kernel::cert_policy;
 use milp_model::policy;
 
-use super::CoordinatorState;
 use crate::branch::{candidate, reduced_costs, state};
 use crate::{self as search, node_tasks};
 
@@ -120,7 +119,7 @@ pub(crate) fn build_opt_witness(
 /// Deduces exact global reduced-cost fixings from saved root reduced costs whenever the incumbent
 /// improves, merging any strictly tighter bounds into [`CoordinatorState::global_fixings`].
 pub(crate) fn apply_incumbent_reduced_cost_fixings(
-    coord: &mut CoordinatorState,
+    coord: &mut super::CoordinatorState,
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,
     root_reduced_costs: Option<&reduced_costs::SafeReducedCostTable>,

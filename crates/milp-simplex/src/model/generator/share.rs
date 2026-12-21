@@ -1,7 +1,6 @@
 //! Deterministic multi-source share fixture generator with reachable or unreachable floors.
 
 use rand::{Rng as _, SeedableRng as _};
-use rand_chacha::ChaCha8Rng;
 
 use crate::model::fixture;
 
@@ -25,7 +24,7 @@ impl Share {
     const DEAREST: i64 = 10_000_000;
 
     pub(crate) fn instance(&self) -> fixture::Instance {
-        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(self.seed);
         let floor = match self.floor {
             Floor::Reachable => "reachable",
             Floor::Unreachable => "unreachable",

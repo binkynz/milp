@@ -17,12 +17,10 @@ use milp_core::{clock, problem, space};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
-use self::local_step::{
-    DirtyColTracker, IntegerStepView, ShiftQueueItem, SyncBuffers, WidthSyncCursor,
-    best_integer_step_for_col, bump_neighbors,
-};
-use self::prop_pass::{ShiftPropCtx, run_prop_fixing_pass};
-use crate::{self as heur, adapter_budget::split_mixed_integer_frame_budget, row_eval, verify};
+use crate as heur;
+use crate::adapter_budget;
+use crate::row_eval;
+use crate::verify;
 
 const DEFAULT_MAX_STARTS: usize = 8;
 const DEFAULT_REPAIR_PASSES: usize = 4;
@@ -68,7 +66,13 @@ pub(crate) fn run_shift_in_suite(
     let cfg = opts.cfg;
     let frame_start = clock.spent_sub_ticks();
     let mixed_split = (!opts.defer_completion)
-        .then(|| split_mixed_integer_frame_budget(km, lp_policy, cfg.frame_budget_sub_ticks))
+        .then(|| {
+            adapter_budget::split_mixed_integer_frame_budget(
+                km,
+                lp_policy,
+                cfg.frame_budget_sub_ticks,
+            )
+        })
         .flatten();
     let rule = Some(heur::RuleFamily::Shift);
     let target = verify::CompletionTarget::new(
@@ -276,7 +280,7 @@ pub(crate) fn run_shift_in_suite(
         );
         prop.rollback_to(base_prop_mark);
         if initial_prop_ok && !frame.is_expired() && !clock::CancelToken::any_cancelled(cancel) {
-            let mut prop_ctx = ShiftPropCtx {
+            let mut prop_ctx = prop_pass::ShiftPropCtx {
                 km,
                 st,
                 level_id,
@@ -284,7 +288,7 @@ pub(crate) fn run_shift_in_suite(
                 relaxed: &relaxed_vec,
                 confidence_order: relaxation.is_some() && matches!(start_idx, 0 | 5),
             };
-            let _ = run_prop_fixing_pass(
+            let _ = prop_pass::run_prop_fixing_pass(
                 &mut prop_ctx,
                 &mut active_trail,
                 &mut prop,
@@ -322,17 +326,17 @@ pub(crate) fn run_shift_in_suite(
         };
 
         let mut col_stamps = vec![0_u64; ncols];
-        let mut heap: BinaryHeap<ShiftQueueItem> = BinaryHeap::new();
-        let mut dirty = DirtyColTracker::new(ncols);
+        let mut heap: BinaryHeap<local_step::ShiftQueueItem> = BinaryHeap::new();
+        let mut dirty = local_step::DirtyColTracker::new(ncols);
         frame.record(
             clock::CounterFamily::Scan,
             u64::try_from(ncols.saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
         );
         let width_sync_stride = DEFAULT_WIDTH_SYNC_STRIDE;
-        let mut sync_cursor = WidthSyncCursor::new(width_sync_stride);
+        let mut sync_cursor = local_step::WidthSyncCursor::new(width_sync_stride);
 
         if !inc.is_all_satisfied() {
-            let step_view = IntegerStepView {
+            let step_view = local_step::IntegerStepView {
                 km,
                 inc: &inc,
                 obj_coeffs: &obj_coeffs,
@@ -345,9 +349,9 @@ pub(crate) fn run_shift_in_suite(
                 frame.record(clock::CounterFamily::Polish, 1);
                 let cur_v = vals.get(c).copied().unwrap_or(0);
                 if let Some((improv, neg_obj, next_v)) =
-                    best_integer_step_for_col(&step_view, c, cur_v, cbox, &mut frame)
+                    local_step::best_integer_step_for_col(&step_view, c, cur_v, cbox, &mut frame)
                 {
-                    heap.push(ShiftQueueItem {
+                    heap.push(local_step::ShiftQueueItem {
                         score_improvement: improv,
                         neg_obj_gain: neg_obj,
                         rev_col: ncols.saturating_sub(c),
@@ -365,7 +369,7 @@ pub(crate) fn run_shift_in_suite(
                     break;
                 }
                 if move_idx % width_stride == 0 {
-                    let mut buf = SyncBuffers {
+                    let mut buf = local_step::SyncBuffers {
                         vals: &mut vals,
                         inc: &mut inc,
                         col_stamps: &mut col_stamps,
@@ -387,7 +391,7 @@ pub(crate) fn run_shift_in_suite(
                         u64::try_from(deg.max(1)).unwrap_or(1)
                     });
                     frame.record(clock::CounterFamily::Polish, eval_work);
-                    let step_view = IntegerStepView {
+                    let step_view = local_step::IntegerStepView {
                         km,
                         inc: &inc,
                         obj_coeffs: &obj_coeffs,
@@ -396,9 +400,11 @@ pub(crate) fn run_shift_in_suite(
                     if let (Some(&cur_v), Some(cbox), Some(&stamp)) =
                         (vals.get(dc), eval_boxes.get(dc), col_stamps.get(dc))
                         && let Some((improv, neg_obj, next_v)) =
-                            best_integer_step_for_col(&step_view, dc, cur_v, cbox, &mut frame)
+                            local_step::best_integer_step_for_col(
+                                &step_view, dc, cur_v, cbox, &mut frame,
+                            )
                     {
-                        heap.push(ShiftQueueItem {
+                        heap.push(local_step::ShiftQueueItem {
                             score_improvement: improv,
                             neg_obj_gain: neg_obj,
                             rev_col: ncols.saturating_sub(dc),
@@ -425,7 +431,7 @@ pub(crate) fn run_shift_in_suite(
                     *slot_ref = top.next_val;
                 }
                 inc.update_column(km, top.col, cur_v, top.next_val, &vals, &mut frame);
-                bump_neighbors(km, top.col, &mut col_stamps, &mut dirty, &mut frame);
+                local_step::bump_neighbors(km, top.col, &mut col_stamps, &mut dirty, &mut frame);
             }
         }
 
@@ -860,7 +866,7 @@ mod tests {
 
     #[test]
     fn dirty_col_tracker_deduplicates_within_epoch_and_survives_wraparound() {
-        let mut tracker = super::DirtyColTracker::new(4);
+        let mut tracker = super::local_step::DirtyColTracker::new(4);
         assert!(tracker.push(1));
         assert!(!tracker.push(1));
         assert!(tracker.push(3));

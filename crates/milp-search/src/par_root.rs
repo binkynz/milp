@@ -10,8 +10,6 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session, verify};
 use milp_model::policy;
 
-use self::opening::{OpeningOutcome, run_opening_lp};
-use self::rounds::run_parallel_rounds;
 use crate as search;
 use crate::branch::{reduced_costs, state};
 
@@ -105,15 +103,15 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
         candidate_ray: None,
     };
 
-    let acc = match run_opening_lp(
+    let acc = match opening::run_opening_lp(
         &req_in,
         &mut targets,
         pre_lp_seed,
         initial,
         effective_workers,
     )? {
-        OpeningOutcome::Done(out) => return Ok(out),
-        OpeningOutcome::Continue(acc) => *acc,
+        opening::OpeningOutcome::Done(out) => return Ok(out),
+        opening::OpeningOutcome::Continue(acc) => *acc,
     };
 
     if let clock::CheckOutcome::Stop(reason) =
@@ -143,7 +141,7 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
         )));
     }
 
-    run_parallel_rounds(&req_in, &mut targets, acc, effective_workers)
+    rounds::run_parallel_rounds(&req_in, &mut targets, acc, effective_workers)
 }
 
 #[cfg(test)]
@@ -158,14 +156,7 @@ mod tests {
     use milp_model::lp_bridge::{direct, session};
     use milp_model::policy;
 
-    use super::steering::{
-        Pass2ResumeOutcome, ROOT_PARALLEL_THRESHOLD_TICKS, SINGLE_THREAD_LP_BURST_TICKS,
-        STEERING_CLIQUE_CAP_TICKS, STEERING_COMP_CAP_TICKS, STEERING_CONSTRUCTIVE_CAP_TICKS,
-        STEERING_DIVE_CAP_TICKS, STEERING_JUMP_CAP_TICKS, STEERING_TOTAL_CAP_TICKS,
-        SteeringRequest, build_role_plan, par_root_round_lp_cap_sub_ticks,
-        run_single_thread_steering_heuristics, single_thread_steering_passes,
-        solve_pass2_with_optional_presolve_resume,
-    };
+    use super::steering;
     use crate::branch::{reduced_costs, state};
     use crate::{self as search, root_cuts};
 
@@ -243,7 +234,7 @@ mod tests {
             primary_lp.tableau(&prob).is_some(),
             "primary_lp must inherit Worker 0's live factored LpSession when CutLoop settles"
         );
-        let roles_r1 = build_role_plan(2, &mip_policy.search.par_root, false);
+        let roles_r1 = steering::build_role_plan(2, &mip_policy.search.par_root, false);
         assert_eq!(
             roles_r1,
             vec![
@@ -337,9 +328,13 @@ mod tests {
 
     #[test]
     fn single_thread_lp_burst_decouples_from_root_parallel_threshold() {
-        assert_eq!(ROOT_PARALLEL_THRESHOLD_TICKS, 2_048);
-        assert_eq!(SINGLE_THREAD_LP_BURST_TICKS, 4_096);
-        const { assert!(SINGLE_THREAD_LP_BURST_TICKS > ROOT_PARALLEL_THRESHOLD_TICKS) };
+        assert_eq!(steering::ROOT_PARALLEL_THRESHOLD_TICKS, 2_048);
+        assert_eq!(steering::SINGLE_THREAD_LP_BURST_TICKS, 4_096);
+        const {
+            assert!(
+                steering::SINGLE_THREAD_LP_BURST_TICKS > steering::ROOT_PARALLEL_THRESHOLD_TICKS
+            )
+        };
     }
 
     #[test]
@@ -525,8 +520,8 @@ mod tests {
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let mut h_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
         let mut h_heur_delta = scheduler::SchedulerDelta::new();
-        let _ = run_single_thread_steering_heuristics(
-            SteeringRequest {
+        let _ = steering::run_single_thread_steering_heuristics(
+            steering::SteeringRequest {
                 ctx: &ctx,
                 mip_policy: &mip_policy,
                 steering_primals: None,
@@ -712,9 +707,9 @@ mod tests {
                     run_with_limit(None, with_inc, workers);
                 assert!(matches!(out_inf, super::ParRootOutcome::ContinueToCuts(_)));
                 let burst_sub = policy::DetBudget::from_ticks(if workers > 1 {
-                    ROOT_PARALLEL_THRESHOLD_TICKS
+                    steering::ROOT_PARALLEL_THRESHOLD_TICKS
                 } else {
-                    SINGLE_THREAD_LP_BURST_TICKS
+                    steering::SINGLE_THREAD_LP_BURST_TICKS
                 })
                 .sub_ticks();
                 // Pick L strictly below both `burst_sub` and `ticks_inf * 2`, and verify L >= ticks_inf
@@ -912,11 +907,14 @@ mod tests {
         for (idx, &exp_ticks) in expected.iter().enumerate() {
             let round = u32::try_from(idx).unwrap_or(u32::MAX);
             assert_eq!(
-                par_root_round_lp_cap_sub_ticks(round, None),
+                steering::par_root_round_lp_cap_sub_ticks(round, None),
                 ticks(exp_ticks)
             );
             assert_eq!(
-                par_root_round_lp_cap_sub_ticks(round, Some(policy::DetBudget::from_ticks(768))),
+                steering::par_root_round_lp_cap_sub_ticks(
+                    round,
+                    Some(policy::DetBudget::from_ticks(768))
+                ),
                 ticks(exp_ticks.min(768))
             );
         }
@@ -928,11 +926,11 @@ mod tests {
         let default_roles = policy::RootRolePolicy::default();
         for has_inc in [false, true] {
             let [(clique_cap, _), (jump_cap, _), (cons_cap, _), (dive_cap, _)] =
-                single_thread_steering_passes(&default_roles, has_inc);
-            assert!(clique_cap > 0 && clique_cap <= ticks(STEERING_CLIQUE_CAP_TICKS));
-            assert!(jump_cap > 0 && jump_cap <= ticks(STEERING_JUMP_CAP_TICKS));
-            assert!(cons_cap > 0 && cons_cap <= ticks(STEERING_CONSTRUCTIVE_CAP_TICKS));
-            assert!(dive_cap > 0 && dive_cap <= ticks(STEERING_DIVE_CAP_TICKS));
+                steering::single_thread_steering_passes(&default_roles, has_inc);
+            assert!(clique_cap > 0 && clique_cap <= ticks(steering::STEERING_CLIQUE_CAP_TICKS));
+            assert!(jump_cap > 0 && jump_cap <= ticks(steering::STEERING_JUMP_CAP_TICKS));
+            assert!(cons_cap > 0 && cons_cap <= ticks(steering::STEERING_CONSTRUCTIVE_CAP_TICKS));
+            assert!(dive_cap > 0 && dive_cap <= ticks(steering::STEERING_DIVE_CAP_TICKS));
         }
 
         let mut boosted = default_roles;
@@ -940,18 +938,18 @@ mod tests {
         boosted.constructive = policy::RootRoleShare::new(1_000, 100_000, 100_000);
         boosted.dive_secondary = policy::RootRoleShare::new(1_000, 100_000, 100_000);
         let [(clique_cap, _), (jump_cap, _), (cons_cap, _), (dive_cap, _)] =
-            single_thread_steering_passes(&boosted, false);
-        assert_eq!(clique_cap, ticks(STEERING_CLIQUE_CAP_TICKS));
-        assert_eq!(jump_cap, ticks(STEERING_JUMP_CAP_TICKS));
-        assert_eq!(cons_cap, ticks(STEERING_CONSTRUCTIVE_CAP_TICKS));
-        assert_eq!(dive_cap, ticks(STEERING_DIVE_CAP_TICKS));
+            steering::single_thread_steering_passes(&boosted, false);
+        assert_eq!(clique_cap, ticks(steering::STEERING_CLIQUE_CAP_TICKS));
+        assert_eq!(jump_cap, ticks(steering::STEERING_JUMP_CAP_TICKS));
+        assert_eq!(cons_cap, ticks(steering::STEERING_CONSTRUCTIVE_CAP_TICKS));
+        assert_eq!(dive_cap, ticks(steering::STEERING_DIVE_CAP_TICKS));
 
         let mut zeroed = default_roles;
         zeroed.jump = policy::RootRoleShare::new(0, 1_000, 1_000);
         zeroed.constructive = policy::RootRoleShare::new(0, 1_000, 1_000);
         zeroed.dive_secondary = policy::RootRoleShare::new(0, 1_000, 1_000);
         let [(clique_cap, _), (jump_cap, _), (cons_cap, _), (dive_cap, _)] =
-            single_thread_steering_passes(&zeroed, false);
+            steering::single_thread_steering_passes(&zeroed, false);
         assert_eq!(clique_cap, 0);
         assert_eq!(jump_cap, 0);
         assert_eq!(cons_cap, 0);
@@ -962,18 +960,18 @@ mod tests {
         zero_cap.constructive = policy::RootRoleShare::new(120, 0, 0);
         zero_cap.dive_secondary = policy::RootRoleShare::new(60, 1_000, 0);
         let [(z_clique, _), (z_jump, _), (z_cons, _), (z_dive, _)] =
-            single_thread_steering_passes(&zero_cap, false);
+            steering::single_thread_steering_passes(&zero_cap, false);
         assert_eq!(z_clique, 0);
         assert_eq!(z_jump, 0);
         assert_eq!(z_cons, 0);
         assert!(z_dive > 0);
         let [(zi_clique, _), (zi_jump, _), (zi_cons, _), (zi_dive, _)] =
-            single_thread_steering_passes(&zero_cap, true);
+            steering::single_thread_steering_passes(&zero_cap, true);
         assert_eq!(zi_clique, 0);
         assert!(zi_jump > 0);
         assert_eq!(zi_cons, 0);
         assert_eq!(zi_dive, 0);
-        const { assert!(STEERING_TOTAL_CAP_TICKS >= STEERING_COMP_CAP_TICKS) };
+        const { assert!(steering::STEERING_TOTAL_CAP_TICKS >= steering::STEERING_COMP_CAP_TICKS) };
     }
 
     #[test]
@@ -1251,7 +1249,7 @@ mod tests {
                 found_pending = true;
                 let t_pass2_ok = clk_ok.spent_sub_ticks();
                 let mut delta_ok = metrics::MetricsDelta::new();
-                let pass2_ok = solve_pass2_with_optional_presolve_resume(
+                let pass2_ok = steering::solve_pass2_with_optional_presolve_resume(
                     &mut lp_ok,
                     full_req,
                     None,
@@ -1260,7 +1258,7 @@ mod tests {
                     &mut delta_ok,
                 )
                 .expect("pass2 ok");
-                assert_eq!(pass2_ok.mode, Pass2ResumeOutcome::ResumedActive);
+                assert_eq!(pass2_ok.mode, steering::Pass2ResumeOutcome::ResumedActive);
                 let session::LpOutcome::Optimal {
                     safe_bound: Some(opt_sb),
                     ..
@@ -1287,7 +1285,7 @@ mod tests {
                     ..full_req
                 };
                 let mut delta_3q = metrics::MetricsDelta::new();
-                let pass2_3q = solve_pass2_with_optional_presolve_resume(
+                let pass2_3q = steering::solve_pass2_with_optional_presolve_resume(
                     &mut lp_3q,
                     req_3q,
                     None,
@@ -1315,7 +1313,7 @@ mod tests {
                 let req_tiny =
                     root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), Some(1));
                 let mut delta_exp = metrics::MetricsDelta::new();
-                let pass2_exp = solve_pass2_with_optional_presolve_resume(
+                let pass2_exp = steering::solve_pass2_with_optional_presolve_resume(
                     &mut lp_exp,
                     req_tiny,
                     Some(1),
@@ -1324,7 +1322,7 @@ mod tests {
                     &mut delta_exp,
                 )
                 .expect("pass2 exp");
-                assert_eq!(pass2_exp.mode, Pass2ResumeOutcome::ResumedExpired);
+                assert_eq!(pass2_exp.mode, steering::Pass2ResumeOutcome::ResumedExpired);
                 assert_eq!(delta_exp.lp_solves, 0);
                 assert!(matches!(
                     pass2_exp.outcome,
@@ -1351,7 +1349,7 @@ mod tests {
                     ..full_req
                 };
                 let mut delta_piv = metrics::MetricsDelta::new();
-                let pass2_piv = solve_pass2_with_optional_presolve_resume(
+                let pass2_piv = steering::solve_pass2_with_optional_presolve_resume(
                     &mut lp_piv,
                     req_piv1,
                     None,
@@ -1371,7 +1369,8 @@ mod tests {
                         bound: None,
                     }
                 ));
-                let Pass2ResumeOutcome::ResumedBudget(Some(lifted_piv)) = pass2_piv.mode else {
+                let steering::Pass2ResumeOutcome::ResumedBudget(Some(lifted_piv)) = pass2_piv.mode
+                else {
                     panic!(
                         "expected ResumedBudget(Some(..)) on pivot-limited resume, got {:?}",
                         pass2_piv.mode
@@ -1396,7 +1395,7 @@ mod tests {
                 let req_work =
                     root_cuts::root_lp_request(&mip_pol, prob.constraints().len(), Some(work_cap));
                 let mut delta_work = metrics::MetricsDelta::new();
-                let pass2_work = solve_pass2_with_optional_presolve_resume(
+                let pass2_work = steering::solve_pass2_with_optional_presolve_resume(
                     &mut lp_work,
                     req_work,
                     Some(work_cap),
@@ -1414,7 +1413,9 @@ mod tests {
                         bound: None,
                     }
                 ));
-                if let Pass2ResumeOutcome::ResumedBudget(Some(lifted_work)) = pass2_work.mode {
+                if let steering::Pass2ResumeOutcome::ResumedBudget(Some(lifted_work)) =
+                    pass2_work.mode
+                {
                     assert!(matches!(
                         lifted_work.compare(&opt_sb.value()),
                         Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
@@ -1422,8 +1423,8 @@ mod tests {
                 } else {
                     assert!(matches!(
                         pass2_work.mode,
-                        Pass2ResumeOutcome::ResumedBudget(None)
-                            | Pass2ResumeOutcome::ResumedExpired
+                        steering::Pass2ResumeOutcome::ResumedBudget(None)
+                            | steering::Pass2ResumeOutcome::ResumedExpired
                     ));
                 }
                 break;

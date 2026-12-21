@@ -459,7 +459,6 @@ impl breakpoint::Breakpoints {
 
 #[cfg(test)]
 mod tests {
-    use super::{Filter, SCAN_ALL, SCAN_BOUNDED};
     use crate::dual::{ratio, ratio_breakpoints as breakpoint};
     use crate::sparse::scattered;
     use crate::{session, slot, state};
@@ -476,14 +475,14 @@ mod tests {
             limits: ratio::Limits,
         ) -> Result<breakpoint::Scan, session::InvariantError> {
             self.clear();
-            let mut filter = Filter::new();
+            let mut filter = super::Filter::new();
             let bounded = row.is_dense_tidy()
                 || row.keys_slice().len() >= breakpoint::Breakpoints::BOUNDED_MIN_KEYS;
             if bounded {
                 breakpoint::Breakpoints::probe(row, state, (direction, limits), &mut filter);
-                self.scan::<SCAN_BOUNDED>(row, state, (direction, limits), &mut filter)?;
+                self.scan::<{ super::SCAN_BOUNDED }>(row, state, (direction, limits), &mut filter)?;
             } else {
-                self.scan::<SCAN_ALL>(row, state, (direction, limits), &mut filter)?;
+                self.scan::<{ super::SCAN_ALL }>(row, state, (direction, limits), &mut filter)?;
             }
             Ok(self.finish_bounded(filter))
         }

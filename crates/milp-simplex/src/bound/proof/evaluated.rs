@@ -4,16 +4,15 @@ use std::cmp::Ordering;
 
 use milp_exact::value;
 
-use super::Evaluated;
 use crate::bound::{self, correction, effort, evaluation, listing, multiplier};
 use crate::index::{self, Key as _};
 use crate::model::{self, column, row};
 use crate::sparse::scattered;
 use crate::{scale, session, slot, state};
 
-impl Evaluated {
-    pub(crate) fn new(rows: u32, columns: u32) -> Evaluated {
-        Evaluated {
+impl super::Evaluated {
+    pub(crate) fn new(rows: u32, columns: u32) -> super::Evaluated {
+        super::Evaluated {
             multipliers: multiplier::Multipliers::new(rows),
             evaluation: evaluation::Evaluation::new(rows, columns),
             reading: None,

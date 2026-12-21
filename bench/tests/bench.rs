@@ -333,9 +333,6 @@ ENDATA
 
 #[test]
 fn mps_checker_honors_objname_with_multiple_free_rows() {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
-
     let text = "\
 NAME          MULTI_N
 OBJSENSE
@@ -359,7 +356,9 @@ ENDATA
 ";
     let mps = milp_format::mps::Mps::parse(text).unwrap();
     let checker = milp_bench::checker::mps::MpsChecker::new(&mps);
-    let rat = |n: i64, d: i64| BigRational::new(BigInt::from(n), BigInt::from(d));
+    let rat = |n: i64, d: i64| {
+        num_rational::BigRational::new(num_bigint::BigInt::from(n), num_bigint::BigInt::from(d))
+    };
 
     // At x = (1, 0): OBJ2 = 2*1 - 3 = -1 (whereas OBJ1 would be 100*1 - 7 = 93).
     let val = checker.check_feasible(&[rat(1, 1), rat(0, 1)]).unwrap();
@@ -400,9 +399,6 @@ ENDATA
 
 #[test]
 fn mps_checker_honors_custom_infinity_on_rows_and_bounds() {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
-
     let text = "\
 NAME          CUSTOM_INF
 ROWS
@@ -425,7 +421,7 @@ ENDATA
     assert_eq!(sides.get(1).unwrap().upper(), None);
 
     let checker = milp_bench::checker::mps::MpsChecker::new(&mps);
-    let rat = |n: i64| BigRational::from_integer(BigInt::from(n));
+    let rat = |n: i64| num_rational::BigRational::from_integer(num_bigint::BigInt::from(n));
     // With infinity = 100, both R1 <= 100 and X1 <= 100 are treated as open upper sides.
     assert_eq!(checker.check_feasible(&[rat(250)]).unwrap(), rat(250));
 
@@ -474,13 +470,10 @@ ENDATA
 
 #[test]
 fn milp_checker_rejects_out_of_range_indicator_literal_and_checks_all_levels() {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
-
     use milp_core::domain;
-    use milp_core::problem::{Problem, column, constraint, metadata, objective};
+    use milp_core::problem::{self, column, constraint, metadata, objective};
 
-    let rat = |n: i64| BigRational::from_integer(BigInt::from(n));
+    let rat = |n: i64| num_rational::BigRational::from_integer(num_bigint::BigInt::from(n));
 
     // 1. Out-of-range indicator literal slot must fail loudly (not substitute 0).
     let bin_bounds = domain::Bounds::new(0, 1).unwrap();
@@ -498,7 +491,7 @@ fn milp_checker_rejects_out_of_range_indicator_literal_and_checks_all_levels() {
         bad_ind,
         constraint::Origin::Model(constraint::Tag::new(0)),
     )]);
-    let bad_ind_prob = Problem::new(
+    let bad_ind_prob = problem::Problem::new(
         cols,
         cons,
         objective::Objectives::default(),
@@ -543,7 +536,7 @@ fn milp_checker_rejects_out_of_range_indicator_literal_and_checks_all_levels() {
             ),
         ],
     );
-    let ml_prob = Problem::new(
+    let ml_prob = problem::Problem::new(
         two_cols.clone(),
         constraint::Constraints::default(),
         objs,
@@ -608,7 +601,7 @@ fn milp_checker_rejects_out_of_range_indicator_literal_and_checks_all_levels() {
             ),
         ],
     );
-    let bad_ml_prob = Problem::new(
+    let bad_ml_prob = problem::Problem::new(
         two_cols,
         constraint::Constraints::default(),
         bad_objs,
@@ -647,7 +640,7 @@ fn milp_checker_rejects_out_of_range_indicator_literal_and_checks_all_levels() {
             objective::Position::Last,
         )],
     );
-    let mixed_prob = Problem::new(
+    let mixed_prob = problem::Problem::new(
         mixed_cols,
         constraint::Constraints::default(),
         mixed_objs,
@@ -655,9 +648,11 @@ fn milp_checker_rejects_out_of_range_indicator_literal_and_checks_all_levels() {
         metadata::PriorityOrder::default(),
         metadata::Annotations::default(),
     );
-    let half = BigRational::new(BigInt::from(1), BigInt::from(2));
+    let half =
+        num_rational::BigRational::new(num_bigint::BigInt::from(1), num_bigint::BigInt::from(2));
     // 3*2 + 5*(1/2) + 1 = 9 + 1/2 = 19/2
-    let expected = BigRational::new(BigInt::from(19), BigInt::from(2));
+    let expected =
+        num_rational::BigRational::new(num_bigint::BigInt::from(19), num_bigint::BigInt::from(2));
     let got = milp_bench::checker::MilpChecker::check_problem(
         &mixed_prob,
         &[rat(2), half],
@@ -927,7 +922,7 @@ fn bench_diff_reports_integrals_tree_estimates_and_budget_overruns() {
 
 #[test]
 fn settings_json_ablation_overrides_run_multilevel_exact() {
-    use milp_model::ablation::{ComponentId, CutFamily, HeurRuleId};
+    use milp_model::ablation;
 
     let dir = temp_dir("ablation_settings");
     let settings_json = dir.join("ablation.json");
@@ -941,11 +936,13 @@ fn settings_json_ablation_overrides_run_multilevel_exact() {
     fs::write(&settings_json, json).unwrap();
 
     let settings = milp_bench::load_settings_json(&settings_json).unwrap();
-    let ablation = settings.ablation.as_ref().unwrap();
-    assert!(!ablation.is_enabled(ComponentId::Cut(CutFamily::Gomory)));
-    assert!(!ablation.is_enabled(ComponentId::Heur(HeurRuleId::FeasibilityPump)));
+    let ab = settings.ablation.as_ref().unwrap();
+    assert!(!ab.is_enabled(ablation::ComponentId::Cut(ablation::CutFamily::Gomory)));
+    assert!(!ab.is_enabled(ablation::ComponentId::Heur(
+        ablation::HeurRuleId::FeasibilityPump
+    )));
     assert_eq!(
-        ablation.scale_per_mille(ComponentId::Cut(CutFamily::Knapsack)),
+        ab.scale_per_mille(ablation::ComponentId::Cut(ablation::CutFamily::Knapsack)),
         500
     );
     let default_opts = milp::options::Options::default();

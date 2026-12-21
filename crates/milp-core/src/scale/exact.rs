@@ -5,9 +5,7 @@ use std::cmp::Ordering;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-use num_traits::{One, Signed, ToPrimitive, Zero};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::{decimal, integer, number};
 
@@ -17,9 +15,9 @@ const SNAPPED_DROP_ORDER: i64 = -10;
 
 #[derive(Clone)]
 pub(super) struct ColumnScalingEntry {
-    pub(super) scale: BigInt,
-    pub(super) lower: Option<BigInt>,
-    pub(super) upper: Option<BigInt>,
+    pub(super) scale: num_bigint::BigInt,
+    pub(super) lower: Option<num_bigint::BigInt>,
+    pub(super) upper: Option<num_bigint::BigInt>,
     pub(super) kind: raw::RawVarKind,
     pub(super) name: String,
 }
@@ -37,22 +35,25 @@ pub(super) enum GcdPolicy {
 
 #[derive(Clone)]
 pub(super) enum RowShape {
-    Equal(BigInt),
-    AtLeast(BigInt),
-    AtMost(BigInt),
-    Between { lower: BigInt, upper: BigInt },
+    Equal(num_bigint::BigInt),
+    AtLeast(num_bigint::BigInt),
+    AtMost(num_bigint::BigInt),
+    Between {
+        lower: num_bigint::BigInt,
+        upper: num_bigint::BigInt,
+    },
 }
 
 pub(super) struct RowScalingEntry {
-    pub(super) terms: Vec<(usize, BigInt)>,
+    pub(super) terms: Vec<(usize, num_bigint::BigInt)>,
     pub(super) shape: RowShape,
     pub(super) gcd: GcdPolicy,
 }
 
 pub(super) struct ObjectiveScalingEntry {
-    pub(super) terms: Vec<(usize, BigInt)>,
-    pub(super) mul: BigInt,
-    pub(super) div: BigInt,
+    pub(super) terms: Vec<(usize, num_bigint::BigInt)>,
+    pub(super) mul: num_bigint::BigInt,
+    pub(super) div: num_bigint::BigInt,
     pub(super) gcd: GcdPolicy,
 }
 
@@ -71,7 +72,7 @@ pub(super) fn check_abort(abort: Option<&AtomicBool>) -> Result<(), scale::Scale
     Ok(())
 }
 
-pub(super) fn big_within_i64(value: &BigInt, limit: i64) -> Option<i64> {
+pub(super) fn big_within_i64(value: &num_bigint::BigInt, limit: i64) -> Option<i64> {
     value
         .to_i64()
         .filter(|v| v.unsigned_abs() <= limit.unsigned_abs())
@@ -106,17 +107,17 @@ pub(super) fn scale_columns(
             raw::RawVarKind::Integer => {
                 let lo = lo_rat.as_ref().map(number::Rational::ceil_bigint);
                 let hi = hi_rat.as_ref().map(number::Rational::floor_bigint);
-                (BigInt::one(), lo, hi)
+                (num_bigint::BigInt::one(), lo, hi)
             }
             raw::RawVarKind::Continuous => {
-                let mut col_denom_lcm = BigInt::one();
+                let mut col_denom_lcm = num_bigint::BigInt::one();
                 for side in [&lo_rat, &hi_rat].into_iter().flatten() {
                     let big = side.to_big_rational();
                     if !big.denom().is_one() {
                         col_denom_lcm = integer::lcm_bigint(&col_denom_lcm, big.denom());
                     }
                 }
-                let scale_rat = BigRational::from_integer(col_denom_lcm.clone());
+                let scale_rat = num_rational::BigRational::from_integer(col_denom_lcm.clone());
                 let lo = lo_rat.map(|r| (r.into_big_rational() * &scale_rat).to_integer());
                 let hi = hi_rat.map(|r| (r.into_big_rational() * &scale_rat).to_integer());
                 (col_denom_lcm, lo, hi)
@@ -159,7 +160,7 @@ pub(super) fn build_integer_matrix(
         if r_idx & 0x7F == 0 {
             check_abort(abort)?;
         }
-        let mut lcm = BigInt::one();
+        let mut lcm = num_bigint::BigInt::one();
         let mut rat_terms = Vec::with_capacity(row.terms.len());
         for (c, dec) in &row.terms {
             if dec.is_zero() {
@@ -199,7 +200,7 @@ pub(super) fn build_integer_matrix(
         } else {
             GcdPolicy::Always
         };
-        let lcm_rat = BigRational::from_integer(lcm);
+        let lcm_rat = num_rational::BigRational::from_integer(lcm);
         let mut int_terms = Vec::with_capacity(rat_terms.len());
         for (c, rat) in rat_terms {
             let val = (rat * &lcm_rat).to_integer();
@@ -250,7 +251,7 @@ pub(super) fn build_integer_matrix(
 
     for (o_idx, obj) in model.objectives.iter().enumerate() {
         check_abort(abort)?;
-        let mut lcm = BigInt::one();
+        let mut lcm = num_bigint::BigInt::one();
         let mut rat_terms = Vec::with_capacity(obj.terms.len());
         for (c, dec) in &obj.terms {
             if dec.is_zero() {
@@ -281,7 +282,7 @@ pub(super) fn build_integer_matrix(
         } else {
             GcdPolicy::Always
         };
-        let lcm_rat = BigRational::from_integer(lcm.clone());
+        let lcm_rat = num_rational::BigRational::from_integer(lcm.clone());
         let mut int_terms = Vec::with_capacity(rat_terms.len());
         for (c, rat) in rat_terms {
             let val = (rat * &lcm_rat).to_integer();
@@ -304,7 +305,7 @@ pub(super) fn build_integer_matrix(
         objs.push(ObjectiveScalingEntry {
             terms: int_terms,
             mul: lcm,
-            div: BigInt::one(),
+            div: num_bigint::BigInt::one(),
             gcd,
         });
     }
@@ -322,16 +323,16 @@ pub(super) fn reduce_rows_and_objectives(
     policy: GcdPolicy,
     abort: Option<&AtomicBool>,
 ) -> Result<(), scale::ScaleError> {
-    let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
-    let one = BigInt::one();
+    let coeff_big = num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT);
+    let one = num_bigint::BigInt::one();
     let reduce_all = policy == GcdPolicy::Always;
 
     for (r_idx, row) in matrix.rows.iter_mut().enumerate() {
         if r_idx & 0x7F == 0 {
             check_abort(abort)?;
         }
-        let mut g = BigInt::zero();
-        let mut max_abs = BigInt::zero();
+        let mut g = num_bigint::BigInt::zero();
+        let mut max_abs = num_bigint::BigInt::zero();
         for (_, v) in row.terms.iter() {
             let av = v.abs();
             if av > max_abs {
@@ -375,8 +376,8 @@ pub(super) fn reduce_rows_and_objectives(
         if o_idx & 0x7F == 0 {
             check_abort(abort)?;
         }
-        let mut g = BigInt::zero();
-        let mut max_abs = BigInt::zero();
+        let mut g = num_bigint::BigInt::zero();
+        let mut max_abs = num_bigint::BigInt::zero();
         for (_, v) in obj.terms.iter() {
             let av = v.abs();
             if av > max_abs {
@@ -496,11 +497,14 @@ pub(super) fn snap_raw_model(
     )?)
 }
 
-fn div_mod_floor_big(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) {
+fn div_mod_floor_big(
+    a: &num_bigint::BigInt,
+    b: &num_bigint::BigInt,
+) -> (num_bigint::BigInt, num_bigint::BigInt) {
     let q = a / b;
     let r = a % b;
     if !r.is_zero() && (r.is_negative() != b.is_negative()) {
-        (q - BigInt::one(), r + b)
+        (q - num_bigint::BigInt::one(), r + b)
     } else {
         (q, r)
     }
@@ -534,10 +538,10 @@ fn round_on_quantum(
     else {
         return Ok(decimal::Decimal::integer(0));
     };
-    let divisor = BigInt::from(10).pow(places);
+    let divisor = num_bigint::BigInt::from(10).pow(places);
     let (quotient, remainder) = div_mod_floor_big(&value.mantissa(), &divisor);
-    let twice: BigInt = remainder * 2;
-    let is_odd = !(&quotient % BigInt::from(2)).is_zero();
+    let twice: num_bigint::BigInt = remainder * 2;
+    let is_odd = !(&quotient % num_bigint::BigInt::from(2)).is_zero();
     let up = match twice.cmp(&divisor) {
         Ordering::Greater => true,
         Ordering::Equal => is_odd,

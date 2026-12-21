@@ -1,7 +1,6 @@
 //! Steepest-edge and Devex weight update and rectification kernels for [`EdgeWeights`].
 
-use super::state::WeightReset;
-use super::{EdgeWeights, WEIGHT_FLOOR};
+use super::state;
 use crate::basis;
 use crate::index::Key as _;
 use crate::state::{self as solver_state, partition};
@@ -13,7 +12,7 @@ const DEVEX_RECTIFY_RATIO: f64 = 16.0;
 /// Dimensionless PSE drift ratio (`gamma_exact` vs `gamma_stored`) triggering conservative reset.
 const PSE_DRIFT_RESET_RATIO: f64 = 64.0;
 
-impl EdgeWeights {
+impl super::EdgeWeights {
     pub(super) fn update_pse(
         &mut self,
         basis: &mut basis::Basis,
@@ -29,19 +28,19 @@ impl EdgeWeights {
         let (gamma_e_exact, col_scans) = {
             let col = basis.workspace().column();
             let norm_sq: f64 = col.entries().map(|(_, a)| a * a).sum();
-            ((1.0 + norm_sq).max(WEIGHT_FLOOR), col.count() as u64)
+            ((1.0 + norm_sq).max(super::WEIGHT_FLOOR), col.count() as u64)
         };
         let gamma_e_stored = self
             .norms
             .weights
             .get(entering)
             .copied()
-            .unwrap_or(WEIGHT_FLOOR);
+            .unwrap_or(super::WEIGHT_FLOOR);
         if !gamma_e_exact.is_finite()
             || !gamma_e_stored.is_finite()
             || (gamma_e_exact / gamma_e_stored > PSE_DRIFT_RESET_RATIO && gamma_e_stored > 2.0)
         {
-            self.norms.pending_reset = WeightReset::Pending;
+            self.norms.pending_reset = state::WeightReset::Pending;
         }
 
         basis
@@ -63,8 +62,12 @@ impl EdgeWeights {
         if let Some(dst) = self.norms.weights.get_mut(leaving_var) {
             let next = (gamma_e_exact * inv_p_sq)
                 .max(1.0 + inv_p_sq)
-                .max(WEIGHT_FLOOR);
-            *dst = if next.is_finite() { next } else { WEIGHT_FLOOR };
+                .max(super::WEIGHT_FLOOR);
+            *dst = if next.is_finite() {
+                next
+            } else {
+                super::WEIGHT_FLOOR
+            };
         }
 
         let u_row = basis.workspace().row();
@@ -77,11 +80,11 @@ impl EdgeWeights {
             let slot_w = self.norms.weights.get_mut(var).ok_or(missing)?;
             let updated = (*slot_w - 2.0 * r_j * t_j + r_j * r_j * gamma_e_exact)
                 .max(1.0 + r_j * r_j)
-                .max(WEIGHT_FLOOR);
+                .max(super::WEIGHT_FLOOR);
             *slot_w = if updated.is_finite() {
                 updated
             } else {
-                WEIGHT_FLOOR
+                super::WEIGHT_FLOOR
             };
         }
         self.stats.update_ops = self
@@ -130,7 +133,7 @@ impl EdgeWeights {
             .weights
             .get(entering)
             .copied()
-            .unwrap_or(WEIGHT_FLOOR);
+            .unwrap_or(super::WEIGHT_FLOOR);
         if !s_ref.is_finite()
             || !w_e.is_finite()
             || s_ref <= 0.0
@@ -142,8 +145,12 @@ impl EdgeWeights {
 
         let inv_p = 1.0 / alpha_p;
         if let Some(dst) = self.norms.weights.get_mut(leaving_var) {
-            let next = (s_ref * inv_p * inv_p).max(WEIGHT_FLOOR);
-            *dst = if next.is_finite() { next } else { WEIGHT_FLOOR };
+            let next = (s_ref * inv_p * inv_p).max(super::WEIGHT_FLOOR);
+            *dst = if next.is_finite() {
+                next
+            } else {
+                super::WEIGHT_FLOOR
+            };
         }
 
         let row = basis.workspace().row();
@@ -152,7 +159,7 @@ impl EdgeWeights {
                 continue;
             }
             let r_j = v_j * inv_p;
-            let bound = (r_j * r_j * s_ref).max(WEIGHT_FLOOR);
+            let bound = (r_j * r_j * s_ref).max(super::WEIGHT_FLOOR);
             let dst = self.norms.weights.get_mut(var).ok_or(missing)?;
             if bound.is_finite() && bound > *dst {
                 *dst = bound;
@@ -184,7 +191,7 @@ impl EdgeWeights {
                         self.norms.ref_set.insert(bit);
                     }
                     if let Some(w) = self.norms.weights.get_mut(var) {
-                        *w = WEIGHT_FLOOR;
+                        *w = super::WEIGHT_FLOOR;
                     }
                 }
                 for slot in structurals..vars {
@@ -193,7 +200,7 @@ impl EdgeWeights {
                         self.norms.ref_set.insert(slot);
                     }
                     if let Some(w) = self.norms.weights.get_mut(var) {
-                        *w = WEIGHT_FLOOR;
+                        *w = super::WEIGHT_FLOOR;
                     }
                 }
                 u64::try_from(active_struct.len())
@@ -208,7 +215,7 @@ impl EdgeWeights {
                             .insert(u32::try_from(slot).unwrap_or(u32::MAX));
                     }
                 }
-                self.norms.weights.values_mut().fill(WEIGHT_FLOOR);
+                self.norms.weights.values_mut().fill(super::WEIGHT_FLOOR);
                 u64::from(vars)
             }
         };

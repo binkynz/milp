@@ -16,7 +16,6 @@ mod polish;
 mod records;
 mod verify;
 
-use self::cache::ActiveGlobalFixingsCache;
 pub(crate) use self::epoch::{CommitSummary, CommitTargets, commit_barrier_epoch};
 pub(crate) use self::polish::{PolishCallContext, maybe_run_polish};
 pub(crate) use self::records::{
@@ -128,7 +127,7 @@ impl CoordinatorState {
         }
 
         let slice = Arc::new(self.fixings.table.active_slice(active_level, None));
-        *guard = Some(ActiveGlobalFixingsCache {
+        *guard = Some(cache::ActiveGlobalFixingsCache {
             level: active_level,
             rev: self.fixings.rev,
             generation: self.restart.generation,

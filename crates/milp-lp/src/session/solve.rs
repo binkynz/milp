@@ -11,24 +11,20 @@ use milp_simplex::{
     session as simplex_session, solve as simplex_solve,
 };
 
-use super::{ExactLpSession, SessionPhase};
-use crate::outcome::LpSolutionParts;
-use crate::polish::{self, PolishContext, VerifiedBasis};
-use crate::presolve::{self, PresolveInput, PresolvedRun};
-use crate::reconstruct::{self, VerifyTarget};
-use crate::verify::{self, NeedDuals, PrimalCheck};
-use crate::{
-    BasisStatus, FarkasProof, LpError, LpOptions, LpPresolve, LpRay, LpSense, LpSolution, Row,
-    Status, StopReason, dyadic, map_simplex_invariant_err, map_simplex_snapshot_err,
-    map_simplex_solve_err, recession,
-};
+use crate::dyadic;
+use crate::outcome;
+use crate::polish;
+use crate::presolve;
+use crate::recession;
+use crate::reconstruct;
+use crate::verify;
 
-impl ExactLpSession {
+impl super::ExactLpSession {
     pub(super) fn solve_inner(
         &mut self,
-        opts: &LpOptions,
+        opts: &crate::LpOptions,
         work_clock: &mut clock::DetClock,
-    ) -> Result<LpSolution, LpError> {
+    ) -> Result<crate::LpSolution, crate::LpError> {
         let cancel_atomic = opts.cancel.as_ref().map(clock::CancelToken::as_atomic);
         let call_start_sub = work_clock.spent_sub_ticks();
         let solve_cap = opts
@@ -48,14 +44,14 @@ impl ExactLpSession {
         self.session.set_method(method);
         self.session
             .set_scaling(scaling)
-            .map_err(map_simplex_snapshot_err)?;
+            .map_err(crate::map_simplex_snapshot_err)?;
         self.session
             .set_perturbation_seed(self.policy.perturbation.seed);
 
         if cancel_atomic.is_some_and(|c| c.load(Ordering::Relaxed)) {
             self.record_elapsed(clk, call_start_sub);
-            return Ok(LpSolution::unsolved_with_stop(
-                StopReason::Cancelled,
+            return Ok(crate::LpSolution::unsolved_with_stop(
+                crate::StopReason::Cancelled,
                 None,
                 self.pivots(),
                 self.work_units(),
@@ -63,8 +59,8 @@ impl ExactLpSession {
         }
         if opts.work_limit == Some(0) {
             self.record_elapsed(clk, call_start_sub);
-            return Ok(LpSolution::unsolved_with_stop(
-                StopReason::WorkLimit,
+            return Ok(crate::LpSolution::unsolved_with_stop(
+                crate::StopReason::WorkLimit,
                 None,
                 self.pivots(),
                 self.work_units(),
@@ -72,19 +68,19 @@ impl ExactLpSession {
         }
 
         let clean_for_presolve = match opts.presolve {
-            LpPresolve::Off => false,
-            LpPresolve::Auto => {
-                self.phase == SessionPhase::Clean
+            crate::LpPresolve::Off => false,
+            crate::LpPresolve::Auto => {
+                self.phase == super::SessionPhase::Clean
                     && self.trail.is_empty()
                     && self.pivots_offset == 0
                     && self.session.counters().pivots == 0
                     && opts.cutoff.is_none()
             }
-            LpPresolve::Force => opts.cutoff.is_none() && self.trail.is_empty(),
+            crate::LpPresolve::Force => opts.cutoff.is_none() && self.trail.is_empty(),
         };
 
         if clean_for_presolve {
-            let input = PresolveInput {
+            let input = presolve::PresolveInput {
                 model: self.session.model(),
                 policy: self.policy,
                 prime_bounds: self.model.prime_bounds(),
@@ -93,30 +89,30 @@ impl ExactLpSession {
                 col_scales: self.model.col_scales(),
             };
             match presolve::try_solve_presolved(&input, opts, cancel_atomic, clk, self.pivots())? {
-                PresolvedRun::Done {
+                presolve::PresolvedRun::Done {
                     solution,
                     extra_pivots,
                 } => {
-                    self.phase = SessionPhase::Modified;
+                    self.phase = super::SessionPhase::Modified;
                     self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
                     self.record_elapsed(clk, call_start_sub);
                     let mut final_sol = *solution;
                     final_sol.set_work_units(self.work_units());
                     return Ok(final_sol);
                 }
-                PresolvedRun::Fallback { extra_pivots } => {
+                presolve::PresolvedRun::Fallback { extra_pivots } => {
                     self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
                 }
             }
         }
 
-        self.phase = SessionPhase::Modified;
+        self.phase = super::SessionPhase::Modified;
         let mut call_budget = CallBudget::from_options(opts);
         call_budget.record_work(clk.spent_sub_ticks().saturating_sub(call_start_sub));
         let Some(budget) = call_budget.remaining_budget() else {
             self.record_elapsed(clk, call_start_sub);
-            return Ok(LpSolution::unsolved_with_stop(
-                StopReason::WorkLimit,
+            return Ok(crate::LpSolution::unsolved_with_stop(
+                crate::StopReason::WorkLimit,
                 None,
                 self.pivots(),
                 self.work_units(),
@@ -136,18 +132,21 @@ impl ExactLpSession {
         let outcome_raw = self
             .session
             .solve_with_clock(req, cancel_atomic, clk)
-            .map_err(map_simplex_solve_err)?;
+            .map_err(crate::map_simplex_solve_err)?;
         call_budget.record_work(clk.spent_sub_ticks().saturating_sub(step_start));
 
         let post = match outcome_raw {
             simplex_solve::Outcome::Optimal(view) => {
                 let vertex_confirmation = view.vertex_confirmation();
-                let safe_dual_bound = view.safe().map_err(map_simplex_invariant_err)?.map(|s| {
-                    self.model
-                        .objective()
-                        .rescale
-                        .unscale(&number::Rational::from_value(s.value()))
-                });
+                let safe_dual_bound =
+                    view.safe()
+                        .map_err(crate::map_simplex_invariant_err)?
+                        .map(|s| {
+                            self.model
+                                .objective()
+                                .rescale
+                                .unscale(&number::Rational::from_value(s.value()))
+                        });
                 let has_steered_side = self
                     .model
                     .prime_bounds()
@@ -176,7 +175,7 @@ impl ExactLpSession {
                                 recession::RecessionVerdict::Undecided { reason } => {
                                     if matches!(
                                         reason,
-                                        StopReason::Cancelled | StopReason::WorkLimit
+                                        crate::StopReason::Cancelled | crate::StopReason::WorkLimit
                                     ) {
                                         recession_stop = Some(reason);
                                     }
@@ -193,7 +192,7 @@ impl ExactLpSession {
                 };
                 if let Some(reason) = recession_stop {
                     self.record_elapsed(clk, call_start_sub);
-                    return Ok(LpSolution::unsolved_with_stop(
+                    return Ok(crate::LpSolution::unsolved_with_stop(
                         reason,
                         safe_dual_bound,
                         self.pivots(),
@@ -204,13 +203,13 @@ impl ExactLpSession {
                 call_budget.record_pivots(solve_pivots);
                 if let Some(ray) = candidate_ray {
                     let costs_min = self.model.costs_min_vec();
-                    let target = VerifyTarget {
+                    let target = reconstruct::VerifyTarget {
                         prime_bounds: self.model.prime_bounds(),
                         rows: self.model.rows(),
                         col_ids: self.model.col_ids(),
                         row_ids: self.model.row_ids(),
                         costs_min: &costs_min,
-                        need_duals: NeedDuals::ScaledOnly,
+                        need_duals: verify::NeedDuals::ScaledOnly,
                     };
                     let init_snap = self.session.basis(simplex_session::snapshot::Weights::Drop);
                     let confirmed_primal = vertex_confirmation
@@ -242,10 +241,10 @@ impl ExactLpSession {
                     .objective()
                     .rescale
                     .unscale(&number::Rational::from_value(safe.value()));
-                return Ok(LpSolution::new(
-                    Status::Cutoff,
-                    Some(StopReason::Completed),
-                    LpSolutionParts {
+                return Ok(crate::LpSolution::new(
+                    crate::Status::Cutoff,
+                    Some(crate::StopReason::Completed),
+                    outcome::LpSolutionParts {
                         safe_dual_bound: Some(bound),
                         pivots: self.pivots(),
                         work_units: self.work_units(),
@@ -255,11 +254,11 @@ impl ExactLpSession {
             }
             simplex_solve::Outcome::Unsolved(unsolved) => {
                 let stop_reason = match unsolved.cause {
-                    simplex_solve::Cause::Budget => StopReason::WorkLimit,
-                    simplex_solve::Cause::Cancelled => StopReason::Cancelled,
-                    _ => StopReason::Aborted,
+                    simplex_solve::Cause::Budget => crate::StopReason::WorkLimit,
+                    simplex_solve::Cause::Cancelled => crate::StopReason::Cancelled,
+                    _ => crate::StopReason::Aborted,
                 };
-                if stop_reason == StopReason::Aborted
+                if stop_reason == crate::StopReason::Aborted
                     && self
                         .model
                         .prime_bounds()
@@ -287,7 +286,7 @@ impl ExactLpSession {
                         .rescale
                         .unscale(&number::Rational::from_value(s.value()))
                 });
-                return Ok(LpSolution::unsolved_with_stop(
+                return Ok(crate::LpSolution::unsolved_with_stop(
                     stop_reason,
                     bound,
                     self.pivots(),
@@ -296,8 +295,8 @@ impl ExactLpSession {
             }
             _ => {
                 self.record_elapsed(clk, call_start_sub);
-                return Ok(LpSolution::unsolved_with_stop(
-                    StopReason::Aborted,
+                return Ok(crate::LpSolution::unsolved_with_stop(
+                    crate::StopReason::Aborted,
                     None,
                     self.pivots(),
                     self.work_units(),
@@ -330,17 +329,17 @@ impl ExactLpSession {
         fallback_safe_bound: Option<number::Rational>,
         cancel: Option<&AtomicBool>,
         clk: &mut clock::DetClock,
-    ) -> Result<LpSolution, LpError> {
+    ) -> Result<crate::LpSolution, crate::LpError> {
         let costs_min = self.model.costs_min_vec();
         let mirror = self.model.as_view();
-        let polish_ctx = PolishContext {
-            target: VerifyTarget {
+        let polish_ctx = polish::PolishContext {
+            target: reconstruct::VerifyTarget {
                 prime_bounds: self.model.prime_bounds(),
                 rows: self.model.rows(),
                 col_ids: self.model.col_ids(),
                 row_ids: self.model.row_ids(),
                 costs_min: &costs_min,
-                need_duals: NeedDuals::Yes,
+                need_duals: verify::NeedDuals::Yes,
             },
             mirror: Some(&mirror),
             budget: Some(
@@ -352,16 +351,16 @@ impl ExactLpSession {
         let verified =
             polish::verify_or_polish_optimal(&polish_ctx, &mut self.session, cancel, clk)?;
         let (reconstructed, basis_snap) = match verified {
-            VerifiedBasis::Unbounded { ray } => return Ok(self.unbounded_solution(ray)),
-            VerifiedBasis::Unsolved { reason } => {
-                return Ok(LpSolution::unsolved_with_stop(
+            polish::VerifiedBasis::Unbounded { ray } => return Ok(self.unbounded_solution(ray)),
+            polish::VerifiedBasis::Unsolved { reason } => {
+                return Ok(crate::LpSolution::unsolved_with_stop(
                     reason,
                     fallback_safe_bound,
                     self.pivots(),
                     self.work_units(),
                 ));
             }
-            VerifiedBasis::Optimal {
+            polish::VerifiedBasis::Optimal {
                 reconstructed,
                 basis_snap,
                 ..
@@ -369,11 +368,11 @@ impl ExactLpSession {
         };
 
         let (scaled_primals, scaled_obj) = match reconstructed.primal {
-            PrimalCheck::Exact {
+            verify::PrimalCheck::Exact {
                 scaled_primals,
                 objective_min,
             } => (scaled_primals, objective_min),
-            PrimalCheck::Scaled {
+            verify::PrimalCheck::Scaled {
                 primal_nums,
                 objective_min_num,
                 common_den,
@@ -399,18 +398,18 @@ impl ExactLpSession {
         };
 
         let sign = match self.model.objective().sense {
-            LpSense::Minimize => number::Rational::one(),
-            LpSense::Maximize => number::Rational::from(-1_i128),
+            crate::LpSense::Minimize => number::Rational::one(),
+            crate::LpSense::Maximize => number::Rational::from(-1_i128),
         };
         let sigma = self.model.objective().rescale.sigma();
         let scale_dual_val =
-            |val: number::Rational, scale_factor: &number::Rational| -> Result<_, LpError> {
+            |val: number::Rational, scale_factor: &number::Rational| -> Result<_, crate::LpError> {
                 if val.is_zero() {
                     return Ok(number::Rational::zero());
                 }
                 let ratio = (&sign * scale_factor)
                     .checked_div(sigma)
-                    .ok_or(LpError::Overflow)?;
+                    .ok_or(crate::LpError::Overflow)?;
                 Ok(match ratio.as_i128() {
                     Some(1) => val,
                     Some(-1) => val.negated(),
@@ -425,7 +424,7 @@ impl ExactLpSession {
                 .into_iter()
                 .zip(self.model.rows())
                 .map(|(y, row)| scale_dual_val(y, &row.scale))
-                .collect::<Result<Vec<_>, LpError>>()?
+                .collect::<Result<Vec<_>, crate::LpError>>()?
         };
         let reduced_costs = if reconstructed.reduced_costs_min.is_empty() {
             Vec::new()
@@ -435,7 +434,7 @@ impl ExactLpSession {
                 .into_iter()
                 .zip(self.model.col_scales())
                 .map(|(rc, cs)| scale_dual_val(rc, cs))
-                .collect::<Result<Vec<_>, LpError>>()?
+                .collect::<Result<Vec<_>, crate::LpError>>()?
         };
 
         let unscaled_primals: Vec<number::Rational> = scaled_primals
@@ -445,10 +444,10 @@ impl ExactLpSession {
                 if cs.as_i128() == Some(1) {
                     Ok(x_s)
                 } else {
-                    x_s.checked_div(cs).ok_or(LpError::Overflow)
+                    x_s.checked_div(cs).ok_or(crate::LpError::Overflow)
                 }
             })
-            .collect::<Result<Vec<_>, LpError>>()?;
+            .collect::<Result<Vec<_>, crate::LpError>>()?;
 
         let orig_obj = self.model.objective().rescale.unscale(&scaled_obj);
         let safe_dual = Some(orig_obj.clone());
@@ -457,17 +456,17 @@ impl ExactLpSession {
         for &sid in self.model.col_ids() {
             let st = basis_snap
                 .status(sid)
-                .map(BasisStatus::from_simplex)
-                .ok_or_else(|| LpError::Simplex {
+                .map(crate::BasisStatus::from_simplex)
+                .ok_or_else(|| crate::LpError::Simplex {
                     detail: "basis snapshot missing structural column status".to_owned(),
                 })?;
             basis.push(st);
         }
 
-        Ok(LpSolution::new(
-            Status::Optimal,
-            Some(StopReason::Completed),
-            LpSolutionParts {
+        Ok(crate::LpSolution::new(
+            crate::Status::Optimal,
+            Some(crate::StopReason::Completed),
+            outcome::LpSolutionParts {
                 objective: Some(orig_obj),
                 safe_dual_bound: safe_dual,
                 primals: unscaled_primals,
@@ -481,11 +480,11 @@ impl ExactLpSession {
         ))
     }
 
-    pub(super) fn unbounded_solution(&self, ray: LpRay) -> LpSolution {
-        LpSolution::new(
-            Status::Unbounded,
-            Some(StopReason::Completed),
-            LpSolutionParts {
+    pub(super) fn unbounded_solution(&self, ray: crate::LpRay) -> crate::LpSolution {
+        crate::LpSolution::new(
+            crate::Status::Unbounded,
+            Some(crate::StopReason::Completed),
+            outcome::LpSolutionParts {
                 ray: Some(ray),
                 pivots: self.pivots(),
                 work_units: self.work_units(),
@@ -498,7 +497,7 @@ impl ExactLpSession {
         &self,
         farkas: &simplex_cert::Farkas,
         work_units: u64,
-    ) -> LpSolution {
+    ) -> crate::LpSolution {
         self.infeasible_solution_with_row_ids(farkas, self.model.row_ids(), work_units)
     }
 
@@ -507,7 +506,7 @@ impl ExactLpSession {
         farkas: &simplex_cert::Farkas,
         row_ids: &[Option<simplex_model::row::Id>],
         work_units: u64,
-    ) -> LpSolution {
+    ) -> crate::LpSolution {
         let (raw_mults, margin) = dyadic::multiplier_to_rational(farkas);
         let mut unscaled_mults = Vec::with_capacity(raw_mults.len());
         for (srow, mult) in raw_mults {
@@ -518,15 +517,15 @@ impl ExactLpSession {
                 && let Ok(row_u32) = u32::try_from(row_slot)
                 && let Some(row) = self.model.rows().get(row_slot)
             {
-                unscaled_mults.push((Row::from_slot(row_u32), mult * &row.scale));
+                unscaled_mults.push((crate::Row::from_slot(row_u32), mult * &row.scale));
             }
         }
         unscaled_mults.sort_by_key(|(r, _)| *r);
-        LpSolution::new(
-            Status::Infeasible,
-            Some(StopReason::Completed),
-            LpSolutionParts {
-                farkas: Some(FarkasProof::new(unscaled_mults, margin)),
+        crate::LpSolution::new(
+            crate::Status::Infeasible,
+            Some(crate::StopReason::Completed),
+            outcome::LpSolutionParts {
+                farkas: Some(crate::FarkasProof::new(unscaled_mults, margin)),
                 pivots: self.pivots(),
                 work_units,
                 ..Default::default()
@@ -536,8 +535,8 @@ impl ExactLpSession {
 }
 
 enum PostOptimal {
-    Unbounded(LpRay),
-    Surrogate(LpRay),
+    Unbounded(crate::LpRay),
+    Surrogate(crate::LpRay),
     Finish(Option<number::Rational>),
 }
 
@@ -550,7 +549,7 @@ pub(super) struct CallBudget {
 }
 
 impl CallBudget {
-    fn from_options(opts: &LpOptions) -> Self {
+    fn from_options(opts: &crate::LpOptions) -> Self {
         Self {
             work_cap_sub: opts
                 .work_limit

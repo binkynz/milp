@@ -9,12 +9,11 @@ use milp_core::space::{node as space_node, validity};
 use milp_model::kernel::{cut, cut_proof, structure};
 
 use super::tableau as gomory_tableau;
-use super::{BOUND_MAGNITUDE_LIMIT, CandidateRow};
 use crate::{env as separate, exact, settings};
 
 pub(super) fn derive_gmi_cut_from_multipliers(
     ctx: &gomory_tableau::GomoryContext<'_>,
-    cand: CandidateRow,
+    cand: super::CandidateRow,
     multipliers: Vec<(gomory_tableau::TableauRowOrigin, i64)>,
     bound_sides: &[exact::BoundSides],
     work: &mut u64,
@@ -114,7 +113,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
             &activities,
             var,
             cand.var,
-            BOUND_MAGNITUDE_LIMIT,
+            super::BOUND_MAGNITUDE_LIMIT,
         )? {
             gomory_tableau::VarShift::Bound(shift) => {
                 bound_terms.insert(var, (signed_coeff, shift));
@@ -147,7 +146,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                 ctx,
                 &activities,
                 key,
-                BOUND_MAGNITUDE_LIMIT,
+                super::BOUND_MAGNITUDE_LIMIT,
             )?;
             bound_terms.insert(key, (delta, shift));
         }
@@ -516,10 +515,9 @@ mod tests {
     use milp_model::lp_bridge::basis;
     use milp_model::policy;
 
-    use super::derive_gmi_cut_from_multipliers;
     use crate::env as separate;
     use crate::exact;
-    use crate::families::gomory::CandidateRow;
+    use crate::families::gomory;
     use crate::families::gomory::tableau as gomory_tableau;
 
     #[test]
@@ -582,13 +580,13 @@ mod tests {
                 max_range: 100,
             },
         };
-        let cand = CandidateRow {
+        let cand = gomory::CandidateRow {
             position_slot: 0,
             var: gomory_tableau::TableauVar::Column(x0),
             score: 0.2,
         };
         let mut work = 0_u64;
-        let cut = derive_gmi_cut_from_multipliers(
+        let cut = super::derive_gmi_cut_from_multipliers(
             &ctx,
             cand,
             vec![(gomory_tableau::TableauRowOrigin::Problem(r0), 1)],

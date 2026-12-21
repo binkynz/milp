@@ -11,11 +11,8 @@ use milp_simplex::{
     session as simplex_session, solve as simplex_solve,
 };
 
-use crate::reconstruct::{self, ReconstructedBasis, VerifyTarget};
-use crate::{
-    LpError, LpRay, MirrorRow, MirrorView, StopReason, map_simplex_invariant_err,
-    map_simplex_snapshot_err, recession,
-};
+use crate::recession;
+use crate::reconstruct;
 
 /// Default per-rung simplex pivot ceiling for tight-tolerance polishing.
 const POLISH_PIVOTS: u32 = 20_000;
@@ -28,9 +25,9 @@ pub(crate) const ZERO_BUDGET: simplex_solve::Budget =
 /// Inputs bundled for basis verification and tight-tolerance polishing fallback.
 pub(crate) struct PolishContext<'a> {
     /// Scaled-space verification target.
-    pub target: VerifyTarget<'a>,
+    pub target: reconstruct::VerifyTarget<'a>,
     /// Optional mirror view used to check unbounded recession rays on open sides.
-    pub mirror: Option<&'a MirrorView<'a>>,
+    pub mirror: Option<&'a crate::MirrorView<'a>>,
     /// Optional remaining pivot and deterministic work budget.
     pub budget: Option<simplex_solve::Budget>,
 }
@@ -40,12 +37,12 @@ pub(crate) enum VerifiedBasis {
     /// Certified improving recession ray proving primal unboundedness.
     Unbounded {
         /// Original-space exact integer ray.
-        ray: LpRay,
+        ray: crate::LpRay,
     },
     /// Exact primal-dual basis verified on `basis_snap`.
     Optimal {
         /// Verified primal and dual coordinates.
-        reconstructed: Box<ReconstructedBasis>,
+        reconstructed: Box<reconstruct::ReconstructedBasis>,
         /// Winning simplex basis snapshot.
         basis_snap: simplex_session::snapshot::Snapshot,
         /// Extra simplex pivots spent during polishing.
@@ -54,7 +51,7 @@ pub(crate) enum VerifiedBasis {
     /// Stopped before exact verification succeeded.
     Unsolved {
         /// Reason polishing stopped.
-        reason: StopReason,
+        reason: crate::StopReason,
     },
 }
 
@@ -75,7 +72,7 @@ pub(crate) enum FeasPolishOutcome {
     /// Stopped before feasibility or infeasibility could be verified.
     Stopped {
         /// Reason polishing stopped.
-        reason: StopReason,
+        reason: crate::StopReason,
         /// Extra simplex pivots spent during polishing.
         pivots: u64,
     },
@@ -86,7 +83,7 @@ pub(crate) enum FeasPolishOutcome {
 /// non-zero entries.
 #[must_use]
 pub(crate) fn estimated_kappa(
-    rows: &[MirrorRow],
+    rows: &[crate::MirrorRow],
     col_ids: &[simplex_model::column::Id],
     row_ids: &[Option<simplex_model::row::Id>],
     sess: &simplex_session::Session,
@@ -147,7 +144,7 @@ pub(crate) fn verify_or_polish_optimal(
     sess: &mut simplex_session::Session,
     cancel: Option<&AtomicBool>,
     work_clock: &mut clock::DetClock,
-) -> Result<VerifiedBasis, LpError> {
+) -> Result<VerifiedBasis, crate::LpError> {
     let init_snap = sess.basis(simplex_session::snapshot::Weights::Drop);
     if let Some(reconstructed) =
         reconstruct::reconstruct_basis_exact(&ctx.target, sess, &init_snap, cancel)
@@ -161,7 +158,7 @@ pub(crate) fn verify_or_polish_optimal(
 
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(VerifiedBasis::Unsolved {
-            reason: StopReason::Cancelled,
+            reason: crate::StopReason::Cancelled,
         });
     }
     let start_sub = work_clock.spent_sub_ticks();
@@ -169,7 +166,7 @@ pub(crate) fn verify_or_polish_optimal(
         let work_empty = b.work != clock::QuantizedCap::UNBOUNDED && b.work.sub_ticks() == 0;
         if b.pivots.get() == 0 || work_empty {
             return Ok(VerifiedBasis::Unsolved {
-                reason: StopReason::WorkLimit,
+                reason: crate::StopReason::WorkLimit,
             });
         }
     }
@@ -178,7 +175,7 @@ pub(crate) fn verify_or_polish_optimal(
     let mut winning_snap: Option<simplex_session::snapshot::Snapshot> = None;
     let outcome = sess
         .refine_primals_with_clock(work_clock)
-        .map_err(map_simplex_invariant_err)
+        .map_err(crate::map_simplex_invariant_err)
         .and_then(|_| {
             run_polish_ladder(
                 ctx,
@@ -191,7 +188,7 @@ pub(crate) fn verify_or_polish_optimal(
             )
         });
     sess.finish_polish(backup, winning_snap.as_ref(), work_clock)
-        .map_err(map_simplex_snapshot_err)?;
+        .map_err(crate::map_simplex_snapshot_err)?;
     outcome
 }
 
@@ -203,7 +200,7 @@ fn run_polish_ladder(
     cancel: Option<&AtomicBool>,
     start_sub: u64,
     work_clock: &mut clock::DetClock,
-) -> Result<VerifiedBasis, LpError> {
+) -> Result<VerifiedBasis, crate::LpError> {
     let has_free_side = ctx
         .target
         .prime_bounds
@@ -214,13 +211,13 @@ fn run_polish_ladder(
     for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok(VerifiedBasis::Unsolved {
-                reason: StopReason::Cancelled,
+                reason: crate::StopReason::Cancelled,
             });
         }
         let Some(pass_budget) = next_polish_budget(ctx.budget, extra_pivots, start_sub, work_clock)
         else {
             return Ok(VerifiedBasis::Unsolved {
-                reason: StopReason::WorkLimit,
+                reason: crate::StopReason::WorkLimit,
             });
         };
         let source = if rung_idx == 0 {
@@ -254,8 +251,8 @@ fn run_polish_ladder(
                 keep_optimal = true;
             }
             Ok(simplex_solve::Outcome::Unsolved(unsolved)) => match unsolved.cause {
-                simplex_solve::Cause::Cancelled => stop_reason = Some(StopReason::Cancelled),
-                simplex_solve::Cause::Budget => stop_reason = Some(StopReason::WorkLimit),
+                simplex_solve::Cause::Cancelled => stop_reason = Some(crate::StopReason::Cancelled),
+                simplex_solve::Cause::Budget => stop_reason = Some(crate::StopReason::WorkLimit),
                 _ => {}
             },
             _ => {}
@@ -284,29 +281,29 @@ fn run_polish_ladder(
     }
 
     Ok(VerifiedBasis::Unsolved {
-        reason: StopReason::Aborted,
+        reason: crate::StopReason::Aborted,
     })
 }
 
 /// Polishes a surrogate zero-cost feasibility session across [`simplex_policy::Polish::LADDER`],
 /// restoring the session's pre-polish policy and basis cleanly on exit.
 pub(crate) fn polish_feasibility_session(
-    target: &VerifyTarget<'_>,
+    target: &reconstruct::VerifyTarget<'_>,
     sess: &mut simplex_session::Session,
     cancel: Option<&AtomicBool>,
     budget: Option<simplex_solve::Budget>,
     work_clock: &mut clock::DetClock,
-) -> Result<FeasPolishOutcome, LpError> {
+) -> Result<FeasPolishOutcome, crate::LpError> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(FeasPolishOutcome::Stopped {
-            reason: StopReason::Cancelled,
+            reason: crate::StopReason::Cancelled,
             pivots: 0,
         });
     }
     let start_sub = work_clock.spent_sub_ticks();
     if next_polish_budget(budget, 0, start_sub, work_clock).is_none() {
         return Ok(FeasPolishOutcome::Stopped {
-            reason: StopReason::WorkLimit,
+            reason: crate::StopReason::WorkLimit,
             pivots: 0,
         });
     }
@@ -317,13 +314,13 @@ pub(crate) fn polish_feasibility_session(
     let mut final_outcome: Option<FeasPolishOutcome> = None;
     let refine_res = sess
         .refine_primals_with_clock(work_clock)
-        .map_err(map_simplex_invariant_err);
+        .map_err(crate::map_simplex_invariant_err);
 
     if refine_res.is_ok() {
         for (rung_idx, pass) in simplex_policy::Polish::LADDER.into_iter().enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 final_outcome = Some(FeasPolishOutcome::Stopped {
-                    reason: StopReason::Cancelled,
+                    reason: crate::StopReason::Cancelled,
                     pivots: spent_pivots,
                 });
                 break;
@@ -331,7 +328,7 @@ pub(crate) fn polish_feasibility_session(
             let Some(pass_budget) = next_polish_budget(budget, spent_pivots, start_sub, work_clock)
             else {
                 final_outcome = Some(FeasPolishOutcome::Stopped {
-                    reason: StopReason::WorkLimit,
+                    reason: crate::StopReason::WorkLimit,
                     pivots: spent_pivots,
                 });
                 break;
@@ -362,14 +359,14 @@ pub(crate) fn polish_feasibility_session(
                 Ok(simplex_solve::Outcome::Unsolved(unsolved)) => match unsolved.cause {
                     simplex_solve::Cause::Cancelled => {
                         final_outcome = Some(FeasPolishOutcome::Stopped {
-                            reason: StopReason::Cancelled,
+                            reason: crate::StopReason::Cancelled,
                             pivots: 0,
                         });
                         stop_loop = true;
                     }
                     simplex_solve::Cause::Budget => {
                         final_outcome = Some(FeasPolishOutcome::Stopped {
-                            reason: StopReason::WorkLimit,
+                            reason: crate::StopReason::WorkLimit,
                             pivots: 0,
                         });
                         stop_loop = true;
@@ -405,10 +402,10 @@ pub(crate) fn polish_feasibility_session(
     }
 
     sess.finish_polish(backup, winning_snap.as_ref(), work_clock)
-        .map_err(map_simplex_snapshot_err)?;
+        .map_err(crate::map_simplex_snapshot_err)?;
     refine_res?;
     Ok(final_outcome.unwrap_or(FeasPolishOutcome::Stopped {
-        reason: StopReason::Aborted,
+        reason: crate::StopReason::Aborted,
         pivots: spent_pivots,
     }))
 }
@@ -444,12 +441,10 @@ fn next_polish_budget(
 mod tests {
     use milp_core::clock;
 
-    use super::{ZERO_BUDGET, next_polish_budget};
-
     #[test]
     fn zero_budget_refuses_to_run_polish_whereas_none_is_capped_unlimited() {
         let clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        assert!(next_polish_budget(Some(ZERO_BUDGET), 0, 0, &clk).is_none());
-        assert!(next_polish_budget(None, 0, 0, &clk).is_some());
+        assert!(super::next_polish_budget(Some(super::ZERO_BUDGET), 0, 0, &clk).is_none());
+        assert!(super::next_polish_budget(None, 0, 0, &clk).is_some());
     }
 }

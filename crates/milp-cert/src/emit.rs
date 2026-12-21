@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
 use milp_format::vipr as format_vipr;
@@ -70,7 +69,7 @@ enum DfsFrame {
 pub fn emit_vipr_bytes(
     proof_dag: &dag::ProofDag,
     claim: Option<&basis::ProvedClaim>,
-    witness: Option<&[(usize, BigRational)]>,
+    witness: Option<&[(usize, num_rational::BigRational)]>,
     proof_cap: u64,
 ) -> Result<Vec<u8>, cert::ViprError> {
     let mut derived = format_vipr::writer::Lines::new();
@@ -333,16 +332,18 @@ fn format_derivation(
 }
 
 fn merge_resolved_terms<F>(
-    terms: &[(basis::ProofStepId, BigRational)],
+    terms: &[(basis::ProofStepId, num_rational::BigRational)],
     resolve: &F,
-) -> Result<Vec<(u64, BigRational)>, cert::ViprError>
+) -> Result<Vec<(u64, num_rational::BigRational)>, cert::ViprError>
 where
     F: Fn(basis::ProofStepId) -> Result<u64, cert::ViprError>,
 {
-    let mut merged: BTreeMap<u64, BigRational> = BTreeMap::new();
+    let mut merged: BTreeMap<u64, num_rational::BigRational> = BTreeMap::new();
     for (dep, mult) in terms {
         let idx = resolve(*dep)?;
-        let entry = merged.entry(idx).or_insert_with(BigRational::zero);
+        let entry = merged
+            .entry(idx)
+            .or_insert_with(num_rational::BigRational::zero);
         *entry += mult;
     }
 
@@ -352,8 +353,11 @@ where
         .collect())
 }
 
-fn eval_objective(obj: &[(usize, BigRational)], point: &[(usize, BigRational)]) -> BigRational {
-    let mut sum = BigRational::zero();
+fn eval_objective(
+    obj: &[(usize, num_rational::BigRational)],
+    point: &[(usize, num_rational::BigRational)],
+) -> num_rational::BigRational {
+    let mut sum = num_rational::BigRational::zero();
     for (col, coeff) in obj {
         if let Ok(idx) = point.binary_search_by_key(col, |(c, _)| *c)
             && let Some((_, val)) = point.get(idx)

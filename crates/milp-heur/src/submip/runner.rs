@@ -5,7 +5,6 @@ use milp_model::kernel::model;
 use milp_model::lp_bridge::{basis, direct};
 use milp_model::policy;
 
-use super::SubMipSpec;
 use crate::{self as heur, sub_presolve};
 
 /// Optional warm-start LP basis hint from the parent relaxation.
@@ -27,7 +26,7 @@ pub enum SubMipSearchMode {
     FeasibilityFirst,
 }
 
-/// Auxiliary inputs supplied alongside [`SubMipSpec`] when running a sub-MIP.
+/// Auxiliary inputs supplied alongside [`super::SubMipSpec`] when running a sub-MIP.
 #[derive(Clone, Copy, Default)]
 pub struct SubMipExtraInput<'a> {
     /// Additional slack or distance columns appended after the base model columns.
@@ -93,7 +92,7 @@ pub struct SubSolveRequest<'a> {
     /// Original kernel model to project and verify against.
     pub km: &'a model::Model,
     /// Auxiliary sub-MIP specification (fixings, extra rows, override objective, cutoff).
-    pub spec: &'a SubMipSpec,
+    pub spec: &'a super::SubMipSpec,
     /// Extra columns, warm basis, search mode, and optional presolver hook.
     pub extras: SubMipExtraInput<'a>,
     /// Active heuristic policy (including `submip_work_cap`).

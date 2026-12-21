@@ -3,7 +3,6 @@ use milp_heur as heur;
 use milp_model::policy;
 use milp_presolve::record as presolve_record;
 
-use super::SearchSubSolveRunner;
 use crate as search;
 use crate::branch;
 
@@ -11,23 +10,25 @@ use crate::branch;
 fn fatal_search_error_isolates_invariants_and_invalid_policy() {
     let inv = invariant::Error::new(&"broken invariant");
     assert!(matches!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Invariant { detail: inv }),
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Invariant {
+            detail: inv
+        }),
         Some(heur::HeurError::Invariant(_))
     ));
     assert!(matches!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Presolve {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Presolve {
             error: presolve_record::PresolveError::Invariant(inv),
         }),
         Some(heur::HeurError::Invariant(_))
     ));
     assert!(matches!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Branch {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Branch {
             error: branch::BranchError::Invariant(inv),
         }),
         Some(heur::HeurError::Invariant(_))
     ));
     assert!(matches!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Heur {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Heur {
             error: heur::HeurError::Invariant(inv),
         }),
         Some(heur::HeurError::Invariant(_))
@@ -35,19 +36,19 @@ fn fatal_search_error_isolates_invariants_and_invalid_policy() {
 
     let pol_err = policy::PolicyError::PerMilleOutOfRange { value: 1_001 };
     assert!(matches!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::InvalidPolicy {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::InvalidPolicy {
             error: pol_err,
         }),
         Some(heur::HeurError::InvalidPolicy(_))
     ));
     assert!(matches!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Branch {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Branch {
             error: branch::BranchError::InvalidPolicy(pol_err),
         }),
         Some(heur::HeurError::InvalidPolicy(_))
     ));
     assert!(matches!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Heur {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Heur {
             error: heur::HeurError::InvalidPolicy(pol_err),
         }),
         Some(heur::HeurError::InvalidPolicy(_))
@@ -57,31 +58,31 @@ fn fatal_search_error_isolates_invariants_and_invalid_policy() {
 #[test]
 fn fatal_search_error_skips_recoverable_sub_solve_errors() {
     assert!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Lp {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Lp {
             detail: "lp failure".to_owned(),
         })
         .is_none()
     );
     assert!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Model {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Model {
             detail: "model failure".to_owned(),
         })
         .is_none()
     );
     assert!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Verify {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Verify {
             detail: "verify failure".to_owned(),
         })
         .is_none()
     );
     assert!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Presolve {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Presolve {
             error: presolve_record::PresolveError::ArithmeticOverflow,
         })
         .is_none()
     );
     assert!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Branch {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Branch {
             error: branch::BranchError::Stopped {
                 reason: clock::StopReason::WorkLimit,
             },
@@ -89,7 +90,7 @@ fn fatal_search_error_skips_recoverable_sub_solve_errors() {
         .is_none()
     );
     assert!(
-        SearchSubSolveRunner::fatal_search_error(search::SearchError::Heur {
+        super::SearchSubSolveRunner::fatal_search_error(search::SearchError::Heur {
             error: heur::HeurError::Stopped {
                 reason: clock::StopReason::Fault,
             },

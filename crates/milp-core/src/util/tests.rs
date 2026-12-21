@@ -3,10 +3,7 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 
 use crate::clock;
-use crate::util::{
-    TimeoutWatchdog, ceil_div_i128, f64_to_i64_clamped, f64_to_u64_clamped, floor_div_i128,
-    fnv1a_64, fnv1a_64_update, integer_sqrt,
-};
+use crate::util;
 
 fn from_i128(x: i128) -> (i128, u128) {
     (if x < 0 { -1 } else { 0 }, x as u128)
@@ -44,8 +41,8 @@ fn mul_i128_wide(a: i128, b: i128) -> (i128, u128) {
 }
 
 fn assert_exact_floor_ceil(a: i128, b: i128) {
-    let fl = floor_div_i128(a, b);
-    let cl = ceil_div_i128(a, b);
+    let fl = util::floor_div_i128(a, b);
+    let cl = util::ceil_div_i128(a, b);
     if b == 0 || (a == i128::MIN && b == -1) {
         assert_eq!(fl, None, "floor {a}/{b}");
         assert_eq!(cl, None, "ceil {a}/{b}");
@@ -82,37 +79,37 @@ fn assert_exact_floor_ceil(a: i128, b: i128) {
 
 #[test]
 fn floor_and_ceil_div_i128_handle_signs_zero_and_overflow() {
-    assert_eq!(floor_div_i128(5, -2), Some(-3));
-    assert_eq!(floor_div_i128(-5, -2), Some(2));
-    assert_eq!(floor_div_i128(7, 3), Some(2));
-    assert_eq!(floor_div_i128(-7, 3), Some(-3));
-    assert_eq!(floor_div_i128(7, -3), Some(-3));
-    assert_eq!(floor_div_i128(-7, -3), Some(2));
-    assert_eq!(floor_div_i128(6, -3), Some(-2));
-    assert_eq!(floor_div_i128(0, -5), Some(0));
-    assert_eq!(floor_div_i128(1, 0), None);
-    assert_eq!(floor_div_i128(i128::MIN, -1), None);
-    assert_eq!(floor_div_i128(i128::MIN, 1), Some(i128::MIN));
-    assert_eq!(floor_div_i128(i128::MAX, -1), Some(i128::MIN + 1));
-    assert_eq!(floor_div_i128(i128::MIN, i128::MIN), Some(1));
-    assert_eq!(floor_div_i128(i128::MAX, i128::MIN), Some(-1));
-    assert_eq!(floor_div_i128(i128::MIN, i128::MAX), Some(-2));
+    assert_eq!(util::floor_div_i128(5, -2), Some(-3));
+    assert_eq!(util::floor_div_i128(-5, -2), Some(2));
+    assert_eq!(util::floor_div_i128(7, 3), Some(2));
+    assert_eq!(util::floor_div_i128(-7, 3), Some(-3));
+    assert_eq!(util::floor_div_i128(7, -3), Some(-3));
+    assert_eq!(util::floor_div_i128(-7, -3), Some(2));
+    assert_eq!(util::floor_div_i128(6, -3), Some(-2));
+    assert_eq!(util::floor_div_i128(0, -5), Some(0));
+    assert_eq!(util::floor_div_i128(1, 0), None);
+    assert_eq!(util::floor_div_i128(i128::MIN, -1), None);
+    assert_eq!(util::floor_div_i128(i128::MIN, 1), Some(i128::MIN));
+    assert_eq!(util::floor_div_i128(i128::MAX, -1), Some(i128::MIN + 1));
+    assert_eq!(util::floor_div_i128(i128::MIN, i128::MIN), Some(1));
+    assert_eq!(util::floor_div_i128(i128::MAX, i128::MIN), Some(-1));
+    assert_eq!(util::floor_div_i128(i128::MIN, i128::MAX), Some(-2));
 
-    assert_eq!(ceil_div_i128(5, -2), Some(-2));
-    assert_eq!(ceil_div_i128(-5, -2), Some(3));
-    assert_eq!(ceil_div_i128(7, 3), Some(3));
-    assert_eq!(ceil_div_i128(-7, 3), Some(-2));
-    assert_eq!(ceil_div_i128(7, -3), Some(-2));
-    assert_eq!(ceil_div_i128(-7, -3), Some(3));
-    assert_eq!(ceil_div_i128(-6, 3), Some(-2));
-    assert_eq!(ceil_div_i128(0, 5), Some(0));
-    assert_eq!(ceil_div_i128(1, 0), None);
-    assert_eq!(ceil_div_i128(i128::MIN, -1), None);
-    assert_eq!(ceil_div_i128(i128::MAX, 1), Some(i128::MAX));
-    assert_eq!(ceil_div_i128(i128::MAX, -1), Some(i128::MIN + 1));
-    assert_eq!(ceil_div_i128(i128::MIN, i128::MIN), Some(1));
-    assert_eq!(ceil_div_i128(i128::MAX, i128::MIN), Some(0));
-    assert_eq!(ceil_div_i128(i128::MIN, i128::MAX), Some(-1));
+    assert_eq!(util::ceil_div_i128(5, -2), Some(-2));
+    assert_eq!(util::ceil_div_i128(-5, -2), Some(3));
+    assert_eq!(util::ceil_div_i128(7, 3), Some(3));
+    assert_eq!(util::ceil_div_i128(-7, 3), Some(-2));
+    assert_eq!(util::ceil_div_i128(7, -3), Some(-2));
+    assert_eq!(util::ceil_div_i128(-7, -3), Some(3));
+    assert_eq!(util::ceil_div_i128(-6, 3), Some(-2));
+    assert_eq!(util::ceil_div_i128(0, 5), Some(0));
+    assert_eq!(util::ceil_div_i128(1, 0), None);
+    assert_eq!(util::ceil_div_i128(i128::MIN, -1), None);
+    assert_eq!(util::ceil_div_i128(i128::MAX, 1), Some(i128::MAX));
+    assert_eq!(util::ceil_div_i128(i128::MAX, -1), Some(i128::MIN + 1));
+    assert_eq!(util::ceil_div_i128(i128::MIN, i128::MIN), Some(1));
+    assert_eq!(util::ceil_div_i128(i128::MAX, i128::MIN), Some(0));
+    assert_eq!(util::ceil_div_i128(i128::MIN, i128::MAX), Some(-1));
 }
 
 #[test]
@@ -175,16 +172,16 @@ proptest! {
 #[test]
 fn integer_sqrt_exact_at_edges_and_squares() {
     let assert_exact = |n: u64| {
-        let r = integer_sqrt(n);
+        let r = util::integer_sqrt(n);
         let r128 = u128::from(r);
         let n128 = u128::from(n);
         assert!(r128 * r128 <= n128, "n={n}, r={r}");
         assert!((r128 + 1) * (r128 + 1) > n128, "n={n}, r={r}");
     };
 
-    assert_eq!(integer_sqrt(0), 0);
-    assert_eq!(integer_sqrt(1), 1);
-    assert_eq!(integer_sqrt(u64::MAX), u64::from(u32::MAX));
+    assert_eq!(util::integer_sqrt(0), 0);
+    assert_eq!(util::integer_sqrt(1), 1);
+    assert_eq!(util::integer_sqrt(u64::MAX), u64::from(u32::MAX));
 
     let max_root = u64::from(u32::MAX);
     let max_sq = max_root * max_root;
@@ -218,61 +215,61 @@ fn integer_sqrt_exact_at_edges_and_squares() {
     }
     for root in [2_u64, 10, 157, 1000, 65_535, 65_536, 1_000_000, max_root] {
         let sq = root * root;
-        assert_eq!(integer_sqrt(sq - 1), root - 1);
-        assert_eq!(integer_sqrt(sq), root);
-        assert_eq!(integer_sqrt(sq + 1), root);
+        assert_eq!(util::integer_sqrt(sq - 1), root - 1);
+        assert_eq!(util::integer_sqrt(sq), root);
+        assert_eq!(util::integer_sqrt(sq + 1), root);
     }
 }
 
 #[test]
 fn f64_clamped_conversions_saturate_and_guard_nan() {
-    assert_eq!(f64_to_u64_clamped(f64::NAN), 0);
-    assert_eq!(f64_to_u64_clamped(f64::NEG_INFINITY), 0);
-    assert_eq!(f64_to_u64_clamped(-1.5), 0);
-    assert_eq!(f64_to_u64_clamped(0.0), 0);
-    assert_eq!(f64_to_u64_clamped(42.9), 42);
-    assert_eq!(f64_to_u64_clamped((1_u128 << 64) as f64), u64::MAX);
-    assert_eq!(f64_to_u64_clamped(f64::INFINITY), u64::MAX);
+    assert_eq!(util::f64_to_u64_clamped(f64::NAN), 0);
+    assert_eq!(util::f64_to_u64_clamped(f64::NEG_INFINITY), 0);
+    assert_eq!(util::f64_to_u64_clamped(-1.5), 0);
+    assert_eq!(util::f64_to_u64_clamped(0.0), 0);
+    assert_eq!(util::f64_to_u64_clamped(42.9), 42);
+    assert_eq!(util::f64_to_u64_clamped((1_u128 << 64) as f64), u64::MAX);
+    assert_eq!(util::f64_to_u64_clamped(f64::INFINITY), u64::MAX);
 
-    assert_eq!(f64_to_i64_clamped(f64::NAN), 0);
-    assert_eq!(f64_to_i64_clamped(f64::NEG_INFINITY), i64::MIN);
-    assert_eq!(f64_to_i64_clamped(i64::MIN as f64), i64::MIN);
-    assert_eq!(f64_to_i64_clamped(-42.9), -42);
-    assert_eq!(f64_to_i64_clamped(42.9), 42);
-    assert_eq!(f64_to_i64_clamped((1_u128 << 63) as f64), i64::MAX);
-    assert_eq!(f64_to_i64_clamped(f64::INFINITY), i64::MAX);
+    assert_eq!(util::f64_to_i64_clamped(f64::NAN), 0);
+    assert_eq!(util::f64_to_i64_clamped(f64::NEG_INFINITY), i64::MIN);
+    assert_eq!(util::f64_to_i64_clamped(i64::MIN as f64), i64::MIN);
+    assert_eq!(util::f64_to_i64_clamped(-42.9), -42);
+    assert_eq!(util::f64_to_i64_clamped(42.9), 42);
+    assert_eq!(util::f64_to_i64_clamped((1_u128 << 63) as f64), i64::MAX);
+    assert_eq!(util::f64_to_i64_clamped(f64::INFINITY), i64::MAX);
 }
 
 #[test]
 fn fnv1a_64_matches_known_vectors_and_streaming_updates() {
-    assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
-    assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
-    assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    assert_eq!(util::fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(util::fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    assert_eq!(util::fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
 
-    let streamed = fnv1a_64_update(fnv1a_64(b"foo"), b"bar");
-    assert_eq!(streamed, fnv1a_64(b"foobar"));
+    let streamed = util::fnv1a_64_update(util::fnv1a_64(b"foo"), b"bar");
+    assert_eq!(streamed, util::fnv1a_64(b"foobar"));
 }
 
 #[test]
 fn timeout_watchdog_skips_thread_when_unbounded_and_forwards_signals() {
-    let none = TimeoutWatchdog::spawn(None, &[]).unwrap();
+    let none = util::TimeoutWatchdog::spawn(None, &[]).unwrap();
     assert!(!none.has_thread());
     assert!(!none.token().is_cancelled());
 
     let ext = clock::CancelToken::new();
-    let single = TimeoutWatchdog::spawn(None, std::slice::from_ref(&ext)).unwrap();
+    let single = util::TimeoutWatchdog::spawn(None, std::slice::from_ref(&ext)).unwrap();
     assert!(!single.has_thread());
     assert!(!single.token().is_cancelled());
     ext.cancel();
     assert!(single.token().is_cancelled());
 
-    let immediate = TimeoutWatchdog::spawn(Some(Duration::ZERO), &[]).unwrap();
+    let immediate = util::TimeoutWatchdog::spawn(Some(Duration::ZERO), &[]).unwrap();
     assert!(!immediate.has_thread());
     assert!(immediate.token().is_cancelled());
 
     let ext_a = clock::CancelToken::new();
     let ext_b = clock::CancelToken::new();
-    let multi = TimeoutWatchdog::spawn(None, &[ext_a.clone(), ext_b]).unwrap();
+    let multi = util::TimeoutWatchdog::spawn(None, &[ext_a.clone(), ext_b]).unwrap();
     assert!(multi.has_thread());
     assert!(!multi.token().is_cancelled());
     ext_a.cancel();
@@ -282,7 +279,7 @@ fn timeout_watchdog_skips_thread_when_unbounded_and_forwards_signals() {
     }
     assert!(multi.token().is_cancelled());
 
-    let timed = TimeoutWatchdog::spawn(Some(Duration::from_millis(20)), &[]).unwrap();
+    let timed = util::TimeoutWatchdog::spawn(Some(Duration::from_millis(20)), &[]).unwrap();
     assert!(timed.has_thread());
     let start = Instant::now();
     while !timed.token().is_cancelled() && start.elapsed() < Duration::from_secs(1) {

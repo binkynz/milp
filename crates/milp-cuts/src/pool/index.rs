@@ -2,13 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use super::{CutPool, PoolEntryState, PoolSlot};
-
-impl CutPool {
-    pub(super) fn detach_index(&mut self, state: PoolEntryState, index_pos: usize) {
+impl super::CutPool {
+    pub(super) fn detach_index(&mut self, state: super::PoolEntryState, index_pos: usize) {
         let vec = match state {
-            PoolEntryState::ActiveInLp => &mut self.residency.active_ids,
-            PoolEntryState::Dormant => &mut self.residency.dormant_ids,
+            super::PoolEntryState::ActiveInLp => &mut self.residency.active_ids,
+            super::PoolEntryState::Dormant => &mut self.residency.dormant_ids,
         };
         swap_remove_tracked(vec, &mut self.slots, index_pos, |slot, pos| {
             slot.index_pos = pos;
@@ -29,7 +27,7 @@ impl CutPool {
         };
     }
 
-    pub(super) fn set_slot_state(&mut self, slot_u32: u32, target: PoolEntryState) {
+    pub(super) fn set_slot_state(&mut self, slot_u32: u32, target: super::PoolEntryState) {
         let Ok(slot_usize) = usize::try_from(slot_u32) else {
             return;
         };
@@ -57,16 +55,16 @@ impl CutPool {
             self.detach_reusable_dormant(rpos);
         }
         match old_state {
-            PoolEntryState::ActiveInLp => {
+            super::PoolEntryState::ActiveInLp => {
                 self.residency.active_nnz = self.residency.active_nnz.saturating_sub(nnz);
                 digest_map_remove(&mut self.digests.active_by_digest, digest, slot_u32);
             }
-            PoolEntryState::Dormant => {
+            super::PoolEntryState::Dormant => {
                 self.residency.dormant_nnz = self.residency.dormant_nnz.saturating_sub(nnz);
             }
         }
         let (new_pos, new_rpos) = match target {
-            PoolEntryState::ActiveInLp => {
+            super::PoolEntryState::ActiveInLp => {
                 let pos = self.residency.active_ids.len();
                 self.residency.active_ids.push(slot_u32);
                 self.residency.active_nnz = self.residency.active_nnz.saturating_add(nnz);
@@ -77,7 +75,7 @@ impl CutPool {
                     .push(slot_u32);
                 (pos, None)
             }
-            PoolEntryState::Dormant => {
+            super::PoolEntryState::Dormant => {
                 let pos = self.residency.dormant_ids.len();
                 self.residency.dormant_ids.push(slot_u32);
                 self.residency.dormant_nnz = self.residency.dormant_nnz.saturating_add(nnz);
@@ -103,9 +101,9 @@ impl CutPool {
 
 fn swap_remove_tracked(
     ids: &mut Vec<u32>,
-    slots: &mut [PoolSlot],
+    slots: &mut [super::PoolSlot],
     pos: usize,
-    update: impl FnOnce(&mut PoolSlot, usize),
+    update: impl FnOnce(&mut super::PoolSlot, usize),
 ) {
     if pos >= ids.len() {
         return;

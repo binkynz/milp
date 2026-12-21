@@ -4,21 +4,16 @@
 
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_core::{clock, domain};
 use milp_exact::{integer, linear, number};
-use milp_lp::verify::{
-    self, ActiveCol, DualCheck, EvalContext, NeedDuals, PrimalCheck, RowInfo, SideFreedom,
-    SignClass,
-};
-use milp_lp::{
-    BasisStatus, ExactLpRelaxation, ExactLpSession, LpError, LpMethod, LpOptions, LpPresolve,
-    LpScaling, LpSense, MirrorRow, Row, Side, Status, StopReason, Tightened, Var, dyadic,
-    recession, reconstruct, scale,
-};
+use milp_lp::ExactLpRelaxation as _;
+use milp_lp::dyadic;
+use milp_lp::recession;
+use milp_lp::reconstruct;
+use milp_lp::scale;
+use milp_lp::verify;
 use milp_simplex::policy as simplex_policy;
 use milp_simplex::session::snapshot as simplex_snapshot;
 
@@ -26,30 +21,30 @@ fn rat(n: i128, d: i128) -> number::Rational {
     number::Rational::new(n, d).expect("valid rational")
 }
 
-fn big_rat(n: i128, d: i128) -> BigRational {
-    BigRational::new(BigInt::from(n), BigInt::from(d))
+fn big_rat(n: i128, d: i128) -> num_rational::BigRational {
+    num_rational::BigRational::new(num_bigint::BigInt::from(n), num_bigint::BigInt::from(d))
 }
 
 fn main_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
 }
 
-fn solve_generic<R: ExactLpRelaxation>(
+fn solve_generic<R: milp_lp::ExactLpRelaxation>(
     relax: &mut R,
-    opts: &LpOptions,
+    opts: &milp_lp::LpOptions,
     clk: &mut clock::DetClock,
 ) -> milp_lp::LpSolution {
     relax.solve(opts, clk).expect("solve succeeds")
 }
 
-fn make_sample_session() -> (ExactLpSession, Var, Var) {
+fn make_sample_session() -> (milp_lp::ExactLpSession, milp_lp::Var, milp_lp::Var) {
     // max 3x + 2y  s.t.  0 <= x <= 2, y >= 0, x + y <= 4
-    let x = Var::from_slot(0);
-    let y = Var::from_slot(1);
-    let sess = ExactLpSession::from_rational(
+    let x = milp_lp::Var::from_slot(0);
+    let y = milp_lp::Var::from_slot(1);
+    let sess = milp_lp::ExactLpSession::from_rational(
         &[(Some(rat(0, 1)), Some(rat(2, 1))), (Some(rat(0, 1)), None)],
         &[(vec![(x, rat(1, 1)), (y, rat(1, 1))], None, Some(rat(4, 1)))],
-        LpSense::Maximize,
+        milp_lp::LpSense::Maximize,
         &[(x, rat(3, 1)), (y, rat(2, 1))],
         &rat(0, 1),
         simplex_policy::SimplexPolicy::default(),
@@ -63,17 +58,17 @@ fn optimal_strong_duality_cut_and_trail_roundtrip() {
     let (mut sess, x, y) = make_sample_session();
     let mut clk = main_clock();
 
-    let sol = solve_generic(&mut sess, &LpOptions::new(), &mut clk);
-    assert_eq!(sol.status(), Status::Optimal);
-    assert_eq!(sol.stop_reason(), Some(StopReason::Completed));
+    let sol = solve_generic(&mut sess, &milp_lp::LpOptions::new(), &mut clk);
+    assert_eq!(sol.status(), milp_lp::Status::Optimal);
+    assert_eq!(sol.stop_reason(), Some(milp_lp::StopReason::Completed));
     assert_eq!(sol.objective(), Some(&rat(10, 1)));
     assert_eq!(sol.safe_dual_bound(), Some(&rat(10, 1)));
     assert_eq!(sol.primal(x), Some(&rat(2, 1)));
     assert_eq!(sol.primal(y), Some(&rat(2, 1)));
-    assert!(sol.dual(Row::from_slot(0)).is_some());
+    assert!(sol.dual(milp_lp::Row::from_slot(0)).is_some());
     assert!(sol.reduced_cost(x).is_some());
-    assert_eq!(sol.basis_status(x), Some(BasisStatus::Upper));
-    assert_eq!(sol.basis_status(y), Some(BasisStatus::Basic));
+    assert_eq!(sol.basis_status(x), Some(milp_lp::BasisStatus::Upper));
+    assert_eq!(sol.basis_status(y), Some(milp_lp::BasisStatus::Basic));
     assert_eq!(sol.work_units(), sess.work_units());
 
     let kappa = sess.estimated_kappa();
@@ -86,9 +81,11 @@ fn optimal_strong_duality_cut_and_trail_roundtrip() {
             Some(domain::Range::AtMost(5)),
         )
         .expect("cut appends");
-    assert_eq!(cut, Row::from_slot(1));
-    let sol_cut = sess.solve(&LpOptions::new(), &mut clk).expect("solves cut");
-    assert_eq!(sol_cut.status(), Status::Optimal);
+    assert_eq!(cut, milp_lp::Row::from_slot(1));
+    let sol_cut = sess
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
+        .expect("solves cut");
+    assert_eq!(sol_cut.status(), milp_lp::Status::Optimal);
     assert_eq!(sol_cut.objective(), Some(&rat(9, 1)));
     assert_eq!(sol_cut.primal(x), Some(&rat(2, 1)));
     assert_eq!(sol_cut.primal(y), Some(&rat(3, 2)));
@@ -96,59 +93,67 @@ fn optimal_strong_duality_cut_and_trail_roundtrip() {
     // Verify integer tighten + infeasible Farkas + restore.
     let mark1 = sess.mark();
     assert_eq!(
-        sess.tighten_bound(y, Side::Lower, &rat(3, 1))
+        sess.tighten_bound(y, milp_lp::Side::Lower, &rat(3, 1))
             .expect("tighten"),
-        Tightened::Applied
+        milp_lp::Tightened::Applied
     );
-    let inf = sess.solve(&LpOptions::new(), &mut clk).expect("inf solve");
-    assert_eq!(inf.status(), Status::Infeasible);
+    let inf = sess
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
+        .expect("inf solve");
+    assert_eq!(inf.status(), milp_lp::Status::Infeasible);
     let farkas = inf.farkas().expect("farkas proof");
     assert!(farkas.margin().is_positive());
     assert!(!farkas.multipliers().is_empty());
 
     // Widening rejected loudly.
     assert!(matches!(
-        sess.tighten_bound(y, Side::Lower, &rat(1, 1)),
-        Err(LpError::WidensBound { .. })
+        sess.tighten_bound(y, milp_lp::Side::Lower, &rat(1, 1)),
+        Err(milp_lp::LpError::WidensBound { .. })
     ));
 
     // Restore back to mark1 recovers exact optimum 9.
     sess.restore(mark1).expect("restore");
-    let restored = sess.solve(&LpOptions::new(), &mut clk).expect("restored");
-    assert_eq!(restored.status(), Status::Optimal);
+    let restored = sess
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
+        .expect("restored");
+    assert_eq!(restored.status(), milp_lp::Status::Optimal);
     assert_eq!(restored.objective(), Some(&rat(9, 1)));
 
     // Stale mark from another session is rejected.
     let (mut other, _, _) = make_sample_session();
     let other_mark = other.mark();
-    assert_eq!(sess.restore(other_mark), Err(LpError::StaleMark));
+    assert_eq!(sess.restore(other_mark), Err(milp_lp::LpError::StaleMark));
 
     // Fractional tighten triggers column rescaling and restores cleanly.
     let mark2 = sess.mark();
     assert_eq!(
-        sess.tighten_bound(y, Side::Upper, &rat(5, 4))
+        sess.tighten_bound(y, milp_lp::Side::Upper, &rat(5, 4))
             .expect("fractional tighten"),
-        Tightened::Applied
+        milp_lp::Tightened::Applied
     );
-    let frac_sol = sess.solve(&LpOptions::new(), &mut clk).expect("frac solve");
-    assert_eq!(frac_sol.status(), Status::Optimal);
+    let frac_sol = sess
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
+        .expect("frac solve");
+    assert_eq!(frac_sol.status(), milp_lp::Status::Optimal);
     assert_eq!(frac_sol.primal(y), Some(&rat(5, 4)));
     assert_eq!(frac_sol.objective(), Some(&rat(17, 2)));
 
     sess.restore(mark2).expect("restore fractional scale");
-    let after_frac = sess.solve(&LpOptions::new(), &mut clk).expect("after frac");
-    assert_eq!(after_frac.status(), Status::Optimal);
+    let after_frac = sess
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
+        .expect("after frac");
+    assert_eq!(after_frac.status(), milp_lp::Status::Optimal);
     assert_eq!(after_frac.objective(), Some(&rat(9, 1)));
     assert_eq!(after_frac.primal(y), Some(&rat(3, 2)));
 }
 
 #[test]
 fn scaling_method_and_presolve_mode_parity() {
-    let x = Var::from_slot(0);
-    let y = Var::from_slot(1);
-    let z = Var::from_slot(2);
+    let x = milp_lp::Var::from_slot(0);
+    let y = milp_lp::Var::from_slot(1);
+    let z = milp_lp::Var::from_slot(2);
     let make_session = || {
-        ExactLpSession::from_rational(
+        milp_lp::ExactLpSession::from_rational(
             &[
                 (Some(rat(0, 1)), Some(rat(10, 1))),
                 (Some(rat(0, 1)), Some(rat(10, 1))),
@@ -163,7 +168,7 @@ fn scaling_method_and_presolve_mode_parity() {
                 (vec![(x, rat(3, 1)), (y, rat(-1, 1))], Some(rat(1, 1)), None),
                 (vec![(z, rat(1, 1))], Some(rat(2, 1)), Some(rat(2, 1))),
             ],
-            LpSense::Minimize,
+            milp_lp::LpSense::Minimize,
             &[(x, rat(5, 1)), (y, rat(1, 1)), (z, rat(3, 1))],
             &rat(2, 1),
             simplex_policy::SimplexPolicy::default(),
@@ -174,22 +179,26 @@ fn scaling_method_and_presolve_mode_parity() {
     let mut base_clk = main_clock();
     let mut base_sess = make_session();
     let base = base_sess
-        .solve(&LpOptions::new(), &mut base_clk)
+        .solve(&milp_lp::LpOptions::new(), &mut base_clk)
         .expect("base solves");
-    assert_eq!(base.status(), Status::Optimal);
+    assert_eq!(base.status(), milp_lp::Status::Optimal);
     let expected_obj = base.objective().expect("obj").clone();
 
-    for scaling in [LpScaling::Equilibrated, LpScaling::None] {
+    for scaling in [milp_lp::LpScaling::Equilibrated, milp_lp::LpScaling::None] {
         for method in [
-            LpMethod::Dual,
-            LpMethod::Primal,
-            LpMethod::Sifting,
-            LpMethod::Auto,
+            milp_lp::LpMethod::Dual,
+            milp_lp::LpMethod::Primal,
+            milp_lp::LpMethod::Sifting,
+            milp_lp::LpMethod::Auto,
         ] {
-            for presolve in [LpPresolve::Off, LpPresolve::Auto, LpPresolve::Force] {
+            for presolve in [
+                milp_lp::LpPresolve::Off,
+                milp_lp::LpPresolve::Auto,
+                milp_lp::LpPresolve::Force,
+            ] {
                 let mut sess = make_session();
                 let mut clk = main_clock();
-                let opts = LpOptions::new()
+                let opts = milp_lp::LpOptions::new()
                     .with_scaling(scaling)
                     .with_method(method)
                     .with_presolve(presolve)
@@ -197,7 +206,7 @@ fn scaling_method_and_presolve_mode_parity() {
                 let sol = sess.solve(&opts, &mut clk).expect("solves");
                 assert_eq!(
                     sol.status(),
-                    Status::Optimal,
+                    milp_lp::Status::Optimal,
                     "{scaling:?} {method:?} {presolve:?}"
                 );
                 assert_eq!(
@@ -216,12 +225,12 @@ fn scaling_and_seed_propagate_on_non_presolved_and_modified_sessions() {
     let mut clk = main_clock();
 
     // Non-presolved fresh solve must update both scaling mode and seed on the inner session.
-    let opts_none = LpOptions::new()
-        .with_presolve(LpPresolve::Off)
-        .with_scaling(LpScaling::None)
+    let opts_none = milp_lp::LpOptions::new()
+        .with_presolve(milp_lp::LpPresolve::Off)
+        .with_scaling(milp_lp::LpScaling::None)
         .with_seed(99);
     let sol1 = sess.solve(&opts_none, &mut clk).expect("solves none");
-    assert_eq!(sol1.status(), Status::Optimal);
+    assert_eq!(sol1.status(), milp_lp::Status::Optimal);
     assert_eq!(sol1.objective(), Some(&rat(10, 1)));
     assert_eq!(
         sess.inner_session().policy().scaling.mode,
@@ -230,12 +239,12 @@ fn scaling_and_seed_propagate_on_non_presolved_and_modified_sessions() {
     assert_eq!(sess.inner_session().policy().perturbation.seed, 99);
 
     // Already-solved (modified) session switching back to Equilibrated with a new seed.
-    let opts_eq = LpOptions::new()
-        .with_presolve(LpPresolve::Off)
-        .with_scaling(LpScaling::Equilibrated)
+    let opts_eq = milp_lp::LpOptions::new()
+        .with_presolve(milp_lp::LpPresolve::Off)
+        .with_scaling(milp_lp::LpScaling::Equilibrated)
         .with_seed(123);
     let sol2 = sess.solve(&opts_eq, &mut clk).expect("solves equilibrated");
-    assert_eq!(sol2.status(), Status::Optimal);
+    assert_eq!(sol2.status(), milp_lp::Status::Optimal);
     assert_eq!(sol2.objective(), Some(&rat(10, 1)));
     assert_eq!(
         sess.inner_session().policy().scaling.mode,
@@ -245,18 +254,18 @@ fn scaling_and_seed_propagate_on_non_presolved_and_modified_sessions() {
 
     // After tightening a bound, switching back to None still takes effect and preserves optimum.
     assert_eq!(
-        sess.tighten_bound(x, Side::Upper, &rat(1, 1))
+        sess.tighten_bound(x, milp_lp::Side::Upper, &rat(1, 1))
             .expect("tightens x"),
-        Tightened::Applied
+        milp_lp::Tightened::Applied
     );
-    let opts_after = LpOptions::new()
-        .with_presolve(LpPresolve::Off)
-        .with_scaling(LpScaling::None)
+    let opts_after = milp_lp::LpOptions::new()
+        .with_presolve(milp_lp::LpPresolve::Off)
+        .with_scaling(milp_lp::LpScaling::None)
         .with_seed(7);
     let sol3 = sess
         .solve(&opts_after, &mut clk)
         .expect("solves after tighten");
-    assert_eq!(sol3.status(), Status::Optimal);
+    assert_eq!(sol3.status(), milp_lp::Status::Optimal);
     assert_eq!(sol3.objective(), Some(&rat(9, 1)));
     assert_eq!(
         sess.inner_session().policy().scaling.mode,
@@ -268,16 +277,16 @@ fn scaling_and_seed_propagate_on_non_presolved_and_modified_sessions() {
 #[test]
 fn unbounded_coupled_recession_ray_and_bounded_cone() {
     // Free x, y with -3 <= x - y <= 1, min -x - 2y: no single edge carries x = y = t.
-    let x = Var::from_slot(0);
-    let y = Var::from_slot(1);
-    let mut sess = ExactLpSession::from_rational(
+    let x = milp_lp::Var::from_slot(0);
+    let y = milp_lp::Var::from_slot(1);
+    let mut sess = milp_lp::ExactLpSession::from_rational(
         &[(None, None), (None, None)],
         &[(
             vec![(x, rat(1, 1)), (y, rat(-1, 1))],
             Some(rat(-3, 1)),
             Some(rat(1, 1)),
         )],
-        LpSense::Minimize,
+        milp_lp::LpSense::Minimize,
         &[(x, rat(-1, 1)), (y, rat(-2, 1))],
         &rat(0, 1),
         simplex_policy::SimplexPolicy::default(),
@@ -286,9 +295,9 @@ fn unbounded_coupled_recession_ray_and_bounded_cone() {
 
     let mut clk = main_clock();
     let sol = sess
-        .solve(&LpOptions::new(), &mut clk)
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
         .expect("solves unbounded");
-    assert_eq!(sol.status(), Status::Unbounded);
+    assert_eq!(sol.status(), milp_lp::Status::Unbounded);
     let ray = sol.ray().expect("ray present");
     assert_eq!(ray.step(x), ray.step(y));
     assert!(ray.step(x) > 0);
@@ -300,13 +309,13 @@ fn unbounded_coupled_recession_ray_and_bounded_cone() {
     ));
 
     // Bounded recession cone check: x, y free, 3x + y >= 5, x + 2y >= 4, min x + y.
-    let bounded_sess = ExactLpSession::from_rational(
+    let bounded_sess = milp_lp::ExactLpSession::from_rational(
         &[(None, None), (None, None)],
         &[
             (vec![(x, rat(3, 1)), (y, rat(1, 1))], Some(rat(5, 1)), None),
             (vec![(x, rat(1, 1)), (y, rat(2, 1))], Some(rat(4, 1)), None),
         ],
-        LpSense::Minimize,
+        milp_lp::LpSense::Minimize,
         &[(x, rat(1, 1)), (y, rat(1, 1))],
         &rat(0, 1),
         simplex_policy::SimplexPolicy::default(),
@@ -326,7 +335,7 @@ fn unbounded_coupled_recession_ray_and_bounded_cone() {
     // Shifted-point feasibility helper.
     assert!(recession::shifted_point_feasible(
         &[(None, None), (None, None)],
-        &[MirrorRow {
+        &[milp_lp::MirrorRow {
             terms: vec![(0, 1), (1, -1)],
             range: Some(domain::Range::between(-3, 1).expect("range")),
             scale: rat(1, 1),
@@ -338,52 +347,52 @@ fn unbounded_coupled_recession_ray_and_bounded_cone() {
 
 #[test]
 fn detclock_prefix_determinism_and_cancellation() {
-    let run = |opts: &LpOptions| {
+    let run = |opts: &milp_lp::LpOptions| {
         let (mut sess, _, _) = make_sample_session();
         let mut clk = main_clock();
         let sol = sess.solve(opts, &mut clk).expect("solves");
         (sol, clk.spent_sub_ticks())
     };
 
-    let (sol_a, ticks_a) = run(&LpOptions::new().with_seed(17));
-    let (sol_b, ticks_b) = run(&LpOptions::new().with_seed(17));
+    let (sol_a, ticks_a) = run(&milp_lp::LpOptions::new().with_seed(17));
+    let (sol_b, ticks_b) = run(&milp_lp::LpOptions::new().with_seed(17));
     assert_eq!(sol_a, sol_b);
     assert_eq!(ticks_a, ticks_b);
 
     let cancel = clock::CancelToken::new();
     cancel.cancel();
-    let (sol_c, _) = run(&LpOptions::new().with_cancel(cancel));
-    assert_eq!(sol_c.status(), Status::Unsolved);
-    assert_eq!(sol_c.stop_reason(), Some(StopReason::Cancelled));
+    let (sol_c, _) = run(&milp_lp::LpOptions::new().with_cancel(cancel));
+    assert_eq!(sol_c.status(), milp_lp::Status::Unsolved);
+    assert_eq!(sol_c.stop_reason(), Some(milp_lp::StopReason::Cancelled));
 }
 
 #[test]
 fn verify_i128_and_bigint_fallback_parity() {
-    let col = ActiveCol {
+    let col = verify::ActiveCol {
         lower: 0,
         upper: 10,
-        free_lower: SideFreedom::Bounded,
-        free_upper: SideFreedom::Bounded,
+        free_lower: verify::SideFreedom::Bounded,
+        free_upper: verify::SideFreedom::Bounded,
     };
     let cols = [col, col, col];
     let terms0 = [(0_usize, 1_i64), (1_usize, 2_i64)];
     let terms1 = [(1_usize, 1_i64), (2_usize, 1_i64)];
     let rows = [
-        RowInfo {
+        verify::RowInfo {
             terms: &terms0,
             range: Some(domain::Range::AtLeast(4)),
             box_lower: 4,
             box_upper: 30,
-            free_lower: SideFreedom::Bounded,
-            free_upper: SideFreedom::Free,
+            free_lower: verify::SideFreedom::Bounded,
+            free_upper: verify::SideFreedom::Free,
         },
-        RowInfo {
+        verify::RowInfo {
             terms: &terms1,
             range: Some(domain::Range::AtLeast(3)),
             box_lower: 3,
             box_upper: 20,
-            free_lower: SideFreedom::Bounded,
-            free_upper: SideFreedom::Free,
+            free_lower: verify::SideFreedom::Bounded,
+            free_upper: verify::SideFreedom::Free,
         },
     ];
     let costs_min = [3_i64, 5, 2];
@@ -399,7 +408,7 @@ fn verify_i128_and_bigint_fallback_parity() {
     let col_to_basic = [u32::MAX, 0, 1];
     let nonbasic_rows = [0_u32, 1];
 
-    let ctx = EvalContext {
+    let ctx = verify::EvalContext {
         cols: &cols,
         rows: &rows,
         costs_min: &costs_min,
@@ -408,31 +417,37 @@ fn verify_i128_and_bigint_fallback_parity() {
         row_statuses: &row_statuses,
         col_to_basic: &col_to_basic,
         nonbasic_rows: &nonbasic_rows,
-        need_duals: NeedDuals::Yes,
+        need_duals: verify::NeedDuals::Yes,
     };
 
     // Solution: x0=0, x1=2, x2=1; y0=3/2, y1=2 (since 2*y0+y1=5, y1=2 => rc0=3-3/2=3/2 >= 0).
-    let factor: BigInt = BigInt::from(1_i128) << 130_usize;
-    let x_small = [BigInt::from(2), BigInt::from(1)];
-    let x_big = [BigInt::from(2) * &factor, BigInt::from(1) * &factor];
-    let d_small = BigInt::one();
+    let factor: num_bigint::BigInt = num_bigint::BigInt::from(1_i128) << 130_usize;
+    let x_small = [num_bigint::BigInt::from(2), num_bigint::BigInt::from(1)];
+    let x_big = [
+        num_bigint::BigInt::from(2) * &factor,
+        num_bigint::BigInt::from(1) * &factor,
+    ];
+    let d_small = num_bigint::BigInt::one();
     let d_big = factor.clone();
 
     let p_small =
         verify::verify_primals(&ctx, &[0, 0, 0], &x_small, &d_small).expect("small primal");
     let p_big = verify::verify_primals(&ctx, &[0, 0, 0], &x_big, &d_big).expect("big primal");
     assert_eq!(p_small, p_big);
-    assert!(matches!(p_small, PrimalCheck::Exact { .. }));
+    assert!(matches!(p_small, verify::PrimalCheck::Exact { .. }));
 
-    let y_small = [BigInt::from(3), BigInt::from(4)];
-    let y_big = [BigInt::from(3) * &factor, BigInt::from(4) * &factor];
-    let yd_small = BigInt::from(2);
-    let yd_big = BigInt::from(2) * &factor;
+    let y_small = [num_bigint::BigInt::from(3), num_bigint::BigInt::from(4)];
+    let y_big = [
+        num_bigint::BigInt::from(3) * &factor,
+        num_bigint::BigInt::from(4) * &factor,
+    ];
+    let yd_small = num_bigint::BigInt::from(2);
+    let yd_big = num_bigint::BigInt::from(2) * &factor;
 
     let d_check_small = verify::verify_duals(&ctx, &y_small, &yd_small).expect("small dual");
     let d_check_big = verify::verify_duals(&ctx, &y_big, &yd_big).expect("big dual");
     assert_eq!(d_check_small, d_check_big);
-    assert!(matches!(d_check_small, DualCheck::Exact { .. }));
+    assert!(matches!(d_check_small, verify::DualCheck::Exact { .. }));
 
     let b_small = verify::verify_duals_and_bound(&ctx, &y_small, &yd_small).expect("small bound");
     let b_big = verify::verify_duals_and_bound(&ctx, &y_big, &yd_big).expect("big bound");
@@ -441,25 +456,31 @@ fn verify_i128_and_bigint_fallback_parity() {
     assert_eq!(b_small, rat(19, 1));
 
     // Direct helper checks.
-    let mut nums = vec![BigInt::from(3), BigInt::from(-5)];
-    let mut den = BigInt::from(-2);
+    let mut nums = vec![num_bigint::BigInt::from(3), num_bigint::BigInt::from(-5)];
+    let mut den = num_bigint::BigInt::from(-2);
     verify::normalize_positive_den(&mut nums, &mut den);
-    assert_eq!(den, BigInt::from(2));
-    assert_eq!(nums, vec![BigInt::from(-3), BigInt::from(5)]);
+    assert_eq!(den, num_bigint::BigInt::from(2));
+    assert_eq!(
+        nums,
+        vec![num_bigint::BigInt::from(-3), num_bigint::BigInt::from(5)]
+    );
     assert_eq!(verify::rational_from_i128_pair(6, 4), rat(3, 2));
     assert_eq!(
-        verify::rational_from_big_pair(&(BigInt::from(6) * &factor), &(BigInt::from(4) * &factor)),
+        verify::rational_from_big_pair(
+            &(num_bigint::BigInt::from(6) * &factor),
+            &(num_bigint::BigInt::from(4) * &factor)
+        ),
         rat(3, 2)
     );
     assert!(verify::dual_row_sign_ok(
         &rows[0],
         simplex_snapshot::Status::Lower,
-        SignClass::Positive
+        verify::SignClass::Positive
     ));
     assert!(!verify::rc_sign_ok(
         &cols[0],
         simplex_snapshot::Status::Lower,
-        SignClass::Negative
+        verify::SignClass::Negative
     ));
 
     // Per-row rational verification across i128 and BigInt prime denominators.
@@ -507,11 +528,17 @@ fn scale_dyadic_and_reconstruct_helpers() {
         Err(scale::ScalingError::MultiplierTooLarge { max_shift: 5 })
     ));
     assert_eq!(
-        integer::lcm_bigint(&BigInt::from(6), &BigInt::from(10)),
-        BigInt::from(30)
+        integer::lcm_bigint(&num_bigint::BigInt::from(6), &num_bigint::BigInt::from(10)),
+        num_bigint::BigInt::from(30)
     );
-    assert_eq!(scale::floor_rational(&big_rat(-5, 2)), BigInt::from(-3));
-    assert_eq!(scale::ceil_rational(&big_rat(-5, 2)), BigInt::from(-2));
+    assert_eq!(
+        scale::floor_rational(&big_rat(-5, 2)),
+        num_bigint::BigInt::from(-3)
+    );
+    assert_eq!(
+        scale::ceil_rational(&big_rat(-5, 2)),
+        num_bigint::BigInt::from(-2)
+    );
 
     // dyadic normalization
     assert_eq!(dyadic::from_simplex_parts(0, 0), None);
@@ -528,8 +555,8 @@ fn scale_dyadic_and_reconstruct_helpers() {
     assert!(rhs.into_bigint().is_negative());
 
     let mut sys = reconstruct::DirectLinearSystem::with_capacity(2);
-    sys.push_row(&[(0, 2), (1, 1)], BigInt::from(5));
-    sys.push_row(&[(0, 1), (1, 3)], BigInt::from(5));
+    sys.push_row(&[(0, 2), (1, 1)], num_bigint::BigInt::from(5));
+    sys.push_row(&[(0, 1), (1, 3)], num_bigint::BigInt::from(5));
     let solved = sys
         .solve(
             2,
@@ -553,7 +580,7 @@ fn scale_dyadic_and_reconstruct_helpers() {
         reconstruct::solve_primal_basis_system(
             2,
             &[vec![(0, 2), (1, 1)], vec![(0, 1), (1, 3)]],
-            &[BigInt::from(5), BigInt::from(5)],
+            &[num_bigint::BigInt::from(5), num_bigint::BigInt::from(5)],
             linear::Limit::Unlimited,
             Some(&aborted),
         )
@@ -563,7 +590,7 @@ fn scale_dyadic_and_reconstruct_helpers() {
         reconstruct::solve_dual_basis_system(
             2,
             &[vec![(0, 2), (1, 1)], vec![(0, 1), (1, 3)]],
-            &[BigInt::from(1), BigInt::from(1)],
+            &[num_bigint::BigInt::from(1), num_bigint::BigInt::from(1)],
             linear::Limit::Unlimited,
             Some(&aborted),
         )
@@ -648,14 +675,20 @@ fn dyadic_and_direct_linear_system_extreme_edge_cases() {
 
     // Zero denominator rejected.
     assert_eq!(
-        reconstruct::rational_from_scaled_numerator(BigInt::from(1), &BigInt::zero()),
+        reconstruct::rational_from_scaled_numerator(
+            num_bigint::BigInt::from(1),
+            &num_bigint::BigInt::zero()
+        ),
         None
     );
 
     // DirectLinearSystem promotes cleanly to BigInt when duplicate terms overflow i64.
     let mut sys = reconstruct::DirectLinearSystem::with_capacity(2);
-    sys.push_row(&[(0, i64::MAX), (0, 2), (1, 1)], BigInt::from(i64::MAX) + 3);
-    sys.push_row(&[(1, 1)], BigInt::from(1));
+    sys.push_row(
+        &[(0, i64::MAX), (0, 2), (1, 1)],
+        num_bigint::BigInt::from(i64::MAX) + 3,
+    );
+    sys.push_row(&[(1, 1)], num_bigint::BigInt::from(1));
     assert_eq!(sys.row_count(), 2);
     assert_eq!(sys.nnz(), 3);
     let solved = sys
@@ -680,63 +713,63 @@ fn dyadic_and_direct_linear_system_extreme_edge_cases() {
 #[test]
 fn verify_empty_row_dual_sign_only_allows_zero() {
     // Regression: a tautological empty row carries Free sides and only admits a zero dual.
-    let empty_row = RowInfo {
+    let empty_row = verify::RowInfo {
         terms: &[],
         range: None,
         box_lower: 0,
         box_upper: 0,
-        free_lower: SideFreedom::Free,
-        free_upper: SideFreedom::Free,
+        free_lower: verify::SideFreedom::Free,
+        free_upper: verify::SideFreedom::Free,
     };
     assert!(verify::dual_row_sign_ok(
         &empty_row,
         simplex_snapshot::Status::Lower,
-        SignClass::Zero,
+        verify::SignClass::Zero,
     ));
     assert!(!verify::dual_row_sign_ok(
         &empty_row,
         simplex_snapshot::Status::Lower,
-        SignClass::Positive,
+        verify::SignClass::Positive,
     ));
     assert!(!verify::dual_row_sign_ok(
         &empty_row,
         simplex_snapshot::Status::Upper,
-        SignClass::Negative,
+        verify::SignClass::Negative,
     ));
 
     // Active rows built by external verifiers may set `range: None` with bounded sides and
     // must still accept complementary nonzero multipliers.
-    let active_bounded = RowInfo {
+    let active_bounded = verify::RowInfo {
         terms: &[(0, 1)],
         range: None,
         box_lower: 2,
         box_upper: 5,
-        free_lower: SideFreedom::Bounded,
-        free_upper: SideFreedom::Bounded,
+        free_lower: verify::SideFreedom::Bounded,
+        free_upper: verify::SideFreedom::Bounded,
     };
     assert!(verify::dual_row_sign_ok(
         &active_bounded,
         simplex_snapshot::Status::Lower,
-        SignClass::Positive,
+        verify::SignClass::Positive,
     ));
     assert!(verify::dual_row_sign_ok(
         &active_bounded,
         simplex_snapshot::Status::Upper,
-        SignClass::Negative,
+        verify::SignClass::Negative,
     ));
     assert!(!verify::dual_row_sign_ok(
         &active_bounded,
         simplex_snapshot::Status::Lower,
-        SignClass::Negative,
+        verify::SignClass::Negative,
     ));
 }
 
 #[test]
 fn free_vars_empty_rows_zero_rhs_and_maximize_unbounded_ray() {
     // Doubly free and singly free variables with zero RHS equality and tautological cuts.
-    let x = Var::from_slot(0);
-    let y = Var::from_slot(1);
-    let mut sess = ExactLpSession::from_rational(
+    let x = milp_lp::Var::from_slot(0);
+    let y = milp_lp::Var::from_slot(1);
+    let mut sess = milp_lp::ExactLpSession::from_rational(
         &[(None, None), (None, Some(rat(5, 1)))],
         &[
             (
@@ -750,7 +783,7 @@ fn free_vars_empty_rows_zero_rhs_and_maximize_unbounded_ray() {
                 Some(rat(6, 1)),
             ),
         ],
-        LpSense::Maximize,
+        milp_lp::LpSense::Maximize,
         &[(x, rat(1, 1)), (y, rat(2, 1))],
         &rat(0, 1),
         simplex_policy::SimplexPolicy::default(),
@@ -759,56 +792,56 @@ fn free_vars_empty_rows_zero_rhs_and_maximize_unbounded_ray() {
 
     // Empty / cancelling tautological rows accepted; contradicting empty row rejected.
     let empty_id = sess.add_cut_row(&[], None).expect("empty tautological row");
-    assert_eq!(empty_id, Row::from_slot(2));
+    assert_eq!(empty_id, milp_lp::Row::from_slot(2));
     let cancel_ok = sess
         .add_cut_row(
             &[(x, rat(2, 1)), (x, rat(-2, 1))],
             Some(domain::Range::Equal(0)),
         )
         .expect("cancelling zero row");
-    assert_eq!(cancel_ok, Row::from_slot(3));
+    assert_eq!(cancel_ok, milp_lp::Row::from_slot(3));
     assert_eq!(
         sess.add_cut_row(
             &[(x, rat(1, 1)), (x, rat(-1, 1))],
             Some(domain::Range::AtLeast(1)),
         ),
-        Err(LpError::UnreachableRow)
+        Err(milp_lp::LpError::UnreachableRow)
     );
 
     let mut clk = main_clock();
-    for scaling in [LpScaling::Equilibrated, LpScaling::None] {
+    for scaling in [milp_lp::LpScaling::Equilibrated, milp_lp::LpScaling::None] {
         let sol = sess
             .solve(
-                &LpOptions::new()
+                &milp_lp::LpOptions::new()
                     .with_scaling(scaling)
-                    .with_presolve(LpPresolve::Off),
+                    .with_presolve(milp_lp::LpPresolve::Off),
                 &mut clk,
             )
             .expect("solves");
-        assert_eq!(sol.status(), Status::Optimal);
+        assert_eq!(sol.status(), milp_lp::Status::Optimal);
         assert_eq!(sol.primal(x), Some(&rat(3, 1)));
         assert_eq!(sol.primal(y), Some(&rat(3, 1)));
         assert_eq!(sol.objective(), Some(&rat(9, 1)));
     }
 
     // Maximize unbounded ray sign convention: x + y -> +inf along (+1, +1) with c_min^T d < 0.
-    let mut unb = ExactLpSession::from_rational(
+    let mut unb = milp_lp::ExactLpSession::from_rational(
         &[(Some(rat(0, 1)), None), (Some(rat(0, 1)), None)],
         &[(
             vec![(x, rat(1, 1)), (y, rat(-1, 1))],
             Some(rat(0, 1)),
             Some(rat(0, 1)),
         )],
-        LpSense::Maximize,
+        milp_lp::LpSense::Maximize,
         &[(x, rat(2, 1)), (y, rat(3, 1))],
         &rat(0, 1),
         simplex_policy::SimplexPolicy::default(),
     )
     .expect("unbounded max session");
     let unb_sol = unb
-        .solve(&LpOptions::new(), &mut clk)
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
         .expect("solves unbounded max");
-    assert_eq!(unb_sol.status(), Status::Unbounded);
+    assert_eq!(unb_sol.status(), milp_lp::Status::Unbounded);
     let ray = unb_sol.ray().expect("ray");
     assert!(ray.step(x) > 0);
     assert_eq!(ray.step(x), ray.step(y));
@@ -822,7 +855,7 @@ fn free_vars_empty_rows_zero_rhs_and_maximize_unbounded_ray() {
     // Out-of-bounds term slot in verify_linear_recession_ray must fail closed.
     assert!(!recession::verify_linear_recession_ray(
         &[(None, None)],
-        &[MirrorRow {
+        &[milp_lp::MirrorRow {
             terms: vec![(5, 1)],
             range: Some(domain::Range::AtMost(0)),
             scale: rat(1, 1),
@@ -839,7 +872,7 @@ fn free_vars_empty_rows_zero_rhs_and_maximize_unbounded_ray() {
     // i128 overflow in verify_linear_recession_ray fails closed.
     assert!(!recession::verify_linear_recession_ray(
         &[(None, None)],
-        &[MirrorRow {
+        &[milp_lp::MirrorRow {
             terms: vec![(0, i64::MAX)],
             range: Some(domain::Range::Equal(0)),
             scale: rat(1, 1),
@@ -853,10 +886,10 @@ fn free_vars_empty_rows_zero_rhs_and_maximize_unbounded_ray() {
 fn fractional_bounds_farkas_scaling_parity_and_chained_rescales() {
     // Fractional variable bounds + fractional rows: individually reachable rows whose
     // combination is infeasible under both scaling modes (forces a real multi-row Farkas proof).
-    let x = Var::from_slot(0);
-    let y = Var::from_slot(1);
-    for scaling in [LpScaling::Equilibrated, LpScaling::None] {
-        let mut sess = ExactLpSession::from_rational(
+    let x = milp_lp::Var::from_slot(0);
+    let y = milp_lp::Var::from_slot(1);
+    for scaling in [milp_lp::LpScaling::Equilibrated, milp_lp::LpScaling::None] {
+        let mut sess = milp_lp::ExactLpSession::from_rational(
             &[
                 (Some(rat(0, 1)), Some(rat(1, 2))),
                 (Some(rat(0, 1)), Some(rat(1, 1))),
@@ -865,7 +898,7 @@ fn fractional_bounds_farkas_scaling_parity_and_chained_rescales() {
                 (vec![(x, rat(1, 1)), (y, rat(1, 1))], Some(rat(1, 1)), None),
                 (vec![(x, rat(1, 1)), (y, rat(-1, 1))], Some(rat(1, 2)), None),
             ],
-            LpSense::Minimize,
+            milp_lp::LpSense::Minimize,
             &[(x, rat(1, 1)), (y, rat(1, 1))],
             &rat(0, 1),
             simplex_policy::SimplexPolicy::default(),
@@ -874,13 +907,13 @@ fn fractional_bounds_farkas_scaling_parity_and_chained_rescales() {
         let mut clk = main_clock();
         let sol = sess
             .solve(
-                &LpOptions::new()
+                &milp_lp::LpOptions::new()
                     .with_scaling(scaling)
-                    .with_presolve(LpPresolve::Off),
+                    .with_presolve(milp_lp::LpPresolve::Off),
                 &mut clk,
             )
             .expect("solves");
-        assert_eq!(sol.status(), Status::Infeasible);
+        assert_eq!(sol.status(), milp_lp::Status::Infeasible);
         let farkas = sol.farkas().expect("farkas proof");
         assert!(farkas.margin().is_positive());
         let mults = farkas.multipliers();
@@ -897,10 +930,10 @@ fn fractional_bounds_farkas_scaling_parity_and_chained_rescales() {
     }
 
     // Chained fractional tighten_bound calls rescale column twice, then restore cleanly.
-    let mut sess = ExactLpSession::from_rational(
+    let mut sess = milp_lp::ExactLpSession::from_rational(
         &[(Some(rat(0, 1)), Some(rat(2, 1)))],
         &[(vec![(x, rat(1, 1))], Some(rat(0, 1)), Some(rat(2, 1)))],
-        LpSense::Maximize,
+        milp_lp::LpSense::Maximize,
         &[(x, rat(6, 1))],
         &rat(0, 1),
         simplex_policy::SimplexPolicy::default(),
@@ -909,37 +942,41 @@ fn fractional_bounds_farkas_scaling_parity_and_chained_rescales() {
     let mut clk = main_clock();
     let m0 = sess.mark();
     assert_eq!(
-        sess.tighten_bound(x, Side::Lower, &rat(1, 3))
+        sess.tighten_bound(x, milp_lp::Side::Lower, &rat(1, 3))
             .expect("lo 1/3"),
-        Tightened::Applied
+        milp_lp::Tightened::Applied
     );
     assert_eq!(
-        sess.tighten_bound(x, Side::Upper, &rat(1, 2))
+        sess.tighten_bound(x, milp_lp::Side::Upper, &rat(1, 2))
             .expect("hi 1/2"),
-        Tightened::Applied
+        milp_lp::Tightened::Applied
     );
     assert_eq!(
-        sess.tighten_bound(x, Side::Upper, &rat(1, 2))
+        sess.tighten_bound(x, milp_lp::Side::Upper, &rat(1, 2))
             .expect("same hi"),
-        Tightened::Unchanged
+        milp_lp::Tightened::Unchanged
     );
     assert_eq!(
-        sess.tighten_bound(x, Side::Lower, &rat(2, 3))
+        sess.tighten_bound(x, milp_lp::Side::Lower, &rat(2, 3))
             .expect("crossed"),
-        Tightened::Empty
+        milp_lp::Tightened::Empty
     );
     assert!(matches!(
-        sess.tighten_bound(x, Side::Lower, &rat(1, 4)),
-        Err(LpError::WidensBound { .. })
+        sess.tighten_bound(x, milp_lp::Side::Lower, &rat(1, 4)),
+        Err(milp_lp::LpError::WidensBound { .. })
     ));
-    let s1 = sess.solve(&LpOptions::new(), &mut clk).expect("s1");
-    assert_eq!(s1.status(), Status::Optimal);
+    let s1 = sess
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
+        .expect("s1");
+    assert_eq!(s1.status(), milp_lp::Status::Optimal);
     assert_eq!(s1.primal(x), Some(&rat(1, 2)));
     assert_eq!(s1.objective(), Some(&rat(3, 1)));
 
     sess.restore(m0).expect("restore m0");
-    let s0 = sess.solve(&LpOptions::new(), &mut clk).expect("s0");
-    assert_eq!(s0.status(), Status::Optimal);
+    let s0 = sess
+        .solve(&milp_lp::LpOptions::new(), &mut clk)
+        .expect("s0");
+    assert_eq!(s0.status(), milp_lp::Status::Optimal);
     assert_eq!(s0.primal(x), Some(&rat(2, 1)));
     assert_eq!(s0.objective(), Some(&rat(12, 1)));
 }
@@ -954,32 +991,40 @@ fn work_limit_zero_cancel_and_presolve_pivot_limit_stop_reason() {
     cancel.cancel();
     let cancelled = sess
         .solve(
-            &LpOptions::new().with_cancel(cancel).with_work_limit(0),
+            &milp_lp::LpOptions::new()
+                .with_cancel(cancel)
+                .with_work_limit(0),
             &mut clk,
         )
         .expect("cancelled");
-    assert_eq!(cancelled.status(), Status::Unsolved);
-    assert_eq!(cancelled.stop_reason(), Some(StopReason::Cancelled));
+    assert_eq!(cancelled.status(), milp_lp::Status::Unsolved);
+    assert_eq!(
+        cancelled.stop_reason(),
+        Some(milp_lp::StopReason::Cancelled)
+    );
     assert_eq!(clk.spent_sub_ticks(), 0);
 
     // work_limit = 0 stops immediately with WorkLimit and spends zero clock work.
     let zero_work = sess
         .solve(
-            &LpOptions::new()
-                .with_presolve(LpPresolve::Auto)
+            &milp_lp::LpOptions::new()
+                .with_presolve(milp_lp::LpPresolve::Auto)
                 .with_work_limit(0),
             &mut clk,
         )
         .expect("work limit 0");
-    assert_eq!(zero_work.status(), Status::Unsolved);
-    assert_eq!(zero_work.stop_reason(), Some(StopReason::WorkLimit));
+    assert_eq!(zero_work.status(), milp_lp::Status::Unsolved);
+    assert_eq!(
+        zero_work.stop_reason(),
+        Some(milp_lp::StopReason::WorkLimit)
+    );
     assert_eq!(clk.spent_sub_ticks(), 0);
 
     // Regression: pivot_limit hit during presolved solve must report StopReason::WorkLimit.
-    let x = Var::from_slot(0);
-    let y = Var::from_slot(1);
-    let z = Var::from_slot(2);
-    let mut ps_sess = ExactLpSession::from_rational(
+    let x = milp_lp::Var::from_slot(0);
+    let y = milp_lp::Var::from_slot(1);
+    let z = milp_lp::Var::from_slot(2);
+    let mut ps_sess = milp_lp::ExactLpSession::from_rational(
         &[
             (Some(rat(0, 1)), Some(rat(10, 1))),
             (Some(rat(0, 1)), Some(rat(10, 1))),
@@ -993,7 +1038,7 @@ fn work_limit_zero_cancel_and_presolve_pivot_limit_stop_reason() {
             ),
             (vec![(x, rat(3, 1)), (y, rat(-1, 1))], Some(rat(1, 1)), None),
         ],
-        LpSense::Minimize,
+        milp_lp::LpSense::Minimize,
         &[(x, rat(5, 1)), (y, rat(1, 1)), (z, rat(3, 1))],
         &rat(0, 1),
         simplex_policy::SimplexPolicy::default(),
@@ -1002,12 +1047,12 @@ fn work_limit_zero_cancel_and_presolve_pivot_limit_stop_reason() {
     let mut ps_clk = main_clock();
     let piv_stop = ps_sess
         .solve(
-            &LpOptions::new()
-                .with_presolve(LpPresolve::Force)
+            &milp_lp::LpOptions::new()
+                .with_presolve(milp_lp::LpPresolve::Force)
                 .with_pivot_limit(0),
             &mut ps_clk,
         )
         .expect("pivot limit 0");
-    assert_eq!(piv_stop.status(), Status::Unsolved);
-    assert_eq!(piv_stop.stop_reason(), Some(StopReason::WorkLimit));
+    assert_eq!(piv_stop.status(), milp_lp::Status::Unsolved);
+    assert_eq!(piv_stop.stop_reason(), Some(milp_lp::StopReason::WorkLimit));
 }

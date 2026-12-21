@@ -3,12 +3,9 @@
 use milp_core::{clock, domain, problem};
 use milp_model::{kernel, policy};
 
-use super::margins::{CoverSwitchTable, SideGoal, evaluate_cover_side};
-use super::margins_cached::collect_candidate_rows;
-use super::{
-    CoveringGroup, GroupSense, ProbeCost, SortedBounds, prober, sorted_bounds_from_iter,
-    sorted_bounds_get,
-};
+use super::margins;
+use super::margins_cached;
+use super::prober;
 use crate::{disjunctive, record, working};
 
 /// Evaluates generalized conditional cardinality covering refutations (`sum y_s <= K`, `K >= 1`)
@@ -23,8 +20,8 @@ use crate::{disjunctive, record, working};
 pub(crate) fn run_cardinality_covering_refutations(
     ws: &mut working::Working,
     implications: &kernel::structure::ImplicationTable,
-    groups: &[CoveringGroup],
-    cost: &mut ProbeCost,
+    groups: &[super::CoveringGroup],
+    cost: &mut super::ProbeCost,
     probing_roi: policy::Switch,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -66,11 +63,11 @@ pub(crate) fn run_cardinality_covering_refutations(
         }
 
         // Probe inactive (`1 - trigger_val`) and active (`trigger_val`) branches for all switches.
-        if group.sense == GroupSense::ExactlyOne {
+        if group.sense == super::GroupSense::ExactlyOne {
             prober.begin_group(&group.literals);
         }
-        let mut off_maps: Vec<SortedBounds> = vec![Vec::new(); k];
-        let mut on_maps: Vec<SortedBounds> = vec![Vec::new(); k];
+        let mut off_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
+        let mut on_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
         let mut non_group_on_counts: Vec<usize> = vec![0; k];
         let mut active_switches = Vec::with_capacity(k);
         let mut complete = true;
@@ -80,7 +77,7 @@ pub(crate) fn run_cardinality_covering_refutations(
                 return Ok(progress);
             }
             if !ws.is_binary(col) {
-                if group.sense == GroupSense::ExactlyOne {
+                if group.sense == super::GroupSense::ExactlyOne {
                     match ws.fixed_value(col) {
                         Some(v) if v == trig => {
                             if budget == 0 {
@@ -164,7 +161,7 @@ pub(crate) fn run_cardinality_covering_refutations(
                         }
                         working::BoundUpdate::Unchanged => {}
                     }
-                    if group.sense == GroupSense::ExactlyOne && !c_on.is_empty() {
+                    if group.sense == super::GroupSense::ExactlyOne && !c_on.is_empty() {
                         clock.record(
                             clock::CounterFamily::Propagation,
                             u64::try_from(c_on.len().div_ceil(8).max(1)).unwrap_or(1),
@@ -218,18 +215,18 @@ pub(crate) fn run_cardinality_covering_refutations(
                     disjunctive::BranchOutcome::Feasible { changes: c_off },
                     disjunctive::BranchOutcome::Feasible { changes: c_on },
                 ) => {
-                    let map_off = sorted_bounds_from_iter(
+                    let map_off = super::sorted_bounds_from_iter(
                         c_off.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
                     );
                     let mut non_group_on = 0_usize;
-                    if group.sense == GroupSense::ExactlyOne {
+                    if group.sense == super::GroupSense::ExactlyOne {
                         for ch in &c_on {
                             if !prober.is_group_col(ch.col) {
                                 non_group_on = non_group_on.saturating_add(1);
                             }
                         }
                     }
-                    let map_on = sorted_bounds_from_iter(
+                    let map_on = super::sorted_bounds_from_iter(
                         c_on.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
                     );
                     if let Some(dst) = off_maps.get_mut(s_idx) {
@@ -246,7 +243,7 @@ pub(crate) fn run_cardinality_covering_refutations(
             }
         }
 
-        if complete && group.sense == GroupSense::ExactlyOne && budget == 1 {
+        if complete && group.sense == super::GroupSense::ExactlyOne && budget == 1 {
             if active_switches.is_empty() {
                 let c = record::Contradiction::DisjunctiveCover {
                     row: group
@@ -296,9 +293,10 @@ pub(crate) fn run_cardinality_covering_refutations(
         }
 
         // Collect all candidate linear rows touching ANY column affected by these switches.
-        let candidate_rows = collect_candidate_rows(ws, &active_switches, &off_maps, &on_maps);
+        let candidate_rows =
+            margins_cached::collect_candidate_rows(ws, &active_switches, &off_maps, &on_maps);
 
-        let switch_table = CoverSwitchTable {
+        let switch_table = margins::CoverSwitchTable {
             budget_k: budget,
             active_switches: &active_switches,
             off_maps: &off_maps,
@@ -331,12 +329,20 @@ pub(crate) fn run_cardinality_covering_refutations(
 
             // Check `lower` side (`a^T x >= L` via maximizing contributions) and `upper` side (`<= U`).
             if let Some(lo_target) = row.lower {
-                group_progress |=
-                    evaluate_cover_side(ws, &row, &switch_table, SideGoal::AtLeast(lo_target))?;
+                group_progress |= margins::evaluate_cover_side(
+                    ws,
+                    &row,
+                    &switch_table,
+                    margins::SideGoal::AtLeast(lo_target),
+                )?;
             }
             if let Some(hi_target) = row.upper {
-                group_progress |=
-                    evaluate_cover_side(ws, &row, &switch_table, SideGoal::AtMost(hi_target))?;
+                group_progress |= margins::evaluate_cover_side(
+                    ws,
+                    &row,
+                    &switch_table,
+                    margins::SideGoal::AtMost(hi_target),
+                )?;
             }
         }
 
@@ -353,7 +359,7 @@ fn harvest_exactly_one_bounds(
     ws: &mut working::Working,
     prober: &prober::SwitchProber,
     active_switches: &[(usize, u32, i64)],
-    on_maps: &[SortedBounds],
+    on_maps: &[super::SortedBounds],
     non_group_on_counts: &[usize],
     witness: Option<problem::constraint::Id>,
     clock: &mut clock::DetClock,
@@ -392,7 +398,9 @@ fn harvest_exactly_one_bounds(
                 continue;
             }
             ops = ops.saturating_add(1);
-            let Some((lo, hi)) = on_maps.get(s_idx).and_then(|mp| sorted_bounds_get(mp, col))
+            let Some((lo, hi)) = on_maps
+                .get(s_idx)
+                .and_then(|mp| super::sorted_bounds_get(mp, col))
             else {
                 present_in_all = false;
                 break;

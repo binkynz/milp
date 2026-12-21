@@ -9,7 +9,6 @@ use milp_model::kernel::lp_cost;
 use milp_model::lp_bridge::{basis, direct, session, verify};
 use milp_model::policy;
 
-use super::{RootCutSchedule, SuspendedRootStage};
 use crate as search;
 use crate::branch::{reduced_costs, store, trail};
 use crate::root_cuts;
@@ -41,7 +40,7 @@ pub(crate) struct RootTreeHandoff {
 /// Warm-start and cross-slice resume inputs carried into [`super::run_root_stage`].
 pub(crate) struct RootStageResume<'a> {
     pub(crate) warm_basis: Option<&'a basis::BasisState>,
-    pub(crate) resume: Option<Box<SuspendedRootStage>>,
+    pub(crate) resume: Option<Box<super::SuspendedRootStage>>,
     pub(crate) prior_root_lp_sub_ticks: u64,
     /// Cold root LP cost measured by earlier slices and epochs.
     pub(crate) prior_lp_cost: lp_cost::LpCostRecord,
@@ -49,7 +48,7 @@ pub(crate) struct RootStageResume<'a> {
 
 /// Cut scheduling and outer pre-LP budget cap for [`super::run_root_stage`].
 pub(crate) struct RootStageSchedule {
-    pub(crate) cut_schedule: RootCutSchedule,
+    pub(crate) cut_schedule: super::RootCutSchedule,
     /// Outer cap of the pre-LP gate: the caller's root stage cap, which a root-init slice's
     /// stage-4 sentinel cap must not replace, since a resumed slice never re-enters the gate.
     pub(crate) pre_lp_cap: Option<policy::DetBudget>,

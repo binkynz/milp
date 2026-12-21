@@ -1,7 +1,6 @@
 //! Reduced-cost bound tightening from verified LP dual gaps paired with deterministic
 //! global fixing synchronization across worker epochs.
 
-use num_bigint::BigInt;
 use num_traits::Zero as _;
 
 use milp_core::clock;
@@ -336,7 +335,7 @@ impl SafeReducedCostTable {
             let k_max = (gap.clone() / rc_br).floor().to_integer();
             match entry.anchor_side {
                 domain::Side::Lower => {
-                    let target = BigInt::from(entry.anchor_value) + k_max;
+                    let target = num_bigint::BigInt::from(entry.anchor_value) + k_max;
                     if let Some(hi) = representable_bound(&target)
                         && entry.opposite_bound.is_none_or(|opp| hi < opp)
                     {
@@ -344,7 +343,7 @@ impl SafeReducedCostTable {
                     }
                 }
                 domain::Side::Upper => {
-                    let target = BigInt::from(entry.anchor_value) - k_max;
+                    let target = num_bigint::BigInt::from(entry.anchor_value) - k_max;
                     if let Some(lo) = representable_bound(&target)
                         && entry.opposite_bound.is_none_or(|opp| lo > opp)
                     {
@@ -403,7 +402,7 @@ impl ReducedCostFixer {
 
 /// A free side's far endpoint is unrepresentable past `BOUND_LIMIT`; dropping it is a valid
 /// relaxation, while keeping it would break the finite-endpoint invariant.
-fn representable_bound(target: &BigInt) -> Option<i64> {
+fn representable_bound(target: &num_bigint::BigInt) -> Option<i64> {
     i64::try_from(target)
         .ok()
         .filter(|&value| domain::Bounds::admits(i128::from(value)))
@@ -703,8 +702,6 @@ mod tests {
 
     #[test]
     fn exact_optimal_face_fixings_matches_exact_bigrational_reference_across_ladder() {
-        use num_bigint::BigInt;
-        use num_rational::BigRational;
         use num_traits::Zero as _;
 
         use milp_exact::wide;
@@ -724,7 +721,7 @@ mod tests {
             specs: &[RefSpec],
         ) -> Vec<(column::Id, domain::Side, i64)> {
             let gap = incumbent.to_big_rational() - raw_lp_lb.to_big_rational();
-            let zero = BigRational::zero();
+            let zero = num_rational::BigRational::zero();
             let mut out = Vec::new();
             for &(col, side, anchor, opp, is_int, ref rc) in specs {
                 if gap <= zero {
@@ -741,7 +738,7 @@ mod tests {
                 let k_max = (gap.clone() / rc_br).floor().to_integer();
                 match side {
                     domain::Side::Lower => {
-                        let target = BigInt::from(anchor) + k_max;
+                        let target = num_bigint::BigInt::from(anchor) + k_max;
                         if let Some(hi) = i64::try_from(&target)
                             .ok()
                             .filter(|&v| domain::Bounds::admits(i128::from(v)))
@@ -751,7 +748,7 @@ mod tests {
                         }
                     }
                     domain::Side::Upper => {
-                        let target = BigInt::from(anchor) - k_max;
+                        let target = num_bigint::BigInt::from(anchor) - k_max;
                         if let Some(lo) = i64::try_from(&target)
                             .ok()
                             .filter(|&v| domain::Bounds::admits(i128::from(v)))

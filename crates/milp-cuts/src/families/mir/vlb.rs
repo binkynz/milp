@@ -4,7 +4,7 @@ use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::{cut_proof, structure};
 
-use super::transform::PremiseMode;
+use super::transform;
 use crate::{env as separate, vub};
 
 pub(super) struct ContinuousTerm {
@@ -25,7 +25,7 @@ pub(super) struct ResolvedVlb {
 pub(super) fn try_resolve_vlb(
     env: &separate::SeparationEnv<'_>,
     term: ContinuousTerm,
-    mode: PremiseMode,
+    mode: transform::PremiseMode,
     validity: validity::Validity,
 ) -> Option<ResolvedVlb> {
     let vlbs = env.vlbs()?;
@@ -61,7 +61,7 @@ pub(super) fn try_resolve_vlb(
         ) else {
             continue;
         };
-        if mode == PremiseMode::Exact {
+        if mode == transform::PremiseMode::Exact {
             let Some(abs_coeff) = term.coeff.checked_abs() else {
                 continue;
             };

@@ -457,11 +457,12 @@ impl Clone for Order {
 
 #[cfg(test)]
 mod tests {
-    use super::{DenseSource, Order, RankPivot};
     use crate::{session, slot};
 
-    impl Order {
-        pub(in crate::factor) fn pivots(&self) -> impl DoubleEndedIterator<Item = RankPivot> + '_ {
+    impl super::Order {
+        pub(in crate::factor) fn pivots(
+            &self,
+        ) -> impl DoubleEndedIterator<Item = super::RankPivot> + '_ {
             self.sequence
                 .iter()
                 .copied()
@@ -482,7 +483,7 @@ mod tests {
                 return Err(missing);
             }
             pivot.diagonal = diagonal;
-            if self.source == DenseSource::Dense
+            if self.source == super::DenseSource::Dense
                 && let Some(&dense_rank) = self.dense_rank.get(row)
                 && let Some(dense_pivot) = self.dense.get_mut(dense_rank as usize)
             {

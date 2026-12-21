@@ -22,7 +22,6 @@ use milp_core::{clock, problem, space};
 use milp_model::kernel;
 use milp_model::policy;
 
-use self::harvest::{apply_implied_branch_fixing, harvest_common_and_equiv, record_feasible_probe};
 use super::{cover, disjunctive, math, probing_rank, record, working};
 
 const MIN_WARMUP_PROBES: u64 = 24;
@@ -273,7 +272,8 @@ fn probe_candidate_slice(
                 disjunctive::BranchOutcome::Infeasible { witness },
                 disjunctive::BranchOutcome::Feasible { changes },
             ) => {
-                let fix_out = apply_implied_branch_fixing(ws, col_slot, 1, 0, witness, &changes)?;
+                let fix_out =
+                    harvest::apply_implied_branch_fixing(ws, col_slot, 1, 0, witness, &changes)?;
                 if fix_out.reductions > 0 {
                     slice_reductions = slice_reductions.saturating_add(fix_out.reductions);
                     state.progress = true;
@@ -284,7 +284,8 @@ fn probe_candidate_slice(
                 disjunctive::BranchOutcome::Feasible { changes },
                 disjunctive::BranchOutcome::Infeasible { witness },
             ) => {
-                let fix_out = apply_implied_branch_fixing(ws, col_slot, 0, 1, witness, &changes)?;
+                let fix_out =
+                    harvest::apply_implied_branch_fixing(ws, col_slot, 0, 1, witness, &changes)?;
                 if fix_out.reductions > 0 {
                     slice_reductions = slice_reductions.saturating_add(fix_out.reductions);
                     state.progress = true;
@@ -295,12 +296,24 @@ fn probe_candidate_slice(
                 disjunctive::BranchOutcome::Feasible { changes: c0 },
                 disjunctive::BranchOutcome::Feasible { changes: c1 },
             ) => {
-                let _obs0 =
-                    record_feasible_probe(ws, implications, col_slot, 0, &c0, opts.root_val);
-                let _obs1 =
-                    record_feasible_probe(ws, implications, col_slot, 1, &c1, opts.root_val);
+                let _obs0 = harvest::record_feasible_probe(
+                    ws,
+                    implications,
+                    col_slot,
+                    0,
+                    &c0,
+                    opts.root_val,
+                );
+                let _obs1 = harvest::record_feasible_probe(
+                    ws,
+                    implications,
+                    col_slot,
+                    1,
+                    &c1,
+                    opts.root_val,
+                );
 
-                let harvest_out = harvest_common_and_equiv(
+                let harvest_out = harvest::harvest_common_and_equiv(
                     ws,
                     col_slot,
                     &c0,

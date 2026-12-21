@@ -7,13 +7,12 @@ use milp_core::problem::{column, objective};
 use milp_core::space::node as space_node;
 use milp_exact::number;
 
-use super::activity::{CardActivity, RowActivity, max_spread_bound, term_spread};
-use super::bounds::{StepOutcome, cutoff_activity_limits, derive_upper_cutoff_literal, usize_ops};
-use super::state::{ObjectiveCutoffCache, UndoEntry};
-use super::{PropagateOutcome, Propagation};
+use super::activity;
+use super::bounds;
+use super::state;
 use crate::kernel::{structure, trail};
 
-impl Propagation {
+impl super::Propagation {
     /// Runs sparse fixpoint propagation over linear rows, native indicators,
     /// native cardinalities, cliques, and binary implications metered on `clock`.
     pub fn propagate(
@@ -23,7 +22,7 @@ impl Propagation {
         level: objective::LevelId,
         lineage: Option<&space_node::Lineage>,
         clock: &mut clock::DetClock,
-    ) -> PropagateOutcome {
+    ) -> super::PropagateOutcome {
         self.sync_from_trail(trail);
         debug_assert_eq!(self.sync.synced_trail_len, trail.len());
         let outcome = self.drain_queues(trail, st, level, lineage, clock);
@@ -43,7 +42,7 @@ impl Propagation {
         level: objective::LevelId,
         lineage: Option<&space_node::Lineage>,
         clock: &mut clock::DetClock,
-    ) -> PropagateOutcome {
+    ) -> super::PropagateOutcome {
         let mut applied = 0_usize;
 
         while !self.queues.linear_queue.is_empty()
@@ -53,24 +52,24 @@ impl Propagation {
         {
             self.record_pending_work(clock);
             if clock.is_frame_expired() {
-                return PropagateOutcome::BudgetExpired { applied };
+                return super::PropagateOutcome::BudgetExpired { applied };
             }
             self.add_pending_propagation(1);
 
             if let Some(row_slot) = self.queues.linear_queue.pop_first() {
                 match self.propagate_linear_row(row_slot, trail, clock) {
-                    StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    StepOutcome::BudgetExpired(added) => {
+                    bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                    bounds::StepOutcome::BudgetExpired(added) => {
                         self.queues.linear_queue.insert(row_slot);
-                        return PropagateOutcome::BudgetExpired {
+                        return super::PropagateOutcome::BudgetExpired {
                             applied: applied.saturating_add(added),
                         };
                     }
-                    StepOutcome::Conflict {
+                    bounds::StepOutcome::Conflict {
                         constraint,
                         witness,
                     } => {
-                        return PropagateOutcome::Conflict {
+                        return super::PropagateOutcome::Conflict {
                             constraint,
                             witness,
                         };
@@ -81,18 +80,18 @@ impl Propagation {
 
             if let Some(ind_slot) = self.queues.ind_queue.pop_first() {
                 match self.propagate_indicator(ind_slot, trail, clock) {
-                    StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    StepOutcome::BudgetExpired(added) => {
+                    bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                    bounds::StepOutcome::BudgetExpired(added) => {
                         self.queues.ind_queue.insert(ind_slot);
-                        return PropagateOutcome::BudgetExpired {
+                        return super::PropagateOutcome::BudgetExpired {
                             applied: applied.saturating_add(added),
                         };
                     }
-                    StepOutcome::Conflict {
+                    bounds::StepOutcome::Conflict {
                         constraint,
                         witness,
                     } => {
-                        return PropagateOutcome::Conflict {
+                        return super::PropagateOutcome::Conflict {
                             constraint,
                             witness,
                         };
@@ -103,18 +102,18 @@ impl Propagation {
 
             if let Some(card_slot) = self.queues.card_queue.pop_first() {
                 match self.propagate_cardinality(card_slot, trail, clock) {
-                    StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    StepOutcome::BudgetExpired(added) => {
+                    bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                    bounds::StepOutcome::BudgetExpired(added) => {
                         self.queues.card_queue.insert(card_slot);
-                        return PropagateOutcome::BudgetExpired {
+                        return super::PropagateOutcome::BudgetExpired {
                             applied: applied.saturating_add(added),
                         };
                     }
-                    StepOutcome::Conflict {
+                    bounds::StepOutcome::Conflict {
                         constraint,
                         witness,
                     } => {
-                        return PropagateOutcome::Conflict {
+                        return super::PropagateOutcome::Conflict {
                             constraint,
                             witness,
                         };
@@ -128,18 +127,18 @@ impl Propagation {
             {
                 let col = column::Id::new(slot_u32);
                 match self.propagate_structure_col(col, trail, st, level, lineage, clock) {
-                    StepOutcome::Ok(added) => applied = applied.saturating_add(added),
-                    StepOutcome::BudgetExpired(added) => {
+                    bounds::StepOutcome::Ok(added) => applied = applied.saturating_add(added),
+                    bounds::StepOutcome::BudgetExpired(added) => {
                         self.queues.col_struct_queue.insert(col_slot);
-                        return PropagateOutcome::BudgetExpired {
+                        return super::PropagateOutcome::BudgetExpired {
                             applied: applied.saturating_add(added),
                         };
                     }
-                    StepOutcome::Conflict {
+                    bounds::StepOutcome::Conflict {
                         constraint,
                         witness,
                     } => {
-                        return PropagateOutcome::Conflict {
+                        return super::PropagateOutcome::Conflict {
                             constraint,
                             witness,
                         };
@@ -148,7 +147,7 @@ impl Propagation {
             }
         }
 
-        PropagateOutcome::Consistent { applied }
+        super::PropagateOutcome::Consistent { applied }
     }
 
     /// Returns `true` when the cached objective cutoff state for `level_slot` is already at a
@@ -177,7 +176,7 @@ impl Propagation {
 
     /// Propagates an active-level objective cutoff bound (`c^T x + offset <= cutoff`, or
     /// `< cutoff` when `prune_ties` is true) over `trail`, using an incrementally maintained
-    /// objective [`RowActivity`] cache so no-op checks complete in `O(1)`.
+    /// objective [`activity::RowActivity`] cache so no-op checks complete in `O(1)`.
     pub fn propagate_objective_cutoff(
         &mut self,
         level_slot: usize,
@@ -185,19 +184,19 @@ impl Propagation {
         prune_ties: bool,
         trail: &mut trail::Trail,
         clock: &mut clock::DetClock,
-    ) -> PropagateOutcome {
+    ) -> super::PropagateOutcome {
         self.sync_from_trail(trail);
         self.record_pending_work(clock);
         if clock.is_frame_expired() {
-            return PropagateOutcome::BudgetExpired { applied: 0 };
+            return super::PropagateOutcome::BudgetExpired { applied: 0 };
         }
         let Some(level_spec) = self.model.levels().get(level_slot).copied() else {
-            return PropagateOutcome::Consistent { applied: 0 };
+            return super::PropagateOutcome::Consistent { applied: 0 };
         };
         let Some((int_rhs, cont_rhs)) =
-            cutoff_activity_limits(cutoff, level_spec.offset, prune_ties)
+            bounds::cutoff_activity_limits(cutoff, level_spec.offset, prune_ties)
         else {
-            return PropagateOutcome::Consistent { applied: 0 };
+            return super::PropagateOutcome::Consistent { applied: 0 };
         };
 
         let needs_rebuild = self
@@ -207,7 +206,7 @@ impl Propagation {
             .is_none_or(|c| c.level_slot != level_slot);
         if needs_rebuild {
             let cache =
-                ObjectiveCutoffCache::build(&self.model, level_slot, &self.sync.boxes_cache);
+                state::ObjectiveCutoffCache::build(&self.model, level_slot, &self.sync.boxes_cache);
             clock.record(
                 clock::CounterFamily::Propagation,
                 u64::try_from(cache.terms.len().max(1)).unwrap_or(u64::MAX),
@@ -216,10 +215,10 @@ impl Propagation {
         }
 
         let Some(cache_ref) = self.activities.objective_cache.as_ref() else {
-            return PropagateOutcome::Consistent { applied: 0 };
+            return super::PropagateOutcome::Consistent { applied: 0 };
         };
         if cache_ref.coalesce_overflow || cache_ref.terms.is_empty() {
-            return PropagateOutcome::Consistent { applied: 0 };
+            return super::PropagateOutcome::Consistent { applied: 0 };
         }
         if !cache_ref.obj_dirty
             && cache_ref
@@ -227,16 +226,16 @@ impl Propagation {
                 .as_ref()
                 .is_some_and(|(prev_cut, prev_ties)| prev_cut == cutoff && *prev_ties == prune_ties)
         {
-            return PropagateOutcome::Consistent { applied: 0 };
+            return super::PropagateOutcome::Consistent { applied: 0 };
         }
 
         let act = cache_ref.act;
         if act.overflow_terms > 0 {
-            return PropagateOutcome::Consistent { applied: 0 };
+            return super::PropagateOutcome::Consistent { applied: 0 };
         }
         if act.free_min == 0 && act.min_finite > int_rhs {
             clock.record(clock::CounterFamily::Propagation, 1);
-            return PropagateOutcome::Conflict {
+            return super::PropagateOutcome::Conflict {
                 constraint: None,
                 witness: None,
             };
@@ -257,7 +256,7 @@ impl Propagation {
                 cache_mut.last_checked = Some((cutoff.clone(), prune_ties));
                 cache_mut.obj_dirty = false;
             }
-            return PropagateOutcome::Consistent { applied: 0 };
+            return super::PropagateOutcome::Consistent { applied: 0 };
         }
 
         let mut candidates = Vec::new();
@@ -287,7 +286,7 @@ impl Propagation {
                     cache_mut.last_checked = None;
                     cache_mut.obj_dirty = true;
                 }
-                return PropagateOutcome::BudgetExpired { applied };
+                return super::PropagateOutcome::BudgetExpired { applied };
             }
             let Some(&term) = self
                 .activities
@@ -308,7 +307,7 @@ impl Propagation {
             } else {
                 cont_rhs
             };
-            let Some(lit) = derive_upper_cutoff_literal(term, cbox, cur_act, rhs) else {
+            let Some(lit) = bounds::derive_upper_cutoff_literal(term, cbox, cur_act, rhs) else {
                 continue;
             };
 
@@ -329,7 +328,7 @@ impl Propagation {
                             && next_act.free_min == 0
                             && next_act.min_finite > int_rhs
                         {
-                            return PropagateOutcome::Conflict {
+                            return super::PropagateOutcome::Conflict {
                                 constraint: None,
                                 witness: None,
                             };
@@ -337,7 +336,7 @@ impl Propagation {
                     }
                 }
                 Err(()) => {
-                    return PropagateOutcome::Conflict {
+                    return super::PropagateOutcome::Conflict {
                         constraint: None,
                         witness: None,
                     };
@@ -350,7 +349,7 @@ impl Propagation {
             cache_mut.obj_dirty = false;
         }
 
-        PropagateOutcome::Consistent { applied }
+        super::PropagateOutcome::Consistent { applied }
     }
 
     /// Applies a tightened `new_box` for `col`, logging the old box for rollback under trail
@@ -374,7 +373,9 @@ impl Propagation {
             .undo_log
             .last()
             .map_or(tag, |last| tag.max(last.tag));
-        self.sync.undo_log.push(UndoEntry { col, old_box, tag });
+        self.sync
+            .undo_log
+            .push(state::UndoEntry { col, old_box, tag });
         self.adjust_col_activities(col, old_box, new_box, true)
     }
 
@@ -418,7 +419,7 @@ impl Propagation {
                 if !act.try_adjust_term(entry.coeff, old_box, new_box) {
                     let terms = self.model.linear_terms(entry.row_slot);
                     touched = touched.saturating_add(terms.len());
-                    *act = RowActivity::compute(terms, &self.sync.boxes_cache);
+                    *act = activity::RowActivity::compute(terms, &self.sync.boxes_cache);
                 }
                 if enqueue {
                     self.queues.linear_queue.insert(entry.row_slot);
@@ -426,7 +427,7 @@ impl Propagation {
             }
             // Tightening only shrinks spreads, so only a widening can raise the bound.
             if let Some(ub) = self.activities.linear_max_spreads.get_mut(entry.row_slot) {
-                *ub = max_spread_bound(*ub, term_spread(entry.coeff, new_box));
+                *ub = activity::max_spread_bound(*ub, activity::term_spread(entry.coeff, new_box));
             }
         }
 
@@ -444,7 +445,7 @@ impl Propagation {
                 if !act.try_adjust_term(entry.coeff, old_box, new_box) {
                     let terms = self.model.indicator_terms(entry.row_slot);
                     touched = touched.saturating_add(terms.len());
-                    *act = RowActivity::compute(terms, &self.sync.boxes_cache);
+                    *act = activity::RowActivity::compute(terms, &self.sync.boxes_cache);
                 }
                 if enqueue {
                     self.queues.ind_queue.insert(entry.row_slot);
@@ -456,15 +457,19 @@ impl Propagation {
         touched = touched.saturating_add(card_slots.len());
         for &card_slot in card_slots {
             if let Some(ca) = self.activities.card_act.get_mut(card_slot) {
-                if CardActivity::is_one(old_box) != CardActivity::is_one(new_box) {
-                    if CardActivity::is_one(new_box) {
+                if activity::CardActivity::is_one(old_box)
+                    != activity::CardActivity::is_one(new_box)
+                {
+                    if activity::CardActivity::is_one(new_box) {
                         ca.fixed_ones = ca.fixed_ones.saturating_add(1);
                     } else {
                         ca.fixed_ones = ca.fixed_ones.saturating_sub(1);
                     }
                 }
-                if CardActivity::can_be_one(old_box) != CardActivity::can_be_one(new_box) {
-                    if CardActivity::can_be_one(new_box) {
+                if activity::CardActivity::can_be_one(old_box)
+                    != activity::CardActivity::can_be_one(new_box)
+                {
+                    if activity::CardActivity::can_be_one(new_box) {
                         ca.max_possible_ones = ca.max_possible_ones.saturating_add(1);
                     } else {
                         ca.max_possible_ones = ca.max_possible_ones.saturating_sub(1);
@@ -493,7 +498,8 @@ impl Propagation {
             {
                 if !cache.act.try_adjust_term(term.coeff, old_box, new_box) {
                     touched = touched.saturating_add(cache.terms.len());
-                    cache.act = RowActivity::compute(&cache.terms, &self.sync.boxes_cache);
+                    cache.act =
+                        activity::RowActivity::compute(&cache.terms, &self.sync.boxes_cache);
                 }
                 cache.update_term_spread(term_idx, term.coeff, old_box, new_box);
                 if enqueue {
@@ -502,7 +508,7 @@ impl Propagation {
             }
         }
 
-        usize_ops(touched)
+        bounds::usize_ops(touched)
     }
 
     pub(super) fn apply_literal(

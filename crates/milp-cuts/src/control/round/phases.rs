@@ -7,11 +7,7 @@ use milp_model::ablation;
 use milp_model::kernel::cut;
 use milp_model::policy;
 
-use super::prep::{
-    base_collect_ops, base_copy_ops, build_derived_vub_index, charge_round_work, is_unfixed_binary,
-    len2_cut_signature, prioritize_bases_by_slack, project_facility_bases, side_sweep_ops,
-};
-use super::{CutRoundInput, TableauInput};
+use super::prep;
 use crate::control as scheduler;
 use crate::env as separate;
 use crate::exact;
@@ -34,7 +30,7 @@ pub(super) struct BasePrepConfig {
 }
 
 pub(super) fn prepare_round_bases(
-    input: &CutRoundInput<'_>,
+    input: &super::CutRoundInput<'_>,
     active_cuts: &[separate::ActiveCutSnapshot<'_>],
     cfg: BasePrepConfig,
     controller: &mut scheduler::CutLoopController,
@@ -54,10 +50,10 @@ pub(super) fn prepare_round_bases(
     let len2_sig = if can_cache {
         let static_hit = controller.round_cache.problem_validity == Some(prob_validity)
             && controller.round_cache.row_sides.as_slice() == input.relaxation.row_sides;
-        charge_round_work(
+        prep::charge_round_work(
             clock,
             clock::CounterFamily::Scan,
-            side_sweep_ops(input.relaxation.row_sides.len()),
+            prep::side_sweep_ops(input.relaxation.row_sides.len()),
             work_spent,
         );
         if !static_hit {
@@ -66,17 +62,17 @@ pub(super) fn prepare_round_bases(
                 input.relaxation.row_sides,
                 prob_validity,
             );
-            charge_round_work(
+            prep::charge_round_work(
                 clock,
                 clock::CounterFamily::Scan,
-                base_collect_ops(&collected, input.model.problem.constraints().len()),
+                prep::base_collect_ops(&collected, input.model.problem.constraints().len()),
                 work_spent,
             );
             controller.round_cache.row_sides = input.relaxation.row_sides.to_vec();
-            charge_round_work(
+            prep::charge_round_work(
                 clock,
                 clock::CounterFamily::Scan,
-                side_sweep_ops(input.relaxation.row_sides.len()),
+                prep::side_sweep_ops(input.relaxation.row_sides.len()),
                 work_spent,
             );
             controller.round_cache.problem_validity = Some(prob_validity);
@@ -94,16 +90,16 @@ pub(super) fn prepare_round_bases(
             let proj_hit = controller.round_cache.proj_ran
                 && controller.round_cache.col_sides.as_slice() == input.relaxation.col_sides
                 && controller.round_cache.scope_validity == Some(input.scope.validity);
-            charge_round_work(
+            prep::charge_round_work(
                 clock,
                 clock::CounterFamily::Scan,
-                side_sweep_ops(input.relaxation.col_sides.len()),
+                prep::side_sweep_ops(input.relaxation.col_sides.len()),
                 work_spent,
             );
             if !proj_hit {
                 let proj_sub_budget = input.budget.work_remaining / 4;
                 let mut proj_frame = clock.push_frame_sub_ticks(proj_sub_budget);
-                let (projected, proj_ops) = project_facility_bases(
+                let (projected, proj_ops) = prep::project_facility_bases(
                     input.model.problem,
                     input.relaxation.col_sides,
                     &controller.round_cache.static_bases,
@@ -111,7 +107,7 @@ pub(super) fn prepare_round_bases(
                     proj_op_limit,
                     input.cancel,
                 );
-                charge_round_work(
+                prep::charge_round_work(
                     proj_frame.clock_mut(),
                     clock::CounterFamily::Scan,
                     proj_ops,
@@ -120,10 +116,10 @@ pub(super) fn prepare_round_bases(
                 let _ = proj_frame.finish();
                 if !clock::CancelToken::any_cancelled(input.cancel) {
                     controller.round_cache.col_sides = input.relaxation.col_sides.to_vec();
-                    charge_round_work(
+                    prep::charge_round_work(
                         clock,
                         clock::CounterFamily::Scan,
-                        side_sweep_ops(input.relaxation.col_sides.len()),
+                        prep::side_sweep_ops(input.relaxation.col_sides.len()),
                         work_spent,
                     );
                     controller.round_cache.scope_validity = Some(input.scope.validity);
@@ -150,12 +146,12 @@ pub(super) fn prepare_round_bases(
             );
             combined.extend(controller.round_cache.static_bases.iter().cloned());
             combined.extend(controller.round_cache.projected_bases.iter().cloned());
-            controller.round_cache.combined_sig = len2_cut_signature(&combined);
+            controller.round_cache.combined_sig = prep::len2_cut_signature(&combined);
             // Deep copy of every base plus the signature sweep over the two-term bases.
-            charge_round_work(
+            prep::charge_round_work(
                 clock,
                 clock::CounterFamily::Scan,
-                base_copy_ops(&combined),
+                prep::base_copy_ops(&combined),
                 work_spent,
             );
             controller.round_cache.combined_bases = combined;
@@ -167,17 +163,17 @@ pub(super) fn prepare_round_bases(
             input.relaxation.row_sides,
             prob_validity,
         );
-        charge_round_work(
+        prep::charge_round_work(
             clock,
             clock::CounterFamily::Scan,
-            base_collect_ops(&collected, input.model.problem.constraints().len()),
+            prep::base_collect_ops(&collected, input.model.problem.constraints().len()),
             work_spent,
         );
         local_bases = collected;
         if proj_needed && !clock.is_frame_expired() {
             let proj_sub_budget = input.budget.work_remaining / 4;
             let mut proj_frame = clock.push_frame_sub_ticks(proj_sub_budget);
-            let (projected, proj_ops) = project_facility_bases(
+            let (projected, proj_ops) = prep::project_facility_bases(
                 input.model.problem,
                 input.relaxation.col_sides,
                 &local_bases,
@@ -185,7 +181,7 @@ pub(super) fn prepare_round_bases(
                 proj_op_limit,
                 input.cancel,
             );
-            charge_round_work(
+            prep::charge_round_work(
                 proj_frame.clock_mut(),
                 clock::CounterFamily::Scan,
                 proj_ops,
@@ -194,7 +190,7 @@ pub(super) fn prepare_round_bases(
             let _ = proj_frame.finish();
             local_bases.extend(projected);
         }
-        len2_cut_signature(&local_bases)
+        prep::len2_cut_signature(&local_bases)
     };
 
     let bases_mut: &mut [separate::BaseInequality] = if can_cache {
@@ -202,13 +198,13 @@ pub(super) fn prepare_round_bases(
     } else {
         local_bases.as_mut_slice()
     };
-    prioritize_bases_by_slack(bases_mut, input.relaxation.point);
+    prep::prioritize_bases_by_slack(bases_mut, input.relaxation.point);
     // Activity sweep over every base term, the comparison sort of the ranked bases, and the
     // in-place permutation; the active-cut list is swept once alongside.
-    let slack_scan_ops = base_copy_ops(bases_mut)
+    let slack_scan_ops = prep::base_copy_ops(bases_mut)
         .saturating_add(exact::merge_ops(bases_mut.len()))
         .saturating_add(u64::try_from(active_cuts.len()).unwrap_or(0).div_ceil(4));
-    charge_round_work(
+    prep::charge_round_work(
         clock,
         clock::CounterFamily::Scan,
         slack_scan_ops,
@@ -228,10 +224,10 @@ pub(super) fn prepare_round_bases(
         && controller.round_cache.scope_validity == Some(input.scope.validity)
         && controller.round_cache.derived_vubs.is_some();
     if derived_vub_hit {
-        charge_round_work(
+        prep::charge_round_work(
             clock,
             clock::CounterFamily::Scan,
-            side_sweep_ops(
+            prep::side_sweep_ops(
                 input
                     .relaxation
                     .row_sides
@@ -243,17 +239,22 @@ pub(super) fn prepare_round_bases(
         );
     } else if !clock.is_frame_expired() {
         let mut vub_frame = clock.push_frame_sub_ticks(input.budget.work_remaining);
-        let built_opt =
-            build_derived_vub_index(input, bases, scan_rate, vub_frame.clock_mut(), work_spent);
+        let built_opt = prep::build_derived_vub_index(
+            input,
+            bases,
+            scan_rate,
+            vub_frame.clock_mut(),
+            work_spent,
+        );
         let _ = vub_frame.finish();
         if let Some(built) = built_opt {
             if can_cache {
                 controller.round_cache.row_sides = input.relaxation.row_sides.to_vec();
                 controller.round_cache.col_sides = input.relaxation.col_sides.to_vec();
-                charge_round_work(
+                prep::charge_round_work(
                     clock,
                     clock::CounterFamily::Scan,
-                    side_sweep_ops(
+                    prep::side_sweep_ops(
                         input
                             .relaxation
                             .row_sides
@@ -283,10 +284,10 @@ pub(super) struct FamilyClassification {
 }
 
 pub(super) fn classify_round_families(
-    input: &CutRoundInput<'_>,
+    input: &super::CutRoundInput<'_>,
     bases: &[separate::BaseInequality],
     derived_vubs_ref: Option<&crate::vub::DerivedVubIndex>,
-    tableau_opt: Option<&TableauInput<'_, '_>>,
+    tableau_opt: Option<&super::TableauInput<'_, '_>>,
     controller: &scheduler::CutLoopController,
     clock: &mut clock::DetClock,
     work_spent: &mut u64,
@@ -318,7 +319,7 @@ pub(super) fn classify_round_families(
         if is_int {
             has_unfixed_int = true;
         }
-        if is_unfixed_binary(input.model.problem, input.relaxation.col_sides, cid) {
+        if prep::is_unfixed_binary(input.model.problem, input.relaxation.col_sides, cid) {
             has_unfixed_binary = true;
         } else {
             has_non_binary_unfixed = true;
@@ -377,7 +378,7 @@ pub(super) fn classify_round_families(
         .unwrap_or(0)
         .div_ceil(8)
         .saturating_add(u64::try_from(nonunit_scanned.div_ceil(4)).unwrap_or(u64::MAX));
-    charge_round_work(clock, clock::CounterFamily::Scan, col_scan_ops, work_spent);
+    prep::charge_round_work(clock, clock::CounterFamily::Scan, col_scan_ops, work_spent);
     let int_ratio_ppm = int_cols
         .saturating_mul(1_000_000)
         .checked_div(total_cols)
@@ -399,7 +400,7 @@ pub(super) struct ConservationConfig {
 }
 
 pub(super) fn collect_conservation_bases(
-    input: &CutRoundInput<'_>,
+    input: &super::CutRoundInput<'_>,
     bases: &[separate::BaseInequality],
     derived_vubs_ref: Option<&crate::vub::DerivedVubIndex>,
     cfg: ConservationConfig,
@@ -447,15 +448,15 @@ pub(super) fn collect_conservation_bases(
             if can_cache && cons_res.presence.is_some() {
                 *cons_presence = cons_res.presence;
             }
-            charge_round_work(
+            prep::charge_round_work(
                 cons_frame.clock_mut(),
                 clock::CounterFamily::Scan,
                 cons_ops,
                 work_spent,
             );
             let out = (!cons_res.bases.is_empty()).then(|| {
-                let copy_ops = base_copy_ops(bases).max(1);
-                charge_round_work(
+                let copy_ops = prep::base_copy_ops(bases).max(1);
+                prep::charge_round_work(
                     cons_frame.clock_mut(),
                     clock::CounterFamily::Scan,
                     copy_ops,
@@ -489,7 +490,7 @@ pub(super) struct SelectionContext<'a> {
 }
 
 pub(super) fn select_and_insert_cuts(
-    input: &CutRoundInput<'_>,
+    input: &super::CutRoundInput<'_>,
     ctx: SelectionContext<'_>,
     raw_candidates: Vec<cut::Cut>,
     round_clock: &mut clock::DetClock,
@@ -563,7 +564,7 @@ pub(super) fn select_and_insert_cuts(
     }
     let selected = pool_select::select_cuts(&sel_req, raw_candidates);
     let select_ops = cand_nnz_ops.saturating_add(selected.work_ops);
-    charge_round_work(
+    prep::charge_round_work(
         round_clock,
         clock::CounterFamily::Scan,
         select_ops,
@@ -616,7 +617,7 @@ pub(super) fn select_and_insert_cuts(
             &accepted_rrefs,
         );
         if purge_ops > 0 {
-            charge_round_work(
+            prep::charge_round_work(
                 round_clock,
                 clock::CounterFamily::Scan,
                 purge_ops,

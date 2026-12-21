@@ -353,8 +353,6 @@ mod tests {
     use std::cmp::Ordering;
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
-    use num_bigint::{BigInt, BigUint, Sign};
-    use num_rational::BigRational;
     use num_traits::{Signed as _, ToPrimitive as _};
 
     use crate::integer::Integer as _;
@@ -402,20 +400,23 @@ mod tests {
         assert_eq!(value(1, 0).ceil_scaled(200), None);
     }
 
-    fn rational(value: &value_mod::Value) -> BigRational {
+    fn rational(value: &value_mod::Value) -> num_rational::BigRational {
         let limbs = |limbs: [u64; 6]| {
             let bytes: Vec<u8> = limbs.iter().flat_map(|limb| limb.to_le_bytes()).collect();
-            BigUint::from_bytes_le(&bytes)
+            num_bigint::BigUint::from_bytes_le(&bytes)
         };
         let sign = match value.sign() {
-            Ordering::Less => Sign::Minus,
-            Ordering::Equal => Sign::NoSign,
-            Ordering::Greater => Sign::Plus,
+            Ordering::Less => num_bigint::Sign::Minus,
+            Ordering::Equal => num_bigint::Sign::NoSign,
+            Ordering::Greater => num_bigint::Sign::Plus,
         };
-        BigRational::new(
-            BigInt::from_biguint(sign, limbs(value.magnitude())),
-            (BigInt::from(1) << value.exponent())
-                * BigInt::from_biguint(Sign::Plus, limbs(value.denominator())),
+        num_rational::BigRational::new(
+            num_bigint::BigInt::from_biguint(sign, limbs(value.magnitude())),
+            (num_bigint::BigInt::from(1) << value.exponent())
+                * num_bigint::BigInt::from_biguint(
+                    num_bigint::Sign::Plus,
+                    limbs(value.denominator()),
+                ),
         )
     }
 
@@ -495,16 +496,16 @@ mod tests {
             let x = rational(&exact);
             proptest::prop_assert_eq!(
                 &x,
-                &BigRational::new(numerator.into(), (num_bigint::BigInt::from(denominator)) << exponent)
+                &num_rational::BigRational::new(numerator.into(), (num_bigint::BigInt::from(denominator)) << exponent)
             );
             proptest::prop_assert_eq!(exact.sign(), numerator.cmp(&0));
             proptest::prop_assert_eq!(exact.floor(), x.floor().to_integer().to_i128());
             proptest::prop_assert_eq!(exact.ceil(), x.ceil().to_integer().to_i128());
-            let scaled = &x * BigRational::from_integer(num_bigint::BigInt::from(1) << shift);
+            let scaled = &x * num_rational::BigRational::from_integer(num_bigint::BigInt::from(1) << shift);
             proptest::prop_assert_eq!(exact.ceil_scaled(shift), scaled.ceil().to_integer().to_i128());
             proptest::prop_assert_eq!(
                 exact.exceeds(cutoff),
-                x > BigRational::from_integer(cutoff.into())
+                x > num_rational::BigRational::from_integer(cutoff.into())
             );
             let negated = exact.negated().unwrap();
             proptest::prop_assert_eq!(rational(&negated), -x.clone());
@@ -512,8 +513,8 @@ mod tests {
             proptest::prop_assert!((exact.approximate() - approximate).abs() <= approximate.abs() * 1e-12);
 
             let step = make(step, step_exponent, step_denominator);
-            let room = BigRational::from_integer(cutoff.into()) - &x;
-            let expected = if room < BigRational::from_integer(0.into()) {
+            let room = num_rational::BigRational::from_integer(cutoff.into()) - &x;
+            let expected = if room < num_rational::BigRational::from_integer(0.into()) {
                 None
             } else {
                 Some((room / rational(&step)).floor().to_integer().to_u64().unwrap_or(u64::MAX))
@@ -579,17 +580,17 @@ mod tests {
             exponent in 0_u16..600,
         ) {
             let (top, bottom) = (vast_product(&numerator), vast_product(&denominator));
-            let exact = BigRational::new(big_of(top), big_of(bottom) << exponent);
+            let exact = num_rational::BigRational::new(big_of(top), big_of(bottom) << exponent);
             let Some(floored) = value_mod::Value::floored(top, exponent, bottom) else {
                 // Only a value past 2^383 in magnitude has no grid.
-                proptest::prop_assert!(exact.abs() >= BigRational::from_integer(BigInt::from(1) << 382_u32));
+                proptest::prop_assert!(exact.abs() >= num_rational::BigRational::from_integer(num_bigint::BigInt::from(1) << 382_u32));
                 return Ok(());
             };
             proptest::prop_assert_eq!(floored.denominator(), [1, 0, 0, 0, 0, 0]);
-            let grid = BigRational::from_integer(BigInt::from(1) << u32::from(floored.exponent()));
+            let grid = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1) << u32::from(floored.exponent()));
             proptest::prop_assert_eq!(rational(&floored), (&exact * &grid).floor() / &grid);
             if floored.exponent() < u16::MAX {
-                let finer = &grid * BigRational::from_integer(BigInt::from(4));
+                let finer = &grid * num_rational::BigRational::from_integer(num_bigint::BigInt::from(4));
                 let numerator = (&exact * &finer).floor().to_integer();
                 proptest::prop_assert!(numerator.bits() >= 383);
             }

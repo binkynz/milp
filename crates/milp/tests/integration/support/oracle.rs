@@ -2,8 +2,6 @@
 
 use std::str::FromStr as _;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
 use milp::{exact, lp, model, options};
@@ -340,7 +338,9 @@ fn complete_continuous(
             for (idx, col) in milp.columns.iter().enumerate() {
                 if col.kind == column::Integrality::Integer {
                     let v = int_vals.get(idx).copied().unwrap_or(0);
-                    full.push(BigRational::from_integer(BigInt::from(v)));
+                    full.push(num_rational::BigRational::from_integer(
+                        num_bigint::BigInt::from(v),
+                    ));
                 } else {
                     let Some(slot) = cont_slot.get(idx).copied().flatten() else {
                         return core_oracle::ContinuousResult::Incomplete;
@@ -364,8 +364,8 @@ fn complete_continuous(
     }
 }
 
-fn rational_to_big(value: &exact::Rational) -> Result<BigRational, String> {
-    BigRational::from_str(&value.to_string())
+fn rational_to_big(value: &exact::Rational) -> Result<num_rational::BigRational, String> {
+    num_rational::BigRational::from_str(&value.to_string())
         .map_err(|e| format!("failed to parse exact rational `{value}`: {e}"))
 }
 
@@ -400,7 +400,7 @@ pub fn verify_lp_optimal(
         .iter()
         .any(|&v| sol.reduced_cost(v).is_some_and(|r| !r.is_zero()));
 
-    let dual_vec: Option<Vec<BigRational>> = if duals_populated || rcs_populated {
+    let dual_vec: Option<Vec<num_rational::BigRational>> = if duals_populated || rcs_populated {
         let mut out = Vec::with_capacity(row_handles.len());
         let mut complete = true;
         for &rh in row_handles {
@@ -416,7 +416,7 @@ pub fn verify_lp_optimal(
         None
     };
 
-    let rc_vec: Option<Vec<Option<BigRational>>> = if dual_vec.is_some() {
+    let rc_vec: Option<Vec<Option<num_rational::BigRational>>> = if dual_vec.is_some() {
         let mut out = Vec::with_capacity(vars.len());
         for &v in vars {
             out.push(sol.reduced_cost(v).map(rational_to_big).transpose()?);
@@ -448,7 +448,7 @@ pub fn verify_lp_infeasible(
 ) -> Result<(), String> {
     let farkas = sol.farkas().ok_or("infeasible LP missing FarkasProof")?;
     let claimed_margin = rational_to_big(farkas.margin())?;
-    let mut multipliers = vec![BigRational::zero(); row_handles.len()];
+    let mut multipliers = vec![num_rational::BigRational::zero(); row_handles.len()];
     for &(rh, ref mult) in farkas.multipliers() {
         let slot = multipliers
             .get_mut(rh.index())

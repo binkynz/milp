@@ -18,7 +18,6 @@ use milp_core::{clock, problem};
 use milp_model::kernel;
 
 pub(crate) use self::fold::first_empty_row_contradiction;
-use self::fold::{range_from_opt_i128, remap_and_fold_terms};
 pub(super) use super::emit_structure::{
     MergeContext, merge_preserved_structure, remap_annotations, remap_keys, remap_priorities,
     remap_tie,
@@ -350,7 +349,7 @@ pub fn emit_reduced(
         if !row.live {
             continue;
         }
-        let (terms, constant_shift) = remap_and_fold_terms(&row.terms, &orig_to_red, ws)?;
+        let (terms, constant_shift) = fold::remap_and_fold_terms(&row.terms, &orig_to_red, ws)?;
         let rem_lo = match row.lower {
             Some(l) => Some(
                 l.checked_sub(constant_shift)
@@ -370,7 +369,7 @@ pub fn emit_reduced(
         if terms.is_empty() && !empty_infeasible {
             continue;
         }
-        let range = range_from_opt_i128(rem_lo, rem_hi)?;
+        let range = fold::range_from_opt_i128(rem_lo, rem_hi)?;
         let red_cid = problem::constraint::Id::new(
             u32::try_from(red_constraints.len())
                 .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
@@ -397,7 +396,7 @@ pub fn emit_reduced(
         let Some(red_lit) = orig_to_red.get(ind.literal as usize).copied().flatten() else {
             continue;
         };
-        let (terms, constant_shift) = remap_and_fold_terms(&ind.terms, &orig_to_red, ws)?;
+        let (terms, constant_shift) = fold::remap_and_fold_terms(&ind.terms, &orig_to_red, ws)?;
         let rem_lo = match ind.lower {
             Some(l) => Some(
                 l.checked_sub(constant_shift)
@@ -412,7 +411,7 @@ pub fn emit_reduced(
             ),
             None => None,
         };
-        let range = range_from_opt_i128(rem_lo, rem_hi)?;
+        let range = fold::range_from_opt_i128(rem_lo, rem_hi)?;
         let red_cid = problem::constraint::Id::new(
             u32::try_from(red_constraints.len())
                 .map_err(|_| record::PresolveError::ArithmeticOverflow)?,

@@ -4,8 +4,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::problem::{self, column, constraint, objective, value};
@@ -430,7 +428,7 @@ fn rationals_to_point(
 fn build_exact_tie_sums(
     prob: &problem::Problem,
     orig_rationals: &[number::Rational],
-) -> Vec<BigRational> {
+) -> Vec<num_rational::BigRational> {
     let max_coord = prob
         .tie()
         .entries()
@@ -438,7 +436,7 @@ fn build_exact_tie_sums(
         .map(|e| e.coordinate().get())
         .max();
     let num_tie = max_coord.map_or(0, |m| usize::try_from(m).unwrap_or(0).saturating_add(1));
-    let mut tie_sums = vec![BigRational::zero(); num_tie];
+    let mut tie_sums = vec![num_rational::BigRational::zero(); num_tie];
     for entry in prob.tie().entries() {
         let Ok(coord_idx) = usize::try_from(entry.coordinate().get()) else {
             continue;
@@ -446,7 +444,7 @@ fn build_exact_tie_sums(
         let Some(q) = orig_rationals.get(entry.column().slot()) else {
             continue;
         };
-        let term = q.to_big_rational() * BigInt::from(entry.scale());
+        let term = q.to_big_rational() * num_bigint::BigInt::from(entry.scale());
         if let Some(cell) = tie_sums.get_mut(coord_idx) {
             *cell += term;
         }
@@ -457,7 +455,7 @@ fn build_exact_tie_sums(
 
 fn compare_exact_rank(
     cand_levels: &[number::Rational],
-    cand_tie: &[BigRational],
+    cand_tie: &[num_rational::BigRational],
     inc_rank: &space::Rank,
 ) -> std::cmp::Ordering {
     let inc_levels = inc_rank.levels();
@@ -479,12 +477,15 @@ fn compare_exact_rank(
 
     let max_tie = cand_tie.len().max(inc_rank.tie().len());
     for idx in 0..max_tie {
-        let c_val = cand_tie.get(idx).cloned().unwrap_or_else(BigRational::zero);
+        let c_val = cand_tie
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(num_rational::BigRational::zero);
         let i_val = inc_rank
             .tie()
             .get(idx)
-            .map_or_else(BigRational::zero, |&v| {
-                BigRational::from_integer(BigInt::from(v))
+            .map_or_else(num_rational::BigRational::zero, |&v| {
+                num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
             });
         // Higher tie coordinates are better (`Rank::cmp` orders `other.tie.cmp(&self.tie)`).
         let ord = i_val.cmp(&c_val);
@@ -496,7 +497,10 @@ fn compare_exact_rank(
     std::cmp::Ordering::Equal
 }
 
-fn build_original_rank(orig_levels: &[number::Rational], tie_sums: &[BigRational]) -> space::Rank {
+fn build_original_rank(
+    orig_levels: &[number::Rational],
+    tie_sums: &[num_rational::BigRational],
+) -> space::Rank {
     let level_vals: Vec<value::Value> = orig_levels.iter().map(rational_to_value_lossy).collect();
     let tie: Vec<i64> = tie_sums
         .iter()
@@ -681,9 +685,6 @@ mod tests {
 
     #[test]
     fn large_denominator_rational_incumbent_is_accepted_without_i128_overflow_rejection() {
-        use num_bigint::BigInt;
-        use num_rational::BigRational;
-
         use milp_core::problem::value;
         use milp_exact::number;
 
@@ -711,9 +712,10 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
 
         // Denominator exceeds i128::MAX (2^130 + 1), while x = 1 + 1/(2^130 + 1) >= 1 is feasible.
-        let big_den: BigInt = (BigInt::from(1_u8) << 130) + BigInt::from(1_u8);
-        let big_num = big_den.clone() + BigInt::from(1_u8);
-        let x_val = number::Rational::from_big(BigRational::new(big_num, big_den));
+        let big_den: num_bigint::BigInt =
+            (num_bigint::BigInt::from(1_u8) << 130) + num_bigint::BigInt::from(1_u8);
+        let big_num = big_den.clone() + num_bigint::BigInt::from(1_u8);
+        let x_val = number::Rational::from_big(num_rational::BigRational::new(big_num, big_den));
         assert!(x_val.as_ratio_i128().is_none());
 
         let inc_rank = space::Rank::new(vec![value::Value::ratio(2, 1).unwrap()], vec![]);

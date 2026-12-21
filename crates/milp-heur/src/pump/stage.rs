@@ -4,27 +4,16 @@ use milp_core::{clock, problem};
 use milp_model::kernel::{propagation, structure, trail};
 use milp_model::policy;
 
-use super::repair::{
-    PumpCompletionOutcome, PumpCompletionState, PumpVerifyCtx, quick_violated_local_repair,
-    try_complete_pump_point,
-};
-use super::round::{
-    PerturbContext, ProjectionStep, PropagatedRoundCtx, RoundTargetCtx, build_rounded_target,
-    hash_int_vector, next_alpha_ppm, perturb_cycling_target, round_propagated, run_projection_step,
-};
-use super::{
-    PUMP_ALPHA_DECAY_PER_MILLE, PUMP_INITIAL_ALPHA_PPM, PUMP_MAX_PERTURBATION_FLIPS,
-    PUMP_MIN_PERTURBATION_FLIPS, PUMP_MIN_STALL_ROUNDS_BINARY, PUMP_MIN_STALL_ROUNDS_GENERAL,
-    PumpConfig, PumpSuiteOpts,
-};
+use super::repair;
+use super::round;
 use crate as heur;
 use crate::{interval_sweep, pump_lp, row_eval, verify, walk_sat};
 
 pub(super) struct PumpStageCtx<'a> {
-    pub(super) verify_ctx: &'a PumpVerifyCtx<'a>,
+    pub(super) verify_ctx: &'a repair::PumpVerifyCtx<'a>,
     pub(super) st: &'a structure::Structure,
-    pub(super) opts: &'a PumpSuiteOpts<'a>,
-    pub(super) cfg: &'a PumpConfig,
+    pub(super) opts: &'a super::PumpSuiteOpts<'a>,
+    pub(super) cfg: &'a super::PumpConfig,
     pub(super) obj_i64: &'a [i64],
     pub(super) obj_coeffs: &'a [f64],
     pub(super) obj_norm: f64,
@@ -50,7 +39,7 @@ pub(super) struct PumpStageMut<'a> {
     pub(super) prop: &'a mut propagation::Propagation,
     pub(super) lp_engine: &'a mut pump_lp::ProjectionLp,
     pub(super) cur_lp: &'a mut Vec<f64>,
-    pub(super) comp_state: &'a mut PumpCompletionState,
+    pub(super) comp_state: &'a mut repair::PumpCompletionState,
     pub(super) best_cand: &'a mut Option<heur::PrimalCandidate>,
     pub(super) skeletons: &'a mut Vec<verify::PendingSkeleton>,
     pub(super) mid_repair_spent_sub: &'a mut u64,
@@ -78,9 +67,9 @@ pub(super) fn run_pump_stage(
         (budget.frame_total_budget.saturating_mul(2) / 3).max(1)
     };
     let min_stall_rounds = if binary_only || !ctx.has_general_ints {
-        PUMP_MIN_STALL_ROUNDS_BINARY
+        super::PUMP_MIN_STALL_ROUNDS_BINARY
     } else {
-        PUMP_MIN_STALL_ROUNDS_GENERAL
+        super::PUMP_MIN_STALL_ROUNDS_GENERAL
     };
     let mut last_dist_improve_sub = clock.spent_sub_ticks();
     let mut last_repair_sub = clock.spent_sub_ticks();
@@ -106,7 +95,7 @@ pub(super) fn run_pump_stage(
     let stage_mark = state.lp_engine.mark();
     let mut visited_hashes: Vec<u64> = Vec::new();
     let mut alpha_ppm = if ctx.has_nonzero_obj && restart == 0 {
-        PUMP_INITIAL_ALPHA_PPM
+        super::PUMP_INITIAL_ALPHA_PPM
     } else {
         0
     };
@@ -132,7 +121,7 @@ pub(super) fn run_pump_stage(
             break;
         }
 
-        let target_ctx = RoundTargetCtx {
+        let target_ctx = round::RoundTargetCtx {
             km,
             st: ctx.st,
             trial_trail: state.trial_trail,
@@ -141,10 +130,10 @@ pub(super) fn run_pump_stage(
             stall_rounds,
             consecutive_cycles,
         };
-        let (mut target, max_frac_err) = build_rounded_target(&target_ctx, &mut rng, clock);
+        let (mut target, max_frac_err) = round::build_rounded_target(&target_ctx, &mut rng, clock);
 
         if round > 0 && max_frac_err > 1e-6 {
-            let mut rp_ctx = PropagatedRoundCtx {
+            let mut rp_ctx = round::PropagatedRoundCtx {
                 km,
                 st: ctx.st,
                 level_id: ctx.level_id,
@@ -154,7 +143,7 @@ pub(super) fn run_pump_stage(
                 active_mask: &active_mask,
                 prop_round_cap: budget.prop_round_cap,
             };
-            let _ = round_propagated(&mut rp_ctx, &mut target, clock);
+            let _ = round::round_propagated(&mut rp_ctx, &mut target, clock);
         }
 
         let mut need_perturb = false;
@@ -177,8 +166,9 @@ pub(super) fn run_pump_stage(
                 && ctx.has_continuous
                 && (!binary_only || !ctx.has_general_ints))
         {
-            match try_complete_pump_point(ctx.verify_ctx, &target, state.comp_state, clock)? {
-                PumpCompletionOutcome::Candidate(cand) => {
+            match repair::try_complete_pump_point(ctx.verify_ctx, &target, state.comp_state, clock)?
+            {
+                repair::PumpCompletionOutcome::Candidate(cand) => {
                     if !ctx.opts.defer_completion && ctx.has_continuous {
                         return Ok(Some(cand));
                     }
@@ -193,7 +183,7 @@ pub(super) fn run_pump_stage(
                         break;
                     }
                 }
-                PumpCompletionOutcome::PendingSkeletons(list) => {
+                repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                     for skel in list {
                         verify::push_unique_skeleton(state.skeletons, skel, clock);
                     }
@@ -201,12 +191,12 @@ pub(super) fn run_pump_stage(
                         break;
                     }
                 }
-                PumpCompletionOutcome::InfeasibleOrSkipped => {
+                repair::PumpCompletionOutcome::InfeasibleOrSkipped => {
                     if !ctx.opts.defer_completion && ctx.has_continuous {
                         need_perturb = true;
                     }
                 }
-                PumpCompletionOutcome::NotTried => {}
+                repair::PumpCompletionOutcome::NotTried => {}
             }
             if max_frac_err <= 1e-6 && binary_only && !need_perturb {
                 // Stage 0 binaries are already integral, yet did not extend to a full
@@ -257,7 +247,7 @@ pub(super) fn run_pump_stage(
                         &mut rframe,
                     );
                     if !inc.is_all_satisfied() {
-                        quick_violated_local_repair(
+                        repair::quick_violated_local_repair(
                             km,
                             state.trial_trail.boxes(),
                             &mut repaired,
@@ -285,8 +275,13 @@ pub(super) fn run_pump_stage(
                 }
             }
             if !clock.is_frame_expired() && (repaired_sat || ctx.has_continuous) {
-                match try_complete_pump_point(ctx.verify_ctx, &repaired, state.comp_state, clock)? {
-                    PumpCompletionOutcome::Candidate(cand) => {
+                match repair::try_complete_pump_point(
+                    ctx.verify_ctx,
+                    &repaired,
+                    state.comp_state,
+                    clock,
+                )? {
+                    repair::PumpCompletionOutcome::Candidate(cand) => {
                         if !ctx.opts.defer_completion && ctx.has_continuous {
                             return Ok(Some(cand));
                         }
@@ -301,7 +296,7 @@ pub(super) fn run_pump_stage(
                             break;
                         }
                     }
-                    PumpCompletionOutcome::PendingSkeletons(list) => {
+                    repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                         for skel in list {
                             verify::push_unique_skeleton(state.skeletons, skel, clock);
                         }
@@ -309,12 +304,12 @@ pub(super) fn run_pump_stage(
                             break;
                         }
                     }
-                    PumpCompletionOutcome::InfeasibleOrSkipped => {
+                    repair::PumpCompletionOutcome::InfeasibleOrSkipped => {
                         if !ctx.opts.defer_completion && ctx.has_continuous {
                             need_perturb = true;
                         }
                     }
-                    PumpCompletionOutcome::NotTried => {}
+                    repair::PumpCompletionOutcome::NotTried => {}
                 }
             }
         }
@@ -331,7 +326,7 @@ pub(super) fn run_pump_stage(
 
         // Detect cycles cleanly via sorted hash set; try DetClock-bounded mid-pump jump escape
         // before perturbing non-zero deviation active columns.
-        let h = hash_int_vector(&target, &active_mask);
+        let h = round::hash_int_vector(&target, &active_mask);
         clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(active_mask.len().div_ceil(16).max(1)).unwrap_or(1),
@@ -372,18 +367,18 @@ pub(super) fn run_pump_stage(
             }
             consecutive_cycles = consecutive_cycles.saturating_add(1);
             let full_restart = consecutive_cycles >= 3;
-            let mut perturb = PerturbContext {
+            let mut perturb = round::PerturbContext {
                 km,
                 trial_trail: state.trial_trail,
                 cur_lp: state.cur_lp,
                 active_mask: &active_mask,
-                min_flips: PUMP_MIN_PERTURBATION_FLIPS,
-                max_flips: PUMP_MAX_PERTURBATION_FLIPS,
+                min_flips: super::PUMP_MIN_PERTURBATION_FLIPS,
+                max_flips: super::PUMP_MAX_PERTURBATION_FLIPS,
                 full_restart,
                 target: &mut target,
                 rng: &mut rng,
             };
-            perturb_cycling_target(&mut perturb, clock);
+            round::perturb_cycling_target(&mut perturb, clock);
             if full_restart {
                 consecutive_cycles = 0;
                 best_dist = None;
@@ -397,7 +392,7 @@ pub(super) fn run_pump_stage(
             }
         }
 
-        let proj_ctx = ProjectionStep {
+        let proj_ctx = round::ProjectionStep {
             km,
             st: ctx.st,
             target: &target,
@@ -410,7 +405,7 @@ pub(super) fn run_pump_stage(
         };
         let mut proj_frame = clock.push_frame_sub_ticks(proj_rem.unwrap_or(u64::MAX / 4));
         let next_lp_opt =
-            run_projection_step(state.lp_engine, proj_ctx, cancel, proj_frame.clock_mut())?;
+            round::run_projection_step(state.lp_engine, proj_ctx, cancel, proj_frame.clock_mut())?;
         let _ = proj_frame.finish();
         let Some(next_lp) = next_lp_opt else {
             if clock.is_frame_expired()
@@ -420,7 +415,8 @@ pub(super) fn run_pump_stage(
                 break;
             }
             stall_rounds = stall_rounds.saturating_add(1);
-            alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, PUMP_ALPHA_DECAY_PER_MILLE);
+            alpha_ppm =
+                round::next_alpha_ppm(alpha_ppm, stall_rounds, super::PUMP_ALPHA_DECAY_PER_MILLE);
             if alpha_ppm == 0
                 && stall_rounds >= min_stall_rounds
                 && clock
@@ -430,18 +426,18 @@ pub(super) fn run_pump_stage(
             {
                 break;
             }
-            let mut perturb = PerturbContext {
+            let mut perturb = round::PerturbContext {
                 km,
                 trial_trail: state.trial_trail,
                 cur_lp: state.cur_lp,
                 active_mask: &active_mask,
-                min_flips: PUMP_MIN_PERTURBATION_FLIPS,
-                max_flips: PUMP_MAX_PERTURBATION_FLIPS,
+                min_flips: super::PUMP_MIN_PERTURBATION_FLIPS,
+                max_flips: super::PUMP_MAX_PERTURBATION_FLIPS,
                 full_restart: false,
                 target: &mut target,
                 rng: &mut rng,
             };
-            perturb_cycling_target(&mut perturb, clock);
+            round::perturb_cycling_target(&mut perturb, clock);
             continue;
         };
 
@@ -468,7 +464,8 @@ pub(super) fn run_pump_stage(
         } else {
             stall_rounds = stall_rounds.saturating_add(1);
         }
-        alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, PUMP_ALPHA_DECAY_PER_MILLE);
+        alpha_ppm =
+            round::next_alpha_ppm(alpha_ppm, stall_rounds, super::PUMP_ALPHA_DECAY_PER_MILLE);
         *state.cur_lp = next_lp;
         if alpha_ppm == 0
             && stall_rounds >= min_stall_rounds
@@ -511,7 +508,7 @@ pub(super) fn run_pump_stage(
                     &mut fframe,
                 );
                 if !inc.is_all_satisfied() {
-                    quick_violated_local_repair(
+                    repair::quick_violated_local_repair(
                         km,
                         state.trial_trail.boxes(),
                         &mut fallback,
@@ -528,19 +525,25 @@ pub(super) fn run_pump_stage(
             let _ = fframe.finish();
         }
         if !clock.is_frame_expired() && (fallback_sat || ctx.has_continuous) {
-            match try_complete_pump_point(ctx.verify_ctx, &fallback, state.comp_state, clock)? {
-                PumpCompletionOutcome::Candidate(cand) => {
+            match repair::try_complete_pump_point(
+                ctx.verify_ctx,
+                &fallback,
+                state.comp_state,
+                clock,
+            )? {
+                repair::PumpCompletionOutcome::Candidate(cand) => {
                     if !ctx.opts.defer_completion && ctx.has_continuous {
                         return Ok(Some(cand));
                     }
                     *state.best_cand = Some(cand);
                 }
-                PumpCompletionOutcome::PendingSkeletons(list) => {
+                repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                     for skel in list {
                         verify::push_unique_skeleton(state.skeletons, skel, clock);
                     }
                 }
-                PumpCompletionOutcome::InfeasibleOrSkipped | PumpCompletionOutcome::NotTried => {}
+                repair::PumpCompletionOutcome::InfeasibleOrSkipped
+                | repair::PumpCompletionOutcome::NotTried => {}
             }
         }
     }

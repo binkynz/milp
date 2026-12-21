@@ -248,10 +248,9 @@ impl Clone for Price {
 
 #[cfg(test)]
 mod tests {
-    use super::Price;
     use crate::{session, slot};
 
-    impl Price {
+    impl super::Price {
         pub(crate) fn set_dual(
             &mut self,
             row: slot::Row,

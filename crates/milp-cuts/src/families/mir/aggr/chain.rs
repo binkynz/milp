@@ -7,8 +7,7 @@ use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 use milp_model::kernel::cut_proof as cp;
 
-use super::telescope::telescope_from_start;
-use super::{BOUND_DIST_EPS, BOUND_VIOL_TOL, TIGHT_SLACK};
+use super::telescope;
 use crate::{control as scheduler, env as separate};
 
 #[derive(Clone, Copy)]
@@ -182,8 +181,8 @@ pub(crate) fn collect_conservation_chain_bases(
                 });
             }
         }
-        let is_tight =
-            act.is_finite() && ((upper_base.derivation.upper() as f64) - act).abs() <= TIGHT_SLACK;
+        let is_tight = act.is_finite()
+            && ((upper_base.derivation.upper() as f64) - act).abs() <= super::TIGHT_SLACK;
         if let Some(slot) = eq_tight.get_mut(eq_idx) {
             *slot = if is_tight {
                 RowTightness::Tight
@@ -265,7 +264,7 @@ pub(crate) fn collect_conservation_chain_bases(
                         } else {
                             pair.lower_idx
                         };
-                        telescope_from_start(
+                        telescope::telescope_from_start(
                             env,
                             &chain_idx,
                             StartSeed {
@@ -289,7 +288,7 @@ pub(crate) fn collect_conservation_chain_bases(
                     if *work >= budget || env.is_cancelled() {
                         break;
                     }
-                    telescope_from_start(
+                    telescope::telescope_from_start(
                         env,
                         &chain_idx,
                         StartSeed {
@@ -376,12 +375,12 @@ pub(super) fn is_continuous_col(env: &separate::SeparationEnv<'_>, col: column::
 
 fn is_near_lower(val: f64, lo: i64) -> bool {
     let lo_f = lo as f64;
-    val.is_finite() && val >= lo_f - BOUND_VIOL_TOL && (val - lo_f) <= BOUND_DIST_EPS
+    val.is_finite() && val >= lo_f - super::BOUND_VIOL_TOL && (val - lo_f) <= super::BOUND_DIST_EPS
 }
 
 fn is_near_upper(val: f64, hi: i64) -> bool {
     let hi_f = hi as f64;
-    val.is_finite() && val <= hi_f + BOUND_VIOL_TOL && (hi_f - val) <= BOUND_DIST_EPS
+    val.is_finite() && val <= hi_f + super::BOUND_VIOL_TOL && (hi_f - val) <= super::BOUND_DIST_EPS
 }
 
 fn matching_endpoint_bounds(

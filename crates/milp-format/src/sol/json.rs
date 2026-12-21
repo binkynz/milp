@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 
 use milp_exact::number;
 
-use super::{SolError, SolutionRecord, parse_rational};
-
 const MAX_FRACTION_DIGITS: usize = 4096;
 const MAX_EXPONENT_DIGITS: usize = 4;
 
@@ -24,8 +22,8 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn err(&self, message: impl Into<String>) -> SolError {
-        SolError::MalformedJson {
+    fn err(&self, message: impl Into<String>) -> super::SolError {
+        super::SolError::MalformedJson {
             message: message.into(),
         }
     }
@@ -46,7 +44,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn expect_byte(&mut self, expected: u8) -> Result<(), SolError> {
+    fn expect_byte(&mut self, expected: u8) -> Result<(), super::SolError> {
         self.skip_ws();
         match self.next_byte() {
             Some(found) if found == expected => Ok(()),
@@ -63,7 +61,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    pub(super) fn parse_record(mut self) -> Result<SolutionRecord, SolError> {
+    pub(super) fn parse_record(mut self) -> Result<super::SolutionRecord, super::SolError> {
         self.expect_byte(b'{')?;
         self.skip_ws();
 
@@ -86,24 +84,24 @@ impl<'a> JsonParser<'a> {
                 match key.as_str() {
                     "status" => {
                         if seen_status {
-                            return Err(SolError::DuplicateDirective { name: key });
+                            return Err(super::SolError::DuplicateDirective { name: key });
                         }
                         seen_status = true;
                         status = self.parse_string_or_null()?;
                     }
                     "objective" => {
                         if seen_objective {
-                            return Err(SolError::DuplicateDirective { name: key });
+                            return Err(super::SolError::DuplicateDirective { name: key });
                         }
                         seen_objective = true;
                         objective = self
                             .parse_string_or_number_or_null()?
-                            .map(|raw| parse_rational(&raw))
+                            .map(|raw| super::parse_rational(&raw))
                             .transpose()?;
                     }
                     "values" => {
                         if seen_values {
-                            return Err(SolError::DuplicateDirective { name: key });
+                            return Err(super::SolError::DuplicateDirective { name: key });
                         }
                         seen_values = true;
                         values = self.parse_values_object()?;
@@ -138,14 +136,16 @@ impl<'a> JsonParser<'a> {
             return Err(self.err("trailing characters after JSON object"));
         }
 
-        Ok(SolutionRecord {
+        Ok(super::SolutionRecord {
             status,
             objective,
             values,
         })
     }
 
-    fn parse_values_object(&mut self) -> Result<BTreeMap<String, number::Rational>, SolError> {
+    fn parse_values_object(
+        &mut self,
+    ) -> Result<BTreeMap<String, number::Rational>, super::SolError> {
         self.expect_byte(b'{')?;
         self.skip_ws();
 
@@ -162,9 +162,9 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             let raw = self.parse_string_or_number()?;
             if values.contains_key(&name) {
-                return Err(SolError::DuplicateVariable { name });
+                return Err(super::SolError::DuplicateVariable { name });
             }
-            values.insert(name, parse_rational(&raw)?);
+            values.insert(name, super::parse_rational(&raw)?);
 
             self.skip_ws();
             match self.next_byte() {
@@ -188,7 +188,7 @@ impl<'a> JsonParser<'a> {
         Ok(values)
     }
 
-    fn parse_string_or_null(&mut self) -> Result<Option<String>, SolError> {
+    fn parse_string_or_null(&mut self) -> Result<Option<String>, super::SolError> {
         self.skip_ws();
         match self.peek() {
             Some(b'"') => self.parse_string().map(Some),
@@ -204,7 +204,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_string_or_number(&mut self) -> Result<String, SolError> {
+    fn parse_string_or_number(&mut self) -> Result<String, super::SolError> {
         self.skip_ws();
         match self.peek() {
             Some(b'"') => self.parse_string(),
@@ -217,7 +217,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_string_or_number_or_null(&mut self) -> Result<Option<String>, SolError> {
+    fn parse_string_or_number_or_null(&mut self) -> Result<Option<String>, super::SolError> {
         self.skip_ws();
         match self.peek() {
             Some(b'"') => self.parse_string().map(Some),
@@ -236,7 +236,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_number(&mut self) -> Result<String, SolError> {
+    fn parse_number(&mut self) -> Result<String, super::SolError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -298,7 +298,7 @@ impl<'a> JsonParser<'a> {
             .ok_or_else(|| self.err("invalid JSON number slice"))
     }
 
-    fn parse_null(&mut self) -> Result<(), SolError> {
+    fn parse_null(&mut self) -> Result<(), super::SolError> {
         let rest = self.src.get(self.pos..).unwrap_or("");
         if rest.starts_with("null") {
             self.pos += 4;
@@ -308,7 +308,7 @@ impl<'a> JsonParser<'a> {
         Err(self.err("invalid literal where `null` was expected"))
     }
 
-    fn parse_string(&mut self) -> Result<String, SolError> {
+    fn parse_string(&mut self) -> Result<String, super::SolError> {
         self.expect_byte(b'"')?;
         let mut out = String::new();
 
@@ -338,7 +338,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_escape(&mut self) -> Result<char, SolError> {
+    fn parse_escape(&mut self) -> Result<char, super::SolError> {
         let Some(esc) = self.next_byte() else {
             return Err(self.err("unterminated escape sequence in JSON string"));
         };
@@ -357,7 +357,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_unicode_escape(&mut self) -> Result<char, SolError> {
+    fn parse_unicode_escape(&mut self) -> Result<char, super::SolError> {
         let code = self.parse_hex_u16()?;
         if (0xD800..=0xDBFF).contains(&code) {
             if self.next_byte() != Some(b'\\') || self.next_byte() != Some(b'u') {
@@ -380,7 +380,7 @@ impl<'a> JsonParser<'a> {
             .ok_or_else(|| self.err("invalid unicode code point in JSON string"))
     }
 
-    fn parse_hex_u16(&mut self) -> Result<u16, SolError> {
+    fn parse_hex_u16(&mut self) -> Result<u16, super::SolError> {
         let mut acc: u16 = 0;
         for _ in 0..4 {
             let Some(byte) = self.next_byte() else {

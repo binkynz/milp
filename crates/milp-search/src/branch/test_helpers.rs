@@ -10,7 +10,7 @@ use milp_model::kernel::{metrics, model};
 use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
 
-use super::{BranchError, eval, state, trail, tree_cuts, worker};
+use super::{eval, state, trail, tree_cuts, worker};
 
 /// Initializes a root [`trail::BranchTrail`] directly from a [`problem::Problem`].
 pub(crate) fn trail_from_problem(
@@ -28,10 +28,11 @@ pub(super) fn worker_from_context(
     worker_id: clock::WorkerId,
     seed: u64,
     epoch: u32,
-) -> Result<worker::WorkerState, BranchError> {
+) -> Result<worker::WorkerState, super::BranchError> {
     let lowered = Arc::new(
-        direct::lower_kernel_model(&ctx.problems.kernel_model)
-            .map_err(|err| BranchError::Session(session::SessionError::Direct { error: err }))?,
+        direct::lower_kernel_model(&ctx.problems.kernel_model).map_err(|err| {
+            super::BranchError::Session(session::SessionError::Direct { error: err })
+        })?,
     );
 
     worker::WorkerState::from_context_with_lowered(ctx, lowered, mip, worker_id, seed, epoch)
@@ -46,7 +47,7 @@ pub(super) fn solve_relaxation_with_tree_cuts(
     tree_cuts: &mut tree_cuts::TreeCutController,
     cut_scheduler: &mut scheduler::CutSchedulerState,
     clock: &mut clock::DetClock,
-) -> Result<session::LpOutcome, BranchError> {
+) -> Result<session::LpOutcome, super::BranchError> {
     let (outcome, _) = eval::solve_relaxation_with_tree_cuts_and_basis(
         req,
         trail,
@@ -67,7 +68,7 @@ pub(super) fn run_node_cut_round(
     cut_pool: &mut pool::CutPool,
     metrics_delta: &mut metrics::MetricsDelta,
     clock: &mut clock::DetClock,
-) -> Result<tree_cuts::NodeCutRoundResult, BranchError> {
+) -> Result<tree_cuts::NodeCutRoundResult, super::BranchError> {
     let prob = &req.ctx.problems.problem;
     let initial_rows = prob.constraints().linear_count().max(1);
     let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);

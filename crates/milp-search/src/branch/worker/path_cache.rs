@@ -8,7 +8,6 @@ use milp_core::space::{node as space_node, validity};
 use milp_model::kernel::{model, propagation};
 use milp_simplex::session as simplex_session;
 
-use super::{NodeRunSpec, WorkerRelaxation};
 use crate::branch::{self, store, trail};
 
 #[derive(Clone, Copy, Debug)]
@@ -62,8 +61,8 @@ impl ActivePathCache {
 
     pub(super) fn rewind_to_lca(
         &mut self,
-        relax: &mut WorkerRelaxation,
-        spec: &NodeRunSpec<'_>,
+        relax: &mut super::WorkerRelaxation,
+        spec: &super::NodeRunSpec<'_>,
         incoming_global: &[(column::Id, domain::Side, i64)],
         node: &store::StoredNode,
     ) -> Result<(), branch::BranchError> {
@@ -121,7 +120,7 @@ impl ActivePathCache {
 
     pub(super) fn restore_active_tip(
         &mut self,
-        relax: &mut WorkerRelaxation,
+        relax: &mut super::WorkerRelaxation,
     ) -> Result<(), branch::BranchError> {
         match self.frames.last().copied() {
             Some(top) => {
@@ -143,7 +142,7 @@ impl ActivePathCache {
         Ok(())
     }
 
-    pub(super) fn on_lp_rebuilt(&mut self, relax: &mut WorkerRelaxation) {
+    pub(super) fn on_lp_rebuilt(&mut self, relax: &mut super::WorkerRelaxation) {
         relax.trail.rollback_to(self.root_trail_mark);
         relax
             .propagator
@@ -158,7 +157,7 @@ impl ActivePathCache {
 
     pub(super) fn push_frame(
         &mut self,
-        spec: &NodeRunSpec<'_>,
+        spec: &super::NodeRunSpec<'_>,
         incoming_global: &[(column::Id, domain::Side, i64)],
         node: &store::StoredNode,
         checkpoint: PathCheckpoint,
@@ -214,7 +213,7 @@ pub(super) fn deltas_match_prefix(
 }
 
 pub(super) fn collect_valid_global_fixings(
-    spec: &NodeRunSpec<'_>,
+    spec: &super::NodeRunSpec<'_>,
 ) -> Vec<(column::Id, domain::Side, i64)> {
     spec.global_fixings
         .iter()

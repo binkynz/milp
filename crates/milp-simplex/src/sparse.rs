@@ -184,11 +184,10 @@ impl<I: index::Key, V: Copy + Default> Lines<I, V> {
 
 #[cfg(test)]
 mod tests {
-    use super::Lines;
 
-    impl<I: Clone, V: Copy> Lines<I, V> {
-        pub(crate) fn map<W>(&self, convert: impl FnMut(V) -> W) -> Lines<I, W> {
-            Lines {
+    impl<I: Clone, V: Copy> super::Lines<I, V> {
+        pub(crate) fn map<W>(&self, convert: impl FnMut(V) -> W) -> super::Lines<I, W> {
+            super::Lines {
                 start: self.start.clone(),
                 index: self.index.clone(),
                 value: self.value.iter().copied().map(convert).collect(),

@@ -3,8 +3,6 @@
 //! Converts compact `numerator * 2^-exponent` dyadic multipliers produced by `milp-simplex`
 //! into normalized [`DyadicMultiplier`] values and exact [`number::Rational`] weights.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::One as _;
 
 use milp_exact::number;
@@ -66,11 +64,11 @@ pub fn from_simplex_parts(numerator: i64, exponent: i16) -> Option<DyadicMultipl
 pub fn dyadic_parts_to_rational(numer: i64, exp: i16) -> number::Rational {
     let shift = usize::from(exp.unsigned_abs());
     let big = if exp >= 0 {
-        let den = BigInt::one() << shift;
-        BigRational::new(BigInt::from(numer), den)
+        let den = num_bigint::BigInt::one() << shift;
+        num_rational::BigRational::new(num_bigint::BigInt::from(numer), den)
     } else {
-        let val = BigInt::from(numer) << shift;
-        BigRational::from_integer(val)
+        let val = num_bigint::BigInt::from(numer) << shift;
+        num_rational::BigRational::from_integer(val)
     };
 
     number::Rational::from_big(big)

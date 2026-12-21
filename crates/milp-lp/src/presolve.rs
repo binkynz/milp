@@ -9,7 +9,6 @@ mod tests;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
 use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_core::{clock, raw, scale as core_scale};
@@ -19,20 +18,17 @@ use milp_simplex::{
     session as simplex_session, solve as simplex_solve,
 };
 
-use crate::polish::{self, PolishContext, VerifiedBasis};
-use crate::reconstruct::VerifyTarget;
-use crate::verify::{self, NeedDuals, PrimalCheck};
-use crate::{
-    LpError, LpOptions, LpPresolve, LpSense, LpSolution, MirrorObjective, MirrorRow, MirrorView,
-    StopReason, map_simplex_solve_err, recession,
-};
+use crate::polish;
+use crate::recession;
+use crate::reconstruct;
+use crate::verify;
 
 /// Outcome of attempting an exact presolved solve before direct unpresolved fallback.
 pub(crate) enum PresolvedRun {
     /// Presolved solve produced a certified terminal [`LpSolution`].
     Done {
         /// Certified solution bundle.
-        solution: Box<LpSolution>,
+        solution: Box<crate::LpSolution>,
         /// Simplex pivots executed on the reduced LP.
         extra_pivots: u64,
     },
@@ -43,7 +39,7 @@ pub(crate) enum PresolvedRun {
     },
 }
 
-fn done_run(solution: LpSolution, extra_pivots: u64) -> PresolvedRun {
+fn done_run(solution: crate::LpSolution, extra_pivots: u64) -> PresolvedRun {
     PresolvedRun::Done {
         solution: Box::new(solution),
         extra_pivots,
@@ -59,9 +55,9 @@ pub(crate) struct PresolveInput<'a> {
     /// Active scaled column bounds.
     pub prime_bounds: &'a [(Option<i64>, Option<i64>)],
     /// Active scaled mirror rows.
-    pub rows: &'a [MirrorRow],
+    pub rows: &'a [crate::MirrorRow],
     /// Active scaled mirror objective.
-    pub objective: &'a MirrorObjective,
+    pub objective: &'a crate::MirrorObjective,
     /// Original-to-scaled column scaling multipliers.
     pub col_scales: &'a [number::Rational],
 }
@@ -70,11 +66,11 @@ pub(crate) struct PresolveInput<'a> {
 /// exact `BigInt` postsolve verification against all original constraints.
 pub(crate) fn try_solve_presolved(
     input: &PresolveInput<'_>,
-    opts: &LpOptions,
+    opts: &crate::LpOptions,
     cancel: Option<&AtomicBool>,
     work_clock: &mut clock::DetClock,
     prior_pivots: u64,
-) -> Result<PresolvedRun, LpError> {
+) -> Result<PresolvedRun, crate::LpError> {
     let mut red_policy = input.policy;
     red_policy.scaling.mode = opts.scaling.to_simplex();
     red_policy.method = opts.method.to_simplex();
@@ -91,8 +87,8 @@ pub(crate) fn try_solve_presolved(
         simplex_presolve::Outcome::Cancelled => {
             let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
             return Ok(done_run(
-                LpSolution::unsolved_with_stop(
-                    StopReason::Cancelled,
+                crate::LpSolution::unsolved_with_stop(
+                    crate::StopReason::Cancelled,
                     None,
                     prior_pivots,
                     work_units,
@@ -103,7 +99,7 @@ pub(crate) fn try_solve_presolved(
         simplex_presolve::Outcome::Infeasible => {
             let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
             return Ok(done_run(
-                LpSolution::infeasible_without_farkas(prior_pivots, work_units),
+                crate::LpSolution::infeasible_without_farkas(prior_pivots, work_units),
                 0,
             ));
         }
@@ -113,13 +109,13 @@ pub(crate) fn try_solve_presolved(
 
     let no_size_drop = presolved.model().rows() >= input.model.rows()
         && presolved.model().columns() >= input.model.columns();
-    if !presolved.stats().reduced() || (opts.presolve != LpPresolve::Force && no_size_drop) {
+    if !presolved.stats().reduced() || (opts.presolve != crate::LpPresolve::Force && no_size_drop) {
         return Ok(PresolvedRun::Fallback { extra_pivots: 0 });
     }
 
     if presolved.model().columns() == 0 && presolved.model().rows() == 0 {
-        let one = BigInt::one();
-        let zero = BigInt::zero();
+        let one = num_bigint::BigInt::one();
+        let zero = num_bigint::BigInt::zero();
         let Some((scaled_obj, scaled_primals)) =
             postsolve_and_verify(input, presolved.stack(), &[], &zero, &one)
         else {
@@ -147,7 +143,12 @@ pub(crate) fn try_solve_presolved(
     let Some(budget) = remaining_presolve_budget(opts, work_clock) else {
         let used = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
         return Ok(done_run(
-            LpSolution::unsolved_with_stop(StopReason::WorkLimit, None, prior_pivots, used),
+            crate::LpSolution::unsolved_with_stop(
+                crate::StopReason::WorkLimit,
+                None,
+                prior_pivots,
+                used,
+            ),
             0,
         ));
     };
@@ -156,14 +157,14 @@ pub(crate) fn try_solve_presolved(
         .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);
     let outcome_raw = red_sess
         .solve_with_clock(req, cancel, work_clock)
-        .map_err(map_simplex_solve_err)?;
+        .map_err(crate::map_simplex_solve_err)?;
 
     match outcome_raw {
         simplex_solve::Outcome::Infeasible(_) => {
             let red_pivots = red_sess.counters().pivots;
             let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
             Ok(done_run(
-                LpSolution::infeasible_without_farkas(
+                crate::LpSolution::infeasible_without_farkas(
                     prior_pivots.saturating_add(red_pivots),
                     work_units,
                 ),
@@ -177,8 +178,8 @@ pub(crate) fn try_solve_presolved(
                     let work_units =
                         clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
                     Ok(done_run(
-                        LpSolution::unsolved_with_stop(
-                            StopReason::Cancelled,
+                        crate::LpSolution::unsolved_with_stop(
+                            crate::StopReason::Cancelled,
                             None,
                             prior_pivots.saturating_add(red_pivots),
                             work_units,
@@ -188,14 +189,14 @@ pub(crate) fn try_solve_presolved(
                 }
                 simplex_solve::Cause::Budget => {
                     let stop = if opts.work_limit.is_some() || opts.pivot_limit.is_some() {
-                        StopReason::WorkLimit
+                        crate::StopReason::WorkLimit
                     } else {
-                        StopReason::Aborted
+                        crate::StopReason::Aborted
                     };
                     let work_units =
                         clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
                     Ok(done_run(
-                        LpSolution::unsolved_with_stop(
+                        crate::LpSolution::unsolved_with_stop(
                             stop,
                             None,
                             prior_pivots.saturating_add(red_pivots),
@@ -223,14 +224,14 @@ pub(crate) fn try_solve_presolved(
             let polish_budget =
                 remaining_presolve_budget_after_pivots(opts, red_pivots, work_clock)
                     .unwrap_or(polish::ZERO_BUDGET);
-            let polish_ctx = PolishContext {
-                target: VerifyTarget {
+            let polish_ctx = polish::PolishContext {
+                target: reconstruct::VerifyTarget {
                     prime_bounds: &reduced.bounds,
                     rows: &reduced.rows,
                     col_ids: &reduced.col_ids,
                     row_ids: &reduced.row_ids,
                     costs_min: &reduced.costs,
-                    need_duals: NeedDuals::ScaledOnly,
+                    need_duals: verify::NeedDuals::ScaledOnly,
                 },
                 mirror: None,
                 budget: Some(polish_budget),
@@ -241,12 +242,12 @@ pub(crate) fn try_solve_presolved(
                 cancel,
                 work_clock,
             ) {
-                Ok(VerifiedBasis::Optimal {
+                Ok(polish::VerifiedBasis::Optimal {
                     reconstructed,
                     extra_pivots,
                     ..
                 }) => {
-                    let PrimalCheck::Scaled {
+                    let verify::PrimalCheck::Scaled {
                         primal_nums,
                         objective_min_num,
                         common_den,
@@ -259,13 +260,13 @@ pub(crate) fn try_solve_presolved(
                     red_pivots = red_pivots.saturating_add(extra_pivots);
                     (primal_nums, objective_min_num, common_den)
                 }
-                Ok(VerifiedBasis::Unsolved {
-                    reason: reason @ (StopReason::WorkLimit | StopReason::Cancelled),
+                Ok(polish::VerifiedBasis::Unsolved {
+                    reason: reason @ (crate::StopReason::WorkLimit | crate::StopReason::Cancelled),
                 }) => {
                     let work_units =
                         clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
                     return Ok(done_run(
-                        LpSolution::unsolved_with_stop(
+                        crate::LpSolution::unsolved_with_stop(
                             reason,
                             None,
                             prior_pivots.saturating_add(red_pivots),
@@ -314,7 +315,7 @@ struct ReducedView {
     bounds: Vec<(Option<i64>, Option<i64>)>,
     col_ids: Vec<simplex_model::column::Id>,
     costs: Vec<i64>,
-    rows: Vec<MirrorRow>,
+    rows: Vec<crate::MirrorRow>,
     row_ids: Vec<Option<simplex_model::row::Id>>,
 }
 
@@ -340,7 +341,7 @@ fn extract_reduced_view(presolved: &simplex_presolve::Presolved) -> Option<Reduc
         for &(cid, c) in &r.terms {
             terms.push((cid.get() as usize, c.get()));
         }
-        rows.push(MirrorRow {
+        rows.push(crate::MirrorRow {
             terms,
             range: Some(r.range),
             scale: number::Rational::one(),
@@ -358,14 +359,14 @@ fn extract_reduced_view(presolved: &simplex_presolve::Presolved) -> Option<Reduc
 }
 
 fn remaining_presolve_budget(
-    opts: &LpOptions,
+    opts: &crate::LpOptions,
     work_clock: &clock::DetClock,
 ) -> Option<simplex_solve::Budget> {
     remaining_presolve_budget_after_pivots(opts, 0, work_clock)
 }
 
 fn remaining_presolve_budget_after_pivots(
-    opts: &LpOptions,
+    opts: &crate::LpOptions,
     spent_pivots: u64,
     work_clock: &clock::DetClock,
 ) -> Option<simplex_solve::Budget> {
@@ -403,8 +404,8 @@ fn reduced_has_unbounded_indicator(
         .enumerate()
         .filter(|&(_, c)| c != 0)
         .collect();
-    let red_objective = MirrorObjective {
-        sense: LpSense::Minimize,
+    let red_objective = crate::MirrorObjective {
+        sense: crate::LpSense::Minimize,
         terms: red_obj_terms,
         rescale: core_scale::ObjectiveRescale::new(
             raw::RawSense::Minimize,
@@ -412,7 +413,7 @@ fn reduced_has_unbounded_indicator(
             number::Rational::zero(),
         ),
     };
-    let red_mirror = MirrorView {
+    let red_mirror = crate::MirrorView {
         prime_bounds: &reduced.bounds,
         rows: &reduced.rows,
         objective: &red_objective,
@@ -430,18 +431,18 @@ fn build_presolved_optimal_solution(
     scaled_primals: &[number::Rational],
     total_pivots: u64,
     work_units: u64,
-) -> Result<LpSolution, LpError> {
+) -> Result<crate::LpSolution, crate::LpError> {
     let mut unscaled_primals = Vec::with_capacity(scaled_primals.len());
     for (x_s, cs) in scaled_primals.iter().zip(input.col_scales) {
         if cs.as_i128() == Some(1) {
             unscaled_primals.push(x_s.clone());
         } else {
-            unscaled_primals.push(x_s.checked_div(cs).ok_or(LpError::Overflow)?);
+            unscaled_primals.push(x_s.checked_div(cs).ok_or(crate::LpError::Overflow)?);
         }
     }
 
     let orig_obj = input.objective.rescale.unscale(scaled_obj);
-    Ok(LpSolution::optimal_primals_only(
+    Ok(crate::LpSolution::optimal_primals_only(
         orig_obj,
         unscaled_primals,
         total_pivots,
@@ -455,9 +456,9 @@ fn build_presolved_optimal_solution(
 pub(crate) fn postsolve_and_verify(
     input: &PresolveInput<'_>,
     stack: &simplex_presolve::PostsolveStack,
-    red_primal_nums: &[BigInt],
-    red_obj_num: &BigInt,
-    common_den: &BigInt,
+    red_primal_nums: &[num_bigint::BigInt],
+    red_obj_num: &num_bigint::BigInt,
+    common_den: &num_bigint::BigInt,
 ) -> Option<(number::Rational, Vec<number::Rational>)> {
     if !common_den.is_positive() {
         return None;
@@ -472,7 +473,7 @@ pub(crate) fn postsolve_and_verify(
     }
 
     let mut common_den = common_den.clone();
-    let mut primals = vec![BigInt::zero(); n_orig];
+    let mut primals = vec![num_bigint::BigInt::zero(); n_orig];
     for (orig_slot, mapped) in stack.col_map().iter().enumerate() {
         if let Some(red_col) = mapped
             && let Some(val) = red_primal_nums.get(red_col.get() as usize)
@@ -482,12 +483,12 @@ pub(crate) fn postsolve_and_verify(
         }
     }
 
-    let mut obj_scale = BigInt::one();
-    let scaled_i64 = |v: i64, den: &BigInt| -> BigInt {
+    let mut obj_scale = num_bigint::BigInt::one();
+    let scaled_i64 = |v: i64, den: &num_bigint::BigInt| -> num_bigint::BigInt {
         if v == 0 {
-            BigInt::zero()
+            num_bigint::BigInt::zero()
         } else {
-            BigInt::from(v) * den
+            num_bigint::BigInt::from(v) * den
         }
     };
 
@@ -530,7 +531,7 @@ pub(crate) fn postsolve_and_verify(
                 if *coeff < 0 {
                     acc = -acc;
                 }
-                let k_big = BigInt::from(coeff.unsigned_abs());
+                let k_big = num_bigint::BigInt::from(coeff.unsigned_abs());
                 let slot = col.get() as usize;
                 if (&acc % &k_big).is_zero() {
                     *primals.get_mut(slot)? = acc / &k_big;
@@ -572,7 +573,7 @@ pub(crate) fn postsolve_and_verify(
                 let partner_slot = partner.get() as usize;
                 let col_slot = col.get() as usize;
                 let sum_val = primals.get(partner_slot)?.clone();
-                let k_big = BigInt::from(scale.get());
+                let k_big = num_bigint::BigInt::from(scale.get());
                 let col_lo = scaled_i64(col_bounds.lower(), &common_den) * &k_big;
                 let part_hi = scaled_i64(partner_bounds.upper(), &common_den);
                 let cand = &sum_val - &col_lo;
@@ -602,15 +603,15 @@ pub(crate) fn postsolve_and_verify(
         return None;
     }
 
-    let mut orig_obj_num = BigInt::zero();
+    let mut orig_obj_num = num_bigint::BigInt::zero();
     for &(c_idx, cost) in &input.objective.terms {
         let val = primals.get(c_idx)?;
         if cost != 0 && !val.is_zero() {
             orig_obj_num += val * cost;
         }
     }
-    let expected = red_obj_num * obj_scale * BigInt::from(stack.objective_gcd())
-        + BigInt::from(stack.objective_offset()) * &common_den;
+    let expected = red_obj_num * obj_scale * num_bigint::BigInt::from(stack.objective_gcd())
+        + num_bigint::BigInt::from(stack.objective_offset()) * &common_den;
     if orig_obj_num != expected {
         return None;
     }

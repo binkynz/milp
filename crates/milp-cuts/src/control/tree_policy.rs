@@ -17,9 +17,7 @@ use crate::settings;
 mod merge;
 mod valuation;
 
-use self::merge::FamilySlotState;
 pub use self::merge::regime_scale;
-use self::valuation::relative_gap_ratio;
 pub use self::valuation::{
     DensityHeadroom, IncumbentDominationMode, LpSizeSnapshot, RoundClosure, RoundOutcomeKind,
     RoundProductivity, RoundValue, evaluate_round_value,
@@ -31,7 +29,7 @@ pub(super) const PPM_SCALE: u64 = 1_000_000;
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TreeFamilyTracker {
-    slots: [FamilySlotState; cut::SeparatorSlot::ALL.len()],
+    slots: [merge::FamilySlotState; cut::SeparatorSlot::ALL.len()],
 }
 
 impl TreeFamilyTracker {
@@ -39,15 +37,15 @@ impl TreeFamilyTracker {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            slots: [FamilySlotState::ZERO; cut::SeparatorSlot::ALL.len()],
+            slots: [merge::FamilySlotState::ZERO; cut::SeparatorSlot::ALL.len()],
         }
     }
 
-    fn slot_state(&self, slot: cut::SeparatorSlot) -> FamilySlotState {
+    fn slot_state(&self, slot: cut::SeparatorSlot) -> merge::FamilySlotState {
         self.slots
             .get(slot.bit() as usize)
             .copied()
-            .unwrap_or(FamilySlotState::ZERO)
+            .unwrap_or(merge::FamilySlotState::ZERO)
     }
 
     /// Returns the consecutive zero-cut failure streak for `slot`.
@@ -406,7 +404,7 @@ impl TreeCutPolicy {
             Some(inc) if domination_mode.dominates(nlb, inc) => return 0.0,
             Some(inc) => {
                 let best_scale = best.to_f64_lossy().abs().max(1.0);
-                let Some(ratio) = relative_gap_ratio(best, nlb, inc, best_scale) else {
+                let Some(ratio) = valuation::relative_gap_ratio(best, nlb, inc, best_scale) else {
                     return 0.0;
                 };
                 ratio

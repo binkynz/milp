@@ -12,8 +12,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 
-use num_rational::BigRational;
-use sha2::{Digest as _, Sha256};
+use sha2::Digest as _;
 
 pub use self::export::{ExportedProof, ProofExportError, export_proof};
 pub use self::lines::Lines;
@@ -57,9 +56,9 @@ pub enum Claim {
     /// Optimal value lies within `[lower, upper]` (`range <lo> <hi>`, with `-inf`/`inf` for `None`).
     Range {
         /// Proven lower end, or `None` for `-inf`.
-        lower: Option<BigRational>,
+        lower: Option<num_rational::BigRational>,
         /// Proven upper end, or `None` for `inf`.
-        upper: Option<BigRational>,
+        upper: Option<num_rational::BigRational>,
     },
 }
 
@@ -88,8 +87,8 @@ impl fmt::Display for Claim {
 pub struct Constraint {
     name: String,
     sense: Sense,
-    rhs: BigRational,
-    terms: Option<Vec<(usize, BigRational)>>,
+    rhs: num_rational::BigRational,
+    terms: Option<Vec<(usize, num_rational::BigRational)>>,
 }
 
 impl Constraint {
@@ -97,8 +96,8 @@ impl Constraint {
     pub fn new(
         name: String,
         sense: Sense,
-        rhs: BigRational,
-        terms: Option<Vec<(usize, BigRational)>>,
+        rhs: num_rational::BigRational,
+        terms: Option<Vec<(usize, num_rational::BigRational)>>,
     ) -> Constraint {
         Constraint {
             name,
@@ -119,12 +118,12 @@ impl Constraint {
     }
 
     /// Explicit `(variable_index, coefficient)` terms, or `None` for `OBJ`.
-    pub fn terms(&self) -> Option<&[(usize, BigRational)]> {
+    pub fn terms(&self) -> Option<&[(usize, num_rational::BigRational)]> {
         self.terms.as_deref()
     }
 
     /// Right-hand side value.
-    pub fn rhs(&self) -> &BigRational {
+    pub fn rhs(&self) -> &num_rational::BigRational {
         &self.rhs
     }
 }
@@ -156,9 +155,9 @@ pub enum Reason {
     /// Local assumption (`asm`).
     Asm,
     /// Non-negative linear combination of earlier lines (`lin`).
-    Lin(Vec<(u64, BigRational)>),
+    Lin(Vec<(u64, num_rational::BigRational)>),
     /// Linear combination followed by Chvatal-Gomory rounding (`rnd`).
-    Rnd(Vec<(u64, BigRational)>),
+    Rnd(Vec<(u64, num_rational::BigRational)>),
     /// Disjunction discharge over complementary assumptions (`uns`).
     Uns {
         /// `(derived_line, assumption_line)` for the first branch.
@@ -246,7 +245,7 @@ pub struct Problem {
     names: Vec<String>,
     integer: Vec<usize>,
     sense: Direction,
-    objective: Vec<(usize, BigRational)>,
+    objective: Vec<(usize, num_rational::BigRational)>,
     constraints: Vec<Constraint>,
     bounds: usize,
 }
@@ -258,7 +257,7 @@ impl Problem {
         names: Vec<String>,
         integer: Vec<usize>,
         sense: Direction,
-        objective: Vec<(usize, BigRational)>,
+        objective: Vec<(usize, num_rational::BigRational)>,
         constraints: Vec<Constraint>,
         bounds: usize,
     ) -> Problem {
@@ -288,7 +287,7 @@ impl Problem {
     }
 
     /// Nonzero objective `(variable_index, coefficient)` terms.
-    pub fn objective(&self) -> &[(usize, BigRational)] {
+    pub fn objective(&self) -> &[(usize, num_rational::BigRational)] {
         &self.objective
     }
 
@@ -309,7 +308,7 @@ pub struct Writer<'w> {
     problem: &'w Problem,
     derived: &'w Lines,
     claim: &'w Claim,
-    solution: Option<&'w [(usize, BigRational)]>,
+    solution: Option<&'w [(usize, num_rational::BigRational)]>,
 }
 
 impl<'w> Writer<'w> {
@@ -318,7 +317,7 @@ impl<'w> Writer<'w> {
         problem: &'w Problem,
         derived: &'w Lines,
         claim: &'w Claim,
-        solution: Option<&'w [(usize, BigRational)]>,
+        solution: Option<&'w [(usize, num_rational::BigRational)]>,
     ) -> Writer<'w> {
         Writer {
             problem,
@@ -348,7 +347,7 @@ impl<'w> Writer<'w> {
     /// Computes the streaming SHA-256 digest of the serialized VIPR 1.0 certificate without
     /// buffering the full text in memory.
     pub fn sha256(&self) -> io::Result<[u8; 32]> {
-        let mut sink = HashSink(Sha256::new());
+        let mut sink = HashSink(sha2::Sha256::new());
         self.write_to(&mut sink)?;
         Ok(sink.0.finalize().into())
     }
@@ -414,7 +413,7 @@ impl io::Write for ByteCounter {
     }
 }
 
-struct HashSink(Sha256);
+struct HashSink(sha2::Sha256);
 
 impl io::Write for HashSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {

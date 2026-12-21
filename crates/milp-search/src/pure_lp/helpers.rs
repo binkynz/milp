@@ -6,7 +6,6 @@ use milp_exact::{number, rational};
 use milp_model::lp_bridge::basis;
 use milp_model::policy;
 
-use super::PureLpResult;
 use crate as search;
 use crate::branch::state;
 
@@ -81,8 +80,8 @@ pub(super) fn stopped_result(
     dual: Option<number::Rational>,
     basis_state: Option<basis::BasisState>,
     work_spent_sub_ticks: u64,
-) -> PureLpResult {
-    PureLpResult {
+) -> super::PureLpResult {
+    super::PureLpResult {
         outcome: search::LevelOutcome {
             level: active_level,
             status: search::SolveStatus::UnsettledStopped { reason },

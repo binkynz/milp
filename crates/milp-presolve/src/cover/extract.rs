@@ -2,13 +2,12 @@
 
 use milp_core::{domain, problem};
 
-use super::{CoveringGroup, GroupSense, sorted_bounds_get};
 use crate::working;
 
 /// Collects all cardinality switch budgets `sum_{i} y_i <= K` (`K >= 1`) from BOTH
 /// native cardinalities (`AtMost`, `AtLeast`, `Equal`) and normalized linear binary rows.
 #[must_use]
-pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
+pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::CoveringGroup> {
     let mut groups = Vec::new();
 
     for card in &ws.form.cardinalities {
@@ -36,11 +35,11 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGrou
                                 .iter()
                                 .all(|&s| ws.is_binary(s) || ws.fixed_value(s) == Some(0))
                         {
-                            GroupSense::ExactlyOne
+                            super::GroupSense::ExactlyOne
                         } else {
-                            GroupSense::AtMost
+                            super::GroupSense::AtMost
                         };
-                    groups.push(CoveringGroup {
+                    groups.push(super::CoveringGroup {
                         literals,
                         budget_k: card.rhs,
                         sense,
@@ -70,10 +69,10 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGrou
                     && literals.len() > rhs_usize
                     && let Ok(budget_k) = u32::try_from(literals.len() - rhs_usize)
                 {
-                    groups.push(CoveringGroup {
+                    groups.push(super::CoveringGroup {
                         literals,
                         budget_k,
-                        sense: GroupSense::AtMost,
+                        sense: super::GroupSense::AtMost,
                         source: card.orig_id,
                     });
                 }
@@ -104,7 +103,7 @@ pub(super) fn extract_linear_covering_group(
     ws: &working::Working,
     row: &working::WorkingRow,
     overrides: Option<&[(u32, (i64, i64))]>,
-) -> Option<CoveringGroup> {
+) -> Option<super::CoveringGroup> {
     if !row.live || row.terms.len() < 2 || row.shadow_of_indicator.is_some() {
         return None;
     }
@@ -118,7 +117,7 @@ fn extract_linear_covering_side(
     row: &working::WorkingRow,
     overrides: Option<&[(u32, (i64, i64))]>,
     side: domain::Side,
-) -> Option<CoveringGroup> {
+) -> Option<super::CoveringGroup> {
     let (raw_rhs, negate) = match side {
         domain::Side::Upper => (row.upper?, false),
         domain::Side::Lower => (row.lower?, true),
@@ -139,7 +138,7 @@ fn extract_linear_covering_side(
         let idx = s as usize;
         let b = ws.cols.boxes.get(idx)?;
         let o = ws.cols.opens.get(idx)?;
-        let ov_b = overrides.and_then(|mp| sorted_bounds_get(mp, s));
+        let ov_b = overrides.and_then(|mp| super::sorted_bounds_get(mp, s));
         let (eff_lo, eff_hi, closed) = match ov_b {
             Some((ol, oh)) => {
                 let lo = if o.lower_open { ol } else { b.lower().max(ol) };
@@ -182,12 +181,12 @@ fn extract_linear_covering_side(
 
     let sense = match side {
         domain::Side::Upper if budget_k == 1 && row.lower == Some(raw_rhs) => {
-            GroupSense::ExactlyOne
+            super::GroupSense::ExactlyOne
         }
-        domain::Side::Upper | domain::Side::Lower => GroupSense::AtMost,
+        domain::Side::Upper | domain::Side::Lower => super::GroupSense::AtMost,
     };
 
-    Some(CoveringGroup {
+    Some(super::CoveringGroup {
         literals,
         budget_k,
         sense,

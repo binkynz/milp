@@ -8,7 +8,6 @@ use milp_core::space::validity;
 use milp_exact::integer;
 use milp_model::kernel::{cut, cut_proof as pf, structure};
 
-use super::MAX_DYNAMISM;
 use crate::env as separate;
 use crate::exact;
 
@@ -387,7 +386,7 @@ fn emit_upper_gub_form(
                 env,
                 &[],
                 proof,
-            ) && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+            ) && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
             {
                 let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
                 let eff = cut.efficacy(env.relaxation.point);
@@ -481,7 +480,7 @@ fn emit_upper_gub_form(
     );
     if let Some(cut) =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)
-        && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+        && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
     {
         let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
         let eff = cut.efficacy(env.relaxation.point);

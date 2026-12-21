@@ -7,11 +7,14 @@
 mod builtins;
 
 use milp_core::{clock, problem, space};
-use milp_model::ablation::{AblationOverrides, ComponentId, PresolveRuleId};
-use milp_model::kernel::enum_table::EnumTable;
+use milp_model::ablation;
+use milp_model::kernel::enum_table;
 use milp_model::policy;
 
-use super::{PassGate, clique, component, record, working};
+use super::clique;
+use super::component;
+use super::record;
+use super::working;
 
 /// Relative computational cost tier of a [`PresolveRule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -125,7 +128,7 @@ pub struct RuleContext<'a> {
 /// Canonical trait implemented by every primal presolve pass.
 pub trait PresolveRule: Sync {
     /// Dense canonical identifier matching [`PresolveRuleRegistry`].
-    fn id(&self) -> PresolveRuleId;
+    fn id(&self) -> ablation::PresolveRuleId;
 
     /// Relative computational cost tier of this pass.
     fn cost_class(&self) -> CostClass;
@@ -139,9 +142,13 @@ pub trait PresolveRule: Sync {
     ) -> Result<ReductionYield, record::PresolveError>;
 }
 
-/// Total [`EnumTable`]-backed registry mapping every [`PresolveRuleId`] to its live pass.
+/// Total [`enum_table::EnumTable`]-backed registry mapping every [`ablation::PresolveRuleId`] to its live pass.
 pub struct PresolveRuleRegistry {
-    rules: EnumTable<PresolveRuleId, &'static dyn PresolveRule, { PresolveRuleId::COUNT }>,
+    rules: enum_table::EnumTable<
+        ablation::PresolveRuleId,
+        &'static dyn PresolveRule,
+        { ablation::PresolveRuleId::COUNT },
+    >,
 }
 
 impl Default for PresolveRuleRegistry {
@@ -151,11 +158,11 @@ impl Default for PresolveRuleRegistry {
 }
 
 impl PresolveRuleRegistry {
-    /// Returns the canonical registry in [`PresolveRuleId`] dense index order.
+    /// Returns the canonical registry in [`ablation::PresolveRuleId`] dense index order.
     #[must_use]
     pub const fn standard() -> Self {
         Self {
-            rules: EnumTable::new([
+            rules: enum_table::EnumTable::new([
                 &builtins::CLEAN_RULE,
                 &builtins::INDICATOR_RULE,
                 &builtins::TIGHTEN_COEFF_RULE,
@@ -175,7 +182,7 @@ impl PresolveRuleRegistry {
     /// Looks up the live [`PresolveRule`] bound to `id`.
     pub fn get(
         &self,
-        id: PresolveRuleId,
+        id: ablation::PresolveRuleId,
     ) -> Result<&'static dyn PresolveRule, record::PresolveError> {
         self.rules
             .get(id)
@@ -183,7 +190,7 @@ impl PresolveRuleRegistry {
             .map_err(record::PresolveError::Invariant)
     }
 
-    /// Iterates over all registered rules in canonical [`PresolveRuleId`] order.
+    /// Iterates over all registered rules in canonical [`ablation::PresolveRuleId`] order.
     pub fn iter(&self) -> impl Iterator<Item = &'static dyn PresolveRule> + '_ {
         self.rules.iter().copied()
     }
@@ -193,14 +200,14 @@ impl PresolveRuleRegistry {
     /// Returns `Ok(None)` when `ablation` disables `id` (or scales its budget to zero).
     pub fn run_rule(
         &self,
-        id: PresolveRuleId,
+        id: ablation::PresolveRuleId,
         working: &mut working::Working,
         ctx: &mut RuleContext<'_>,
-        ablation: &AblationOverrides,
+        ablation: &ablation::AblationOverrides,
         base_sub_ticks: u64,
         clock: &mut clock::DetClock,
     ) -> Result<Option<ReductionYield>, record::PresolveError> {
-        let component_id = ComponentId::Presolve(id);
+        let component_id = ablation::ComponentId::Presolve(id);
         if !ablation.is_enabled(component_id) {
             return Ok(None);
         }
@@ -218,10 +225,10 @@ impl PresolveRuleRegistry {
     /// Runs `id` and extracts its [`RuleStatus`] for round orchestration.
     pub(super) fn run_step(
         &self,
-        id: PresolveRuleId,
+        id: ablation::PresolveRuleId,
         working: &mut working::Working,
         ctx: &mut RuleContext<'_>,
-        ablation: &AblationOverrides,
+        ablation: &ablation::AblationOverrides,
         base_sub_ticks: u64,
         clock: &mut clock::DetClock,
     ) -> Result<Option<RuleStatus>, record::PresolveError> {
@@ -235,9 +242,9 @@ pub(super) fn run_structure_phase(
     registry: &PresolveRuleRegistry,
     ws: &mut working::Working,
     ctx: &mut RuleContext<'_>,
-    ablation: &AblationOverrides,
+    ablation: &ablation::AblationOverrides,
     round_and_effort: (usize, u32),
-    probing_gate: &mut PassGate,
+    probing_gate: &mut super::PassGate,
     clock: &mut clock::DetClock,
 ) -> Result<(bool, Option<record::Contradiction>), record::PresolveError> {
     builtins::run_structure_phase(
@@ -253,21 +260,23 @@ pub(super) fn run_structure_phase(
 
 #[cfg(test)]
 mod tests {
-    use milp_model::ablation::{AblationOverrides, ComponentId, PresolveRuleId};
-
-    use super::PresolveRuleRegistry;
+    use milp_model::ablation;
 
     #[test]
     fn registry_covers_every_presolve_rule_id_bijectively() {
-        let registry = PresolveRuleRegistry::standard();
+        let registry = super::PresolveRuleRegistry::standard();
         let ids: Vec<_> = registry.iter().map(|rule| rule.id()).collect();
-        assert_eq!(ids.as_slice(), PresolveRuleId::ALL.as_slice());
-        for id in PresolveRuleId::ALL {
+        assert_eq!(ids.as_slice(), ablation::PresolveRuleId::ALL.as_slice());
+        for id in ablation::PresolveRuleId::ALL {
             let rule = registry.get(id).expect("rule registered");
             assert_eq!(rule.id(), id);
         }
-        let mut ablation = AblationOverrides::default();
-        ablation.disable(ComponentId::Presolve(PresolveRuleId::DualFix));
-        assert!(!ablation.is_enabled(ComponentId::Presolve(PresolveRuleId::DualFix)));
+        let mut ablation = ablation::AblationOverrides::default();
+        ablation.disable(ablation::ComponentId::Presolve(
+            ablation::PresolveRuleId::DualFix,
+        ));
+        assert!(!ablation.is_enabled(ablation::ComponentId::Presolve(
+            ablation::PresolveRuleId::DualFix
+        )));
     }
 }

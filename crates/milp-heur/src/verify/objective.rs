@@ -1,7 +1,5 @@
 //! Exact objective evaluation, dense objective extraction, and integer box rounding helpers.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
 use milp_core::{domain, space};
@@ -9,8 +7,6 @@ use milp_exact::{integer, number};
 use milp_model::kernel::{model, structure, trail};
 use milp_model::lp_bridge::session;
 
-use super::FREE_SEED_LOWER;
-use super::FREE_SEED_UPPER;
 use crate as heur;
 
 /// Returns `true` when `km` contains at least one continuous column.
@@ -19,7 +15,12 @@ pub const fn has_continuous_columns(km: &model::Model) -> bool {
     km.has_continuous_columns()
 }
 
-fn push_int_term(int_acc: &mut i128, big_int_acc: &mut Option<BigInt>, a: i128, b: i128) {
+fn push_int_term(
+    int_acc: &mut i128,
+    big_int_acc: &mut Option<num_bigint::BigInt>,
+    a: i128,
+    b: i128,
+) {
     if big_int_acc.is_none()
         && let Some(prod) = a.checked_mul(b)
         && let Some(sum) = int_acc.checked_add(prod)
@@ -30,9 +31,9 @@ fn push_int_term(int_acc: &mut i128, big_int_acc: &mut Option<BigInt>, a: i128, 
     let acc = big_int_acc.get_or_insert_with(|| {
         let base = *int_acc;
         *int_acc = 0;
-        BigInt::from(base)
+        num_bigint::BigInt::from(base)
     });
-    *acc += BigInt::from(a) * BigInt::from(b);
+    *acc += num_bigint::BigInt::from(a) * num_bigint::BigInt::from(b);
 }
 
 fn try_merge_ratio_i128(
@@ -83,10 +84,10 @@ pub fn evaluate_level_objective_exact(
     };
 
     let mut int_acc = spec.offset;
-    let mut big_int_acc: Option<BigInt> = None;
+    let mut big_int_acc: Option<num_bigint::BigInt> = None;
     let mut common_num: i128 = 0;
     let mut common_den: i128 = 1;
-    let mut frac_terms: Vec<BigRational> = Vec::new();
+    let mut frac_terms: Vec<num_rational::BigRational> = Vec::new();
 
     for term in km.level_terms(level_slot) {
         if term.coeff == 0 {
@@ -111,13 +112,13 @@ pub fn evaluate_level_objective_exact(
                 && try_merge_ratio_i128(&mut common_num, &mut common_den, scaled_num, d_red)
             {
             } else {
-                frac_terms.push(BigRational::new(
-                    BigInt::from(c_red) * BigInt::from(num),
-                    BigInt::from(d_red),
+                frac_terms.push(num_rational::BigRational::new(
+                    num_bigint::BigInt::from(c_red) * num_bigint::BigInt::from(num),
+                    num_bigint::BigInt::from(d_red),
                 ));
             }
         } else {
-            frac_terms.push(val.to_big_rational() * BigInt::from(term.coeff));
+            frac_terms.push(val.to_big_rational() * num_bigint::BigInt::from(term.coeff));
         }
     }
 
@@ -134,9 +135,9 @@ pub fn evaluate_level_objective_exact(
     }
 
     if common_num != 0 {
-        frac_terms.push(BigRational::new(
-            BigInt::from(common_num),
-            BigInt::from(common_den),
+        frac_terms.push(num_rational::BigRational::new(
+            num_bigint::BigInt::from(common_num),
+            num_bigint::BigInt::from(common_den),
         ));
     }
     while frac_terms.len() > 1 {
@@ -155,12 +156,12 @@ pub fn evaluate_level_objective_exact(
     let mut total = frac_terms
         .into_iter()
         .next()
-        .unwrap_or_else(BigRational::zero);
+        .unwrap_or_else(num_rational::BigRational::zero);
     if int_acc != 0 {
-        total += BigRational::from_integer(BigInt::from(int_acc));
+        total += num_rational::BigRational::from_integer(num_bigint::BigInt::from(int_acc));
     }
     if let Some(big) = big_int_acc {
-        total += BigRational::from_integer(big);
+        total += num_rational::BigRational::from_integer(big);
     }
 
     number::Rational::from_big(total)
@@ -290,8 +291,8 @@ pub fn box_bounds_i64(cbox: &trail::ColBox) -> (i64, i64) {
 /// Converts a [`model::ColumnSpec`] into conservative integer search bounds `(lo, hi)`.
 #[must_use]
 pub fn col_bounds_i64(spec: &model::ColumnSpec) -> (i64, i64) {
-    let lo = spec.lower.finite().unwrap_or(FREE_SEED_LOWER);
-    let hi = spec.upper.finite().unwrap_or(FREE_SEED_UPPER);
+    let lo = spec.lower.finite().unwrap_or(super::FREE_SEED_LOWER);
+    let hi = spec.upper.finite().unwrap_or(super::FREE_SEED_UPPER);
 
     (lo, hi.max(lo))
 }

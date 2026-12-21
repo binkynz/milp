@@ -1,7 +1,5 @@
 //! Midpoint/around-primal fallback branching and unsolved node continuation helpers.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::ToPrimitive as _;
 
 use milp_core::problem::{self, column};
@@ -9,7 +7,6 @@ use milp_core::{clock, domain};
 use milp_exact::number;
 use milp_model::lp_bridge::{basis, session};
 
-use super::{SpawnContext, build_child};
 use crate::branch::{self, eval, state, store, trail};
 
 /// Parameter bundle for [`fallback_branch_children`].
@@ -100,7 +97,7 @@ pub fn split_column_children(
             .unwrap_or_else(number::Rational::zero),
         child_node_id: None,
     };
-    let ctx = SpawnContext {
+    let ctx = super::SpawnContext {
         candidate: None,
         parent_lower: req.parent_lower,
         parent_lp_obj: None,
@@ -110,7 +107,7 @@ pub fn split_column_children(
         down_proved_lower: None,
         up_proved_lower: None,
     };
-    let d = build_child(
+    let d = super::build_child(
         parent,
         &down_step,
         col_id,
@@ -119,7 +116,7 @@ pub fn split_column_children(
         allocator,
         clock,
     );
-    let u = build_child(
+    let u = super::build_child(
         parent,
         &up_step,
         col_id,
@@ -192,13 +189,13 @@ fn exact_rounded_clamped(approx: f64, lo: i64, hi: i64, dir: RoundDir) -> Option
     if !approx.is_finite() {
         return None;
     }
-    let rat = BigRational::from_float(approx)?;
+    let rat = num_rational::BigRational::from_float(approx)?;
     let num = number::Rational::from_big(rat);
     let rounded = match dir {
         RoundDir::Floor => num.floor_bigint(),
         RoundDir::Ceil => num.ceil_bigint(),
     };
-    let clamped = rounded.clamp(BigInt::from(lo), BigInt::from(hi));
+    let clamped = rounded.clamp(num_bigint::BigInt::from(lo), num_bigint::BigInt::from(hi));
     clamped.to_i64()
 }
 
@@ -211,12 +208,13 @@ enum BoundSide {
 fn is_approx_outside_limit(approx: f64, side: BoundSide) -> bool {
     let Some(rat) = approx
         .is_finite()
-        .then(|| BigRational::from_float(approx))
+        .then(|| num_rational::BigRational::from_float(approx))
         .flatten()
     else {
         return true;
     };
-    let limit = BigRational::from_integer(BigInt::from(domain::BOUND_LIMIT));
+    let limit =
+        num_rational::BigRational::from_integer(num_bigint::BigInt::from(domain::BOUND_LIMIT));
     match side {
         BoundSide::Positive => rat >= limit,
         BoundSide::Negative => rat <= -limit,

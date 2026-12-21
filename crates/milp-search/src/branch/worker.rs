@@ -27,7 +27,6 @@ mod sync;
 mod tests;
 
 pub use self::live_dive::{LiveNodeDiveRequest, LiveNodeDiveResult};
-use self::path_cache::ActivePathCache;
 pub use self::step::{NodeRunSpec, NodeStepKind, NodeStepTables, run_node_step};
 
 /// Worker count topology governing slice budgeting and cut aggressiveness during node execution.
@@ -125,7 +124,7 @@ pub struct WorkerState {
     pub policies: WorkerPolicies,
     /// Epoch-scoped outputs queued for delta synchronization (`pending.learned_clauses`, etc.).
     pub pending: PendingWorkerOutput,
-    active_path: ActivePathCache,
+    active_path: path_cache::ActivePathCache,
     tree_cuts: eval::TreeCutController,
 }
 
@@ -184,7 +183,7 @@ impl WorkerState {
                 inference_max: 0,
             },
             pending: PendingWorkerOutput::default(),
-            active_path: ActivePathCache::new(
+            active_path: path_cache::ActivePathCache::new(
                 Arc::clone(&ctx.problems.kernel_model),
                 root_trail_mark,
                 root_lp_mark,

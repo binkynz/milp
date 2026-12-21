@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, problem};
 
-use self::index::{IndexedRows, collect_touched_rows};
 use super::{graph, util};
 
 /// Sparse or dense column permutation representation over `0..num_cols`.
@@ -161,9 +160,9 @@ pub struct AutomorphismVerifier {
     col_bounds: Vec<(Option<i64>, Option<i64>, bool)>,
     frozen_cols: Vec<bool>,
     obj_maps: Vec<BTreeMap<u32, i64>>,
-    linear: IndexedRows<CanonicalLinear>,
-    indicators: IndexedRows<CanonicalIndicator>,
-    cardinalities: IndexedRows<CanonicalCardinality>,
+    linear: index::IndexedRows<CanonicalLinear>,
+    indicators: index::IndexedRows<CanonicalIndicator>,
+    cardinalities: index::IndexedRows<CanonicalCardinality>,
     tie_coords: Vec<BTreeMap<u32, i64>>,
 }
 
@@ -329,7 +328,7 @@ impl AutomorphismVerifier {
             clock.record(clock::CounterFamily::Detection, con_work);
         }
 
-        let linear = IndexedRows::build(
+        let linear = index::IndexedRows::build(
             num_cols,
             linear_rows,
             |row, push| {
@@ -339,7 +338,7 @@ impl AutomorphismVerifier {
             },
             clock,
         );
-        let indicators = IndexedRows::build(
+        let indicators = index::IndexedRows::build(
             num_cols,
             indicator_rows,
             |ind, push| {
@@ -350,7 +349,7 @@ impl AutomorphismVerifier {
             },
             clock,
         );
-        let cardinalities = IndexedRows::build(
+        let cardinalities = index::IndexedRows::build(
             num_cols,
             cardinality_rows,
             |card, push| {
@@ -455,7 +454,7 @@ impl AutomorphismVerifier {
     }
 
     fn verify_linear(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
-        let touched = collect_touched_rows(&self.linear.by_col, perm);
+        let touched = index::collect_touched_rows(&self.linear.by_col, perm);
         let mut work = 0_u64;
         for rid in touched {
             let Some((row, count)) = self.linear.entries.get(rid) else {
@@ -483,7 +482,7 @@ impl AutomorphismVerifier {
     }
 
     fn verify_indicators(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
-        let touched = collect_touched_rows(&self.indicators.by_col, perm);
+        let touched = index::collect_touched_rows(&self.indicators.by_col, perm);
         let mut work = 0_u64;
         for rid in touched {
             let Some((ind, count)) = self.indicators.entries.get(rid) else {
@@ -517,7 +516,7 @@ impl AutomorphismVerifier {
     }
 
     fn verify_cardinalities(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
-        let touched = collect_touched_rows(&self.cardinalities.by_col, perm);
+        let touched = index::collect_touched_rows(&self.cardinalities.by_col, perm);
         let mut work = 0_u64;
         for rid in touched {
             let Some((card, count)) = self.cardinalities.entries.get(rid) else {

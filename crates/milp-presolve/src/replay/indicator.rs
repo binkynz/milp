@@ -3,24 +3,23 @@
 use milp_core::problem;
 
 use super::super::{indicator, indicator_shadow, math, working};
-use super::ReplayError;
 
 pub(super) fn replay_indicator_reduced_step(
     ws: &mut working::Working,
     constraint: problem::constraint::Id,
     prev_ind_witness: Option<(u32, problem::constraint::Id)>,
     idx: usize,
-) -> Result<(), ReplayError> {
+) -> Result<(), super::ReplayError> {
     let Some(i_idx) = ws
         .form
         .indicators
         .iter()
         .position(|ind| ind.live && ind.orig_id == Some(constraint))
     else {
-        return Err(ReplayError::InvalidRecord { index: idx });
+        return Err(super::ReplayError::InvalidRecord { index: idx });
     };
     let Some(ind) = ws.form.indicators.get(i_idx).cloned() else {
-        return Err(ReplayError::InvalidRecord { index: idx });
+        return Err(super::ReplayError::InvalidRecord { index: idx });
     };
 
     if prev_ind_witness == Some((ind.literal, constraint)) {
@@ -43,7 +42,7 @@ pub(super) fn replay_indicator_reduced_step(
         ) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
-            Err(_) => return Err(ReplayError::InvalidRecord { index: idx }),
+            Err(_) => return Err(super::ReplayError::InvalidRecord { index: idx }),
         }
     }
 
@@ -64,7 +63,7 @@ pub(super) fn replay_indicator_reduced_step(
         // retiring a tautological `OnlyIf`/`Iff` would drop its implied fixing, and
         // `try_linearize_single_var_if` only accepts `If`.
         if always && ind.mode.includes_only_if() {
-            return Err(ReplayError::InvalidRecord { index: idx });
+            return Err(super::ReplayError::InvalidRecord { index: idx });
         }
         // Likewise, an infeasible `If`/`Iff` can only retire via single-var `If`
         // linearization, which preserves the implied fixing of the trigger literal.
@@ -77,7 +76,7 @@ pub(super) fn replay_indicator_reduced_step(
             ) {
                 Ok(())
             } else {
-                Err(ReplayError::InvalidRecord { index: idx })
+                Err(super::ReplayError::InvalidRecord { index: idx })
             };
         }
     }
@@ -111,7 +110,7 @@ pub(super) fn replay_indicator_reduced_step(
         return Ok(());
     }
 
-    Err(ReplayError::InvalidRecord { index: idx })
+    Err(super::ReplayError::InvalidRecord { index: idx })
 }
 
 /// Replays a `ShadowMaterialized` record by reconstructing the exact Big-M shadow row

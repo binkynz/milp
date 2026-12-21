@@ -14,7 +14,7 @@ use milp_core::problem::column;
 use milp_core::row_origin;
 use milp_core::space::{node as space_node, validity};
 
-use super::cut_proof::{CutProof, ViprCutMetadata};
+use super::cut_proof;
 
 /// Cutting-plane family identifier tagged on every separated inequality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -122,7 +122,7 @@ pub struct Cut {
     slot: SeparatorSlot,
     terms: Vec<(column::Id, i64)>,
     upper: i64,
-    proof: CutProof,
+    proof: cut_proof::CutProof,
     hash: CutHash,
 }
 
@@ -133,7 +133,7 @@ impl Cut {
         slot: SeparatorSlot,
         mut raw_terms: Vec<(column::Id, i64)>,
         upper: i64,
-        proof: CutProof,
+        proof: cut_proof::CutProof,
     ) -> Option<Self> {
         raw_terms.retain(|&(_, coeff)| coeff != 0);
         if raw_terms.is_empty() {
@@ -188,7 +188,7 @@ impl Cut {
         self.upper
     }
 
-    /// Returns the exact validity scope carried by the underlying [`CutProof`].
+    /// Returns the exact validity scope carried by the underlying [`cut_proof::CutProof`].
     #[must_use]
     pub const fn validity(&self) -> validity::Validity {
         self.proof.validity
@@ -196,14 +196,14 @@ impl Cut {
 
     /// Borrows the complete exact derivation witness.
     #[must_use]
-    pub const fn proof(&self) -> &CutProof {
+    pub const fn proof(&self) -> &cut_proof::CutProof {
         &self.proof
     }
 
     /// Constructs deterministic VIPR-ready derivation metadata matching this cut's proof.
     #[must_use]
-    pub fn vipr_metadata(&self) -> ViprCutMetadata {
-        ViprCutMetadata::from_cut(self.terms.clone(), self.upper, &self.proof)
+    pub fn vipr_metadata(&self) -> cut_proof::ViprCutMetadata {
+        cut_proof::ViprCutMetadata::from_cut(self.terms.clone(), self.upper, &self.proof)
     }
 
     /// Returns the precomputed structural hash signature.

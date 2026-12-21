@@ -19,7 +19,6 @@ use crate as heur;
 use crate::verify;
 
 mod interior;
-use interior::{InteriorSession, build_interior_session};
 /// Scale factor multiplying fractional projection coefficients into `i64`
 /// objective terms (`10_000` provides smooth sub-percent EMA blending).
 const PROJ_WEIGHT_SCALE: f64 = 10_000.0;
@@ -50,7 +49,7 @@ pub struct ProjectionObjective<'a> {
 pub struct ProjectionLp {
     lowered: Arc<direct::LoweredModel>,
     simplex: Box<simplex_session::Session>,
-    interior: Option<Box<InteriorSession>>,
+    interior: Option<Box<interior::InteriorSession>>,
     lp_policy: policy::LpBridgePolicy,
     projection_work_cap: Option<clock::QuantizedCap>,
 }
@@ -255,7 +254,7 @@ impl ProjectionLp {
                 });
 
         if needs_interior && self.interior.is_none() {
-            self.interior = build_interior_session(
+            self.interior = interior::build_interior_session(
                 proj.km,
                 self.lp_policy,
                 &self.simplex,

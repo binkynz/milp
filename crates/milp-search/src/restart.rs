@@ -13,13 +13,11 @@ use crate::{commit, root};
 mod execute;
 mod finalize;
 mod root_restart;
-use self::execute::eq_row_ratio_pm;
 pub(crate) use self::execute::run_bounded_presolve;
 pub(crate) use self::finalize::{
     TableRetention, TreeExit, TreeFinalizeInput, TreeRootState, finalize_early_result,
     finalize_tree_search,
 };
-use self::finalize::{fixing_restart_decision, restart_allowed};
 pub(crate) use self::root_restart::{
     RootRestartHooks, RootRestartOutcome, SuspendedRestartRoot, apply_clean_frontier_restart,
     apply_root_restart, build_level_ctx, run_restarted_root,
@@ -287,7 +285,7 @@ pub(crate) fn evaluate_restart(
     initial_dual: Option<&number::Rational>,
     monitor: Option<&RestartMonitor>,
 ) -> RestartDecision {
-    if !restart_allowed(coord, mip_policy, restarts_done) {
+    if !finalize::restart_allowed(coord, mip_policy, restarts_done) {
         return RestartDecision::None;
     }
 
@@ -307,8 +305,13 @@ pub(crate) fn evaluate_restart(
     }
 
     let active_fixings = coord.active_global_fixings_slice(ctx.objective.active_level);
-    let fixing_decision =
-        fixing_restart_decision(coord, ctx, mip_policy, initial_dual, active_fixings.len());
+    let fixing_decision = finalize::fixing_restart_decision(
+        coord,
+        ctx,
+        mip_policy,
+        initial_dual,
+        active_fixings.len(),
+    );
     if fixing_decision != RestartDecision::None {
         return fixing_decision;
     }
@@ -418,13 +421,13 @@ pub(crate) fn should_restart_at_tree_entry(
     mip_policy: &policy::MipPolicy,
     restarts_done: u32,
 ) -> bool {
-    if !restart_allowed(coord, mip_policy, restarts_done) {
+    if !finalize::restart_allowed(coord, mip_policy, restarts_done) {
         return false;
     }
     let total_valid_fixings = coord
         .active_global_fixings_slice(ctx.objective.active_level)
         .len();
-    fixing_restart_decision(coord, ctx, mip_policy, None, total_valid_fixings)
+    finalize::fixing_restart_decision(coord, ctx, mip_policy, None, total_valid_fixings)
         == RestartDecision::RestartRoot
 }
 
@@ -442,8 +445,8 @@ mod tests {
     use milp_model::policy;
     use milp_presolve::{postsolve, record as presolve_record};
 
-    use super::finalize::remap_restarted_frontier;
-    use super::root_restart::{detect_restarted_symmetry_if_due, restarted_column};
+    use super::finalize;
+    use super::root_restart;
     use crate::branch::{self, reduced_costs, state, store};
     use crate::{self as search, barrier, commit, coordinator, root};
 
@@ -602,7 +605,7 @@ mod tests {
                 assert_eq!(node.tree.generation, 1);
             }
             for (i, &c) in fx.cols.iter().enumerate() {
-                let mapped = restarted_column(&old_ctx, &fx.ctx, c);
+                let mapped = root_restart::restarted_column(&old_ctx, &fx.ctx, c);
                 // A fixed column either leaves the formulation or keeps its fixed bound.
                 if i >= n / 2
                     && let Some(m) = mapped
@@ -1122,13 +1125,13 @@ mod tests {
 
     #[test]
     fn extreme_bounds_never_poison_restart_monitor_velocity_ema() {
-        use num_bigint::BigInt;
-
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let mag = BigInt::from(10_u32).pow(308);
+        let mag = num_bigint::BigInt::from(10_u32).pow(308);
         let big_neg =
-            number::Rational::from_bigint_parts(-mag.clone(), BigInt::from(1)).expect("-1e308");
-        let big_pos = number::Rational::from_bigint_parts(mag, BigInt::from(1)).expect("1e308");
+            number::Rational::from_bigint_parts(-mag.clone(), num_bigint::BigInt::from(1))
+                .expect("-1e308");
+        let big_pos =
+            number::Rational::from_bigint_parts(mag, num_bigint::BigInt::from(1)).expect("1e308");
         let inc_pos = crate::test_support::incumbent(
             heur::PrimalCandidate {
                 values: Vec::new(),
@@ -1883,7 +1886,7 @@ mod tests {
         let mut met = metrics::Metrics::new();
 
         let mut ctx_absent = Arc::new(state::LevelContext::new(bundle.clone(), 0, None));
-        let st_absent = detect_restarted_symmetry_if_due(
+        let st_absent = root_restart::detect_restarted_symmetry_if_due(
             &mut ctx_absent,
             &mip,
             None,
@@ -1896,7 +1899,7 @@ mod tests {
         assert!(ctx_absent.symmetry.is_none());
 
         let mut ctx_present = Arc::new(state::LevelContext::new(bundle.clone(), 0, None));
-        let st_present = detect_restarted_symmetry_if_due(
+        let st_present = root_restart::detect_restarted_symmetry_if_due(
             &mut ctx_present,
             &mip,
             None,
@@ -2134,7 +2137,8 @@ mod tests {
         ));
 
         let mut alloc = store::NodeAllocator::new(7, 1);
-        let mut remapped = remap_restarted_frontier(src, &mut alloc, 7, mip.branch.node_selection);
+        let mut remapped =
+            finalize::remap_restarted_frontier(src, &mut alloc, 7, mip.branch.node_selection);
         let n1 = remapped.pop_next().expect("n1");
         let n2 = remapped.pop_next().expect("n2");
         assert!(remapped.pop_next().is_none());

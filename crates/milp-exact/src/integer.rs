@@ -10,8 +10,6 @@ use std::cmp::Ordering;
 use std::fmt;
 
 #[cfg(feature = "bigint")]
-use num_bigint::BigInt;
-#[cfg(feature = "bigint")]
 use num_traits::{One as _, Zero as _};
 
 use crate::wide;
@@ -105,8 +103,8 @@ pub const fn gcd_i128(a: i128, b: i128) -> u128 {
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 #[must_use]
-pub fn gcd_bigint(a: &BigInt, b: &BigInt) -> BigInt {
-    BigInt::from(crate::rational::gcd_biguint_ref(
+pub fn gcd_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint::BigInt {
+    num_bigint::BigInt::from(crate::rational::gcd_biguint_ref(
         a.magnitude(),
         b.magnitude(),
     ))
@@ -116,23 +114,23 @@ pub fn gcd_bigint(a: &BigInt, b: &BigInt) -> BigInt {
 #[cfg(feature = "bigint")]
 #[cfg_attr(docsrs, doc(cfg(feature = "bigint")))]
 #[must_use]
-pub fn lcm_bigint(a: &BigInt, b: &BigInt) -> BigInt {
+pub fn lcm_bigint(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint::BigInt {
     if a.is_zero() || b.is_zero() {
-        return BigInt::zero();
+        return num_bigint::BigInt::zero();
     }
     let a_mag = a.magnitude();
     let b_mag = b.magnitude();
     if a_mag.is_one() {
-        return BigInt::from_biguint(num_bigint::Sign::Plus, b_mag.clone());
+        return num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, b_mag.clone());
     }
     if b_mag.is_one() {
-        return BigInt::from_biguint(num_bigint::Sign::Plus, a_mag.clone());
+        return num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, a_mag.clone());
     }
     let g = crate::rational::gcd_biguint_ref(a_mag, b_mag);
     if g.is_zero() {
-        BigInt::zero()
+        num_bigint::BigInt::zero()
     } else {
-        BigInt::from_biguint(num_bigint::Sign::Plus, (a_mag / &g) * b_mag)
+        num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, (a_mag / &g) * b_mag)
     }
 }
 
@@ -643,8 +641,6 @@ impl<I: Integer> Fraction<I> {
 mod tests {
     use std::cmp::Ordering;
 
-    use num_bigint::{BigInt, BigUint, Sign};
-    use num_rational::BigRational;
     use num_traits::{Signed as _, Zero as _};
     use proptest::prelude::*;
 
@@ -653,18 +649,18 @@ mod tests {
 
     type Fraction = integer::Fraction<wide_mod::Wide>;
 
-    fn big(value: wide_mod::Wide) -> BigInt {
+    fn big(value: wide_mod::Wide) -> num_bigint::BigInt {
         let bytes: Vec<u8> = value
             .magnitude()
             .iter()
             .flat_map(|limb| limb.to_le_bytes())
             .collect();
         let sign = match value.signum() {
-            Ordering::Less => Sign::Minus,
-            Ordering::Equal => Sign::NoSign,
-            Ordering::Greater => Sign::Plus,
+            Ordering::Less => num_bigint::Sign::Minus,
+            Ordering::Equal => num_bigint::Sign::NoSign,
+            Ordering::Greater => num_bigint::Sign::Plus,
         };
-        BigInt::from_biguint(sign, BigUint::from_bytes_le(&bytes))
+        num_bigint::BigInt::from_biguint(sign, num_bigint::BigUint::from_bytes_le(&bytes))
     }
 
     // A value of up to about 380 bits, as a product of up to three i128 factors.
@@ -678,7 +674,7 @@ mod tests {
         })
     }
 
-    fn floor(numerator: &BigInt, divisor: &BigInt) -> BigInt {
+    fn floor(numerator: &num_bigint::BigInt, divisor: &num_bigint::BigInt) -> num_bigint::BigInt {
         let quotient = numerator / divisor;
         if (numerator - &quotient * divisor).is_negative() {
             quotient - 1
@@ -687,8 +683,8 @@ mod tests {
         }
     }
 
-    fn rational(value: Fraction) -> BigRational {
-        BigRational::new(big(value.numerator()), big(value.denominator()))
+    fn rational(value: Fraction) -> num_rational::BigRational {
+        num_rational::BigRational::new(big(value.numerator()), big(value.denominator()))
     }
 
     fn fraction() -> impl Strategy<Value = Fraction> {
@@ -821,7 +817,7 @@ mod tests {
                 Some(product) => prop_assert_eq!(&big(product), &exact),
                 None => prop_assert!(exact.bits() >= 383),
             }
-            let modulus = BigInt::from(1) << 384;
+            let modulus = num_bigint::BigInt::from(1) << 384;
             let wrapped = ((exact % &modulus) + &modulus) % &modulus;
             let low = big(a.wrapping_mul(b));
             prop_assert_eq!(((low % &modulus) + &modulus) % &modulus, wrapped);
@@ -865,12 +861,12 @@ mod tests {
                 prop_assert_eq!(rational(difference), rational(a) - rational(b));
             }
             if let Some(scaled) = a.scaled(factor) {
-                prop_assert_eq!(rational(scaled), rational(a) * BigRational::from_integer(factor.into()));
+                prop_assert_eq!(rational(scaled), rational(a) * num_rational::BigRational::from_integer(factor.into()));
             }
             if factor != 0
                 && let Some(divided) = a.divided(factor)
             {
-                prop_assert_eq!(rational(divided), rational(a) / BigRational::from_integer(factor.into()));
+                prop_assert_eq!(rational(divided), rational(a) / num_rational::BigRational::from_integer(factor.into()));
             }
         }
     }

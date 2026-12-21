@@ -1,10 +1,5 @@
 //! Cutting-plane budget, tail-off, and numerical conditioning sub-policies.
 
-use super::{
-    BoundCount, CutStrategy, CutTailOffMode, DEFAULT_POOL_CAPACITY, DetBudget, PerMille,
-    PositiveCount, PositiveU64, RatioPpm, Switch,
-};
-
 /// Dual-progress tail-off and stagnation stopping parameters for cut rounds.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -12,19 +7,19 @@ use super::{
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct CutTailOffPolicy {
     /// Scale-aware stopping strategy preventing root stalls without row cliffs.
-    pub mode: CutTailOffMode,
+    pub mode: super::CutTailOffMode,
     /// Minimum relative dual gap closure per pass (in PPM) before tail-off.
-    pub rel_ppm: RatioPpm,
+    pub rel_ppm: super::RatioPpm,
     /// Consecutive stagnant rounds escalating strategy or concluding cleanly.
-    pub stagnation_rounds: PositiveCount,
+    pub stagnation_rounds: super::PositiveCount,
 }
 
 impl Default for CutTailOffPolicy {
     fn default() -> Self {
         Self {
-            mode: CutTailOffMode::ScaleAwareRelative,
-            rel_ppm: RatioPpm::const_clamped(1_000),
-            stagnation_rounds: PositiveCount::const_new(3),
+            mode: super::CutTailOffMode::ScaleAwareRelative,
+            rel_ppm: super::RatioPpm::const_clamped(1_000),
+            stagnation_rounds: super::PositiveCount::const_new(3),
         }
     }
 }
@@ -36,22 +31,22 @@ impl Default for CutTailOffPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct CutBudgetPolicy {
     /// Maximum cuts admitted per separation pass.
-    pub cuts_cap: PositiveCount,
+    pub cuts_cap: super::PositiveCount,
     /// Nonzero budget multiplier bounding cumulative cut density.
-    pub nnz_mult: PositiveCount,
+    pub nnz_mult: super::PositiveCount,
     /// Root LP work multiplier bounding cutting-plane deterministic budget.
-    pub work_cap_multiple: PositiveCount,
+    pub work_cap_multiple: super::PositiveCount,
     /// Minimum deterministic work floor granted to root cutting planes.
-    pub work_cap_floor: DetBudget,
+    pub work_cap_floor: super::DetBudget,
 }
 
 impl Default for CutBudgetPolicy {
     fn default() -> Self {
         Self {
-            cuts_cap: PositiveCount::const_new(64),
-            nnz_mult: PositiveCount::const_new(8),
-            work_cap_multiple: PositiveCount::const_new(2),
-            work_cap_floor: DetBudget::from_ticks(64),
+            cuts_cap: super::PositiveCount::const_new(64),
+            nnz_mult: super::PositiveCount::const_new(8),
+            work_cap_multiple: super::PositiveCount::const_new(2),
+            work_cap_floor: super::DetBudget::from_ticks(64),
         }
     }
 }
@@ -63,16 +58,16 @@ impl Default for CutBudgetPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct CutNumericPolicy {
     /// Numeric coefficient trigger for two-pass rational coefficient tightening.
-    pub tighten_pass_trigger_coeff: PositiveU64,
+    pub tighten_pass_trigger_coeff: super::PositiveU64,
     /// Numeric matrix dynamism threshold protecting parallel root solves.
-    pub wide_dynamism_guard: PositiveU64,
+    pub wide_dynamism_guard: super::PositiveU64,
 }
 
 impl Default for CutNumericPolicy {
     fn default() -> Self {
         Self {
-            tighten_pass_trigger_coeff: PositiveU64::const_new(10_000),
-            wide_dynamism_guard: PositiveU64::const_new(100_000),
+            tighten_pass_trigger_coeff: super::PositiveU64::const_new(10_000),
+            wide_dynamism_guard: super::PositiveU64::const_new(100_000),
         }
     }
 }
@@ -84,19 +79,19 @@ impl Default for CutNumericPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct CutsPolicy {
     /// Master switch enabling cutting-plane separation.
-    pub enabled: Switch,
+    pub enabled: super::Switch,
     /// Overall separation intensity mode.
-    pub strategy: CutStrategy,
+    pub strategy: super::CutStrategy,
     /// Bitmask enabling active separator families across the canonical pipeline.
     pub family_bits: u32,
     /// Enable exact dual/reduced-cost fixing during root separation passes.
-    pub root_fixing: Switch,
+    pub root_fixing: super::Switch,
     /// Maximum root cutting-plane rounds.
-    pub root_rounds: BoundCount,
+    pub root_rounds: super::BoundCount,
     /// Maximum tree-node cutting-plane rounds at eligible nodes.
-    pub node_rounds: BoundCount,
+    pub node_rounds: super::BoundCount,
     /// Minimum cosine orthogonality threshold in per mille.
-    pub min_ortho_per_mille: PerMille,
+    pub min_ortho_per_mille: super::PerMille,
     /// Dual-progress tail-off and stagnation controls.
     pub tail_off: CutTailOffPolicy,
     /// Per-pass cut admission and deterministic work budget controls.
@@ -104,23 +99,23 @@ pub struct CutsPolicy {
     /// Numerical tightening and dynamism conditioning thresholds.
     pub numeric: CutNumericPolicy,
     /// Maximum active and pooled inequalities retained simultaneously.
-    pub pool_capacity: PositiveCount,
+    pub pool_capacity: super::PositiveCount,
 }
 
 impl Default for CutsPolicy {
     fn default() -> Self {
         Self {
-            enabled: Switch::On,
-            strategy: CutStrategy::Balanced,
+            enabled: super::Switch::On,
+            strategy: super::CutStrategy::Balanced,
             family_bits: 0x0ff,
-            root_fixing: Switch::On,
-            root_rounds: BoundCount::const_new(24),
-            node_rounds: BoundCount::const_new(1),
-            min_ortho_per_mille: PerMille::const_clamped(100),
+            root_fixing: super::Switch::On,
+            root_rounds: super::BoundCount::const_new(24),
+            node_rounds: super::BoundCount::const_new(1),
+            min_ortho_per_mille: super::PerMille::const_clamped(100),
             tail_off: CutTailOffPolicy::default(),
             budget: CutBudgetPolicy::default(),
             numeric: CutNumericPolicy::default(),
-            pool_capacity: PositiveCount::const_new(DEFAULT_POOL_CAPACITY),
+            pool_capacity: super::PositiveCount::const_new(super::DEFAULT_POOL_CAPACITY),
         }
     }
 }

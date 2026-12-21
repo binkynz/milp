@@ -669,10 +669,6 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_model::kernel::{cut, cut_proof as cp, structure};
 
-    use super::{
-        ModelContext, RelaxationState, RepairContext, SeparationEnv, SeparationScope,
-        finalize_repaired,
-    };
     use crate::exact;
 
     #[test]
@@ -699,18 +695,18 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let row_sides = exact::read_row_bound_sides(&prob);
         let point = [1.0_f64, 2.0_f64];
-        let env = SeparationEnv::new(
-            ModelContext::new(&prob, &st),
-            RelaxationState::new(&col_sides, &row_sides, &point),
-            SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        let env = super::SeparationEnv::new(
+            super::ModelContext::new(&prob, &st),
+            super::RelaxationState::new(&col_sides, &row_sides, &point),
+            super::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
         let deriv = exact::Derivation::raw_exact(vec![(x0, 1000), (x1, 3)], 1006).expect("deriv");
         let mut work = 0_u64;
-        let repaired = finalize_repaired(
+        let repaired = super::finalize_repaired(
             &deriv,
             cut::SeparatorSlot::Mir,
             &env,
-            RepairContext {
+            super::RepairContext {
                 bound_sides: &col_sides,
                 bases: &[],
                 max_dynamism: 100,
@@ -753,18 +749,18 @@ mod tests {
         let col_sides = exact::read_col_bound_sides(&prob);
         let row_sides = exact::read_row_bound_sides(&prob);
         let point = [1.0_f64, 1.0_f64];
-        let env = SeparationEnv::new(
-            ModelContext::new(&prob, &st),
-            RelaxationState::new(&col_sides, &row_sides, &point),
-            SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        let env = super::SeparationEnv::new(
+            super::ModelContext::new(&prob, &st),
+            super::RelaxationState::new(&col_sides, &row_sides, &point),
+            super::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
         let deriv = exact::Derivation::raw_exact(vec![(x0, 1000), (x1, 3)], 1003).expect("deriv");
         let mut work = 0_u64;
-        let result = finalize_repaired(
+        let result = super::finalize_repaired(
             &deriv,
             cut::SeparatorSlot::Gomory,
             &env,
-            RepairContext {
+            super::RepairContext {
                 bound_sides: &col_sides,
                 bases: &[],
                 max_dynamism: 100,

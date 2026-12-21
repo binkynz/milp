@@ -154,12 +154,11 @@ pub fn round_f64_in_box(lower: domain::Endpoint, upper: domain::Endpoint, val: f
 mod tests {
     use milp_core::domain;
 
-    use super::{DiveArm, FREE_SEED_LOWER, FREE_SEED_UPPER, box_bounds_i64, round_f64_in_box};
     use crate::kernel::trail;
 
     #[test]
     fn dive_arm_indices_match_all_order() {
-        for (idx, arm) in DiveArm::ALL.iter().enumerate() {
+        for (idx, arm) in super::DiveArm::ALL.iter().enumerate() {
             assert_eq!(arm.index(), idx);
         }
     }
@@ -172,11 +171,11 @@ mod tests {
             integrality: milp_core::problem::column::Integrality::Integer,
         };
         assert_eq!(
-            box_bounds_i64(&unbounded),
-            (FREE_SEED_LOWER, FREE_SEED_UPPER)
+            super::box_bounds_i64(&unbounded),
+            (super::FREE_SEED_LOWER, super::FREE_SEED_UPPER)
         );
         assert_eq!(
-            round_f64_in_box(
+            super::round_f64_in_box(
                 domain::Endpoint::Finite(1),
                 domain::Endpoint::Finite(4),
                 9.7
@@ -184,7 +183,7 @@ mod tests {
             4
         );
         assert_eq!(
-            round_f64_in_box(
+            super::round_f64_in_box(
                 domain::Endpoint::Finite(1),
                 domain::Endpoint::Finite(4),
                 f64::NAN

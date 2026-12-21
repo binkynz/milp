@@ -5,8 +5,6 @@ use std::sync::Arc;
 use milp_core::{clock, domain};
 use milp_simplex::{model as simplex_model, policy as simplex_policy, session, solve};
 
-use super::DirectError;
-
 /// Maximum absolute integer coefficient magnitude accepted by auxiliary continuous LP builders.
 pub const AUX_COEFF_LIMIT: i64 = simplex_model::term::Coefficient::LIMIT;
 
@@ -49,7 +47,7 @@ impl AuxLpBuilder {
     }
 
     /// Appends a bounded or steered auxiliary variable returning its [`AuxColId`].
-    pub fn column(&mut self, bounds: domain::Bounds) -> Result<AuxColId, DirectError> {
+    pub fn column(&mut self, bounds: domain::Bounds) -> Result<AuxColId, super::DirectError> {
         let sid = self.inner.column(bounds)?;
         let slot = self.cols.len();
         self.cols.push(sid);
@@ -58,13 +56,16 @@ impl AuxLpBuilder {
     }
 
     /// Commits minimization objective `terms` and advances into row construction.
-    pub fn objective(self, terms: Vec<(AuxColId, i64)>) -> Result<AuxLpRowBuilder, DirectError> {
+    pub fn objective(
+        self,
+        terms: Vec<(AuxColId, i64)>,
+    ) -> Result<AuxLpRowBuilder, super::DirectError> {
         let mapped = terms.into_iter().map(|(c, v)| (c.simplex, v));
         let st = simplex_model::term::Terms::from_values(mapped)?;
         let (rows, _) = self
             .inner
             .objective(st)
-            .map_err(|rej| DirectError::Builder { error: rej.error() })?;
+            .map_err(|rej| super::DirectError::Builder { error: rej.error() })?;
 
         Ok(AuxLpRowBuilder {
             inner: rows,
@@ -85,7 +86,7 @@ impl AuxLpRowBuilder {
         &mut self,
         terms: Vec<(AuxColId, i64)>,
         range: domain::Range,
-    ) -> Result<(), DirectError> {
+    ) -> Result<(), super::DirectError> {
         let mapped = terms.into_iter().map(|(c, v)| (c.simplex, v));
         let st = simplex_model::term::Terms::from_values(mapped)?;
         let _ = self.inner.row(st, range)?;

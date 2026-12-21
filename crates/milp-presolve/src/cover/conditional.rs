@@ -5,13 +5,10 @@ use std::collections::BTreeMap;
 use milp_core::{clock, problem};
 use milp_model::kernel;
 
-use super::margins::{build_rank_of_pos, is_violated};
-use super::margins_cached::{
-    CachedCoverRow, merge_override_and_touch, span_always_satisfies, span_is_violated,
-};
-use super::{
-    CoveringGroup, SortedBounds, extract, margins, margins_cached, prober, sorted_bounds_from_iter,
-};
+use super::extract;
+use super::margins;
+use super::margins_cached;
+use super::prober;
 use crate::{disjunctive, record, working};
 
 /// Probe branch state inspected against conditional cardinality covering groups.
@@ -68,7 +65,7 @@ pub(crate) fn check_conditional_covering_refutation(
     }
     candidate_rows.sort_unstable();
     candidate_rows.dedup();
-    let overrides = sorted_bounds_from_iter(raw_overrides);
+    let overrides = super::sorted_bounds_from_iter(raw_overrides);
 
     let mut prober: Option<prober::SwitchProber> = None;
 
@@ -113,7 +110,7 @@ pub(super) fn evaluate_covering_group_conditional(
     ws: &working::Working,
     prober: &mut prober::SwitchProber,
     implications: &kernel::structure::ImplicationTable,
-    group: &CoveringGroup,
+    group: &super::CoveringGroup,
     overrides: &[(u32, (i64, i64))],
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -124,8 +121,8 @@ pub(super) fn evaluate_covering_group_conditional(
         return GroupEvalOutcome::NoRefutation;
     }
 
-    let mut off_maps: Vec<SortedBounds> = vec![Vec::new(); k];
-    let mut on_maps: Vec<SortedBounds> = vec![Vec::new(); k];
+    let mut off_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
+    let mut on_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
     let mut active_switches = Vec::with_capacity(k);
 
     for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
@@ -165,10 +162,10 @@ pub(super) fn evaluate_covering_group_conditional(
                 disjunctive::BranchOutcome::Feasible { changes: c_off },
                 disjunctive::BranchOutcome::Feasible { changes: c_on },
             ) => {
-                let map_off = sorted_bounds_from_iter(
+                let map_off = super::sorted_bounds_from_iter(
                     c_off.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
                 );
-                let map_on = sorted_bounds_from_iter(
+                let map_on = super::sorted_bounds_from_iter(
                     c_on.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
                 );
                 if let Some(dst) = off_maps.get_mut(s_idx) {
@@ -194,7 +191,7 @@ pub(super) fn evaluate_covering_group_conditional(
     );
 
     let mut local_overrides: BTreeMap<u32, (i64, i64)> = overrides.iter().copied().collect();
-    let mut frozen_overrides: SortedBounds = overrides.to_vec();
+    let mut frozen_overrides: super::SortedBounds = overrides.to_vec();
     let mut surviving = active_switches;
     let mut surviving_pos: Vec<Option<usize>> = vec![None; k];
     for (pos, &(s_idx, _, _)) in surviving.iter().enumerate() {
@@ -203,7 +200,7 @@ pub(super) fn evaluate_covering_group_conditional(
         }
     }
     let mut budget_rem = budget;
-    let mut row_cache: BTreeMap<usize, CachedCoverRow> = BTreeMap::new();
+    let mut row_cache: BTreeMap<usize, margins_cached::CachedCoverRow> = BTreeMap::new();
 
     loop {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -253,10 +250,10 @@ pub(super) fn evaluate_covering_group_conditional(
                     continue;
                 };
                 let summary_opt = if let Some(cached) = row_cache.get(&r_idx) {
-                    if span_always_satisfies(cached.span, goal) {
+                    if margins_cached::span_always_satisfies(cached.span, goal) {
                         continue;
                     }
-                    if span_is_violated(cached.span, goal) {
+                    if margins_cached::span_is_violated(cached.span, goal) {
                         return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
                     }
                     if surviving.is_empty() || cached.affected_terms.is_empty() {
@@ -303,10 +300,10 @@ pub(super) fn evaluate_covering_group_conditional(
                 let Some(summary) = summary_opt else {
                     continue;
                 };
-                if is_violated(summary.overall_reachable, goal) {
+                if margins::is_violated(summary.overall_reachable, goal) {
                     return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
                 }
-                let rank_of_pos = build_rank_of_pos(&summary.ranked, surviving.len());
+                let rank_of_pos = margins::build_rank_of_pos(&summary.ranked, surviving.len());
                 for pos in 0..surviving.len() {
                     let (need_on, need_off) = margins::check_switch_forcing_bounds(
                         &summary,
@@ -349,7 +346,7 @@ pub(super) fn evaluate_covering_group_conditional(
                     return GroupEvalOutcome::Refuted(group.source);
                 }
                 budget_rem -= 1;
-                if !merge_override_and_touch(
+                if !margins_cached::merge_override_and_touch(
                     ws,
                     &mut local_overrides,
                     &mut row_cache,
@@ -360,7 +357,7 @@ pub(super) fn evaluate_covering_group_conditional(
                 }
                 if let Some(mp) = on_maps.get(s_idx) {
                     for &(m_col, (m_lo, m_hi)) in mp {
-                        if !merge_override_and_touch(
+                        if !margins_cached::merge_override_and_touch(
                             ws,
                             &mut local_overrides,
                             &mut row_cache,
@@ -373,7 +370,7 @@ pub(super) fn evaluate_covering_group_conditional(
                 }
             } else if f_off {
                 let off_val = 1 - trig;
-                if !merge_override_and_touch(
+                if !margins_cached::merge_override_and_touch(
                     ws,
                     &mut local_overrides,
                     &mut row_cache,
@@ -384,7 +381,7 @@ pub(super) fn evaluate_covering_group_conditional(
                 }
                 if let Some(mp) = off_maps.get(s_idx) {
                     for &(m_col, (m_lo, m_hi)) in mp {
-                        if !merge_override_and_touch(
+                        if !margins_cached::merge_override_and_touch(
                             ws,
                             &mut local_overrides,
                             &mut row_cache,

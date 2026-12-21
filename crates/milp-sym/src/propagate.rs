@@ -24,7 +24,6 @@ use milp_model::kernel;
 use milp_model::policy;
 
 pub use self::orbital::propagate_orbital_group;
-use self::orbital::propagate_orbital_group_masked;
 pub use self::static_rules::{tighten_lex_boxes, tighten_orbitope_boxes};
 use super::{factors, orbitope, util, verify};
 
@@ -425,7 +424,7 @@ impl SymmetryPropagator {
                     return PropagationOutcome::Stopped { fixings };
                 }
                 let before = fixings.len();
-                if !propagate_orbital_group_masked(
+                if !orbital::propagate_orbital_group_masked(
                     group,
                     excluded_gens,
                     bounds,
@@ -576,13 +575,11 @@ pub(super) fn fix_bound(
 mod tests {
     use milp_model::policy;
 
-    use super::{BoxSearchContext, FixingOrigin, SymmetryBackoff, SymmetryFixing, fix_bound};
-
     #[test]
     fn backoff_cooldown_and_fix_bound_tighten_consistently() {
         let pol = policy::SymmetryPolicy::default();
         let trigger = pol.backoff_trigger_rounds.get();
-        let mut bo = SymmetryBackoff::new();
+        let mut bo = super::SymmetryBackoff::new();
         assert!(!bo.should_skip());
         for _ in 0..trigger {
             bo.observe(0, &pol);
@@ -592,13 +589,13 @@ mod tests {
         assert!(!bo.should_skip());
 
         let mut bounds = vec![(0_i64, 1_i64)];
-        let mut fixings: Vec<SymmetryFixing> = Vec::new();
+        let mut fixings: Vec<super::SymmetryFixing> = Vec::new();
         let mut changed = false;
-        assert!(fix_bound(
+        assert!(super::fix_bound(
             0,
             1,
             1,
-            FixingOrigin::StaticLex,
+            super::FixingOrigin::StaticLex,
             &mut bounds,
             &mut fixings,
             &mut changed,
@@ -606,16 +603,16 @@ mod tests {
         assert!(changed);
         assert_eq!(bounds.first(), Some(&(1, 1)));
         assert_eq!(fixings.len(), 1);
-        assert!(!fix_bound(
+        assert!(!super::fix_bound(
             0,
             0,
             0,
-            FixingOrigin::StaticLex,
+            super::FixingOrigin::StaticLex,
             &mut bounds,
             &mut fixings,
             &mut changed,
         ));
-        let root = BoxSearchContext::root();
+        let root = super::BoxSearchContext::root();
         assert_eq!(root.depth, 0);
         assert_eq!(root.node_count, 0);
     }

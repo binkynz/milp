@@ -4,9 +4,8 @@ use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
 use super::super::{disjunctive_eval, math, working};
-use super::{BranchChange, BranchOutcome, SparseBranchEngine};
 
-impl SparseBranchEngine {
+impl super::SparseBranchEngine {
     /// Probes tentative assumption `col = val` using `O(deg)` watched/residual propagation
     /// across linear rows (arbitrary length), native indicators, native cardinalities, and
     /// implication edges.
@@ -18,7 +17,7 @@ impl SparseBranchEngine {
         val: i64,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> BranchOutcome {
+    ) -> super::BranchOutcome {
         self.begin_branch();
         if self
             .cols
@@ -29,14 +28,14 @@ impl SparseBranchEngine {
                 .tighten_branch_col(ws, col, domain::Side::Upper, val)
                 .is_none()
         {
-            return BranchOutcome::Infeasible { witness: None };
+            return super::BranchOutcome::Infeasible { witness: None };
         }
 
         let mut head = 0_usize;
         while let Some(&c_slot) = self.cols.queue.get(head) {
             head = head.saturating_add(1);
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return BranchOutcome::Interrupted;
+                return super::BranchOutcome::Interrupted;
             }
             let c_idx = c_slot as usize;
             let Some((old_box, new_box)) = self.cols.flush_col(ws, c_slot) else {
@@ -49,7 +48,7 @@ impl SparseBranchEngine {
                 let cid = problem::column::Id::new(c_slot);
                 for &edge_idx in implications.edges_of(cid) {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return BranchOutcome::Interrupted;
+                        return super::BranchOutcome::Interrupted;
                     }
                     let Some(edge) = implications.edges().get(edge_idx) else {
                         continue;
@@ -66,7 +65,7 @@ impl SparseBranchEngine {
                             )
                             .is_none()
                         {
-                            return BranchOutcome::Infeasible {
+                            return super::BranchOutcome::Infeasible {
                                 witness: edge.support,
                             };
                         }
@@ -78,7 +77,7 @@ impl SparseBranchEngine {
             if let Some(inc_rows) = ws.inc.row_inc.get(c_idx) {
                 for &r_idx in inc_rows {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return BranchOutcome::Interrupted;
+                        return super::BranchOutcome::Interrupted;
                     }
                     let Some(row) = ws.form.rows.get(r_idx) else {
                         continue;
@@ -105,7 +104,7 @@ impl SparseBranchEngine {
                     clock.record(clock::CounterFamily::Propagation, 1);
 
                     if span.is_infeasible(row.lower, row.upper) {
-                        return BranchOutcome::Infeasible {
+                        return super::BranchOutcome::Infeasible {
                             witness: row.orig_id,
                         };
                     }
@@ -121,7 +120,7 @@ impl SparseBranchEngine {
                         span,
                         clock,
                     ) {
-                        return BranchOutcome::Infeasible {
+                        return super::BranchOutcome::Infeasible {
                             witness: row.orig_id,
                         };
                     }
@@ -136,7 +135,7 @@ impl SparseBranchEngine {
             {
                 for &i_idx in lit_inds {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return BranchOutcome::Interrupted;
+                        return super::BranchOutcome::Interrupted;
                     }
                     let Some(ind) = ws.form.indicators.get(i_idx) else {
                         continue;
@@ -157,7 +156,7 @@ impl SparseBranchEngine {
                                 u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
                             );
                             if span.is_infeasible(ind.lower, ind.upper) {
-                                return BranchOutcome::Infeasible {
+                                return super::BranchOutcome::Infeasible {
                                     witness: ind.orig_id,
                                 };
                             }
@@ -169,7 +168,7 @@ impl SparseBranchEngine {
                                     clock,
                                 )
                             {
-                                return BranchOutcome::Infeasible {
+                                return super::BranchOutcome::Infeasible {
                                     witness: ind.orig_id,
                                 };
                             }
@@ -179,7 +178,7 @@ impl SparseBranchEngine {
                         && let Some(span) = self.cols.boxes_view(ws).compute_branch_span(&ind.terms)
                         && span.always_satisfied(ind.lower, ind.upper)
                     {
-                        return BranchOutcome::Infeasible {
+                        return super::BranchOutcome::Infeasible {
                             witness: ind.orig_id,
                         };
                     }
@@ -189,7 +188,7 @@ impl SparseBranchEngine {
             if let Some(pay_inds) = ws.inc.ind_pay_inc.get(c_idx) {
                 for &i_idx in pay_inds {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return BranchOutcome::Interrupted;
+                        return super::BranchOutcome::Interrupted;
                     }
                     let Some(ind) = ws.form.indicators.get(i_idx) else {
                         continue;
@@ -222,7 +221,7 @@ impl SparseBranchEngine {
                                 .tighten_branch_col(ws, ind.literal, domain::Side::Upper, off)
                                 .is_none()
                         {
-                            return BranchOutcome::Infeasible {
+                            return super::BranchOutcome::Infeasible {
                                 witness: ind.orig_id,
                             };
                         }
@@ -239,7 +238,7 @@ impl SparseBranchEngine {
                                 .tighten_branch_col(ws, ind.literal, domain::Side::Upper, on)
                                 .is_none()
                         {
-                            return BranchOutcome::Infeasible {
+                            return super::BranchOutcome::Infeasible {
                                 witness: ind.orig_id,
                             };
                         }
@@ -250,7 +249,7 @@ impl SparseBranchEngine {
                         && ind.mode.includes_if()
                     {
                         if span.is_infeasible(ind.lower, ind.upper) {
-                            return BranchOutcome::Infeasible {
+                            return super::BranchOutcome::Infeasible {
                                 witness: ind.orig_id,
                             };
                         }
@@ -262,7 +261,7 @@ impl SparseBranchEngine {
                                 clock,
                             )
                         {
-                            return BranchOutcome::Infeasible {
+                            return super::BranchOutcome::Infeasible {
                                 witness: ind.orig_id,
                             };
                         }
@@ -274,7 +273,7 @@ impl SparseBranchEngine {
             if let Some(cards) = ws.inc.card_inc.get(c_idx) {
                 for &k_idx in cards {
                     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                        return BranchOutcome::Interrupted;
+                        return super::BranchOutcome::Interrupted;
                     }
                     let Some(card) = ws.form.cardinalities.get(k_idx) else {
                         continue;
@@ -301,7 +300,7 @@ impl SparseBranchEngine {
                     match card.sense {
                         problem::constraint::CardinalitySense::AtMost => {
                             if ones > card.rhs {
-                                return BranchOutcome::Infeasible {
+                                return super::BranchOutcome::Infeasible {
                                     witness: card.orig_id,
                                 };
                             }
@@ -312,7 +311,7 @@ impl SparseBranchEngine {
                                         .tighten_branch_col(ws, m, domain::Side::Upper, 0)
                                         .is_none()
                                     {
-                                        return BranchOutcome::Infeasible {
+                                        return super::BranchOutcome::Infeasible {
                                             witness: card.orig_id,
                                         };
                                     }
@@ -321,7 +320,7 @@ impl SparseBranchEngine {
                         }
                         problem::constraint::CardinalitySense::AtLeast => {
                             if ones.saturating_add(free_u32) < card.rhs {
-                                return BranchOutcome::Infeasible {
+                                return super::BranchOutcome::Infeasible {
                                     witness: card.orig_id,
                                 };
                             }
@@ -332,7 +331,7 @@ impl SparseBranchEngine {
                                         .tighten_branch_col(ws, m, domain::Side::Lower, 1)
                                         .is_none()
                                     {
-                                        return BranchOutcome::Infeasible {
+                                        return super::BranchOutcome::Infeasible {
                                             witness: card.orig_id,
                                         };
                                     }
@@ -341,7 +340,7 @@ impl SparseBranchEngine {
                         }
                         problem::constraint::CardinalitySense::Equal => {
                             if ones > card.rhs || ones.saturating_add(free_u32) < card.rhs {
-                                return BranchOutcome::Infeasible {
+                                return super::BranchOutcome::Infeasible {
                                     witness: card.orig_id,
                                 };
                             }
@@ -352,7 +351,7 @@ impl SparseBranchEngine {
                                         .tighten_branch_col(ws, m, domain::Side::Upper, 0)
                                         .is_none()
                                     {
-                                        return BranchOutcome::Infeasible {
+                                        return super::BranchOutcome::Infeasible {
                                             witness: card.orig_id,
                                         };
                                     }
@@ -366,7 +365,7 @@ impl SparseBranchEngine {
                                         .tighten_branch_col(ws, m, domain::Side::Lower, 1)
                                         .is_none()
                                     {
-                                        return BranchOutcome::Infeasible {
+                                        return super::BranchOutcome::Infeasible {
                                             witness: card.orig_id,
                                         };
                                     }
@@ -378,7 +377,7 @@ impl SparseBranchEngine {
             }
         }
 
-        let changes: Vec<BranchChange> = self
+        let changes: Vec<super::BranchChange> = self
             .cols
             .touched_cols
             .iter()
@@ -386,7 +385,7 @@ impl SparseBranchEngine {
                 let (lo, hi, false, false) = self.cols.cur_box(ws, slot)? else {
                     return None;
                 };
-                Some(BranchChange {
+                Some(super::BranchChange {
                     col: slot,
                     lower: lo,
                     upper: hi,
@@ -394,7 +393,7 @@ impl SparseBranchEngine {
             })
             .collect();
 
-        BranchOutcome::Feasible { changes }
+        super::BranchOutcome::Feasible { changes }
     }
 
     fn propagate_row_bounds(

@@ -6,14 +6,13 @@ use milp_exact::number;
 use milp_model::kernel::{cert_policy, metrics};
 use milp_model::lp_bridge::{basis, session};
 
-use super::learning::bump_dense_inference;
-use super::step::{OptimalDisposition, StepArtifacts};
-use super::{ExecutionTopology, NodeRunSpec, NodeStepKind, NodeStepTables, WorkerState, learning};
+use super::learning;
+use super::step;
 use crate::branch::{self, eval, probe, select, spawn, store, trail};
 
 pub(super) fn collect_optimal_candidates(
-    spec: &NodeRunSpec<'_>,
-    worker: &mut WorkerState,
+    spec: &super::NodeRunSpec<'_>,
+    worker: &mut super::WorkerState,
     primals: &[f64],
 ) -> Vec<branch::BranchCandidate> {
     // Candidate collection needs only the <= m basic columns when rows < cols because nonbasics
@@ -78,10 +77,10 @@ pub(super) fn collect_optimal_candidates(
 }
 
 pub(super) fn handle_optimal_node(
-    spec: &NodeRunSpec<'_>,
+    spec: &super::NodeRunSpec<'_>,
     node: &mut store::StoredNode,
-    worker: &mut WorkerState,
-    tables: &mut NodeStepTables<'_>,
+    worker: &mut super::WorkerState,
+    tables: &mut super::NodeStepTables<'_>,
     view: (
         f64,
         Option<number::Rational>,
@@ -90,8 +89,8 @@ pub(super) fn handle_optimal_node(
         Option<i64>,
     ),
     resolve_pass: usize,
-    artifacts: &mut StepArtifacts,
-) -> Result<OptimalDisposition, branch::BranchError> {
+    artifacts: &mut step::StepArtifacts,
+) -> Result<step::OptimalDisposition, branch::BranchError> {
     let (mut objective_approx, mut node_lb, own_lower_proven, orig_primals, lp_cutoff) = view;
     let strict_primal_storage: Option<Vec<f64>>;
     let mut active_primals: &[f64] = orig_primals;
@@ -129,8 +128,8 @@ pub(super) fn handle_optimal_node(
                 children,
                 closure_proof,
             } => {
-                return Ok(OptimalDisposition::Finished(Box::new(
-                    NodeStepKind::IntegralAccepted {
+                return Ok(step::OptimalDisposition::Finished(Box::new(
+                    super::NodeStepKind::IntegralAccepted {
                         incumbent,
                         children,
                         closure_proof,
@@ -144,8 +143,8 @@ pub(super) fn handle_optimal_node(
             } => {
                 artifacts.applied_cut_refs.extend(applied_cut_refs);
                 artifacts.emitted_cuts.extend(emitted_cuts);
-                return Ok(OptimalDisposition::Finished(Box::new(
-                    NodeStepKind::LazyReenqueue { child: *child },
+                return Ok(step::OptimalDisposition::Finished(Box::new(
+                    super::NodeStepKind::LazyReenqueue { child: *child },
                 )));
             }
             eval::IntegralNodeDisposition::Paused {
@@ -181,7 +180,7 @@ pub(super) fn handle_optimal_node(
                     )
                 };
                 let kind = match split {
-                    Some((_, children)) => NodeStepKind::Branched { children },
+                    Some((_, children)) => super::NodeStepKind::Branched { children },
                     None => learning::build_paused_step_kind(
                         node,
                         worker,
@@ -189,11 +188,11 @@ pub(super) fn handle_optimal_node(
                         resume_basis,
                     ),
                 };
-                return Ok(OptimalDisposition::Finished(Box::new(kind)));
+                return Ok(step::OptimalDisposition::Finished(Box::new(kind)));
             }
             eval::IntegralNodeDisposition::CutoffRejected { closure_proof } => {
-                return Ok(OptimalDisposition::Finished(Box::new(
-                    NodeStepKind::IntegralRejected { closure_proof },
+                return Ok(step::OptimalDisposition::Finished(Box::new(
+                    super::NodeStepKind::IntegralRejected { closure_proof },
                 )));
             }
             eval::IntegralNodeDisposition::Rejected => {
@@ -234,13 +233,13 @@ pub(super) fn handle_optimal_node(
                         .saturating_add(strict_delta);
                     match strict_out {
                         session::LpOutcome::Infeasible { verified: true, .. } => {
-                            return Ok(OptimalDisposition::Finished(Box::new(
-                                NodeStepKind::ClosedInfeasible,
+                            return Ok(step::OptimalDisposition::Finished(Box::new(
+                                super::NodeStepKind::ClosedInfeasible,
                             )));
                         }
                         session::LpOutcome::Cutoff { .. } => {
-                            return Ok(OptimalDisposition::Finished(Box::new(
-                                NodeStepKind::ClosedCutoff,
+                            return Ok(step::OptimalDisposition::Finished(Box::new(
+                                super::NodeStepKind::ClosedCutoff,
                             )));
                         }
                         session::LpOutcome::Optimal {
@@ -258,8 +257,8 @@ pub(super) fn handle_optimal_node(
                                 node_lb.as_ref(),
                                 spec.incumbent_bound,
                             ) {
-                                return Ok(OptimalDisposition::Finished(Box::new(
-                                    NodeStepKind::ClosedDominated,
+                                return Ok(step::OptimalDisposition::Finished(Box::new(
+                                    super::NodeStepKind::ClosedDominated,
                                 )));
                             }
                             objective_approx = strict_obj;
@@ -293,13 +292,13 @@ pub(super) fn handle_optimal_node(
                         &mut worker.runtime.node_allocator,
                         &mut worker.runtime.clock,
                     ) {
-                        NodeStepKind::Branched { children }
+                        super::NodeStepKind::Branched { children }
                     } else {
-                        NodeStepKind::IntegralRejected {
+                        super::NodeStepKind::IntegralRejected {
                             closure_proof: eval::LeafClosureProof::Unproved,
                         }
                     };
-                    return Ok(OptimalDisposition::Finished(Box::new(kind)));
+                    return Ok(step::OptimalDisposition::Finished(Box::new(kind)));
                 }
             }
         }
@@ -341,8 +340,10 @@ pub(super) fn handle_optimal_node(
         proof_bounds: select::StrongBranchProofBounds::default(),
     };
     let active_workers = match spec.topology {
-        ExecutionTopology::SingleWorker => 1,
-        ExecutionTopology::Parallel => usize::from(worker.policies.mip.execution.workers.get()),
+        super::ExecutionTopology::SingleWorker => 1,
+        super::ExecutionTopology::Parallel => {
+            usize::from(worker.policies.mip.execution.workers.get())
+        }
     };
     worker
         .policies
@@ -379,7 +380,7 @@ pub(super) fn handle_optimal_node(
                 &worker.runtime.clock,
             );
             let paused_lb = node_lb.max(proof_bounds.lifted_node_lb);
-            return Ok(OptimalDisposition::Finished(Box::new(
+            return Ok(step::OptimalDisposition::Finished(Box::new(
                 learning::build_paused_step_kind(node, worker, paused_lb.as_ref(), None),
             )));
         }
@@ -393,9 +394,9 @@ pub(super) fn handle_optimal_node(
 
     match sel_out {
         select::LpSelectOutcome::PruneNode { reason } => {
-            Ok(OptimalDisposition::Finished(Box::new(match reason {
-                branch::PruneReason::ObjectiveCutoff => NodeStepKind::ClosedCutoff,
-                _ => NodeStepKind::ClosedInfeasible,
+            Ok(step::OptimalDisposition::Finished(Box::new(match reason {
+                branch::PruneReason::ObjectiveCutoff => super::NodeStepKind::ClosedCutoff,
+                _ => super::NodeStepKind::ClosedInfeasible,
             })))
         }
         select::LpSelectOutcome::TightenedResolve(fixings) => {
@@ -410,7 +411,7 @@ pub(super) fn handle_optimal_node(
                     trail::PendingBoundDelta::new(f.col, f.side, f.bound, trail::BoxOrigin::Exact)
                         .with_depth(node.tree.depth),
                 );
-                bump_dense_inference(
+                learning::bump_dense_inference(
                     &mut worker.policies.inference_scores,
                     &mut worker.policies.inference_max,
                     f.col,
@@ -426,7 +427,7 @@ pub(super) fn handle_optimal_node(
                 .metrics
                 .tightenings
                 .saturating_add(u64::try_from(fixings.len()).unwrap_or(0));
-            Ok(OptimalDisposition::ResolveAgain)
+            Ok(step::OptimalDisposition::ResolveAgain)
         }
         select::LpSelectOutcome::Branch(step) => {
             let parent_basis = match artifacts.pre_cut_basis.take() {
@@ -467,8 +468,8 @@ pub(super) fn handle_optimal_node(
             );
             first = first.with_branch_lp_value(branch_lp_value);
             second = second.with_branch_lp_value(branch_lp_value);
-            Ok(OptimalDisposition::Finished(Box::new(
-                NodeStepKind::Branched {
+            Ok(step::OptimalDisposition::Finished(Box::new(
+                super::NodeStepKind::Branched {
                     children: vec![first, second],
                 },
             )))

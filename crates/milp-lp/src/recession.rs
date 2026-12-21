@@ -11,31 +11,28 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::{clock, domain, scale as core_scale};
 use milp_exact::{number, rational};
 use milp_simplex::{cert as simplex_cert, policy as simplex_policy, solve as simplex_solve};
 
-use crate::polish::{self, PolishContext, VerifiedBasis};
-use crate::reconstruct::VerifyTarget;
+use crate::polish;
+use crate::reconstruct;
 use crate::session;
-use crate::verify::{NeedDuals, PrimalCheck};
-use crate::{LpRay, MirrorRow, MirrorView, StopReason, Var};
+use crate::verify;
 
 /// Outcome proved by solving the normalized pure-linear recession LP.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecessionVerdict {
     /// Exact improving integer ray verified against all linear rows and bounds.
-    Ray(LpRay),
+    Ray(crate::LpRay),
     /// Non-negative dual bound proves no improving recession direction exists.
     Bounded,
     /// Neither a ray nor boundedness could be certified before stopping.
     Undecided {
         /// Reason the recession LP stopped short of a proof.
-        reason: StopReason,
+        reason: crate::StopReason,
     },
 }
 
@@ -50,21 +47,21 @@ pub(crate) fn rests_outward(view: &simplex_solve::solution::View<'_>) -> bool {
 pub type ScaledBounds = (Option<i64>, Option<i64>);
 
 /// Finite normalized recession-cone `(bounds, rows)` tuple returned by `build_recession_model`.
-pub type RecessionModel = (Vec<ScaledBounds>, Vec<MirrorRow>);
+pub type RecessionModel = (Vec<ScaledBounds>, Vec<crate::MirrorRow>);
 
 /// Constructs the finite normalized pure-linear recession cone bounds and homogeneous rows.
 #[must_use]
 pub(crate) fn build_recession_model(
     prime_bounds: &[ScaledBounds],
-    rows: &[MirrorRow],
+    rows: &[crate::MirrorRow],
 ) -> RecessionModel {
     let bounds: Vec<(Option<i64>, Option<i64>)> = prime_bounds
         .iter()
         .map(|&(lo, hi)| (Some(lo.map_or(-1, |_| 0)), Some(hi.map_or(1, |_| 0))))
         .collect();
-    let rec_rows: Vec<MirrorRow> = rows
+    let rec_rows: Vec<crate::MirrorRow> = rows
         .iter()
-        .map(|row| MirrorRow {
+        .map(|row| crate::MirrorRow {
             terms: row.terms.clone(),
             range: row.range.map(domain::Range::recession),
             scale: row.scale.clone(),
@@ -78,12 +75,12 @@ pub(crate) fn build_recession_model(
 /// ray in original variable coordinates, or `None` when bounded or undecided.
 #[must_use]
 pub(crate) fn ray(
-    mirror: &MirrorView<'_>,
+    mirror: &crate::MirrorView<'_>,
     policy: simplex_policy::SimplexPolicy,
     budget: simplex_solve::Budget,
     cancel: Option<&AtomicBool>,
     work_clock: &mut clock::DetClock,
-) -> Option<LpRay> {
+) -> Option<crate::LpRay> {
     match settle(mirror, policy, budget, cancel, work_clock) {
         RecessionVerdict::Ray(ray) => Some(ray),
         RecessionVerdict::Bounded | RecessionVerdict::Undecided { .. } => None,
@@ -94,7 +91,7 @@ pub(crate) fn ray(
 /// improving ray exists, the cone is bounded, or the solve stopped undecided.
 #[must_use]
 pub fn settle(
-    mirror: &MirrorView<'_>,
+    mirror: &crate::MirrorView<'_>,
     policy: simplex_policy::SimplexPolicy,
     budget: simplex_solve::Budget,
     cancel: Option<&AtomicBool>,
@@ -102,7 +99,7 @@ pub fn settle(
 ) -> RecessionVerdict {
     if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return RecessionVerdict::Undecided {
-            reason: StopReason::Cancelled,
+            reason: crate::StopReason::Cancelled,
         };
     }
 
@@ -111,7 +108,7 @@ pub fn settle(
         session::rebuild_simplex_session(&bounds, &rows, mirror.objective, policy)
     else {
         return RecessionVerdict::Undecided {
-            reason: StopReason::Aborted,
+            reason: crate::StopReason::Aborted,
         };
     };
 
@@ -121,7 +118,7 @@ pub fn settle(
         Ok(out) => out,
         Err(_) => {
             return RecessionVerdict::Undecided {
-                reason: StopReason::Aborted,
+                reason: crate::StopReason::Aborted,
             };
         }
     };
@@ -131,21 +128,21 @@ pub fn settle(
             Ok(opt) => opt.map(|s| number::Rational::from_value(s.value())),
             Err(_) => {
                 return RecessionVerdict::Undecided {
-                    reason: StopReason::Aborted,
+                    reason: crate::StopReason::Aborted,
                 };
             }
         },
         simplex_solve::Outcome::Unsolved(unsolved) => {
             let reason = match unsolved.cause {
-                simplex_solve::Cause::Cancelled => StopReason::Cancelled,
-                simplex_solve::Cause::Budget => StopReason::WorkLimit,
-                _ => StopReason::Aborted,
+                simplex_solve::Cause::Cancelled => crate::StopReason::Cancelled,
+                simplex_solve::Cause::Budget => crate::StopReason::WorkLimit,
+                _ => crate::StopReason::Aborted,
             };
             return RecessionVerdict::Undecided { reason };
         }
         _ => {
             return RecessionVerdict::Undecided {
-                reason: StopReason::Aborted,
+                reason: crate::StopReason::Aborted,
             };
         }
     };
@@ -160,35 +157,35 @@ pub fn settle(
             *dst = coeff;
         }
     }
-    let ctx = PolishContext {
-        target: VerifyTarget {
+    let ctx = polish::PolishContext {
+        target: reconstruct::VerifyTarget {
             prime_bounds: &bounds,
             rows: &rows,
             col_ids: &col_ids,
             row_ids: &row_ids,
             costs_min: &costs_min,
-            need_duals: NeedDuals::ScaledOnly,
+            need_duals: verify::NeedDuals::ScaledOnly,
         },
         mirror: None,
         budget: Some(budget),
     };
-    let VerifiedBasis::Optimal { reconstructed, .. } =
+    let polish::VerifiedBasis::Optimal { reconstructed, .. } =
         (match polish::verify_or_polish_optimal(&ctx, &mut sess, cancel, work_clock) {
             Ok(v) => v,
             Err(_) => {
                 return RecessionVerdict::Undecided {
-                    reason: StopReason::Aborted,
+                    reason: crate::StopReason::Aborted,
                 };
             }
         })
     else {
         return RecessionVerdict::Undecided {
-            reason: StopReason::Aborted,
+            reason: crate::StopReason::Aborted,
         };
     };
 
     let (values, objective) = match reconstructed.primal {
-        PrimalCheck::Exact {
+        verify::PrimalCheck::Exact {
             scaled_primals,
             objective_min,
         } => (
@@ -198,16 +195,16 @@ pub fn settle(
                 .collect::<Vec<_>>(),
             objective_min.to_big_rational(),
         ),
-        PrimalCheck::Scaled {
+        verify::PrimalCheck::Scaled {
             primal_nums,
             objective_min_num,
             common_den,
         } => (
             primal_nums
                 .into_iter()
-                .map(|num| BigRational::new(num, common_den.clone()))
+                .map(|num| num_rational::BigRational::new(num, common_den.clone()))
                 .collect(),
-            BigRational::new(objective_min_num, common_den),
+            num_rational::BigRational::new(objective_min_num, common_den),
         ),
     };
     if !objective.is_negative() {
@@ -216,13 +213,13 @@ pub fn settle(
 
     let Some(scaled_steps) = rational::Rational::scale_to_primitive_i128(&values) else {
         return RecessionVerdict::Undecided {
-            reason: StopReason::Aborted,
+            reason: crate::StopReason::Aborted,
         };
     };
     match validate_steps_mirror(mirror, scaled_steps) {
         Some(ray) => RecessionVerdict::Ray(ray),
         None => RecessionVerdict::Undecided {
-            reason: StopReason::Aborted,
+            reason: crate::StopReason::Aborted,
         },
     }
 }
@@ -231,9 +228,9 @@ pub fn settle(
 /// [`LpRay`].
 #[must_use]
 pub(crate) fn extract_unbounded_ray_mirror(
-    mirror: &MirrorView<'_>,
+    mirror: &crate::MirrorView<'_>,
     view: &simplex_solve::solution::View<'_>,
-) -> Option<LpRay> {
+) -> Option<crate::LpRay> {
     for (scol, _) in view.ray_candidates() {
         if let Some(cand) = view.ray(scol)
             && let Some(ray) = validate_and_unscale_ray(mirror, &cand)
@@ -255,9 +252,9 @@ pub(crate) fn extract_unbounded_ray_mirror(
 /// Maps a simplex [`simplex_cert::Ray`] onto `mirror`'s columns and verifies/unscales it.
 #[must_use]
 pub(crate) fn validate_and_unscale_ray(
-    mirror: &MirrorView<'_>,
+    mirror: &crate::MirrorView<'_>,
     cand: &simplex_cert::Ray,
-) -> Option<LpRay> {
+) -> Option<crate::LpRay> {
     let mut s_to_slot = BTreeMap::new();
     for (slot, &sid) in mirror.col_ids.iter().enumerate() {
         s_to_slot.insert(sid, slot);
@@ -276,7 +273,7 @@ pub(crate) fn validate_and_unscale_ray(
 #[must_use]
 pub fn verify_linear_recession_ray(
     bounds: &[(Option<i64>, Option<i64>)],
-    rows: &[MirrorRow],
+    rows: &[crate::MirrorRow],
     obj_terms: &[(usize, i64)],
     steps: &[i128],
 ) -> bool {
@@ -335,7 +332,10 @@ pub fn verify_linear_recession_ray(
 
 /// Unscales verified scaled-space `steps` into an original-coordinate [`LpRay`].
 #[must_use]
-pub(crate) fn validate_steps_mirror(mirror: &MirrorView<'_>, steps: Vec<i128>) -> Option<LpRay> {
+pub(crate) fn validate_steps_mirror(
+    mirror: &crate::MirrorView<'_>,
+    steps: Vec<i128>,
+) -> Option<crate::LpRay> {
     if !verify_linear_recession_ray(
         mirror.prime_bounds,
         mirror.rows,
@@ -351,12 +351,16 @@ pub(crate) fn validate_steps_mirror(mirror: &MirrorView<'_>, steps: Vec<i128>) -
     );
     let rat_steps: Vec<number::Rational> = steps.into_iter().map(number::Rational::from).collect();
     let integral = rescale.unscale_integral_ray(&rat_steps).ok()?;
-    let entries: Vec<(Var, i128)> = integral
+    let entries: Vec<(crate::Var, i128)> = integral
         .into_iter()
         .enumerate()
         .filter_map(|(idx, s)| {
             (s != 0)
-                .then(|| u32::try_from(idx).ok().map(|v| (Var::from_slot(v), s)))
+                .then(|| {
+                    u32::try_from(idx)
+                        .ok()
+                        .map(|v| (crate::Var::from_slot(v), s))
+                })
                 .flatten()
         })
         .collect();
@@ -364,7 +368,7 @@ pub(crate) fn validate_steps_mirror(mirror: &MirrorView<'_>, steps: Vec<i128>) -
         return None;
     }
 
-    Some(LpRay::new(entries))
+    Some(crate::LpRay::new(entries))
 }
 
 /// Checks whether there exists `t >= 0` such that `base_vals + t * ray_scaled` satisfies every
@@ -372,14 +376,14 @@ pub(crate) fn validate_steps_mirror(mirror: &MirrorView<'_>, steps: Vec<i128>) -
 #[must_use]
 pub fn shifted_point_feasible(
     prime_bounds: &[(Option<i64>, Option<i64>)],
-    rows: &[MirrorRow],
-    base_vals: &[BigRational],
-    ray_scaled: &[BigRational],
+    rows: &[crate::MirrorRow],
+    base_vals: &[num_rational::BigRational],
+    ray_scaled: &[num_rational::BigRational],
 ) -> bool {
     if base_vals.len() != prime_bounds.len() || ray_scaled.len() != prime_bounds.len() {
         return false;
     }
-    let mut min_t = BigRational::zero();
+    let mut min_t = num_rational::BigRational::zero();
     for ((&(lo_opt, hi_opt), x0), dr) in prime_bounds.iter().zip(base_vals).zip(ray_scaled) {
         if !advance_min_t(lo_opt, hi_opt, x0, dr, &mut min_t) {
             return false;
@@ -389,8 +393,8 @@ pub fn shifted_point_feasible(
         let Some(range) = row.range else {
             continue;
         };
-        let mut act0 = BigRational::zero();
-        let mut act_r = BigRational::zero();
+        let mut act0 = num_rational::BigRational::zero();
+        let mut act_r = num_rational::BigRational::zero();
         for &(slot, coeff) in &row.terms {
             if coeff == 0 {
                 continue;
@@ -398,7 +402,7 @@ pub fn shifted_point_feasible(
             let (Some(x0), Some(dr)) = (base_vals.get(slot), ray_scaled.get(slot)) else {
                 return false;
             };
-            let c_big = BigInt::from(coeff);
+            let c_big = num_bigint::BigInt::from(coeff);
             act0 += x0 * &c_big;
             act_r += dr * c_big;
         }
@@ -414,16 +418,16 @@ pub fn shifted_point_feasible(
 fn advance_min_t(
     lo_opt: Option<i64>,
     hi_opt: Option<i64>,
-    base: &BigRational,
-    slope: &BigRational,
-    min_t: &mut BigRational,
+    base: &num_rational::BigRational,
+    slope: &num_rational::BigRational,
+    min_t: &mut num_rational::BigRational,
 ) -> bool {
     if slope.is_positive() {
         if hi_opt.is_some() {
             return false;
         }
         if let Some(lo) = lo_opt {
-            let lo_r = BigRational::from_integer(BigInt::from(lo));
+            let lo_r = num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo));
             if *base < lo_r {
                 let req = (lo_r - base) / slope;
                 if req > *min_t {
@@ -436,7 +440,7 @@ fn advance_min_t(
             return false;
         }
         if let Some(hi) = hi_opt {
-            let hi_r = BigRational::from_integer(BigInt::from(hi));
+            let hi_r = num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi));
             if *base > hi_r {
                 let req = (base - hi_r) / (-slope);
                 if req > *min_t {
@@ -446,12 +450,12 @@ fn advance_min_t(
         }
     } else {
         if let Some(lo) = lo_opt
-            && *base < BigRational::from_integer(BigInt::from(lo))
+            && *base < num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo))
         {
             return false;
         }
         if let Some(hi) = hi_opt
-            && *base > BigRational::from_integer(BigInt::from(hi))
+            && *base > num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi))
         {
             return false;
         }

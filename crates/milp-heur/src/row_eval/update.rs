@@ -3,10 +3,9 @@
 use milp_core::{clock, problem};
 use milp_model::kernel::model;
 
-use super::widened::{eval_int_terms_checked, eval_terms_checked, indicator_violated_at};
-use super::{IncrementalRows, RowFilterMode, range_exact_violation_i128};
+use super::widened;
 
-impl IncrementalRows {
+impl super::IncrementalRows {
     /// Updates column `col` from `old_val` to `new_val` (`vals[col]` already updated)
     /// in strictly `O(deg(col))` while charging `frame`.
     pub fn update_column(
@@ -24,7 +23,7 @@ impl IncrementalRows {
         let Some(spec) = km.columns().get(col) else {
             return;
         };
-        if self.mode != RowFilterMode::AllColumns
+        if self.mode != super::RowFilterMode::AllColumns
             && spec.integrality == problem::column::Integrality::Continuous
         {
             return;
@@ -47,7 +46,7 @@ impl IncrementalRows {
             u64::try_from(touches).unwrap_or(1),
         );
 
-        let filter_active = self.mode == RowFilterMode::PureIntegerRows;
+        let filter_active = self.mode == super::RowFilterMode::PureIntegerRows;
         let active_linear = self.linear.active.as_slice();
         for entry in lin_entries {
             let r = entry.row_slot;
@@ -60,10 +59,10 @@ impl IncrementalRows {
                     clock::CounterFamily::Polish,
                     u64::try_from(row_terms.len().max(1)).unwrap_or(1),
                 );
-                let (exact, ovf) = if self.mode == RowFilterMode::WidenedContinuous {
-                    eval_int_terms_checked(km, row_terms, vals)
+                let (exact, ovf) = if self.mode == super::RowFilterMode::WidenedContinuous {
+                    widened::eval_int_terms_checked(km, row_terms, vals)
                 } else {
-                    eval_terms_checked(row_terms, vals)
+                    widened::eval_terms_checked(row_terms, vals)
                 };
                 if let Some(a) = self.linear.acts.get_mut(r) {
                     *a = exact;
@@ -71,7 +70,7 @@ impl IncrementalRows {
                 if let Some(o) = self.linear.overflowed.get_mut(r) {
                     *o = ovf;
                 }
-                ovf || range_exact_violation_i128(
+                ovf || super::range_exact_violation_i128(
                     self.linear.ranges.get(r).copied().unwrap_or((None, None)),
                     exact,
                 ) > 0
@@ -82,7 +81,7 @@ impl IncrementalRows {
                 if let Some(a) = self.linear.acts.get_mut(r) {
                     *a = next;
                 }
-                range_exact_violation_i128(
+                super::range_exact_violation_i128(
                     self.linear.ranges.get(r).copied().unwrap_or((None, None)),
                     next,
                 ) > 0
@@ -119,8 +118,9 @@ impl IncrementalRows {
                     .copied()
                     .unwrap_or((None, None));
                 let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
-                let viol =
-                    indicator_violated_at(ind.mode, lit_active, act, ovf, can_range, must_range);
+                let viol = widened::indicator_violated_at(
+                    ind.mode, lit_active, act, ovf, can_range, must_range,
+                );
                 self.indicators.violated.set(ind_slot, viol);
             }
         }
@@ -142,10 +142,10 @@ impl IncrementalRows {
                     clock::CounterFamily::Polish,
                     u64::try_from(ind_terms.len().max(1)).unwrap_or(1),
                 );
-                let (exact, ovf) = if self.mode == RowFilterMode::WidenedContinuous {
-                    eval_int_terms_checked(km, ind_terms, vals)
+                let (exact, ovf) = if self.mode == super::RowFilterMode::WidenedContinuous {
+                    widened::eval_int_terms_checked(km, ind_terms, vals)
                 } else {
-                    eval_terms_checked(ind_terms, vals)
+                    widened::eval_terms_checked(ind_terms, vals)
                 };
                 if let Some(a) = self.indicators.acts.get_mut(ind_slot) {
                     *a = exact;
@@ -184,8 +184,9 @@ impl IncrementalRows {
                     .copied()
                     .unwrap_or((None, None));
                 let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
-                let viol =
-                    indicator_violated_at(ind.mode, lit_active, act, ovf, can_range, must_range);
+                let viol = widened::indicator_violated_at(
+                    ind.mode, lit_active, act, ovf, can_range, must_range,
+                );
                 self.indicators.violated.set(ind_slot, viol);
             }
         }
@@ -219,7 +220,7 @@ impl IncrementalRows {
         let Some(spec) = km.columns().get(col) else {
             return 0;
         };
-        if self.mode != RowFilterMode::AllColumns
+        if self.mode != super::RowFilterMode::AllColumns
             && spec.integrality == problem::column::Integrality::Continuous
         {
             return 0;
@@ -228,7 +229,7 @@ impl IncrementalRows {
         let col_id = spec.id;
         let mut net: i128 = 0;
 
-        let filter_active = self.mode == RowFilterMode::PureIntegerRows;
+        let filter_active = self.mode == super::RowFilterMode::PureIntegerRows;
         let active_linear = self.linear.active.as_slice();
         let overflowed = self.linear.overflowed.as_slice();
         let acts = self.linear.acts.as_slice();
@@ -244,11 +245,11 @@ impl IncrementalRows {
             }
             let cur = acts.get(r).copied().unwrap_or(0);
             let range = ranges.get(r).copied().unwrap_or((None, None));
-            let old_v = range_exact_violation_i128(range, cur);
+            let old_v = super::range_exact_violation_i128(range, cur);
             let new_v = if let Some(d_act) = i128::from(entry.coeff).checked_mul(delta)
                 && let Some(new_act) = cur.checked_add(d_act)
             {
-                range_exact_violation_i128(range, new_act)
+                super::range_exact_violation_i128(range, new_act)
             } else {
                 u128::MAX
             };
@@ -290,7 +291,7 @@ impl IncrementalRows {
                 let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
                 let old_lit_active = ind.active_on.matches_i64(old_val);
                 let new_lit_active = ind.active_on.matches_i64(new_val);
-                let old_bad = i128::from(indicator_violated_at(
+                let old_bad = i128::from(widened::indicator_violated_at(
                     ind.mode,
                     old_lit_active,
                     act,
@@ -298,7 +299,7 @@ impl IncrementalRows {
                     can_range,
                     must_range,
                 ));
-                let new_bad = i128::from(indicator_violated_at(
+                let new_bad = i128::from(widened::indicator_violated_at(
                     ind.mode,
                     new_lit_active,
                     act,
@@ -345,10 +346,10 @@ impl IncrementalRows {
                     .copied()
                     .unwrap_or((None, None));
                 let must_range = self.indicators.must_ranges.get(ind_slot).copied().flatten();
-                let old_bad = i128::from(indicator_violated_at(
+                let old_bad = i128::from(widened::indicator_violated_at(
                     ind.mode, lit_active, old_act, old_ovf, can_range, must_range,
                 ));
-                let new_bad = i128::from(indicator_violated_at(
+                let new_bad = i128::from(widened::indicator_violated_at(
                     ind.mode, lit_active, new_act, new_ovf, can_range, must_range,
                 ));
                 net = net.saturating_add((new_bad - old_bad).saturating_mul(16));

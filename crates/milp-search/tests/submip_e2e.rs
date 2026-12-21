@@ -7,7 +7,6 @@ use milp_exact::number;
 use milp_heur::{self as heur, submip};
 use milp_model::kernel::model;
 use milp_model::policy;
-use milp_search::SearchSubSolveRunner;
 
 fn make_spec(
     fixed_integers: Vec<(problem::column::Id, i64)>,
@@ -25,7 +24,7 @@ fn run_e2e(
     lp_pol: &policy::LpBridgePolicy,
     clk: &mut clock::DetClock,
 ) -> submip::SubMipOutcome {
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     let extras = submip::SubMipExtraInput {
         search_mode,
         sub_solver: Some(&runner),

@@ -678,12 +678,7 @@ mod tests {
     use proptest::prelude::*;
 
     use milp_core::{clock, domain, problem};
-    use milp_testkit::proptest_config;
 
-    use super::{
-        extract_dependency, replay_bound_substituted, replay_coefficient_tightened,
-        replay_equality_substitution, replay_row_merged_step, replay_slack_fold,
-    };
     use crate::{record, working};
 
     fn test_clock() -> clock::DetClock {
@@ -771,7 +766,7 @@ mod tests {
             record::Record::RowRemoved { row: r1 },
         ];
 
-        let dep = extract_dependency(
+        let dep = super::extract_dependency(
             &records,
             6,
             &record::Contradiction::Row {
@@ -784,7 +779,7 @@ mod tests {
         assert_eq!(dep, vec![1, 3, 4, 5]);
 
         // Clamping beyond len includes record 6 as well.
-        let dep_all = extract_dependency(
+        let dep_all = super::extract_dependency(
             &records,
             99,
             &record::Contradiction::Row {
@@ -796,7 +791,7 @@ mod tests {
         assert_eq!(dep_all, vec![1, 3, 4, 5, 6]);
 
         // ProbeBothInfeasible pulls column and both witness rows.
-        let dep_probe = extract_dependency(
+        let dep_probe = super::extract_dependency(
             &records,
             6,
             &record::Contradiction::ProbeBothInfeasible {
@@ -828,23 +823,26 @@ mod tests {
         // Wrong expected_denom rejected.
         let mut ws_bad_denom = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         assert!(
-            replay_equality_substitution(&mut ws_bad_denom, x, r_eq, Some(2), &mut clk, 0).is_err()
+            super::replay_equality_substitution(&mut ws_bad_denom, x, r_eq, Some(2), &mut clk, 0)
+                .is_err()
         );
 
         // Inequality row rejected.
         assert!(
-            replay_equality_substitution(&mut ws_bad_denom, x, r_ineq, None, &mut clk, 1).is_err()
+            super::replay_equality_substitution(&mut ws_bad_denom, x, r_ineq, None, &mut clk, 1)
+                .is_err()
         );
 
         // Column absent from equality row rejected.
         assert!(
-            replay_equality_substitution(&mut ws_bad_denom, z, r_eq, None, &mut clk, 2).is_err()
+            super::replay_equality_substitution(&mut ws_bad_denom, z, r_eq, None, &mut clk, 2)
+                .is_err()
         );
 
         // Valid substitution eliminates x and preserves row feasibility on all (y, z) pairs.
         let ws_before = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         let mut ws_after = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
-        replay_equality_substitution(&mut ws_after, x, r_eq, Some(1), &mut clk, 3)
+        super::replay_equality_substitution(&mut ws_after, x, r_eq, Some(1), &mut clk, 3)
             .expect("valid equality substitution");
         assert!(
             ws_after
@@ -881,9 +879,9 @@ mod tests {
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
 
             // Integer column `y` must be rejected by slack fold.
-            assert!(replay_slack_fold(&mut ws, y, r0, &mut clk, 0).is_err());
+            assert!(super::replay_slack_fold(&mut ws, y, r0, &mut clk, 0).is_err());
             // Continuous implied-free slack `s` succeeds and eliminates `s`.
-            replay_slack_fold(&mut ws, s, r0, &mut clk, 1).expect("slack fold ok");
+            super::replay_slack_fold(&mut ws, s, r0, &mut clk, 1).expect("slack fold ok");
             assert!(
                 ws.cols
                     .eliminated
@@ -917,13 +915,13 @@ mod tests {
             let mut clk = test_clock();
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
             // Inequality row rejected.
-            assert!(replay_bound_substituted(&mut ws, y, r_ineq, &mut clk, 0).is_err());
+            assert!(super::replay_bound_substituted(&mut ws, y, r_ineq, &mut clk, 0).is_err());
             // Non-zero-cost column `y` rejected.
-            assert!(replay_bound_substituted(&mut ws, y, r_eq, &mut clk, 1).is_err());
+            assert!(super::replay_bound_substituted(&mut ws, y, r_eq, &mut clk, 1).is_err());
             // Degree > 1 bounded column `z` rejected.
-            assert!(replay_bound_substituted(&mut ws, z, r_deg, &mut clk, 2).is_err());
+            assert!(super::replay_bound_substituted(&mut ws, z, r_deg, &mut clk, 2).is_err());
             // Valid bound substitution eliminates `x` and tightens residual row to `2 <= y <= 5`.
-            replay_bound_substituted(&mut ws, x, r_eq, &mut clk, 3).expect("bound subst ok");
+            super::replay_bound_substituted(&mut ws, x, r_eq, &mut clk, 3).expect("bound subst ok");
             assert!(
                 ws.cols
                     .eliminated
@@ -960,7 +958,7 @@ mod tests {
 
             // Non-parallel rows rejected.
             assert!(
-                replay_row_merged_step(
+                super::replay_row_merged_step(
                     &mut ws,
                     (r0.slot(), r2.slot()),
                     (record::RowRef::Original(r0), record::RowRef::Original(r2)),
@@ -973,7 +971,7 @@ mod tests {
 
             // Parallel merge tightens upper bound on r0 from 4 to 3.
             assert!(
-                replay_row_merged_step(
+                super::replay_row_merged_step(
                     &mut ws,
                     (r0.slot(), r1.slot()),
                     (record::RowRef::Original(r0), record::RowRef::Original(r1)),
@@ -990,7 +988,7 @@ mod tests {
             // Infeasible parallel merge confirms matching Row contradiction, rejects mismatched one.
             let mut ws_bad = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
             assert!(
-                replay_row_merged_step(
+                super::replay_row_merged_step(
                     &mut ws_bad,
                     (r0.slot(), r1.slot()),
                     (record::RowRef::Original(r0), record::RowRef::Original(r1)),
@@ -1007,7 +1005,7 @@ mod tests {
                 most: 3,
             };
             assert!(matches!(
-                replay_row_merged_step(
+                super::replay_row_merged_step(
                     &mut ws_bad,
                     (r0.slot(), r3.slot()),
                     (record::RowRef::Original(r0), record::RowRef::Original(r3)),
@@ -1022,7 +1020,7 @@ mod tests {
                 least: 5,
                 most: 3,
             };
-            let report = replay_row_merged_step(
+            let report = super::replay_row_merged_step(
                 &mut ws,
                 (r0.slot(), r3.slot()),
                 (record::RowRef::Original(r0), record::RowRef::Original(r3)),
@@ -1049,14 +1047,14 @@ mod tests {
             let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
 
             // Invalid zero or unchanged coeff rejected.
-            assert!(!replay_coefficient_tightened(
+            assert!(!super::replay_coefficient_tightened(
                 &mut ws,
                 r0.slot(),
                 0,
                 0,
                 &mut clk
             ));
-            assert!(!replay_coefficient_tightened(
+            assert!(!super::replay_coefficient_tightened(
                 &mut ws,
                 r0.slot(),
                 0,
@@ -1064,7 +1062,7 @@ mod tests {
                 &mut clk
             ));
             // Valid tightening reduces x coeff 3 -> 2 and rhs 3 -> 2.
-            assert!(replay_coefficient_tightened(
+            assert!(super::replay_coefficient_tightened(
                 &mut ws,
                 r0.slot(),
                 0,
@@ -1078,7 +1076,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest_config(32))]
+        #![proptest_config(milp_testkit::proptest_config(32))]
 
         #[test]
         fn equality_substitution_preserves_integer_feasible_set(
@@ -1113,7 +1111,7 @@ mod tests {
             let mut ws_after = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
 
             let replay_res =
-                replay_equality_substitution(&mut ws_after, x, r_eq, Some(1), &mut clk, 0);
+                super::replay_equality_substitution(&mut ws_after, x, r_eq, Some(1), &mut clk, 0);
             prop_assert!(
                 replay_res.is_ok(),
                 "expected equality substitution to succeed: {replay_res:?}"

@@ -17,7 +17,7 @@ use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
-use crate::adapter_budget::split_mixed_integer_frame_budget;
+use crate::adapter_budget;
 use crate::{self as heur, interval_sweep, row_eval, verify};
 
 mod corners;
@@ -28,15 +28,6 @@ mod sweep_pass;
 
 #[cfg(test)]
 mod tests;
-
-use self::corners::seed_vals_from_boxes;
-use self::guard_cover::GuardCoverTracker;
-use self::order_loop::{OrderLoopEnv, OrderLoopState, run_fixing_order_loop};
-use self::ranking::{
-    FixCounter, compute_order_metrics, order_budget_cap, rank_free_integers,
-    try_emit_partial_or_repaired, usize_ops,
-};
-use self::sweep_pass::{InitSweepCtx, run_initial_sweep_pass};
 
 pub(crate) struct LockFixingSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
@@ -188,7 +179,9 @@ fn run_lock_fixing_observed(
     let frame_start = clock.spent_sub_ticks();
     let frame_budget_sub_ticks = opts.frame_budget_sub_ticks;
     let mixed_split = (!opts.defer_completion)
-        .then(|| split_mixed_integer_frame_budget(km, lp_policy, frame_budget_sub_ticks))
+        .then(|| {
+            adapter_budget::split_mixed_integer_frame_budget(km, lp_policy, frame_budget_sub_ticks)
+        })
         .flatten();
     let rule = Some(heur::RuleFamily::LockFixing);
     let target = verify::CompletionTarget::new(
@@ -214,7 +207,7 @@ fn run_lock_fixing_observed(
         return Ok(LockFixingSuiteResult::default());
     }
 
-    let metrics = compute_order_metrics(km, opts.active_slot, clock);
+    let metrics = ranking::compute_order_metrics(km, opts.active_slot, clock);
     if clock.is_frame_expired() {
         return Ok(LockFixingSuiteResult::default());
     }
@@ -286,7 +279,7 @@ fn run_lock_fixing_observed(
     // Evaluate the 5 standard box corners (lower, upper, midpoint, obj-min, obj-max)
     // and run an unwidened exact interval sweep (plus widened completion check on mixed
     // models) before entering the 5 propagation fixing orders.
-    let init_sweep_ctx = InitSweepCtx {
+    let init_sweep_ctx = sweep_pass::InitSweepCtx {
         km,
         st,
         metrics: &metrics,
@@ -297,7 +290,7 @@ fn run_lock_fixing_observed(
         frame_budget_sub_ticks,
         mixed_split,
     };
-    if let Some(early) = run_initial_sweep_pass(
+    if let Some(early) = sweep_pass::run_initial_sweep_pass(
         &init_sweep_ctx,
         &mut best_partial,
         &mut skeletons,
@@ -309,18 +302,18 @@ fn run_lock_fixing_observed(
 
     let mut prop = base_prop;
     let base_prop_mark = prop.mark();
-    let mut guard_tracker = GuardCoverTracker::build(km, st, clock);
+    let mut guard_tracker = guard_cover::GuardCoverTracker::build(km, st, clock);
     if clock.is_frame_expired() {
         return Ok(LockFixingSuiteResult::default());
     }
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     // Priced cost of one complete fixing pass.
     let pass_cost = verify::initial_propagation_cap_sub_ticks(clock, km);
-    let mut fix_counter = FixCounter {
+    let mut fix_counter = ranking::FixCounter {
         stamp: vec![0; ncols],
         generation: 0,
     };
-    clock.record(clock::CounterFamily::Scan, usize_ops(ncols));
+    clock.record(clock::CounterFamily::Scan, ranking::usize_ops(ncols));
     let active_orders = ORDER_CONFIGS.into_iter().filter(|cfg| {
         !matches!(cfg.order, FixingOrder::ObjectiveWeighted) || metrics.has_nonzero_int_cost
     });
@@ -336,7 +329,8 @@ fn run_lock_fixing_observed(
             break;
         }
 
-        let mut ranked = rank_free_integers(km, st, &base_trail, &metrics, cfg.order, clock);
+        let mut ranked =
+            ranking::rank_free_integers(km, st, &base_trail, &metrics, cfg.order, clock);
         if ranked.is_empty() || clock.is_frame_expired() {
             continue;
         }
@@ -352,7 +346,7 @@ fn run_lock_fixing_observed(
         prop.record_pending_work(clock);
         let mut cur_trail = base_trail.clone();
         let guard_ops = guard_tracker.reset_and_sync(&cur_trail);
-        let order_cap = order_budget_cap(order_rem, pass_cost);
+        let order_cap = ranking::order_budget_cap(order_rem, pass_cost);
         let prop_budget_sub_ticks = order_cap;
         let backtrack_budget_sub_ticks = (prop_budget_sub_ticks / 16).max(1);
         obs.on_order_start(ranked.len(), backtrack_budget_sub_ticks);
@@ -367,7 +361,7 @@ fn run_lock_fixing_observed(
                 .saturating_add(guard_ops),
         );
 
-        let loop_env = OrderLoopEnv {
+        let loop_env = order_loop::OrderLoopEnv {
             km,
             st,
             metrics: &metrics,
@@ -379,7 +373,7 @@ fn run_lock_fixing_observed(
             initial_prop_ok,
             ncols_ops,
         };
-        let mut loop_state = OrderLoopState {
+        let mut loop_state = order_loop::OrderLoopState {
             ranked: &mut ranked,
             pos_of_col: &mut pos_of_col,
             cur_trail: &mut cur_trail,
@@ -387,7 +381,8 @@ fn run_lock_fixing_observed(
             guard_tracker: &mut guard_tracker,
             fix_counter: &mut fix_counter,
         };
-        let loop_res = run_fixing_order_loop(&loop_env, &mut loop_state, obs, cancel, clock);
+        let loop_res =
+            order_loop::run_fixing_order_loop(&loop_env, &mut loop_state, obs, cancel, clock);
 
         let frame_stopped = clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
         obs.on_order_finish(
@@ -411,7 +406,7 @@ fn run_lock_fixing_observed(
                 fixed_pairs.push((spec.id, val));
             }
         }
-        let mut vals = seed_vals_from_boxes(km, st, &metrics.obj_coeffs, eval_boxes);
+        let mut vals = corners::seed_vals_from_boxes(km, st, &metrics.obj_coeffs, eval_boxes);
         clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(
@@ -483,7 +478,7 @@ fn run_lock_fixing_observed(
 
         if frame_stopped {
             if !clock::CancelToken::any_cancelled(cancel) {
-                match try_emit_partial_or_repaired(
+                match ranking::try_emit_partial_or_repaired(
                     km,
                     &vals,
                     best_partial.as_ref().map(|(_, p)| p.as_slice()),

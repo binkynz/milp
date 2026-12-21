@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem};
 
-use super::{Component, ProblemSlice};
 use crate::{emit, math, working};
 
 pub(super) enum AnalyzeOutcome {
@@ -149,11 +148,11 @@ pub(super) fn analyze_row(
 pub(super) fn build_problem_slice(
     parent: &problem::Problem,
     ws: &working::Working,
-    comp: &Component,
+    comp: &super::Component,
     comp_idx: usize,
     total_slices: usize,
     parent_fixed_offsets: &[i128],
-) -> Option<ProblemSlice> {
+) -> Option<super::ProblemSlice> {
     let min_col = comp.cols.first().copied().unwrap_or(0);
     let n_parent_cols = parent.columns().len();
     let mut parent_to_slice = vec![None; n_parent_cols];
@@ -318,7 +317,7 @@ pub(super) fn build_problem_slice(
     );
     let prob = base.keyed(keys).ok()?;
 
-    Some(ProblemSlice {
+    Some(super::ProblemSlice {
         problem: prob,
         orig_cols,
         active_rows,

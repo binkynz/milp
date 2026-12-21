@@ -12,7 +12,6 @@ use milp_exact::number;
 use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{conflict, estimate, metrics, regime, trail};
 
-use super::FractionalNodeSnapshot;
 use crate::branch::{self, reduced_costs, store, worker};
 use crate::{self as search, epoch};
 
@@ -69,7 +68,7 @@ pub(crate) struct EpochPrimalSnapshots {
     pub(crate) incumbent_kernel_pool: Arc<Vec<Arc<heur::PrimalCandidate>>>,
     pub(crate) incumbent_rev: u64,
     pub(crate) root_primals: Option<Arc<Vec<f64>>>,
-    pub(crate) frac_snapshot: Option<Arc<FractionalNodeSnapshot>>,
+    pub(crate) frac_snapshot: Option<Arc<super::FractionalNodeSnapshot>>,
 }
 
 /// Epoch-start clock marks, remaining stop cap, epoch index, and metrics snapshot.
@@ -112,7 +111,7 @@ pub(crate) struct WorkerPrimalOutput {
     pub(crate) candidates: Vec<search::IncumbentRecord>,
     pub(crate) heur_delta: scheduler::SchedulerDelta,
     pub(crate) last_primals: Option<Vec<f64>>,
-    pub(crate) frac_snapshot: Option<FractionalNodeSnapshot>,
+    pub(crate) frac_snapshot: Option<super::FractionalNodeSnapshot>,
 }
 
 pub(super) fn tighten_box(
@@ -133,7 +132,7 @@ pub(super) fn tighten_box(
 pub(crate) fn is_better_frac_snapshot_key(
     depth: u32,
     lower_bound: Option<&number::Rational>,
-    current: Option<&FractionalNodeSnapshot>,
+    current: Option<&super::FractionalNodeSnapshot>,
 ) -> bool {
     let Some(cur) = current else {
         return true;
@@ -151,8 +150,8 @@ pub(crate) fn is_better_frac_snapshot_key(
 
 /// Returns `true` when `cand` is strictly deeper (or strictly tighter at equal depth) than `current`.
 pub(crate) fn is_better_frac_snapshot(
-    cand: &FractionalNodeSnapshot,
-    current: Option<&FractionalNodeSnapshot>,
+    cand: &super::FractionalNodeSnapshot,
+    current: Option<&super::FractionalNodeSnapshot>,
 ) -> bool {
     is_better_frac_snapshot_key(cand.depth, cand.lower_bound.as_ref(), current)
 }

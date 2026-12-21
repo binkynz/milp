@@ -8,8 +8,6 @@
 
 use std::cmp::Ordering;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::Zero as _;
 use thiserror::Error;
 
@@ -128,9 +126,9 @@ impl ReducedCostMagnitude {
         }
     }
 
-    /// Converts this magnitude into an owned [`BigRational`].
+    /// Converts this magnitude into an owned [`num_rational::BigRational`].
     #[must_use]
-    pub fn to_big_rational(&self) -> BigRational {
+    pub fn to_big_rational(&self) -> num_rational::BigRational {
         match self {
             Self::Value(v) => number::Rational::from_value(*v).into_big_rational(),
             Self::Big(r) => r.to_big_rational(),
@@ -477,12 +475,12 @@ pub fn verify_exact_rational_candidate(
         } else {
             let q_big = q.to_big_rational();
             if let domain::Endpoint::Finite(lo) = col_spec.lower
-                && q_big < BigRational::from_integer(BigInt::from(lo))
+                && q_big < num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo))
             {
                 return Err(VerifyError::RationalCandidateInvalid);
             }
             if let domain::Endpoint::Finite(hi) = col_spec.upper
-                && q_big > BigRational::from_integer(BigInt::from(hi))
+                && q_big > num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi))
             {
                 return Err(VerifyError::RationalCandidateInvalid);
             }
@@ -519,18 +517,19 @@ pub fn verify_exact_rational_candidate(
                     lo.is_none_or(|l| a >= i128::from(l)) && hi.is_none_or(|h| a <= i128::from(h))
                 }
                 None => {
-                    let mut big_acc = BigInt::zero();
+                    let mut big_acc = num_bigint::BigInt::zero();
                     for term in terms {
                         let Some(&v) = integer_vals.get(term.column.slot()) else {
                             return Err(VerifyError::RationalCandidateInvalid);
                         };
                         if v != 0 && term.coeff != 0 {
-                            big_acc += BigInt::from(term.coeff) * BigInt::from(v);
+                            big_acc +=
+                                num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
                         }
                     }
                     let (lo, hi) = row_spec.range.bounds();
-                    lo.is_none_or(|l| big_acc >= BigInt::from(l))
-                        && hi.is_none_or(|h| big_acc <= BigInt::from(h))
+                    lo.is_none_or(|l| big_acc >= num_bigint::BigInt::from(l))
+                        && hi.is_none_or(|h| big_acc <= num_bigint::BigInt::from(h))
                 }
             };
             if !ok {
@@ -601,7 +600,7 @@ pub fn check_indicators_and_cardinalities_exact(
             };
         }
 
-        let mut act = BigRational::zero();
+        let mut act = num_rational::BigRational::zero();
         for term in ind_terms {
             let Some(val) = values.get(term.column.slot()) else {
                 return IndicatorCardCheck {
@@ -609,11 +608,14 @@ pub fn check_indicators_and_cardinalities_exact(
                     visited_ops,
                 };
             };
-            act += val.to_big_rational() * BigInt::from(term.coeff);
+            act += val.to_big_rational() * num_bigint::BigInt::from(term.coeff);
         }
         let (lo, hi) = ind.range.bounds();
-        let payload_holds = lo.is_none_or(|l| act >= BigRational::from_integer(BigInt::from(l)))
-            && hi.is_none_or(|u| act <= BigRational::from_integer(BigInt::from(u)));
+        let payload_holds = lo.is_none_or(|l| {
+            act >= num_rational::BigRational::from_integer(num_bigint::BigInt::from(l))
+        }) && hi.is_none_or(|u| {
+            act <= num_rational::BigRational::from_integer(num_bigint::BigInt::from(u))
+        });
 
         let holds = match ind.mode {
             constraint::IndicatorMode::If => !lit_active || payload_holds,

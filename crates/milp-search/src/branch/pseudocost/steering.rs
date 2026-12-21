@@ -2,7 +2,6 @@
 
 use milp_core::problem::column;
 
-use super::{PPM_SCALE, PendingPseudocostUpdates, SideRecord};
 use crate::branch;
 
 const NANO_SCALE: f64 = 1_000_000_000.0;
@@ -12,12 +11,12 @@ const RESCALE_FACTOR: f64 = 1e-100;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SteeringColumn {
-    down: SideRecord,
-    up: SideRecord,
+    down: super::SideRecord,
+    up: super::SideRecord,
     conflict: f64,
     inference: f64,
     closure_hits: u32,
-    branch_inferences: [SideRecord; 2],
+    branch_inferences: [super::SideRecord; 2],
 }
 
 const fn direction_index(dir: branch::BranchDirection) -> usize {
@@ -71,7 +70,7 @@ pub struct SteeringTable {
     global_up_nano: u128,
     global_down_obs: u32,
     global_up_obs: u32,
-    global_branch_inferences: [SideRecord; 2],
+    global_branch_inferences: [super::SideRecord; 2],
     conflict_bump: f64,
     conflict_max: f64,
     inference_max: f64,
@@ -85,7 +84,7 @@ impl Default for SteeringTable {
             global_up_nano: 0,
             global_down_obs: 0,
             global_up_obs: 0,
-            global_branch_inferences: [SideRecord::default(); 2],
+            global_branch_inferences: [super::SideRecord::default(); 2],
             conflict_bump: 1.0,
             conflict_max: 0.0,
             inference_max: 0.0,
@@ -254,7 +253,7 @@ impl SteeringTable {
     ) -> Option<branch::BranchDirection> {
         let [own_down, own_up] = self
             .column(col)
-            .map_or([SideRecord::default(); 2], |c| c.branch_inferences);
+            .map_or([super::SideRecord::default(); 2], |c| c.branch_inferences);
         let [down, up] = if own_down.count > 0 && own_up.count > 0 {
             [own_down, own_up]
         } else {
@@ -386,11 +385,15 @@ impl SteeringTable {
 
     /// Applies carried [`PendingPseudocostUpdates`] conflict and inference bumps into `self`
     /// in the same canonical `(col, dir)` observation order as [`PendingPseudocostUpdates::flush_into`].
-    pub fn apply_pending(&mut self, pending: &PendingPseudocostUpdates) {
+    pub fn apply_pending(&mut self, pending: &super::PendingPseudocostUpdates) {
         let mut sorted = pending.observations.clone();
         sorted.sort_by_key(|o| (o.col, matches!(o.dir, branch::BranchDirection::Up)));
         for obs in sorted {
-            self.observe_per_unit(obs.col, obs.dir, (obs.unit_gain_ppm as f64) / PPM_SCALE);
+            self.observe_per_unit(
+                obs.col,
+                obs.dir,
+                (obs.unit_gain_ppm as f64) / super::PPM_SCALE,
+            );
         }
         if !pending.conflict_bumps.is_empty() {
             self.step_conflict_decay();

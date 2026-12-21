@@ -8,7 +8,7 @@ use milp_cuts::pool;
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
-use super::phase::AppliedCutLedger;
+use super::phase;
 use crate as search;
 use crate::branch::trail;
 
@@ -244,7 +244,7 @@ pub(super) fn reapply_trail_fixings_to_lp(
 pub(super) fn resync_ledger(
     lp: &session::LpSession,
     cut_pool: &pool::CutPool,
-    ledger: &mut AppliedCutLedger,
+    ledger: &mut phase::AppliedCutLedger,
     det_clock: &mut clock::DetClock,
 ) {
     resync_applied_order_after_compaction(

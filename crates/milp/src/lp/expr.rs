@@ -3,15 +3,14 @@
 use std::collections::BTreeMap;
 use std::ops::{Add, Mul, Neg, Sub};
 
-use super::{LpError, Var};
 use crate::{exact, model};
 
-/// Affine linear expression over incremental [`Var`] handles.
+/// Affine linear expression over incremental [`super::Var`] handles.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LpExpr {
-    terms: BTreeMap<Var, exact::Rational>,
+    terms: BTreeMap<super::Var, exact::Rational>,
     constant: exact::Rational,
-    error: Option<LpError>,
+    error: Option<super::LpError>,
 }
 
 impl LpExpr {
@@ -23,7 +22,7 @@ impl LpExpr {
 
     /// Single scaled variable term `coeff * var`.
     #[must_use]
-    pub fn term(var: Var, coeff: exact::Rational) -> Self {
+    pub fn term(var: super::Var, coeff: exact::Rational) -> Self {
         let mut expr = Self::zero();
         expr.add_term(var, coeff);
         expr
@@ -57,14 +56,14 @@ impl LpExpr {
 
     pub(crate) fn into_parts(
         self,
-    ) -> Result<(Vec<(Var, exact::Rational)>, exact::Rational), LpError> {
+    ) -> Result<(Vec<(super::Var, exact::Rational)>, exact::Rational), super::LpError> {
         if let Some(err) = self.error {
             return Err(err);
         }
         Ok((self.terms.into_iter().collect(), self.constant))
     }
 
-    fn add_term(&mut self, var: Var, coeff: exact::Rational) {
+    fn add_term(&mut self, var: super::Var, coeff: exact::Rational) {
         if coeff.is_zero() || self.error.is_some() {
             return;
         }
@@ -116,7 +115,7 @@ impl LpExpr {
         if let (Some(l), Some(h)) = (&lo, &hi)
             && l > h
         {
-            return LpRowSpec::from_error(LpError::Build(model::BuildError::EmptyBounds));
+            return LpRowSpec::from_error(super::LpError::Build(model::BuildError::EmptyBounds));
         }
 
         LpRowSpec {
@@ -128,13 +127,13 @@ impl LpExpr {
     }
 }
 
-impl From<Var> for LpExpr {
-    fn from(var: Var) -> Self {
+impl From<super::Var> for LpExpr {
+    fn from(var: super::Var) -> Self {
         Self::term(var, exact::Rational::ONE)
     }
 }
 
-impl Neg for Var {
+impl Neg for super::Var {
     type Output = LpExpr;
     fn neg(self) -> Self::Output {
         LpExpr::term(self, -exact::Rational::ONE)
@@ -152,7 +151,7 @@ impl Neg for LpExpr {
     }
 }
 
-impl Add<Self> for Var {
+impl Add<Self> for super::Var {
     type Output = LpExpr;
     fn add(self, rhs: Self) -> Self::Output {
         let mut expr = LpExpr::from(self);
@@ -161,7 +160,7 @@ impl Add<Self> for Var {
     }
 }
 
-impl Sub<Self> for Var {
+impl Sub<Self> for super::Var {
     type Output = LpExpr;
     fn sub(self, rhs: Self) -> Self::Output {
         let mut expr = LpExpr::from(self);
@@ -170,7 +169,7 @@ impl Sub<Self> for Var {
     }
 }
 
-impl Add<LpExpr> for Var {
+impl Add<LpExpr> for super::Var {
     type Output = LpExpr;
     fn add(self, rhs: LpExpr) -> Self::Output {
         let mut expr = LpExpr::from(self);
@@ -179,7 +178,7 @@ impl Add<LpExpr> for Var {
     }
 }
 
-impl Sub<LpExpr> for Var {
+impl Sub<LpExpr> for super::Var {
     type Output = LpExpr;
     fn sub(self, rhs: LpExpr) -> Self::Output {
         let mut expr = LpExpr::from(self);
@@ -188,17 +187,17 @@ impl Sub<LpExpr> for Var {
     }
 }
 
-impl Add<Var> for LpExpr {
+impl Add<super::Var> for LpExpr {
     type Output = Self;
-    fn add(mut self, rhs: Var) -> Self::Output {
+    fn add(mut self, rhs: super::Var) -> Self::Output {
         self.add_term(rhs, exact::Rational::ONE);
         self
     }
 }
 
-impl Sub<Var> for LpExpr {
+impl Sub<super::Var> for LpExpr {
     type Output = Self;
-    fn sub(mut self, rhs: Var) -> Self::Output {
+    fn sub(mut self, rhs: super::Var) -> Self::Output {
         self.add_term(rhs, -exact::Rational::ONE);
         self
     }
@@ -222,19 +221,19 @@ impl Sub<Self> for LpExpr {
 
 macro_rules! impl_lp_scalar_mul {
     ($($ty:ty),+ $(,)?) => {$(
-        impl Mul<Var> for $ty {
+        impl Mul<super::Var> for $ty {
             type Output = LpExpr;
-            fn mul(self, var: Var) -> Self::Output {
+            fn mul(self, var: super::Var) -> Self::Output {
                 match model::coerce_coeff(self) {
                     Ok(c) => LpExpr::term(var, c),
                     Err(e) => LpExpr {
-                        error: Some(LpError::Build(e)),
+                        error: Some(super::LpError::Build(e)),
                         ..LpExpr::default()
                     },
                 }
             }
         }
-        impl Mul<$ty> for Var {
+        impl Mul<$ty> for super::Var {
             type Output = LpExpr;
             fn mul(self, rhs: $ty) -> Self::Output {
                 rhs * self
@@ -260,7 +259,7 @@ macro_rules! impl_lp_scalar_mul {
                         expr
                     }
                     Err(e) => LpExpr {
-                        error: Some(LpError::Build(e)),
+                        error: Some(super::LpError::Build(e)),
                         ..LpExpr::default()
                     },
                 }
@@ -284,7 +283,7 @@ impl_lp_scalar_mul!(
     &exact::Decimal
 );
 
-impl Var {
+impl super::Var {
     /// Builds `self <= rhs`.
     pub fn le(self, rhs: impl model::IntoCoeff) -> LpRowSpec {
         LpExpr::from(self).le(rhs)
@@ -305,20 +304,20 @@ impl Var {
 /// [`super::LpSolver::add_row`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LpRowSpec {
-    terms: Vec<(Var, exact::Rational)>,
+    terms: Vec<(super::Var, exact::Rational)>,
     lower: Option<exact::Rational>,
     upper: Option<exact::Rational>,
-    error: Option<LpError>,
+    error: Option<super::LpError>,
 }
 
 pub(super) type LpRowParts = (
-    Vec<(Var, exact::Rational)>,
+    Vec<(super::Var, exact::Rational)>,
     Option<exact::Rational>,
     Option<exact::Rational>,
 );
 
 impl LpRowSpec {
-    fn from_error(err: LpError) -> Self {
+    fn from_error(err: super::LpError) -> Self {
         Self {
             terms: Vec::new(),
             lower: None,
@@ -327,7 +326,7 @@ impl LpRowSpec {
         }
     }
 
-    pub(crate) fn into_parts(self) -> Result<LpRowParts, LpError> {
+    pub(crate) fn into_parts(self) -> Result<LpRowParts, super::LpError> {
         if let Some(err) = self.error {
             return Err(err);
         }

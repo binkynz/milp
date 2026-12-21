@@ -1,6 +1,5 @@
 //! Solve stop reasons, per-level summaries, deterministic phase metrics, and warm starts.
 
-use super::Solution;
 use crate::{exact, model};
 
 /// Reason a solve halted or stopped early.
@@ -110,9 +109,9 @@ impl WarmStart {
         Self { values }
     }
 
-    /// Builds a [`WarmStart`] from an existing [`Solution`].
+    /// Builds a [`WarmStart`] from an existing [`super::Solution`].
     #[must_use]
-    pub fn from_solution(solution: &Solution) -> Self {
+    pub fn from_solution(solution: &super::Solution) -> Self {
         Self {
             values: solution.values().to_vec(),
         }

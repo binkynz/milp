@@ -3,36 +3,36 @@
 use std::iter::Sum;
 use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
-use super::constraints::LinearConstraint;
-use super::{IntoCoeff, IntoRhs, LinearExpr, coerce_coeff};
+use super::constraints;
+use super::{IntoCoeff, IntoRhs};
 use crate::model::bounds;
 use crate::{exact, model};
 
-impl From<model::Var> for LinearExpr {
+impl From<model::Var> for super::LinearExpr {
     fn from(var: model::Var) -> Self {
         Self::term(var, exact::Rational::ONE)
     }
 }
 
-impl From<&model::Var> for LinearExpr {
+impl From<&model::Var> for super::LinearExpr {
     fn from(var: &model::Var) -> Self {
         Self::term(*var, exact::Rational::ONE)
     }
 }
 
-impl<C: IntoCoeff> FromIterator<(model::Var, C)> for LinearExpr {
+impl<C: IntoCoeff> FromIterator<(model::Var, C)> for super::LinearExpr {
     fn from_iter<I: IntoIterator<Item = (model::Var, C)>>(iter: I) -> Self {
         Self::sum(iter)
     }
 }
 
-impl FromIterator<model::Var> for LinearExpr {
+impl FromIterator<model::Var> for super::LinearExpr {
     fn from_iter<I: IntoIterator<Item = model::Var>>(iter: I) -> Self {
         Self::sum(iter)
     }
 }
 
-impl Sum<Self> for LinearExpr {
+impl Sum<Self> for super::LinearExpr {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
         let mut out = Self::zero();
         for item in iter {
@@ -42,21 +42,21 @@ impl Sum<Self> for LinearExpr {
     }
 }
 
-impl Sum<model::Var> for LinearExpr {
+impl Sum<model::Var> for super::LinearExpr {
     fn sum<I: Iterator<Item = model::Var>>(iter: I) -> Self {
         Self::sum(iter)
     }
 }
 
 impl Neg for model::Var {
-    type Output = LinearExpr;
+    type Output = super::LinearExpr;
 
     fn neg(self) -> Self::Output {
-        LinearExpr::term(self, -exact::Rational::ONE)
+        super::LinearExpr::term(self, -exact::Rational::ONE)
     }
 }
 
-impl Neg for LinearExpr {
+impl Neg for super::LinearExpr {
     type Output = Self;
 
     fn neg(mut self) -> Self::Output {
@@ -65,8 +65,8 @@ impl Neg for LinearExpr {
     }
 }
 
-impl Neg for &LinearExpr {
-    type Output = LinearExpr;
+impl Neg for &super::LinearExpr {
+    type Output = super::LinearExpr;
 
     fn neg(self) -> Self::Output {
         -self.clone()
@@ -74,46 +74,46 @@ impl Neg for &LinearExpr {
 }
 
 impl Add<Self> for model::Var {
-    type Output = LinearExpr;
+    type Output = super::LinearExpr;
 
     fn add(self, rhs: Self) -> Self::Output {
-        let mut expr = LinearExpr::from(self);
+        let mut expr = super::LinearExpr::from(self);
         expr.add_term(rhs, exact::Rational::ONE);
         expr
     }
 }
 
 impl Sub<Self> for model::Var {
-    type Output = LinearExpr;
+    type Output = super::LinearExpr;
 
     fn sub(self, rhs: Self) -> Self::Output {
-        let mut expr = LinearExpr::from(self);
+        let mut expr = super::LinearExpr::from(self);
         expr.add_term(rhs, -exact::Rational::ONE);
         expr
     }
 }
 
-impl Add<LinearExpr> for model::Var {
-    type Output = LinearExpr;
+impl Add<super::LinearExpr> for model::Var {
+    type Output = super::LinearExpr;
 
-    fn add(self, rhs: LinearExpr) -> Self::Output {
-        let mut expr = LinearExpr::from(self);
+    fn add(self, rhs: super::LinearExpr) -> Self::Output {
+        let mut expr = super::LinearExpr::from(self);
         expr.add_expr(&rhs, true);
         expr
     }
 }
 
-impl Sub<LinearExpr> for model::Var {
-    type Output = LinearExpr;
+impl Sub<super::LinearExpr> for model::Var {
+    type Output = super::LinearExpr;
 
-    fn sub(self, rhs: LinearExpr) -> Self::Output {
-        let mut expr = LinearExpr::from(self);
+    fn sub(self, rhs: super::LinearExpr) -> Self::Output {
+        let mut expr = super::LinearExpr::from(self);
         expr.add_expr(&rhs, false);
         expr
     }
 }
 
-impl Add<model::Var> for LinearExpr {
+impl Add<model::Var> for super::LinearExpr {
     type Output = Self;
 
     fn add(mut self, rhs: model::Var) -> Self::Output {
@@ -122,7 +122,7 @@ impl Add<model::Var> for LinearExpr {
     }
 }
 
-impl Sub<model::Var> for LinearExpr {
+impl Sub<model::Var> for super::LinearExpr {
     type Output = Self;
 
     fn sub(mut self, rhs: model::Var) -> Self::Output {
@@ -131,7 +131,7 @@ impl Sub<model::Var> for LinearExpr {
     }
 }
 
-impl Add<Self> for LinearExpr {
+impl Add<Self> for super::LinearExpr {
     type Output = Self;
 
     fn add(mut self, rhs: Self) -> Self::Output {
@@ -140,7 +140,7 @@ impl Add<Self> for LinearExpr {
     }
 }
 
-impl Sub<Self> for LinearExpr {
+impl Sub<Self> for super::LinearExpr {
     type Output = Self;
 
     fn sub(mut self, rhs: Self) -> Self::Output {
@@ -149,7 +149,7 @@ impl Sub<Self> for LinearExpr {
     }
 }
 
-impl Add<&Self> for LinearExpr {
+impl Add<&Self> for super::LinearExpr {
     type Output = Self;
 
     fn add(mut self, rhs: &Self) -> Self::Output {
@@ -158,7 +158,7 @@ impl Add<&Self> for LinearExpr {
     }
 }
 
-impl Sub<&Self> for LinearExpr {
+impl Sub<&Self> for super::LinearExpr {
     type Output = Self;
 
     fn sub(mut self, rhs: &Self) -> Self::Output {
@@ -167,28 +167,28 @@ impl Sub<&Self> for LinearExpr {
     }
 }
 
-impl Add<LinearExpr> for &LinearExpr {
-    type Output = LinearExpr;
+impl Add<super::LinearExpr> for &super::LinearExpr {
+    type Output = super::LinearExpr;
 
-    fn add(self, rhs: LinearExpr) -> Self::Output {
+    fn add(self, rhs: super::LinearExpr) -> Self::Output {
         let mut out = self.clone();
         out.add_expr(&rhs, true);
         out
     }
 }
 
-impl Sub<LinearExpr> for &LinearExpr {
-    type Output = LinearExpr;
+impl Sub<super::LinearExpr> for &super::LinearExpr {
+    type Output = super::LinearExpr;
 
-    fn sub(self, rhs: LinearExpr) -> Self::Output {
+    fn sub(self, rhs: super::LinearExpr) -> Self::Output {
         let mut out = self.clone();
         out.add_expr(&rhs, false);
         out
     }
 }
 
-impl Add<&Self> for &LinearExpr {
-    type Output = LinearExpr;
+impl Add<&Self> for &super::LinearExpr {
+    type Output = super::LinearExpr;
 
     fn add(self, rhs: &Self) -> Self::Output {
         let mut out = self.clone();
@@ -197,8 +197,8 @@ impl Add<&Self> for &LinearExpr {
     }
 }
 
-impl Sub<&Self> for &LinearExpr {
-    type Output = LinearExpr;
+impl Sub<&Self> for &super::LinearExpr {
+    type Output = super::LinearExpr;
 
     fn sub(self, rhs: &Self) -> Self::Output {
         let mut out = self.clone();
@@ -207,37 +207,37 @@ impl Sub<&Self> for &LinearExpr {
     }
 }
 
-impl AddAssign<Self> for LinearExpr {
+impl AddAssign<Self> for super::LinearExpr {
     fn add_assign(&mut self, rhs: Self) {
         self.add_expr(&rhs, true);
     }
 }
 
-impl AddAssign<&Self> for LinearExpr {
+impl AddAssign<&Self> for super::LinearExpr {
     fn add_assign(&mut self, rhs: &Self) {
         self.add_expr(rhs, true);
     }
 }
 
-impl AddAssign<model::Var> for LinearExpr {
+impl AddAssign<model::Var> for super::LinearExpr {
     fn add_assign(&mut self, rhs: model::Var) {
         self.add_term(rhs, exact::Rational::ONE);
     }
 }
 
-impl SubAssign<Self> for LinearExpr {
+impl SubAssign<Self> for super::LinearExpr {
     fn sub_assign(&mut self, rhs: Self) {
         self.add_expr(&rhs, false);
     }
 }
 
-impl SubAssign<&Self> for LinearExpr {
+impl SubAssign<&Self> for super::LinearExpr {
     fn sub_assign(&mut self, rhs: &Self) {
         self.add_expr(rhs, false);
     }
 }
 
-impl SubAssign<model::Var> for LinearExpr {
+impl SubAssign<model::Var> for super::LinearExpr {
     fn sub_assign(&mut self, rhs: model::Var) {
         self.add_term(rhs, -exact::Rational::ONE);
     }
@@ -246,66 +246,66 @@ impl SubAssign<model::Var> for LinearExpr {
 macro_rules! impl_scalar_ops {
     ($($ty:ty),+ $(,)?) => {$(
         impl Mul<model::Var> for $ty {
-            type Output = LinearExpr;
+            type Output = super::LinearExpr;
 
             fn mul(self, var: model::Var) -> Self::Output {
-                match coerce_coeff(self) {
-                    Ok(c) => LinearExpr::term(var, c),
-                    Err(e) => LinearExpr::from_error(e),
+                match super::coerce_coeff(self) {
+                    Ok(c) => super::LinearExpr::term(var, c),
+                    Err(e) => super::LinearExpr::from_error(e),
                 }
             }
         }
 
         impl Mul<$ty> for model::Var {
-            type Output = LinearExpr;
+            type Output = super::LinearExpr;
 
             fn mul(self, scalar: $ty) -> Self::Output {
-                match coerce_coeff(scalar) {
-                    Ok(c) => LinearExpr::term(self, c),
-                    Err(e) => LinearExpr::from_error(e),
+                match super::coerce_coeff(scalar) {
+                    Ok(c) => super::LinearExpr::term(self, c),
+                    Err(e) => super::LinearExpr::from_error(e),
                 }
             }
         }
 
-        impl Mul<LinearExpr> for $ty {
-            type Output = LinearExpr;
+        impl Mul<super::LinearExpr> for $ty {
+            type Output = super::LinearExpr;
 
-            fn mul(self, mut expr: LinearExpr) -> Self::Output {
-                match coerce_coeff(self) {
+            fn mul(self, mut expr: super::LinearExpr) -> Self::Output {
+                match super::coerce_coeff(self) {
                     Ok(c) => {
                         expr.scale_by(&c);
                         expr
                     }
-                    Err(e) => LinearExpr::from_error(e),
+                    Err(e) => super::LinearExpr::from_error(e),
                 }
             }
         }
 
-        impl Mul<&LinearExpr> for $ty {
-            type Output = LinearExpr;
+        impl Mul<&super::LinearExpr> for $ty {
+            type Output = super::LinearExpr;
 
-            fn mul(self, expr: &LinearExpr) -> Self::Output {
+            fn mul(self, expr: &super::LinearExpr) -> Self::Output {
                 self * expr.clone()
             }
         }
 
-        impl Mul<$ty> for LinearExpr {
-            type Output = LinearExpr;
+        impl Mul<$ty> for super::LinearExpr {
+            type Output = super::LinearExpr;
 
             fn mul(mut self, scalar: $ty) -> Self::Output {
-                match coerce_coeff(scalar) {
+                match super::coerce_coeff(scalar) {
                     Ok(c) => {
                         self.scale_by(&c);
                         self
                     }
-                    Err(e) => LinearExpr::from_error(e),
+                    Err(e) => super::LinearExpr::from_error(e),
                 }
             }
         }
 
-        impl MulAssign<$ty> for LinearExpr {
+        impl MulAssign<$ty> for super::LinearExpr {
             fn mul_assign(&mut self, scalar: $ty) {
-                match coerce_coeff(scalar) {
+                match super::coerce_coeff(scalar) {
                     Ok(c) => self.scale_by(&c),
                     Err(e) => self.record_error(e),
                 }
@@ -313,87 +313,87 @@ macro_rules! impl_scalar_ops {
         }
 
         impl Add<$ty> for model::Var {
-            type Output = LinearExpr;
+            type Output = super::LinearExpr;
 
             fn add(self, scalar: $ty) -> Self::Output {
-                LinearExpr::from(self) + scalar
+                super::LinearExpr::from(self) + scalar
             }
         }
 
         impl Sub<$ty> for model::Var {
-            type Output = LinearExpr;
+            type Output = super::LinearExpr;
 
             fn sub(self, scalar: $ty) -> Self::Output {
-                LinearExpr::from(self) - scalar
+                super::LinearExpr::from(self) - scalar
             }
         }
 
         impl Add<model::Var> for $ty {
-            type Output = LinearExpr;
+            type Output = super::LinearExpr;
 
             fn add(self, var: model::Var) -> Self::Output {
-                LinearExpr::from(var) + self
+                super::LinearExpr::from(var) + self
             }
         }
 
         impl Sub<model::Var> for $ty {
-            type Output = LinearExpr;
+            type Output = super::LinearExpr;
 
             fn sub(self, var: model::Var) -> Self::Output {
-                match coerce_coeff(self) {
-                    Ok(c) => LinearExpr::constant(c) - var,
-                    Err(e) => LinearExpr::from_error(e),
+                match super::coerce_coeff(self) {
+                    Ok(c) => super::LinearExpr::constant(c) - var,
+                    Err(e) => super::LinearExpr::from_error(e),
                 }
             }
         }
 
-        impl Add<$ty> for LinearExpr {
-            type Output = LinearExpr;
+        impl Add<$ty> for super::LinearExpr {
+            type Output = super::LinearExpr;
 
             fn add(mut self, scalar: $ty) -> Self::Output {
-                match coerce_coeff(scalar) {
+                match super::coerce_coeff(scalar) {
                     Ok(c) => {
                         if self.error.is_none() {
                             self.constant = self.constant + c;
                         }
                         self
                     }
-                    Err(e) => LinearExpr::from_error(e),
+                    Err(e) => super::LinearExpr::from_error(e),
                 }
             }
         }
 
-        impl Sub<$ty> for LinearExpr {
-            type Output = LinearExpr;
+        impl Sub<$ty> for super::LinearExpr {
+            type Output = super::LinearExpr;
 
             fn sub(mut self, scalar: $ty) -> Self::Output {
-                match coerce_coeff(scalar) {
+                match super::coerce_coeff(scalar) {
                     Ok(c) => {
                         if self.error.is_none() {
                             self.constant = self.constant - c;
                         }
                         self
                     }
-                    Err(e) => LinearExpr::from_error(e),
+                    Err(e) => super::LinearExpr::from_error(e),
                 }
             }
         }
 
-        impl Add<LinearExpr> for $ty {
-            type Output = LinearExpr;
+        impl Add<super::LinearExpr> for $ty {
+            type Output = super::LinearExpr;
 
-            fn add(self, expr: LinearExpr) -> Self::Output {
+            fn add(self, expr: super::LinearExpr) -> Self::Output {
                 expr + self
             }
         }
 
-        impl Sub<LinearExpr> for $ty {
-            type Output = LinearExpr;
+        impl Sub<super::LinearExpr> for $ty {
+            type Output = super::LinearExpr;
 
-            fn sub(self, expr: LinearExpr) -> Self::Output {
-                match coerce_coeff(self) {
-                    Ok(c) => LinearExpr::constant(c) - expr,
-                    Err(e) => LinearExpr::from_error(e),
+            fn sub(self, expr: super::LinearExpr) -> Self::Output {
+                match super::coerce_coeff(self) {
+                    Ok(c) => super::LinearExpr::constant(c) - expr,
+                    Err(e) => super::LinearExpr::from_error(e),
                 }
             }
         }
@@ -412,30 +412,34 @@ impl_scalar_ops!(
 impl model::Var {
     /// Builds `self <= rhs`.
     #[must_use]
-    pub fn le(self, rhs: impl IntoRhs) -> LinearConstraint {
-        LinearExpr::from(self).le(rhs)
+    pub fn le(self, rhs: impl IntoRhs) -> constraints::LinearConstraint {
+        super::LinearExpr::from(self).le(rhs)
     }
 
     /// Builds `self >= rhs`.
     #[must_use]
-    pub fn ge(self, rhs: impl IntoRhs) -> LinearConstraint {
-        LinearExpr::from(self).ge(rhs)
+    pub fn ge(self, rhs: impl IntoRhs) -> constraints::LinearConstraint {
+        super::LinearExpr::from(self).ge(rhs)
     }
 
     /// Builds `self == rhs`.
     #[must_use]
-    pub fn eq(self, rhs: impl IntoRhs) -> LinearConstraint {
-        LinearExpr::from(self).eq(rhs)
+    pub fn eq(self, rhs: impl IntoRhs) -> constraints::LinearConstraint {
+        super::LinearExpr::from(self).eq(rhs)
     }
 
     /// Builds `lower <= self <= upper`.
-    pub fn between(self, lower: impl IntoCoeff, upper: impl IntoCoeff) -> LinearConstraint {
-        LinearExpr::from(self).between(lower, upper)
+    pub fn between(
+        self,
+        lower: impl IntoCoeff,
+        upper: impl IntoCoeff,
+    ) -> constraints::LinearConstraint {
+        super::LinearExpr::from(self).between(lower, upper)
     }
 
     /// Builds `self in range`.
     #[must_use]
-    pub fn in_range(self, range: impl bounds::ConstraintRange) -> LinearConstraint {
-        LinearExpr::from(self).in_range(range)
+    pub fn in_range(self, range: impl bounds::ConstraintRange) -> constraints::LinearConstraint {
+        super::LinearExpr::from(self).in_range(range)
     }
 }

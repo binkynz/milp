@@ -15,7 +15,6 @@ mod tokens;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_exact::number;
@@ -51,7 +50,7 @@ pub struct ParsedProblem {
     /// Optimization direction (`OBJ min` or `OBJ max`).
     pub sense: Sense,
     /// Nonzero objective terms keyed by zero-based variable index.
-    pub objective: BTreeMap<usize, BigRational>,
+    pub objective: BTreeMap<usize, num_rational::BigRational>,
     /// Linear axiom constraints in `CON` order.
     pub constraints: Vec<ParsedLine>,
 }
@@ -150,10 +149,11 @@ impl<'t> Checker<'t> {
             "max" => Sense::Maximise,
             other => return Err(format!("objective sense {other}")),
         };
-        let objective: BTreeMap<usize, BigRational> = Checker::terms(words, var_count)?
-            .into_iter()
-            .filter(|(_, coeff)| !coeff.is_zero())
-            .collect();
+        let objective: BTreeMap<usize, num_rational::BigRational> =
+            Checker::terms(words, var_count)?
+                .into_iter()
+                .filter(|(_, coeff)| !coeff.is_zero())
+                .collect();
 
         words.expect("CON")?;
         let con_count = words.index()?;
@@ -205,7 +205,7 @@ impl<'t> Checker<'t> {
 
         words.expect("SOL")?;
         let solutions = words.index()?;
-        let mut best: Option<BigRational> = None;
+        let mut best: Option<num_rational::BigRational> = None;
         for _ in 0..solutions {
             words.word()?;
             let point = Checker::terms(&mut words, variables)?;
@@ -225,7 +225,9 @@ impl<'t> Checker<'t> {
             let value = objective
                 .iter()
                 .filter_map(|(column, cost)| point.get(column).map(|at| cost * at))
-                .fold(BigRational::zero(), |total, term| total + term);
+                .fold(num_rational::BigRational::zero(), |total, term| {
+                    total + term
+                });
             best = Some(match best {
                 Some(best)
                     if (sense == Sense::Minimise && best <= value)
@@ -265,9 +267,12 @@ impl<'t> Checker<'t> {
 
     fn claimed(
         lines: &[(ParsedLine, BTreeSet<usize>)],
-        (sense, objective): (Sense, &BTreeMap<usize, BigRational>),
-        claim: Option<(Option<BigRational>, Option<BigRational>)>,
-        best: Option<BigRational>,
+        (sense, objective): (Sense, &BTreeMap<usize, num_rational::BigRational>),
+        claim: Option<(
+            Option<num_rational::BigRational>,
+            Option<num_rational::BigRational>,
+        )>,
+        best: Option<num_rational::BigRational>,
     ) -> Result<(), String> {
         let mut free = lines
             .iter()
@@ -361,7 +366,7 @@ impl<'t> Checker<'t> {
             (1, -1) => (right, left),
             _ => return Err("the split's assumptions are not opposite".to_owned()),
         };
-        let one = BigRational::from_integer(1.into());
+        let one = num_rational::BigRational::from_integer(1.into());
         let integral = below
             .terms()
             .iter()
@@ -395,7 +400,7 @@ impl<'t> Checker<'t> {
     fn terms(
         words: &mut Tokens<'_>,
         variables: usize,
-    ) -> Result<BTreeMap<usize, BigRational>, String> {
+    ) -> Result<BTreeMap<usize, num_rational::BigRational>, String> {
         let count = words.index()?;
         let mut terms = BTreeMap::new();
         for _ in 0..count {
@@ -411,7 +416,7 @@ impl<'t> Checker<'t> {
     fn constraint(
         words: &mut Tokens<'_>,
         variables: usize,
-        objective: &BTreeMap<usize, BigRational>,
+        objective: &BTreeMap<usize, num_rational::BigRational>,
     ) -> Result<ParsedLine, String> {
         words.word()?;
         let sign = match words.word()? {
@@ -474,11 +479,11 @@ impl Combined {
     /// consistent multiplier signs with each referenced constraint's sense.
     pub fn of(
         lines: &[(ParsedLine, BTreeSet<usize>)],
-        listed: &[(usize, BigRational)],
+        listed: &[(usize, num_rational::BigRational)],
         before: usize,
     ) -> Result<Combined, String> {
-        let mut terms: BTreeMap<usize, BigRational> = BTreeMap::new();
-        let mut rhs = BigRational::zero();
+        let mut terms: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
+        let mut rhs = num_rational::BigRational::zero();
         let mut assumed = BTreeSet::new();
         let (mut positive, mut negative) = (false, false);
         let mut seen = BTreeSet::new();
@@ -489,11 +494,13 @@ impl Combined {
             let (read, set) = lines
                 .get(*index)
                 .ok_or_else(|| format!("no line {index}"))?;
-            let signed = multiplier * BigRational::from_integer(read.sign().into());
+            let signed = multiplier * num_rational::BigRational::from_integer(read.sign().into());
             positive |= signed.is_positive();
             negative |= signed.is_negative();
             for (column, value) in read.terms() {
-                *terms.entry(*column).or_insert_with(BigRational::zero) += multiplier * value;
+                *terms
+                    .entry(*column)
+                    .or_insert_with(num_rational::BigRational::zero) += multiplier * value;
             }
             rhs += multiplier * read.rhs();
             assumed.extend(set.iter().copied());
@@ -546,13 +553,17 @@ impl Combined {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedLine {
     sign: i8,
-    rhs: BigRational,
-    terms: BTreeMap<usize, BigRational>,
+    rhs: num_rational::BigRational,
+    terms: BTreeMap<usize, num_rational::BigRational>,
 }
 
 impl ParsedLine {
     /// Creates a parsed constraint, stripping any zero coefficients.
-    pub fn new(sign: i8, rhs: BigRational, terms: BTreeMap<usize, BigRational>) -> ParsedLine {
+    pub fn new(
+        sign: i8,
+        rhs: num_rational::BigRational,
+        terms: BTreeMap<usize, num_rational::BigRational>,
+    ) -> ParsedLine {
         ParsedLine {
             sign,
             rhs,
@@ -569,12 +580,12 @@ impl ParsedLine {
     }
 
     /// Right-hand side rational value.
-    pub fn rhs(&self) -> &BigRational {
+    pub fn rhs(&self) -> &num_rational::BigRational {
         &self.rhs
     }
 
     /// Nonzero `(variable_index, coefficient)` map.
-    pub fn terms(&self) -> &BTreeMap<usize, BigRational> {
+    pub fn terms(&self) -> &BTreeMap<usize, num_rational::BigRational> {
         &self.terms
     }
 
@@ -604,12 +615,14 @@ impl ParsedLine {
     }
 
     /// Evaluates whether sparse `point` satisfies this constraint exactly.
-    pub fn holds(&self, point: &BTreeMap<usize, BigRational>) -> bool {
+    pub fn holds(&self, point: &BTreeMap<usize, num_rational::BigRational>) -> bool {
         let activity = self
             .terms
             .iter()
             .filter_map(|(column, value)| point.get(column).map(|at| value * at))
-            .fold(BigRational::zero(), |total, term| total + term);
+            .fold(num_rational::BigRational::zero(), |total, term| {
+                total + term
+            });
         match self.sign {
             1 => activity >= self.rhs,
             -1 => activity <= self.rhs,
@@ -624,9 +637,9 @@ pub enum ParsedReason {
     /// Assumption (`asm`).
     Asm,
     /// Linear combination (`lin`).
-    Lin(Vec<(usize, BigRational)>),
+    Lin(Vec<(usize, num_rational::BigRational)>),
     /// Rounded linear combination (`rnd`).
-    Rnd(Vec<(usize, BigRational)>),
+    Rnd(Vec<(usize, num_rational::BigRational)>),
     /// Disjunction discharge (`uns`).
     Uns {
         /// `(derived, assumption)` for the first branch.

@@ -1,16 +1,20 @@
 //! Built-in [`PresolveRule`] implementations for every canonical [`PresolveRuleId`].
 
 use milp_core::clock;
-use milp_model::ablation::{AblationOverrides, PresolveRuleId};
-use milp_model::kernel::structure::ImplicationTable;
+use milp_model::ablation;
+use milp_model::kernel::structure;
 
-use super::super::{
-    PassGate, PassYield, aggregate, clean, clique, component, indicator, probing, record, reduce,
-    trivial, working,
-};
-use super::{
-    CostClass, PresolveRule, PresolveRuleRegistry, ReductionYield, RuleContext, RuleStatus,
-};
+use super::super::aggregate;
+use super::super::clean;
+use super::super::clique;
+use super::super::component;
+use super::super::indicator;
+use super::super::probing;
+use super::super::record;
+use super::super::reduce;
+use super::super::trivial;
+use super::super::working;
+use super::PresolveRule;
 
 /// Bound-propagation, activity, GCD scaling, and cardinality fixpoint cleanup rule.
 pub(super) struct CleanRule;
@@ -79,9 +83,9 @@ impl WorkingSnapshot {
 fn finish_yield(
     before: WorkingSnapshot,
     ws: &working::Working,
-    status: RuleStatus,
-) -> Result<ReductionYield, record::PresolveError> {
-    Ok(ReductionYield {
+    status: super::RuleStatus,
+) -> Result<super::ReductionYield, record::PresolveError> {
+    Ok(super::ReductionYield {
         status,
         cols_removed: ws
             .log
@@ -134,58 +138,58 @@ fn finish_yield(
     })
 }
 
-fn map_progress(res: Result<bool, record::Contradiction>) -> RuleStatus {
+fn map_progress(res: Result<bool, record::Contradiction>) -> super::RuleStatus {
     match res {
-        Ok(progressed) => RuleStatus::Completed { progressed },
-        Err(c) => RuleStatus::Infeasible(c),
+        Ok(progressed) => super::RuleStatus::Completed { progressed },
+        Err(c) => super::RuleStatus::Infeasible(c),
     }
 }
 
 impl PresolveRule for CleanRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::Clean
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::Clean
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Cheap
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Cheap
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let status = match clean::run(working, ctx.acceptance, ctx.cancel, clock) {
-            Ok(true) => RuleStatus::Completed {
+            Ok(true) => super::RuleStatus::Completed {
                 progressed: working.log.records.len() > before.records_len
                     || working.log.counts.bounds_tightened > before.counts.bounds_tightened
                     || working.log.counts.rows_removed > before.counts.rows_removed
                     || working.log.counts.cols_removed > before.counts.cols_removed,
             },
-            Ok(false) => RuleStatus::Stopped,
-            Err(c) => RuleStatus::Infeasible(c),
+            Ok(false) => super::RuleStatus::Stopped,
+            Err(c) => super::RuleStatus::Infeasible(c),
         };
         finish_yield(before, working, status)
     }
 }
 
 impl PresolveRule for IndicatorRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::Indicator
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::Indicator
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Medium
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Medium
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let status = map_progress(indicator::run(
             working,
@@ -204,20 +208,20 @@ impl PresolveRule for IndicatorRule {
 }
 
 impl PresolveRule for TightenCoeffRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::TightenCoeff
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::TightenCoeff
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Cheap
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Cheap
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let status = map_progress(reduce::tighten_coefficients(working, ctx.cancel, clock));
         finish_yield(before, working, status)
@@ -225,20 +229,20 @@ impl PresolveRule for TightenCoeffRule {
 }
 
 impl PresolveRule for ParallelRowsRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::ParallelRows
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::ParallelRows
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Medium
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Medium
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let status = map_progress(reduce::merge_parallel_rows(working, ctx.cancel, clock));
         finish_yield(before, working, status)
@@ -246,20 +250,20 @@ impl PresolveRule for ParallelRowsRule {
 }
 
 impl PresolveRule for SubstEqRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::SubstEq
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::SubstEq
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Medium
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Medium
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let status = map_progress(aggregate::substitute_equalities_with_policy(
             working,
@@ -274,20 +278,20 @@ impl PresolveRule for SubstEqRule {
 }
 
 impl PresolveRule for ParallelColsRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::ParallelCols
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::ParallelCols
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Medium
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Medium
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let status = map_progress(reduce::merge_parallel_cols(
             working,
@@ -300,20 +304,20 @@ impl PresolveRule for ParallelColsRule {
 }
 
 impl PresolveRule for DualFixRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::DualFix
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::DualFix
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Cheap
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Cheap
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let status = map_progress(reduce::dual_fix_with_policy(
             working,
@@ -328,82 +332,82 @@ impl PresolveRule for DualFixRule {
 }
 
 impl PresolveRule for CliqueRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::Clique
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::Clique
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Expensive
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Expensive
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let status = match clique::run(working, ctx.acceptance, ctx.cancel, clock) {
             Ok(analysis) => {
                 let progressed = analysis.modified;
                 *ctx.clique_state = Some(analysis);
-                RuleStatus::Completed { progressed }
+                super::RuleStatus::Completed { progressed }
             }
-            Err(c) => RuleStatus::Infeasible(c),
+            Err(c) => super::RuleStatus::Infeasible(c),
         };
         finish_yield(before, working, status)
     }
 }
 
 impl PresolveRule for LinkGubsRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::LinkGubs
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::LinkGubs
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Expensive
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Expensive
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let Some(analysis) = ctx.clique_state.as_mut() else {
-            return Ok(ReductionYield::unchanged());
+            return Ok(super::ReductionYield::unchanged());
         };
         let before = WorkingSnapshot::capture(working);
         let was_modified = analysis.modified;
         let status = match clique::link_gubs(working, analysis, ctx.cancel, clock) {
-            Ok(()) => RuleStatus::Completed {
+            Ok(()) => super::RuleStatus::Completed {
                 progressed: (analysis.modified && !was_modified)
                     || working.log.records.len() > before.records_len,
             },
-            Err(c) => RuleStatus::Infeasible(c),
+            Err(c) => super::RuleStatus::Infeasible(c),
         };
         finish_yield(before, working, status)
     }
 }
 
 impl PresolveRule for ProbingRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::Probing
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::Probing
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Expensive
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Expensive
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let effort = u64::from(ctx.policy.budget.effort_factor.get());
-        let mut fallback_implications = ImplicationTable::new();
+        let mut fallback_implications = structure::ImplicationTable::new();
         let implications = match ctx.clique_state.as_mut() {
             Some(analysis) => &mut analysis.implications,
             None => &mut fallback_implications,
@@ -422,22 +426,22 @@ impl PresolveRule for ProbingRule {
 }
 
 impl PresolveRule for ImplicationSccRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::ImplicationScc
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::ImplicationScc
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Expensive
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Expensive
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let Some(analysis) = ctx.clique_state.as_ref() else {
-            return Ok(ReductionYield::unchanged());
+            return Ok(super::ReductionYield::unchanged());
         };
         let before = WorkingSnapshot::capture(working);
         let status = map_progress(clique::harvest_implication_scc(
@@ -452,20 +456,20 @@ impl PresolveRule for ImplicationSccRule {
 }
 
 impl PresolveRule for TrivialComponentsRule {
-    fn id(&self) -> PresolveRuleId {
-        PresolveRuleId::TrivialComponents
+    fn id(&self) -> ablation::PresolveRuleId {
+        ablation::PresolveRuleId::TrivialComponents
     }
 
-    fn cost_class(&self) -> CostClass {
-        CostClass::Medium
+    fn cost_class(&self) -> super::CostClass {
+        super::CostClass::Medium
     }
 
     fn run(
         &self,
         working: &mut working::Working,
-        ctx: &mut RuleContext<'_>,
+        ctx: &mut super::RuleContext<'_>,
         clock: &mut clock::DetClock,
-    ) -> Result<ReductionYield, record::PresolveError> {
+    ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
         let owned_decomp;
         let decomp = match ctx.decomposition {
@@ -483,10 +487,10 @@ impl PresolveRule for TrivialComponentsRule {
             ctx.cancel,
             clock,
         ) {
-            Ok(report) => RuleStatus::Completed {
+            Ok(report) => super::RuleStatus::Completed {
                 progressed: report.solved_trivial > 0,
             },
-            Err(c) => RuleStatus::Infeasible(c),
+            Err(c) => super::RuleStatus::Infeasible(c),
         };
         finish_yield(before, working, status)
     }
@@ -494,27 +498,32 @@ impl PresolveRule for TrivialComponentsRule {
 
 /// Runs the structural clique/GUB/probing/SCC sequence for one presolve round.
 pub(super) fn run_structure_phase(
-    registry: &PresolveRuleRegistry,
+    registry: &super::PresolveRuleRegistry,
     ws: &mut working::Working,
-    ctx: &mut RuleContext<'_>,
-    ablation: &AblationOverrides,
+    ctx: &mut super::RuleContext<'_>,
+    ablation: &ablation::AblationOverrides,
     round_and_effort: (usize, u32),
-    probing_gate: &mut PassGate,
+    probing_gate: &mut super::super::PassGate,
     clock: &mut clock::DetClock,
 ) -> Result<(bool, Option<record::Contradiction>), record::PresolveError> {
     let (round_idx, effort) = round_and_effort;
     ws.dirty.binary_dirty = false;
     let clique_nnz = ws.total_live_nnz().max(1);
     let clique_cap = super::super::presolve_pass_sub_ticks(clique_nnz, 2, effort);
-    if let Some(RuleStatus::Infeasible(c)) =
-        registry.run_step(PresolveRuleId::Clique, ws, ctx, ablation, clique_cap, clock)?
-    {
+    if let Some(super::RuleStatus::Infeasible(c)) = registry.run_step(
+        ablation::PresolveRuleId::Clique,
+        ws,
+        ctx,
+        ablation,
+        clique_cap,
+        clock,
+    )? {
         return Ok((false, Some(c)));
     }
     if !clock::CancelToken::any_cancelled(ctx.cancel)
         && !clock.is_frame_expired()
-        && let Some(RuleStatus::Infeasible(c)) = registry.run_step(
-            PresolveRuleId::LinkGubs,
+        && let Some(super::RuleStatus::Infeasible(c)) = registry.run_step(
+            ablation::PresolveRuleId::LinkGubs,
             ws,
             ctx,
             ablation,
@@ -528,25 +537,31 @@ pub(super) fn run_structure_phase(
     if ctx.policy.strengthen.is_on() && !clock.is_frame_expired() {
         let probe_cap = super::super::presolve_pass_sub_ticks(clique_nnz, 4, effort);
         if probing_gate.should_run(round_idx, super::super::ws_revision(ws))
-            && let Some(status) =
-                registry.run_step(PresolveRuleId::Probing, ws, ctx, ablation, probe_cap, clock)?
+            && let Some(status) = registry.run_step(
+                ablation::PresolveRuleId::Probing,
+                ws,
+                ctx,
+                ablation,
+                probe_cap,
+                clock,
+            )?
         {
             match status {
-                RuleStatus::Completed { progressed } => {
+                super::RuleStatus::Completed { progressed } => {
                     rerun_fast |= progressed;
                     probing_gate.record(
-                        PassYield::from_progress(progressed),
+                        super::super::PassYield::from_progress(progressed),
                         super::super::ws_revision(ws),
                     );
                 }
-                RuleStatus::Stopped => {}
-                RuleStatus::Infeasible(c) => return Ok((false, Some(c))),
+                super::RuleStatus::Stopped => {}
+                super::RuleStatus::Infeasible(c) => return Ok((false, Some(c))),
             }
         }
         if !clock::CancelToken::any_cancelled(ctx.cancel) && !clock.is_frame_expired() {
             let scc_cap = super::super::presolve_pass_sub_ticks(clique_nnz, 3, effort);
             if let Some(status) = registry.run_step(
-                PresolveRuleId::ImplicationScc,
+                ablation::PresolveRuleId::ImplicationScc,
                 ws,
                 ctx,
                 ablation,
@@ -554,9 +569,9 @@ pub(super) fn run_structure_phase(
                 clock,
             )? {
                 match status {
-                    RuleStatus::Completed { progressed } => rerun_fast |= progressed,
-                    RuleStatus::Stopped => {}
-                    RuleStatus::Infeasible(c) => return Ok((false, Some(c))),
+                    super::RuleStatus::Completed { progressed } => rerun_fast |= progressed,
+                    super::RuleStatus::Stopped => {}
+                    super::RuleStatus::Infeasible(c) => return Ok((false, Some(c))),
                 }
             }
         }

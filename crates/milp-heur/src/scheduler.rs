@@ -24,7 +24,9 @@ pub(crate) mod account;
 mod select;
 
 use milp_model::ablation;
-use milp_model::kernel::{dive::DiveArm, metrics, regime};
+use milp_model::kernel::dive;
+use milp_model::kernel::metrics;
+use milp_model::kernel::regime;
 use milp_model::policy;
 
 pub use self::account::{
@@ -33,7 +35,6 @@ pub use self::account::{
     SnapshotFreshness, SubMipCostSample, TreeCostModel, TreeSelectionRequest, capped_lns_useful,
     compute_improvement_frac_and_ppm, compute_improvement_ppm, tree_lp_axis_sub_ticks,
 };
-use self::account::{PoolCredits, apply_event_to_account, scale_sub_ticks};
 use crate::{self as heur, submip};
 
 const DEFAULT_LIVE_DIVE_WARMUP_NODE_LP_WU: u64 = 32_768;
@@ -48,12 +49,12 @@ pub struct HeurScheduler {
     ablation: ablation::AblationOverrides,
     accounts: [RuleAccount; heur::RuleFamily::COUNT],
     dive_family_account: RuleAccount,
-    live_dive_accounts: [RuleAccount; DiveArm::ALL.len()],
+    live_dive_accounts: [RuleAccount; dive::DiveArm::ALL.len()],
     deferred_root_fired: bool,
     tree_heur_work_sub_ticks: u64,
     live_dive_work_sub_ticks: u64,
     global_consecutive_misses: u32,
-    credits: PoolCredits,
+    credits: account::PoolCredits,
     incumbent_pool_len: usize,
 }
 
@@ -72,12 +73,12 @@ impl HeurScheduler {
             ablation: ablation::AblationOverrides::default(),
             accounts: [RuleAccount::default(); heur::RuleFamily::COUNT],
             dive_family_account: RuleAccount::default(),
-            live_dive_accounts: [RuleAccount::default(); DiveArm::ALL.len()],
+            live_dive_accounts: [RuleAccount::default(); dive::DiveArm::ALL.len()],
             deferred_root_fired: false,
             tree_heur_work_sub_ticks: 0,
             live_dive_work_sub_ticks: 0,
             global_consecutive_misses: 0,
-            credits: PoolCredits {
+            credits: account::PoolCredits {
                 std_sub_ticks: config.std_initial_credit_sub_ticks,
                 lns_sub_ticks: config.lns_initial_credit_sub_ticks,
                 live_dive_sub_ticks: config.live_dive_min_sub_ticks,
@@ -153,7 +154,7 @@ impl HeurScheduler {
 
         let w = regime.steering();
         let root_weight = 0.25 + 0.25 * w.normalized_gap;
-        let lp_ref = node_lp_sub.saturating_add(scale_sub_ticks(root_lp_sub, root_weight));
+        let lp_ref = node_lp_sub.saturating_add(account::scale_sub_ticks(root_lp_sub, root_weight));
 
         let urgency_blend =
             (0.40 * w.normalized_gap + 0.30 * w.primal_urgency + 0.30 * w.primal_weight)
@@ -163,17 +164,17 @@ impl HeurScheduler {
         let lns_share = self.config.lns_lp_share_min
             + (self.config.lns_lp_share_max - self.config.lns_lp_share_min) * urgency_blend;
 
-        let std_init = scale_sub_ticks(
+        let std_init = account::scale_sub_ticks(
             self.config.std_initial_credit_sub_ticks,
             0.35 + 0.65 * w.normalized_gap,
         );
-        let lns_init = scale_sub_ticks(
+        let lns_init = account::scale_sub_ticks(
             self.config.lns_initial_credit_sub_ticks,
             0.50 + 0.50 * w.normalized_gap,
         );
 
-        let std_pool_cap = std_init.saturating_add(scale_sub_ticks(lp_ref, std_share));
-        let lns_pool_cap = lns_init.saturating_add(scale_sub_ticks(lp_ref, lns_share));
+        let std_pool_cap = std_init.saturating_add(account::scale_sub_ticks(lp_ref, std_share));
+        let lns_pool_cap = lns_init.saturating_add(account::scale_sub_ticks(lp_ref, lns_share));
         self.credits.std_sub_ticks = std_pool_cap.saturating_sub(periodic_tree_heur_sub);
         self.credits.lns_sub_ticks = lns_pool_cap.saturating_sub(tree_sub_mip_sub);
 
@@ -182,7 +183,7 @@ impl HeurScheduler {
         let live_cap = self
             .config
             .live_dive_min_sub_ticks
-            .saturating_add(scale_sub_ticks(node_lp_sub, live_share));
+            .saturating_add(account::scale_sub_ticks(node_lp_sub, live_share));
         let workers = u64::try_from(num_workers.max(1)).unwrap_or(1);
         self.credits.live_dive_sub_ticks = (live_cap.saturating_sub(self.live_dive_work_sub_ticks)
             / workers)
@@ -293,7 +294,7 @@ impl HeurScheduler {
                         }
                     }
                     if matches!(r, heur::RuleFamily::Dive(_)) {
-                        apply_event_to_account(
+                        account::apply_event_to_account(
                             &mut self.dive_family_account,
                             true,
                             event,
@@ -302,12 +303,12 @@ impl HeurScheduler {
                     }
                 }
                 if let Some(acc) = self.accounts.get_mut(r.index()) {
-                    apply_event_to_account(acc, is_tree, event, self.config.roi_ema_alpha);
+                    account::apply_event_to_account(acc, is_tree, event, self.config.roi_ema_alpha);
                 }
             }
             RuleLane::LiveDive(arm) => {
                 if let Some(acc) = self.live_dive_accounts.get_mut(arm.index()) {
-                    apply_event_to_account(acc, false, event, self.config.roi_ema_alpha);
+                    account::apply_event_to_account(acc, false, event, self.config.roi_ema_alpha);
                 }
             }
         }
@@ -379,7 +380,7 @@ impl HeurScheduler {
 
     /// Returns the isolated live-node diving account record for `arm`.
     #[must_use]
-    pub fn live_dive_account(&self, arm: DiveArm) -> RuleAccount {
+    pub fn live_dive_account(&self, arm: dive::DiveArm) -> RuleAccount {
         self.live_dive_accounts
             .get(arm.index())
             .copied()
@@ -445,7 +446,7 @@ impl HeurScheduler {
     pub fn tree_family_average_work_sub_ticks(&self, rule: heur::RuleFamily) -> u64 {
         match rule {
             heur::RuleFamily::Dive(_) => {
-                let (work, calls) = DiveArm::ALL
+                let (work, calls) = dive::DiveArm::ALL
                     .iter()
                     .map(|&arm| self.account(heur::RuleFamily::Dive(arm)))
                     .fold((0_u64, 0_u64), |(w, c), acc| {

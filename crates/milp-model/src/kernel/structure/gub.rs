@@ -6,12 +6,11 @@ use milp_core::clock;
 use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
 
-use super::{CliqueRecord, CliqueSense, CliqueTable, GubLink, GubTable, Structure, link_column};
 use crate::kernel::model;
 
 pub(super) fn extract_structure_gubs(
     km: &model::Model,
-    out: &mut Structure,
+    out: &mut super::Structure,
     validity: validity::Validity,
     clock: &mut clock::DetClock,
 ) {
@@ -25,11 +24,11 @@ pub(super) fn extract_structure_gubs(
             return;
         }
         clock.record(clock::CounterFamily::Detection, 1);
-        if rec.sense == CliqueSense::ExactlyOne
+        if rec.sense == super::CliqueSense::ExactlyOne
             && let Some(first) = rec.members.first()
             && seen_gubs.insert((first.column, c_idx))
         {
-            out.gubs.insert(GubLink {
+            out.gubs.insert(super::GubLink {
                 target: first.column,
                 clique_index: c_idx,
                 support: rec.support,
@@ -87,7 +86,7 @@ pub(super) fn extract_structure_gubs(
                     find_covering_clique(row.id, only_nb.column, &bin_terms, &out.cliques, clock)
                 && seen_gubs.insert((only_nb.column, c_idx))
             {
-                out.gubs.insert(GubLink {
+                out.gubs.insert(super::GubLink {
                     target: only_nb.column,
                     clique_index: c_idx,
                     support: Some(row.id),
@@ -105,7 +104,7 @@ pub(super) fn extract_structure_gubs(
                 find_weighted_gub(row.id, &bin_terms, &out.cliques, &mut gub_scratch, clock)
                 && seen_gubs.insert((target, c_idx))
             {
-                out.gubs.insert(GubLink {
+                out.gubs.insert(super::GubLink {
                     target,
                     clique_index: c_idx,
                     support: Some(row.id),
@@ -165,7 +164,7 @@ impl CoverChoice {
 pub(super) fn find_weighted_gub(
     row_id: constraint::Id,
     bin_terms: &[model::CsrTerm],
-    cliques: &CliqueTable,
+    cliques: &super::CliqueTable,
     scratch: &mut WeightedGubScratch,
     clock: &mut clock::DetClock,
 ) -> Option<(column::Id, usize)> {
@@ -273,7 +272,7 @@ pub(super) fn find_weighted_gub(
             }
             let choice = CoverChoice {
                 rank: CoverRank {
-                    exactly_one: rec.sense == CliqueSense::ExactlyOne,
+                    exactly_one: rec.sense == super::CliqueSense::ExactlyOne,
                     tight: rec.members.len() == rest_len,
                     shortness: usize::MAX.saturating_sub(rec.members.len()),
                     row_supported: rec.support.is_some(),
@@ -293,7 +292,7 @@ pub(super) fn find_weighted_gub(
             continue;
         };
         let key = (
-            rec.sense == CliqueSense::ExactlyOne,
+            rec.sense == super::CliqueSense::ExactlyOne,
             rec.members.len() == rest_len,
             usize::MAX.saturating_sub(rec.members.len()),
             t.coeff.unsigned_abs(),
@@ -319,7 +318,10 @@ pub(super) fn find_weighted_gub(
 ///
 /// `sorted_terms` is `(column, term index)` sorted by column, and `rec.members` is in
 /// canonical sorted order (columns non-decreasing), so a single merge decides coverage.
-fn sole_uncovered_term(rec: &CliqueRecord, sorted_terms: &[(column::Id, usize)]) -> Option<usize> {
+fn sole_uncovered_term(
+    rec: &super::CliqueRecord,
+    sorted_terms: &[(column::Id, usize)],
+) -> Option<usize> {
     if rec
         .members
         .iter()
@@ -351,7 +353,7 @@ pub(super) fn find_covering_clique(
     row_id: constraint::Id,
     target: column::Id,
     bin_terms: &[model::CsrTerm],
-    cliques: &CliqueTable,
+    cliques: &super::CliqueTable,
     clock: &mut clock::DetClock,
 ) -> Option<usize> {
     if bin_terms.len() < 2 || clock.is_frame_expired() {
@@ -406,7 +408,7 @@ pub(super) fn find_covering_clique(
             continue;
         }
         let key = (
-            rec.sense == CliqueSense::ExactlyOne,
+            rec.sense == super::CliqueSense::ExactlyOne,
             rec.members.len() == bin_terms.len(),
             usize::MAX.saturating_sub(rec.members.len()),
             rec.support.is_some(),
@@ -424,7 +426,7 @@ pub(super) fn find_covering_clique(
     best.map(|(_, _, _, _, c_idx)| c_idx)
 }
 
-impl CliqueTable {
+impl super::CliqueTable {
     pub(super) fn retain_with_map<F: FnMut(validity::Validity) -> bool>(
         &mut self,
         mut pred: F,
@@ -443,14 +445,14 @@ impl CliqueTable {
         self.by_col.clear();
         for (idx, rec) in self.records.iter().enumerate() {
             for member in &rec.members {
-                link_column(&mut self.by_col, member.column, idx);
+                super::link_column(&mut self.by_col, member.column, idx);
             }
         }
         remap
     }
 }
 
-impl GubTable {
+impl super::GubTable {
     pub(super) fn retain_with_clique_map<F: FnMut(validity::Validity) -> bool>(
         &mut self,
         mut pred: F,

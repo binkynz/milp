@@ -8,10 +8,9 @@ use milp_core::space::node as space_node;
 use milp_model::kernel::{cut, cut_proof as pf};
 use milp_model::policy;
 
-use super::coarsen::update_proof_for_coarsening;
-use super::{BoundSides, Derivation, FallbackContext, RemainderSub, SubstitutedRemainders};
+use super::coarsen;
 
-impl Derivation {
+impl super::Derivation {
     /// Converts into an exact [`cut::Cut`] while guaranteeing coefficient dynamism is at most
     /// `max_dynamism` using safe power-of-two upward relaxation over column bounds.
     #[must_use]
@@ -19,13 +18,13 @@ impl Derivation {
         &self,
         slot: cut::SeparatorSlot,
         problem: &problem::Problem,
-        col_sides: &[BoundSides],
+        col_sides: &[super::BoundSides],
         proof: pf::CutProof,
         max_dynamism: u128,
     ) -> Option<cut::Cut> {
         self.build_cut_bounded_dynamism_with_fallback(
             slot,
-            FallbackContext {
+            super::FallbackContext {
                 problem,
                 bound_sides: col_sides,
                 lineage: None,
@@ -42,17 +41,17 @@ impl Derivation {
     pub(crate) fn build_cut_bounded_dynamism_with_fallback(
         &self,
         slot: cut::SeparatorSlot,
-        ctx: FallbackContext<'_>,
+        ctx: super::FallbackContext<'_>,
         proof: pf::CutProof,
         max_dynamism: u128,
-        mut fallback: impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
+        mut fallback: impl FnMut(column::Id, domain::Side) -> Option<super::RemainderSub>,
     ) -> Option<cut::Cut> {
         if max_dynamism == 0 || self.terms.is_empty() {
             return None;
         }
         let (reduced, gcd_div, gcd_mode) = self.gcd_reduce(ctx.problem)?;
         let all_reduced_int = reduced.all_integer(ctx.problem);
-        let gcd_proof = update_proof_for_coarsening(
+        let gcd_proof = coarsen::update_proof_for_coarsening(
             &proof,
             gcd_div,
             gcd_mode == pf::RoundMode::IntegerRounded,
@@ -78,10 +77,10 @@ impl Derivation {
     pub(super) fn build_cut_bounded_dynamism_with_fallback_inner(
         &self,
         slot: cut::SeparatorSlot,
-        ctx: FallbackContext<'_>,
+        ctx: super::FallbackContext<'_>,
         proof: pf::CutProof,
         max_dynamism: u128,
-        fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
+        fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<super::RemainderSub>,
     ) -> Option<cut::Cut> {
         if max_dynamism == 0 || self.terms.is_empty() {
             return None;
@@ -230,7 +229,7 @@ impl Derivation {
             if let Some(val) = sub_res.validity {
                 step_proof.validity = val;
             }
-            let Some(updated_proof) = update_proof_for_coarsening(
+            let Some(updated_proof) = coarsen::update_proof_for_coarsening(
                 &step_proof,
                 div,
                 rhs_rem != 0 && all_scaled_int,
@@ -253,12 +252,12 @@ impl Derivation {
 
     fn substitute_unbounded_remainders(
         &self,
-        bound_sides: &[BoundSides],
+        bound_sides: &[super::BoundSides],
         divisor: i128,
         proof: &pf::CutProof,
         lineage: Option<&space_node::Lineage>,
-        fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<RemainderSub>,
-    ) -> Option<SubstitutedRemainders> {
+        fallback: &mut impl FnMut(column::Id, domain::Side) -> Option<super::RemainderSub>,
+    ) -> Option<super::SubstitutedRemainders> {
         let needs_sub = divisor > 1
             && self.terms.iter().any(|&(col, coeff)| {
                 coeff.rem_euclid(divisor) != 0
@@ -267,7 +266,7 @@ impl Derivation {
                         .is_some_and(|s| s.exact_lower().is_none() && s.exact_upper().is_none())
             });
         if !needs_sub {
-            return Some(SubstitutedRemainders {
+            return Some(super::SubstitutedRemainders {
                 deriv: self.clone(),
                 extra_rows: Vec::new(),
                 extra_cols: Vec::new(),
@@ -345,7 +344,7 @@ impl Derivation {
         let raw: Vec<(column::Id, i128)> = working_terms.into_iter().collect();
         let deriv = Self::raw_exact(raw, working_upper)?;
 
-        Some(SubstitutedRemainders {
+        Some(super::SubstitutedRemainders {
             deriv,
             extra_rows,
             extra_cols,

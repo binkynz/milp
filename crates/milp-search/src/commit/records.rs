@@ -8,7 +8,7 @@ use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{conflict, estimate, metrics};
 
-use super::cache::ActiveGlobalFixingsCache;
+use super::cache;
 use crate::branch::{self, eval, pseudocost, reduced_costs, store};
 use crate::{self as search, epoch, node_tasks};
 
@@ -42,7 +42,7 @@ pub(crate) struct SharedTables {
 pub(crate) struct GlobalFixingsState {
     pub(crate) table: reduced_costs::GlobalFixingTable,
     pub(crate) rev: u64,
-    pub(super) active_cache: Mutex<Option<ActiveGlobalFixingsCache>>,
+    pub(super) active_cache: Mutex<Option<cache::ActiveGlobalFixingsCache>>,
     pub(crate) orig_fixings: Vec<reduced_costs::GlobalFixing>,
 }
 

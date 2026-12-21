@@ -4,25 +4,21 @@ use milp_core::{domain, problem, space};
 use milp_cuts::pool;
 use milp_model::policy;
 
-use super::heur_pass::{build_safe_reduced_cost_table, try_certify_unbounded_at_incumbent};
-use super::stage_cuts::Stage4Entry;
-use super::{
-    RootModelState, RootPrimalDual, RootReadyState, RootStageCtx, RootStageMut, RootStageOutcome,
-    RootTreeHandoff,
-};
+use super::heur_pass;
+use super::stage_cuts;
 use crate as search;
 use crate::branch::{reduced_costs, store, trail};
 
 pub(super) fn run_stage_handoff(
-    rctx: &RootStageCtx<'_>,
-    rmut: &mut RootStageMut<'_>,
-    entry: Stage4Entry,
-) -> Result<RootStageOutcome, search::SearchError> {
+    rctx: &super::RootStageCtx<'_>,
+    rmut: &mut super::RootStageMut<'_>,
+    entry: stage_cuts::Stage4Entry,
+) -> Result<super::RootStageOutcome, search::SearchError> {
     let ctx = rctx.ctx;
     let mip_policy = rctx.mip_policy;
     let active_level = ctx.objective.active_level;
 
-    let Stage4Entry {
+    let stage_cuts::Stage4Entry {
         before_lp_fixings,
         lowered,
         mut final_root_node,
@@ -39,7 +35,7 @@ pub(super) fn run_stage_handoff(
 
     if let Some(ref inc) = *rmut.best_incumbent
         && let Some(ref ray) = *rmut.candidate_ray
-        && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
+        && let Some(orig_ray) = heur_pass::try_certify_unbounded_at_incumbent(
             ctx,
             active_level,
             Some(ray),
@@ -49,7 +45,7 @@ pub(super) fn run_stage_handoff(
             (rmut.main_clk, rmut.global_clock),
         )
     {
-        return Ok(RootStageOutcome::Unbounded {
+        return Ok(super::RootStageOutcome::Unbounded {
             ray: Some(orig_ray),
             incumbent: Some(inc.clone()),
         });
@@ -60,10 +56,10 @@ pub(super) fn run_stage_handoff(
         && *lb >= inc.point.objective
         && !rctx.has_frac_lazy
     {
-        return Ok(RootStageOutcome::Optimal {
+        return Ok(super::RootStageOutcome::Optimal {
             dual_bound: inc.point.objective.clone(),
             incumbent: inc.clone(),
-            root_reduced_costs: build_safe_reduced_cost_table(
+            root_reduced_costs: heur_pass::build_safe_reduced_cost_table(
                 ctx,
                 root_rc_raw.as_ref(),
                 rmut.fixings,
@@ -72,8 +68,12 @@ pub(super) fn run_stage_handoff(
         });
     }
 
-    let safe_rc_table =
-        build_safe_reduced_cost_table(ctx, root_rc_raw.as_ref(), rmut.fixings, &before_lp_fixings);
+    let safe_rc_table = heur_pass::build_safe_reduced_cost_table(
+        ctx,
+        root_rc_raw.as_ref(),
+        rmut.fixings,
+        &before_lp_fixings,
+    );
 
     final_root_node.bound.lower = root_lb.clone();
     final_root_node.payload.basis = root_basis.clone();
@@ -157,26 +157,28 @@ pub(super) fn run_stage_handoff(
         })
         .unwrap_or_default();
 
-    Ok(RootStageOutcome::ReadyForTree(Box::new(RootReadyState {
-        model: RootModelState {
-            lowered,
-            root_basis,
-            root_primals: final_primals,
-            root_reduced_costs: safe_rc_table,
+    Ok(super::RootStageOutcome::ReadyForTree(Box::new(
+        super::RootReadyState {
+            model: super::RootModelState {
+                lowered,
+                root_basis,
+                root_primals: final_primals,
+                root_reduced_costs: safe_rc_table,
+            },
+            frontier,
+            bounds: super::RootPrimalDual {
+                best_dual_bound: root_lb,
+                incumbent: rmut.best_incumbent.take(),
+                verified_incumbents: std::mem::take(rmut.verified_incumbents),
+                candidate_ray: rmut.candidate_ray.take(),
+            },
+            handoff: super::RootTreeHandoff {
+                zero_root_flags,
+                root_deltas,
+                root_cuts,
+                initial_worker0_lp,
+            },
+            completion: suite_driver.take_completion_account(),
         },
-        frontier,
-        bounds: RootPrimalDual {
-            best_dual_bound: root_lb,
-            incumbent: rmut.best_incumbent.take(),
-            verified_incumbents: std::mem::take(rmut.verified_incumbents),
-            candidate_ray: rmut.candidate_ray.take(),
-        },
-        handoff: RootTreeHandoff {
-            zero_root_flags,
-            root_deltas,
-            root_cuts,
-            initial_worker0_lp,
-        },
-        completion: suite_driver.take_completion_account(),
-    })))
+    )))
 }

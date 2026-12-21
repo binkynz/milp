@@ -5,16 +5,15 @@ use milp_model::kernel::{metrics, regime, structure, trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use super::post_rule::{CompletionPassCfg, CutoffJumpCtx};
-use super::{HeurSuite, StageWorkSummary, SuiteStageRequest};
+use super::post_rule;
 use crate as heur;
 use crate::{adapter, dive, scheduler, suite_dispatch, verify};
 
-impl HeurSuite {
+impl super::HeurSuite {
     /// Runs the scheduled heuristic rules for one stage using an optional live LP session.
     pub fn run_rules_with_live_lp(
         &mut self,
-        req: SuiteStageRequest<'_>,
+        req: super::SuiteStageRequest<'_>,
         hints: dive::DiveHints<'_>,
         local_boxes: Option<&[trail::ColBox]>,
         mut live_lp: Option<&mut session::LpSession>,
@@ -47,7 +46,7 @@ impl HeurSuite {
             );
             self.lp_ctx.root_point = Some(cached);
         }
-        self.last_stage_work = StageWorkSummary::default();
+        self.last_stage_work = super::StageWorkSummary::default();
         self.last_delta = scheduler::SchedulerDelta::new();
         if self.heur_policy.enabled == policy::Switch::Off
             || clock.is_frame_expired()
@@ -378,7 +377,7 @@ impl HeurSuite {
                     &req,
                     live_lp.as_deref_mut(),
                     &mut skeletons,
-                    &CompletionPassCfg {
+                    &post_rule::CompletionPassCfg {
                         total_rules,
                         idx,
                         rule,
@@ -485,7 +484,7 @@ impl HeurSuite {
             {
                 ran_post_inc_cutoff = true;
                 self.maybe_run_post_inc_cutoff_jump(
-                    &CutoffJumpCtx {
+                    &post_rule::CutoffJumpCtx {
                         req: &req,
                         st,
                         hints,

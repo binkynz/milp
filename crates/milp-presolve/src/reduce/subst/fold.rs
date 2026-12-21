@@ -4,10 +4,6 @@ use milp_core::{clock, domain, problem, space};
 
 use super::super::super::{math, record, working};
 use super::super::{self as reduce, witness};
-use super::{
-    FoldDirection, MAX_SCALED_SUBSTITUTE_FILL, MAX_SUBSTITUTE_FILL, SubstitutionRecordKind,
-    apply_formula_substitution, build_formula, substitution_preserves_sparsity,
-};
 
 const MAX_FOLD_DEGREE: usize = 2;
 
@@ -30,22 +26,22 @@ pub(crate) fn fold_direction(
     coeff: i64,
     lower: Option<i128>,
     upper: Option<i128>,
-) -> Option<(i128, FoldDirection)> {
+) -> Option<(i128, super::FoldDirection)> {
     match (lower, upper) {
         (None, Some(hi)) => Some((
             hi,
             if coeff > 0 {
-                FoldDirection::Increase
+                super::FoldDirection::Increase
             } else {
-                FoldDirection::Decrease
+                super::FoldDirection::Decrease
             },
         )),
         (Some(lo), None) => Some((
             lo,
             if coeff > 0 {
-                FoldDirection::Decrease
+                super::FoldDirection::Decrease
             } else {
-                FoldDirection::Increase
+                super::FoldDirection::Increase
             },
         )),
         _ => None,
@@ -55,16 +51,16 @@ pub(crate) fn fold_direction(
 pub(crate) fn row_blocks_fold(
     other: &working::WorkingRow,
     other_coeff: i64,
-    dir: FoldDirection,
+    dir: super::FoldDirection,
 ) -> bool {
     if other.guard == working::Guard::Protected || other.shadow_of_indicator.is_some() {
         return true;
     }
     match dir {
-        FoldDirection::Increase => {
+        super::FoldDirection::Increase => {
             (other_coeff > 0 && other.upper.is_some()) || (other_coeff < 0 && other.lower.is_some())
         }
-        FoldDirection::Decrease => {
+        super::FoldDirection::Decrease => {
             (other_coeff > 0 && other.lower.is_some()) || (other_coeff < 0 && other.upper.is_some())
         }
     }
@@ -189,8 +185,8 @@ fn try_fold_continuous_slack(
         return Ok(false);
     };
     let cost_ok = match dir {
-        FoldDirection::Increase => cand.all_nonpos,
-        FoldDirection::Decrease => cand.all_nonneg,
+        super::FoldDirection::Increase => cand.all_nonpos,
+        super::FoldDirection::Decrease => cand.all_nonneg,
     };
     if !cost_ok {
         return Ok(false);
@@ -209,7 +205,7 @@ fn try_fold_continuous_slack(
         None => None,
     };
 
-    let Some(formula) = build_formula(
+    let Some(formula) = super::build_formula(
         ws,
         cand.col_slot,
         def_inc.coeff,
@@ -221,11 +217,11 @@ fn try_fold_continuous_slack(
     };
     if other_inc.is_some() {
         let max_fill = if formula.denom == 1 {
-            MAX_SUBSTITUTE_FILL
+            super::MAX_SUBSTITUTE_FILL
         } else {
-            MAX_SCALED_SUBSTITUTE_FILL
+            super::MAX_SCALED_SUBSTITUTE_FILL
         };
-        if !substitution_preserves_sparsity(def_row.terms.len(), MAX_FOLD_DEGREE, max_fill) {
+        if !super::substitution_preserves_sparsity(def_row.terms.len(), MAX_FOLD_DEGREE, max_fill) {
             return Ok(false);
         }
     }
@@ -233,12 +229,12 @@ fn try_fold_continuous_slack(
         return Ok(false);
     }
 
-    apply_formula_substitution(
+    super::apply_formula_substitution(
         ws,
         def_inc.row_idx,
         def_row.orig_id,
         formula,
-        SubstitutionRecordKind::SlackFold,
+        super::SubstitutionRecordKind::SlackFold,
         clock,
     )
 }

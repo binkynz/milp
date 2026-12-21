@@ -5,7 +5,6 @@ use milp_model::kernel::{metrics, regime, structure, trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use super::{HeurSuite, SuiteStageRequest, scale_sub_ticks};
 use crate as heur;
 use crate::{adapter, dive, scheduler, suite_dispatch, suite_pre_lp, verify};
 
@@ -28,17 +27,17 @@ pub(super) struct CompletionPassOut {
 }
 
 pub(super) struct CutoffJumpCtx<'a> {
-    pub(super) req: &'a SuiteStageRequest<'a>,
+    pub(super) req: &'a super::SuiteStageRequest<'a>,
     pub(super) st: &'a structure::Structure,
     pub(super) hints: dive::DiveHints<'a>,
     pub(super) local_boxes: Option<&'a [trail::ColBox]>,
     pub(super) nnz: usize,
 }
 
-impl HeurSuite {
+impl super::HeurSuite {
     pub(super) fn resolve_deferred_completions(
         &mut self,
-        req: &SuiteStageRequest<'_>,
+        req: &super::SuiteStageRequest<'_>,
         live_lp: Option<&mut session::LpSession>,
         skeletons: &mut Vec<verify::PendingSkeleton>,
         cfg: &CompletionPassCfg<'_>,
@@ -182,7 +181,7 @@ impl HeurSuite {
 
     pub(super) fn maybe_run_lock_fixing_submip(
         &mut self,
-        req: &SuiteStageRequest<'_>,
+        req: &super::SuiteStageRequest<'_>,
         rule: heur::RuleFamily,
         lock_partial_fixing: Option<adapter::LockFixingPartialFixing>,
         search_spent: &mut u64,
@@ -299,7 +298,7 @@ impl HeurSuite {
         }
         let nnz_u64 = u64::try_from(nnz).unwrap_or(1);
         let gap_factor = (0.25 + 0.75 * req.regime.steering().normalized_gap).clamp(0.25, 1.0);
-        let scaled_nnz_sub = scale_sub_ticks(
+        let scaled_nnz_sub = super::scale_sub_ticks(
             clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(4)),
             gap_factor,
         );

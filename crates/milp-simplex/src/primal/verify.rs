@@ -2,7 +2,7 @@
 
 use milp_core::clock;
 
-use super::{BLAND_BURST_LEN, Primal, RunEnv, acceptance};
+use super::acceptance;
 use crate::basis::{self, inverse, recovery, unscaled, verification};
 use crate::factor::policy as factor_policy;
 use crate::state::{self, domain, partition};
@@ -10,7 +10,7 @@ use crate::{dual, model, scale, session, slot, solve};
 
 const MAX_UNCONFIRMED_REFINES: u8 = 2;
 
-impl Primal {
+impl super::Primal {
     pub(crate) fn check(
         &mut self,
         basis: &mut basis::Basis,
@@ -34,7 +34,7 @@ impl Primal {
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
-        env: RunEnv<'_>,
+        env: super::RunEnv<'_>,
         exponent: i32,
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
@@ -58,7 +58,7 @@ impl Primal {
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
-        env: RunEnv<'_>,
+        env: super::RunEnv<'_>,
     ) -> Result<verification::Settlement, session::InvariantError> {
         let tolerances = basis.tolerances();
         let vars = state.partition().vars();
@@ -85,7 +85,7 @@ impl Primal {
                         partition::ColumnScope::All,
                     )?;
                     self.core.pricing.invalidate_shortlist(vars);
-                    self.stall.bland_remaining = BLAND_BURST_LEN;
+                    self.stall.bland_remaining = super::BLAND_BURST_LEN;
                     return Ok(verification::Settlement::Continue);
                 }
                 if let Some(settled) = self.refine_for_vertex(basis, state, &mut env, allowance)? {
@@ -123,7 +123,7 @@ impl Primal {
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
-        env: &mut RunEnv<'_>,
+        env: &mut super::RunEnv<'_>,
     ) -> Result<Option<verification::Settlement>, session::InvariantError> {
         let vars = state.partition().vars();
         if basis.inverse().status() == inverse::Status::Unfactored
@@ -156,7 +156,7 @@ impl Primal {
         &mut self,
         basis: &mut basis::Basis,
         state: &mut state::State,
-        env: &mut RunEnv<'_>,
+        env: &mut super::RunEnv<'_>,
         allowance: domain::Allowance,
     ) -> Result<Option<verification::Settlement>, session::InvariantError> {
         if self.verify.refine_attempts >= MAX_UNCONFIRMED_REFINES {
@@ -203,7 +203,7 @@ impl Primal {
             self.core
                 .phase
                 .price_phase1(basis, env.scaling, state, partition::ColumnScope::All)?;
-            self.stall.bland_remaining = BLAND_BURST_LEN;
+            self.stall.bland_remaining = super::BLAND_BURST_LEN;
         }
         self.core.pricing.invalidate_shortlist(vars);
         Ok(Some(verification::Settlement::Continue))
@@ -255,7 +255,7 @@ impl Primal {
                     .phase
                     .rebuild_from_primal(model, state, allowance)?
                 {
-                    let run_env = RunEnv {
+                    let run_env = super::RunEnv {
                         model,
                         scaling,
                         counters,
@@ -276,7 +276,7 @@ impl Primal {
                     )?;
                 }
                 self.core.pricing.invalidate_shortlist(vars);
-                self.stall.bland_remaining = BLAND_BURST_LEN;
+                self.stall.bland_remaining = super::BLAND_BURST_LEN;
                 Ok(None)
             }
         }

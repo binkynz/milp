@@ -14,8 +14,6 @@ use thiserror::Error;
 
 use milp_exact::number;
 
-use self::axiom::verify_axiom;
-use self::verify::{verify_claim_entailment, verify_derivation, verify_unsplit};
 use crate::index;
 use crate::problem::{self, column, constraint, objective, value};
 use crate::space::validity;
@@ -341,7 +339,7 @@ impl ProofDag {
 
             let assumptions = match step.kind() {
                 ProofStepKind::Axiom(source) => {
-                    verify_axiom(problem, *source, step.constraint(), step.id())?;
+                    axiom::verify_axiom(problem, *source, step.constraint(), step.id())?;
                     BTreeSet::new()
                 }
                 ProofStepKind::Assumption(AssumptionKind::Branch) => {
@@ -360,14 +358,14 @@ impl ProofDag {
                     set.insert(step.id());
                     set
                 }
-                ProofStepKind::Derived(deriv) => verify_derivation(
+                ProofStepKind::Derived(deriv) => verify::verify_derivation(
                     problem,
                     self.steps.as_slice(),
                     &open_assumptions,
                     step,
                     deriv,
                 )?,
-                ProofStepKind::Unsplit(unsplit) => verify_unsplit(
+                ProofStepKind::Unsplit(unsplit) => verify::verify_unsplit(
                     problem,
                     self.steps.as_slice(),
                     &open_assumptions,
@@ -401,7 +399,7 @@ impl ProofDag {
             }
         }
 
-        verify_claim_entailment(problem, root_step.constraint(), claim)
+        verify::verify_claim_entailment(problem, root_step.constraint(), claim)
     }
 }
 

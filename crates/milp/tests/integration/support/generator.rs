@@ -6,8 +6,6 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::Zero as _;
 use thiserror::Error;
 
@@ -742,7 +740,8 @@ pub fn verify_milp_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                     "oracle Optimal ({objectives:?}) but solver returned {out:?}"
                 )));
             };
-            let mut got: Vec<BigRational> = Vec::with_capacity(opt.objectives().len());
+            let mut got: Vec<num_rational::BigRational> =
+                Vec::with_capacity(opt.objectives().len());
             for obj in opt.objectives() {
                 got.push(
                     std::str::FromStr::from_str(&obj.to_string())
@@ -823,7 +822,7 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
     let cut_settings = settings::CutSettings::from_policy(cut_pol);
 
     let mut generated_cuts = Vec::new();
-    let mut safe_bound_after: Option<BigRational> = None;
+    let mut safe_bound_after: Option<num_rational::BigRational> = None;
 
     for _ in 0..3 {
         let model_ctx = separate::ModelContext::new(&problem, &st);
@@ -924,13 +923,16 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         oracle::BruteForce::with_limit(MAX_SMALL_CARDINALITY).solve(&small)
     {
         for (cut_idx, cut_obj) in generated_cuts.iter().enumerate() {
-            let mut act = BigRational::zero();
+            let mut act = num_rational::BigRational::zero();
             for &(col_id, coeff) in cut_obj.terms() {
                 if let Some(val) = values.get(col_id.slot()) {
-                    act += val * BigRational::from_integer(BigInt::from(coeff));
+                    act += val
+                        * num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
                 }
             }
-            if act > BigRational::from_integer(BigInt::from(cut_obj.upper())) {
+            if act
+                > num_rational::BigRational::from_integer(num_bigint::BigInt::from(cut_obj.upper()))
+            {
                 return Err(FuzzFailure::Cut(format!(
                     "cut #{cut_idx} ({:?} <= {}) violated optimal mixed point {values:?} (lhs={act})",
                     cut_obj.terms(),
@@ -1001,8 +1003,8 @@ pub fn verify_vipr_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
     match (&expected, &out) {
         (oracle::OracleOutcome::Infeasible, outcome::Outcome::Infeasible(_)) => {}
         (oracle::OracleOutcome::Optimal { objectives, .. }, outcome::Outcome::Optimal(opt)) => {
-            let got: BigRational = std::str::FromStr::from_str(&opt.objective().to_string())
-                .map_err(|e| {
+            let got: num_rational::BigRational =
+                std::str::FromStr::from_str(&opt.objective().to_string()).map_err(|e| {
                     FuzzFailure::Vipr(format!("invalid rational {}: {e}", opt.objective()))
                 })?;
             if Some(&got) != objectives.first() {

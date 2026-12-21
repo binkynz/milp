@@ -1,6 +1,5 @@
 //! Tidying, dense detection, summary-bitset sorting, and key extraction for [`Scattered`].
 
-use super::{Index, MemberBitmap, Pattern, Scattered};
 use crate::sparse::bitmap;
 use crate::{index, policy};
 
@@ -61,14 +60,14 @@ fn tidy_member_word<I: index::Key>(
     }
 }
 
-impl<I: index::Key + Ord> Scattered<I> {
+impl<I: index::Key + Ord> super::Scattered<I> {
     // Puts the pattern in slot order and drops entries that cancelled. A tracked pattern is
     // ordered by a pass over its members' words when it holds enough entries a word, else by a
     // sort; an untracked one is rebuilt by a scan of the values, which finds the same keys in the
     // same order: outside the pattern every value is zero. All three keep a NaN, which compares
     // false, so that the checks downstream see it.
     pub(crate) fn tidy(&mut self) {
-        if self.tracking == Index::Exact {
+        if self.tracking == super::Index::Exact {
             let words =
                 bitmap::Bitmap::words_for(u32::try_from(self.value.len()).unwrap_or(u32::MAX));
             let s_words = words.div_ceil(bitmap::Bitmap::BITS as usize);
@@ -160,19 +159,19 @@ impl<I: index::Key + Ord> Scattered<I> {
                 base = base.saturating_add(bitmap::Bitmap::BITS);
             }
             self.member_state = if self.index.is_empty() {
-                MemberBitmap::Clear
+                super::MemberBitmap::Clear
             } else {
-                MemberBitmap::Populated
+                super::MemberBitmap::Populated
             };
             self.dense_count = 0;
-            self.tracking = Index::Exact;
+            self.tracking = super::Index::Exact;
         }
-        self.pattern = Pattern::Tidy;
+        self.pattern = super::Pattern::Tidy;
     }
 
     pub(crate) fn promote_listed_to_exact(&mut self) {
         self.restore_member();
-        self.tracking = Index::Exact;
+        self.tracking = super::Index::Exact;
     }
 
     fn sort_and_retain_exact(&mut self) {
@@ -201,7 +200,7 @@ impl<I: index::Key + Ord> Scattered<I> {
         let k = self.index.len();
         let s_words = self.member.words().div_ceil(bitmap::Bitmap::BITS as usize);
         if k > Self::MIN_HIER_ENTRIES
-            && self.member_state == MemberBitmap::Clear
+            && self.member_state == super::MemberBitmap::Clear
             && s_words <= k.saturating_mul(Self::SUMMARY_WORDS_PER_ENTRY)
         {
             if self.sort_summary.len() < s_words {
@@ -262,8 +261,8 @@ impl<I: index::Key + Ord> Scattered<I> {
             self.index.sort_unstable();
         }
         self.dense_count = 0;
-        self.tracking = Index::Listed;
-        self.pattern = Pattern::Tidy;
+        self.tracking = super::Index::Listed;
+        self.pattern = super::Pattern::Tidy;
     }
 
     // Rebuilds a sorted `Index::Listed` key list from a dense vector whose entries are already
@@ -304,14 +303,14 @@ impl<I: index::Key + Ord> Scattered<I> {
             }
         }
         self.dense_count = 0;
-        self.tracking = Index::Listed;
-        self.pattern = Pattern::Tidy;
+        self.tracking = super::Index::Listed;
+        self.pattern = super::Pattern::Tidy;
     }
 
     // Tidies a dense-written vector in place and records every kept key in ascending slot order
     // (`Index::Listed`) without populating `member`, for solve outputs that are only read.
     pub(crate) fn tidy_listed_from_dense(&mut self) {
-        if self.tracking == Index::Exact {
+        if self.tracking == super::Index::Exact {
             self.tidy();
             return;
         }
@@ -354,8 +353,8 @@ impl<I: index::Key + Ord> Scattered<I> {
             }
         }
         self.dense_count = 0;
-        self.tracking = Index::Listed;
-        self.pattern = Pattern::Tidy;
+        self.tracking = super::Index::Listed;
+        self.pattern = super::Pattern::Tidy;
     }
 
     // Drops sub-tolerance entries from a dense-written vector without populating `member`. While
@@ -363,7 +362,7 @@ impl<I: index::Key + Ord> Scattered<I> {
     // (`Index::Listed`) so downstream scans touch only nonzeros; once denser, switches to a
     // branchless count-only loop (`Index::Lost`) to avoid writing a huge index vector.
     pub(crate) fn tidy_dense(&mut self) {
-        if self.tracking == Index::Exact {
+        if self.tracking == super::Index::Exact {
             self.tidy();
             return;
         }
@@ -409,7 +408,7 @@ impl<I: index::Key + Ord> Scattered<I> {
         }
         if indexing {
             self.dense_count = 0;
-            self.tracking = Index::Listed;
+            self.tracking = super::Index::Listed;
         } else if count.saturating_mul(4) < self.value.len() {
             // Post-cancellation sparsity is below 1/4 even when sampling saw dense entries;
             // recover `Index::Listed` so downstream CHUZC and dual updates remain O(nnz).
@@ -417,9 +416,9 @@ impl<I: index::Key + Ord> Scattered<I> {
             return;
         } else {
             self.dense_count = count;
-            self.tracking = Index::Lost;
+            self.tracking = super::Index::Lost;
         }
-        self.pattern = Pattern::Tidy;
+        self.pattern = super::Pattern::Tidy;
     }
 
     // Whether a large dense vector samples at least `min_hits` out of 512 above tolerance.
@@ -438,8 +437,8 @@ impl<I: index::Key + Ord> Scattered<I> {
     // Completes a dense-only tidy pass whose nonzero entries are already in `self.value`.
     pub(crate) fn finish_dense_only_tidy(&mut self, count: usize) {
         self.dense_count = count;
-        self.tracking = Index::Lost;
-        self.pattern = Pattern::Tidy;
+        self.tracking = super::Index::Lost;
+        self.pattern = super::Pattern::Tidy;
     }
 
     // Zeroes sub-tolerance entries in `self.value` and pushes kept `(key, value)` pairs in

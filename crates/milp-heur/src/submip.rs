@@ -9,8 +9,6 @@
 //! Follows Danna, Rothberg, and Le Pape (2005), *Exploring Relaxation Induced
 //! Neighborhoods to Improve MIP Solutions*, Mathematical Programming 102(1):71-90.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
 use milp_core::{clock, domain, problem};
@@ -18,7 +16,6 @@ use milp_exact::number;
 use milp_model::kernel::model;
 use milp_model::policy;
 
-use self::build::{build_sub_model, compute_cutoff_bound_i64};
 pub use self::runner::{
     SubMipExtraInput, SubMipOutcome, SubMipReach, SubMipSearchMode, SubSolveRequest,
     SubSolveRunner, WarmBasisHint,
@@ -113,7 +110,7 @@ impl ProjectedSubModel {
         extra_cols: &[problem::column::Column],
         frame: &mut clock::ClockFrame<'_>,
     ) -> Result<Option<Self>, heur::HeurError> {
-        build_sub_model(km, spec, extra_cols, frame)
+        build::build_sub_model(km, spec, extra_cols, frame)
     }
 
     /// Returns the projected sub-problem formulation.
@@ -148,7 +145,7 @@ impl ProjectedSubModel {
                 .columns()
                 .get(t.column.slot())
                 .is_some_and(|c| c.integrality == problem::column::Integrality::Integer)
-        }) && compute_cutoff_bound_i64(orig_km, &self.fixed_dense, spec).is_some()
+        }) && build::compute_cutoff_bound_i64(orig_km, &self.fixed_dense, spec).is_some()
     }
 
     /// Maps a point in projected sub-problem coordinates back to `orig_km` and verifies
@@ -284,7 +281,7 @@ fn evaluate_override_objective(
     cand_values: &[number::Rational],
     ovr: &[(problem::column::Id, i64)],
 ) -> number::Rational {
-    let mut acc = BigRational::zero();
+    let mut acc = num_rational::BigRational::zero();
     for &(col, coeff) in ovr {
         if coeff == 0 {
             continue;
@@ -298,7 +295,7 @@ fn evaluate_override_objective(
                 .and_then(|pc| proj_rats.get(pc))
         };
         if let Some(v) = val_opt {
-            acc += v.to_big_rational() * BigInt::from(coeff);
+            acc += v.to_big_rational() * num_bigint::BigInt::from(coeff);
         }
     }
 

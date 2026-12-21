@@ -31,15 +31,6 @@ mod seed;
 #[cfg(test)]
 mod tests;
 
-use breakout::{BreakoutTarget, run_breakout_repair};
-use guard::{GuardGraph, RunMemo};
-use pass::{
-    FailedCompletion, InLoopCompletion, WalkPassContext, WalkPassOutcome, complete_walk_skeleton,
-    remaining_search_budget, run_walk_sat_pass_with_completion, walk_sat_completion_cap_sub,
-};
-use rows::{CutoffRow, EqZeroTable, HubCover, JumpScores, StampSet};
-use seed::choose_best_seed;
-
 pub(super) const JUMP_LARGEST_VIOL: i128 = 1_i128 << 50;
 pub(super) const JUMP_LARGEST_COEFF: i128 = 1_i128 << 40;
 pub(super) const JUMP_WEIGHT_CAP: u64 = 1_u64 << 20;
@@ -131,19 +122,19 @@ struct WalkProblem<'a> {
     active_slot: usize,
     boxes: &'a [trail::ColBox],
     obj_coeffs: &'a [i64],
-    guard: &'a GuardGraph,
+    guard: &'a guard::GuardGraph,
 }
 
 struct WalkPenalty {
     lin_weights: Vec<u64>,
-    cutoff: Option<CutoffRow>,
-    scores: JumpScores,
+    cutoff: Option<rows::CutoffRow>,
+    scores: rows::JumpScores,
 }
 
 struct WalkScratch {
-    eq_zeros: Option<EqZeroTable>,
-    hub_cover: HubCover,
-    visited: StampSet,
+    eq_zeros: Option<rows::EqZeroTable>,
+    hub_cover: rows::HubCover,
+    visited: rows::StampSet,
     skipped_ind_card: Vec<usize>,
     skipped_cut: Vec<usize>,
 }
@@ -271,7 +262,7 @@ pub(super) fn run_walk_sat_inner(
 
     let is_mixed = verify::has_continuous_columns(km);
     let in_loop_completion = if is_mixed && !opts.defer_completion {
-        Some(InLoopCompletion {
+        Some(pass::InLoopCompletion {
             lp_policy,
             source: target.source,
             rule: target.rule,
@@ -304,7 +295,7 @@ pub(super) fn run_walk_sat_inner(
         WalkSatSeed::Explicit(_) => {
             let relaxed = verify::relaxation_values(km, None);
             let mut sframe = clock.push_frame_sub_ticks(
-                remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
+                pass::remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
                     .unwrap_or(u64::MAX / 4)
                     .max(1),
             );
@@ -313,14 +304,14 @@ pub(super) fn run_walk_sat_inner(
                 u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
             );
             let chosen =
-                choose_best_seed(km, st, &boxes, &obj_coeffs, &relaxed, false, &mut sframe);
+                seed::choose_best_seed(km, st, &boxes, &obj_coeffs, &relaxed, false, &mut sframe);
             let _ = sframe.finish();
             chosen
         }
         WalkSatSeed::Relaxation(relaxation) => {
             let relaxed = verify::relaxation_values(km, relaxation);
             let mut sframe = clock.push_frame_sub_ticks(
-                remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
+                pass::remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
                     .unwrap_or(u64::MAX / 4)
                     .max(1),
             );
@@ -328,7 +319,7 @@ pub(super) fn run_walk_sat_inner(
                 clock::CounterFamily::Scan,
                 u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
             );
-            let chosen = choose_best_seed(
+            let chosen = seed::choose_best_seed(
                 km,
                 st,
                 &boxes,
@@ -348,80 +339,88 @@ pub(super) fn run_walk_sat_inner(
 
     let is_mixed_feas = is_mixed && matches!(mode, WalkSatMode::Feasibility);
     let is_feas = matches!(mode, WalkSatMode::Feasibility);
-    let relaxed_schedule: &[(row_eval::RowFilterMode, PassSeed, u64, FailedCompletion)] =
-        if is_mixed_feas {
-            &[
-                (
-                    row_eval::RowFilterMode::WidenedContinuous,
-                    PassSeed::Walk,
-                    0,
-                    FailedCompletion::EndPass,
-                ),
-                (
-                    row_eval::RowFilterMode::WidenedContinuous,
-                    PassSeed::LpFree,
-                    0x0001_0001,
-                    FailedCompletion::EndPass,
-                ),
-                (
-                    row_eval::RowFilterMode::AllColumns,
-                    PassSeed::Zero,
-                    0x0002_0002,
-                    FailedCompletion::Perturb,
-                ),
-                (
-                    row_eval::RowFilterMode::PureIntegerRows,
-                    PassSeed::Walk,
-                    0x0003_0003,
-                    FailedCompletion::Perturb,
-                ),
-            ]
-        } else {
-            &[
-                (
-                    row_eval::RowFilterMode::WidenedContinuous,
-                    PassSeed::Walk,
-                    0,
-                    FailedCompletion::Perturb,
-                ),
-                (
-                    row_eval::RowFilterMode::WidenedContinuous,
-                    PassSeed::LpFree,
-                    0x0001_0001,
-                    FailedCompletion::Perturb,
-                ),
-            ]
-        };
-    let lp_free_schedule: &[(row_eval::RowFilterMode, PassSeed, u64, FailedCompletion)] =
-        if is_mixed_feas {
-            &[
-                (
-                    row_eval::RowFilterMode::WidenedContinuous,
-                    PassSeed::Walk,
-                    0,
-                    FailedCompletion::EndPass,
-                ),
-                (
-                    row_eval::RowFilterMode::AllColumns,
-                    PassSeed::Zero,
-                    0x0002_0002,
-                    FailedCompletion::Perturb,
-                ),
-                (
-                    row_eval::RowFilterMode::PureIntegerRows,
-                    PassSeed::Walk,
-                    0x0003_0003,
-                    FailedCompletion::Perturb,
-                ),
-            ]
-        } else {
-            &[(
+    let relaxed_schedule: &[(
+        row_eval::RowFilterMode,
+        PassSeed,
+        u64,
+        pass::FailedCompletion,
+    )] = if is_mixed_feas {
+        &[
+            (
                 row_eval::RowFilterMode::WidenedContinuous,
                 PassSeed::Walk,
                 0,
-                FailedCompletion::Perturb,
-            )]
-        };
+                pass::FailedCompletion::EndPass,
+            ),
+            (
+                row_eval::RowFilterMode::WidenedContinuous,
+                PassSeed::LpFree,
+                0x0001_0001,
+                pass::FailedCompletion::EndPass,
+            ),
+            (
+                row_eval::RowFilterMode::AllColumns,
+                PassSeed::Zero,
+                0x0002_0002,
+                pass::FailedCompletion::Perturb,
+            ),
+            (
+                row_eval::RowFilterMode::PureIntegerRows,
+                PassSeed::Walk,
+                0x0003_0003,
+                pass::FailedCompletion::Perturb,
+            ),
+        ]
+    } else {
+        &[
+            (
+                row_eval::RowFilterMode::WidenedContinuous,
+                PassSeed::Walk,
+                0,
+                pass::FailedCompletion::Perturb,
+            ),
+            (
+                row_eval::RowFilterMode::WidenedContinuous,
+                PassSeed::LpFree,
+                0x0001_0001,
+                pass::FailedCompletion::Perturb,
+            ),
+        ]
+    };
+    let lp_free_schedule: &[(
+        row_eval::RowFilterMode,
+        PassSeed,
+        u64,
+        pass::FailedCompletion,
+    )] = if is_mixed_feas {
+        &[
+            (
+                row_eval::RowFilterMode::WidenedContinuous,
+                PassSeed::Walk,
+                0,
+                pass::FailedCompletion::EndPass,
+            ),
+            (
+                row_eval::RowFilterMode::AllColumns,
+                PassSeed::Zero,
+                0x0002_0002,
+                pass::FailedCompletion::Perturb,
+            ),
+            (
+                row_eval::RowFilterMode::PureIntegerRows,
+                PassSeed::Walk,
+                0x0003_0003,
+                pass::FailedCompletion::Perturb,
+            ),
+        ]
+    } else {
+        &[(
+            row_eval::RowFilterMode::WidenedContinuous,
+            PassSeed::Walk,
+            0,
+            pass::FailedCompletion::Perturb,
+        )]
+    };
     // Each pass gets the unspent search budget and ends on its idle rule; the first candidate
     // stops the schedule. Under `RelaxedPassReserve::ReserveLpFree`, Pass 0 is capped at one
     // third so the LP-free fallback (including any partial `pre_lp_seed`) still receives two-thirds
@@ -433,18 +432,19 @@ pub(super) fn run_walk_sat_inner(
     };
 
     let mut pending_skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    let mut memo = RunMemo::default();
+    let mut memo = guard::RunMemo::default();
     for (pass_idx, &(row_mode, pass_seed, rng_salt, on_failed_completion)) in
         schedule.iter().enumerate()
     {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        let rem_search = match remaining_search_budget(search_cap_sub_ticks, frame_start, clock) {
-            Some(0) => break,
-            Some(rem) => rem,
-            None => u64::MAX / 4,
-        };
+        let rem_search =
+            match pass::remaining_search_budget(search_cap_sub_ticks, frame_start, clock) {
+                Some(0) => break,
+                Some(rem) => rem,
+                None => u64::MAX / 4,
+            };
         let pass_cap_sub_ticks = if pass_idx == 0
             && is_feas
             && has_lp_relaxation
@@ -468,7 +468,7 @@ pub(super) fn run_walk_sat_inner(
                         clock::CounterFamily::Scan,
                         u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
                     );
-                    let lp_free = choose_best_seed(
+                    let lp_free = seed::choose_best_seed(
                         km,
                         st,
                         &boxes,
@@ -492,7 +492,7 @@ pub(super) fn run_walk_sat_inner(
                     .collect()
             }
         };
-        let ctx = WalkPassContext {
+        let ctx = pass::WalkPassContext {
             km,
             st,
             active_slot: opts.active_slot,
@@ -505,7 +505,7 @@ pub(super) fn run_walk_sat_inner(
             rng_salt,
             on_failed_completion,
         };
-        match run_walk_sat_pass_with_completion(
+        match pass::run_walk_sat_pass_with_completion(
             &ctx,
             pass_vals,
             in_loop_completion,
@@ -513,11 +513,13 @@ pub(super) fn run_walk_sat_inner(
             cancel,
             clock,
         )? {
-            WalkPassOutcome::Candidate(cand) => return Ok(verify::RuleOutcome::Candidate(cand)),
-            WalkPassOutcome::Skeleton(vals)
+            pass::WalkPassOutcome::Candidate(cand) => {
+                return Ok(verify::RuleOutcome::Candidate(cand));
+            }
+            pass::WalkPassOutcome::Skeleton(vals)
                 if first_try(km, &vals, &mut memo.tried_int_hashes, clock) =>
             {
-                match complete_walk_skeleton(km, &vals, lp_policy, target, cancel, clock)? {
+                match pass::complete_walk_skeleton(km, &vals, lp_policy, target, cancel, clock)? {
                     verify::RuleOutcome::Candidate(cand) => {
                         return Ok(verify::RuleOutcome::Candidate(cand));
                     }
@@ -529,7 +531,7 @@ pub(super) fn run_walk_sat_inner(
                     verify::RuleOutcome::None => {}
                 }
             }
-            WalkPassOutcome::Skeleton(_) | WalkPassOutcome::None => {}
+            pass::WalkPassOutcome::Skeleton(_) | pass::WalkPassOutcome::None => {}
         }
         if !pending_skeletons.is_empty() {
             if is_mixed_feas {
@@ -548,11 +550,11 @@ pub(super) fn run_walk_sat_inner(
         && is_feas
         && !clock.is_frame_expired()
         && !clock::CancelToken::any_cancelled(cancel)
-        && let Some(b_cap) = remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
+        && let Some(b_cap) = pass::remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
             .map_or(Some(u64::MAX / 4), |r| (r > 0).then_some(r))
         && let Some(repaired) = {
-            run_breakout_repair(
-                &BreakoutTarget {
+            breakout::run_breakout_repair(
+                &breakout::BreakoutTarget {
                     km,
                     boxes: &boxes,
                     obj_coeffs: &obj_coeffs,
@@ -566,7 +568,7 @@ pub(super) fn run_walk_sat_inner(
         }
         && first_try(km, &repaired, &mut memo.tried_int_hashes, clock)
     {
-        match complete_walk_skeleton(km, &repaired, lp_policy, target, cancel, clock)? {
+        match pass::complete_walk_skeleton(km, &repaired, lp_policy, target, cancel, clock)? {
             verify::RuleOutcome::Candidate(cand) => {
                 return Ok(verify::RuleOutcome::Candidate(cand));
             }
@@ -622,7 +624,7 @@ pub(super) fn walk_completion_reserve_sub(
     if !verify::has_continuous_columns(km) {
         return None;
     }
-    let one_completion = walk_sat_completion_cap_sub(
+    let one_completion = pass::walk_sat_completion_cap_sub(
         km.total_nnz(),
         km.num_cols(),
         lp_policy.node_work_cap.sub_ticks(),

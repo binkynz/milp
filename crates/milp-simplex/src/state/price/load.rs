@@ -1,12 +1,11 @@
 //! Dual loading and reduced-cost recomputation with plain or compensated dot products.
 
-use super::Price;
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::{cost, partition};
 use crate::{scale, session, slot};
 
-impl Price {
+impl super::Price {
     // Takes y = B⁻ᵀc_B and recomputes reduced costs for columns matching `scope`.
     pub(crate) fn load_scoped(
         &mut self,

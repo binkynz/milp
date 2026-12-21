@@ -14,9 +14,6 @@ mod slice;
 
 use milp_core::{clock, problem};
 
-use self::slice::{
-    AnalyzeOutcome, FoldTerms, analyze_row, build_problem_slice, fixed_box_value, fold_fixed_terms,
-};
 use super::{trivial, working};
 
 /// Fixed column assignment discovered before partitioning active connected components.
@@ -362,10 +359,10 @@ fn decompose_with_policy(
         let Some(row) = ws.form.rows.get_mut(r_idx) else {
             continue;
         };
-        match analyze_row(row, &ws.cols.boxes, &ws.cols.opens, clock) {
-            AnalyzeOutcome::Ok => {}
-            AnalyzeOutcome::Infeasible => return ProblemDecomposition::Infeasible,
-            AnalyzeOutcome::Overflow => return ProblemDecomposition::Bypassed,
+        match slice::analyze_row(row, &ws.cols.boxes, &ws.cols.opens, clock) {
+            slice::AnalyzeOutcome::Ok => {}
+            slice::AnalyzeOutcome::Infeasible => return ProblemDecomposition::Infeasible,
+            slice::AnalyzeOutcome::Overflow => return ProblemDecomposition::Bypassed,
         }
     }
 
@@ -376,11 +373,11 @@ fn decompose_with_policy(
         if !ind.live {
             continue;
         }
-        let fold = match fold_fixed_terms(&ind.terms, ind.lower, ind.upper, boxes, opens) {
-            FoldTerms::Ok(f) => f,
-            FoldTerms::Overflow => return ProblemDecomposition::Bypassed,
+        let fold = match slice::fold_fixed_terms(&ind.terms, ind.lower, ind.upper, boxes, opens) {
+            slice::FoldTerms::Ok(f) => f,
+            slice::FoldTerms::Overflow => return ProblemDecomposition::Bypassed,
         };
-        if let Some(lit_val) = fixed_box_value(boxes, opens, ind.literal) {
+        if let Some(lit_val) = slice::fixed_box_value(boxes, opens, ind.literal) {
             let triggered = ind.active_on.matches_i64(lit_val);
             match ind.mode {
                 problem::constraint::IndicatorMode::If => {
@@ -396,14 +393,18 @@ fn decompose_with_policy(
                             orig_id: ind.orig_id,
                             shadow_of_indicator: None,
                         };
-                        match analyze_row(&mut promoted, boxes, opens, clock) {
-                            AnalyzeOutcome::Ok => {
+                        match slice::analyze_row(&mut promoted, boxes, opens, clock) {
+                            slice::AnalyzeOutcome::Ok => {
                                 if promoted.live {
                                     promoted_rows.push(promoted);
                                 }
                             }
-                            AnalyzeOutcome::Infeasible => return ProblemDecomposition::Infeasible,
-                            AnalyzeOutcome::Overflow => return ProblemDecomposition::Bypassed,
+                            slice::AnalyzeOutcome::Infeasible => {
+                                return ProblemDecomposition::Infeasible;
+                            }
+                            slice::AnalyzeOutcome::Overflow => {
+                                return ProblemDecomposition::Bypassed;
+                            }
                         }
                     }
                 }
@@ -464,7 +465,7 @@ fn decompose_with_policy(
         let mut fixed_ones = 0_i64;
         let mut kept_cols = Vec::with_capacity(card.columns.len());
         for &c_u32 in &card.columns {
-            if let Some(v) = fixed_box_value(boxes, opens, c_u32) {
+            if let Some(v) = slice::fixed_box_value(boxes, opens, c_u32) {
                 if v == 1 {
                     fixed_ones = fixed_ones.saturating_add(1);
                 } else if v != 0 {
@@ -528,9 +529,14 @@ fn decompose_with_policy(
     let num_slices = components.len();
     let mut slices = Vec::with_capacity(num_slices);
     for (comp_idx, comp) in components.iter().enumerate() {
-        let Some(slice) =
-            build_problem_slice(problem, &ws, comp, comp_idx, num_slices, &fixed_obj_offsets)
-        else {
+        let Some(slice) = slice::build_problem_slice(
+            problem,
+            &ws,
+            comp,
+            comp_idx,
+            num_slices,
+            &fixed_obj_offsets,
+        ) else {
             return ProblemDecomposition::Bypassed;
         };
         slices.push(slice);

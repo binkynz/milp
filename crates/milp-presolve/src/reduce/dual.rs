@@ -11,7 +11,6 @@ mod marginal;
 use milp_core::{clock, problem, space};
 use milp_model::policy;
 
-use self::marginal::{MarginalContext, MarginalRowSide, build_level_metadata, fix_marginal_side};
 use super::super::{record, working};
 
 pub(crate) fn dual_fix_with_policy(
@@ -108,8 +107,8 @@ fn run_marginal_singletons(
         }
     }
     let (pinned_objs, level_order, has_tol_before_last) =
-        build_level_metadata(problem, ws.form.objectives.len());
-    let ctx = MarginalContext {
+        marginal::build_level_metadata(problem, ws.form.objectives.len());
+    let ctx = marginal::MarginalContext {
         live_degrees: &live_degrees,
         is_merged_head: &is_merged_head,
         pinned_objs: &pinned_objs,
@@ -178,10 +177,22 @@ fn run_marginal_singletons(
         let lower = row.lower;
 
         if let Some(rhs) = upper {
-            progress |= fix_marginal_side(ws, &ctx, &terms, MarginalRowSide::Upper, rhs)?;
+            progress |= marginal::fix_marginal_side(
+                ws,
+                &ctx,
+                &terms,
+                marginal::MarginalRowSide::Upper,
+                rhs,
+            )?;
         }
         if let Some(rhs) = lower {
-            progress |= fix_marginal_side(ws, &ctx, &terms, MarginalRowSide::Lower, rhs)?;
+            progress |= marginal::fix_marginal_side(
+                ws,
+                &ctx,
+                &terms,
+                marginal::MarginalRowSide::Lower,
+                rhs,
+            )?;
         }
     }
     if skip_batch > 0 {

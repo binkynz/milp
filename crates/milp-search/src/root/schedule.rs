@@ -2,7 +2,7 @@
 
 use milp_core::clock;
 use milp_heur::{self as heur, scheduler};
-use milp_model::kernel::{dive::DiveArm, propagation};
+use milp_model::kernel::{dive, propagation};
 use milp_model::policy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,12 +183,12 @@ pub(super) const CUTOFF_JUMP_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Cu
 pub(super) const PUMP_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::FeasibilityPump];
 pub(super) const DIVE_FRACTIONAL_RULES: &[heur::RuleFamily] = &[
     heur::RuleFamily::Shift,
-    heur::RuleFamily::Dive(DiveArm::Fractional),
+    heur::RuleFamily::Dive(dive::DiveArm::Fractional),
 ];
 pub(super) const DIVE_LINESEARCH_RULES: &[heur::RuleFamily] =
-    &[heur::RuleFamily::Dive(DiveArm::Linesearch)];
+    &[heur::RuleFamily::Dive(dive::DiveArm::Linesearch)];
 pub(super) const DIVE_COEFFICIENT_RULES: &[heur::RuleFamily] =
-    &[heur::RuleFamily::Dive(DiveArm::Coefficient)];
+    &[heur::RuleFamily::Dive(dive::DiveArm::Coefficient)];
 pub(super) const RENS_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Rens];
 pub(super) const RENS_RINS_PROXIMITY_RULES: &[heur::RuleFamily] = &[
     heur::RuleFamily::Rens,

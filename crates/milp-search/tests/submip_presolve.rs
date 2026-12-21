@@ -8,7 +8,6 @@ use milp_heur::{self as heur, sub_presolve, submip};
 use milp_model::kernel::model;
 use milp_model::policy;
 use milp_presolve::{self as presolve, postsolve, record as presolve_record};
-use milp_search::SearchSubSolveRunner;
 
 struct TestPostsolve(postsolve::Postsolve);
 
@@ -120,7 +119,7 @@ fn submip_presolves_indicator_and_solves_with_best_estimate() {
         heur::CandidateSource::Rens,
         Some(heur::RuleFamily::Rens),
     );
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     let cand = sub_presolve::run_submip_with_presolver(
         &km,
         &spec,
@@ -183,7 +182,7 @@ fn submip_returns_none_when_coupled_presolve_or_propagation_detects_infeasibilit
         Some(heur::RuleFamily::Rins),
     );
 
-    let runner = SearchSubSolveRunner::new();
+    let runner = milp_search::SearchSubSolveRunner::new();
     let cand = sub_presolve::run_submip_with_presolver(
         &km,
         &spec,

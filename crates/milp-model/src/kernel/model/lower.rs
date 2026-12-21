@@ -3,19 +3,13 @@
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint};
 
-use super::store::{
-    ColumnIncidence, ConstraintStore, ModelStats, flatten_buckets, record_constraint_slot,
-};
-use super::{
-    CardinalitySpec, ColRowEntry, ColumnSpec, ConstraintSlot, CsrTerm, IndicatorSpec, LevelSpec,
-    LinearRowSpec, Model, ModelError,
-};
+use super::store;
 use crate::policy;
 
-impl Model {
+impl super::Model {
     /// Lowers a validated [`problem::Problem`] into canonical exact CSR tables
     /// preserving linear rows alongside native indicator and cardinality sets.
-    pub fn from_problem(problem: &problem::Problem) -> Result<Self, ModelError> {
+    pub fn from_problem(problem: &problem::Problem) -> Result<Self, super::ModelError> {
         let num_cols = problem.columns().len();
         let mut columns = Vec::with_capacity(num_cols);
         let mut int_cols = 0_usize;
@@ -26,7 +20,7 @@ impl Model {
                 column::Integrality::Integer => int_cols = int_cols.saturating_add(1),
                 column::Integrality::Continuous => has_continuous_columns = true,
             }
-            columns.push(ColumnSpec {
+            columns.push(super::ColumnSpec {
                 id,
                 lower: side_to_endpoint(col.lower()),
                 upper: side_to_endpoint(col.upper()),
@@ -47,12 +41,12 @@ impl Model {
         let mut indicator_terms = Vec::new();
         let mut cardinalities = Vec::with_capacity(problem.constraints().cardinality_count());
         let mut card_columns = Vec::new();
-        let mut constraint_slots: Vec<Option<ConstraintSlot>> =
+        let mut constraint_slots: Vec<Option<super::ConstraintSlot>> =
             Vec::with_capacity(problem.constraints().len());
 
-        let mut col_linear_buckets: Vec<Vec<ColRowEntry>> = vec![Vec::new(); num_cols];
+        let mut col_linear_buckets: Vec<Vec<super::ColRowEntry>> = vec![Vec::new(); num_cols];
         let mut lit_ind_buckets: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
-        let mut col_ind_payload_buckets: Vec<Vec<ColRowEntry>> = vec![Vec::new(); num_cols];
+        let mut col_ind_payload_buckets: Vec<Vec<super::ColRowEntry>> = vec![Vec::new(); num_cols];
         let mut col_card_buckets: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
 
         for (cid, con) in problem.constraints().iter() {
@@ -64,17 +58,17 @@ impl Model {
                     for &(col, coeff) in lin.terms() {
                         let slot = validate_col(cid, col, num_cols)?;
                         if let Some(bucket) = col_linear_buckets.get_mut(slot) {
-                            bucket.push(ColRowEntry { row_slot, coeff });
+                            bucket.push(super::ColRowEntry { row_slot, coeff });
                         }
-                        linear_terms.push(CsrTerm { column: col, coeff });
+                        linear_terms.push(super::CsrTerm { column: col, coeff });
                     }
                     let len = linear_terms.len().saturating_sub(start);
-                    record_constraint_slot(
+                    store::record_constraint_slot(
                         &mut constraint_slots,
                         cid,
-                        ConstraintSlot::Linear(row_slot),
+                        super::ConstraintSlot::Linear(row_slot),
                     );
-                    linear_rows.push(LinearRowSpec {
+                    linear_rows.push(super::LinearRowSpec {
                         id: cid,
                         origin,
                         range: lin.range(),
@@ -92,20 +86,20 @@ impl Model {
                     for &(col, coeff) in ind.terms() {
                         let slot = validate_col(cid, col, num_cols)?;
                         if let Some(bucket) = col_ind_payload_buckets.get_mut(slot) {
-                            bucket.push(ColRowEntry {
+                            bucket.push(super::ColRowEntry {
                                 row_slot: ind_slot,
                                 coeff,
                             });
                         }
-                        indicator_terms.push(CsrTerm { column: col, coeff });
+                        indicator_terms.push(super::CsrTerm { column: col, coeff });
                     }
                     let len = indicator_terms.len().saturating_sub(start);
-                    record_constraint_slot(
+                    store::record_constraint_slot(
                         &mut constraint_slots,
                         cid,
-                        ConstraintSlot::Indicator(ind_slot),
+                        super::ConstraintSlot::Indicator(ind_slot),
                     );
-                    indicators.push(IndicatorSpec {
+                    indicators.push(super::IndicatorSpec {
                         id: cid,
                         origin,
                         literal: ind.literal(),
@@ -127,12 +121,12 @@ impl Model {
                         card_columns.push(col);
                     }
                     let len = card_columns.len().saturating_sub(start);
-                    record_constraint_slot(
+                    store::record_constraint_slot(
                         &mut constraint_slots,
                         cid,
-                        ConstraintSlot::Cardinality(card_slot),
+                        super::ConstraintSlot::Cardinality(card_slot),
                     );
-                    cardinalities.push(CardinalitySpec {
+                    cardinalities.push(super::CardinalitySpec {
                         id: cid,
                         origin,
                         sense: card.sense(),
@@ -142,7 +136,7 @@ impl Model {
                     });
                 }
                 _ => {
-                    return Err(ModelError::UnsupportedConstraintKind {
+                    return Err(super::ModelError::UnsupportedConstraintKind {
                         constraint_id: cid.get(),
                     });
                 }
@@ -156,11 +150,11 @@ impl Model {
             if let Some(obj) = problem.objectives().objective(level.objective()) {
                 for &(col, coeff) in obj.terms() {
                     let _ = validate_col(constraint::Id::new(lid.get()), col, num_cols)?;
-                    objective_terms.push(CsrTerm { column: col, coeff });
+                    objective_terms.push(super::CsrTerm { column: col, coeff });
                 }
             }
             let len = objective_terms.len().saturating_sub(start);
-            levels.push(LevelSpec {
+            levels.push(super::LevelSpec {
                 id: lid,
                 objective_id: level.objective(),
                 offset: level.offset(),
@@ -173,17 +167,17 @@ impl Model {
             });
         }
 
-        let (col_linear_offsets, col_linear_entries) = flatten_buckets(col_linear_buckets)?;
-        let (lit_ind_offsets, lit_ind_slots) = flatten_buckets(lit_ind_buckets)?;
+        let (col_linear_offsets, col_linear_entries) = store::flatten_buckets(col_linear_buckets)?;
+        let (lit_ind_offsets, lit_ind_slots) = store::flatten_buckets(lit_ind_buckets)?;
         let (col_ind_payload_offsets, col_ind_payload_entries) =
-            flatten_buckets(col_ind_payload_buckets)?;
-        let (col_card_offsets, col_card_slots) = flatten_buckets(col_card_buckets)?;
+            store::flatten_buckets(col_ind_payload_buckets)?;
+        let (col_card_offsets, col_card_slots) = store::flatten_buckets(col_card_buckets)?;
 
         Ok(Self {
             columns,
             levels,
             objective_terms,
-            constraints: ConstraintStore {
+            constraints: store::ConstraintStore {
                 linear_rows,
                 linear_terms,
                 indicators,
@@ -192,7 +186,7 @@ impl Model {
                 card_columns,
                 constraint_slots,
             },
-            incidence: ColumnIncidence {
+            incidence: store::ColumnIncidence {
                 col_linear_offsets,
                 col_linear_entries,
                 lit_ind_offsets,
@@ -202,7 +196,7 @@ impl Model {
                 col_card_offsets,
                 col_card_slots,
             },
-            stats: ModelStats {
+            stats: store::ModelStats {
                 integer_density_per_mille,
                 integer_cols: int_cols,
                 has_continuous_columns,
@@ -215,10 +209,10 @@ fn validate_col(
     cid: constraint::Id,
     col: column::Id,
     num_cols: usize,
-) -> Result<usize, ModelError> {
+) -> Result<usize, super::ModelError> {
     let slot = col.slot();
     if slot >= num_cols {
-        return Err(ModelError::InvalidColumnRef {
+        return Err(super::ModelError::InvalidColumnRef {
             constraint_id: cid.get(),
             column_id: col.get(),
         });

@@ -6,13 +6,9 @@ use milp_core::space::validity;
 use milp_model::kernel::{conflict, trail as kernel_trail};
 use milp_model::policy;
 
-use super::{
-    ConflictAnalyzer, ConflictRecordingTargets, apply_learn_summary, build_learn_context,
-    join_validity,
-};
 use crate::branch::{state, store, trail};
 
-impl ConflictAnalyzer {
+impl super::ConflictAnalyzer {
     /// Resolves `conflict_lits` after narrowing `base_validity` by `scope_validity` (when `Some`),
     /// dropping the nogood silently if the scopes are incompatible along the node lineage.
     pub(crate) fn record_conflict_with_scope(
@@ -21,12 +17,13 @@ impl ConflictAnalyzer {
         scope_validity: Option<validity::Validity>,
         branch_trail: &trail::BranchTrail,
         clauses: &mut conflict::ConflictStore,
-        targets: ConflictRecordingTargets<'_>,
+        targets: super::ConflictRecordingTargets<'_>,
         clock: &mut clock::DetClock,
     ) {
-        let mut l_ctx = build_learn_context(spec.0, spec.1, spec.2);
+        let mut l_ctx = super::build_learn_context(spec.0, spec.1, spec.2);
         if let Some(scope) = scope_validity {
-            let Some(joined) = join_validity(l_ctx.base_validity, scope, l_ctx.lineage) else {
+            let Some(joined) = super::join_validity(l_ctx.base_validity, scope, l_ctx.lineage)
+            else {
                 return;
             };
             l_ctx.base_validity = joined;
@@ -39,6 +36,6 @@ impl ConflictAnalyzer {
             targets.learned_clauses,
             clock,
         );
-        apply_learn_summary(targets.metrics, targets.pseudocosts, sym);
+        super::apply_learn_summary(targets.metrics, targets.pseudocosts, sym);
     }
 }

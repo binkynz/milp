@@ -3,7 +3,6 @@
 
 use std::collections::BTreeSet;
 
-use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
 use milp_core::problem::{self, column, constraint, metadata};
@@ -631,8 +630,8 @@ fn rational_to_decimal(rat: &number::Rational) -> Result<decimal::Decimal, mps::
     let big = rat.to_big_rational();
     let numer = big.numer();
     let mut denom = big.denom().clone();
-    let two = BigInt::from(2_u8);
-    let five = BigInt::from(5_u8);
+    let two = num_bigint::BigInt::from(2_u8);
+    let five = num_bigint::BigInt::from(5_u8);
     let mut pow2 = 0_u32;
     let mut pow5 = 0_u32;
 

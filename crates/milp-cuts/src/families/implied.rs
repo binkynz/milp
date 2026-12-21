@@ -19,11 +19,6 @@ use std::collections::BTreeMap;
 use milp_core::problem::column;
 use milp_model::kernel::{cut, structure};
 
-use self::clique_vub::{
-    CliqueAnchorTarget, emit_lower_anchored_clique_vub, emit_upper_anchored_clique_vub,
-};
-use self::gub_form::emit_gub_link_cuts;
-use self::relations::{RelationMap, VarBoundRelation, collect_relations};
 use crate::env as separate;
 use crate::exact;
 
@@ -57,7 +52,7 @@ pub fn separate(
     let build_budget = (env.control.budget / 2).max(1);
 
     let (vubs_by_var, vlbs_by_var) =
-        collect_relations(env, bases, &lookup, build_budget, &mut work);
+        relations::collect_relations(env, bases, &lookup, build_budget, &mut work);
     if env.is_cancelled() {
         return separate::SeparationResult::cancelled(cuts, work);
     }
@@ -122,7 +117,7 @@ pub fn separate(
 
     // 3. Weighted GUB link epigraph and literal-elimination cuts over binary cliques.
     if work < env.control.budget && !env.is_cancelled() {
-        emit_gub_link_cuts(env, min_viol, min_eff, &mut work, &mut cuts);
+        gub_form::emit_gub_link_cuts(env, min_viol, min_eff, &mut work, &mut cuts);
     }
 
     separate::SeparationResult::completed(cuts, work)
@@ -131,7 +126,7 @@ pub fn separate(
 fn is_direct_vub_violated(
     env: &separate::SeparationEnv<'_>,
     col: column::Id,
-    rel: &VarBoundRelation,
+    rel: &relations::VarBoundRelation,
     min_viol: f64,
 ) -> bool {
     let Some(cap) = rel.hi_off.checked_sub(rel.lo_off) else {
@@ -147,7 +142,7 @@ fn is_direct_vub_violated(
 fn is_direct_vlb_violated(
     env: &separate::SeparationEnv<'_>,
     col: column::Id,
-    rel: &VarBoundRelation,
+    rel: &relations::VarBoundRelation,
     min_viol: f64,
 ) -> bool {
     let Some(jump) = rel.hi_off.checked_sub(rel.lo_off) else {
@@ -163,7 +158,7 @@ fn is_direct_vlb_violated(
 fn try_direct_vub(
     env: &separate::SeparationEnv<'_>,
     col: column::Id,
-    rel: &VarBoundRelation,
+    rel: &relations::VarBoundRelation,
     min_viol: f64,
     min_eff: f64,
 ) -> Option<cut::Cut> {
@@ -190,7 +185,7 @@ fn try_direct_vub(
 fn try_direct_vlb(
     env: &separate::SeparationEnv<'_>,
     col: column::Id,
-    rel: &VarBoundRelation,
+    rel: &relations::VarBoundRelation,
     min_viol: f64,
     min_eff: f64,
 ) -> Option<cut::Cut> {
@@ -216,7 +211,7 @@ fn try_direct_vlb(
 
 struct CliqueImpliedCtx<'a> {
     lookup: &'a separate::SupportBaseLookup<'a>,
-    vubs: &'a RelationMap,
+    vubs: &'a relations::RelationMap,
     min_viol: f64,
     min_eff: f64,
     work: &'a mut u64,
@@ -230,14 +225,17 @@ fn separate_clique_implied(env: &separate::SeparationEnv<'_>, ctx: &mut CliqueIm
     }
     // Index VUB relations once per round by binary literal so each clique only inspects target
     // columns that actually share >= 2 literals with the clique.
-    let mut col_by_lit: BTreeMap<structure::BinaryLiteral, Vec<(column::Id, &VarBoundRelation)>> =
-        BTreeMap::new();
+    let mut col_by_lit: BTreeMap<
+        structure::BinaryLiteral,
+        Vec<(column::Id, &relations::VarBoundRelation)>,
+    > = BTreeMap::new();
     let mut vubs_by_col_lit: BTreeMap<
         column::Id,
-        BTreeMap<structure::BinaryLiteral, &VarBoundRelation>,
+        BTreeMap<structure::BinaryLiteral, &relations::VarBoundRelation>,
     > = BTreeMap::new();
     for (&target_col, rels) in ctx.vubs {
-        let mut by_lit: BTreeMap<structure::BinaryLiteral, &VarBoundRelation> = BTreeMap::new();
+        let mut by_lit: BTreeMap<structure::BinaryLiteral, &relations::VarBoundRelation> =
+            BTreeMap::new();
         for rel in rels {
             by_lit.entry(rel.lit).or_insert(rel);
         }
@@ -306,17 +304,17 @@ fn separate_clique_implied(env: &separate::SeparationEnv<'_>, ctx: &mut CliqueIm
             let Some(sides) = env.relaxation.col_sides.get(target_col.slot()) else {
                 continue;
             };
-            let target = CliqueAnchorTarget {
+            let target = clique_vub::CliqueAnchorTarget {
                 rec,
                 clique_rows: &clique_rows,
                 base_val,
                 target_col,
             };
             if let Some(glob_lo) = sides.exact_lower() {
-                emit_lower_anchored_clique_vub(env, &target, glob_lo, by_lit, ctx);
+                clique_vub::emit_lower_anchored_clique_vub(env, &target, glob_lo, by_lit, ctx);
             }
             if let Some(glob_hi) = sides.exact_upper() {
-                emit_upper_anchored_clique_vub(env, &target, glob_hi, by_lit, ctx);
+                clique_vub::emit_upper_anchored_clique_vub(env, &target, glob_hi, by_lit, ctx);
             }
         }
     }
@@ -377,8 +375,13 @@ mod tests {
         );
         let lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
         let mut work_struct = 0_u64;
-        let (vubs_struct, _) =
-            implied::collect_relations(&env_struct, &[], &lookup, 1_000, &mut work_struct);
+        let (vubs_struct, _) = implied::relations::collect_relations(
+            &env_struct,
+            &[],
+            &lookup,
+            1_000,
+            &mut work_struct,
+        );
         assert_eq!(vubs_struct.get(&cont).map(Vec::len), Some(1));
 
         let empty_st = structure::Structure::new();
@@ -396,8 +399,13 @@ mod tests {
         )
         .with_derived_vubs(&derived);
         let mut work_derived = 0_u64;
-        let (vubs_derived, _) =
-            implied::collect_relations(&env_derived, &[], &lookup, 1_000, &mut work_derived);
+        let (vubs_derived, _) = implied::relations::collect_relations(
+            &env_derived,
+            &[],
+            &lookup,
+            1_000,
+            &mut work_derived,
+        );
         assert_eq!(vubs_derived.get(&cont).map(Vec::len), Some(1));
     }
 

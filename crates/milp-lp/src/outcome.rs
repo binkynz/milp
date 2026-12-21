@@ -4,19 +4,20 @@ use milp_core::clock;
 use milp_exact::number;
 use milp_simplex::policy as simplex_policy;
 
-use crate::{BasisStatus, Row, Status, StopReason, Var};
-
 /// Exact Farkas proof certifying LP primal infeasibility with strictly positive margin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FarkasProof {
-    multipliers: Vec<(Row, number::Rational)>,
+    multipliers: Vec<(crate::Row, number::Rational)>,
     margin: number::Rational,
 }
 
 impl FarkasProof {
     /// Constructs a [`FarkasProof`] from unscaled multipliers and contradiction margin.
     #[must_use]
-    pub const fn new(multipliers: Vec<(Row, number::Rational)>, margin: number::Rational) -> Self {
+    pub const fn new(
+        multipliers: Vec<(crate::Row, number::Rational)>,
+        margin: number::Rational,
+    ) -> Self {
         Self {
             multipliers,
             margin,
@@ -25,7 +26,7 @@ impl FarkasProof {
 
     /// Returns non-zero `(Row, multiplier)` dual weights in ascending row order.
     #[must_use]
-    pub fn multipliers(&self) -> &[(Row, number::Rational)] {
+    pub fn multipliers(&self) -> &[(crate::Row, number::Rational)] {
         &self.multipliers
     }
 
@@ -39,25 +40,25 @@ impl FarkasProof {
 /// Exact integer recession ray proving LP unboundedness in original variable coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LpRay {
-    entries: Vec<(Var, i128)>,
+    entries: Vec<(crate::Var, i128)>,
 }
 
 impl LpRay {
     /// Constructs an [`LpRay`] from sorted non-zero `(Var, direction)` entries.
     #[must_use]
-    pub const fn new(entries: Vec<(Var, i128)>) -> Self {
+    pub const fn new(entries: Vec<(crate::Var, i128)>) -> Self {
         Self { entries }
     }
 
     /// Non-zero `(Var, direction)` components sorted in ascending variable order.
     #[must_use]
-    pub fn entries(&self) -> &[(Var, i128)] {
+    pub fn entries(&self) -> &[(crate::Var, i128)] {
         &self.entries
     }
 
     /// Returns the step direction along `var` (`0` if stationary).
     #[must_use]
-    pub fn step(&self, var: Var) -> i128 {
+    pub fn step(&self, var: crate::Var) -> i128 {
         self.entries
             .binary_search_by_key(&var, |(v, _)| *v)
             .ok()
@@ -221,14 +222,14 @@ impl LpOptions {
 /// Exact result bundle produced by [`crate::ExactLpRelaxation::solve`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LpSolution {
-    status: Status,
-    stop_reason: Option<StopReason>,
+    status: crate::Status,
+    stop_reason: Option<crate::StopReason>,
     objective: Option<number::Rational>,
     safe_dual_bound: Option<number::Rational>,
     primals: Vec<number::Rational>,
     duals: Vec<number::Rational>,
     reduced_costs: Vec<number::Rational>,
-    basis: Vec<BasisStatus>,
+    basis: Vec<crate::BasisStatus>,
     farkas: Option<FarkasProof>,
     ray: Option<LpRay>,
     pivots: u64,
@@ -243,7 +244,7 @@ pub(crate) struct LpSolutionParts {
     pub(crate) primals: Vec<number::Rational>,
     pub(crate) duals: Vec<number::Rational>,
     pub(crate) reduced_costs: Vec<number::Rational>,
-    pub(crate) basis: Vec<BasisStatus>,
+    pub(crate) basis: Vec<crate::BasisStatus>,
     pub(crate) farkas: Option<FarkasProof>,
     pub(crate) ray: Option<LpRay>,
     pub(crate) pivots: u64,
@@ -254,8 +255,8 @@ impl LpSolution {
     /// Constructs a full [`LpSolution`] bundle.
     #[must_use]
     pub(crate) fn new(
-        status: Status,
-        stop_reason: Option<StopReason>,
+        status: crate::Status,
+        stop_reason: Option<crate::StopReason>,
         parts: LpSolutionParts,
     ) -> Self {
         Self {
@@ -283,8 +284,8 @@ impl LpSolution {
         work_units: u64,
     ) -> Self {
         Self::new(
-            Status::Optimal,
-            Some(StopReason::Completed),
+            crate::Status::Optimal,
+            Some(crate::StopReason::Completed),
             LpSolutionParts {
                 objective: Some(objective.clone()),
                 safe_dual_bound: Some(objective),
@@ -300,8 +301,8 @@ impl LpSolution {
     #[must_use]
     pub fn infeasible_without_farkas(pivots: u64, work_units: u64) -> Self {
         Self::new(
-            Status::Infeasible,
-            Some(StopReason::Completed),
+            crate::Status::Infeasible,
+            Some(crate::StopReason::Completed),
             LpSolutionParts {
                 pivots,
                 work_units,
@@ -310,16 +311,16 @@ impl LpSolution {
         )
     }
 
-    /// Constructs an unsolved outcome with the given [`StopReason`].
+    /// Constructs an unsolved outcome with the given [`crate::StopReason`].
     #[must_use]
     pub fn unsolved_with_stop(
-        stop_reason: StopReason,
+        stop_reason: crate::StopReason,
         safe_dual_bound: Option<number::Rational>,
         pivots: u64,
         work_units: u64,
     ) -> Self {
         Self::new(
-            Status::Unsolved,
+            crate::Status::Unsolved,
             Some(stop_reason),
             LpSolutionParts {
                 safe_dual_bound,
@@ -330,19 +331,19 @@ impl LpSolution {
         )
     }
 
-    /// Returns the terminal LP [`Status`].
+    /// Returns the terminal LP [`crate::Status`].
     #[must_use]
-    pub const fn status(&self) -> Status {
+    pub const fn status(&self) -> crate::Status {
         self.status
     }
 
-    /// Returns why the solve stopped if [`Status::Unsolved`].
+    /// Returns why the solve stopped if [`crate::Status::Unsolved`].
     #[must_use]
-    pub const fn stop_reason(&self) -> Option<StopReason> {
+    pub const fn stop_reason(&self) -> Option<crate::StopReason> {
         self.stop_reason
     }
 
-    /// Returns exact original-space objective value when [`Status::Optimal`].
+    /// Returns exact original-space objective value when [`crate::Status::Optimal`].
     #[must_use]
     pub const fn objective(&self) -> Option<&number::Rational> {
         self.objective.as_ref()
@@ -356,7 +357,7 @@ impl LpSolution {
 
     /// Returns the exact primal rational value of `var` when solved to optimality.
     #[must_use]
-    pub fn primal(&self, var: Var) -> Option<&number::Rational> {
+    pub fn primal(&self, var: crate::Var) -> Option<&number::Rational> {
         self.primals.get(var.index())
     }
 
@@ -368,7 +369,7 @@ impl LpSolution {
 
     /// Returns the exact unscaled dual multiplier of `row` when solved to optimality.
     #[must_use]
-    pub fn dual(&self, row: Row) -> Option<&number::Rational> {
+    pub fn dual(&self, row: crate::Row) -> Option<&number::Rational> {
         self.duals.get(row.index())
     }
 
@@ -380,7 +381,7 @@ impl LpSolution {
 
     /// Returns the exact unscaled reduced cost of `var` when solved to optimality.
     #[must_use]
-    pub fn reduced_cost(&self, var: Var) -> Option<&number::Rational> {
+    pub fn reduced_cost(&self, var: crate::Var) -> Option<&number::Rational> {
         self.reduced_costs.get(var.index())
     }
 
@@ -390,25 +391,25 @@ impl LpSolution {
         &self.reduced_costs
     }
 
-    /// Returns the simplex [`BasisStatus`] of `var` when solved to optimality.
+    /// Returns the simplex [`crate::BasisStatus`] of `var` when solved to optimality.
     #[must_use]
-    pub fn basis_status(&self, var: Var) -> Option<BasisStatus> {
+    pub fn basis_status(&self, var: crate::Var) -> Option<crate::BasisStatus> {
         self.basis.get(var.index()).copied()
     }
 
     /// Returns all simplex basis statuses in variable order.
     #[must_use]
-    pub fn basis(&self) -> &[BasisStatus] {
+    pub fn basis(&self) -> &[crate::BasisStatus] {
         &self.basis
     }
 
-    /// Returns the exact Farkas certificate when [`Status::Infeasible`].
+    /// Returns the exact Farkas certificate when [`crate::Status::Infeasible`].
     #[must_use]
     pub const fn farkas(&self) -> Option<&FarkasProof> {
         self.farkas.as_ref()
     }
 
-    /// Returns the exact improving recession ray when [`Status::Unbounded`].
+    /// Returns the exact improving recession ray when [`crate::Status::Unbounded`].
     #[must_use]
     pub const fn ray(&self) -> Option<&LpRay> {
         self.ray.as_ref()

@@ -8,11 +8,9 @@ use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{model, structure};
 use milp_model::{ablation, policy};
 
-use super::PreLpStage;
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct JobSpec {
-    pub(super) stage: PreLpStage,
+    pub(super) stage: super::PreLpStage,
     pub(super) budget_sub_ticks: u64,
     pub(super) frame_sub_ticks: u64,
 }

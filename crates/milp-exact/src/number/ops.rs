@@ -7,8 +7,6 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 use std::str::FromStr;
 
-use num_bigint::{BigInt, BigUint, Sign};
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use crate::{decimal, integer, number, wide};
@@ -111,17 +109,20 @@ impl Ord for number::Rational {
                     return diff.signum();
                 }
 
-                (BigInt::from(*a) * BigInt::from(*d)).cmp(&(BigInt::from(*c) * BigInt::from(*b)))
+                (num_bigint::BigInt::from(*a) * num_bigint::BigInt::from(*d))
+                    .cmp(&(num_bigint::BigInt::from(*c) * num_bigint::BigInt::from(*b)))
             }
             (number::Repr::Big(a), number::Repr::Big(b)) => a.cmp(b),
             (number::Repr::Small { numer, denom }, number::Repr::Big(other_big)) => {
-                let sign_cmp = numer.cmp(&0).cmp(&other_big.numer().cmp(&BigInt::zero()));
+                let sign_cmp = numer
+                    .cmp(&0)
+                    .cmp(&other_big.numer().cmp(&num_bigint::BigInt::zero()));
                 if sign_cmp != Ordering::Equal {
                     return sign_cmp;
                 }
 
-                (BigInt::from(*numer) * other_big.denom())
-                    .cmp(&(other_big.numer() * BigInt::from(*denom)))
+                (num_bigint::BigInt::from(*numer) * other_big.denom())
+                    .cmp(&(other_big.numer() * num_bigint::BigInt::from(*denom)))
             }
             (number::Repr::Big(_), number::Repr::Small { .. }) => other.cmp(self).reverse(),
         }
@@ -221,9 +222,9 @@ impl Neg for number::Rational {
                 Some(neg) => number::Rational {
                     repr: number::Repr::Small { numer: neg, denom },
                 },
-                None => number::Rational::from_big(BigRational::new_raw(
-                    -BigInt::from(numer),
-                    BigInt::from(denom),
+                None => number::Rational::from_big(num_rational::BigRational::new_raw(
+                    -num_bigint::BigInt::from(numer),
+                    num_bigint::BigInt::from(denom),
                 )),
             },
             number::Repr::Big(value) => number::Rational::from_big(-*value),
@@ -334,19 +335,19 @@ impl From<i128> for number::Rational {
     }
 }
 
-impl From<BigInt> for number::Rational {
-    fn from(value: BigInt) -> Self {
+impl From<num_bigint::BigInt> for number::Rational {
+    fn from(value: num_bigint::BigInt) -> Self {
         match value.to_i128() {
             Some(small) => number::Rational::from(small),
             None => number::Rational {
-                repr: number::Repr::Big(Box::new(BigRational::from_integer(value))),
+                repr: number::Repr::Big(Box::new(num_rational::BigRational::from_integer(value))),
             },
         }
     }
 }
 
-impl From<BigRational> for number::Rational {
-    fn from(value: BigRational) -> Self {
+impl From<num_rational::BigRational> for number::Rational {
+    fn from(value: num_rational::BigRational) -> Self {
         number::Rational::from_big(value)
     }
 }
@@ -370,7 +371,9 @@ impl FromStr for number::Rational {
             if let (Some(n), Some(d)) = (numer.to_i128(), denom.to_i128()) {
                 return number::Rational::new(n, d);
             }
-            return Ok(number::Rational::from_big(BigRational::new(numer, denom)));
+            return Ok(number::Rational::from_big(num_rational::BigRational::new(
+                numer, denom,
+            )));
         }
 
         match decimal::Decimal::from_str(text) {
@@ -383,7 +386,7 @@ impl FromStr for number::Rational {
     }
 }
 
-fn parse_signed_integer(text: &str) -> Result<BigInt, number::NumericError> {
+fn parse_signed_integer(text: &str) -> Result<num_bigint::BigInt, number::NumericError> {
     let digits = text
         .strip_prefix('-')
         .or_else(|| text.strip_prefix('+'))
@@ -392,11 +395,11 @@ fn parse_signed_integer(text: &str) -> Result<BigInt, number::NumericError> {
         return Err(number::NumericError::InvalidLiteral);
     }
 
-    text.parse::<BigInt>()
+    text.parse::<num_bigint::BigInt>()
         .map_err(|_| number::NumericError::InvalidLiteral)
 }
 
-fn biguint_rem_u128(value: &BigUint, modulus: u128) -> u128 {
+fn biguint_rem_u128(value: &num_bigint::BigUint, modulus: u128) -> u128 {
     if modulus <= 1 {
         return 0;
     }
@@ -409,12 +412,12 @@ fn biguint_rem_u128(value: &BigUint, modulus: u128) -> u128 {
         return rem;
     }
 
-    let mod_big = BigUint::from(modulus);
+    let mod_big = num_bigint::BigUint::from(modulus);
     (value % &mod_big).to_u128().unwrap_or(0)
 }
 
 pub(super) fn scale_big_ratio(
-    big: &BigRational,
+    big: &num_rational::BigRational,
     num_mag: u128,
     den_mag: u128,
     flip_sign: bool,
@@ -451,26 +454,30 @@ pub(super) fn scale_big_ratio(
     let mut num_abs = if g1 == 1 {
         p_abs.clone()
     } else {
-        p_abs / BigUint::from(g1)
+        p_abs / num_bigint::BigUint::from(g1)
     };
     if p_scale > 1 {
-        num_abs *= BigUint::from(p_scale);
+        num_abs *= num_bigint::BigUint::from(p_scale);
     }
 
     let mut den_abs = if g2 == 1 {
         q_abs.clone()
     } else {
-        q_abs / BigUint::from(g2)
+        q_abs / num_bigint::BigUint::from(g2)
     };
     if q_scale > 1 {
-        den_abs *= BigUint::from(q_scale);
+        den_abs *= num_bigint::BigUint::from(q_scale);
     }
 
-    let sign = if neg { Sign::Minus } else { Sign::Plus };
-    let numer = BigInt::from_biguint(sign, num_abs);
-    let denom = BigInt::from_biguint(Sign::Plus, den_abs);
+    let sign = if neg {
+        num_bigint::Sign::Minus
+    } else {
+        num_bigint::Sign::Plus
+    };
+    let numer = num_bigint::BigInt::from_biguint(sign, num_abs);
+    let denom = num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, den_abs);
 
-    number::Rational::from_big(BigRational::new_raw(numer, denom))
+    number::Rational::from_big(num_rational::BigRational::new_raw(numer, denom))
 }
 
 pub(super) fn signed_u128_to_i128(value: u128, negative: bool) -> Option<i128> {
@@ -492,16 +499,16 @@ pub(super) fn limbs_to_u128(limbs: [u64; 6]) -> Option<u128> {
     Some(u128::from(l0) | (u128::from(l1) << 64))
 }
 
-pub(super) fn limbs_to_biguint(limbs: [u64; 6]) -> BigUint {
+pub(super) fn limbs_to_biguint(limbs: [u64; 6]) -> num_bigint::BigUint {
     let mut bytes = [0_u8; 48];
     for (chunk, limb) in bytes.chunks_exact_mut(8).zip(limbs) {
         chunk.copy_from_slice(&limb.to_le_bytes());
     }
 
-    BigUint::from_bytes_le(&bytes)
+    num_bigint::BigUint::from_bytes_le(&bytes)
 }
 
-pub(super) fn big_rational_to_f64(value: &BigRational) -> f64 {
+pub(super) fn big_rational_to_f64(value: &num_rational::BigRational) -> f64 {
     if value.is_zero() {
         return 0.0;
     }

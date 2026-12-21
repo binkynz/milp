@@ -3,8 +3,7 @@
 use milp_core::clock;
 use milp_model::kernel::{model, trail};
 
-use super::rows::{JumpScratch, ScoreView};
-use super::{JUMP_LARGEST_COEFF, JUMP_LARGEST_VIOL};
+use super::rows;
 use crate::{row_eval, verify};
 
 #[inline]
@@ -46,7 +45,7 @@ pub(super) fn push_linear_interval_events(
     if coeff > 0 {
         if let Some(lo) = r_lo {
             if let Some(gap) = lo.checked_sub(act) {
-                if gap.unsigned_abs() > JUMP_LARGEST_VIOL as u128 {
+                if gap.unsigned_abs() > super::JUMP_LARGEST_VIOL as u128 {
                     skipped = true;
                 } else if let Some(end) = exact_interval_ceil(gap, coeff) {
                     let bw = weight.saturating_mul(gap);
@@ -71,7 +70,7 @@ pub(super) fn push_linear_interval_events(
         }
         if let Some(hi) = r_hi {
             if let Some(gap) = hi.checked_sub(act) {
-                if gap.unsigned_abs() > JUMP_LARGEST_VIOL as u128 {
+                if gap.unsigned_abs() > super::JUMP_LARGEST_VIOL as u128 {
                     skipped = true;
                 } else if let Some(end) = exact_interval_floor(gap, coeff) {
                     let bw = weight.saturating_mul(gap.saturating_neg());
@@ -95,7 +94,7 @@ pub(super) fn push_linear_interval_events(
         let a = coeff.abs();
         if let Some(hi) = r_hi {
             if let Some(gap) = act.checked_sub(hi) {
-                if gap.unsigned_abs() > JUMP_LARGEST_VIOL as u128 {
+                if gap.unsigned_abs() > super::JUMP_LARGEST_VIOL as u128 {
                     skipped = true;
                 } else if let Some(end) = exact_interval_ceil(gap, a) {
                     let bw = weight.saturating_mul(gap);
@@ -120,7 +119,7 @@ pub(super) fn push_linear_interval_events(
         }
         if let Some(lo) = r_lo {
             if let Some(gap) = act.checked_sub(lo) {
-                if gap.unsigned_abs() > JUMP_LARGEST_VIOL as u128 {
+                if gap.unsigned_abs() > super::JUMP_LARGEST_VIOL as u128 {
                     skipped = true;
                 } else if let Some(end) = exact_interval_floor(gap, a) {
                     let bw = weight.saturating_mul(gap.saturating_neg());
@@ -159,7 +158,7 @@ pub(super) fn linear_row_saving(
     shift: i128,
 ) -> i128 {
     let now = row_eval::range_exact_violation_i128(range, before);
-    if now > JUMP_LARGEST_VIOL as u128 {
+    if now > super::JUMP_LARGEST_VIOL as u128 {
         return 0;
     }
     let moved = before.saturating_add(i128::from(coeff).saturating_mul(shift));
@@ -173,11 +172,11 @@ pub(super) fn linear_row_saving(
 }
 
 pub(super) fn compute_best_jump_with_scratch(
-    ctx: &ScoreView<'_>,
+    ctx: &rows::ScoreView<'_>,
     col: usize,
     cur_val: i64,
     cbox: &trail::ColBox,
-    scratch: &mut JumpScratch,
+    scratch: &mut rows::JumpScratch,
 ) -> (Option<i128>, i128, u64) {
     let Some(spec) = ctx.km.columns().get(col) else {
         return (None, 0, 1);
@@ -217,7 +216,7 @@ pub(super) fn compute_best_jump_with_scratch(
             continue;
         }
         let coeff = i128::from(entry.coeff);
-        if coeff.abs() > JUMP_LARGEST_COEFF {
+        if coeff.abs() > super::JUMP_LARGEST_COEFF {
             any_inverted_or_skipped = true;
             continue;
         }
@@ -235,7 +234,7 @@ pub(super) fn compute_best_jump_with_scratch(
             any_inverted_or_skipped = true;
         }
         let v0 = row_eval::range_exact_violation_i128(range, act);
-        if v0 > JUMP_LARGEST_VIOL as u128 {
+        if v0 > super::JUMP_LARGEST_VIOL as u128 {
             any_inverted_or_skipped = true;
             continue;
         }
@@ -247,9 +246,9 @@ pub(super) fn compute_best_jump_with_scratch(
 
     if let Some(cut) = ctx.cutoff {
         let oc = ctx.obj_coeffs.get(col).copied().unwrap_or(0);
-        if oc != 0 && i128::from(oc).abs() <= JUMP_LARGEST_COEFF {
+        if oc != 0 && i128::from(oc).abs() <= super::JUMP_LARGEST_COEFF {
             let v0 = cut.violation_at(cut.act);
-            if v0 <= JUMP_LARGEST_VIOL as u128 {
+            if v0 <= super::JUMP_LARGEST_VIOL as u128 {
                 let w = i128::from(cut.weight);
                 cur_viol_sum = cur_viol_sum.saturating_add(w.saturating_mul(v0 as i128));
                 any_inverted_or_skipped |= push_linear_interval_events(

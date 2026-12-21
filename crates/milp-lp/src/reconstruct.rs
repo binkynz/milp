@@ -7,24 +7,19 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, Zero as _};
 
 use milp_exact::{dixon, linear, number};
 use milp_simplex::{bound as simplex_bound, model as simplex_model, session as simplex_session};
 
-use crate::MirrorRow;
-use crate::verify::{
-    self, DualCheck, EvalContext, NeedDuals, PrimalCheck, SideFreedom, SteeringMode,
-};
+use crate::verify;
 
 /// Immutable scaled-space problem view verified against simplex basis snapshots.
 pub struct VerifyTarget<'a> {
     /// Scaled-space `(lower, upper)` column bounds (`None` denotes an open side).
     pub prime_bounds: &'a [(Option<i64>, Option<i64>)],
     /// Scaled mirror rows.
-    pub rows: &'a [MirrorRow],
+    pub rows: &'a [crate::MirrorRow],
     /// Corresponding simplex column identifiers.
     pub col_ids: &'a [simplex_model::column::Id],
     /// Corresponding simplex row identifiers (`None` for tautological empty rows).
@@ -32,27 +27,27 @@ pub struct VerifyTarget<'a> {
     /// Minimization objective coefficients indexed by column slot.
     pub costs_min: &'a [i64],
     /// Whether to materialize exact dual and reduced-cost vectors.
-    pub need_duals: NeedDuals,
+    pub need_duals: verify::NeedDuals,
 }
 
 /// Reconstructed exact primal-dual basis payload returned on verification success.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconstructedBasis {
     /// Verified primal coordinates and objective.
-    pub primal: PrimalCheck,
+    pub primal: verify::PrimalCheck,
     /// Exact scaled dual multipliers indexed by row slot (empty when `NeedDuals::ScaledOnly`).
     pub duals_min: Vec<number::Rational>,
     /// Exact scaled reduced costs indexed by column slot (empty when `NeedDuals::ScaledOnly`).
     pub reduced_costs_min: Vec<number::Rational>,
 }
 
-/// Fast `i128`-first RHS accumulator that promotes lazily to [`BigInt`] only on overflow.
+/// Fast `i128`-first RHS accumulator that promotes lazily to [`num_bigint::BigInt`] only on overflow.
 #[derive(Clone, Debug)]
 pub enum RhsAcc {
     /// Inline `i128` accumulator.
     Narrow(i128),
     /// Arbitrary-precision fallback accumulator.
-    Wide(BigInt),
+    Wide(num_bigint::BigInt),
 }
 
 impl RhsAcc {
@@ -70,29 +65,30 @@ impl RhsAcc {
                 if let Some(next) = acc.checked_sub(prod) {
                     *acc = next;
                 } else {
-                    *self = Self::Wide(BigInt::from(*acc) - BigInt::from(prod));
+                    *self =
+                        Self::Wide(num_bigint::BigInt::from(*acc) - num_bigint::BigInt::from(prod));
                 }
             }
-            Self::Wide(acc) => *acc -= BigInt::from(prod),
+            Self::Wide(acc) => *acc -= num_bigint::BigInt::from(prod),
         }
     }
 
-    /// Consumes the accumulator into a [`BigInt`].
+    /// Consumes the accumulator into a [`num_bigint::BigInt`].
     #[must_use]
-    pub fn into_bigint(self) -> BigInt {
+    pub fn into_bigint(self) -> num_bigint::BigInt {
         match self {
-            Self::Narrow(acc) => BigInt::from(acc),
+            Self::Narrow(acc) => num_bigint::BigInt::from(acc),
             Self::Wide(acc) => acc,
         }
     }
 }
 
-/// Sparse linear system builder preferring direct `i64` rows and promoting lazily to [`BigInt`]
+/// Sparse linear system builder preferring direct `i64` rows and promoting lazily to [`num_bigint::BigInt`]
 /// only when duplicate column entries overflow `i64` or indices exceed `u32::MAX`.
 pub struct DirectLinearSystem {
     i64_rows: Vec<Vec<(u32, i64)>>,
-    wide_rows: Option<Vec<Vec<(usize, BigInt)>>>,
-    rhs: Vec<BigInt>,
+    wide_rows: Option<Vec<Vec<(usize, num_bigint::BigInt)>>>,
+    rhs: Vec<num_bigint::BigInt>,
     nnz: usize,
 }
 
@@ -121,7 +117,7 @@ impl DirectLinearSystem {
     }
 
     /// Appends one equation `sum raw_terms = rhs_val`, coalescing duplicate column indices.
-    pub fn push_row(&mut self, raw_terms: &[(usize, i64)], rhs_val: BigInt) {
+    pub fn push_row(&mut self, raw_terms: &[(usize, i64)], rhs_val: num_bigint::BigInt) {
         self.rhs.push(rhs_val);
         if let Some(wide) = &mut self.wide_rows {
             let row = coalesce_wide_terms(raw_terms);
@@ -133,14 +129,15 @@ impl DirectLinearSystem {
             self.nnz = self.nnz.saturating_add(row.len());
             self.i64_rows.push(row);
         } else {
-            let mut wide: Vec<Vec<(usize, BigInt)>> = std::mem::take(&mut self.i64_rows)
-                .into_iter()
-                .map(|r| {
-                    r.into_iter()
-                        .map(|(col, val)| (col as usize, BigInt::from(val)))
-                        .collect()
-                })
-                .collect();
+            let mut wide: Vec<Vec<(usize, num_bigint::BigInt)>> =
+                std::mem::take(&mut self.i64_rows)
+                    .into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .map(|(col, val)| (col as usize, num_bigint::BigInt::from(val)))
+                            .collect()
+                    })
+                    .collect();
             let row = coalesce_wide_terms(raw_terms);
             self.nnz = self.nnz.saturating_add(row.len());
             wide.push(row);
@@ -172,9 +169,14 @@ impl DirectLinearSystem {
         }
     }
 
-    /// Converts all accumulated rows into [`BigRational`] equation maps.
+    /// Converts all accumulated rows into [`num_rational::BigRational`] equation maps.
     #[must_use]
-    pub fn into_rational_equations(self) -> Vec<(BTreeMap<usize, BigRational>, BigRational)> {
+    pub fn into_rational_equations(
+        self,
+    ) -> Vec<(
+        BTreeMap<usize, num_rational::BigRational>,
+        num_rational::BigRational,
+    )> {
         match self.wide_rows {
             Some(wide) => wide
                 .into_iter()
@@ -182,9 +184,9 @@ impl DirectLinearSystem {
                 .map(|(row, b)| {
                     let map = row
                         .into_iter()
-                        .map(|(c, v)| (c, BigRational::from_integer(v)))
+                        .map(|(c, v)| (c, num_rational::BigRational::from_integer(v)))
                         .collect();
-                    (map, BigRational::from_integer(b))
+                    (map, num_rational::BigRational::from_integer(b))
                 })
                 .collect(),
             None => self
@@ -194,9 +196,16 @@ impl DirectLinearSystem {
                 .map(|(row, b)| {
                     let map = row
                         .into_iter()
-                        .map(|(c, v)| (c as usize, BigRational::from_integer(BigInt::from(v))))
+                        .map(|(c, v)| {
+                            (
+                                c as usize,
+                                num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                                    v,
+                                )),
+                            )
+                        })
                         .collect();
-                    (map, BigRational::from_integer(b))
+                    (map, num_rational::BigRational::from_integer(b))
                 })
                 .collect(),
         }
@@ -206,8 +215,8 @@ impl DirectLinearSystem {
 /// Converts a scaled integer numerator and shared positive denominator into [`number::Rational`].
 #[must_use]
 pub fn rational_from_scaled_numerator(
-    numer: BigInt,
-    common_den: &BigInt,
+    numer: num_bigint::BigInt,
+    common_den: &num_bigint::BigInt,
 ) -> Option<number::Rational> {
     if common_den.is_zero() {
         return None;
@@ -226,7 +235,7 @@ pub fn rational_from_scaled_numerator(
 pub fn solve_primal_basis_system(
     k: usize,
     rows: &[Vec<(u32, i64)>],
-    rhs: &[BigInt],
+    rhs: &[num_bigint::BigInt],
     limit: linear::Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
@@ -239,7 +248,7 @@ pub fn solve_primal_basis_system(
 pub fn solve_dual_basis_system(
     k: usize,
     bt_rows: &[Vec<(u32, i64)>],
-    c_b_rhs: &[BigInt],
+    c_b_rhs: &[num_bigint::BigInt],
     limit: linear::Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<linear::SolveResult<dixon::ScaledSolution>> {
@@ -290,8 +299,8 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
         cols.push(verify::ActiveCol {
             lower: b.lower(),
             upper: b.upper(),
-            free_lower: SideFreedom::from_free(lo_opt.is_none()),
-            free_upper: SideFreedom::from_free(hi_opt.is_none()),
+            free_lower: verify::SideFreedom::from_free(lo_opt.is_none()),
+            free_upper: verify::SideFreedom::from_free(hi_opt.is_none()),
         });
         col_statuses.push(st);
     }
@@ -303,10 +312,10 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
         let st = match opt_rid {
             Some(rid) => {
                 if let Some(steering) = sess.model().steering(simplex_bound::Target::Row(*rid)) {
-                    info.free_lower = SideFreedom::from_free(
+                    info.free_lower = verify::SideFreedom::from_free(
                         info.free_lower.is_free() || steering.lower.is_steering(),
                     );
-                    info.free_upper = SideFreedom::from_free(
+                    info.free_upper = verify::SideFreedom::from_free(
                         info.free_upper.is_free() || steering.upper.is_steering(),
                     );
                 }
@@ -367,13 +376,13 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
     }
 
     let initial_steering = if singly_steered {
-        SteeringMode::AllowSteered
+        verify::SteeringMode::AllowSteered
     } else {
-        SteeringMode::ExactOnly
+        verify::SteeringMode::ExactOnly
     };
     let nonbasic_vals = verify::collect_nonbasic_vals(&cols, &col_statuses, initial_steering)?;
 
-    let ctx = EvalContext {
+    let ctx = verify::EvalContext {
         cols: &cols,
         rows: &rows_info,
         costs_min: target.costs_min,
@@ -391,15 +400,18 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
     }
 
     if k == 0 {
-        let one = BigInt::one();
+        let one = num_bigint::BigInt::one();
         let (duals_min, reduced_costs_min) =
             unpack_dual_check(verify::verify_duals(&ctx, &[], &one)?);
         let primal = verify::verify_primals(&ctx, &nonbasic_vals, &[], &one).or_else(|| {
             if singly_steered || !doubly_steered_nonzero {
                 return None;
             }
-            let steered =
-                verify::collect_nonbasic_vals(&cols, &col_statuses, SteeringMode::AllowSteered)?;
+            let steered = verify::collect_nonbasic_vals(
+                &cols,
+                &col_statuses,
+                verify::SteeringMode::AllowSteered,
+            )?;
             verify::verify_primals(&ctx, &steered, &[], &one)
         })?;
         return Some(ReconstructedBasis {
@@ -420,11 +432,11 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
         &nonbasic_vals,
         MatrixCollect::WithBasic,
     )?;
-    let dual_rhs: Vec<BigInt> = basic_cols
+    let dual_rhs: Vec<num_bigint::BigInt> = basic_cols
         .iter()
         .map(|&c_slot| {
             let cost = target.costs_min.get(c_slot as usize).copied()?;
-            Some(BigInt::from(cost))
+            Some(num_bigint::BigInt::from(cost))
         })
         .collect::<Option<Vec<_>>>()?;
 
@@ -453,8 +465,11 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
     }
 
     if !singly_steered && doubly_steered_nonzero {
-        let steered_vals =
-            verify::collect_nonbasic_vals(&cols, &col_statuses, SteeringMode::AllowSteered)?;
+        let steered_vals = verify::collect_nonbasic_vals(
+            &cols,
+            &col_statuses,
+            verify::SteeringMode::AllowSteered,
+        )?;
         let NonbasicRhs {
             rhs: steered_rhs, ..
         } = build_nonbasic_rhs(
@@ -480,13 +495,13 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
     None
 }
 
-fn unpack_dual_check(check: DualCheck) -> (Vec<number::Rational>, Vec<number::Rational>) {
+fn unpack_dual_check(check: verify::DualCheck) -> (Vec<number::Rational>, Vec<number::Rational>) {
     match check {
-        DualCheck::Exact {
+        verify::DualCheck::Exact {
             duals_min,
             reduced_costs_min,
         } => (duals_min, reduced_costs_min),
-        DualCheck::VerifiedOnly => (Vec::new(), Vec::new()),
+        verify::DualCheck::VerifiedOnly => (Vec::new(), Vec::new()),
     }
 }
 
@@ -497,7 +512,7 @@ enum MatrixCollect {
 }
 
 struct NonbasicRhs {
-    rhs: Vec<BigInt>,
+    rhs: Vec<num_bigint::BigInt>,
     basic_rows: Vec<Vec<(u32, i64)>>,
 }
 
@@ -552,14 +567,14 @@ fn build_nonbasic_rhs(
 }
 
 fn reconstruct_rational_fallback(
-    ctx: &EvalContext<'_>,
+    ctx: &verify::EvalContext<'_>,
     nonbasic_vals: &[i64],
     limit: linear::Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<ReconstructedBasis> {
     let basic_count = ctx.col_to_basic.iter().filter(|&&b| b != u32::MAX).count();
     if basic_count == 0 && ctx.nonbasic_rows.is_empty() {
-        let one = BigInt::one();
+        let one = num_bigint::BigInt::one();
         let (duals_min, reduced_costs_min) =
             unpack_dual_check(verify::verify_duals(ctx, &[], &one)?);
         let primal = verify::verify_primals(ctx, nonbasic_vals, &[], &one)?;
@@ -573,25 +588,30 @@ fn reconstruct_rational_fallback(
         return None;
     }
 
-    let mut eqs: Vec<(BTreeMap<usize, BigRational>, BigRational)> =
-        Vec::with_capacity(ctx.nonbasic_rows.len());
+    let mut eqs: Vec<(
+        BTreeMap<usize, num_rational::BigRational>,
+        num_rational::BigRational,
+    )> = Vec::with_capacity(ctx.nonbasic_rows.len());
     for &r_slot in ctx.nonbasic_rows {
         let r_idx = r_slot as usize;
         let row = ctx.rows.get(r_idx)?;
         let status = *ctx.row_statuses.get(r_idx)?;
         let side = verify::nonbasic_row_side(row, status)?;
-        let mut rhs = BigRational::from_integer(BigInt::from(side));
+        let mut rhs = num_rational::BigRational::from_integer(num_bigint::BigInt::from(side));
         let mut map = BTreeMap::new();
         for &(c_idx, coeff) in row.terms {
             let &b_slot = ctx.col_to_basic.get(c_idx)?;
             if b_slot == u32::MAX {
                 let &nb_val = nonbasic_vals.get(c_idx)?;
                 if nb_val != 0 {
-                    rhs -= BigRational::from_integer(BigInt::from(coeff) * BigInt::from(nb_val));
+                    rhs -= num_rational::BigRational::from_integer(
+                        num_bigint::BigInt::from(coeff) * num_bigint::BigInt::from(nb_val),
+                    );
                 }
             } else {
-                *map.entry(b_slot as usize).or_insert_with(BigRational::zero) +=
-                    BigRational::from_integer(BigInt::from(coeff));
+                *map.entry(b_slot as usize)
+                    .or_insert_with(num_rational::BigRational::zero) +=
+                    num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
             }
         }
         eqs.push((map, rhs));
@@ -651,15 +671,15 @@ fn build_coalesced_i64_row(raw_terms: &[(usize, i64)]) -> Option<Vec<(u32, i64)>
     }
 }
 
-fn coalesce_wide_terms(raw_terms: &[(usize, i64)]) -> Vec<(usize, BigInt)> {
-    let mut map: BTreeMap<usize, BigInt> = BTreeMap::new();
+fn coalesce_wide_terms(raw_terms: &[(usize, i64)]) -> Vec<(usize, num_bigint::BigInt)> {
+    let mut map: BTreeMap<usize, num_bigint::BigInt> = BTreeMap::new();
     for &(slot, coeff) in raw_terms {
         if coeff == 0 {
             continue;
         }
         let next = match map.remove(&slot) {
             Some(prev) => prev + coeff,
-            None => BigInt::from(coeff),
+            None => num_bigint::BigInt::from(coeff),
         };
         if !next.is_zero() {
             map.insert(slot, next);

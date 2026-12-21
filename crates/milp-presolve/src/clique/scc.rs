@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use milp_core::{clock, problem, space};
 use milp_model::kernel;
 
-use super::extract_cards::binary_literal_node;
+use super::extract_cards;
 use crate::{record, working};
 
 /// Runs Tarjan SCC contradiction, self-forcing, and binary-equivalence extraction
@@ -38,8 +38,8 @@ pub(crate) fn harvest_implication_scc(
             continue;
         }
         let (Some(u), Some(v)) = (
-            binary_literal_node(ws, edge.trigger),
-            binary_literal_node(ws, edge.implied),
+            extract_cards::binary_literal_node(ws, edge.trigger),
+            extract_cards::binary_literal_node(ws, edge.implied),
         ) else {
             continue;
         };

@@ -4,7 +4,6 @@ use milp_core::{domain, problem};
 
 use super::super as replay;
 use super::super::super::{reduce, working};
-use super::is_open_pivot_column;
 
 fn open_linear_row_profile(
     ws: &working::Working,
@@ -52,7 +51,7 @@ pub(crate) fn replay_columns_merged(
         return Err(replay::ReplayError::InvalidRecord { index: idx });
     };
     for col_idx in [into_idx, abs_idx] {
-        if !is_open_pivot_column(ws, col_idx) {
+        if !super::is_open_pivot_column(ws, col_idx) {
             return Err(replay::ReplayError::InvalidRecord { index: idx });
         }
     }
@@ -125,7 +124,6 @@ pub(crate) fn replay_columns_merged(
 mod tests {
     use milp_core::{clock, domain, problem};
 
-    use super::replay_columns_merged;
     use crate::working;
 
     #[test]
@@ -141,8 +139,8 @@ mod tests {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
 
-        assert!(replay_columns_merged(&mut ws, x, x, 0).is_err());
-        assert!(replay_columns_merged(&mut ws, x, y, 0).is_ok());
+        assert!(super::replay_columns_merged(&mut ws, x, x, 0).is_err());
+        assert!(super::replay_columns_merged(&mut ws, x, y, 0).is_ok());
         assert_eq!(ws.cols.boxes.first().map(|bx| bx.upper()), Some(7));
         assert_eq!(ws.cols.eliminated.get(1).copied(), Some(true));
     }

@@ -3,9 +3,6 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-
 use milp_core::{clock, domain, problem, proof, space};
 use milp_exact::number;
 use milp_lp::recession as lp_recession;
@@ -14,8 +11,7 @@ use milp_model::policy;
 use milp_presolve::record as presolve_record;
 use milp_simplex::{policy as simplex_policy, solve as simplex_solve};
 
-use super::helpers::stopped_result;
-use super::{Dispatch, PureLpResult};
+use super::helpers;
 use crate::branch::{candidate, state};
 use crate::{self as search, root_cuts};
 
@@ -24,8 +20,8 @@ pub(super) fn unbounded_pure_lp_result(
     ray: proof::Ray,
     basis_state: Option<basis::BasisState>,
     work_spent_sub_ticks: u64,
-) -> PureLpResult {
-    PureLpResult {
+) -> super::PureLpResult {
+    super::PureLpResult {
         outcome: search::LevelOutcome {
             level: active_level,
             status: search::SolveStatus::Unbounded,
@@ -45,13 +41,13 @@ pub(super) fn unbounded_pure_lp_result(
 }
 
 pub(super) fn prove_primal_feasibility(
-    dispatch: &Dispatch<'_>,
+    dispatch: &super::Dispatch<'_>,
     saved_basis: Option<basis::BasisState>,
     ray: proof::Ray,
     work_clock: &mut clock::DetClock,
     global_clock: &mut clock::GlobalClock,
-) -> Result<PureLpResult, search::SearchError> {
-    let Dispatch {
+) -> Result<super::PureLpResult, search::SearchError> {
+    let super::Dispatch {
         problem,
         active_level,
         mip_policy,
@@ -148,7 +144,7 @@ pub(super) fn prove_primal_feasibility(
         }
     }
     match out {
-        session::LpOutcome::Infeasible { verified: true, .. } => Ok(PureLpResult {
+        session::LpOutcome::Infeasible { verified: true, .. } => Ok(super::PureLpResult {
             outcome: search::LevelOutcome {
                 level: active_level,
                 status: search::SolveStatus::Infeasible,
@@ -238,14 +234,14 @@ pub(super) fn prove_primal_feasibility(
         session::LpOutcome::Unsolved {
             cause: simplex_solve::Cause::Cancelled,
             ..
-        } => Ok(stopped_result(
+        } => Ok(helpers::stopped_result(
             active_level,
             clock::StopReason::Cancelled,
             None,
             saved_basis,
             global_clock.level_sub_ticks(),
         )),
-        _ if clock::CancelToken::any_cancelled(cancel) => Ok(stopped_result(
+        _ if clock::CancelToken::any_cancelled(cancel) => Ok(helpers::stopped_result(
             active_level,
             clock::StopReason::Cancelled,
             None,
@@ -276,13 +272,13 @@ pub(super) fn prove_primal_feasibility(
 /// solving the zero-objective LP over sides where `ray` is stationary and lifting any exact
 /// vertex `x0` along `ray` (`x0 + t * ray`, `t >= 0`) to satisfy all original bounds and rows.
 fn prove_feasibility_along_ray(
-    dispatch: &Dispatch<'_>,
+    dispatch: &super::Dispatch<'_>,
     saved_basis: Option<basis::BasisState>,
     ray: proof::Ray,
     work_clock: &mut clock::DetClock,
     global_clock: &mut clock::GlobalClock,
-) -> Result<Option<PureLpResult>, search::SearchError> {
-    let Dispatch {
+) -> Result<Option<super::PureLpResult>, search::SearchError> {
+    let super::Dispatch {
         problem,
         active_level,
         mip_policy,
@@ -376,7 +372,7 @@ fn prove_feasibility_along_ray(
 
     let out = rel_lp.solve(req, cancel_atomic, work_clock)?;
     match out {
-        session::LpOutcome::Infeasible { verified: true, .. } => Ok(Some(PureLpResult {
+        session::LpOutcome::Infeasible { verified: true, .. } => Ok(Some(super::PureLpResult {
             outcome: search::LevelOutcome {
                 level: active_level,
                 status: search::SolveStatus::Infeasible,
@@ -432,13 +428,13 @@ fn shifted_point_feasible(
     if base_vals.len() != problem.columns().len() || ray_steps.len() != problem.columns().len() {
         return false;
     }
-    let big_base: Vec<BigRational> = base_vals
+    let big_base: Vec<num_rational::BigRational> = base_vals
         .iter()
         .map(number::Rational::to_big_rational)
         .collect();
-    let big_ray: Vec<BigRational> = ray_steps
+    let big_ray: Vec<num_rational::BigRational> = ray_steps
         .iter()
-        .map(|&step| BigRational::from_integer(BigInt::from(step)))
+        .map(|&step| num_rational::BigRational::from_integer(num_bigint::BigInt::from(step)))
         .collect();
 
     let mut prime_bounds = Vec::with_capacity(problem.columns().len());
@@ -479,8 +475,8 @@ fn infeasible_or_unbounded_result(
     ray: proof::Ray,
     basis_state: Option<basis::BasisState>,
     work_spent_sub_ticks: u64,
-) -> PureLpResult {
-    PureLpResult {
+) -> super::PureLpResult {
+    super::PureLpResult {
         outcome: search::LevelOutcome {
             level: active_level,
             status: search::SolveStatus::InfeasibleOrUnbounded,

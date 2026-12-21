@@ -5,12 +5,7 @@ use std::cmp::Reverse;
 use milp_core::{clock, problem};
 use milp_model::kernel;
 
-use super::extract_dedup_cliques;
-use super::tighten::{
-    CliqueRowGroup, ColumnIndexCoverage, TermCoeffStep, clique_backing_rows,
-    compute_clique_term_slack, finish_clique_group, index_clique_columns, literal_weight,
-    update_tightened_clique_state,
-};
+use super::tighten;
 use crate::{math, record, working};
 
 pub(super) fn tighten_row_coefficients(
@@ -128,9 +123,14 @@ pub(super) fn tighten_row_coefficients(
             } else {
                 clique_least
             };
-            let Some(m_slack) =
-                compute_clique_term_slack(pos, a, upper_side, &term_group, &groups, span_anchor)
-            else {
+            let Some(m_slack) = tighten::compute_clique_term_slack(
+                pos,
+                a,
+                upper_side,
+                &term_group,
+                &groups,
+                span_anchor,
+            ) else {
                 continue;
             };
             let Some(step) = math::RowMath::try_step_unit_span_tighten_with_slack(
@@ -157,8 +157,8 @@ pub(super) fn tighten_row_coefficients(
             }
             step_applied = true;
 
-            if !update_tightened_clique_state(
-                TermCoeffStep {
+            if !tighten::update_tightened_clique_state(
+                tighten::TermCoeffStep {
                     pos,
                     old_a: a,
                     new_a: step.new_coeff,
@@ -240,12 +240,12 @@ pub(crate) fn verify_row_coeff_tighten_with_cliques(
         return false;
     }
 
-    let extracted = extract_dedup_cliques(ws, false, None, clock);
+    let extracted = super::extract_dedup_cliques(ws, false, None, clock);
     if extracted.cliques.records().is_empty() {
         return false;
     }
-    let Some((col_cliques, ColumnIndexCoverage::Indexed)) =
-        index_clique_columns(ws.cols.boxes.len(), &extracted.cliques, None, clock)
+    let Some((col_cliques, tighten::ColumnIndexCoverage::Indexed)) =
+        tighten::index_clique_columns(ws.cols.boxes.len(), &extracted.cliques, None, clock)
     else {
         return false;
     };
@@ -288,9 +288,14 @@ pub(crate) fn verify_row_coeff_tighten_with_cliques(
     } else {
         clique_least
     };
-    let Some(m_slack) =
-        compute_clique_term_slack(pos, old_a, upper_side, &term_group, &groups, span_anchor)
-    else {
+    let Some(m_slack) = tighten::compute_clique_term_slack(
+        pos,
+        old_a,
+        upper_side,
+        &term_group,
+        &groups,
+        span_anchor,
+    ) else {
         return false;
     };
     math::RowMath::try_step_unit_span_tighten_with_slack(
@@ -320,7 +325,7 @@ pub(super) fn assign_row_clique_groups(
     cliques: &kernel::structure::CliqueTable,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Option<Vec<CliqueRowGroup>> {
+) -> Option<Vec<tighten::CliqueRowGroup>> {
     let mut hits: Vec<(usize, usize, kernel::structure::BinaryPolarity)> = Vec::new();
     for (t_idx, &(slot, a)) in terms.iter().enumerate() {
         if a == 0 || !ws.is_binary(slot) {
@@ -391,7 +396,7 @@ pub(super) fn assign_row_clique_groups(
     });
 
     let mut term_assigned = vec![false; terms.len()];
-    let mut groups: Vec<CliqueRowGroup> = Vec::new();
+    let mut groups: Vec<tighten::CliqueRowGroup> = Vec::new();
     for (run_start, run_end) in runs {
         let Some(run) = hits.get(run_start..run_end) else {
             continue;
@@ -417,7 +422,7 @@ pub(super) fn assign_row_clique_groups(
             let Some(&(slot, a)) = terms.get(t_idx) else {
                 continue;
             };
-            let (offset, lit_w) = literal_weight(a, pol)?;
+            let (offset, lit_w) = tighten::literal_weight(a, pol)?;
             const_offset = const_offset.checked_add(offset)?;
             selected.push((t_idx, slot, pol, lit_w));
         }
@@ -430,7 +435,12 @@ pub(super) fn assign_row_clique_groups(
                 *flag = true;
             }
         }
-        groups.push(finish_clique_group(c_idx, rec, selected, const_offset)?);
+        groups.push(tighten::finish_clique_group(
+            c_idx,
+            rec,
+            selected,
+            const_offset,
+        )?);
     }
 
     Some(groups)
@@ -440,7 +450,7 @@ pub(super) fn compute_clique_row_span(
     ws: &working::Working,
     terms: &[(u32, i64)],
     term_group: &[Option<usize>],
-    groups: &[CliqueRowGroup],
+    groups: &[tighten::CliqueRowGroup],
 ) -> Option<(i128, usize, i128, usize)> {
     let mut clique_least = 0_i128;
     let mut open_least = 0_usize;
@@ -532,12 +542,12 @@ pub(crate) fn drop_redundant_row_side(
     if row.orig_id.is_none() || row.terms.len() < 2 || ws.cliques.backing_rows.contains(&r_idx) {
         return false;
     }
-    let extracted = extract_dedup_cliques(ws, false, None, clock);
+    let extracted = super::extract_dedup_cliques(ws, false, None, clock);
     if extracted.cliques.records().is_empty() {
         return false;
     }
-    let Some((col_cliques, ColumnIndexCoverage::Indexed)) =
-        index_clique_columns(ws.cols.boxes.len(), &extracted.cliques, None, clock)
+    let Some((col_cliques, tighten::ColumnIndexCoverage::Indexed)) =
+        tighten::index_clique_columns(ws.cols.boxes.len(), &extracted.cliques, None, clock)
     else {
         return false;
     };
@@ -555,7 +565,8 @@ pub(crate) fn drop_redundant_row_side(
     if groups.is_empty() {
         return false;
     }
-    let Some(backing) = clique_backing_rows(ws, &extracted.cliques, &groups, row.orig_id) else {
+    let Some(backing) = tighten::clique_backing_rows(ws, &extracted.cliques, &groups, row.orig_id)
+    else {
         return false;
     };
     let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];

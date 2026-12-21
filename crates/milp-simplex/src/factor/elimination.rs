@@ -631,7 +631,6 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cancel, Completion, Prepass};
     use crate::factor::{active, eta, upper};
     use crate::index::Key as _;
     use crate::{index, slot};
@@ -652,12 +651,12 @@ mod tests {
             let mut u = upper::Upper::new();
             u.reset(1);
             let mut _l = eta::Etas::new();
-            let mut pre = Prepass::new();
-            let mut cancel = Cancel { flag: None };
+            let mut pre = super::Prepass::new();
+            let mut cancel = super::Cancel { flag: None };
             let status = pre
                 .column_singletons(1, &basic, &mut act, &mut u, &mut cancel)
                 .expect("column_singletons");
-            assert_eq!(status, Completion::Complete);
+            assert_eq!(status, super::Completion::Complete);
             assert_eq!(
                 act.remaining(),
                 1,

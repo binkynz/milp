@@ -3,31 +3,27 @@
 //! Exact-equivalence property-based contract tests for [`PresolveRule`],
 //! [`PresolveRuleRegistry`], and [`AblationOverrides`].
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use proptest::prelude::*;
 
 use milp_core::{check, clock, domain, problem, space};
 use milp_exact::number;
-use milp_model::ablation::{AblationOverrides, ComponentId, PresolveRuleId};
+use milp_model::ablation;
 use milp_model::policy;
-use milp_presolve::{
-    Presolve, PresolveRuleRegistry, RuleContext, RuleStatus, emit, record, replay, working,
-};
-use milp_testkit::oracle::{
-    BruteForce, CardinalitySpec, ColumnSpec, IndicatorSpec, ObjectiveSpec, OracleOutcome, RowSpec,
-    SmallMilp,
-};
+use milp_presolve::emit;
+use milp_presolve::record;
+use milp_presolve::replay;
+use milp_presolve::working;
+use milp_testkit::oracle;
 
 fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
 }
 
-fn solo_ablation(active: PresolveRuleId) -> AblationOverrides {
-    let mut overrides = AblationOverrides::default();
-    for id in PresolveRuleId::ALL {
+fn solo_ablation(active: ablation::PresolveRuleId) -> ablation::AblationOverrides {
+    let mut overrides = ablation::AblationOverrides::default();
+    for id in ablation::PresolveRuleId::ALL {
         if id != active {
-            overrides.disable(ComponentId::Presolve(id));
+            overrides.disable(ablation::ComponentId::Presolve(id));
         }
     }
     overrides
@@ -116,8 +112,8 @@ fn eval_problem_exact_int(prob: &problem::Problem) -> Option<ExactIntOutcome> {
     })
 }
 
-fn big_int_to_i128(value: &BigRational) -> Option<i128> {
-    if *value.denom() != BigInt::from(1_i32) {
+fn big_int_to_i128(value: &num_rational::BigRational) -> Option<i128> {
+    if *value.denom() != num_bigint::BigInt::from(1_i32) {
         return None;
     }
     value.numer().to_string().parse::<i128>().ok()
@@ -125,17 +121,17 @@ fn big_int_to_i128(value: &BigRational) -> Option<i128> {
 
 fn assert_pure_int_contract(
     prob: &problem::Problem,
-    spec: &SmallMilp,
-    ablation: &AblationOverrides,
+    spec: &oracle::SmallMilp,
+    ablation: &ablation::AblationOverrides,
     label: &str,
 ) {
-    let oracle_out = BruteForce::with_limit(4_096).solve_pure_integer(spec);
-    if matches!(oracle_out, OracleOutcome::Incomplete) {
+    let oracle_out = oracle::BruteForce::with_limit(4_096).solve_pure_integer(spec);
+    if matches!(oracle_out, oracle::OracleOutcome::Incomplete) {
         return;
     }
 
     let mut clk1 = test_clock();
-    let out1 = Presolve::run_with_ablation(
+    let out1 = milp_presolve::Presolve::run_with_ablation(
         prob,
         policy::PresolvePolicy::default(),
         space::Acceptance::Every,
@@ -147,7 +143,7 @@ fn assert_pure_int_contract(
     .unwrap_or_else(|e| panic!("{label}: presolve failed: {e}"));
 
     let mut clk2 = test_clock();
-    let out2 = Presolve::run_with_ablation(
+    let out2 = milp_presolve::Presolve::run_with_ablation(
         prob,
         policy::PresolvePolicy::default(),
         space::Acceptance::Every,
@@ -180,7 +176,7 @@ fn assert_pure_int_contract(
             assert_eq!(r1, r2, "{label}: nondeterministic records");
             assert_eq!(
                 oracle_out,
-                OracleOutcome::Infeasible,
+                oracle::OracleOutcome::Infeasible,
                 "{label}: presolve proved infeasible on feasible instance {spec:?}"
             );
             let mut rclk = test_clock();
@@ -217,7 +213,7 @@ fn assert_pure_int_contract(
 fn assert_reduced_matches_oracle(
     prob: &problem::Problem,
     red: &record::Reduced,
-    oracle_out: &OracleOutcome,
+    oracle_out: &oracle::OracleOutcome,
     label: &str,
 ) {
     let Some(red_res) = eval_problem_exact_int(&red.problem) else {
@@ -227,7 +223,7 @@ fn assert_reduced_matches_oracle(
         return;
     };
     match oracle_out {
-        OracleOutcome::Infeasible => {
+        oracle::OracleOutcome::Infeasible => {
             assert!(
                 matches!(prob_res, ExactIntOutcome::Infeasible),
                 "{label}: canonical problem disagreed with oracle infeasibility"
@@ -237,7 +233,7 @@ fn assert_reduced_matches_oracle(
                 "{label}: infeasible original produced feasible reduced solution"
             );
         }
-        OracleOutcome::Optimal { objectives, .. } => {
+        oracle::OracleOutcome::Optimal { objectives, .. } => {
             let Some(orig_obj) = objectives.first().and_then(big_int_to_i128) else {
                 return;
             };
@@ -287,7 +283,7 @@ fn assert_reduced_matches_oracle(
                 );
             }
         }
-        OracleOutcome::Incomplete => {}
+        oracle::OracleOutcome::Incomplete => {}
     }
 }
 
@@ -299,7 +295,7 @@ fn arb_range() -> impl Strategy<Value = domain::Range> {
     ]
 }
 
-fn arb_small_pure_int_milp() -> impl Strategy<Value = SmallMilp> {
+fn arb_small_pure_int_milp() -> impl Strategy<Value = oracle::SmallMilp> {
     (3_usize..=5, 1_usize..=4, 0_usize..=2, 0_usize..=2).prop_flat_map(
         |(n_vars, n_rows, n_inds, n_cards)| {
             let cols_strat =
@@ -307,7 +303,7 @@ fn arb_small_pure_int_milp() -> impl Strategy<Value = SmallMilp> {
                     .prop_map(|bounds| {
                         bounds
                             .into_iter()
-                            .map(|(lower, upper)| ColumnSpec {
+                            .map(|(lower, upper)| oracle::ColumnSpec {
                                 lower,
                                 upper,
                                 kind: problem::column::Integrality::Integer,
@@ -376,21 +372,23 @@ fn arb_small_pure_int_milp() -> impl Strategy<Value = SmallMilp> {
                     }
                     let rows = raw_rows
                         .into_iter()
-                        .map(|(terms, range)| RowSpec { terms, range })
+                        .map(|(terms, range)| oracle::RowSpec { terms, range })
                         .collect();
                     let indicators = raw_inds
                         .into_iter()
-                        .map(|(literal, active_on, mode, terms, range)| IndicatorSpec {
-                            literal,
-                            active_on,
-                            mode,
-                            terms,
-                            range,
-                        })
+                        .map(
+                            |(literal, active_on, mode, terms, range)| oracle::IndicatorSpec {
+                                literal,
+                                active_on,
+                                mode,
+                                terms,
+                                range,
+                            },
+                        )
                         .collect();
                     let cardinalities = raw_cards
                         .into_iter()
-                        .map(|(members, sense, rhs)| CardinalitySpec {
+                        .map(|(members, sense, rhs)| oracle::CardinalitySpec {
                             vars: members.into_iter().collect(),
                             sense,
                             rhs,
@@ -401,13 +399,13 @@ fn arb_small_pure_int_milp() -> impl Strategy<Value = SmallMilp> {
                         .enumerate()
                         .filter(|&(_, c)| c != 0)
                         .collect();
-                    SmallMilp {
+                    oracle::SmallMilp {
                         name: "contract_pure_int".to_owned(),
                         columns,
                         rows,
                         indicators,
                         cardinalities,
-                        objectives: vec![ObjectiveSpec {
+                        objectives: vec![oracle::ObjectiveSpec {
                             sense: problem::objective::Sense::Minimize,
                             terms: obj_terms,
                             offset: 0,
@@ -421,7 +419,7 @@ fn arb_small_pure_int_milp() -> impl Strategy<Value = SmallMilp> {
     )
 }
 
-fn arb_small_mixed_milp() -> impl Strategy<Value = SmallMilp> {
+fn arb_small_mixed_milp() -> impl Strategy<Value = oracle::SmallMilp> {
     (2_usize..=4, 1_usize..=2, 1_usize..=3).prop_flat_map(|(n_bin, n_cont, n_rows)| {
         let total = n_bin + n_cont;
         let row_strat = prop::collection::vec(
@@ -452,14 +450,14 @@ fn arb_small_mixed_milp() -> impl Strategy<Value = SmallMilp> {
             move |(raw_rows, (lit, active_on, ind_terms, ind_range), rhs_opt, obj_coeffs)| {
                 let mut columns = Vec::with_capacity(total);
                 for _ in 0..n_bin {
-                    columns.push(ColumnSpec {
+                    columns.push(oracle::ColumnSpec {
                         lower: 0,
                         upper: 1,
                         kind: problem::column::Integrality::Integer,
                     });
                 }
                 for _ in 0..n_cont {
-                    columns.push(ColumnSpec {
+                    columns.push(oracle::ColumnSpec {
                         lower: 0,
                         upper: 3,
                         kind: problem::column::Integrality::Continuous,
@@ -467,21 +465,21 @@ fn arb_small_mixed_milp() -> impl Strategy<Value = SmallMilp> {
                 }
                 let rows = raw_rows
                     .into_iter()
-                    .map(|(terms, range)| RowSpec { terms, range })
+                    .map(|(terms, range)| oracle::RowSpec { terms, range })
                     .collect();
                 let cardinalities = match rhs_opt {
-                    Some(rhs) => vec![CardinalitySpec {
+                    Some(rhs) => vec![oracle::CardinalitySpec {
                         vars: (0..n_bin).collect(),
                         sense: problem::constraint::CardinalitySense::AtMost,
                         rhs,
                     }],
                     None => Vec::new(),
                 };
-                SmallMilp {
+                oracle::SmallMilp {
                     name: "contract_mixed".to_owned(),
                     columns,
                     rows,
-                    indicators: vec![IndicatorSpec {
+                    indicators: vec![oracle::IndicatorSpec {
                         literal: lit,
                         active_on,
                         mode: problem::constraint::IndicatorMode::If,
@@ -489,7 +487,7 @@ fn arb_small_mixed_milp() -> impl Strategy<Value = SmallMilp> {
                         range: ind_range,
                     }],
                     cardinalities,
-                    objectives: vec![ObjectiveSpec {
+                    objectives: vec![oracle::ObjectiveSpec {
                         sense: problem::objective::Sense::Minimize,
                         terms: obj_coeffs
                             .into_iter()
@@ -508,11 +506,11 @@ fn arb_small_mixed_milp() -> impl Strategy<Value = SmallMilp> {
 
 fn assert_mixed_replay_and_ablation(
     prob: &problem::Problem,
-    ablation: &AblationOverrides,
+    ablation: &ablation::AblationOverrides,
     label: &str,
 ) {
     let mut clk = test_clock();
-    let out = Presolve::run_with_ablation(
+    let out = milp_presolve::Presolve::run_with_ablation(
         prob,
         policy::PresolvePolicy::default(),
         space::Acceptance::Every,
@@ -578,15 +576,15 @@ fn registry_solo_rule_executes_every_rule_id_and_emits_replayable_output() {
         ],
         obj: min [(x0, 2), (x1, 3), (x2, 4), (y, 1)],
     };
-    let registry = PresolveRuleRegistry::standard();
+    let registry = milp_presolve::PresolveRuleRegistry::standard();
     let policy = policy::PresolvePolicy::default();
-    let ablation = AblationOverrides::default();
+    let ablation = ablation::AblationOverrides::default();
 
-    for id in PresolveRuleId::ALL {
+    for id in ablation::PresolveRuleId::ALL {
         let mut clk = test_clock();
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("working init");
         let mut cliques = None;
-        let mut ctx = RuleContext {
+        let mut ctx = milp_presolve::RuleContext {
             problem: &prob,
             policy,
             acceptance: space::Acceptance::Every,
@@ -596,11 +594,11 @@ fn registry_solo_rule_executes_every_rule_id_and_emits_replayable_output() {
         };
         if matches!(
             id,
-            PresolveRuleId::LinkGubs | PresolveRuleId::ImplicationScc
+            ablation::PresolveRuleId::LinkGubs | ablation::PresolveRuleId::ImplicationScc
         ) {
             let _ = registry
                 .run_rule(
-                    PresolveRuleId::Clique,
+                    ablation::PresolveRuleId::Clique,
                     &mut ws,
                     &mut ctx,
                     &ablation,
@@ -614,7 +612,7 @@ fn registry_solo_rule_executes_every_rule_id_and_emits_replayable_output() {
             .expect("rule execution")
             .expect("rule enabled");
         assert!(
-            !matches!(yld.status, RuleStatus::Infeasible(_)),
+            !matches!(yld.status, milp_presolve::RuleStatus::Infeasible(_)),
             "feasible model became infeasible under solo rule {id}"
         );
         let emitted = emit::emit_reduced(&ws, &prob, cliques.as_ref(), &mut clk)
@@ -642,15 +640,15 @@ fn disabling_all_rules_returns_unchanged_and_effort_zero_matches_disabled() {
         ],
         obj: min [(x, 1), (y, 2)],
     };
-    let mut all_off = AblationOverrides::default();
-    let mut all_zero = AblationOverrides::default();
-    for id in PresolveRuleId::ALL {
-        all_off.disable(ComponentId::Presolve(id));
-        all_zero.set_scale(ComponentId::Presolve(id), 0);
+    let mut all_off = ablation::AblationOverrides::default();
+    let mut all_zero = ablation::AblationOverrides::default();
+    for id in ablation::PresolveRuleId::ALL {
+        all_off.disable(ablation::ComponentId::Presolve(id));
+        all_zero.set_scale(ablation::ComponentId::Presolve(id), 0);
     }
     for (label, ov) in [("all_off", &all_off), ("all_zero", &all_zero)] {
         let mut clk = test_clock();
-        let out = Presolve::run_with_ablation(
+        let out = milp_presolve::Presolve::run_with_ablation(
             &prob,
             policy::PresolvePolicy::default(),
             space::Acceptance::Every,
@@ -675,25 +673,25 @@ proptest! {
         let Some(prob) = spec.to_problem() else {
             return Ok(());
         };
-        assert_pure_int_contract(&prob, &spec, &AblationOverrides::default(), "full");
+        assert_pure_int_contract(&prob, &spec, &ablation::AblationOverrides::default(), "full");
 
         // Disabling any single rule must still preserve exact optimum and replay soundness.
-        for id in PresolveRuleId::ALL {
-            let mut ov = AblationOverrides::default();
-            ov.disable(ComponentId::Presolve(id));
+        for id in ablation::PresolveRuleId::ALL {
+            let mut ov = ablation::AblationOverrides::default();
+            ov.disable(ablation::ComponentId::Presolve(id));
             assert_pure_int_contract(&prob, &spec, &ov, &format!("disable:{id}"));
         }
 
         // Running each rule solo via AblationOverrides must preserve exact optimum and replay.
-        for id in PresolveRuleId::ALL {
+        for id in ablation::PresolveRuleId::ALL {
             let ov = solo_ablation(id);
             assert_pure_int_contract(&prob, &spec, &ov, &format!("solo:{id}"));
         }
 
         // Scaling effort down to 50% must stay exact and replayable.
-        let mut half = AblationOverrides::default();
-        for id in PresolveRuleId::ALL {
-            half.set_scale(ComponentId::Presolve(id), 500);
+        let mut half = ablation::AblationOverrides::default();
+        for id in ablation::PresolveRuleId::ALL {
+            half.set_scale(ablation::ComponentId::Presolve(id), 500);
         }
         assert_pure_int_contract(&prob, &spec, &half, "half_effort");
     }
@@ -703,10 +701,10 @@ proptest! {
         let Some(prob) = spec.to_problem() else {
             return Ok(());
         };
-        assert_mixed_replay_and_ablation(&prob, &AblationOverrides::default(), "mixed:full");
-        for id in PresolveRuleId::ALL {
-            let mut ov = AblationOverrides::default();
-            ov.disable(ComponentId::Presolve(id));
+        assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+        for id in ablation::PresolveRuleId::ALL {
+            let mut ov = ablation::AblationOverrides::default();
+            ov.disable(ablation::ComponentId::Presolve(id));
             assert_mixed_replay_and_ablation(&prob, &ov, &format!("mixed:disable:{id}"));
         }
     }
@@ -745,8 +743,10 @@ fn mixed_cardinality_reduced_replay_allows_subsequent_substitution() {
     b.objective(vec![(x2, 1)]).unwrap();
     let prob = b.build().unwrap();
 
-    let mut ov = AblationOverrides::default();
-    ov.disable(ComponentId::Presolve(PresolveRuleId::Probing));
+    let mut ov = ablation::AblationOverrides::default();
+    ov.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Probing,
+    ));
     assert_mixed_replay_and_ablation(&prob, &ov, "cardinality_reduced_replay");
 }
 
@@ -784,7 +784,11 @@ fn mixed_clique_scc_and_indicator_contradiction_replay_confirm() {
     .unwrap();
     b1.objective(vec![]).unwrap();
     let prob1 = b1.build().unwrap();
-    assert_mixed_replay_and_ablation(&prob1, &AblationOverrides::default(), "scc_contradiction");
+    assert_mixed_replay_and_ablation(
+        &prob1,
+        &ablation::AblationOverrides::default(),
+        "scc_contradiction",
+    );
 
     // Case 2: Indicator + cardinality contradiction with `Clean` disabled.
     let mut b2 = problem::builder::Builder::new();
@@ -812,8 +816,10 @@ fn mixed_clique_scc_and_indicator_contradiction_replay_confirm() {
     .unwrap();
     b2.objective(vec![]).unwrap();
     let prob2 = b2.build().unwrap();
-    let mut no_clean = AblationOverrides::default();
-    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
     assert_mixed_replay_and_ablation(&prob2, &no_clean, "indicator_clean_disabled");
 }
 
@@ -852,34 +858,36 @@ fn mixed_slack_fold_after_clique_side_drop_replays_cleanly() {
     .unwrap();
     b.objective(vec![(x2, 1)]).unwrap();
     let prob = b.build().unwrap();
-    let mut no_clean = AblationOverrides::default();
-    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
     assert_mixed_replay_and_ablation(&prob, &no_clean, "slack_fold_clique_side_drop");
 }
 
 #[test]
 fn pure_int_clique_equal_cardinality_preserves_feasibility() {
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_pure_int_clique_card_eq".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             };
             5
         ],
-        rows: vec![RowSpec {
+        rows: vec![oracle::RowSpec {
             terms: vec![(0, 1), (1, -1)],
             range: domain::Range::AtLeast(1),
         }],
         indicators: Vec::new(),
-        cardinalities: vec![CardinalitySpec {
+        cardinalities: vec![oracle::CardinalitySpec {
             vars: vec![0, 2, 3],
             sense: problem::constraint::CardinalitySense::Equal,
             rhs: 1,
         }],
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -891,56 +899,65 @@ fn pure_int_clique_equal_cardinality_preserves_feasibility() {
     assert_pure_int_contract(
         &prob,
         &spec,
-        &solo_ablation(PresolveRuleId::Clique),
+        &solo_ablation(ablation::PresolveRuleId::Clique),
         "solo:clique",
     );
-    assert_pure_int_contract(&prob, &spec, &AblationOverrides::default(), "full");
-    let mut no_clean = AblationOverrides::default();
-    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
     assert_pure_int_contract(&prob, &spec, &no_clean, "disable:clean");
-    let mut no_probing = AblationOverrides::default();
-    no_probing.disable(ComponentId::Presolve(PresolveRuleId::Probing));
+    let mut no_probing = ablation::AblationOverrides::default();
+    no_probing.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Probing,
+    ));
     assert_pure_int_contract(&prob, &spec, &no_probing, "disable:probing");
 }
 
 #[test]
 fn mixed_indicator_cardinality_dual_fix_disabled_replays_cleanly() {
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_mixed_ind_card_replay".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 3,
                 kind: problem::column::Integrality::Continuous,
             },
         ],
-        rows: vec![RowSpec {
+        rows: vec![oracle::RowSpec {
             terms: vec![(1, 2), (0, 2), (2, 1)],
             range: domain::Range::AtLeast(2),
         }],
-        indicators: vec![IndicatorSpec {
+        indicators: vec![oracle::IndicatorSpec {
             literal: 1,
             active_on: problem::constraint::ActiveOn::Zero,
             mode: problem::constraint::IndicatorMode::If,
             terms: vec![(2, 2), (0, -1)],
             range: domain::Range::Equal(6),
         }],
-        cardinalities: vec![CardinalitySpec {
+        cardinalities: vec![oracle::CardinalitySpec {
             vars: vec![0, 1],
             sense: problem::constraint::CardinalitySense::AtMost,
             rhs: 1,
         }],
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -949,37 +966,39 @@ fn mixed_indicator_cardinality_dual_fix_disabled_replays_cleanly() {
         ties: Vec::new(),
     };
     let prob = spec.to_problem().expect("valid mixed spec");
-    assert_mixed_replay_and_ablation(&prob, &AblationOverrides::default(), "mixed:full");
-    let mut no_dual_fix = AblationOverrides::default();
-    no_dual_fix.disable(ComponentId::Presolve(PresolveRuleId::DualFix));
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+    let mut no_dual_fix = ablation::AblationOverrides::default();
+    no_dual_fix.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::DualFix,
+    ));
     assert_mixed_replay_and_ablation(&prob, &no_dual_fix, "mixed:disable:dual_fix");
 }
 
 #[test]
 fn pure_int_indicator_fixed_trigger_contradiction_replay() {
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_pure_int_ind_fixed_trigger".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             };
             3
         ],
-        rows: vec![RowSpec {
+        rows: vec![oracle::RowSpec {
             terms: vec![(2, -1), (0, -1)],
             range: domain::Range::Equal(0),
         }],
         indicators: vec![
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 0,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::If,
                 terms: vec![(1, 1)],
                 range: domain::Range::AtLeast(2),
             },
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 1,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::OnlyIf,
@@ -988,7 +1007,7 @@ fn pure_int_indicator_fixed_trigger_contradiction_replay() {
             },
         ],
         cardinalities: Vec::new(),
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -997,37 +1016,44 @@ fn pure_int_indicator_fixed_trigger_contradiction_replay() {
         ties: Vec::new(),
     };
     let prob = spec.to_problem().expect("valid pure int spec");
-    let mut no_clean = AblationOverrides::default();
-    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
     assert_pure_int_contract(&prob, &spec, &no_clean, "disable:clean");
-    assert_pure_int_contract(&prob, &spec, &AblationOverrides::default(), "full");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
 }
 
 #[test]
 fn pure_int_solo_trivial_components_only_if_contradiction_replay() {
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_pure_int_trivial_only_if".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             };
             3
         ],
-        rows: vec![RowSpec {
+        rows: vec![oracle::RowSpec {
             terms: vec![(2, 1), (1, 1)],
             range: domain::Range::Equal(0),
         }],
         indicators: vec![
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 1,
                 active_on: problem::constraint::ActiveOn::One,
                 mode: problem::constraint::IndicatorMode::OnlyIf,
                 terms: vec![(0, 1)],
                 range: domain::Range::AtMost(0),
             },
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 0,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::OnlyIf,
@@ -1036,7 +1062,7 @@ fn pure_int_solo_trivial_components_only_if_contradiction_replay() {
             },
         ],
         cardinalities: Vec::new(),
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -1048,37 +1074,42 @@ fn pure_int_solo_trivial_components_only_if_contradiction_replay() {
     assert_pure_int_contract(
         &prob,
         &spec,
-        &solo_ablation(PresolveRuleId::TrivialComponents),
+        &solo_ablation(ablation::PresolveRuleId::TrivialComponents),
         "solo:trivial_components",
     );
-    assert_pure_int_contract(&prob, &spec, &AblationOverrides::default(), "full");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
 }
 
 #[test]
 fn pure_int_disable_clean_iff_and_card_zero_replay() {
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_pure_int_iff_card_zero".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             };
             3
         ],
-        rows: vec![RowSpec {
+        rows: vec![oracle::RowSpec {
             terms: vec![(0, 1)],
             range: domain::Range::Equal(0),
         }],
         indicators: vec![
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 2,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::Iff,
                 terms: vec![(0, -1)],
                 range: domain::Range::AtLeast(1),
             },
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 0,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::If,
@@ -1086,12 +1117,12 @@ fn pure_int_disable_clean_iff_and_card_zero_replay() {
                 range: domain::Range::Equal(2),
             },
         ],
-        cardinalities: vec![CardinalitySpec {
+        cardinalities: vec![oracle::CardinalitySpec {
             vars: vec![0, 1],
             sense: problem::constraint::CardinalitySense::AtMost,
             rhs: 0,
         }],
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -1100,60 +1131,67 @@ fn pure_int_disable_clean_iff_and_card_zero_replay() {
         ties: Vec::new(),
     };
     let prob = spec.to_problem().expect("valid pure int spec");
-    let mut no_clean = AblationOverrides::default();
-    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
     assert_pure_int_contract(&prob, &spec, &no_clean, "disable:clean");
-    assert_pure_int_contract(&prob, &spec, &AblationOverrides::default(), "full");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
 }
 
 #[test]
 fn mixed_coeff_tighten_after_clique_side_drop_and_iff_compress_replay() {
-    let spec6 = SmallMilp {
+    let spec6 = oracle::SmallMilp {
         name: "contract_mixed_coeff_side_drop".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 3,
                 kind: problem::column::Integrality::Continuous,
             },
         ],
         rows: vec![
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(0, -1)],
                 range: domain::Range::AtMost(0),
             },
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(0, -1)],
                 range: domain::Range::AtLeast(0),
             },
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(1, -1), (2, 1), (0, 3)],
                 range: domain::Range::Equal(2),
             },
         ],
-        indicators: vec![IndicatorSpec {
+        indicators: vec![oracle::IndicatorSpec {
             literal: 1,
             active_on: problem::constraint::ActiveOn::One,
             mode: problem::constraint::IndicatorMode::If,
             terms: vec![(0, -2)],
             range: domain::Range::Equal(-2),
         }],
-        cardinalities: vec![CardinalitySpec {
+        cardinalities: vec![oracle::CardinalitySpec {
             vars: vec![0, 1],
             sense: problem::constraint::CardinalitySense::AtMost,
             rhs: 1,
         }],
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -1162,15 +1200,21 @@ fn mixed_coeff_tighten_after_clique_side_drop_and_iff_compress_replay() {
         ties: Vec::new(),
     };
     let prob6 = spec6.to_problem().expect("valid mixed spec");
-    let mut no_clean = AblationOverrides::default();
-    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
     assert_mixed_replay_and_ablation(&prob6, &no_clean, "coeff_tighten_clique_side_drop");
-    assert_mixed_replay_and_ablation(&prob6, &AblationOverrides::default(), "mixed:full");
+    assert_mixed_replay_and_ablation(
+        &prob6,
+        &ablation::AblationOverrides::default(),
+        "mixed:full",
+    );
 
-    let spec7 = SmallMilp {
+    let spec7 = oracle::SmallMilp {
         name: "contract_pure_int_iff_compress_order".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
@@ -1178,24 +1222,24 @@ fn mixed_coeff_tighten_after_clique_side_drop_and_iff_compress_replay() {
             4
         ],
         rows: vec![
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(0, -1)],
                 range: domain::Range::AtMost(0),
             },
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(0, 1)],
                 range: domain::Range::AtLeast(0),
             },
         ],
         indicators: vec![
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 3,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::Iff,
                 terms: vec![(0, 1)],
                 range: domain::Range::AtLeast(2),
             },
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 2,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::Iff,
@@ -1204,18 +1248,18 @@ fn mixed_coeff_tighten_after_clique_side_drop_and_iff_compress_replay() {
             },
         ],
         cardinalities: vec![
-            CardinalitySpec {
+            oracle::CardinalitySpec {
                 vars: vec![0, 1],
                 sense: problem::constraint::CardinalitySense::AtMost,
                 rhs: 0,
             },
-            CardinalitySpec {
+            oracle::CardinalitySpec {
                 vars: vec![0, 2],
                 sense: problem::constraint::CardinalitySense::AtMost,
                 rhs: 0,
             },
         ],
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: vec![(2, 1)],
             offset: 0,
@@ -1225,68 +1269,73 @@ fn mixed_coeff_tighten_after_clique_side_drop_and_iff_compress_replay() {
     };
     let prob7 = spec7.to_problem().expect("valid pure int spec");
     assert_pure_int_contract(&prob7, &spec7, &no_clean, "iff_compress_order");
-    assert_pure_int_contract(&prob7, &spec7, &AblationOverrides::default(), "full");
+    assert_pure_int_contract(
+        &prob7,
+        &spec7,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
 }
 
 #[test]
 fn mixed_disable_clean_indicator_cardinality_replay_sound() {
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_mixed_disable_clean_replay".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 3,
                 kind: problem::column::Integrality::Continuous,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 3,
                 kind: problem::column::Integrality::Continuous,
             },
         ],
         rows: vec![
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(2, -1), (4, 2), (0, 3)],
                 range: domain::Range::AtMost(6),
             },
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(4, 1), (2, -1), (3, -1)],
                 range: domain::Range::Equal(3),
             },
         ],
-        indicators: vec![IndicatorSpec {
+        indicators: vec![oracle::IndicatorSpec {
             literal: 3,
             active_on: problem::constraint::ActiveOn::One,
             mode: problem::constraint::IndicatorMode::If,
             terms: vec![(2, -2)],
             range: domain::Range::AtMost(-1),
         }],
-        cardinalities: vec![CardinalitySpec {
+        cardinalities: vec![oracle::CardinalitySpec {
             vars: vec![0, 1, 2, 3],
             sense: problem::constraint::CardinalitySense::AtMost,
             rhs: 1,
         }],
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -1295,58 +1344,60 @@ fn mixed_disable_clean_indicator_cardinality_replay_sound() {
         ties: Vec::new(),
     };
     let prob = spec.to_problem().expect("valid mixed spec");
-    let mut no_clean = AblationOverrides::default();
-    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
     assert_mixed_replay_and_ablation(&prob, &no_clean, "mixed:disable:clean");
-    assert_mixed_replay_and_ablation(&prob, &AblationOverrides::default(), "mixed:full");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
 }
 
 #[test]
 fn pure_int_clique_cardinality_replay_sound() {
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_pure_int".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 2,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
             },
         ],
         rows: vec![
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(1, -1), (3, 3), (0, 1)],
                 range: domain::Range::Equal(3),
             },
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(3, 1), (1, 3), (0, 1)],
                 range: domain::Range::AtLeast(5),
             },
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(0, 1)],
                 range: domain::Range::AtLeast(0),
             },
         ],
-        indicators: vec![IndicatorSpec {
+        indicators: vec![oracle::IndicatorSpec {
             literal: 2,
             active_on: problem::constraint::ActiveOn::Zero,
             mode: problem::constraint::IndicatorMode::If,
@@ -1354,18 +1405,18 @@ fn pure_int_clique_cardinality_replay_sound() {
             range: domain::Range::AtMost(0),
         }],
         cardinalities: vec![
-            CardinalitySpec {
+            oracle::CardinalitySpec {
                 vars: vec![2, 3],
                 sense: problem::constraint::CardinalitySense::AtMost,
                 rhs: 0,
             },
-            CardinalitySpec {
+            oracle::CardinalitySpec {
                 vars: vec![0, 2],
                 sense: problem::constraint::CardinalitySense::AtMost,
                 rhs: 0,
             },
         ],
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -1374,29 +1425,34 @@ fn pure_int_clique_cardinality_replay_sound() {
         ties: Vec::new(),
     };
     let prob = spec.to_problem().expect("valid pure int spec");
-    assert_pure_int_contract(&prob, &spec, &AblationOverrides::default(), "full");
-    for id in PresolveRuleId::ALL {
-        let mut ov = AblationOverrides::default();
-        ov.disable(ComponentId::Presolve(id));
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
+    for id in ablation::PresolveRuleId::ALL {
+        let mut ov = ablation::AblationOverrides::default();
+        ov.disable(ablation::ComponentId::Presolve(id));
         assert_pure_int_contract(&prob, &spec, &ov, &format!("disable:{id}"));
     }
-    for id in PresolveRuleId::ALL {
+    for id in ablation::PresolveRuleId::ALL {
         let ov = solo_ablation(id);
         assert_pure_int_contract(&prob, &spec, &ov, &format!("solo:{id}"));
     }
-    let mut half = AblationOverrides::default();
-    for id in PresolveRuleId::ALL {
-        half.set_scale(ComponentId::Presolve(id), 500);
+    let mut half = ablation::AblationOverrides::default();
+    for id in ablation::PresolveRuleId::ALL {
+        half.set_scale(ablation::ComponentId::Presolve(id), 500);
     }
     assert_pure_int_contract(&prob, &spec, &half, "half_effort");
 }
 
 #[test]
 fn pure_int_disable_clean_indicator_contradiction_replay_sound() {
-    let spec = SmallMilp {
+    let spec = oracle::SmallMilp {
         name: "contract_pure_int".to_owned(),
         columns: vec![
-            ColumnSpec {
+            oracle::ColumnSpec {
                 lower: 0,
                 upper: 1,
                 kind: problem::column::Integrality::Integer,
@@ -1404,24 +1460,24 @@ fn pure_int_disable_clean_indicator_contradiction_replay_sound() {
             3
         ],
         rows: vec![
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(2, -2), (1, 1), (2, 3)],
                 range: domain::Range::AtMost(0),
             },
-            RowSpec {
+            oracle::RowSpec {
                 terms: vec![(0, -1)],
                 range: domain::Range::AtMost(0),
             },
         ],
         indicators: vec![
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 2,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::If,
                 terms: vec![(1, 2)],
                 range: domain::Range::AtLeast(1),
             },
-            IndicatorSpec {
+            oracle::IndicatorSpec {
                 literal: 1,
                 active_on: problem::constraint::ActiveOn::Zero,
                 mode: problem::constraint::IndicatorMode::OnlyIf,
@@ -1430,7 +1486,7 @@ fn pure_int_disable_clean_indicator_contradiction_replay_sound() {
             },
         ],
         cardinalities: Vec::new(),
-        objectives: vec![ObjectiveSpec {
+        objectives: vec![oracle::ObjectiveSpec {
             sense: problem::objective::Sense::Minimize,
             terms: Vec::new(),
             offset: 0,
@@ -1439,8 +1495,15 @@ fn pure_int_disable_clean_indicator_contradiction_replay_sound() {
         ties: Vec::new(),
     };
     let prob = spec.to_problem().expect("valid pure int spec");
-    let mut no_clean = AblationOverrides::default();
-    no_clean.disable(ComponentId::Presolve(PresolveRuleId::Clean));
+    let mut no_clean = ablation::AblationOverrides::default();
+    no_clean.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
     assert_pure_int_contract(&prob, &spec, &no_clean, "disable:clean");
-    assert_pure_int_contract(&prob, &spec, &AblationOverrides::default(), "full");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
 }

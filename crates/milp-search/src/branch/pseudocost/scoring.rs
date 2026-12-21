@@ -3,10 +3,6 @@
 use milp_core::problem::column;
 use milp_model::policy;
 
-use super::{
-    GLOBAL_FALLBACK_FLOOR, MAX_FINITE_UNIT_GAIN, PPM_SCALE, SCORE_FLOOR, SteeringColumn,
-    SteeringTable,
-};
 use crate::branch;
 
 const MIN_FRAC_DENOM: f64 = 1e-9;
@@ -35,7 +31,7 @@ pub fn compute_unit_gain_f64(
     }
     let frac = fractional_step(lp_value, dir).max(MIN_FRAC_DENOM);
     let unit = raw_gain / frac;
-    let max_gain = MAX_FINITE_UNIT_GAIN;
+    let max_gain = super::MAX_FINITE_UNIT_GAIN;
     if unit.is_finite() && unit > 0.0 {
         unit.min(max_gain)
     } else {
@@ -48,16 +44,16 @@ pub fn compute_unit_gain_f64(
 #[inline]
 pub(crate) fn resolved_global_priors(
     table: &branch::PseudocostTable,
-    steering: Option<&SteeringTable>,
+    steering: Option<&super::SteeringTable>,
 ) -> (f64, f64) {
-    let floor = GLOBAL_FALLBACK_FLOOR;
+    let floor = super::GLOBAL_FALLBACK_FLOOR;
     let global_down = steering
         .and_then(|st| st.global_mean(branch::BranchDirection::Down))
         .map(|(m, _)| m.max(floor))
         .or_else(|| {
             table
                 .global_down_mean_ppm()
-                .map(|p| ((p as f64) / PPM_SCALE).max(floor))
+                .map(|p| ((p as f64) / super::PPM_SCALE).max(floor))
         })
         .unwrap_or_else(|| 1.0_f64.max(floor));
     let global_up = steering
@@ -66,7 +62,7 @@ pub(crate) fn resolved_global_priors(
         .or_else(|| {
             table
                 .global_up_mean_ppm()
-                .map(|p| ((p as f64) / PPM_SCALE).max(floor))
+                .map(|p| ((p as f64) / super::PPM_SCALE).max(floor))
         })
         .unwrap_or_else(|| 1.0_f64.max(floor));
     (global_down, global_up)
@@ -77,7 +73,7 @@ pub(crate) fn resolved_global_priors(
 #[inline]
 pub(crate) fn estimate_with_entries(
     entry: Option<&branch::PseudocostEntry>,
-    st_col: Option<&SteeringColumn>,
+    st_col: Option<&super::SteeringColumn>,
     global_prior: f64,
     dir: branch::BranchDirection,
     distance: f64,
@@ -85,16 +81,16 @@ pub(crate) fn estimate_with_entries(
     if !distance.is_finite() || distance <= 0.0 {
         return 0.0;
     }
-    let per_unit = SteeringTable::side_mean_of(st_col, dir)
+    let per_unit = super::SteeringTable::side_mean_of(st_col, dir)
         .filter(|&(_, cnt)| cnt > 0)
         .map(|(m, _)| m)
         .or_else(|| match dir {
             branch::BranchDirection::Down => entry
                 .filter(|e| e.down_obs > 0)
-                .map(|e| (e.down_ema_ppm as f64) / PPM_SCALE),
+                .map(|e| (e.down_ema_ppm as f64) / super::PPM_SCALE),
             branch::BranchDirection::Up => entry
                 .filter(|e| e.up_obs > 0)
-                .map(|e| (e.up_ema_ppm as f64) / PPM_SCALE),
+                .map(|e| (e.up_ema_ppm as f64) / super::PPM_SCALE),
         })
         .unwrap_or(global_prior);
 
@@ -107,7 +103,7 @@ pub(crate) fn estimate_with_entries(
 #[must_use]
 pub fn estimate(
     table: &branch::PseudocostTable,
-    steering: Option<&SteeringTable>,
+    steering: Option<&super::SteeringTable>,
     col: column::Id,
     dir: branch::BranchDirection,
     distance: f64,
@@ -115,19 +111,19 @@ pub fn estimate(
     if !distance.is_finite() || distance <= 0.0 {
         return 0.0;
     }
-    let floor = GLOBAL_FALLBACK_FLOOR;
+    let floor = super::GLOBAL_FALLBACK_FLOOR;
     let entry = table.entry(col);
     let st_col = steering.and_then(|st| st.column(col));
-    let per_unit = SteeringTable::side_mean_of(st_col, dir)
+    let per_unit = super::SteeringTable::side_mean_of(st_col, dir)
         .filter(|&(_, cnt)| cnt > 0)
         .map(|(m, _)| m)
         .or_else(|| match dir {
             branch::BranchDirection::Down => entry
                 .filter(|e| e.down_obs > 0)
-                .map(|e| (e.down_ema_ppm as f64) / PPM_SCALE),
+                .map(|e| (e.down_ema_ppm as f64) / super::PPM_SCALE),
             branch::BranchDirection::Up => entry
                 .filter(|e| e.up_obs > 0)
-                .map(|e| (e.up_ema_ppm as f64) / PPM_SCALE),
+                .map(|e| (e.up_ema_ppm as f64) / super::PPM_SCALE),
         })
         .or_else(|| {
             steering
@@ -137,10 +133,10 @@ pub fn estimate(
         .or_else(|| match dir {
             branch::BranchDirection::Down => table
                 .global_down_mean_ppm()
-                .map(|p| ((p as f64) / PPM_SCALE).max(floor)),
+                .map(|p| ((p as f64) / super::PPM_SCALE).max(floor)),
             branch::BranchDirection::Up => table
                 .global_up_mean_ppm()
-                .map(|p| ((p as f64) / PPM_SCALE).max(floor)),
+                .map(|p| ((p as f64) / super::PPM_SCALE).max(floor)),
         })
         .unwrap_or_else(|| 1.0_f64.max(floor));
 
@@ -155,7 +151,7 @@ pub(crate) fn score_from_gains_with_col(
     cand: &branch::BranchCandidate,
     down_gain: f64,
     up_gain: f64,
-    steering: Option<(&SteeringTable, Option<&SteeringColumn>)>,
+    steering: Option<(&super::SteeringTable, Option<&super::SteeringColumn>)>,
     scoring: &policy::BranchScoringPolicy,
 ) -> f64 {
     let d = if down_gain.is_finite() && down_gain > 0.0 {
@@ -168,19 +164,20 @@ pub(crate) fn score_from_gains_with_col(
     } else {
         0.0
     };
-    let base = d.max(SCORE_FLOOR) * u.max(SCORE_FLOOR);
+    let base = d.max(super::SCORE_FLOOR) * u.max(super::SCORE_FLOOR);
 
     match scoring.mode {
         policy::HybridBranchMode::Pseudocost => base,
         policy::HybridBranchMode::ReliabilityConflictInference => {
-            let cand_conflict = (cand.conflict_score_ppm as f64 / PPM_SCALE).clamp(0.0, 1.0);
+            let cand_conflict = (cand.conflict_score_ppm as f64 / super::PPM_SCALE).clamp(0.0, 1.0);
             let conflict_norm = match steering {
                 Some((st, col_rec)) if st.has_conflicts() => st.conflict_norm_of(col_rec),
                 _ => cand_conflict,
             };
-            let closure_bonus =
-                steering.map_or(0.0, |(_, col_rec)| SteeringTable::closure_bonus_of(col_rec));
-            let cand_infer = (cand.inference_gain_ppm as f64 / PPM_SCALE).clamp(0.0, 1.0);
+            let closure_bonus = steering.map_or(0.0, |(_, col_rec)| {
+                super::SteeringTable::closure_bonus_of(col_rec)
+            });
+            let cand_infer = (cand.inference_gain_ppm as f64 / super::PPM_SCALE).clamp(0.0, 1.0);
             let inference_norm = match steering {
                 Some((st, col_rec)) if st.has_inferences() => {
                     st.inference_norm_of(col_rec).max(cand_infer)
@@ -189,7 +186,7 @@ pub(crate) fn score_from_gains_with_col(
             };
             let frac = fractional_step(cand.lp_value, branch::BranchDirection::Down)
                 .min(fractional_step(cand.lp_value, branch::BranchDirection::Up))
-                .clamp(SCORE_FLOOR, MAX_FRAC_DISTANCE);
+                .clamp(super::SCORE_FLOOR, MAX_FRAC_DISTANCE);
 
             let conflict_w = f64::from(scoring.conflict_weight_per_mille.get()) / 1_000.0;
             let inference_w = f64::from(scoring.inference_weight_per_mille.get()) / 1_000.0;
@@ -211,7 +208,7 @@ pub fn score_from_gains(
     cand: &branch::BranchCandidate,
     down_gain: f64,
     up_gain: f64,
-    steering: Option<&SteeringTable>,
+    steering: Option<&super::SteeringTable>,
     scoring: &policy::BranchScoringPolicy,
 ) -> f64 {
     let steering_with_col = steering.map(|st| (st, st.column(cand.col)));
@@ -260,7 +257,7 @@ pub(crate) fn float_to_clamped_ppm(value: f64) -> u64 {
     if !value.is_finite() || value <= 0.0 {
         return 0;
     }
-    let scaled = value * PPM_SCALE;
+    let scaled = value * super::PPM_SCALE;
     if scaled >= (u64::MAX / 4) as f64 {
         return u64::MAX / 4;
     }

@@ -1,9 +1,9 @@
-//! Incremental warm-started exact LP session implementing [`ExactLpRelaxation`].
+//! Incremental warm-started exact LP session implementing [`crate::ExactLpRelaxation`].
 //!
 //! Uses a single caller-threaded [`clock::DetClock`] with nested [`clock::ClockFrame`]s across
 //! presolve, main simplex solve, recession-cone analysis, surrogate feasibility checks, and basis
 //! polishing. Bound tightenings compatible with the active column scales mutate the underlying
-//! simplex session in place and unwind incrementally on [`ExactLpRelaxation::restore`]; full
+//! simplex session in place and unwind incrementally on [`crate::ExactLpRelaxation::restore`]; full
 //! rebuilds happen only when a fractional tightening forces a column-scale change.
 
 mod model;
@@ -22,11 +22,8 @@ use milp_simplex::{policy as simplex_policy, session as simplex_session};
 
 pub use self::model::SessionModel;
 pub(crate) use self::model::rebuild_simplex_session;
-use self::trail::TrailEntry;
-use crate::{
-    ExactLpRelaxation, LpError, LpOptions, LpSense, LpSolution, Mark, MirrorObjective, MirrorRow,
-    Row, Side, Tightened, Var, polish, scale,
-};
+use crate::polish;
+use crate::scale;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -46,7 +43,7 @@ pub struct ExactLpSession {
     session: simplex_session::Session,
     policy: simplex_policy::SimplexPolicy,
     model: SessionModel,
-    trail: Vec<TrailEntry>,
+    trail: Vec<trail::TrailEntry>,
     pivots_offset: u64,
     work_sub_ticks: u64,
 }
@@ -65,7 +62,7 @@ impl fmt::Debug for ExactLpSession {
 /// Unscaled exact rational linear row tuple `(terms, lower, upper)` accepted by
 /// [`ExactLpSession::from_rational`].
 pub type RationalRowSpec = (
-    Vec<(Var, number::Rational)>,
+    Vec<(crate::Var, number::Rational)>,
     Option<number::Rational>,
     Option<number::Rational>,
 );
@@ -74,11 +71,11 @@ impl ExactLpSession {
     /// Constructs a session from pre-scaled mirror components and simplex policy.
     pub fn from_parts(
         prime_bounds: Vec<(Option<i64>, Option<i64>)>,
-        rows: Vec<MirrorRow>,
-        objective: MirrorObjective,
+        rows: Vec<crate::MirrorRow>,
+        objective: crate::MirrorObjective,
         col_scales: Vec<number::Rational>,
         policy: simplex_policy::SimplexPolicy,
-    ) -> Result<Self, LpError> {
+    ) -> Result<Self, crate::LpError> {
         let (sess, col_ids, row_ids) =
             rebuild_simplex_session(&prime_bounds, &rows, &objective, policy)?;
         let model = SessionModel::new(col_ids, row_ids, prime_bounds, rows, objective, col_scales);
@@ -100,11 +97,11 @@ impl ExactLpSession {
     pub fn from_rational(
         var_bounds: &[(Option<number::Rational>, Option<number::Rational>)],
         rows: &[RationalRowSpec],
-        sense: LpSense,
-        obj_terms: &[(Var, number::Rational)],
+        sense: crate::LpSense,
+        obj_terms: &[(crate::Var, number::Rational)],
         obj_constant: &number::Rational,
         policy: simplex_policy::SimplexPolicy,
-    ) -> Result<Self, LpError> {
+    ) -> Result<Self, crate::LpError> {
         let num_vars = var_bounds.len();
         let mut prime_bounds = Vec::with_capacity(num_vars);
         let mut col_scales = Vec::with_capacity(num_vars);
@@ -128,7 +125,7 @@ impl ExactLpSession {
         let mut mapped_obj = Vec::with_capacity(obj_terms.len());
         for (v, c) in obj_terms {
             if v.index() >= num_vars {
-                return Err(LpError::UnknownVar(*v));
+                return Err(crate::LpError::UnknownVar(*v));
             }
             mapped_obj.push((v.index(), c.clone()));
         }
@@ -141,28 +138,28 @@ impl ExactLpSession {
     pub fn from_problem(
         prob: &problem::Problem,
         policy: simplex_policy::SimplexPolicy,
-    ) -> Result<Self, LpError> {
+    ) -> Result<Self, crate::LpError> {
         let levels: Vec<_> = prob.objectives().levels().collect();
         if levels.len() != 1 {
-            return Err(LpError::NotPureLp {
+            return Err(crate::LpError::NotPureLp {
                 reason: "problem defines multiple objective levels",
             });
         }
         if !prob.families().is_empty() {
-            return Err(LpError::NotPureLp {
+            return Err(crate::LpError::NotPureLp {
                 reason: "problem registers lazy constraint families",
             });
         }
         for (_, item) in prob.constraints().iter() {
             if item.as_linear().is_none() {
-                return Err(LpError::NotPureLp {
+                return Err(crate::LpError::NotPureLp {
                     reason: "problem contains non-linear constraints",
                 });
             }
         }
         for (_, col) in prob.columns().iter() {
             if col.integrality() != problem::column::Integrality::Continuous {
-                return Err(LpError::NotPureLp {
+                return Err(crate::LpError::NotPureLp {
                     reason: "problem contains integer variables",
                 });
             }
@@ -190,7 +187,7 @@ impl ExactLpSession {
         let mut mirror_rows = Vec::with_capacity(prob.constraints().len());
         for (_, item) in prob.constraints().iter() {
             let Some(lin) = item.as_linear() else {
-                return Err(LpError::NotPureLp {
+                return Err(crate::LpError::NotPureLp {
                     reason: "non-linear constraint encountered",
                 });
             };
@@ -199,7 +196,7 @@ impl ExactLpSession {
                 .iter()
                 .map(|&(cid, coeff)| (cid.slot(), coeff))
                 .collect();
-            mirror_rows.push(MirrorRow {
+            mirror_rows.push(crate::MirrorRow {
                 terms,
                 range: Some(lin.range()),
                 scale: number::Rational::one(),
@@ -207,16 +204,16 @@ impl ExactLpSession {
         }
 
         let Some(&(_, lvl0)) = levels.first() else {
-            return Err(LpError::NotPureLp {
+            return Err(crate::LpError::NotPureLp {
                 reason: "problem has no objective level",
             });
         };
-        let core_obj = prob
-            .objectives()
-            .objective(lvl0.objective())
-            .ok_or(LpError::NotPureLp {
-                reason: "missing primary objective terms",
-            })?;
+        let core_obj =
+            prob.objectives()
+                .objective(lvl0.objective())
+                .ok_or(crate::LpError::NotPureLp {
+                    reason: "missing primary objective terms",
+                })?;
         let obj_terms: Vec<(usize, i64)> = core_obj
             .terms()
             .iter()
@@ -230,12 +227,12 @@ impl ExactLpSession {
                 number::Rational::from(lvl0.offset()),
             ),
         };
-        let sense = LpSense::from_raw(obj_rescale.sense());
+        let sense = crate::LpSense::from_raw(obj_rescale.sense());
 
         Self::from_parts(
             prime_bounds,
             mirror_rows,
-            MirrorObjective {
+            crate::MirrorObjective {
                 sense,
                 terms: obj_terms,
                 rescale: obj_rescale,
@@ -290,17 +287,20 @@ impl ExactLpSession {
 
     /// Returns the active unscaled exact `(lower, upper)` bounds of `var`, or `None` if unknown.
     #[must_use]
-    pub fn bounds(&self, var: Var) -> Option<(Option<number::Rational>, Option<number::Rational>)> {
+    pub fn bounds(
+        &self,
+        var: crate::Var,
+    ) -> Option<(Option<number::Rational>, Option<number::Rational>)> {
         self.model.unscaled_bounds(var)
     }
 
     /// Appends a rational constraint `lower <= terms <= upper` in place, keeping the warm basis.
     pub fn add_rational_row(
         &mut self,
-        terms: &[(Var, number::Rational)],
+        terms: &[(crate::Var, number::Rational)],
         lower: Option<number::Rational>,
         upper: Option<number::Rational>,
-    ) -> Result<Row, LpError> {
+    ) -> Result<crate::Row, crate::LpError> {
         self.phase = SessionPhase::Modified;
         model::append_rational_row(
             &mut self.model,
@@ -314,30 +314,30 @@ impl ExactLpSession {
     /// Replaces the active objective in place while retaining the warm basis.
     pub fn replace_objective(
         &mut self,
-        sense: LpSense,
-        terms: &[(Var, number::Rational)],
+        sense: crate::LpSense,
+        terms: &[(crate::Var, number::Rational)],
         constant: &number::Rational,
-    ) -> Result<(), LpError> {
+    ) -> Result<(), crate::LpError> {
         self.phase = SessionPhase::Modified;
         model::replace_objective(&mut self.model, &mut self.session, sense, terms, constant)
     }
 }
 
-impl ExactLpRelaxation for ExactLpSession {
+impl crate::ExactLpRelaxation for ExactLpSession {
     fn solve(
         &mut self,
-        opts: &LpOptions,
+        opts: &crate::LpOptions,
         clock: &mut clock::DetClock,
-    ) -> Result<LpSolution, LpError> {
+    ) -> Result<crate::LpSolution, crate::LpError> {
         self.solve_inner(opts, clock)
     }
 
     fn tighten_bound(
         &mut self,
-        var: Var,
-        side: Side,
+        var: crate::Var,
+        side: crate::Side,
         value: &number::Rational,
-    ) -> Result<Tightened, LpError> {
+    ) -> Result<crate::Tightened, crate::LpError> {
         self.phase = SessionPhase::Modified;
         trail::tighten_bound(
             trail::TrailState {
@@ -355,9 +355,9 @@ impl ExactLpRelaxation for ExactLpSession {
 
     fn add_cut_row(
         &mut self,
-        terms: &[(Var, number::Rational)],
+        terms: &[(crate::Var, number::Rational)],
         range: Option<domain::Range>,
-    ) -> Result<Row, LpError> {
+    ) -> Result<crate::Row, crate::LpError> {
         self.phase = SessionPhase::Modified;
         let (lower, upper) = match range {
             Some(r) => {
@@ -370,9 +370,10 @@ impl ExactLpRelaxation for ExactLpSession {
             None => (None, None),
         };
         if range.is_none() {
-            let slot = u32::try_from(self.model.num_rows()).map_err(|_| LpError::Overflow)?;
+            let slot =
+                u32::try_from(self.model.num_rows()).map_err(|_| crate::LpError::Overflow)?;
             self.model.push_empty_row();
-            return Ok(Row::from_slot(slot));
+            return Ok(crate::Row::from_slot(slot));
         }
         model::append_rational_row(
             &mut self.model,
@@ -383,8 +384,8 @@ impl ExactLpRelaxation for ExactLpSession {
         )
     }
 
-    fn mark(&mut self) -> Mark {
-        Mark::new(
+    fn mark(&mut self) -> crate::Mark {
+        crate::Mark::new(
             self.solver_id,
             self.model.scale_gen(),
             self.trail.len(),
@@ -392,7 +393,7 @@ impl ExactLpRelaxation for ExactLpSession {
         )
     }
 
-    fn restore(&mut self, mark: Mark) -> Result<(), LpError> {
+    fn restore(&mut self, mark: crate::Mark) -> Result<(), crate::LpError> {
         trail::restore(
             self.solver_id,
             &mut self.model,

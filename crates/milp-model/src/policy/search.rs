@@ -2,11 +2,6 @@
 
 use milp_core::clock;
 
-use super::{
-    BoundCount, DEFAULT_OVERSIZE_POOL_TRIGGER, DetBudget, EpochCoordinatorPolicy, PerMille,
-    PolicyError, PositiveCount, PositiveU64, ShiftCap, Switch, UnsettledExactMode, WorkerCount,
-};
-
 /// Size-relative deterministic work limit of one pre-LP pipeline stage.
 ///
 /// The limit is the affine function `base + per_nnz * nnz + per_integer * integers` in
@@ -17,11 +12,11 @@ use super::{
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PreLpStageLimit {
     /// Work units granted independent of size, covering each stage's fixed setup cost.
-    pub base_work_units: BoundCount,
+    pub base_work_units: super::BoundCount,
     /// Work units granted per structural nonzero.
-    pub work_per_nnz: BoundCount,
+    pub work_per_nnz: super::BoundCount,
     /// Work units granted per integer column.
-    pub work_per_integer: BoundCount,
+    pub work_per_integer: super::BoundCount,
 }
 
 impl PreLpStageLimit {
@@ -29,9 +24,9 @@ impl PreLpStageLimit {
     #[must_use]
     pub const fn new(base_work_units: u32, work_per_nnz: u32, work_per_integer: u32) -> Self {
         Self {
-            base_work_units: BoundCount::const_new(base_work_units),
-            work_per_nnz: BoundCount::const_new(work_per_nnz),
-            work_per_integer: BoundCount::const_new(work_per_integer),
+            base_work_units: super::BoundCount::const_new(base_work_units),
+            work_per_nnz: super::BoundCount::const_new(work_per_nnz),
+            work_per_integer: super::BoundCount::const_new(work_per_integer),
         }
     }
 
@@ -46,12 +41,12 @@ impl PreLpStageLimit {
         clock::DetClock::work_units_to_sub_ticks(work_units)
     }
 
-    const fn validate(self, field: &'static str) -> Result<(), PolicyError> {
+    const fn validate(self, field: &'static str) -> Result<(), super::PolicyError> {
         if self.base_work_units.get() == 0
             && self.work_per_nnz.get() == 0
             && self.work_per_integer.get() == 0
         {
-            return Err(PolicyError::ZeroCount { field });
+            return Err(super::PolicyError::ZeroCount { field });
         }
 
         Ok(())
@@ -72,11 +67,11 @@ impl PreLpStageLimit {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct BeforeLpGatePolicy {
     /// Enable the pre-LP primal pipeline.
-    pub enabled: Switch,
+    pub enabled: super::Switch,
     /// Skip the pre-LP pipeline whenever a valid incumbent already exists.
-    pub skip_when_incumbent_present: Switch,
+    pub skip_when_incumbent_present: super::Switch,
     /// Maximum concurrent workers executing the jobs of one pre-LP stage.
-    pub max_race_workers: WorkerCount,
+    pub max_race_workers: super::WorkerCount,
     /// Model-local ceiling bounding the combined pre-LP pipeline (root propagation, primal
     /// stages, and continuous skeleton completions), defaulting to `5_632` ticks (`~5.77M`
     /// work units).
@@ -88,7 +83,7 @@ pub struct BeforeLpGatePolicy {
     /// and `BeforeLpGate::execute` reserves the remaining `34%` floor for `WalkRepair` (while
     /// letting unused early slack flow forward to `WalkRepair`). Total pre-LP spend never
     /// exceeds this ceiling so large-nonzero models retain ample root LP budget.
-    pub total_work_cap: DetBudget,
+    pub total_work_cap: super::DetBudget,
     /// Limit of the initial root bound propagation that derives implied fixings.
     ///
     /// Every stage limit below is priced the same way: count the operations one pass of each
@@ -142,9 +137,9 @@ pub struct BeforeLpGatePolicy {
 
 impl BeforeLpGatePolicy {
     /// Validates that every stage limit and the pipeline ceiling grant positive work.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
+    pub const fn validate(&self) -> Result<(), super::PolicyError> {
         if self.total_work_cap.sub_ticks() == 0 {
-            return Err(PolicyError::ZeroCount {
+            return Err(super::PolicyError::ZeroCount {
                 field: "search.before_lp_gate.total_work_cap",
             });
         }
@@ -183,10 +178,10 @@ impl BeforeLpGatePolicy {
 impl Default for BeforeLpGatePolicy {
     fn default() -> Self {
         Self {
-            enabled: Switch::On,
-            skip_when_incumbent_present: Switch::On,
-            max_race_workers: WorkerCount::const_clamped(4),
-            total_work_cap: DetBudget::from_ticks(5_632),
+            enabled: super::Switch::On,
+            skip_when_incumbent_present: super::Switch::On,
+            max_race_workers: super::WorkerCount::const_clamped(4),
+            total_work_cap: super::DetBudget::from_ticks(5_632),
             propagation: PreLpStageLimit::new(1_024, 1, 0),
             box_repair: PreLpStageLimit::new(2_048, 6, 2),
             fix_propagate: PreLpStageLimit::new(16_384, 9, 4),
@@ -206,11 +201,11 @@ impl Default for BeforeLpGatePolicy {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RootRoleShare {
     /// Fraction of the root heuristic phase anchor granted to the role.
-    pub weight_per_mille: PerMille,
+    pub weight_per_mille: super::PerMille,
     /// Upper bound on the role's share while no incumbent is known.
-    pub cap_without_incumbent: DetBudget,
+    pub cap_without_incumbent: super::DetBudget,
     /// Upper bound on the role's share once an incumbent is known.
-    pub cap_with_incumbent: DetBudget,
+    pub cap_with_incumbent: super::DetBudget,
 }
 
 impl RootRoleShare {
@@ -218,9 +213,9 @@ impl RootRoleShare {
     #[must_use]
     pub const fn new(weight_per_mille: u32, cap_without_ticks: u64, cap_with_ticks: u64) -> Self {
         Self {
-            weight_per_mille: PerMille::const_clamped(weight_per_mille),
-            cap_without_incumbent: DetBudget::from_ticks(cap_without_ticks),
-            cap_with_incumbent: DetBudget::from_ticks(cap_with_ticks),
+            weight_per_mille: super::PerMille::const_clamped(weight_per_mille),
+            cap_without_incumbent: super::DetBudget::from_ticks(cap_without_ticks),
+            cap_with_incumbent: super::DetBudget::from_ticks(cap_with_ticks),
         }
     }
 
@@ -257,11 +252,11 @@ pub struct RootRolePolicy {
     /// Feasibility pump.
     pub pump: RootRoleShare,
     /// Fraction of the anchor granted to the RENS/RINS/proximity sub-MIP role.
-    pub lns_weight_per_mille: PerMille,
+    pub lns_weight_per_mille: super::PerMille,
     /// Secondary LP diving (coefficient without incumbent, line search with incumbent).
     pub dive_secondary: RootRoleShare,
     /// Fraction of the anchor granted to the crossover/DINS sub-MIP role.
-    pub crossover_weight_per_mille: PerMille,
+    pub crossover_weight_per_mille: super::PerMille,
 }
 
 impl Default for RootRolePolicy {
@@ -271,9 +266,9 @@ impl Default for RootRolePolicy {
             jump: RootRoleShare::new(400, 16_384, 512),
             dive_fractional: RootRoleShare::new(180, 768, 768),
             pump: RootRoleShare::new(180, 3_072, 512),
-            lns_weight_per_mille: PerMille::const_clamped(120),
+            lns_weight_per_mille: super::PerMille::const_clamped(120),
             dive_secondary: RootRoleShare::new(60, 384, 384),
-            crossover_weight_per_mille: PerMille::const_clamped(50),
+            crossover_weight_per_mille: super::PerMille::const_clamped(50),
         }
     }
 }
@@ -285,40 +280,42 @@ impl Default for RootRolePolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct CutLoopPolicy {
     /// Baseline adaptive cut pass limit before considering deeper passes.
-    pub adaptive_root_pass_base: PositiveCount,
+    pub adaptive_root_pass_base: super::PositiveCount,
     /// Equality row ratio threshold classifying equality-heavy constraint regimes.
-    pub regime_eq_ratio_per_mille: PerMille,
+    pub regime_eq_ratio_per_mille: super::PerMille,
     /// Integer variable ratio threshold classifying integer-rich regimes.
-    pub regime_int_ratio_per_mille: PerMille,
+    pub regime_int_ratio_per_mille: super::PerMille,
     /// Multiplier for low-fractionality / sparse cut regimes.
-    pub regime_nonfrac_mult: PositiveCount,
+    pub regime_nonfrac_mult: super::PositiveCount,
     /// Reset root tail-off flags upon entering tree branching so local cut control stays unbiased.
-    pub zero_root_flags_on_branch_entry: Switch,
+    pub zero_root_flags_on_branch_entry: super::Switch,
     /// Defer age-based cut pool purging until after the next LP re-optimization confirms activity.
-    pub defer_purge_to_next_round: Switch,
+    pub defer_purge_to_next_round: super::Switch,
     /// Safety cap on lazy-constraint separation rounds at root Node 0.
-    pub lazy_cut_root_rounds_cap: PositiveCount,
+    pub lazy_cut_root_rounds_cap: super::PositiveCount,
     /// Pool size threshold engaging stricter orthogonality and efficacy filtering.
-    pub oversize_pool_trigger: PositiveCount,
+    pub oversize_pool_trigger: super::PositiveCount,
     /// Minimum pairwise orthogonality required under oversize pool filtering.
-    pub oversize_min_ortho_per_mille: PerMille,
+    pub oversize_min_ortho_per_mille: super::PerMille,
     /// Required efficacy multiplier above baseline cut violation threshold.
-    pub oversize_efficacy_mult: PositiveCount,
+    pub oversize_efficacy_mult: super::PositiveCount,
 }
 
 impl Default for CutLoopPolicy {
     fn default() -> Self {
         Self {
-            adaptive_root_pass_base: PositiveCount::const_new(24),
-            regime_eq_ratio_per_mille: PerMille::const_clamped(900),
-            regime_int_ratio_per_mille: PerMille::const_clamped(300),
-            regime_nonfrac_mult: PositiveCount::const_new(1),
-            zero_root_flags_on_branch_entry: Switch::On,
-            defer_purge_to_next_round: Switch::On,
-            lazy_cut_root_rounds_cap: PositiveCount::const_new(64),
-            oversize_pool_trigger: PositiveCount::const_new(DEFAULT_OVERSIZE_POOL_TRIGGER),
-            oversize_min_ortho_per_mille: PerMille::const_clamped(660),
-            oversize_efficacy_mult: PositiveCount::const_new(50),
+            adaptive_root_pass_base: super::PositiveCount::const_new(24),
+            regime_eq_ratio_per_mille: super::PerMille::const_clamped(900),
+            regime_int_ratio_per_mille: super::PerMille::const_clamped(300),
+            regime_nonfrac_mult: super::PositiveCount::const_new(1),
+            zero_root_flags_on_branch_entry: super::Switch::On,
+            defer_purge_to_next_round: super::Switch::On,
+            lazy_cut_root_rounds_cap: super::PositiveCount::const_new(64),
+            oversize_pool_trigger: super::PositiveCount::const_new(
+                super::DEFAULT_OVERSIZE_POOL_TRIGGER,
+            ),
+            oversize_min_ortho_per_mille: super::PerMille::const_clamped(660),
+            oversize_efficacy_mult: super::PositiveCount::const_new(50),
         }
     }
 }
@@ -330,43 +327,43 @@ impl Default for CutLoopPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct ParRootPolicy {
     /// Enable parallel root cut/heuristic/aux-LP coordination when multiple workers are configured.
-    pub enabled: Switch,
+    pub enabled: super::Switch,
     /// Complete the initial root LP solve before fanning out root workers.
-    pub initial_lp_before_spawn: Switch,
+    pub initial_lp_before_spawn: super::Switch,
     /// Maximum synchronized parallel root rounds.
-    pub max_rounds: PositiveCount,
+    pub max_rounds: super::PositiveCount,
     /// Maximum concurrent diving workers spawned during root search.
-    pub dive_max_workers: WorkerCount,
+    pub dive_max_workers: super::WorkerCount,
     /// Enable parallel auxiliary primal/barrier LP relaxation lanes during root epochs.
-    pub aux_lp_enabled: Switch,
+    pub aux_lp_enabled: super::Switch,
     /// Merge parallel root worker deltas strictly in canonical worker-ordinal order.
-    pub canonical_ordinal_merge: Switch,
+    pub canonical_ordinal_merge: super::Switch,
     /// Primary global fixing fraction triggering root restart consideration.
-    pub restart_fixing_ratio_per_mille: PerMille,
+    pub restart_fixing_ratio_per_mille: super::PerMille,
     /// Minor global fixing fraction combined with `restart_fixing_minor_offset`.
-    pub restart_fixing_minor_per_mille: PerMille,
+    pub restart_fixing_minor_per_mille: super::PerMille,
     /// Fixed minimum number of tightened global bounds paired with minor ratio trigger.
-    pub restart_fixing_minor_offset: BoundCount,
+    pub restart_fixing_minor_offset: super::BoundCount,
     /// Guard parallel non-binary cut dissemination against excessive coefficient dynamism.
-    pub nonbin_cut_guard: Switch,
+    pub nonbin_cut_guard: super::Switch,
     /// Maximum coefficient dynamism binary shift permitted for non-binary global cuts.
-    pub nonbin_cut_max_shift: ShiftCap,
+    pub nonbin_cut_max_shift: super::ShiftCap,
 }
 
 impl Default for ParRootPolicy {
     fn default() -> Self {
         Self {
-            enabled: Switch::On,
-            initial_lp_before_spawn: Switch::On,
-            max_rounds: PositiveCount::const_new(10),
-            dive_max_workers: WorkerCount::const_clamped(4),
-            aux_lp_enabled: Switch::On,
-            canonical_ordinal_merge: Switch::On,
-            restart_fixing_ratio_per_mille: PerMille::const_clamped(250),
-            restart_fixing_minor_per_mille: PerMille::const_clamped(10),
-            restart_fixing_minor_offset: BoundCount::const_new(3),
-            nonbin_cut_guard: Switch::On,
-            nonbin_cut_max_shift: ShiftCap::const_clamped(20),
+            enabled: super::Switch::On,
+            initial_lp_before_spawn: super::Switch::On,
+            max_rounds: super::PositiveCount::const_new(10),
+            dive_max_workers: super::WorkerCount::const_clamped(4),
+            aux_lp_enabled: super::Switch::On,
+            canonical_ordinal_merge: super::Switch::On,
+            restart_fixing_ratio_per_mille: super::PerMille::const_clamped(250),
+            restart_fixing_minor_per_mille: super::PerMille::const_clamped(10),
+            restart_fixing_minor_offset: super::BoundCount::const_new(3),
+            nonbin_cut_guard: super::Switch::On,
+            nonbin_cut_max_shift: super::ShiftCap::const_clamped(20),
         }
     }
 }
@@ -378,44 +375,44 @@ impl Default for ParRootPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct LexHoldPolicy {
     /// Maintain a single persistent working model clone updated across settled levels.
-    pub persistent_working_clone: Switch,
+    pub persistent_working_clone: super::Switch,
     /// Carry proven feasible solutions and MIP starts from level `k` into level `k + 1`.
-    pub carry_incumbents_and_starts: Switch,
+    pub carry_incumbents_and_starts: super::Switch,
     /// Warm-start level `k + 1` root LP relaxations from the prior settled dual basis.
-    pub carry_warm_basis: Switch,
+    pub carry_warm_basis: super::Switch,
     /// Retain exact global valid cuts and conflict clauses across objective transitions.
-    pub carry_valid_cuts_and_clauses: Switch,
+    pub carry_valid_cuts_and_clauses: super::Switch,
     /// Carry learned variable pseudocosts across objective levels.
-    pub carry_pseudocosts: Switch,
+    pub carry_pseudocosts: super::Switch,
     /// Behavior when a lexicographic level stops before exact optimality.
-    pub unsettled_exact: UnsettledExactMode,
+    pub unsettled_exact: super::UnsettledExactMode,
     /// Invalidate and clear downstream holds whenever an objective level drops or invalidates.
-    pub cascade_drop_invalidates_after: Switch,
+    pub cascade_drop_invalidates_after: super::Switch,
     /// Preserve the best verified feasible incumbent on cancel/abort during reassembly
     /// without declaring false optimality.
-    pub fail_closed_cancel_reassembly: Switch,
+    pub fail_closed_cancel_reassembly: super::Switch,
     /// Resolve tie orders strictly over settled optimal faces without re-opening levels.
-    pub optimal_face_tie_resolution: Switch,
+    pub optimal_face_tie_resolution: super::Switch,
     /// Maximum binary shift chunking used for super-increasing objective fusion.
-    pub superincreasing_chunk_shift: ShiftCap,
+    pub superincreasing_chunk_shift: super::ShiftCap,
     /// Suppress redundant verbose trace logging inside secondary lexicographic levels.
-    pub quiet_sublevel_logs: Switch,
+    pub quiet_sublevel_logs: super::Switch,
 }
 
 impl Default for LexHoldPolicy {
     fn default() -> Self {
         Self {
-            persistent_working_clone: Switch::On,
-            carry_incumbents_and_starts: Switch::On,
-            carry_warm_basis: Switch::On,
-            carry_valid_cuts_and_clauses: Switch::On,
-            carry_pseudocosts: Switch::On,
-            unsettled_exact: UnsettledExactMode::Stop,
-            cascade_drop_invalidates_after: Switch::On,
-            fail_closed_cancel_reassembly: Switch::On,
-            optimal_face_tie_resolution: Switch::On,
-            superincreasing_chunk_shift: ShiftCap::const_clamped(16),
-            quiet_sublevel_logs: Switch::On,
+            persistent_working_clone: super::Switch::On,
+            carry_incumbents_and_starts: super::Switch::On,
+            carry_warm_basis: super::Switch::On,
+            carry_valid_cuts_and_clauses: super::Switch::On,
+            carry_pseudocosts: super::Switch::On,
+            unsettled_exact: super::UnsettledExactMode::Stop,
+            cascade_drop_invalidates_after: super::Switch::On,
+            fail_closed_cancel_reassembly: super::Switch::On,
+            optimal_face_tie_resolution: super::Switch::On,
+            superincreasing_chunk_shift: super::ShiftCap::const_clamped(16),
+            quiet_sublevel_logs: super::Switch::On,
         }
     }
 }
@@ -427,22 +424,22 @@ impl Default for LexHoldPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct SearchBudgetPolicy {
     /// Optional per-objective-level deterministic [`clock::DetClock`] work cap.
-    pub level_work_limit: Option<DetBudget>,
+    pub level_work_limit: Option<super::DetBudget>,
     /// Optional deterministic work cap covering the root processing stage (`Node 0`).
-    pub root_stage_cap: Option<DetBudget>,
+    pub root_stage_cap: Option<super::DetBudget>,
     /// Optional global node exploration ceiling per solve.
-    pub node_limit: Option<PositiveU64>,
+    pub node_limit: Option<super::PositiveU64>,
     /// Optional improving feasible solution stop threshold.
-    pub solution_limit: Option<PositiveCount>,
+    pub solution_limit: Option<super::PositiveCount>,
 }
 
 impl SearchBudgetPolicy {
     /// Validates that explicitly provided deterministic work budgets are strictly positive.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
+    pub const fn validate(&self) -> Result<(), super::PolicyError> {
         if let Some(work) = self.level_work_limit
             && work.sub_ticks() == 0
         {
-            return Err(PolicyError::ZeroCount {
+            return Err(super::PolicyError::ZeroCount {
                 field: "search.budgets.level_work_limit",
             });
         }
@@ -450,7 +447,7 @@ impl SearchBudgetPolicy {
         if let Some(work) = self.root_stage_cap
             && work.sub_ticks() == 0
         {
-            return Err(PolicyError::ZeroCount {
+            return Err(super::PolicyError::ZeroCount {
                 field: "search.budgets.root_stage_cap",
             });
         }
@@ -474,7 +471,7 @@ pub struct SearchPolicy {
     /// Parallel root cut/dive/aux-LP coordination controls.
     pub par_root: ParRootPolicy,
     /// Deterministic tree epoch barrier, restart, and polishing controls.
-    pub epoch: EpochCoordinatorPolicy,
+    pub epoch: super::EpochCoordinatorPolicy,
     /// Lexicographic multi-objective working-clone and hold persistence controls.
     pub lex_hold: LexHoldPolicy,
     /// Optional stage deterministic work, node, and solution caps.
@@ -483,7 +480,7 @@ pub struct SearchPolicy {
 
 impl SearchPolicy {
     /// Validates all cross-field search orchestration invariants.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
+    pub const fn validate(&self) -> Result<(), super::PolicyError> {
         if let Err(err) = self.before_lp_gate.validate() {
             return Err(err);
         }

@@ -6,14 +6,9 @@ use milp_core::{clock, problem, space};
 use milp_model::kernel;
 
 use super::super::{math, record};
-use super::{
-    CliqueGuardSet, ColumnStore, DirtyQueues, FormulationStore, Guard, IncidenceIndex,
-    ReductionLog, TransformLog, Working, WorkingCardinality, WorkingIndicator, WorkingObjective,
-    WorkingRow, canonicalize_terms,
-};
 
-impl Working {
-    /// Initializes [`Working`] from `problem` and optional `hold_lowering` guard support.
+impl super::Working {
+    /// Initializes [`super::Working`] from `problem` and optional `hold_lowering` guard support.
     pub fn from_problem(
         problem: &problem::Problem,
         hold_lowering: Option<&dyn space::hold::HoldLowering>,
@@ -49,13 +44,13 @@ impl Working {
             }
         }
 
-        let mut col_guards = vec![Guard::Open; num_cols];
+        let mut col_guards = vec![super::Guard::Open; num_cols];
         let mut protected_cons = vec![false; num_cons];
 
         for fam in problem.families().iter() {
             for &c in fam.support().iter().chain(fam.owned().iter()) {
                 if let Some(g) = col_guards.get_mut(c.slot()) {
-                    *g = Guard::Protected;
+                    *g = super::Guard::Protected;
                 }
             }
         }
@@ -70,7 +65,7 @@ impl Working {
                 let (cols, cons) = hold.support(level_id);
                 for c in cols {
                     if let Some(g) = col_guards.get_mut(c.slot()) {
-                        *g = Guard::Protected;
+                        *g = super::Guard::Protected;
                     }
                 }
                 for con in cons {
@@ -108,14 +103,14 @@ impl Working {
         for (cid, con) in problem.constraints().iter() {
             let c_slot = cid.slot();
             let guard = if protected_cons.get(c_slot).copied().unwrap_or(false) {
-                Guard::Protected
+                super::Guard::Protected
             } else {
-                Guard::Open
+                super::Guard::Open
             };
             match con.kind() {
                 problem::constraint::ConstraintKind::Linear(row) => {
                     terms_seen = terms_seen.saturating_add(row.terms().len());
-                    let terms = canonicalize_terms(row.terms())?;
+                    let terms = super::canonicalize_terms(row.terms())?;
                     let (lo, hi) = row.range().bounds();
                     let r_idx = rows.len();
                     for &(slot, _) in &terms {
@@ -126,7 +121,7 @@ impl Working {
                     if let Some(m) = orig_row_map.get_mut(c_slot) {
                         *m = Some(r_idx);
                     }
-                    rows.push(WorkingRow {
+                    rows.push(super::WorkingRow {
                         terms,
                         lower: lo.map(i128::from),
                         upper: hi.map(i128::from),
@@ -139,7 +134,7 @@ impl Working {
                 }
                 problem::constraint::ConstraintKind::Indicator(ind) => {
                     terms_seen = terms_seen.saturating_add(ind.terms().len().saturating_add(1));
-                    let terms = canonicalize_terms(ind.terms())?;
+                    let terms = super::canonicalize_terms(ind.terms())?;
                     let (lo, hi) = ind.range().bounds();
                     let lit_slot = u32::try_from(ind.literal().slot())
                         .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
@@ -152,7 +147,7 @@ impl Working {
                             list.push(i_idx);
                         }
                     }
-                    indicators.push(WorkingIndicator {
+                    indicators.push(super::WorkingIndicator {
                         literal: lit_slot,
                         active_on: ind.active_on(),
                         mode: ind.mode(),
@@ -180,7 +175,7 @@ impl Working {
                             list.push(k_idx);
                         }
                     }
-                    cardinalities.push(WorkingCardinality {
+                    cardinalities.push(super::WorkingCardinality {
                         columns: cols,
                         sense: card.sense(),
                         rhs: card.rhs(),
@@ -210,7 +205,7 @@ impl Working {
                     .ok_or(record::PresolveError::ArithmeticOverflow)?;
             }
             terms.retain(|_, v| *v != 0);
-            objectives.push(WorkingObjective { terms, constant: 0 });
+            objectives.push(super::WorkingObjective { terms, constant: 0 });
         }
 
         let dirty_rows: Vec<usize> = (0..rows.len()).collect();
@@ -249,7 +244,7 @@ impl Working {
         }
 
         let mut ws = Self {
-            cols: ColumnStore {
+            cols: super::ColumnStore {
                 num_orig_cols: num_cols,
                 boxes,
                 opens,
@@ -259,13 +254,13 @@ impl Working {
                 locks: vec![kernel::structure::LockCounts::default(); num_cols],
                 level_cols,
             },
-            inc: IncidenceIndex {
+            inc: super::IncidenceIndex {
                 row_inc,
                 ind_lit_inc,
                 ind_pay_inc,
                 card_inc,
             },
-            form: FormulationStore {
+            form: super::FormulationStore {
                 num_orig_constraints: num_cons,
                 rows,
                 indicators,
@@ -276,16 +271,16 @@ impl Working {
                 row_to_synthetic: BTreeMap::new(),
                 live_nnz,
             },
-            xform: TransformLog::with_fixings(col_fixings),
-            log: ReductionLog::default(),
-            dirty: DirtyQueues {
+            xform: super::TransformLog::with_fixings(col_fixings),
+            log: super::ReductionLog::default(),
+            dirty: super::DirtyQueues {
                 dirty_rows,
                 row_in_queue,
                 dirty_cols,
                 col_in_queue,
                 binary_dirty: true,
             },
-            cliques: CliqueGuardSet {
+            cliques: super::CliqueGuardSet {
                 weakened_rows: BTreeSet::new(),
                 backing_rows: BTreeSet::new(),
             },

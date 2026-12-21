@@ -7,11 +7,6 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 use milp_model::kernel::{estimate, regime};
 
-use super::{
-    DEFAULT_MEMORY_RESUME_NODES, DEFAULT_MEMORY_SWITCH_NODES, IncumbentState, SelectionContext,
-    StoredNode,
-};
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExactBoundOrd(pub(super) Option<number::Rational>);
 
@@ -68,16 +63,16 @@ pub(super) struct DfsKey {
 /// Active incumbent, gap context, and regime snapshot guiding frontier selection.
 #[derive(Clone, Debug)]
 pub(super) struct SelectionState {
-    pub(super) incumbent_state: IncumbentState,
-    pub(super) selection_ctx: SelectionContext,
+    pub(super) incumbent_state: super::IncumbentState,
+    pub(super) selection_ctx: super::SelectionContext,
     pub(super) regime: Option<regime::SearchRegime>,
 }
 
 impl Default for SelectionState {
     fn default() -> Self {
         Self {
-            incumbent_state: IncumbentState::Absent,
-            selection_ctx: SelectionContext::default(),
+            incumbent_state: super::IncumbentState::Absent,
+            selection_ctx: super::SelectionContext::default(),
             regime: None,
         }
     }
@@ -86,7 +81,7 @@ impl Default for SelectionState {
 /// Canonical ordered maps and sets indexing open nodes by lower bound, estimate, projection, and DFS.
 #[derive(Clone, Debug, Default)]
 pub(super) struct FrontierIndices {
-    pub(super) nodes: BTreeMap<space_node::NodeId, StoredNode>,
+    pub(super) nodes: BTreeMap<space_node::NodeId, super::StoredNode>,
     pub(super) by_lower: BTreeSet<LowerKey>,
     pub(super) by_estimate: BTreeSet<EstimateKey>,
     pub(super) by_projection: BTreeSet<ProjectionKey>,
@@ -105,8 +100,8 @@ impl Default for MemoryDfsGuard {
     fn default() -> Self {
         Self {
             active: false,
-            switch_limit: DEFAULT_MEMORY_SWITCH_NODES,
-            resume_limit: DEFAULT_MEMORY_RESUME_NODES,
+            switch_limit: super::DEFAULT_MEMORY_SWITCH_NODES,
+            resume_limit: super::DEFAULT_MEMORY_RESUME_NODES,
         }
     }
 }

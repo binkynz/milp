@@ -12,11 +12,8 @@ use milp_model::lp_bridge::basis;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
-use super::execute::{ExecuteRestartOutcome, execute_restart, record_restart_bookkeeping};
-use super::finalize::remap_restarted_frontier;
-use super::{
-    PreRestartSymmetry, RestartRootResume, SymmetryDetectionStatus, has_learned_restart_state,
-};
+use super::execute;
+use super::finalize;
 use crate as search;
 use crate::branch::{pseudocost, reduced_costs, state, store, trail};
 use crate::{barrier, commit, coordinator, root};
@@ -50,15 +47,15 @@ pub(crate) enum RootRestartOutcome {
 pub(crate) struct SuspendedRestartRoot {
     pub(super) stage: Box<root::SuspendedRootStage>,
     pub(super) root_lp_sub_ticks: u64,
-    pub(crate) symmetry_status: SymmetryDetectionStatus,
-    pub(super) pre_restart_symmetry: PreRestartSymmetry,
+    pub(crate) symmetry_status: super::SymmetryDetectionStatus,
+    pub(super) pre_restart_symmetry: super::PreRestartSymmetry,
 }
 
 /// Root state of the restarted formulation that the tree loop adopts.
 pub(crate) struct RestartedRoot {
     pub(crate) root_basis: Option<basis::BasisState>,
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
-    pub(crate) symmetry_status: SymmetryDetectionStatus,
+    pub(crate) symmetry_status: super::SymmetryDetectionStatus,
 }
 
 pub(super) fn detect_restarted_symmetry_if_due(
@@ -67,22 +64,22 @@ pub(super) fn detect_restarted_symmetry_if_due(
     cancel: Option<&clock::CancelToken>,
     global_clock: &mut clock::GlobalClock,
     global_metrics: &mut metrics::Metrics,
-    pre_restart_symmetry: PreRestartSymmetry,
-) -> Result<SymmetryDetectionStatus, search::SearchError> {
+    pre_restart_symmetry: super::PreRestartSymmetry,
+) -> Result<super::SymmetryDetectionStatus, search::SearchError> {
     let cert_pol = cert_policy::CertificationPolicy::from_policy(mip_policy.cert);
     if !cert_pol.permits_symmetry(mip_policy.symmetry.enabled) {
-        return Ok(SymmetryDetectionStatus::Checked);
+        return Ok(super::SymmetryDetectionStatus::Checked);
     }
     if mip_policy.symmetry.trigger != policy::SymmetryTrigger::Root
-        && pre_restart_symmetry == PreRestartSymmetry::Absent
+        && pre_restart_symmetry == super::PreRestartSymmetry::Absent
     {
-        return Ok(SymmetryDetectionStatus::Pending);
+        return Ok(super::SymmetryDetectionStatus::Pending);
     }
     if !matches!(
         search::check_budget(mip_policy, global_clock, cancel),
         clock::CheckOutcome::Continue
     ) {
-        return Ok(SymmetryDetectionStatus::Pending);
+        return Ok(super::SymmetryDetectionStatus::Pending);
     }
     let mut sym_clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
@@ -101,7 +98,7 @@ pub(super) fn detect_restarted_symmetry_if_due(
         Arc::make_mut(ctx_arc).symmetry = Some(Arc::new(sym_det.propagator));
     }
 
-    Ok(SymmetryDetectionStatus::Checked)
+    Ok(super::SymmetryDetectionStatus::Checked)
 }
 
 /// Re-presolves the original problem under the committed global fixings and re-runs the root
@@ -120,11 +117,11 @@ pub(crate) fn apply_root_restart(
     cut_schedule: root::RootCutSchedule,
 ) -> Result<RootRestartOutcome, search::SearchError> {
     let pre_restart_symmetry = if ctx_arc.symmetry.is_some() {
-        PreRestartSymmetry::Present
+        super::PreRestartSymmetry::Present
     } else {
-        PreRestartSymmetry::Absent
+        super::PreRestartSymmetry::Absent
     };
-    let mut new_ctx = match execute_restart(
+    let mut new_ctx = match execute::execute_restart(
         coord,
         ctx_arc,
         mip_policy,
@@ -133,9 +130,11 @@ pub(crate) fn apply_root_restart(
         hooks.global_clock,
         hooks.global_metrics,
     )? {
-        ExecuteRestartOutcome::Infeasible => return Ok(close_under_cutoff(coord, mip_policy)),
-        ExecuteRestartOutcome::Skipped => return Ok(RootRestartOutcome::Skipped),
-        ExecuteRestartOutcome::Restarted { ctx, orig_fixings } => {
+        execute::ExecuteRestartOutcome::Infeasible => {
+            return Ok(close_under_cutoff(coord, mip_policy));
+        }
+        execute::ExecuteRestartOutcome::Skipped => return Ok(RootRestartOutcome::Skipped),
+        execute::ExecuteRestartOutcome::Restarted { ctx, orig_fixings } => {
             coord.fixings.orig_fixings = orig_fixings;
             ctx
         }
@@ -183,7 +182,7 @@ pub(crate) fn apply_root_restart(
         mip_policy,
         cancel,
         hooks,
-        RestartRootResume::Fresh {
+        super::RestartRootResume::Fresh {
             cut_schedule,
             symmetry_status: sym_status,
             pre_restart_symmetry,
@@ -200,11 +199,11 @@ pub(crate) fn run_restarted_root(
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     hooks: RootRestartHooks<'_>,
-    resume: RestartRootResume,
+    resume: super::RestartRootResume,
 ) -> Result<RootRestartOutcome, search::SearchError> {
     let (stage, cut_schedule, prior_root_lp_sub_ticks, mut sym_status, pre_restart_symmetry) =
         match resume {
-            RestartRootResume::Suspended {
+            super::RestartRootResume::Suspended {
                 pending,
                 cut_schedule,
             } => (
@@ -214,13 +213,13 @@ pub(crate) fn run_restarted_root(
                 pending.symmetry_status,
                 pending.pre_restart_symmetry,
             ),
-            RestartRootResume::Fresh {
+            super::RestartRootResume::Fresh {
                 cut_schedule,
                 symmetry_status,
                 pre_restart_symmetry,
             } => (None, cut_schedule, 0, symmetry_status, pre_restart_symmetry),
         };
-    if sym_status == SymmetryDetectionStatus::Pending {
+    if sym_status == super::SymmetryDetectionStatus::Pending {
         sym_status = detect_restarted_symmetry_if_due(
             ctx_arc,
             mip_policy,
@@ -361,7 +360,7 @@ pub(crate) fn run_restarted_root(
         }
         root::RootStageOutcome::ReadyForTree(ready) => {
             let ready = *ready;
-            coord.tree.frontier = remap_restarted_frontier(
+            coord.tree.frontier = finalize::remap_restarted_frontier(
                 ready.frontier,
                 &mut coord.tree.node_allocator,
                 coord.restart.generation,
@@ -507,7 +506,7 @@ pub(crate) fn apply_clean_frontier_restart(
     global_metrics: &mut metrics::Metrics,
 ) -> Option<bool> {
     let active_fixings = coord.active_global_fixings_slice(ctx.objective.active_level);
-    if active_fixings.is_empty() && !has_learned_restart_state(coord) {
+    if active_fixings.is_empty() && !super::has_learned_restart_state(coord) {
         return None;
     }
 
@@ -537,7 +536,7 @@ pub(crate) fn apply_clean_frontier_restart(
         );
     }
 
-    record_restart_bookkeeping(coord, global_metrics);
+    execute::record_restart_bookkeeping(coord, global_metrics);
     coord.restart.fixings_at_restart = active_fixings.len();
 
     let mut restarted_frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);

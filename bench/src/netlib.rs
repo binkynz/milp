@@ -4,8 +4,6 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{ToPrimitive as _, Zero as _};
 
 use milp::{exec, lp, model};
@@ -22,7 +20,7 @@ const NETLIB_PIVOT_BUDGET: u32 = 1_000_000;
 #[cfg(test)]
 pub(crate) fn solve_scaled_spec(
     spec: &scale::ScaledSpec,
-) -> Result<(BigRational, Vec<number::Rational>), String> {
+) -> Result<(num_rational::BigRational, Vec<number::Rational>), String> {
     let mut solver = build_lp_from_spec(spec)?;
     let sol = solver
         .solve_with(&lp::LpOptions::new().with_pivot_limit(NETLIB_PIVOT_BUDGET))
@@ -222,7 +220,7 @@ pub fn run_instance(
     let obj_const = raw_model
         .objectives
         .first()
-        .map_or_else(BigRational::zero, |o| o.constant.rational());
+        .map_or_else(num_rational::BigRational::zero, |o| o.constant.rational());
 
     match sol.status() {
         lp::Status::Unsolved if timed_out => crate::BenchRow {
@@ -425,9 +423,9 @@ struct OptimalEvalContext<'a> {
     parsed: &'a fmt_mps::Mps,
     raw_model: &'a raw::RawModel,
     spec: &'a scale::ScaledSpec,
-    obj_const: &'a BigRational,
+    obj_const: &'a num_rational::BigRational,
     koch: Option<&'a manifest::published::KochReference>,
-    koch_val: Option<&'a BigRational>,
+    koch_val: Option<&'a num_rational::BigRational>,
     published_str: &'a str,
 }
 
@@ -496,7 +494,7 @@ fn evaluate_optimal(
             }
         };
 
-    let primals_big: Vec<BigRational> = unscaled_primals
+    let primals_big: Vec<num_rational::BigRational> = unscaled_primals
         .iter()
         .map(number::Rational::to_big_rational)
         .collect();
@@ -691,11 +689,13 @@ fn evaluate_unbounded(
         let mut dense = vec![number::Rational::default(); spec.columns.len()];
         for &(var, step) in ray.entries() {
             if let Some(slot) = dense.get_mut(var.index()) {
-                *slot = number::Rational::from_big(BigRational::from_integer(BigInt::from(step)));
+                *slot = number::Rational::from_big(num_rational::BigRational::from_integer(
+                    num_bigint::BigInt::from(step),
+                ));
             }
         }
         if let Ok(unscaled_ray) = spec.rescale.unscale_ray(&dense) {
-            let entries: Vec<(usize, BigRational)> = unscaled_ray
+            let entries: Vec<(usize, num_rational::BigRational)> = unscaled_ray
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| !v.is_zero())
@@ -756,8 +756,8 @@ fn evaluate_unbounded(
 
 fn bound_exceeds_optimum(
     sense: fmt_mps::Sense,
-    bound: &BigRational,
-    optimum: &BigRational,
+    bound: &num_rational::BigRational,
+    optimum: &num_rational::BigRational,
 ) -> bool {
     match sense {
         fmt_mps::Sense::Minimise => bound > optimum,

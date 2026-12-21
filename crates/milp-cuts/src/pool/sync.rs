@@ -7,18 +7,14 @@ use milp_core::space::node as space_node;
 use milp_core::{domain, row_origin};
 use milp_model::kernel::structure;
 
-use super::{
-    CutPool, InsertAcceptanceMode, PoolEntry, PoolEntryState, StampedRowRef, WorkerCutRecord,
-    WorkerSyncDelta,
-};
 use crate::exact;
 
-impl CutPool {
+impl super::CutPool {
     /// Ages non-sticky cuts and purges entries whose age exceeds `max_age` or that fail
     /// `retain_extra`.
     pub fn age_and_purge<F>(&mut self, max_age: u32, mut retain_extra: F) -> usize
     where
-        F: FnMut(&PoolEntry) -> bool,
+        F: FnMut(&super::PoolEntry) -> bool,
     {
         let to_remove: Vec<row_origin::RowRef> = self
             .slots
@@ -74,14 +70,14 @@ impl CutPool {
     }
 
     /// Drops up to `target` oldest non-sticky cuts deterministically when capacity is full,
-    /// preferring [`PoolEntryState::Dormant`] entries before [`PoolEntryState::ActiveInLp`].
+    /// preferring [`super::PoolEntryState::Dormant`] entries before [`super::PoolEntryState::ActiveInLp`].
     pub fn purge_oldest(&mut self, target: usize) -> usize {
         let mut victims: Vec<(bool, u32, row_origin::RowRef)> = self
             .iter()
             .filter(|e| !e.sticky)
             .map(|e| {
                 (
-                    e.state == PoolEntryState::ActiveInLp,
+                    e.state == super::PoolEntryState::ActiveInLp,
                     u32::MAX.saturating_sub(e.age),
                     e.row_ref,
                 )
@@ -98,7 +94,7 @@ impl CutPool {
         removed
     }
 
-    /// Evicts lowest-efficacy and oldest non-sticky [`PoolEntryState::Dormant`] entries (excluding
+    /// Evicts lowest-efficacy and oldest non-sticky [`super::PoolEntryState::Dormant`] entries (excluding
     /// `protected`) until `self.total_nnz() <= nnz_cap`, returning deterministic scan ops spent.
     pub fn purge_dormant_to_nnz_cap(
         &mut self,
@@ -144,11 +140,11 @@ impl CutPool {
             && let Some(slot) = self.slots.get_mut(idx)
             && let Some(entry) = slot.entry.as_mut()
         {
-            slot.acceptance = InsertAcceptanceMode::Accepted;
+            slot.acceptance = super::InsertAcceptanceMode::Accepted;
             entry.age = 0;
             entry.activations = entry.activations.saturating_add(1);
-            if entry.state != PoolEntryState::ActiveInLp {
-                self.set_slot_state(pool_ref.get(), PoolEntryState::ActiveInLp);
+            if entry.state != super::PoolEntryState::ActiveInLp {
+                self.set_slot_state(pool_ref.get(), super::PoolEntryState::ActiveInLp);
             }
         }
     }
@@ -161,7 +157,7 @@ impl CutPool {
             && let Some(entry) = slot.entry.as_mut()
         {
             entry.sticky = true;
-            if entry.state == PoolEntryState::Dormant && slot.reusable_pos.is_none() {
+            if entry.state == super::PoolEntryState::Dormant && slot.reusable_pos.is_none() {
                 let rpos = self.residency.reusable_dormant_ids.len();
                 self.residency.reusable_dormant_ids.push(pool_ref.get());
                 slot.reusable_pos = Some(rpos);
@@ -169,15 +165,15 @@ impl CutPool {
         }
     }
 
-    /// Transitions `row_ref` from [`PoolEntryState::ActiveInLp`] back to [`PoolEntryState::Dormant`].
+    /// Transitions `row_ref` from [`super::PoolEntryState::ActiveInLp`] back to [`super::PoolEntryState::Dormant`].
     pub fn mark_dormant(&mut self, row_ref: row_origin::RowRef) {
         if let row_origin::RowRef::Pool(pool_ref) = row_ref
             && let Ok(idx) = usize::try_from(pool_ref.get())
             && let Some(slot) = self.slots.get_mut(idx)
             && let Some(entry) = slot.entry.as_mut()
-            && entry.state != PoolEntryState::Dormant
+            && entry.state != super::PoolEntryState::Dormant
         {
-            self.set_slot_state(pool_ref.get(), PoolEntryState::Dormant);
+            self.set_slot_state(pool_ref.get(), super::PoolEntryState::Dormant);
         }
     }
 
@@ -186,17 +182,17 @@ impl CutPool {
     /// generation mismatch caused by eviction, slot reuse, or in-place cut replacement.
     pub fn sync_worker_delta(
         &self,
-        worker_cuts: &mut Vec<WorkerCutRecord>,
-        desired_shared: &[StampedRowRef],
-    ) -> WorkerSyncDelta {
+        worker_cuts: &mut Vec<super::WorkerCutRecord>,
+        desired_shared: &[super::StampedRowRef],
+    ) -> super::WorkerSyncDelta {
         let desired_map: BTreeMap<row_origin::RowRef, u64> = desired_shared
             .iter()
             .map(|s| (s.row_ref, s.generation))
             .collect();
 
-        let mut delta = WorkerSyncDelta::default();
+        let mut delta = super::WorkerSyncDelta::default();
         let mut kept = Vec::with_capacity(worker_cuts.len());
-        let mut present_matching: BTreeSet<StampedRowRef> = BTreeSet::new();
+        let mut present_matching: BTreeSet<super::StampedRowRef> = BTreeSet::new();
 
         for rec in worker_cuts.drain(..) {
             match desired_map.get(&rec.stamped.row_ref) {
@@ -220,7 +216,7 @@ impl CutPool {
         for &target in desired_shared {
             if !present_matching.contains(&target) {
                 delta.added.push(target);
-                kept.push(WorkerCutRecord::active(target));
+                kept.push(super::WorkerCutRecord::active(target));
             }
         }
 
@@ -229,7 +225,7 @@ impl CutPool {
         delta
     }
 
-    /// Probes [`PoolEntryState::Dormant`] reusable entries using a deterministic rotating cursor up
+    /// Probes [`super::PoolEntryState::Dormant`] reusable entries using a deterministic rotating cursor up
     /// to `max_dormant_scan_ops`, returning violated handles sorted by descending efficacy and
     /// deterministic scan ops consumed.
     pub fn probe_violated_budgeted(
@@ -240,12 +236,12 @@ impl CutPool {
         min_violation: f64,
         max_hits: usize,
         max_dormant_scan_ops: u64,
-    ) -> (Vec<StampedRowRef>, u64) {
+    ) -> (Vec<super::StampedRowRef>, u64) {
         if max_hits == 0 {
             return (Vec::new(), 0);
         }
         let mut scan_ops = 0_u64;
-        let mut hits: Vec<(f64, StampedRowRef)> = Vec::new();
+        let mut hits: Vec<(f64, super::StampedRowRef)> = Vec::new();
         let mut seen_slots: BTreeSet<u32> = BTreeSet::new();
 
         // Always prioritize previously active / sticky dormant cuts first; on subtree nodes
@@ -290,7 +286,10 @@ impl CutPool {
                 if viol.is_finite() && viol >= min_violation {
                     let eff = entry.cut.efficacy(point);
                     if eff.is_finite() {
-                        hits.push((eff, StampedRowRef::new(entry.row_ref, entry.generation)));
+                        hits.push((
+                            eff,
+                            super::StampedRowRef::new(entry.row_ref, entry.generation),
+                        ));
                     }
                 }
             }
@@ -336,15 +335,18 @@ impl CutPool {
         level: objective::LevelId,
         lineage: Option<&space_node::Lineage>,
         min_violation: f64,
-    ) -> Vec<(StampedRowRef, &PoolEntry)> {
-        let mut hits: Vec<(StampedRowRef, &PoolEntry)> = Vec::new();
+    ) -> Vec<(super::StampedRowRef, &super::PoolEntry)> {
+        let mut hits: Vec<(super::StampedRowRef, &super::PoolEntry)> = Vec::new();
         for entry in self.iter() {
             if !structure::is_valid_at(entry.cut.validity(), level, lineage) {
                 continue;
             }
             let viol = entry.cut.activity(point) - (entry.cut.upper() as f64);
             if viol.is_finite() && viol >= min_violation {
-                hits.push((StampedRowRef::new(entry.row_ref, entry.generation), entry));
+                hits.push((
+                    super::StampedRowRef::new(entry.row_ref, entry.generation),
+                    entry,
+                ));
             }
         }
         hits.sort_by(|a, b| {

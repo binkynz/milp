@@ -545,18 +545,17 @@ impl Basis {
 
 #[cfg(test)]
 mod tests {
-    use super::{Basis, StartBasis};
     use crate::{scale, session, slot, state};
 
-    impl Basis {
-        pub(crate) fn resume(&mut self, held: &Basis) {
+    impl super::Basis {
+        pub(crate) fn resume(&mut self, held: &super::Basis) {
             self.inverse.resume(&held.inverse);
             self.maintenance.resume(&held.maintenance);
             self.tolerances = held.tolerances;
-            self.start_basis = StartBasis::Slack;
+            self.start_basis = super::StartBasis::Slack;
         }
 
-        pub(crate) fn resumes_as(&self, other: &Basis) -> bool {
+        pub(crate) fn resumes_as(&self, other: &super::Basis) -> bool {
             self.inverse.resumes_as(&other.inverse)
                 && self.maintenance.resumes_as(&other.maintenance)
                 && self.tolerances == other.tolerances

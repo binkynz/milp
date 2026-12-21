@@ -5,9 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-
 use milp_core::problem::{builder, column, constraint, objective, scalar};
 use milp_core::space::node as space_node;
 use milp_core::{clock, domain, raw, scale};
@@ -29,8 +26,8 @@ fn vipr_policy() -> policy::MipPolicy {
     pol
 }
 
-fn rat_i(n: i64) -> BigRational {
-    BigRational::from_integer(BigInt::from(n))
+fn rat_i(n: i64) -> num_rational::BigRational {
+    num_rational::BigRational::from_integer(num_bigint::BigInt::from(n))
 }
 
 fn core_rat(n: i128, d: i128) -> number::Rational {

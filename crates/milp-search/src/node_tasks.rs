@@ -21,7 +21,6 @@ mod gating;
 mod snapshot;
 #[cfg(feature = "vipr")]
 pub(crate) use self::snapshot::EpochViprContext;
-use self::snapshot::tighten_box;
 pub(crate) use self::snapshot::{
     EpochBoundsSnapshot, EpochClockContext, EpochPrimalSnapshots, EpochRuntimeMeta,
     EpochSharedTables, SharedTableSnapshot, WorkerHeurRuntime, WorkerPrimalOutput,
@@ -129,7 +128,7 @@ impl LazyNodeBoxes {
             .chain(fixings)
             .chain(delta_part.iter().copied());
         for (col, side, value) in ordered {
-            tighten_box(&mut boxes, col, side, value);
+            snapshot::tighten_box(&mut boxes, col, side, value);
         }
 
         boxes

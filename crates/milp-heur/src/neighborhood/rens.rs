@@ -6,15 +6,11 @@ use milp_core::{clock, domain, problem, space};
 use milp_model::kernel::{model, propagation, structure};
 use milp_model::policy;
 
-use super::prop::{
-    TrialPropCtx, UnfixedIntTracker, prop_budget_sub_ticks, try_commit_fixing, try_commit_interval,
-};
-use super::{SubMipContext, append_local_box_tightenings, restricting_locks, sort_safety_cands};
+use super::prop;
 use crate as heur;
-use crate::{
-    neighborhood_util::{compute_abs_costs, record_sort_ops},
-    submip, verify,
-};
+use crate::neighborhood_util;
+use crate::submip;
+use crate::verify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RensFractionalMode {
@@ -25,7 +21,7 @@ enum RensFractionalMode {
 pub(crate) fn run_rens_with_context(
     km: &model::Model,
     relaxation: &space::Relaxed,
-    ctx: SubMipContext<'_>,
+    ctx: super::SubMipContext<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<submip::SubMipOutcome, heur::HeurError> {
@@ -38,7 +34,7 @@ pub(crate) fn run_rens_with_context(
         return Ok(submip::SubMipOutcome::default());
     }
 
-    let abs_costs = compute_abs_costs(km, ctx.active_slot, clock);
+    let abs_costs = neighborhood_util::compute_abs_costs(km, ctx.active_slot, clock);
 
     let mut integral_cands: Vec<(bool, u32, u64, problem::column::Id, i64)> = Vec::new();
     let mut frac_cands: Vec<(f64, u64, problem::column::Id, i64, i64, i64)> = Vec::new();
@@ -95,7 +91,7 @@ pub(crate) fn run_rens_with_context(
     if discovery {
         for cand in &mut integral_cands {
             if let Some(spec) = km.columns().get(cand.3.slot()) {
-                cand.1 = restricting_locks(spec, cand.4, st.locks.get(cand.3));
+                cand.1 = super::restricting_locks(spec, cand.4, st.locks.get(cand.3));
             }
         }
     }
@@ -120,7 +116,7 @@ pub(crate) fn run_rens_with_context(
         .levels()
         .get(ctx.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
-    let prop_budget = prop_budget_sub_ticks(km, heur_policy);
+    let prop_budget = prop::prop_budget_sub_ticks(km, heur_policy);
     let mut prop_spent = 0_u64;
     let mut prop_active = {
         let mut pframe = clock.push_frame_sub_ticks(prop_budget);
@@ -155,9 +151,9 @@ pub(crate) fn run_rens_with_context(
 
     let mut fixed = Vec::new();
     let mut tightened_bounds = Vec::new();
-    append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
+    super::append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
     let base_tightened_len = tightened_bounds.len();
-    let mut unfixed_tracker = UnfixedIntTracker::new(km, &trial_trail);
+    let mut unfixed_tracker = prop::UnfixedIntTracker::new(km, &trial_trail);
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
@@ -170,12 +166,12 @@ pub(crate) fn run_rens_with_context(
         .min(total_ints.saturating_sub(1));
 
     if discovery {
-        sort_safety_cands(&mut integral_cands, clock);
+        super::sort_safety_cands(&mut integral_cands, clock);
     } else {
-        record_sort_ops(integral_cands.len(), clock);
+        neighborhood_util::record_sort_ops(integral_cands.len(), clock);
         integral_cands.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
     }
-    let mut prop_ctx = TrialPropCtx {
+    let mut prop_ctx = prop::TrialPropCtx {
         trial_trail: &mut trial_trail,
         prop: &mut prop,
         st,
@@ -201,7 +197,7 @@ pub(crate) fn run_rens_with_context(
             scan_ops = 0;
         }
         let prev_entries = prop_ctx.trial_trail.entries().len();
-        if let Some(committed) = try_commit_fixing(&mut prop_ctx, col_id, val) {
+        if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, val) {
             if committed {
                 fixed.push((col_id, val));
                 if !has_cost {
@@ -235,7 +231,7 @@ pub(crate) fn run_rens_with_context(
                 break;
             }
             let prev_entries = prop_ctx.trial_trail.entries().len();
-            if let Some(committed) = try_commit_fixing(&mut prop_ctx, col_id, rounded_val) {
+            if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, rounded_val) {
                 if committed {
                     fixed.push((col_id, rounded_val));
                 }
@@ -263,7 +259,7 @@ pub(crate) fn run_rens_with_context(
             continue;
         }
         let prev_entries = prop_ctx.trial_trail.entries().len();
-        if try_commit_interval(&mut prop_ctx, col_id, fl, ce, tighten_lo, tighten_hi) {
+        if prop::try_commit_interval(&mut prop_ctx, col_id, fl, ce, tighten_lo, tighten_hi) {
             if tighten_lo {
                 tightened_bounds.push((col_id, domain::Side::Lower, fl));
             }

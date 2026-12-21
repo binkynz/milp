@@ -6,8 +6,7 @@ use milp_core::domain;
 use milp_core::problem::{column, constraint};
 use milp_exact::number;
 
-use super::ConflictWitness;
-use super::activity::RowActivity;
+use super::activity;
 use crate::kernel::{model, trail};
 
 /// Truth state of a watched clique member under the current boxes.
@@ -23,7 +22,7 @@ pub(super) enum StepOutcome {
     BudgetExpired(usize),
     Conflict {
         constraint: Option<constraint::Id>,
-        witness: Option<ConflictWitness>,
+        witness: Option<super::ConflictWitness>,
     },
 }
 
@@ -31,7 +30,7 @@ impl StepOutcome {
     pub(super) const fn constraint_conflict(id: constraint::Id) -> Self {
         Self::Conflict {
             constraint: Some(id),
-            witness: Some(ConflictWitness::Constraint { id }),
+            witness: Some(super::ConflictWitness::Constraint { id }),
         }
     }
 
@@ -41,7 +40,7 @@ impl StepOutcome {
     ) -> Self {
         Self::Conflict {
             constraint: support,
-            witness: Some(ConflictWitness::Implication { edge_index }),
+            witness: Some(super::ConflictWitness::Implication { edge_index }),
         }
     }
 
@@ -51,7 +50,7 @@ impl StepOutcome {
     ) -> Self {
         Self::Conflict {
             constraint: support,
-            witness: Some(ConflictWitness::Clique { clique_index }),
+            witness: Some(super::ConflictWitness::Clique { clique_index }),
         }
     }
 }
@@ -64,7 +63,7 @@ pub(super) fn usize_ops(count: usize) -> u64 {
 pub(super) fn derive_bound_literal(
     term: model::CsrTerm,
     cbox: trail::ColBox,
-    act: RowActivity,
+    act: activity::RowActivity,
     range: domain::Range,
 ) -> Option<trail::Literal> {
     if term.coeff == 0 {
@@ -255,7 +254,7 @@ pub(super) fn cutoff_activity_limits(
 pub(super) fn derive_upper_cutoff_literal(
     term: model::CsrTerm,
     cbox: trail::ColBox,
-    act: RowActivity,
+    act: activity::RowActivity,
     rhs: i128,
 ) -> Option<trail::Literal> {
     if term.coeff == 0 {

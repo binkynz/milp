@@ -2,7 +2,6 @@
 
 use milp_exact::value;
 
-use super::{EngineCtx, EngineRequest, SimplexEngine};
 use crate::basis::{self as shared_basis, unscaled, verification};
 use crate::bound::vertex;
 use crate::cert;
@@ -10,15 +9,15 @@ use crate::counter::diagnostics as counter_diag;
 use crate::dual::{self, iteration};
 use crate::{primal, session, sifting, slot, solve};
 
-impl SimplexEngine for dual::Dual {
-    fn begin(&mut self, ctx: &mut EngineCtx<'_>, request: EngineRequest) {
+impl super::SimplexEngine for dual::Dual {
+    fn begin(&mut self, ctx: &mut super::EngineCtx<'_>, request: super::EngineRequest) {
         let cutoff = verification::Retry::scaled_cutoff(ctx.state, request.cutoff);
         dual::Dual::begin(self, ctx.basis, request.pivots, cutoff);
     }
 
     fn start(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         dual::Dual::start(
             self,
@@ -31,7 +30,7 @@ impl SimplexEngine for dual::Dual {
         )
     }
 
-    fn proceed(&mut self, ctx: &mut EngineCtx<'_>, request: EngineRequest) {
+    fn proceed(&mut self, ctx: &mut super::EngineCtx<'_>, request: super::EngineRequest) {
         dual::Dual::proceed(
             self,
             ctx.state,
@@ -43,7 +42,7 @@ impl SimplexEngine for dual::Dual {
 
     fn iterate(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         _pivots: solve::Pivots,
         _scaled_cutoff: Option<f64>,
     ) -> Result<iteration::Exit, session::InvariantError> {
@@ -58,7 +57,7 @@ impl SimplexEngine for dual::Dual {
         )
     }
 
-    fn leave(&mut self, ctx: &mut EngineCtx<'_>, ending: Option<counter_diag::Ending>) {
+    fn leave(&mut self, ctx: &mut super::EngineCtx<'_>, ending: Option<counter_diag::Ending>) {
         dual::Dual::leave(self, ctx.basis, ctx.state, ctx.counters, ending, ctx.clock);
     }
 
@@ -80,14 +79,14 @@ impl SimplexEngine for dual::Dual {
 
     fn check(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<unscaled::Ruling, session::InvariantError> {
         dual::Dual::check(self, ctx.basis, ctx.state, ctx.scaling)
     }
 
     fn unconfirmed(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<dual::session::Settlement, session::InvariantError> {
         dual::Dual::unconfirmed(
             self,
@@ -102,7 +101,7 @@ impl SimplexEngine for dual::Dual {
 
     fn retry(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         exponent: i32,
         cutoff: Option<i64>,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
@@ -118,7 +117,7 @@ impl SimplexEngine for dual::Dual {
 
     fn uncertified(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         position: slot::Position,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
         let env = shared_basis::VerifyEnv {
@@ -131,14 +130,14 @@ impl SimplexEngine for dual::Dual {
     }
 }
 
-impl SimplexEngine for primal::Primal {
-    fn begin(&mut self, ctx: &mut EngineCtx<'_>, request: EngineRequest) {
+impl super::SimplexEngine for primal::Primal {
+    fn begin(&mut self, ctx: &mut super::EngineCtx<'_>, request: super::EngineRequest) {
         primal::Primal::begin(self, ctx.basis, request.pivots);
     }
 
     fn start(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         primal::Primal::start(
             self,
@@ -154,13 +153,13 @@ impl SimplexEngine for primal::Primal {
         )
     }
 
-    fn proceed(&mut self, ctx: &mut EngineCtx<'_>, request: EngineRequest) {
+    fn proceed(&mut self, ctx: &mut super::EngineCtx<'_>, request: super::EngineRequest) {
         primal::Primal::proceed(self, ctx.state, ctx.counters, request.pivots);
     }
 
     fn iterate(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         _pivots: solve::Pivots,
         _scaled_cutoff: Option<f64>,
     ) -> Result<iteration::Exit, session::InvariantError> {
@@ -178,7 +177,7 @@ impl SimplexEngine for primal::Primal {
         )
     }
 
-    fn leave(&mut self, ctx: &mut EngineCtx<'_>, ending: Option<counter_diag::Ending>) {
+    fn leave(&mut self, ctx: &mut super::EngineCtx<'_>, ending: Option<counter_diag::Ending>) {
         primal::Primal::leave(self, ctx.basis, ctx.state, ctx.counters, ending, ctx.clock);
     }
 
@@ -200,14 +199,14 @@ impl SimplexEngine for primal::Primal {
 
     fn check(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<unscaled::Ruling, session::InvariantError> {
         primal::Primal::check(self, ctx.basis, ctx.state, ctx.scaling)
     }
 
     fn unconfirmed(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<dual::session::Settlement, session::InvariantError> {
         primal::Primal::unconfirmed(
             self,
@@ -224,7 +223,7 @@ impl SimplexEngine for primal::Primal {
 
     fn retry(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         exponent: i32,
         _cutoff: Option<i64>,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
@@ -245,7 +244,7 @@ impl SimplexEngine for primal::Primal {
 
     fn uncertified(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         position: slot::Position,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
         let env = shared_basis::VerifyEnv {
@@ -284,15 +283,15 @@ impl<'a> SiftingDriver<'a> {
     }
 }
 
-impl SimplexEngine for SiftingDriver<'_> {
-    fn begin(&mut self, ctx: &mut EngineCtx<'_>, request: EngineRequest) {
+impl super::SimplexEngine for SiftingDriver<'_> {
+    fn begin(&mut self, ctx: &mut super::EngineCtx<'_>, request: super::EngineRequest) {
         self.sifting
             .begin(ctx.basis, self.primal, request.pivots, ctx.counters.pivots);
     }
 
     fn start(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         Ok(self.sifting.start(
             ctx.model,
@@ -304,7 +303,7 @@ impl SimplexEngine for SiftingDriver<'_> {
         ))
     }
 
-    fn proceed(&mut self, ctx: &mut EngineCtx<'_>, request: EngineRequest) {
+    fn proceed(&mut self, ctx: &mut super::EngineCtx<'_>, request: super::EngineRequest) {
         self.sifting.proceed(
             (&mut *self.dual, &mut *self.primal),
             ctx.state,
@@ -316,7 +315,7 @@ impl SimplexEngine for SiftingDriver<'_> {
 
     fn iterate(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         pivots: solve::Pivots,
         scaled_cutoff: Option<f64>,
     ) -> Result<iteration::Exit, session::InvariantError> {
@@ -336,11 +335,11 @@ impl SimplexEngine for SiftingDriver<'_> {
         )
     }
 
-    fn leave(&mut self, ctx: &mut EngineCtx<'_>, ending: Option<counter_diag::Ending>) {
+    fn leave(&mut self, ctx: &mut super::EngineCtx<'_>, ending: Option<counter_diag::Ending>) {
         if self.uses_dual_terminal() {
-            SimplexEngine::leave(self.dual, ctx, ending);
+            super::SimplexEngine::leave(self.dual, ctx, ending);
         } else {
-            SimplexEngine::leave(self.primal, ctx, ending);
+            super::SimplexEngine::leave(self.primal, ctx, ending);
         }
     }
 
@@ -378,48 +377,48 @@ impl SimplexEngine for SiftingDriver<'_> {
 
     fn check(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<unscaled::Ruling, session::InvariantError> {
         if self.uses_dual_terminal() {
-            SimplexEngine::check(self.dual, ctx)
+            super::SimplexEngine::check(self.dual, ctx)
         } else {
-            SimplexEngine::check(self.primal, ctx)
+            super::SimplexEngine::check(self.primal, ctx)
         }
     }
 
     fn unconfirmed(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
     ) -> Result<dual::session::Settlement, session::InvariantError> {
         if self.uses_dual_terminal() {
-            SimplexEngine::unconfirmed(self.dual, ctx)
+            super::SimplexEngine::unconfirmed(self.dual, ctx)
         } else {
-            SimplexEngine::unconfirmed(self.primal, ctx)
+            super::SimplexEngine::unconfirmed(self.primal, ctx)
         }
     }
 
     fn retry(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         exponent: i32,
         cutoff: Option<i64>,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         if self.uses_dual_terminal() {
-            SimplexEngine::retry(self.dual, ctx, exponent, cutoff)
+            super::SimplexEngine::retry(self.dual, ctx, exponent, cutoff)
         } else {
-            SimplexEngine::retry(self.primal, ctx, exponent, cutoff)
+            super::SimplexEngine::retry(self.primal, ctx, exponent, cutoff)
         }
     }
 
     fn uncertified(
         &mut self,
-        ctx: &mut EngineCtx<'_>,
+        ctx: &mut super::EngineCtx<'_>,
         position: slot::Position,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
         if self.uses_dual_terminal() {
-            SimplexEngine::uncertified(self.dual, ctx, position)
+            super::SimplexEngine::uncertified(self.dual, ctx, position)
         } else {
-            SimplexEngine::uncertified(self.primal, ctx, position)
+            super::SimplexEngine::uncertified(self.primal, ctx, position)
         }
     }
 }

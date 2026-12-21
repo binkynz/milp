@@ -489,10 +489,9 @@ enum Listed {
 
 #[cfg(test)]
 mod tests {
-    use super::Costs;
 
-    impl Costs {
-        pub(crate) fn resume(&mut self, held: &Costs) {
+    impl super::Costs {
+        pub(crate) fn resume(&mut self, held: &super::Costs) {
             if held.tracking.altered.is_empty() {
                 self.restore();
                 return;

@@ -7,10 +7,6 @@ use milp_core::{clock, domain, problem};
 use milp_exact::{number, value};
 use milp_simplex::{model as simplex_model, policy as simplex_policy, session as simplex_session};
 
-use self::attempt::{
-    ReduceRowOutcome, RetryPolicy, reduce_constraint_row, reduced_rows_satisfied_by_i64,
-    run_completion_attempt, zero_continuous_candidate,
-};
 use crate::kernel::model;
 use crate::lp_bridge::verify;
 use crate::policy;
@@ -272,11 +268,11 @@ fn solve_completion_inner(
     for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
         let terms = km.linear_terms(row_slot);
         row_scan_ops = row_scan_ops.saturating_add(terms.len().max(1));
-        match reduce_constraint_row(terms, row_spec.range, &fixed_vals, &col_to_cont) {
-            ReduceRowOutcome::Active(row) => reduced_rows.push(row),
-            ReduceRowOutcome::Trivial => {}
-            ReduceRowOutcome::Infeasible => return CompletionStatus::Infeasible,
-            ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+        match attempt::reduce_constraint_row(terms, row_spec.range, &fixed_vals, &col_to_cont) {
+            attempt::ReduceRowOutcome::Active(row) => reduced_rows.push(row),
+            attempt::ReduceRowOutcome::Trivial => {}
+            attempt::ReduceRowOutcome::Infeasible => return CompletionStatus::Infeasible,
+            attempt::ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
         }
     }
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
@@ -301,11 +297,11 @@ fn solve_completion_inner(
             | (problem::constraint::IndicatorMode::Iff, true) => {
                 let terms = km.indicator_terms(ind_slot);
                 row_scan_ops = row_scan_ops.saturating_add(terms.len().max(1));
-                match reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
-                    ReduceRowOutcome::Active(row) => reduced_rows.push(row),
-                    ReduceRowOutcome::Trivial => {}
-                    ReduceRowOutcome::Infeasible => return CompletionStatus::Infeasible,
-                    ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+                match attempt::reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
+                    attempt::ReduceRowOutcome::Active(row) => reduced_rows.push(row),
+                    attempt::ReduceRowOutcome::Trivial => {}
+                    attempt::ReduceRowOutcome::Infeasible => return CompletionStatus::Infeasible,
+                    attempt::ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
                 }
             }
             (problem::constraint::IndicatorMode::Iff, false)
@@ -315,10 +311,11 @@ fn solve_completion_inner(
                 // When every payload column is fixed, `!payload_holds` is decidable before
                 // spawning simplex; continuous-payload negations remain guarded by exact
                 // post-solve verification (`verify_indicators_and_cardinalities_exact`).
-                match reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
-                    ReduceRowOutcome::Trivial => return CompletionStatus::Infeasible,
-                    ReduceRowOutcome::Infeasible | ReduceRowOutcome::Active(_) => {}
-                    ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+                match attempt::reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
+                    attempt::ReduceRowOutcome::Trivial => return CompletionStatus::Infeasible,
+                    attempt::ReduceRowOutcome::Infeasible
+                    | attempt::ReduceRowOutcome::Active(_) => {}
+                    attempt::ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
                 }
             }
             _ => {}
@@ -346,8 +343,8 @@ fn solve_completion_inner(
         }
     }
     if !cost_overflow && cont_costs.iter().all(|&c| c == 0) {
-        let zero_cand = zero_continuous_candidate(km, &cont_cols);
-        if reduced_rows_satisfied_by_i64(&reduced_rows, &zero_cand) {
+        let zero_cand = attempt::zero_continuous_candidate(km, &cont_cols);
+        if attempt::reduced_rows_satisfied_by_i64(&reduced_rows, &zero_cand) {
             let mut full_values = Vec::with_capacity(num_cols);
             for (slot, &mv) in fixed_vals.iter().enumerate() {
                 let val = match mv {
@@ -489,8 +486,8 @@ fn solve_completion_inner(
     };
 
     let (first_status, retry) =
-        run_completion_attempt(&attempt_ctx, primary_pol, warm, resume, cancel, clock);
-    if retry == RetryPolicy::RetryStrict
+        attempt::run_completion_attempt(&attempt_ctx, primary_pol, warm, resume, cancel, clock);
+    if retry == attempt::RetryPolicy::RetryStrict
         && !clock::CancelToken::flag_cancelled(cancel)
         && !clock.is_frame_expired()
     {
@@ -501,7 +498,7 @@ fn solve_completion_inner(
         strict_pol.numerical.feasibility.dual = 1.0e-12;
 
         let (second_status, _) =
-            run_completion_attempt(&attempt_ctx, strict_pol, None, resume, cancel, clock);
+            attempt::run_completion_attempt(&attempt_ctx, strict_pol, None, resume, cancel, clock);
         return second_status;
     }
 

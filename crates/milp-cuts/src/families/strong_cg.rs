@@ -16,9 +16,8 @@ use std::collections::{BTreeSet, VecDeque};
 use milp_core::problem::column;
 use milp_model::kernel::cut;
 
-use self::pure_row::{PureRow, pick_vlb_for_elimination, pick_vub_for_elimination};
 use crate::env as separate;
-use crate::exact::ShiftedIntVar as PureIntVar;
+use crate::exact;
 
 const INTERIOR_TOL: f64 = 1e-6;
 const MIN_MAX_ABS: i128 = 3;
@@ -108,7 +107,8 @@ pub fn separate(
                         break;
                     };
                     if coeff < 0
-                        && let Some((vub, _, _)) = pick_vub_for_elimination(env, col, base_val)
+                        && let Some((vub, _, _)) =
+                            pure_row::pick_vub_for_elimination(env, col, base_val)
                     {
                         let y_val = env
                             .relaxation
@@ -127,7 +127,8 @@ pub fn separate(
                             activity += (coeff as f64) * vub_val;
                         }
                     } else if coeff > 0
-                        && let Some((vlb, _, _)) = pick_vlb_for_elimination(env, col, base_val)
+                        && let Some((vlb, _, _)) =
+                            pure_row::pick_vlb_for_elimination(env, col, base_val)
                     {
                         let y_val = env
                             .relaxation
@@ -182,7 +183,7 @@ pub fn separate(
             break;
         }
         work = work.saturating_add(u64::try_from(len.div_ceil(4).max(1)).unwrap_or(1));
-        if let Some(row) = PureRow::from_base(env, base)
+        if let Some(row) = pure_row::PureRow::from_base(env, base)
             && let Some(cut_obj) = separate_pure_row(env, bases, &row, &mut work)
         {
             cuts.push(cut_obj);
@@ -238,7 +239,7 @@ fn has_valid_remainder(upper: i128, divisor: i128) -> bool {
 }
 
 struct RescueSeed {
-    row: PureRow,
+    row: pure_row::PureRow,
     complemented_col: column::Id,
     divisor: i128,
     cut: cut::Cut,
@@ -248,8 +249,8 @@ struct RescueSeed {
 fn rescue_single_complement(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
-    row: &PureRow,
-    comp_cands: &[&PureIntVar],
+    row: &pure_row::PureRow,
+    comp_cands: &[&exact::ShiftedIntVar],
     divisors: &[i128],
     work: &mut u64,
 ) -> Option<RescueSeed> {
@@ -259,11 +260,12 @@ fn rescue_single_complement(
         if env.is_cancelled() || *work >= env.control.budget {
             break;
         }
-        let Some(flipped_upper) = PureRow::shifted_upper_complemented(base_shifted_upper, cand)
+        let Some(flipped_upper) =
+            pure_row::PureRow::shifted_upper_complemented(base_shifted_upper, cand)
         else {
             continue;
         };
-        let mut flipped_row: Option<PureRow> = None;
+        let mut flipped_row: Option<pure_row::PureRow> = None;
         for &d in divisors {
             if env.is_cancelled() || *work >= env.control.budget {
                 break;
@@ -303,7 +305,7 @@ fn rescue_single_complement(
 fn separate_pure_row(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
-    row: &PureRow,
+    row: &pure_row::PureRow,
     work: &mut u64,
 ) -> Option<cut::Cut> {
     let min_eff = env.control.settings.strong_cg.min_efficacy.approximate();
@@ -334,13 +336,13 @@ fn separate_pure_row(
         return None;
     }
 
-    let mut comp_cands: Vec<&PureIntVar> = row
+    let mut comp_cands: Vec<&exact::ShiftedIntVar> = row
         .integers
         .iter()
         .filter(|v| v.complementable() && v.interior(INTERIOR_TOL))
         .collect();
     comp_cands.sort_by(|l, r| {
-        let share = |v: &&PureIntVar| v.range().map_or(0.0, |rng| v.distance() / rng);
+        let share = |v: &&exact::ShiftedIntVar| v.range().map_or(0.0, |rng| v.distance() / rng);
         share(r)
             .total_cmp(&share(l))
             .then_with(|| l.col.cmp(&r.col))
@@ -383,7 +385,7 @@ fn separate_pure_row(
     (best_eff.cmp_opt(min_eff) == Ordering::Greater).then_some(best_cut)
 }
 
-fn prioritize_divisors(row: &PureRow) -> Vec<i128> {
+fn prioritize_divisors(row: &pure_row::PureRow) -> Vec<i128> {
     let mut raw: Vec<i128> = row
         .integers
         .iter()
@@ -698,7 +700,7 @@ mod tests {
             separate::SeparationScope::root(prob.validity(), lvl),
         );
         let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let pure = super::PureRow::from_base(&env, bases.first().unwrap()).unwrap();
+        let pure = super::pure_row::PureRow::from_base(&env, bases.first().unwrap()).unwrap();
         let prioritized = super::prioritize_divisors(&pure);
         assert!(prioritized.contains(&3) && prioritized.contains(&36));
         assert!(prioritized.len() >= 12);
@@ -763,7 +765,7 @@ mod tests {
         )
         .with_control(separate::PassControl::new(cfg, 10_000, None));
         let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
-        let pure = super::PureRow::from_base(&env, bases.first().unwrap()).unwrap();
+        let pure = super::pure_row::PureRow::from_base(&env, bases.first().unwrap()).unwrap();
         let prioritized = super::prioritize_divisors(&pure);
         for i in 0..n_vars {
             let expected = i128::try_from((i + 1) * 3).unwrap();
@@ -860,7 +862,7 @@ mod tests {
                 separate::RelaxationState::new(&col_sides, &row_sides, &point),
                 separate::SeparationScope::root(prob.validity(), lvl),
             );
-            let pure = super::PureRow::from_base(&env, bases.first().unwrap()).unwrap();
+            let pure = super::pure_row::PureRow::from_base(&env, bases.first().unwrap()).unwrap();
             let uncomp_upper = pure.shifted_upper().unwrap();
             assert_eq!(uncomp_upper, 0);
             for d in super::prioritize_divisors(&pure) {

@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use milp_core::{clock, problem, space};
 use milp_exact::{number, value};
 use milp_heur::{self as heur, adapter, scheduler, suite};
-use milp_model::kernel::{dive::DiveArm, metrics, regime};
+use milp_model::kernel::{dive, metrics, regime};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
@@ -225,7 +225,7 @@ pub(super) fn single_thread_steering_passes(
                 has_incumbent,
                 STEERING_DIVE_CAP_TICKS,
             ),
-            &[heur::RuleFamily::Dive(DiveArm::Linesearch)],
+            &[heur::RuleFamily::Dive(dive::DiveArm::Linesearch)],
         ),
     ]
 }

@@ -3,14 +3,14 @@
 use milp_core::{clock, problem};
 use milp_model::kernel;
 
-use super::cover_index::{CoverIndex, clique_cover_gap};
+use super::cover_index;
 
 /// Covering-clique queries of one row against a clique table and its [`CoverIndex`].
 #[derive(Clone, Copy)]
 pub(super) struct CoverSearch<'a> {
     pub(super) row_id: problem::constraint::Id,
     pub(super) cliques: &'a kernel::structure::CliqueTable,
-    pub(super) index: &'a CoverIndex,
+    pub(super) index: &'a cover_index::CoverIndex,
 }
 
 /// Running best `(key, clique, target)`, ties going to the lower clique then target index.
@@ -49,7 +49,7 @@ impl<'a> CoverSearch<'a> {
             };
             if rec.support == Some(self.row_id)
                 || member_position(rec, target_slot).is_some()
-                || clique_cover_gap(rec, bin_terms, 0, clock) != Some(None)
+                || cover_index::clique_cover_gap(rec, bin_terms, 0, clock) != Some(None)
             {
                 continue;
             }
@@ -145,7 +145,7 @@ impl<'a> CoverSearch<'a> {
             if rec.support == Some(self.row_id) || rec.members.len() < min_len {
                 continue;
             }
-            if let Some(Some(pos)) = clique_cover_gap(rec, bin_terms, 1, clock)
+            if let Some(Some(pos)) = cover_index::clique_cover_gap(rec, bin_terms, 1, clock)
                 && let Some(&(t_slot, a_x)) = bin_terms.get(pos)
             {
                 best.offer(cover_key(rec, min_len, a_x.unsigned_abs()), c_idx, t_slot);
@@ -162,7 +162,7 @@ impl<'a> CoverSearch<'a> {
                 continue;
             };
             if rec.support == Some(self.row_id)
-                || clique_cover_gap(rec, bin_terms, 1, clock) != Some(Some(r_pos))
+                || cover_index::clique_cover_gap(rec, bin_terms, 1, clock) != Some(Some(r_pos))
             {
                 continue;
             }

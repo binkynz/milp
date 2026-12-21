@@ -10,14 +10,11 @@ mod finalize;
 
 use std::collections::BTreeMap;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
 use milp_exact::{integer, number, rational};
 
-use self::finalize::big_to_side;
 use crate::problem::{column, constraint, metadata, objective, scalar};
 use crate::{domain, invariant};
 
@@ -98,8 +95,8 @@ impl Builder {
                 {
                     return Err(Error::EmptyBounds);
                 }
-                let lo_side = big_to_side(lo_big.as_ref())?;
-                let hi_side = big_to_side(hi_big.as_ref())?;
+                let lo_side = finalize::big_to_side(lo_big.as_ref())?;
+                let hi_side = finalize::big_to_side(hi_big.as_ref())?;
                 (number::Rational::one(), lo_side, hi_side)
             }
             column::Integrality::Continuous => {
@@ -108,9 +105,10 @@ impl Builder {
                 let lcm = rational::Rational::common_denom(lo_big.iter().chain(hi_big.iter()));
                 let lo_scaled = lo_big.map(|r| rational::Rational::scale_to(&r, &lcm));
                 let hi_scaled = hi_big.map(|r| rational::Rational::scale_to(&r, &lcm));
-                let lo_side = big_to_side(lo_scaled.as_ref())?;
-                let hi_side = big_to_side(hi_scaled.as_ref())?;
-                let scale = number::Rational::from_big(BigRational::from_integer(lcm));
+                let lo_side = finalize::big_to_side(lo_scaled.as_ref())?;
+                let hi_side = finalize::big_to_side(hi_scaled.as_ref())?;
+                let scale =
+                    number::Rational::from_big(num_rational::BigRational::from_integer(lcm));
                 (scale, lo_side, hi_side)
             }
         };
@@ -376,7 +374,7 @@ impl Builder {
         sense: objective::Sense,
         terms: impl IntoIterator<Item = (column::Id, T)>,
     ) -> Result<(objective::ObjectiveId, number::Rational), Error> {
-        let mut combined: BTreeMap<column::Id, BigRational> = BTreeMap::new();
+        let mut combined: BTreeMap<column::Id, num_rational::BigRational> = BTreeMap::new();
         for (col, scalar_val) in terms {
             let col_scale = self
                 .matrix
@@ -401,21 +399,21 @@ impl Builder {
         }
 
         let common_den = rational::Rational::common_denom(combined.values());
-        let scaled_terms: Vec<(column::Id, BigInt)> = combined
+        let scaled_terms: Vec<(column::Id, num_bigint::BigInt)> = combined
             .into_iter()
             .map(|(col, rat)| (col, rational::Rational::scale_to(&rat, &common_den)))
             .collect();
 
-        let mut gcd = BigInt::zero();
+        let mut gcd = num_bigint::BigInt::zero();
         for (_, val) in &scaled_terms {
             gcd = integer::gcd_bigint(&gcd, val);
         }
         let (divisor, sigma) = if gcd.is_zero() {
-            (BigInt::one(), number::Rational::one())
+            (num_bigint::BigInt::one(), number::Rational::one())
         } else {
             (
                 gcd.clone(),
-                number::Rational::from_big(BigRational::new(common_den, gcd)),
+                number::Rational::from_big(num_rational::BigRational::new(common_den, gcd)),
             )
         };
 

@@ -69,7 +69,6 @@ mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, column, objective};
 
-    use super::TrailScope;
     use crate::kernel::{model, trail};
 
     fn two_var_trail() -> trail::Trail {
@@ -99,7 +98,7 @@ mod tests {
         let y = column::Id::new(1);
 
         let probe = |t: &mut trail::Trail| -> Result<(), &'static str> {
-            let mut scope = TrailScope::new(t);
+            let mut scope = super::TrailScope::new(t);
             assert_eq!(
                 scope
                     .push_decision(trail::Literal::lower(x, 4))
@@ -130,7 +129,7 @@ mod tests {
         let y = column::Id::new(1);
 
         {
-            let mut outer = TrailScope::new(&mut tr);
+            let mut outer = super::TrailScope::new(&mut tr);
             assert_eq!(
                 outer
                     .push_decision(trail::Literal::lower(x, 5))
@@ -138,7 +137,7 @@ mod tests {
                 trail::TightenOutcome::Tightened
             );
             {
-                let mut inner = TrailScope::new(&mut outer);
+                let mut inner = super::TrailScope::new(&mut outer);
                 assert_eq!(
                     inner
                         .propagate(trail::Literal::upper(y, 2), trail::TrailReason::Root)

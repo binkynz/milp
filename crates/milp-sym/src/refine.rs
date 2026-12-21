@@ -21,8 +21,6 @@ mod state;
 
 use milp_core::clock;
 
-use self::scratch::RefineScratch;
-use self::state::{CellLayout, CellUndo, PartitionTrail, TraceState, VertexUndo};
 use super::graph;
 
 /// Trace matching status along a search branch relative to the leftmost leaf.
@@ -80,13 +78,13 @@ struct TargetCellSpan {
 
 /// Mutable ordered partition with rollback markers, edge-color signatures, and trace log.
 pub struct OrderedPartition {
-    layout: CellLayout,
-    trail: PartitionTrail,
-    trace: TraceState,
+    layout: state::CellLayout,
+    trail: state::PartitionTrail,
+    trace: state::TraceState,
     /// Reusable edge-color signature buffer per candidate vertex `(edge_color, neighbor_cell)`.
     nbr_sigs: Vec<(u32, usize, graph::EdgeColor)>,
     sig_flat: Vec<(graph::EdgeColor, usize)>,
-    scratch: RefineScratch,
+    scratch: scratch::RefineScratch,
 }
 
 impl OrderedPartition {
@@ -94,15 +92,16 @@ impl OrderedPartition {
     #[must_use]
     pub fn from_graph(sym_graph: &graph::SymGraph) -> Self {
         let n = sym_graph.num_verts();
-        let layout = CellLayout::from_colors(n, sym_graph.num_colors(), sym_graph.init_colors());
+        let layout =
+            state::CellLayout::from_colors(n, sym_graph.num_colors(), sym_graph.init_colors());
 
         Self {
             layout,
-            trail: PartitionTrail::new(),
-            trace: TraceState::new(),
+            trail: state::PartitionTrail::new(),
+            trace: state::TraceState::new(),
             nbr_sigs: Vec::new(),
             sig_flat: Vec::new(),
-            scratch: RefineScratch::with_capacity(n),
+            scratch: scratch::RefineScratch::with_capacity(n),
         }
     }
 
@@ -200,12 +199,12 @@ impl OrderedPartition {
         let pos_u = pos as usize;
         self.layout.swap_positions(start, pos_u);
         let new_cell = self.layout.cell_lens.len();
-        self.trail.push_cell_undo(CellUndo {
+        self.trail.push_cell_undo(state::CellUndo {
             target_cell: cid,
             old_start: start,
             old_len: len,
         });
-        self.trail.push_vertex_undo(VertexUndo {
+        self.trail.push_vertex_undo(state::VertexUndo {
             vertex: v,
             pos_a: start,
             pos_b: pos_u,
@@ -449,7 +448,7 @@ impl OrderedPartition {
                 let dest_pos = touched_dest.saturating_add(offset);
                 if cur_pos != dest_pos {
                     self.layout.swap_positions(cur_pos, dest_pos);
-                    self.trail.push_vertex_undo(VertexUndo {
+                    self.trail.push_vertex_undo(state::VertexUndo {
                         vertex: v,
                         pos_a: cur_pos,
                         pos_b: dest_pos,
@@ -478,7 +477,7 @@ impl OrderedPartition {
             .unwrap_or(target.start);
         self.layout
             .set_cell_span(target.cell, kept_start, first_len);
-        self.trail.push_cell_undo(CellUndo {
+        self.trail.push_cell_undo(state::CellUndo {
             target_cell: target.cell,
             old_start: target.start,
             old_len: target.len,
@@ -503,7 +502,7 @@ impl OrderedPartition {
             }
             for pos in n_start..n_start.saturating_add(n_len) {
                 if let Some(&v) = self.layout.perm.get(pos) {
-                    self.trail.push_vertex_undo(VertexUndo {
+                    self.trail.push_vertex_undo(state::VertexUndo {
                         vertex: v,
                         pos_a: pos,
                         pos_b: pos,
@@ -543,9 +542,8 @@ impl OrderedPartition {
 
 #[cfg(test)]
 mod tests {
-    use super::OrderedPartition;
 
-    impl OrderedPartition {
+    impl super::OrderedPartition {
         fn num_cells(&self) -> usize {
             self.layout.cell_lens.len()
         }
@@ -591,7 +589,7 @@ mod tests {
             pos += len;
         }
         let perm: Vec<u32> = (0..n).filter_map(|v| u32::try_from(v).ok()).collect();
-        let layout = refine::CellLayout {
+        let layout = refine::state::CellLayout {
             inv_perm: perm.clone(),
             perm,
             cell_of,
@@ -603,11 +601,11 @@ mod tests {
         .with_queued_initial(lens.len());
         refine::OrderedPartition {
             layout,
-            trail: refine::PartitionTrail::new(),
-            trace: refine::TraceState::new(),
+            trail: refine::state::PartitionTrail::new(),
+            trace: refine::state::TraceState::new(),
             nbr_sigs: Vec::new(),
             sig_flat: Vec::new(),
-            scratch: refine::RefineScratch::with_capacity(n),
+            scratch: refine::scratch::RefineScratch::with_capacity(n),
         }
     }
 

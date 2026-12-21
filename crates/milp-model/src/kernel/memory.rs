@@ -206,43 +206,40 @@ impl MemoryLedger {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MemoryBucket, MemoryDelta, MemoryLedger, logical_bytes_for_count, logical_bytes_for_slice,
-    };
 
     #[test]
     fn logical_bytes_use_len_and_fixed_stride() {
-        assert_eq!(logical_bytes_for_slice::<u64>(5), 40);
-        assert_eq!(logical_bytes_for_count(10, 24), 240);
-        assert_eq!(logical_bytes_for_count(0, 64), 0);
+        assert_eq!(super::logical_bytes_for_slice::<u64>(5), 40);
+        assert_eq!(super::logical_bytes_for_count(10, 24), 240);
+        assert_eq!(super::logical_bytes_for_count(0, 64), 0);
     }
 
     #[test]
     fn fold_barrier_is_order_independent_and_tracks_peak() {
-        let mut d0 = MemoryDelta::zero();
-        d0.record_alloc(MemoryBucket::CutPool, 1_000);
-        d0.record_free(MemoryBucket::Tree, 200);
+        let mut d0 = super::MemoryDelta::zero();
+        d0.record_alloc(super::MemoryBucket::CutPool, 1_000);
+        d0.record_free(super::MemoryBucket::Tree, 200);
 
-        let mut d1 = MemoryDelta::zero();
-        d1.record_alloc(MemoryBucket::Tree, 500);
-        d1.record_free(MemoryBucket::CutPool, 400);
+        let mut d1 = super::MemoryDelta::zero();
+        d1.record_alloc(super::MemoryBucket::Tree, 500);
+        d1.record_free(super::MemoryBucket::CutPool, 400);
 
-        let mut l_ab = MemoryLedger::new(Some(800));
+        let mut l_ab = super::MemoryLedger::new(Some(800));
         l_ab.fold_barrier(&[d0, d1]);
 
-        let mut l_ba = MemoryLedger::new(Some(800));
+        let mut l_ba = super::MemoryLedger::new(Some(800));
         l_ba.fold_barrier(&[d1, d0]);
 
         assert_eq!(l_ab, l_ba);
-        assert_eq!(l_ab.bucket_bytes(MemoryBucket::CutPool), 600);
-        assert_eq!(l_ab.bucket_bytes(MemoryBucket::Tree), 300);
+        assert_eq!(l_ab.bucket_bytes(super::MemoryBucket::CutPool), 600);
+        assert_eq!(l_ab.bucket_bytes(super::MemoryBucket::Tree), 300);
         assert_eq!(l_ab.total_bytes(), 900);
         assert_eq!(l_ab.peak_total_bytes(), 900);
         assert!(l_ab.is_over_soft_limit());
 
-        let mut release = MemoryDelta::zero();
-        release.record_free(MemoryBucket::CutPool, 9_999);
-        release.record_free(MemoryBucket::Tree, 300);
+        let mut release = super::MemoryDelta::zero();
+        release.record_free(super::MemoryBucket::CutPool, 9_999);
+        release.record_free(super::MemoryBucket::Tree, 300);
         l_ab.fold_barrier(&[release]);
         assert_eq!(l_ab.total_bytes(), 0);
         assert_eq!(l_ab.peak_total_bytes(), 900);

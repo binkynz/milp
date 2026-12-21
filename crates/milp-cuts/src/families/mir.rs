@@ -21,8 +21,6 @@ mod transform;
 mod vlb;
 
 use self::aggr as mir_aggr;
-use self::steering::{MirSteering, select_divisor_steering};
-use self::transform::{BaseTransformOutcome, MirTransformed, PremiseMode};
 use crate::env as separate;
 
 pub use self::steering::collect_candidate_divisors_from_coeffs;
@@ -45,26 +43,28 @@ fn process_base_row(
 ) {
     let base_len = u64::try_from(base.derivation.len()).unwrap_or(0).max(1);
     *work = work.saturating_add(base_len);
-    match MirTransformed::from_base_outcome(env, bases, base) {
-        BaseTransformOutcome::Transformed(transformed) => {
+    match transform::MirTransformed::from_base_outcome(env, bases, base) {
+        transform::BaseTransformOutcome::Transformed(transformed) => {
             *work = work.saturating_add(base_len.saturating_mul(5));
             if let Some(cut) = separate_transformed(env, bases, &transformed, work, budget) {
                 cuts.push(cut);
             }
         }
-        BaseTransformOutcome::NeedsVlbRescue => {
+        transform::BaseTransformOutcome::NeedsVlbRescue => {
             if *work >= budget {
                 return;
             }
             *work = work.saturating_add(base_len);
-            if let Some(transformed) = MirTransformed::from_base_with_vlb(env, bases, base) {
+            if let Some(transformed) =
+                transform::MirTransformed::from_base_with_vlb(env, bases, base)
+            {
                 *work = work.saturating_add(base_len.saturating_mul(5));
                 if let Some(cut) = separate_transformed(env, bases, &transformed, work, budget) {
                     cuts.push(cut);
                 }
             }
         }
-        BaseTransformOutcome::Failed => {}
+        transform::BaseTransformOutcome::Failed => {}
     }
 }
 
@@ -173,11 +173,11 @@ pub fn separate(
 fn separate_transformed(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
-    transformed: &MirTransformed,
+    transformed: &transform::MirTransformed,
     work: &mut u64,
     budget: u64,
 ) -> Option<cut::Cut> {
-    let mut steering = MirSteering::from_transformed(transformed, env.relaxation.point)?;
+    let mut steering = steering::MirSteering::from_transformed(transformed, env.relaxation.point)?;
     if transformed.slacks.is_empty()
         && let [only] = steering.ints.as_slice()
         && let Some(abs_c) = only.s_coeff.checked_abs()
@@ -191,7 +191,7 @@ fn separate_transformed(
     let steer_budget = (*work)
         .saturating_add(rem.saturating_mul(2).div_ceil(3).max(1))
         .min(budget);
-    let candidates = select_divisor_steering(
+    let candidates = steering::select_divisor_steering(
         env,
         transformed,
         &steering,
@@ -302,10 +302,9 @@ mod tests {
     use milp_core::{clock, domain};
     use milp_model::kernel::{model, structure};
 
-    use super::steering::collect_candidate_divisors;
+    use super::steering;
     use crate::env as separate;
     use crate::exact;
-    use crate::exact::ShiftedIntVar as MirIntVar;
     use crate::families::mir;
     use crate::settings;
 
@@ -569,8 +568,8 @@ mod tests {
     fn collect_candidate_divisors_includes_exact_sub_divisors_across_ladder() {
         for a in [2_i128, 4, 8, 12] {
             let x = column::Id::new(0);
-            let transformed = super::MirTransformed {
-                integers: vec![MirIntVar {
+            let transformed = super::transform::MirTransformed {
+                integers: vec![exact::ShiftedIntVar {
                     col: x,
                     lower: Some(0),
                     upper: Some(10),
@@ -584,7 +583,7 @@ mod tests {
                 upper: 1,
                 validity: validity::Validity::below(space_node::NodeId::new(0, 0)),
             };
-            let divisors = collect_candidate_divisors(&transformed);
+            let divisors = steering::collect_candidate_divisors(&transformed);
             assert!(divisors.contains(&a));
             if a > 2 && a % 2 == 0 {
                 assert!(divisors.contains(&(a / 2)), "missing {a}/2 in {divisors:?}");
@@ -633,9 +632,9 @@ mod tests {
             )
             .with_control(separate::PassControl::new(cfg, 50_000, None));
 
-            let transformed = super::MirTransformed {
+            let transformed = super::transform::MirTransformed {
                 integers: vec![
-                    MirIntVar {
+                    exact::ShiftedIntVar {
                         col: x,
                         lower: Some(0),
                         upper: Some(10),
@@ -643,7 +642,7 @@ mod tests {
                         shift: exact::Shift::Lower(0),
                         val: 0.375_f64,
                     },
-                    MirIntVar {
+                    exact::ShiftedIntVar {
                         col: y,
                         lower: Some(0),
                         upper: Some(10),
@@ -658,9 +657,9 @@ mod tests {
                 upper: 5,
                 validity: prob.validity(),
             };
-            let steering =
-                super::MirSteering::from_transformed(&transformed, &point).expect("steering");
-            let raw_divisors = collect_candidate_divisors(&transformed);
+            let steering = super::steering::MirSteering::from_transformed(&transformed, &point)
+                .expect("steering");
+            let raw_divisors = steering::collect_candidate_divisors(&transformed);
             let mut expected_unique: BTreeSet<i128> = BTreeSet::new();
             for &d in &raw_divisors {
                 for &m in &super::DIVISOR_SCALES {
@@ -675,7 +674,7 @@ mod tests {
             );
 
             let mut work = 0_u64;
-            let scored = super::select_divisor_steering(
+            let scored = super::steering::select_divisor_steering(
                 &env,
                 &transformed,
                 &steering,
@@ -782,11 +781,11 @@ mod tests {
                     })
                     .expect("main base");
                 assert!(
-                    super::MirTransformed::from_base_with_mode(
+                    super::transform::MirTransformed::from_base_with_mode(
                         &env,
                         &bases,
                         main_base,
-                        super::PremiseMode::Exact,
+                        super::transform::PremiseMode::Exact,
                     )
                     .is_none(),
                     "primary from_base_with_mode must stay unchanged and return None"
@@ -913,11 +912,11 @@ mod tests {
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
             separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
         );
-        let transformed = super::MirTransformed::from_base_with_mode(
+        let transformed = super::transform::MirTransformed::from_base_with_mode(
             &env,
             std::slice::from_ref(&base),
             &base,
-            super::PremiseMode::Exact,
+            super::transform::PremiseMode::Exact,
         );
         assert!(
             transformed.is_none(),

@@ -485,17 +485,16 @@ impl<'b> Pivoting<'b> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DualBasis, Pivoting};
-    use crate::dual::basis::pricing_weight;
+    use crate::dual::basis;
     use crate::dual::{iteration, pricing};
     use crate::{scale, session, slot, state};
 
-    impl DualBasis<'_> {
+    impl super::DualBasis<'_> {
         pub(crate) fn test_reweigh_within_budget(
             &mut self,
             rows: u32,
             work_budget: u64,
-        ) -> Result<pricing_weight::ReweighOutcome, session::InvariantError> {
+        ) -> Result<basis::pricing_weight::ReweighOutcome, session::InvariantError> {
             let floor = self.shared.tolerances().pricing.dse_weight_floor;
             self.pricing.reweigh_within_budget(
                 0..rows,
@@ -520,7 +519,7 @@ mod tests {
         }
     }
 
-    impl Pivoting<'_> {
+    impl super::Pivoting<'_> {
         pub(crate) fn price(
             self,
             scaling: &scale::Scaling,

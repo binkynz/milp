@@ -77,12 +77,11 @@ impl CertificationPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::CertificationPolicy;
     use crate::policy;
 
     #[test]
     fn vipr_mode_enables_proof_capabilities_and_disables_unverified_symmetry() {
-        let vipr = CertificationPolicy::from_mode(policy::CertifiedMode::Vipr);
+        let vipr = super::CertificationPolicy::from_mode(policy::CertifiedMode::Vipr);
         assert!(vipr.is_vipr());
         assert!(vipr.emit_vipr_certificate);
         assert!(vipr.require_certified_cuts);
@@ -96,7 +95,7 @@ mod tests {
 
     #[test]
     fn standard_mode_preserves_explicit_switches_and_permits_symmetry() {
-        let std_pol = CertificationPolicy::from_policy(policy::CertPolicy {
+        let std_pol = super::CertificationPolicy::from_policy(policy::CertPolicy {
             mode: policy::CertifiedMode::Checked,
             verify_closed_leaves: policy::Switch::On,
             verify_incumbents: policy::Switch::Off,

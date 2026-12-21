@@ -3,15 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
 use milp_core::problem::{self, column};
 use milp_core::proof::vipr as core_vipr;
 use milp_core::space;
-
-use super::{Claim, Constraint, Derivation, Direction, Lines, Problem, Reason, Sense, Writer};
 
 /// Errors returned when exporting a [`core_vipr::ProofDag`] to a VIPR 1.0 certificate.
 #[non_exhaustive]
@@ -56,16 +52,16 @@ pub enum ProofExportError {
 /// Owned VIPR 1.0 certificate components produced by [`export_proof`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportedProof {
-    problem: Problem,
-    derived: Lines,
-    claim: Claim,
-    solution: Option<Vec<(usize, BigRational)>>,
+    problem: super::Problem,
+    derived: super::Lines,
+    claim: super::Claim,
+    solution: Option<Vec<(usize, num_rational::BigRational)>>,
 }
 
 impl ExportedProof {
-    /// Returns a streaming [`Writer`] borrowing this exported certificate.
-    pub fn writer(&self) -> Writer<'_> {
-        Writer::new(
+    /// Returns a streaming [`super::Writer`] borrowing this exported certificate.
+    pub fn writer(&self) -> super::Writer<'_> {
+        super::Writer::new(
             &self.problem,
             &self.derived,
             &self.claim,
@@ -81,19 +77,19 @@ impl ExportedProof {
     }
 
     /// VIPR problem header and axiom constraints.
-    pub fn problem(&self) -> &Problem {
+    pub fn problem(&self) -> &super::Problem {
         &self.problem
     }
     /// Derived VIPR lines (`DER`).
-    pub fn derived(&self) -> &Lines {
+    pub fn derived(&self) -> &super::Lines {
         &self.derived
     }
     /// Claimed proof statement (`RTP`).
-    pub fn claim(&self) -> &Claim {
+    pub fn claim(&self) -> &super::Claim {
         &self.claim
     }
     /// Optional primal witness coordinates (`SOL 1`).
-    pub fn solution(&self) -> Option<&[(usize, BigRational)]> {
+    pub fn solution(&self) -> Option<&[(usize, num_rational::BigRational)]> {
         self.solution.as_deref()
     }
 }
@@ -141,7 +137,12 @@ pub fn export_proof(
                     .iter()
                     .enumerate()
                     .filter(|&(_, &val)| val != 0)
-                    .map(|(slot, &val)| (slot, BigRational::from_integer(BigInt::from(val))))
+                    .map(|(slot, &val)| {
+                        (
+                            slot,
+                            num_rational::BigRational::from_integer(num_bigint::BigInt::from(val)),
+                        )
+                    })
                     .collect(),
             )
         }
@@ -155,10 +156,10 @@ pub fn export_proof(
     let derived = build_derived_lines(dag, claim.proof_step(), &reachable, &axioms)?;
 
     Ok(ExportedProof {
-        problem: Problem::new(
+        problem: super::Problem::new(
             names,
             integer,
-            Direction::Minimise,
+            super::Direction::Minimise,
             obj_terms,
             axioms.constraints,
             axioms.bound_count,
@@ -213,7 +214,7 @@ fn reachable_steps(
 fn claim_objective_and_rtp(
     problem: &problem::Problem,
     claim: &core_vipr::ProofClaim,
-) -> Result<(Vec<(usize, BigRational)>, Claim), ProofExportError> {
+) -> Result<(Vec<(usize, num_rational::BigRational)>, super::Claim), ProofExportError> {
     let level_id = match claim {
         core_vipr::ProofClaim::Optimality { level, .. }
         | core_vipr::ProofClaim::DualBound { level, .. } => Some(*level),
@@ -237,24 +238,29 @@ fn claim_objective_and_rtp(
                 .terms()
                 .iter()
                 .filter(|&&(_, coeff)| coeff != 0)
-                .map(|&(col, coeff)| (col.slot(), BigRational::from_integer(BigInt::from(coeff))))
+                .map(|&(col, coeff)| {
+                    (
+                        col.slot(),
+                        num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff)),
+                    )
+                })
                 .collect();
             (terms, lvl.offset())
         }
     };
-    let offset_rat = BigRational::from_integer(BigInt::from(offset));
+    let offset_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(offset));
     let rtp = match claim {
-        core_vipr::ProofClaim::Infeasible { .. } => Claim::Infeasible,
-        core_vipr::ProofClaim::DualBound { bound, .. } => Claim::Range {
+        core_vipr::ProofClaim::Infeasible { .. } => super::Claim::Infeasible,
+        core_vipr::ProofClaim::DualBound { bound, .. } => super::Claim::Range {
             lower: Some(bound.to_big_rational() - offset_rat),
             upper: None,
         },
         core_vipr::ProofClaim::Optimality { objective, .. } => {
-            let linear_val = BigRational::new(
-                BigInt::from(objective.numerator()),
-                BigInt::from(objective.denominator()),
+            let linear_val = num_rational::BigRational::new(
+                num_bigint::BigInt::from(objective.numerator()),
+                num_bigint::BigInt::from(objective.denominator()),
             ) - offset_rat;
-            Claim::Range {
+            super::Claim::Range {
                 lower: Some(linear_val.clone()),
                 upper: Some(linear_val),
             }
@@ -371,7 +377,7 @@ fn collect_axioms(
 }
 
 struct CollectedAxioms {
-    constraints: Vec<Constraint>,
+    constraints: Vec<super::Constraint>,
     bound_count: usize,
     line_map: BTreeMap<AxiomKey, u64>,
 }
@@ -381,9 +387,9 @@ fn build_derived_lines(
     root: core_vipr::ProofStepId,
     reachable: &BTreeSet<usize>,
     axioms: &CollectedAxioms,
-) -> Result<Lines, ProofExportError> {
+) -> Result<super::Lines, ProofExportError> {
     let con_count = axioms.constraints.len();
-    let mut lines = Lines::new();
+    let mut lines = super::Lines::new();
     let mut step_line: BTreeMap<core_vipr::ProofStepId, u64> = BTreeMap::new();
 
     for &slot in reachable {
@@ -401,7 +407,7 @@ fn build_derived_lines(
                 continue;
             }
             core_vipr::ProofStepKind::Assumption(core_vipr::AssumptionKind::Branch) => {
-                ('a', Reason::Asm)
+                ('a', super::Reason::Asm)
             }
             core_vipr::ProofStepKind::Assumption(core_vipr::AssumptionKind::Cutoff(_)) => {
                 return Err(ProofExportError::OpenCutoffAssumption { step: step.id() });
@@ -416,7 +422,7 @@ fn build_derived_lines(
                         .copied()
                         .ok_or(core_vipr::ViprError::UnknownStep(id))
                 };
-                let reason = Reason::Uns {
+                let reason = super::Reason::Uns {
                     first: (lookup(unsplit.left)?, lookup(unsplit.left_assumption)?),
                     second: (lookup(unsplit.right)?, lookup(unsplit.right_assumption)?),
                 };
@@ -426,7 +432,7 @@ fn build_derived_lines(
         };
         let next_idx = u64::try_from(con_count + lines.len()).unwrap_or(u64::MAX);
         let name = format!("{prefix}{}", step.id().get());
-        lines.push(&Derivation::new(
+        lines.push(&super::Derivation::new(
             to_vipr_constraint(name, step.constraint()),
             reason,
         ));
@@ -439,8 +445,11 @@ fn build_derived_lines(
         && let Some(&con_idx) = step_line.get(&root)
     {
         let con = to_vipr_constraint(format!("d{}", root.get()), step.constraint());
-        let one = BigRational::from_integer(BigInt::from(1));
-        lines.push(&Derivation::new(con, Reason::Lin(vec![(con_idx, one)])));
+        let one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
+        lines.push(&super::Derivation::new(
+            con,
+            super::Reason::Lin(vec![(con_idx, one)]),
+        ));
     }
 
     Ok(lines)
@@ -449,29 +458,31 @@ fn build_derived_lines(
 fn build_derivation_reason(
     deriv: &core_vipr::Derivation,
     step_line: &BTreeMap<core_vipr::ProofStepId, u64>,
-) -> Result<Reason, ProofExportError> {
-    let mut merged: BTreeMap<u64, BigRational> = BTreeMap::new();
+) -> Result<super::Reason, ProofExportError> {
+    let mut merged: BTreeMap<u64, num_rational::BigRational> = BTreeMap::new();
     for (parent_id, mult) in deriv.multipliers() {
         let line = *step_line
             .get(parent_id)
             .ok_or(core_vipr::ViprError::UnknownStep(*parent_id))?;
-        *merged.entry(line).or_insert_with(BigRational::zero) += mult.to_big_rational();
+        *merged
+            .entry(line)
+            .or_insert_with(num_rational::BigRational::zero) += mult.to_big_rational();
     }
-    let listed: Vec<(u64, BigRational)> =
+    let listed: Vec<(u64, num_rational::BigRational)> =
         merged.into_iter().filter(|(_, c)| !c.is_zero()).collect();
 
     Ok(if deriv.round() {
-        Reason::Rnd(listed)
+        super::Reason::Rnd(listed)
     } else {
-        Reason::Lin(listed)
+        super::Reason::Lin(listed)
     })
 }
 
-fn to_vipr_constraint(name: String, constraint: &core_vipr::ProofConstraint) -> Constraint {
+fn to_vipr_constraint(name: String, constraint: &core_vipr::ProofConstraint) -> super::Constraint {
     let sense = match constraint.sense() {
-        core_vipr::ProofSense::GreaterEqual => Sense::AtLeast,
-        core_vipr::ProofSense::LessEqual => Sense::AtMost,
-        core_vipr::ProofSense::Equal => Sense::Equal,
+        core_vipr::ProofSense::GreaterEqual => super::Sense::AtLeast,
+        core_vipr::ProofSense::LessEqual => super::Sense::AtMost,
+        core_vipr::ProofSense::Equal => super::Sense::Equal,
     };
     let terms = constraint
         .terms()
@@ -480,5 +491,5 @@ fn to_vipr_constraint(name: String, constraint: &core_vipr::ProofConstraint) -> 
         .map(|(col, coeff)| (col.slot(), coeff.to_big_rational()))
         .collect();
 
-    Constraint::new(name, sense, constraint.rhs().to_big_rational(), Some(terms))
+    super::Constraint::new(name, sense, constraint.rhs().to_big_rational(), Some(terms))
 }

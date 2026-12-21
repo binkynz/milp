@@ -85,25 +85,23 @@ enum StartupPopulate {
     PreserveWeights(PopulateStage),
 }
 
-use engine_state::{ClockedStats, PrimalCore, RunState, StallState, VerifyState};
-
 /// Top-level primal simplex engine state carried across chunk resumes and hot-start holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Primal {
-    pub(in crate::primal) core: PrimalCore,
-    pub(in crate::primal) verify: VerifyState,
-    pub(in crate::primal) stall: StallState,
-    pub(in crate::primal) run: RunState,
-    clocked: ClockedStats,
+    pub(in crate::primal) core: engine_state::PrimalCore,
+    pub(in crate::primal) verify: engine_state::VerifyState,
+    pub(in crate::primal) stall: engine_state::StallState,
+    pub(in crate::primal) run: engine_state::RunState,
+    clocked: engine_state::ClockedStats,
 }
 
 /// Lean snapshot of the primal solver state restored by a hold, omitting ratio scratch,
 /// work budgets, and pending clock deltas.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeldPrimal {
-    core: PrimalCore,
-    verify: VerifyState,
-    stall: StallState,
+    core: engine_state::PrimalCore,
+    verify: engine_state::VerifyState,
+    stall: engine_state::StallState,
 }
 
 impl HeldPrimal {
@@ -116,14 +114,14 @@ impl Primal {
     pub(crate) fn new(scaling: &scale::Scaling, settings: policy::SimplexPolicy) -> Primal {
         let total_vars = scaling.structurals().saturating_add(scaling.rows());
         Primal {
-            core: PrimalCore {
+            core: engine_state::PrimalCore {
                 phase: phase::PhaseState::new(scaling.rows()),
                 pricing: pricing::Pricing::new(total_vars, settings.primal_pricing),
                 expand: ratio::ExpandState::new(settings.numerical.feasibility.primal),
                 perturbation: perturbation::Perturbation::new(settings.perturbation),
                 debt: dual_iter::Debt::default(),
             },
-            verify: VerifyState {
+            verify: engine_state::VerifyState {
                 strictness: verification::Strictness::Loose,
                 refine_attempts: 0,
                 vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
@@ -132,8 +130,8 @@ impl Primal {
                 pending_diagnostics: counter_diag::Diagnostics::default(),
                 held: None,
             },
-            stall: StallState::new(),
-            run: RunState {
+            stall: engine_state::StallState::new(),
+            run: engine_state::RunState {
                 ratio_scratch: long_step::RatioScratch::default(),
                 budget: basis::Budget::new(solve::Pivots::new(0), basis::Work::NONE),
                 previous_basis_fingerprint: state::partition::Fingerprint::default(),
@@ -143,7 +141,7 @@ impl Primal {
                 populate_stage: PopulateStage::SeedWeights { next_idx: 0 },
                 startup_populate: StartupPopulate::Full,
             },
-            clocked: ClockedStats::default(),
+            clocked: engine_state::ClockedStats::default(),
         }
     }
 
@@ -287,7 +285,7 @@ impl Primal {
         self.verify.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.verify.retry = verification::Retry::default();
         self.verify.held = None;
-        self.stall = StallState::new();
+        self.stall = engine_state::StallState::new();
         self.run.previous_basis_fingerprint = state::partition::Fingerprint::default();
         self.run.rebuilds_since_polish = 0;
         self.run.pivot_rejects = 0;

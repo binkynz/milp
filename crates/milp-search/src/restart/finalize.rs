@@ -517,7 +517,7 @@ pub(super) fn fixing_restart_decision(
         super::RestartDecision::RestartRoot
     } else if valid_fixings > 0
         && (high_fixings
-            || super::eq_row_ratio_pm(prob)
+            || super::execute::eq_row_ratio_pm(prob)
                 >= mip_policy.search.epoch.restart.eq_ratio_per_mille.get())
     {
         super::RestartDecision::CleanFrontier

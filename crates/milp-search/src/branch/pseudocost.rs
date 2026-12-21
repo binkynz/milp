@@ -319,38 +319,67 @@ mod tests {
 
     #[test]
     fn inference_direction_explores_then_follows_history_across_ladder() {
-        use branch::BranchDirection::{Down, Up};
         for n in [1_u32, 3, 16, 64] {
             let mut t = pseudocost::SteeringTable::new();
             let col = column::Id::new(n);
             assert_eq!(t.inference_preferred_direction(col), None);
             // A fruitless side alone hands the choice to the unobserved side.
-            t.observe_branch_inferences(column::Id::new(0), Down, 0.0);
-            assert_eq!(t.inference_preferred_direction(col), Some(Up));
+            t.observe_branch_inferences(column::Id::new(0), branch::BranchDirection::Down, 0.0);
+            assert_eq!(
+                t.inference_preferred_direction(col),
+                Some(branch::BranchDirection::Up)
+            );
             // A fruitful side alone beats the unobserved side (counted as zero).
             let mut u = pseudocost::SteeringTable::new();
-            u.observe_branch_inferences(column::Id::new(0), Up, f64::from(n));
-            assert_eq!(u.inference_preferred_direction(col), Some(Up));
+            u.observe_branch_inferences(
+                column::Id::new(0),
+                branch::BranchDirection::Up,
+                f64::from(n),
+            );
+            assert_eq!(
+                u.inference_preferred_direction(col),
+                Some(branch::BranchDirection::Up)
+            );
             // Global means decide until `col` has both sides; then its own history wins.
             for i in 0..n {
-                t.observe_branch_inferences(column::Id::new(i), Up, f64::from(n) * 8.0);
-                t.observe_branch_inferences(column::Id::new(i), Down, 1.0);
+                t.observe_branch_inferences(
+                    column::Id::new(i),
+                    branch::BranchDirection::Up,
+                    f64::from(n) * 8.0,
+                );
+                t.observe_branch_inferences(column::Id::new(i), branch::BranchDirection::Down, 1.0);
             }
-            assert_eq!(t.inference_preferred_direction(col), Some(Up));
-            t.observe_branch_inferences(col, Down, f64::from(n) * 4.0);
-            assert_eq!(t.inference_preferred_direction(col), Some(Up));
-            t.observe_branch_inferences(col, Up, 0.0);
-            assert_eq!(t.inference_preferred_direction(col), Some(Down));
+            assert_eq!(
+                t.inference_preferred_direction(col),
+                Some(branch::BranchDirection::Up)
+            );
+            t.observe_branch_inferences(col, branch::BranchDirection::Down, f64::from(n) * 4.0);
+            assert_eq!(
+                t.inference_preferred_direction(col),
+                Some(branch::BranchDirection::Up)
+            );
+            t.observe_branch_inferences(col, branch::BranchDirection::Up, 0.0);
+            assert_eq!(
+                t.inference_preferred_direction(col),
+                Some(branch::BranchDirection::Down)
+            );
             // Merged deltas replay the same history.
             let mut merged = pseudocost::SteeringTable::new();
             let mut delta = pseudocost::SteeringDelta::new();
-            delta.branch_inferences.push((col, Down, 2.0));
-            delta.branch_inferences.push((col, Up, 1.0));
+            delta
+                .branch_inferences
+                .push((col, branch::BranchDirection::Down, 2.0));
+            delta
+                .branch_inferences
+                .push((col, branch::BranchDirection::Up, 1.0));
             merged.merge_delta(&delta);
-            assert_eq!(merged.inference_preferred_direction(col), Some(Down));
+            assert_eq!(
+                merged.inference_preferred_direction(col),
+                Some(branch::BranchDirection::Down)
+            );
             assert_eq!(
                 merged.inference_preferred_direction(column::Id::new(n + 1)),
-                Some(Down)
+                Some(branch::BranchDirection::Down)
             );
         }
     }

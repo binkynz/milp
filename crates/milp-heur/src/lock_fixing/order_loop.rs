@@ -3,20 +3,17 @@
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, propagation, structure, trail};
 
-use super::guard_cover::GuardCoverTracker;
-use super::ranking::{
-    FixCounter, PropStepCtx, choose_decision, complement_literal, count_new_fixes,
-    projected_overrun, try_push_and_propagate,
-};
-use super::{LockFixingObserver, OrderConfig, OrderMetrics, PropFrame, PushOutcome};
+use super::LockFixingObserver;
+use super::guard_cover;
+use super::ranking;
 use crate::verify;
 
 pub(super) struct OrderLoopEnv<'a> {
     pub(super) km: &'a model::Model,
     pub(super) st: &'a structure::Structure,
-    pub(super) metrics: &'a OrderMetrics,
+    pub(super) metrics: &'a super::OrderMetrics,
     pub(super) level_id: problem::objective::LevelId,
-    pub(super) cfg: OrderConfig,
+    pub(super) cfg: super::OrderConfig,
     pub(super) order_cap: u64,
     pub(super) prop_budget_sub_ticks: u64,
     pub(super) backtrack_budget_sub_ticks: u64,
@@ -29,8 +26,8 @@ pub(super) struct OrderLoopState<'a> {
     pub(super) pos_of_col: &'a mut [usize],
     pub(super) cur_trail: &'a mut trail::Trail,
     pub(super) prop: &'a mut propagation::Propagation,
-    pub(super) guard_tracker: &'a mut GuardCoverTracker,
-    pub(super) fix_counter: &'a mut FixCounter,
+    pub(super) guard_tracker: &'a mut guard_cover::GuardCoverTracker,
+    pub(super) fix_counter: &'a mut ranking::FixCounter,
 }
 
 pub(super) struct OrderLoopResult {
@@ -67,7 +64,7 @@ pub(super) fn run_fixing_order_loop(
     let mut in_backtrack_revisit = false;
     let mut prop_active = initial_prop_ok;
 
-    let mut stack: Vec<PropFrame> = Vec::new();
+    let mut stack: Vec<super::PropFrame> = Vec::new();
     let mut backtracks = 0_usize;
     let mut cur_fixed = 0_usize;
     let mut deepest_fixed = 0_usize;
@@ -151,7 +148,7 @@ pub(super) fn run_fixing_order_loop(
                     && backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks
                     && deepest_fixed.saturating_mul(2) < state.ranked.len())
                 || backtracks > 0
-                    && projected_overrun(
+                    && ranking::projected_overrun(
                         prop_spent_sub_ticks,
                         deepest_fixed,
                         state.ranked.len(),
@@ -175,7 +172,7 @@ pub(super) fn run_fixing_order_loop(
                 };
                 (s, ev, None, true)
             } else {
-                choose_decision(&cbox, spec.id, obj_c, locks, pull_v, cfg.pref)
+                ranking::choose_decision(&cbox, spec.id, obj_c, locks, pull_v, cfg.pref)
             };
 
             let trail_mark = state.cur_trail.mark();
@@ -183,7 +180,7 @@ pub(super) fn run_fixing_order_loop(
             let prop_mark = state.prop.mark();
             let lit = trail::Literal::new(spec.id, side, val);
             let prop_before_step = prop_spent_sub_ticks;
-            let mut step_ctx = PropStepCtx {
+            let mut step_ctx = ranking::PropStepCtx {
                 cur_trail: state.cur_trail,
                 prop: state.prop,
                 st,
@@ -192,7 +189,7 @@ pub(super) fn run_fixing_order_loop(
                 prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
                 clock: o_clk,
             };
-            let outcome = try_push_and_propagate(&mut step_ctx, lit, extra_lit);
+            let outcome = ranking::try_push_and_propagate(&mut step_ctx, lit, extra_lit);
             if in_backtrack_revisit {
                 backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
                     .saturating_add(prop_spent_sub_ticks.saturating_sub(prop_before_step));
@@ -200,9 +197,9 @@ pub(super) fn run_fixing_order_loop(
             }
 
             match outcome {
-                PushOutcome::Ok => {
+                super::PushOutcome::Ok => {
                     let fixed_before = cur_fixed;
-                    cur_fixed = cur_fixed.saturating_add(count_new_fixes(
+                    cur_fixed = cur_fixed.saturating_add(ranking::count_new_fixes(
                         state.cur_trail,
                         trail_len,
                         state.pos_of_col,
@@ -211,7 +208,7 @@ pub(super) fn run_fixing_order_loop(
                     ));
                     deepest_fixed = deepest_fixed.max(cur_fixed);
                     if can_complement {
-                        stack.push(PropFrame {
+                        stack.push(super::PropFrame {
                             pos,
                             fixed_before,
                             col: spec.id,
@@ -224,62 +221,66 @@ pub(super) fn run_fixing_order_loop(
                     obs.on_attempted(pos);
                     pos = pos.saturating_add(1);
                 }
-                PushOutcome::BudgetExpired => {
+                super::PushOutcome::BudgetExpired => {
                     state.cur_trail.rollback_to(trail_mark);
                     state.prop.rollback_to(prop_mark);
                     break;
                 }
-                PushOutcome::Conflict => {
+                super::PushOutcome::Conflict => {
                     state.cur_trail.rollback_to(trail_mark);
                     state.prop.rollback_to(prop_mark);
 
                     let cur_flipped = can_complement
-                        && complement_literal(spec.id, side, val).is_some_and(|comp_lit| {
-                            let f_tmark = state.cur_trail.mark();
-                            let f_pmark = state.prop.mark();
-                            let prop_before_flip = prop_spent_sub_ticks;
-                            let mut flip_ctx = PropStepCtx {
-                                cur_trail: state.cur_trail,
-                                prop: state.prop,
-                                st,
-                                level_id,
-                                prop_budget_sub_ticks,
-                                prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
-                                clock: o_clk,
-                            };
-                            let flip_out = try_push_and_propagate(&mut flip_ctx, comp_lit, None);
-                            if in_backtrack_revisit {
-                                backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
-                                    .saturating_add(
-                                        prop_spent_sub_ticks.saturating_sub(prop_before_flip),
-                                    );
-                                obs.on_revisit_flip_step();
-                            }
-                            match flip_out {
-                                PushOutcome::Ok => {
-                                    cur_fixed = cur_fixed.saturating_add(count_new_fixes(
-                                        state.cur_trail,
-                                        trail_len,
-                                        state.pos_of_col,
-                                        state.fix_counter,
-                                        o_clk,
-                                    ));
-                                    deepest_fixed = deepest_fixed.max(cur_fixed);
-                                    true
+                        && ranking::complement_literal(spec.id, side, val).is_some_and(
+                            |comp_lit| {
+                                let f_tmark = state.cur_trail.mark();
+                                let f_pmark = state.prop.mark();
+                                let prop_before_flip = prop_spent_sub_ticks;
+                                let mut flip_ctx = ranking::PropStepCtx {
+                                    cur_trail: state.cur_trail,
+                                    prop: state.prop,
+                                    st,
+                                    level_id,
+                                    prop_budget_sub_ticks,
+                                    prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
+                                    clock: o_clk,
+                                };
+                                let flip_out =
+                                    ranking::try_push_and_propagate(&mut flip_ctx, comp_lit, None);
+                                if in_backtrack_revisit {
+                                    backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
+                                        .saturating_add(
+                                            prop_spent_sub_ticks.saturating_sub(prop_before_flip),
+                                        );
+                                    obs.on_revisit_flip_step();
                                 }
-                                PushOutcome::BudgetExpired => {
-                                    state.cur_trail.rollback_to(f_tmark);
-                                    state.prop.rollback_to(f_pmark);
-                                    prop_active = false;
-                                    false
+                                match flip_out {
+                                    super::PushOutcome::Ok => {
+                                        cur_fixed =
+                                            cur_fixed.saturating_add(ranking::count_new_fixes(
+                                                state.cur_trail,
+                                                trail_len,
+                                                state.pos_of_col,
+                                                state.fix_counter,
+                                                o_clk,
+                                            ));
+                                        deepest_fixed = deepest_fixed.max(cur_fixed);
+                                        true
+                                    }
+                                    super::PushOutcome::BudgetExpired => {
+                                        state.cur_trail.rollback_to(f_tmark);
+                                        state.prop.rollback_to(f_pmark);
+                                        prop_active = false;
+                                        false
+                                    }
+                                    super::PushOutcome::Conflict => {
+                                        state.cur_trail.rollback_to(f_tmark);
+                                        state.prop.rollback_to(f_pmark);
+                                        false
+                                    }
                                 }
-                                PushOutcome::Conflict => {
-                                    state.cur_trail.rollback_to(f_tmark);
-                                    state.prop.rollback_to(f_pmark);
-                                    false
-                                }
-                            }
-                        });
+                            },
+                        );
 
                     if cur_flipped {
                         continue;
@@ -290,7 +291,7 @@ pub(super) fn run_fixing_order_loop(
                     if prop_spent_sub_ticks >= prop_budget_sub_ticks
                         || backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks
                         || (backtracks > 0
-                            && projected_overrun(
+                            && ranking::projected_overrun(
                                 prop_spent_sub_ticks,
                                 deepest_fixed,
                                 state.ranked.len(),
@@ -323,12 +324,14 @@ pub(super) fn run_fixing_order_loop(
                         if o_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
                             break;
                         }
-                        if let Some(comp_lit) = complement_literal(prev.col, prev.side, prev.val) {
+                        if let Some(comp_lit) =
+                            ranking::complement_literal(prev.col, prev.side, prev.val)
+                        {
                             let u_tmark = state.cur_trail.mark();
                             let u_len = state.cur_trail.len();
                             let u_pmark = state.prop.mark();
                             let prop_before_unwind = prop_spent_sub_ticks;
-                            let mut unwind_ctx = PropStepCtx {
+                            let mut unwind_ctx = ranking::PropStepCtx {
                                 cur_trail: state.cur_trail,
                                 prop: state.prop,
                                 st,
@@ -338,13 +341,13 @@ pub(super) fn run_fixing_order_loop(
                                 clock: o_clk,
                             };
                             let unwind_out =
-                                try_push_and_propagate(&mut unwind_ctx, comp_lit, None);
+                                ranking::try_push_and_propagate(&mut unwind_ctx, comp_lit, None);
                             backtrack_spent_sub_ticks = backtrack_spent_sub_ticks.saturating_add(
                                 prop_spent_sub_ticks.saturating_sub(prop_before_unwind),
                             );
                             match unwind_out {
-                                PushOutcome::Ok => {
-                                    cur_fixed = cur_fixed.saturating_add(count_new_fixes(
+                                super::PushOutcome::Ok => {
+                                    cur_fixed = cur_fixed.saturating_add(ranking::count_new_fixes(
                                         state.cur_trail,
                                         u_len,
                                         state.pos_of_col,
@@ -358,13 +361,13 @@ pub(super) fn run_fixing_order_loop(
                                     unwound = true;
                                     break;
                                 }
-                                PushOutcome::BudgetExpired => {
+                                super::PushOutcome::BudgetExpired => {
                                     state.cur_trail.rollback_to(u_tmark);
                                     state.prop.rollback_to(u_pmark);
                                     prop_active = false;
                                     break;
                                 }
-                                PushOutcome::Conflict => {
+                                super::PushOutcome::Conflict => {
                                     state.cur_trail.rollback_to(u_tmark);
                                     state.prop.rollback_to(u_pmark);
                                 }
@@ -372,7 +375,7 @@ pub(super) fn run_fixing_order_loop(
                         }
                         if prop_spent_sub_ticks >= prop_budget_sub_ticks
                             || backtrack_spent_sub_ticks >= backtrack_budget_sub_ticks
-                            || projected_overrun(
+                            || ranking::projected_overrun(
                                 prop_spent_sub_ticks,
                                 deepest_fixed,
                                 state.ranked.len(),

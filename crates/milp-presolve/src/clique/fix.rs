@@ -3,13 +3,13 @@
 use milp_core::{domain, problem};
 use milp_model::kernel;
 
-use super::tighten::CliqueRowGroup;
+use super::tighten;
 use crate::{math, record, working};
 
 pub(super) fn apply_clique_group_fixings(
     ws: &mut working::Working,
     row: &working::WorkingRow,
-    groups: &[CliqueRowGroup],
+    groups: &[tighten::CliqueRowGroup],
     clique_least: i128,
     open_least: usize,
     clique_most: i128,

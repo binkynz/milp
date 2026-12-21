@@ -11,7 +11,6 @@ use milp_model::lp_bridge::{basis, session};
 use milp_model::{ablation, policy};
 use milp_simplex::solve as simplex_solve;
 
-use super::{NodeCutRoundRequest, NodeCutRoundResult, NodeCutRoundStats};
 use crate::branch::{self, candidate_lazy, eval, trail};
 use crate::cut_apply;
 
@@ -26,14 +25,14 @@ pub(crate) struct NodeCutRoundRuntime<'a> {
 }
 
 pub(crate) fn run_node_cut_round_with_controller(
-    req: NodeCutRoundRequest<'_>,
+    req: super::NodeCutRoundRequest<'_>,
     trail: &trail::BranchTrail,
     lp: &mut session::LpSession,
     rt: &mut NodeCutRoundRuntime<'_>,
 ) -> Result<
     (
-        NodeCutRoundResult,
-        NodeCutRoundStats,
+        super::NodeCutRoundResult,
+        super::NodeCutRoundStats,
         Option<basis::BasisState>,
     ),
     branch::BranchError,
@@ -44,8 +43,8 @@ pub(crate) fn run_node_cut_round_with_controller(
     let metrics_delta = &mut *rt.metrics_delta;
     let clock = &mut *rt.clock;
     let rc_raw_cutoff = rt.rc_raw_cutoff.as_ref();
-    let mut out = NodeCutRoundResult::default();
-    let mut stats = NodeCutRoundStats::default();
+    let mut out = super::NodeCutRoundResult::default();
+    let mut stats = super::NodeCutRoundStats::default();
     let mut pre_cut_basis: Option<basis::BasisState> = None;
     let mut round_applied_any = false;
     let prob = &req.ctx.problems.problem;

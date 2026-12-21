@@ -17,7 +17,6 @@ pub(super) mod ops;
 
 use milp_core::{clock, domain, problem};
 
-use self::contradiction::{confirm_contradiction, is_same_contradiction_column};
 pub use self::ops::extract_dependency;
 use super::{clean, math, record, working};
 
@@ -130,7 +129,7 @@ pub fn verify_replay(
                     });
                 if lo_infeasible || hi_infeasible {
                     if let Some(c) = contradiction
-                        && is_same_contradiction_column(c, *column)
+                        && contradiction::is_same_contradiction_column(c, *column)
                     {
                         return Ok(ReplayReport {
                             records_checked: idx.saturating_add(1),
@@ -190,7 +189,7 @@ pub fn verify_replay(
                         == working::BoundUpdate::Infeasible
                 {
                     if let Some(c) = contradiction
-                        && is_same_contradiction_column(c, *column)
+                        && contradiction::is_same_contradiction_column(c, *column)
                     {
                         return Ok(ReplayReport {
                             records_checked: idx.saturating_add(1),
@@ -482,7 +481,8 @@ pub fn verify_replay(
     let mut contradiction_confirmed = false;
     let mut minimal_dependency = Vec::new();
     if let Some(c) = contradiction {
-        contradiction_confirmed = confirm_contradiction(&mut ws, orig_problem, c, clock);
+        contradiction_confirmed =
+            contradiction::confirm_contradiction(&mut ws, orig_problem, c, clock);
         if !contradiction_confirmed {
             return Err(ReplayError::UnconfirmedContradiction(c.clone()));
         }
@@ -526,7 +526,7 @@ fn replay_fix_column_step(
     match ws.fix_column(slot, value, fixing, witness) {
         working::BoundUpdate::Infeasible => {
             if let Some(c) = contradiction
-                && is_same_contradiction_column(c, column)
+                && contradiction::is_same_contradiction_column(c, column)
             {
                 return Ok(Some(ReplayReport {
                     records_checked: idx.saturating_add(1),

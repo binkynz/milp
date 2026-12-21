@@ -5,8 +5,6 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use milp_core::clock;
 
-use super::PolicyError;
-
 /// Checked per-mille fraction bounded to `0..=1_000`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -23,9 +21,9 @@ impl PerMille {
     pub const MAX: u32 = 1_000;
 
     /// Constructs a checked per-mille fraction in `0..=1_000`.
-    pub const fn new(value: u32) -> Result<Self, PolicyError> {
+    pub const fn new(value: u32) -> Result<Self, super::PolicyError> {
         if value > Self::MAX {
-            return Err(PolicyError::PerMilleOutOfRange { value });
+            return Err(super::PolicyError::PerMilleOutOfRange { value });
         }
         Ok(Self(value))
     }
@@ -75,9 +73,9 @@ impl RatioPpm {
     pub const MAX: u32 = 1_000_000;
 
     /// Constructs a checked parts-per-million value in `0..=1_000_000`.
-    pub const fn new(value: u32) -> Result<Self, PolicyError> {
+    pub const fn new(value: u32) -> Result<Self, super::PolicyError> {
         if value > Self::MAX {
-            return Err(PolicyError::PpmOutOfRange { value });
+            return Err(super::PolicyError::PpmOutOfRange { value });
         }
         Ok(Self(value))
     }
@@ -115,10 +113,10 @@ impl PositiveCount {
     pub const ONE: Self = Self(NonZeroU32::MIN);
 
     /// Constructs a [`PositiveCount`], failing when `value == 0`.
-    pub const fn new(value: u32, field: &'static str) -> Result<Self, PolicyError> {
+    pub const fn new(value: u32, field: &'static str) -> Result<Self, super::PolicyError> {
         match NonZeroU32::new(value) {
             Some(non_zero) => Ok(Self(non_zero)),
-            None => Err(PolicyError::ZeroCount { field }),
+            None => Err(super::PolicyError::ZeroCount { field }),
         }
     }
 
@@ -154,10 +152,10 @@ impl PositiveU64 {
     pub const ONE: Self = Self(NonZeroU64::MIN);
 
     /// Constructs a [`PositiveU64`], failing when `value == 0`.
-    pub const fn new(value: u64, field: &'static str) -> Result<Self, PolicyError> {
+    pub const fn new(value: u64, field: &'static str) -> Result<Self, super::PolicyError> {
         match NonZeroU64::new(value) {
             Some(non_zero) => Ok(Self(non_zero)),
-            None => Err(PolicyError::ZeroCount { field }),
+            None => Err(super::PolicyError::ZeroCount { field }),
         }
     }
 
@@ -189,9 +187,9 @@ impl BoundCount {
     pub const MAX: u32 = 1_000_000_000;
 
     /// Constructs a [`BoundCount`] within `0..=MAX`.
-    pub const fn new(value: u32, field: &'static str) -> Result<Self, PolicyError> {
+    pub const fn new(value: u32, field: &'static str) -> Result<Self, super::PolicyError> {
         if value > Self::MAX {
-            return Err(PolicyError::CountOutOfRange {
+            return Err(super::PolicyError::CountOutOfRange {
                 field,
                 value,
                 min: 0,
@@ -230,9 +228,9 @@ impl ShiftCap {
     pub const MAX: u8 = 30;
 
     /// Constructs a checked shift cap in `0..=30`.
-    pub const fn new(value: u8) -> Result<Self, PolicyError> {
+    pub const fn new(value: u8) -> Result<Self, super::PolicyError> {
         if value > Self::MAX {
-            return Err(PolicyError::ShiftOutOfRange {
+            return Err(super::PolicyError::ShiftOutOfRange {
                 value,
                 max: Self::MAX,
             });
@@ -271,9 +269,9 @@ impl WorkerCount {
     pub const MAX: u16 = 1_024;
 
     /// Constructs a checked worker count in `1..=1024`.
-    pub const fn new(count: u16) -> Result<Self, PolicyError> {
+    pub const fn new(count: u16) -> Result<Self, super::PolicyError> {
         if count < Self::MIN || count > Self::MAX {
-            return Err(PolicyError::WorkerCountOutOfRange {
+            return Err(super::PolicyError::WorkerCountOutOfRange {
                 count,
                 max: Self::MAX,
             });
@@ -321,9 +319,9 @@ impl TreeMemoryBytes {
     pub const MAX: u64 = 256 * 1024 * 1024 * 1024;
 
     /// Constructs a checked tree memory limit within `16 MiB..=256 GiB`.
-    pub const fn new(bytes: u64) -> Result<Self, PolicyError> {
+    pub const fn new(bytes: u64) -> Result<Self, super::PolicyError> {
         if bytes < Self::MIN || bytes > Self::MAX {
-            return Err(PolicyError::U64OutOfRange {
+            return Err(super::PolicyError::U64OutOfRange {
                 field: "search.epoch.tree_memory_limit",
                 value: bytes,
                 min: Self::MIN,

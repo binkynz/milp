@@ -7,13 +7,8 @@ use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use super::branch::{
-    BranchScoreInput, collect_branch_candidates, cutoff_from_incumbent, obj_dot,
-    open_integer_columns, order_top_choices, propagate_dive_step, sync_dive_trail_into_lp,
-    update_dive_pseudocost,
-};
-use super::tail::{TailCompleteInput, tail_complete, try_unsolved_step_tail};
-use super::{DiveRequest, DiveSuiteOpts, MIN_USEFUL_LP_STEPS, planning_depth};
+use super::branch;
+use super::tail;
 use crate as heur;
 use crate::{adapter_budget, dive_hints, verify};
 
@@ -31,8 +26,8 @@ pub(super) struct DiveLpHandle<'a> {
 pub(super) fn run_dive_with_session(
     km: &model::Model,
     st: &structure::Structure,
-    req: DiveRequest<'_>,
-    opts: DiveSuiteOpts<'_>,
+    req: super::DiveRequest<'_>,
+    opts: super::DiveSuiteOpts<'_>,
     lp_handle: DiveLpHandle<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -74,8 +69,8 @@ pub(super) fn run_dive_with_session(
     let dive_work_cap =
         policy::DetBudget::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(step_wu))
             .min(lp_policy.node_work_cap);
-    let lp_cutoff =
-        incumbent_f64.and_then(|inc| cutoff_from_incumbent(km, opts.active_slot, inc, clock));
+    let lp_cutoff = incumbent_f64
+        .and_then(|inc| branch::cutoff_from_incumbent(km, opts.active_slot, inc, clock));
     let dive_bound_mode = match heur_policy.dive_and_pump.dive_lp_bound_mode {
         policy::BoundEvalMode::Asked => policy::BoundEvalMode::SteeringOnly,
         mode => mode,
@@ -149,7 +144,7 @@ pub(super) fn run_dive_with_session(
     }
 
     let mut synced_lp_len = 0_usize;
-    if !sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, clock)? {
+    if !branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, clock)? {
         return Ok(verify::RuleOutcome::None);
     }
 
@@ -159,7 +154,7 @@ pub(super) fn run_dive_with_session(
             .iter()
             .map(|spec| rel.value(spec.id).unwrap_or(0.0))
             .collect();
-        let obj = obj_dot(&obj_coeffs, &primal);
+        let obj = branch::obj_dot(&obj_coeffs, &primal);
         // One relaxation lookup per column plus one objective product per column.
         clock.record(
             clock::CounterFamily::Scan,
@@ -184,7 +179,7 @@ pub(super) fn run_dive_with_session(
                         clock::CounterFamily::Scan,
                         u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
                     );
-                    obj_dot(&obj_coeffs, &primal)
+                    branch::obj_dot(&obj_coeffs, &primal)
                 };
                 if !obj.is_finite() || lp_cutoff.is_some_and(|cut| obj > (cut as f64) + 1e-6) {
                     return Ok(verify::RuleOutcome::None);
@@ -203,7 +198,7 @@ pub(super) fn run_dive_with_session(
     let (mut up_pseudocosts, mut down_pseudocosts) =
         dive_hints::seed_dive_pseudocosts(km, hints.pseudocosts, clock);
     let has_seeded_pseudocosts = hints.pseudocosts.is_some();
-    let policy_depth = planning_depth(heur_policy);
+    let policy_depth = super::planning_depth(heur_policy);
     let explicit_max_depth = heur_policy
         .dive_and_pump
         .dive_max_depth
@@ -252,7 +247,7 @@ pub(super) fn run_dive_with_session(
         let mut backtrack_work_used = 0_u64;
         let mut search_frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
         let s_clk = search_frame.clock_mut();
-        let mut open_cols = open_integer_columns(km, &cur_trail, s_clk);
+        let mut open_cols = branch::open_integer_columns(km, &cur_trail, s_clk);
 
         for depth in 0_usize.. {
             if let Some(limit) = explicit_max_depth
@@ -267,7 +262,7 @@ pub(super) fn run_dive_with_session(
             let ray_ref = hints
                 .root_point
                 .or_else(|| (depth > 0).then_some(initial_primal.as_slice()));
-            let score_ctx = BranchScoreInput {
+            let score_ctx = branch::BranchScoreInput {
                 km,
                 st,
                 arm,
@@ -280,7 +275,7 @@ pub(super) fn run_dive_with_session(
                 down_pc: &down_pseudocosts,
                 has_seeded_pseudocosts,
             };
-            let mut choices = collect_branch_candidates(&score_ctx, &mut open_cols, s_clk);
+            let mut choices = branch::collect_branch_candidates(&score_ctx, &mut open_cols, s_clk);
             if choices.is_empty() {
                 break;
             }
@@ -290,7 +285,7 @@ pub(super) fn run_dive_with_session(
                 .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
             let rem_lp_steps =
                 usize::try_from((rem_search_sub / lp_step_est).max(1)).unwrap_or(policy_depth);
-            let min_steps = MIN_USEFUL_LP_STEPS.min(policy_depth.max(1));
+            let min_steps = super::MIN_USEFUL_LP_STEPS.min(policy_depth.max(1));
             let target_steps = rem_lp_steps.clamp(min_steps, policy_depth.max(1));
             let sqrt_cap = ((frac_count as f64).sqrt().round().max(0.0) as usize)
                 .saturating_mul(2)
@@ -306,7 +301,7 @@ pub(super) fn run_dive_with_session(
                 .max(depth_scaled)
                 .min(sqrt_cap)
                 .clamp(1, batch_cap.min(frac_count).max(1));
-            order_top_choices(&mut choices, cur_batch);
+            branch::order_top_choices(&mut choices, cur_batch);
 
             let mut step_ok = false;
             loop {
@@ -342,7 +337,7 @@ pub(super) fn run_dive_with_session(
                 let s_clk_rem = search_budget_cap
                     .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
                 if push_ok
-                    && propagate_dive_step(
+                    && branch::propagate_dive_step(
                         &mut prop,
                         &mut cur_trail,
                         st,
@@ -350,7 +345,7 @@ pub(super) fn run_dive_with_session(
                         s_clk_rem,
                         s_clk,
                     )
-                    && sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
+                    && branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
                 {
                     match lp.solve(
                         req_template,
@@ -369,13 +364,13 @@ pub(super) fn run_dive_with_session(
                                     clock::CounterFamily::Scan,
                                     u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
                                 );
-                                obj_dot(&obj_coeffs, &primal)
+                                branch::obj_dot(&obj_coeffs, &primal)
                             };
                             if lp_cutoff.is_none_or(|cut| next_obj <= (cut as f64) + 1e-6) {
                                 let delta_obj = (next_obj - cur_obj).max(0.0);
                                 let per_var_gain = delta_obj / (batch_prev.len().max(1) as f64);
                                 for &(col, side, branch_val, prev_x) in &batch_prev {
-                                    update_dive_pseudocost(
+                                    branch::update_dive_pseudocost(
                                         col,
                                         side,
                                         branch_val,
@@ -396,7 +391,7 @@ pub(super) fn run_dive_with_session(
                             }
                         }
                         session::LpOutcome::Unsolved { .. } => {
-                            let mut tail_ctx = TailCompleteInput {
+                            let mut tail_ctx = tail::TailCompleteInput {
                                 km,
                                 st,
                                 level_id,
@@ -409,7 +404,7 @@ pub(super) fn run_dive_with_session(
                                 sweep_cap: None,
                                 cancel,
                             };
-                            if let Some(found) = try_unsolved_step_tail(
+                            if let Some(found) = tail::try_unsolved_step_tail(
                                 &mut tail_ctx,
                                 cfg.lp_cost_hint_sub_ticks,
                                 lp_cutoff,
@@ -469,7 +464,7 @@ pub(super) fn run_dive_with_session(
                 let alt_clk_rem = search_budget_cap
                     .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
                 if alt_push_ok
-                    && propagate_dive_step(
+                    && branch::propagate_dive_step(
                         &mut prop,
                         &mut cur_trail,
                         st,
@@ -477,7 +472,7 @@ pub(super) fn run_dive_with_session(
                         alt_clk_rem,
                         s_clk,
                     )
-                    && sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
+                    && branch::sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
                 {
                     match lp.solve(
                         req_template,
@@ -496,11 +491,11 @@ pub(super) fn run_dive_with_session(
                                     clock::CounterFamily::Scan,
                                     u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
                                 );
-                                obj_dot(&obj_coeffs, &primal)
+                                branch::obj_dot(&obj_coeffs, &primal)
                             };
                             if lp_cutoff.is_none_or(|cut| next_obj <= (cut as f64) + 1e-6) {
                                 let delta_obj = (next_obj - cur_obj).max(0.0);
-                                update_dive_pseudocost(
+                                branch::update_dive_pseudocost(
                                     top.col,
                                     top.alt_side,
                                     top.alt_val,
@@ -516,7 +511,7 @@ pub(super) fn run_dive_with_session(
                             }
                         }
                         session::LpOutcome::Unsolved { .. } => {
-                            let mut tail_ctx = TailCompleteInput {
+                            let mut tail_ctx = tail::TailCompleteInput {
                                 km,
                                 st,
                                 level_id,
@@ -529,7 +524,7 @@ pub(super) fn run_dive_with_session(
                                 sweep_cap: None,
                                 cancel,
                             };
-                            if let Some(found) = try_unsolved_step_tail(
+                            if let Some(found) = tail::try_unsolved_step_tail(
                                 &mut tail_ctx,
                                 cfg.lp_cost_hint_sub_ticks,
                                 lp_cutoff,
@@ -580,7 +575,7 @@ pub(super) fn run_dive_with_session(
                 }
             })
         });
-        let mut tail_ctx = TailCompleteInput {
+        let mut tail_ctx = tail::TailCompleteInput {
             km,
             st,
             level_id,
@@ -593,7 +588,7 @@ pub(super) fn run_dive_with_session(
             sweep_cap,
             cancel,
         };
-        outcome = tail_complete(&mut tail_ctx, clock)?;
+        outcome = tail::tail_complete(&mut tail_ctx, clock)?;
     }
 
     Ok(outcome)

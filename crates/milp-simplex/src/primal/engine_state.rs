@@ -3,9 +3,12 @@
 use crate::basis::{self, unscaled, verification};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::iteration as dual_iter;
-use crate::primal::{
-    ColTabuRetry, PopulateStage, StartupPopulate, long_step, perturbation, phase, pricing, ratio,
-};
+use crate::primal;
+use crate::primal::long_step;
+use crate::primal::perturbation;
+use crate::primal::phase;
+use crate::primal::pricing;
+use crate::primal::ratio;
 use crate::solve;
 use crate::state;
 
@@ -78,9 +81,9 @@ pub(super) struct RunState {
     pub(super) previous_basis_fingerprint: state::partition::Fingerprint,
     pub(super) rebuilds_since_polish: u32,
     pub(super) pivot_rejects: u32,
-    pub(super) col_tabu_retried: ColTabuRetry,
-    pub(super) populate_stage: PopulateStage,
-    pub(super) startup_populate: StartupPopulate,
+    pub(super) col_tabu_retried: primal::ColTabuRetry,
+    pub(super) populate_stage: primal::PopulateStage,
+    pub(super) startup_populate: primal::StartupPopulate,
 }
 
 /// Pending clock-attributed touched counters and factor work deltas.

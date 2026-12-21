@@ -1,6 +1,6 @@
 //! Validated linear, indicator, and cardinality constraint specifications and helper constructors.
 
-use super::{IntoLinearExpr, IntoRhs, LinearExpr};
+use super::{IntoLinearExpr, IntoRhs};
 use crate::model::bounds;
 use crate::{exact, model};
 
@@ -92,10 +92,10 @@ pub fn range(lhs: impl IntoLinearExpr, bounds: impl bounds::ConstraintRange) -> 
     lhs.into_linear_expr().in_range(bounds)
 }
 
-/// Sums any [`IntoLinearExpr`] slice, array, or iterator into a [`LinearExpr`].
+/// Sums any [`IntoLinearExpr`] slice, array, or iterator into a [`super::LinearExpr`].
 #[must_use]
-pub fn sum(input: impl IntoLinearExpr) -> LinearExpr {
-    LinearExpr::sum(input)
+pub fn sum(input: impl IntoLinearExpr) -> super::LinearExpr {
+    super::LinearExpr::sum(input)
 }
 
 /// Binary literal activation trigger (`var == 0` or `var == 1`) for an indicator constraint.

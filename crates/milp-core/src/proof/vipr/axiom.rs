@@ -2,19 +2,18 @@
 
 use milp_exact::number;
 
-use super::{AxiomSource, ProofConstraint, ProofSense, ProofStepId, ViprError};
 use crate::problem::{self, column, constraint};
 
 pub(super) fn verify_axiom(
     problem: &problem::Problem,
-    source: AxiomSource,
-    constraint: &ProofConstraint,
-    step: ProofStepId,
-) -> Result<(), ViprError> {
+    source: super::AxiomSource,
+    constraint: &super::ProofConstraint,
+    step: super::ProofStepId,
+) -> Result<(), super::ViprError> {
     let expected = match source {
-        AxiomSource::Constraint(cid) | AxiomSource::HeldConstraint(cid) => {
+        super::AxiomSource::Constraint(cid) | super::AxiomSource::HeldConstraint(cid) => {
             let Some(item) = problem.constraints().get(cid) else {
-                return Err(ViprError::InvalidAxiom { step });
+                return Err(super::ViprError::InvalidAxiom { step });
             };
             match item.kind() {
                 constraint::ConstraintKind::Linear(lin) => {
@@ -26,7 +25,7 @@ pub(super) fn verify_axiom(
                 }
                 constraint::ConstraintKind::Indicator(ind) => {
                     let Some(lit) = problem.columns().get(ind.literal()) else {
-                        return Err(ViprError::InvalidAxiom { step });
+                        return Err(super::ViprError::InvalidAxiom { step });
                     };
                     let target = ind.active_on().value();
                     let active_fixed = lit.lower() == column::Side::Finite(target)
@@ -40,15 +39,15 @@ pub(super) fn verify_axiom(
                 }
             }
         }
-        AxiomSource::ColumnLower(col_id) => {
+        super::AxiomSource::ColumnLower(col_id) => {
             let Some(col) = problem.columns().get(col_id) else {
-                return Err(ViprError::InvalidAxiom { step });
+                return Err(super::ViprError::InvalidAxiom { step });
             };
             match col.lower() {
                 column::Side::Finite(lo) => {
-                    let expected = ProofConstraint::new(
+                    let expected = super::ProofConstraint::new(
                         vec![(col_id, number::Rational::one())],
-                        ProofSense::GreaterEqual,
+                        super::ProofSense::GreaterEqual,
                         number::Rational::from(lo),
                     );
                     *constraint == expected
@@ -56,15 +55,15 @@ pub(super) fn verify_axiom(
                 column::Side::Free => false,
             }
         }
-        AxiomSource::ColumnUpper(col_id) => {
+        super::AxiomSource::ColumnUpper(col_id) => {
             let Some(col) = problem.columns().get(col_id) else {
-                return Err(ViprError::InvalidAxiom { step });
+                return Err(super::ViprError::InvalidAxiom { step });
             };
             match col.upper() {
                 column::Side::Finite(hi) => {
-                    let expected = ProofConstraint::new(
+                    let expected = super::ProofConstraint::new(
                         vec![(col_id, number::Rational::one())],
-                        ProofSense::LessEqual,
+                        super::ProofSense::LessEqual,
                         number::Rational::from(hi),
                     );
                     *constraint == expected
@@ -77,14 +76,14 @@ pub(super) fn verify_axiom(
     if expected {
         Ok(())
     } else {
-        Err(ViprError::InvalidAxiom { step })
+        Err(super::ViprError::InvalidAxiom { step })
     }
 }
 
 fn matches_linear_domain(
     raw_terms: &[(column::Id, i64)],
     range: crate::domain::Range,
-    candidate: &ProofConstraint,
+    candidate: &super::ProofConstraint,
 ) -> bool {
     let rat_terms: Vec<_> = raw_terms
         .iter()
@@ -92,21 +91,29 @@ fn matches_linear_domain(
         .collect();
     let (lo, hi) = range.bounds();
     match (lo, hi, candidate.sense()) {
-        (Some(l), _, ProofSense::GreaterEqual) => {
+        (Some(l), _, super::ProofSense::GreaterEqual) => {
             *candidate
-                == ProofConstraint::new(
+                == super::ProofConstraint::new(
                     rat_terms,
-                    ProofSense::GreaterEqual,
+                    super::ProofSense::GreaterEqual,
                     number::Rational::from(l),
                 )
         }
-        (_, Some(u), ProofSense::LessEqual) => {
+        (_, Some(u), super::ProofSense::LessEqual) => {
             *candidate
-                == ProofConstraint::new(rat_terms, ProofSense::LessEqual, number::Rational::from(u))
+                == super::ProofConstraint::new(
+                    rat_terms,
+                    super::ProofSense::LessEqual,
+                    number::Rational::from(u),
+                )
         }
-        (Some(l), Some(u), ProofSense::Equal) if l == u => {
+        (Some(l), Some(u), super::ProofSense::Equal) if l == u => {
             *candidate
-                == ProofConstraint::new(rat_terms, ProofSense::Equal, number::Rational::from(l))
+                == super::ProofConstraint::new(
+                    rat_terms,
+                    super::ProofSense::Equal,
+                    number::Rational::from(l),
+                )
         }
         _ => false,
     }

@@ -3,8 +3,7 @@
 use milp_core::{clock, problem};
 use milp_model::kernel::{model, trail};
 
-use super::JUMP_WEIGHT_CAP;
-use super::scoring::{charge_dense_scan, column_touches};
+use super::scoring;
 use crate::{row_eval, verify};
 
 pub(super) fn breakout_weighted_penalty(
@@ -70,7 +69,7 @@ pub(super) fn run_breakout_repair_with_rows(
     let obj_coeffs = target.obj_coeffs;
     let cancel = target.cancel;
     // Weight table and initial best-point copy.
-    charge_dense_scan(frame, km.num_linear().saturating_add(values.len()));
+    scoring::charge_dense_scan(frame, km.num_linear().saturating_add(values.len()));
     let mut lin_weights = vec![1_u64; km.num_linear()];
     let mut best_viols = inc.total_violated();
     let mut best_values = values.to_vec();
@@ -204,7 +203,10 @@ pub(super) fn run_breakout_repair_with_rows(
                 }
                 any_movable_candidate = true;
                 let dv = inc.delta_weighted_violation(km, col, cur, cand_val, &lin_weights);
-                frame.record(clock::CounterFamily::Polish, column_touches(km, col));
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    scoring::column_touches(km, col),
+                );
                 if dv < 0 {
                     if let Some(cell) = values.get_mut(col) {
                         *cell = cand_val;
@@ -214,7 +216,7 @@ pub(super) fn run_breakout_repair_with_rows(
                     let new_viols = inc.total_violated();
                     if new_viols < best_viols {
                         best_viols = new_viols;
-                        charge_dense_scan(frame, values.len());
+                        scoring::charge_dense_scan(frame, values.len());
                         best_values = values.to_vec();
                     }
                 }
@@ -242,7 +244,10 @@ pub(super) fn run_breakout_repair_with_rows(
                     let cur = values.get(lit_col).copied().unwrap_or(blo);
                     let flip = if cur == blo { bhi } else { blo };
                     let dv = inc.delta_weighted_violation(km, lit_col, cur, flip, &lin_weights);
-                    frame.record(clock::CounterFamily::Polish, column_touches(km, lit_col));
+                    frame.record(
+                        clock::CounterFamily::Polish,
+                        scoring::column_touches(km, lit_col),
+                    );
                     if dv < 0 {
                         if let Some(cell) = values.get_mut(lit_col) {
                             *cell = flip;
@@ -252,7 +257,7 @@ pub(super) fn run_breakout_repair_with_rows(
                         let new_viols = inc.total_violated();
                         if new_viols < best_viols {
                             best_viols = new_viols;
-                            charge_dense_scan(frame, values.len());
+                            scoring::charge_dense_scan(frame, values.len());
                             best_values = values.to_vec();
                         }
                     }
@@ -295,7 +300,10 @@ pub(super) fn run_breakout_repair_with_rows(
                     }
                     any_movable_candidate = true;
                     let dv = inc.delta_weighted_violation(km, col, cur, cand_val, &lin_weights);
-                    frame.record(clock::CounterFamily::Polish, column_touches(km, col));
+                    frame.record(
+                        clock::CounterFamily::Polish,
+                        scoring::column_touches(km, col),
+                    );
                     if dv < 0 {
                         if let Some(cell) = values.get_mut(col) {
                             *cell = cand_val;
@@ -305,7 +313,7 @@ pub(super) fn run_breakout_repair_with_rows(
                         let new_viols = inc.total_violated();
                         if new_viols < best_viols {
                             best_viols = new_viols;
-                            charge_dense_scan(frame, values.len());
+                            scoring::charge_dense_scan(frame, values.len());
                             best_values = values.to_vec();
                         }
                         break;
@@ -348,7 +356,10 @@ pub(super) fn run_breakout_repair_with_rows(
                 let cur = values.get(col).copied().unwrap_or(blo);
                 let flip = if cur == blo { bhi } else { blo };
                 let dv = inc.delta_weighted_violation(km, col, cur, flip, &lin_weights);
-                frame.record(clock::CounterFamily::Polish, column_touches(km, col));
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    scoring::column_touches(km, col),
+                );
                 if dv < 0 {
                     if let Some(cell) = values.get_mut(col) {
                         *cell = flip;
@@ -358,7 +369,7 @@ pub(super) fn run_breakout_repair_with_rows(
                     let new_viols = inc.total_violated();
                     if new_viols < best_viols {
                         best_viols = new_viols;
-                        charge_dense_scan(frame, values.len());
+                        scoring::charge_dense_scan(frame, values.len());
                         best_values = values.to_vec();
                     }
                 }
@@ -391,7 +402,7 @@ pub(super) fn run_breakout_repair_with_rows(
                 };
                 if let Some(w) = lin_weights.get_mut(r) {
                     *w = w.saturating_add(1);
-                    if *w >= JUMP_WEIGHT_CAP {
+                    if *w >= super::JUMP_WEIGHT_CAP {
                         need_halve = true;
                     }
                 }
@@ -400,7 +411,7 @@ pub(super) fn run_breakout_repair_with_rows(
                 frame.record(clock::CounterFamily::Scan, scan_ops);
             }
             if need_halve {
-                charge_dense_scan(frame, lin_weights.len());
+                scoring::charge_dense_scan(frame, lin_weights.len());
                 for w in &mut lin_weights {
                     *w = (*w / 2).max(1);
                 }

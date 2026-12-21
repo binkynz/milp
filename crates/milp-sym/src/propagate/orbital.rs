@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use milp_core::clock;
 
-use super::{BranchDecision, FixingOrigin, SymmetryFixing, fix_bound};
 use crate::factors;
 
 /// Applies dynamic orbital fixing along `branch_path` using the CSR stabilizer index.
@@ -12,8 +11,8 @@ use crate::factors;
 pub fn propagate_orbital_group(
     group: &factors::OrbitalGroup,
     bounds: &mut [(i64, i64)],
-    branch_path: &[BranchDecision],
-    fixings: &mut Vec<SymmetryFixing>,
+    branch_path: &[super::BranchDecision],
+    fixings: &mut Vec<super::SymmetryFixing>,
     clock: &mut clock::DetClock,
 ) -> bool {
     propagate_orbital_group_masked(group, None, bounds, branch_path, fixings, clock)
@@ -23,8 +22,8 @@ pub(super) fn propagate_orbital_group_masked(
     group: &factors::OrbitalGroup,
     excluded_gens: Option<&[bool]>,
     bounds: &mut [(i64, i64)],
-    branch_path: &[BranchDecision],
-    fixings: &mut Vec<SymmetryFixing>,
+    branch_path: &[super::BranchDecision],
+    fixings: &mut Vec<super::SymmetryFixing>,
     clock: &mut clock::DetClock,
 ) -> bool {
     if branch_path.is_empty() || group.generators.is_empty() {
@@ -84,11 +83,11 @@ pub(super) fn propagate_orbital_group_masked(
                 if lo > hi {
                     return false;
                 }
-                if !fix_bound(
+                if !super::fix_bound(
                     step.column,
                     target_val,
                     target_val,
-                    FixingOrigin::DynamicOrbital,
+                    super::FixingOrigin::DynamicOrbital,
                     bounds,
                     fixings,
                     &mut changed,
@@ -164,7 +163,7 @@ struct OrbitFixScratch<'a> {
     visited_cols: &'a mut [bool],
     queue: &'a mut Vec<u32>,
     bounds: &'a mut [(i64, i64)],
-    fixings: &'a mut Vec<SymmetryFixing>,
+    fixings: &'a mut Vec<super::SymmetryFixing>,
     changed: &'a mut bool,
 }
 
@@ -224,11 +223,11 @@ fn stabilize_and_fix_orbit(
         if !group.binary_cols.get(m_idx).copied().unwrap_or(false) {
             continue;
         }
-        if !fix_bound(
+        if !super::fix_bound(
             member,
             target_val,
             target_val,
-            FixingOrigin::DynamicOrbital,
+            super::FixingOrigin::DynamicOrbital,
             scratch.bounds,
             scratch.fixings,
             scratch.changed,
@@ -295,7 +294,6 @@ fn update_stabilizer_mask(
 mod tests {
     use milp_core::{clock, problem};
 
-    use super::{BranchDecision, FixingOrigin, propagate_orbital_group};
     use crate::{factors, verify};
 
     #[test]
@@ -323,12 +321,12 @@ mod tests {
         // Branch on column 0 with sibling explored: fixes the full orbit {0, 1, 2, 3} to 0.
         let mut bounds = vec![(0_i64, 1_i64); 4];
         let mut fixings = Vec::new();
-        let path = [BranchDecision {
+        let path = [super::super::BranchDecision {
             column: 0,
             branched_val: 0,
             sibling_explored: true,
         }];
-        assert!(propagate_orbital_group(
+        assert!(super::propagate_orbital_group(
             group,
             &mut bounds,
             &path,
@@ -337,7 +335,9 @@ mod tests {
         ));
         assert_eq!(bounds, vec![(0, 0); 4]);
         assert!(fixings.iter().all(|f| {
-            f.origin == FixingOrigin::DynamicOrbital && f.new_lower == 0 && f.new_upper == 0
+            f.origin == super::super::FixingOrigin::DynamicOrbital
+                && f.new_lower == 0
+                && f.new_upper == 0
         }));
         let fixed_cols: Vec<u32> = fixings.iter().map(|f| f.column).collect();
         assert_eq!(fixed_cols, vec![0, 1, 2, 3]);
@@ -347,18 +347,18 @@ mod tests {
         let mut bounds2 = vec![(0_i64, 1_i64); 4];
         let mut fixings2 = Vec::new();
         let path2 = [
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 0,
                 branched_val: 1,
                 sibling_explored: false,
             },
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 1,
                 branched_val: 0,
                 sibling_explored: true,
             },
         ];
-        assert!(propagate_orbital_group(
+        assert!(super::propagate_orbital_group(
             group,
             &mut bounds2,
             &path2,
@@ -396,12 +396,12 @@ mod tests {
         // BFS from 0 traverses 0 -> 3 -> 1 -> 2, NOT sorted [0, 1, 2, 3].
         let mut bounds = vec![(0_i64, 1_i64); 4];
         let mut fixings = Vec::new();
-        let path = [BranchDecision {
+        let path = [super::super::BranchDecision {
             column: 0,
             branched_val: 0,
             sibling_explored: true,
         }];
-        assert!(propagate_orbital_group(
+        assert!(super::propagate_orbital_group(
             group,
             &mut bounds,
             &path,
@@ -418,18 +418,18 @@ mod tests {
         let mut bounds_stab = vec![(0_i64, 1_i64); 4];
         let mut fixings_stab = Vec::new();
         let path_stab = [
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 0,
                 branched_val: 1,
                 sibling_explored: false,
             },
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 3,
                 branched_val: 0,
                 sibling_explored: true,
             },
         ];
-        assert!(propagate_orbital_group(
+        assert!(super::propagate_orbital_group(
             group,
             &mut bounds_stab,
             &path_stab,
@@ -444,18 +444,18 @@ mod tests {
         let mut bounds_conflict = vec![(0_i64, 1_i64); 4];
         let mut fixings_conflict = Vec::new();
         let path_conflict = [
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 0,
                 branched_val: 1,
                 sibling_explored: false,
             },
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 0,
                 branched_val: 0,
                 sibling_explored: true,
             },
         ];
-        assert!(!propagate_orbital_group(
+        assert!(!super::propagate_orbital_group(
             group,
             &mut bounds_conflict,
             &path_conflict,
@@ -467,18 +467,18 @@ mod tests {
         let mut bounds_conflict2 = vec![(0_i64, 1_i64); 4];
         let mut fixings_conflict2 = Vec::new();
         let path_conflict2 = [
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 0,
                 branched_val: 1,
                 sibling_explored: false,
             },
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 0,
                 branched_val: 0,
                 sibling_explored: false,
             },
         ];
-        assert!(!propagate_orbital_group(
+        assert!(!super::propagate_orbital_group(
             group,
             &mut bounds_conflict2,
             &path_conflict2,
@@ -490,18 +490,18 @@ mod tests {
         let mut bounds_conflict3 = vec![(0_i64, 1_i64); 4];
         let mut fixings_conflict3 = Vec::new();
         let path_conflict3 = [
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 0,
                 branched_val: 1,
                 sibling_explored: true,
             },
-            BranchDecision {
+            super::super::BranchDecision {
                 column: 2,
                 branched_val: 0,
                 sibling_explored: true,
             },
         ];
-        assert!(!propagate_orbital_group(
+        assert!(!super::propagate_orbital_group(
             group,
             &mut bounds_conflict3,
             &path_conflict3,
@@ -514,12 +514,12 @@ mod tests {
         // disabled while (1, 2) remains active and fixes [2, 1] to 0.
         let mut bounds_asym = vec![(0, 1), (0, 1), (0, 1), (1, 1)];
         let mut fixings_asym = Vec::new();
-        let path_asym = [BranchDecision {
+        let path_asym = [super::super::BranchDecision {
             column: 2,
             branched_val: 0,
             sibling_explored: true,
         }];
-        assert!(propagate_orbital_group(
+        assert!(super::propagate_orbital_group(
             group,
             &mut bounds_asym,
             &path_asym,

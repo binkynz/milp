@@ -18,7 +18,6 @@ use crate::settings;
 
 mod index;
 mod sync;
-use index::digest_map_remove;
 
 /// Converts a pool slot index into its canonical [`row_origin::RowRef`].
 #[must_use]
@@ -475,14 +474,14 @@ impl CutPool {
                     .saturating_add(new_nnz);
             }
         }
-        digest_map_remove(&mut self.digests.by_digest, old_digest, slot_u32);
+        index::digest_map_remove(&mut self.digests.by_digest, old_digest, slot_u32);
         self.digests
             .by_digest
             .entry(new_digest)
             .or_default()
             .push(slot_u32);
         if state == PoolEntryState::ActiveInLp {
-            digest_map_remove(&mut self.digests.active_by_digest, old_digest, slot_u32);
+            index::digest_map_remove(&mut self.digests.active_by_digest, old_digest, slot_u32);
             self.digests
                 .active_by_digest
                 .entry(new_digest)
@@ -520,9 +519,9 @@ impl CutPool {
             }
         }
         let digest = entry.cut.hash().digest;
-        digest_map_remove(&mut self.digests.by_digest, digest, slot_u32);
+        index::digest_map_remove(&mut self.digests.by_digest, digest, slot_u32);
         if entry.state == PoolEntryState::ActiveInLp {
-            digest_map_remove(&mut self.digests.active_by_digest, digest, slot_u32);
+            index::digest_map_remove(&mut self.digests.active_by_digest, digest, slot_u32);
         }
         self.free_slots.push(slot_u32);
         self.meta.active_count = self.meta.active_count.saturating_sub(1);

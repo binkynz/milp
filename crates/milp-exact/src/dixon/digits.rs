@@ -7,7 +7,6 @@
 
 mod karatsuba;
 
-use num_bigint::{BigInt, Sign};
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 pub(super) use self::karatsuba::mul_mod_pk_le_into;
@@ -16,7 +15,7 @@ use super::modular;
 const MUL_CHUNK: usize = 64;
 const EVAL_LEAF: usize = 32;
 
-pub(super) fn ensure_p_powers(len: usize, p_powers: &mut Vec<BigInt>) {
+pub(super) fn ensure_p_powers(len: usize, p_powers: &mut Vec<num_bigint::BigInt>) {
     while (1_usize << p_powers.len()) <= len {
         let Some(last) = p_powers.last() else {
             break;
@@ -26,9 +25,12 @@ pub(super) fn ensure_p_powers(len: usize, p_powers: &mut Vec<BigInt>) {
     }
 }
 
-pub(super) fn modulus_pow(len: usize, p_powers: &mut Vec<BigInt>) -> BigInt {
+pub(super) fn modulus_pow(
+    len: usize,
+    p_powers: &mut Vec<num_bigint::BigInt>,
+) -> num_bigint::BigInt {
     ensure_p_powers(len, p_powers);
-    let mut acc = BigInt::one();
+    let mut acc = num_bigint::BigInt::one();
     for (bit, power) in p_powers.iter().enumerate() {
         if (len >> bit) & 1 == 1 {
             acc *= power;
@@ -41,8 +43,8 @@ pub(super) fn modulus_pow(len: usize, p_powers: &mut Vec<BigInt>) -> BigInt {
 pub(super) fn eval_coord<P: modular::PrimeSpec>(
     digits: &[Vec<u64>],
     col: usize,
-    p_powers: &[BigInt],
-) -> BigInt {
+    p_powers: &[num_bigint::BigInt],
+) -> num_bigint::BigInt {
     eval_range::<P>(digits, 0, digits.len(), col, p_powers)
 }
 
@@ -51,11 +53,11 @@ fn eval_range<P: modular::PrimeSpec>(
     start: usize,
     end: usize,
     col: usize,
-    p_powers: &[BigInt],
-) -> BigInt {
+    p_powers: &[num_bigint::BigInt],
+) -> num_bigint::BigInt {
     let len = end.saturating_sub(start);
     if len == 0 {
-        return BigInt::zero();
+        return num_bigint::BigInt::zero();
     }
     if len == 1 {
         let d0 = digits
@@ -63,7 +65,7 @@ fn eval_range<P: modular::PrimeSpec>(
             .and_then(|step| step.get(col))
             .copied()
             .unwrap_or(0);
-        return BigInt::from(d0);
+        return num_bigint::BigInt::from(d0);
     }
     if len == 2 {
         let d0 = digits
@@ -77,9 +79,9 @@ fn eval_range<P: modular::PrimeSpec>(
             .copied()
             .unwrap_or(0);
         if d1 == 0 {
-            return BigInt::from(d0);
+            return num_bigint::BigInt::from(d0);
         }
-        return BigInt::from(i128::from(d1) * P::P_I128 + i128::from(d0));
+        return num_bigint::BigInt::from(i128::from(d1) * P::P_I128 + i128::from(d0));
     }
 
     let bit = (usize::BITS - 1 - (len - 1).leading_zeros()) as usize;
@@ -90,7 +92,7 @@ fn eval_range<P: modular::PrimeSpec>(
         return low;
     }
     let Some(power) = p_powers.get(bit) else {
-        return BigInt::zero();
+        return num_bigint::BigInt::zero();
     };
     let shifted = high * power;
     if low.is_zero() {
@@ -114,7 +116,10 @@ pub(super) fn div_rem_p<P: modular::PrimeSpec>(x: u128) -> (u128, u64) {
     (q0 + q1 + extra, rem)
 }
 
-pub(super) fn to_base_p<P: modular::PrimeSpec>(value: &BigInt, p_big: &BigInt) -> Vec<u64> {
+pub(super) fn to_base_p<P: modular::PrimeSpec>(
+    value: &num_bigint::BigInt,
+    p_big: &num_bigint::BigInt,
+) -> Vec<u64> {
     if value.is_zero() || value.is_negative() {
         return Vec::new();
     }
@@ -261,30 +266,38 @@ pub(super) fn mul_mod_pk<P: modular::PrimeSpec>(
     }
 }
 
-pub(super) fn eval_slice<P: modular::PrimeSpec>(digits: &[u64], p_powers: &[BigInt]) -> BigInt {
+pub(super) fn eval_slice<P: modular::PrimeSpec>(
+    digits: &[u64],
+    p_powers: &[num_bigint::BigInt],
+) -> num_bigint::BigInt {
     let Some(last) = digits.iter().rposition(|&d| d != 0) else {
-        return BigInt::zero();
+        return num_bigint::BigInt::zero();
     };
     digits
         .get(..=last)
-        .map_or_else(BigInt::zero, |slice| eval_slice_range::<P>(slice, p_powers))
+        .map_or_else(num_bigint::BigInt::zero, |slice| {
+            eval_slice_range::<P>(slice, p_powers)
+        })
 }
 
-fn eval_slice_range<P: modular::PrimeSpec>(digits: &[u64], p_powers: &[BigInt]) -> BigInt {
+fn eval_slice_range<P: modular::PrimeSpec>(
+    digits: &[u64],
+    p_powers: &[num_bigint::BigInt],
+) -> num_bigint::BigInt {
     let len = digits.len();
     if len == 0 {
-        return BigInt::zero();
+        return num_bigint::BigInt::zero();
     }
     if len == 1 {
-        return BigInt::from(digits.first().copied().unwrap_or(0));
+        return num_bigint::BigInt::from(digits.first().copied().unwrap_or(0));
     }
     if len == 2 {
         let d0 = digits.first().copied().unwrap_or(0);
         let d1 = digits.get(1).copied().unwrap_or(0);
         if d1 == 0 {
-            return BigInt::from(d0);
+            return num_bigint::BigInt::from(d0);
         }
-        return BigInt::from(i128::from(d1) * P::P_I128 + i128::from(d0));
+        return num_bigint::BigInt::from(i128::from(d1) * P::P_I128 + i128::from(d0));
     }
     if len <= EVAL_LEAF {
         return eval_slice_leaf::<P>(digits);
@@ -299,7 +312,7 @@ fn eval_slice_range<P: modular::PrimeSpec>(digits: &[u64], p_powers: &[BigInt]) 
         return low;
     }
     let Some(power) = p_powers.get(bit) else {
-        return BigInt::zero();
+        return num_bigint::BigInt::zero();
     };
     let shifted = high * power;
     if low.is_zero() {
@@ -309,7 +322,7 @@ fn eval_slice_range<P: modular::PrimeSpec>(digits: &[u64], p_powers: &[BigInt]) 
     }
 }
 
-fn eval_slice_leaf<P: modular::PrimeSpec>(digits: &[u64]) -> BigInt {
+fn eval_slice_leaf<P: modular::PrimeSpec>(digits: &[u64]) -> num_bigint::BigInt {
     let mut limbs = [0_u64; EVAL_LEAF];
     let mut used = 0_usize;
     for &digit in digits.iter().rev() {
@@ -327,7 +340,7 @@ fn eval_slice_leaf<P: modular::PrimeSpec>(digits: &[u64]) -> BigInt {
         }
     }
     if used == 0 {
-        return BigInt::zero();
+        return num_bigint::BigInt::zero();
     }
     let mut words = [0_u32; EVAL_LEAF * 2];
     for (idx, &limb) in limbs.iter().take(used).enumerate() {
@@ -338,7 +351,7 @@ fn eval_slice_leaf<P: modular::PrimeSpec>(digits: &[u64]) -> BigInt {
             *hi = (limb >> 32) as u32;
         }
     }
-    BigInt::from_slice(Sign::Plus, words.get(..used * 2).unwrap_or(&[]))
+    num_bigint::BigInt::from_slice(num_bigint::Sign::Plus, words.get(..used * 2).unwrap_or(&[]))
 }
 
 pub(super) fn gather_col_digits_le(digits: &[Vec<u64>], col: usize, col_le: &mut [u64]) -> bool {
@@ -377,8 +390,6 @@ pub(super) fn transpose_digits_le(digits: &[Vec<u64>], unknowns: usize) -> Vec<u
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-
     use crate::dixon::{digits, modular};
 
     fn mul_mod_pk_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
@@ -392,7 +403,7 @@ mod tests {
     }
 
     fn check_karatsuba_for_prime<P: modular::PrimeSpec>() {
-        let p_big = BigInt::from(P::PRIME);
+        let p_big = num_bigint::BigInt::from(P::PRIME);
         let mut p_powers = vec![p_big];
         for (n, m) in [(65_usize, 40_usize), (101, 85), (201, 185), (396, 386)] {
             let mut a = Vec::with_capacity(n);

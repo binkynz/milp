@@ -11,8 +11,7 @@ use milp_model::kernel::{cert_policy, conflict, cut, metrics, trail as kernel_tr
 use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
-use super::path_cache::PathCheckpoint;
-use super::{ExecutionTopology, WorkerState, learning, optimal, path_cache, sync};
+use super::{learning, optimal, path_cache, sync};
 use crate::branch::{self, eval, explain, learn, reduced_costs, spawn, state, store, trail};
 
 /// Immutable per-invocation node execution configuration passed into [`run_node_step`].
@@ -30,7 +29,7 @@ pub struct NodeRunSpec<'a> {
     /// Held exact upper limits from prior lexicographic levels.
     pub held_limits: &'a [number::Rational],
     /// Worker execution topology.
-    pub topology: ExecutionTopology,
+    pub topology: super::ExecutionTopology,
     /// Whether in-tree cut rounds should execute on optimal fractional relaxations.
     pub tree_cuts_enabled: policy::Switch,
     /// Cumulative search metrics snapshot informing strong-branching reliability decisions.
@@ -127,7 +126,7 @@ pub(super) enum OptimalDisposition {
 pub fn run_node_step(
     spec: &NodeRunSpec<'_>,
     node: &mut store::StoredNode,
-    worker: &mut WorkerState,
+    worker: &mut super::WorkerState,
     tables: &mut NodeStepTables<'_>,
 ) -> Result<NodeStepResult, branch::BranchError> {
     let incoming_global = path_cache::collect_valid_global_fixings(spec);
@@ -166,7 +165,7 @@ pub(super) fn run_node_step_inner(
     incoming_global: &[(column::Id, domain::Side, i64)],
     dyn_mark: usize,
     node: &mut store::StoredNode,
-    worker: &mut WorkerState,
+    worker: &mut super::WorkerState,
     tables: &mut NodeStepTables<'_>,
 ) -> Result<NodeStepResult, branch::BranchError> {
     let trail_len = worker.relaxation.trail.kernel().len();
@@ -240,7 +239,7 @@ pub(super) fn run_node_step_inner(
     // `prop_mark` checkpoints consistent boxes, activities, undo log, and synced history;
     // `restore_active_tip`/`rewind_to_lca` clears undrained queues deterministically via `rollback_to`.
     let mut cached_checkpoint =
-        (worker.relaxation.lp.dynamic_cut_mark() == dyn_mark).then(|| PathCheckpoint {
+        (worker.relaxation.lp.dynamic_cut_mark() == dyn_mark).then(|| path_cache::PathCheckpoint {
             deltas_len: node.payload.deltas.len(),
             trail_mark: worker.relaxation.trail.mark(),
             prop_mark: worker.relaxation.propagator.mark(),
@@ -510,7 +509,7 @@ pub(super) fn run_node_step_inner(
                         worker.active_path.lp_trail_synced_len =
                             worker.relaxation.trail.kernel().len();
                         if worker.relaxation.lp.dynamic_cut_mark() == dyn_mark {
-                            cached_checkpoint = Some(PathCheckpoint {
+                            cached_checkpoint = Some(path_cache::PathCheckpoint {
                                 deltas_len: node.payload.deltas.len(),
                                 trail_mark: worker.relaxation.trail.mark(),
                                 prop_mark: worker.relaxation.propagator.mark(),
@@ -575,7 +574,7 @@ pub(super) fn run_node_step_inner(
                         worker.active_path.lp_trail_synced_len =
                             worker.relaxation.trail.kernel().len();
                         if worker.relaxation.lp.dynamic_cut_mark() == dyn_mark {
-                            cached_checkpoint = Some(PathCheckpoint {
+                            cached_checkpoint = Some(path_cache::PathCheckpoint {
                                 deltas_len: node.payload.deltas.len(),
                                 trail_mark: worker.relaxation.trail.mark(),
                                 prop_mark: worker.relaxation.propagator.mark(),

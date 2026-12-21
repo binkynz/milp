@@ -7,11 +7,9 @@ use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::{cut, cut_proof, structure};
 
-use super::vlb::{ContinuousTerm, try_resolve_vlb};
-use super::{MAX_DYNAMISM, MIN_EFFICACY};
+use super::vlb;
 use crate::env as separate;
 use crate::exact;
-use crate::exact::ShiftedIntVar as MirIntVar;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SlackOrigin {
@@ -71,7 +69,7 @@ impl SlackOrigin {
 
 #[derive(Clone, Debug)]
 pub(super) struct MirTransformed {
-    pub(super) integers: Vec<MirIntVar>,
+    pub(super) integers: Vec<exact::ShiftedIntVar>,
     pub(super) slacks: Vec<(i128, SlackOrigin)>,
     pub(super) row_premises: Vec<(cut_proof::RowPremise, i128)>,
     pub(super) col_premises: Vec<(cut_proof::ColumnPremise, i128)>,
@@ -295,9 +293,9 @@ impl MirTransformed {
 
             if vlb_usage == VlbUsage::Fallback
                 && info.integrality() == column::Integrality::Continuous
-                && let Some(resolved) = try_resolve_vlb(
+                && let Some(resolved) = vlb::try_resolve_vlb(
                     env,
-                    ContinuousTerm {
+                    vlb::ContinuousTerm {
                         col,
                         coeff,
                         val,
@@ -396,7 +394,7 @@ impl MirTransformed {
             .map(|(col, coeff)| {
                 let sides = env.relaxation.col_sides.get(col.slot())?;
                 let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
-                MirIntVar::new(col, sides.exact_lower(), sides.exact_upper(), coeff, val)
+                exact::ShiftedIntVar::new(col, sides.exact_lower(), sides.exact_upper(), coeff, val)
             })
             .collect::<Option<Vec<_>>>()
         else {
@@ -553,10 +551,10 @@ impl MirTransformed {
             env,
             bases,
             proof.clone(),
-        ) && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+        ) && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
         {
             let eff = cut.efficacy(env.relaxation.point);
-            return (eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut);
+            return (eff.is_finite() && eff >= super::MIN_EFFICACY).then_some(cut);
         }
 
         if let Some(cut) = separate::finalize_repaired(
@@ -566,7 +564,7 @@ impl MirTransformed {
             separate::RepairContext {
                 bound_sides: env.relaxation.col_sides,
                 bases,
-                max_dynamism: MAX_DYNAMISM,
+                max_dynamism: super::MAX_DYNAMISM,
                 validity: self.validity,
                 row_premises: self.row_premises.clone(),
                 col_premises,
@@ -574,10 +572,10 @@ impl MirTransformed {
                 round_mode,
             },
             work,
-        ) && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+        ) && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
         {
             let eff = cut.efficacy(env.relaxation.point);
-            if eff.is_finite() && eff >= MIN_EFFICACY {
+            if eff.is_finite() && eff >= super::MIN_EFFICACY {
                 return Some(cut);
             }
         }
@@ -589,10 +587,10 @@ impl MirTransformed {
             env,
             bases,
             proof,
-            MAX_DYNAMISM,
+            super::MAX_DYNAMISM,
         )?;
         let eff = cut.efficacy(env.relaxation.point);
 
-        (eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut)
+        (eff.is_finite() && eff >= super::MIN_EFFICACY).then_some(cut)
     }
 }

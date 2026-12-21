@@ -12,8 +12,6 @@ use std::iter::Sum;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::str::FromStr;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
@@ -118,11 +116,11 @@ impl Rational {
         }
     }
 
-    /// Converts an arbitrary [`BigRational`] into an exact [`Rational`].
+    /// Converts an arbitrary [`num_rational::BigRational`] into an exact [`Rational`].
     #[cfg(feature = "num-rational-interop")]
     #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
     #[must_use]
-    pub fn from_big(value: BigRational) -> Self {
+    pub fn from_big(value: num_rational::BigRational) -> Self {
         Self {
             inner: number::Rational::from_big(value),
         }
@@ -161,11 +159,11 @@ impl Rational {
         let (mantissa, exp) = (dy.mantissa, dy.exponent);
         let shift = usize::try_from(exp.unsigned_abs()).unwrap_or(usize::MAX);
         let big = if exp >= 0 {
-            let num = BigInt::from(mantissa) << shift;
-            BigRational::from_integer(num)
+            let num = num_bigint::BigInt::from(mantissa) << shift;
+            num_rational::BigRational::from_integer(num)
         } else {
-            let den = BigInt::one() << shift;
-            BigRational::new(BigInt::from(mantissa), den)
+            let den = num_bigint::BigInt::one() << shift;
+            num_rational::BigRational::new(num_bigint::BigInt::from(mantissa), den)
         };
 
         Ok(Self::from_number(number::Rational::from_big(big)))
@@ -213,19 +211,19 @@ impl Rational {
         self.inner.as_ratio_i128()
     }
 
-    /// Returns an exact [`BigRational`] copy.
+    /// Returns an exact [`num_rational::BigRational`] copy.
     #[cfg(feature = "num-rational-interop")]
     #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
     #[must_use]
-    pub fn to_big(&self) -> BigRational {
+    pub fn to_big(&self) -> num_rational::BigRational {
         self.inner.to_big_rational()
     }
 
-    /// Consumes `self` into a [`BigRational`].
+    /// Consumes `self` into a [`num_rational::BigRational`].
     #[cfg(feature = "num-rational-interop")]
     #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
     #[must_use]
-    pub fn into_big(self) -> BigRational {
+    pub fn into_big(self) -> num_rational::BigRational {
         self.inner.into_big_rational()
     }
 
@@ -267,8 +265,8 @@ impl Rational {
         let negative = big.is_negative();
         let numer = big.numer().abs();
         let mut rem_den = big.denom().clone();
-        let two = BigInt::from(2_u8);
-        let five = BigInt::from(5_u8);
+        let two = num_bigint::BigInt::from(2_u8);
+        let five = num_bigint::BigInt::from(5_u8);
 
         let mut pow2 = 0_usize;
         while (&rem_den % &two).is_zero() {
@@ -402,23 +400,23 @@ impl_rational_from_int!(
 
 #[cfg(feature = "num-rational-interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
-impl From<BigRational> for Rational {
-    fn from(value: BigRational) -> Self {
+impl From<num_rational::BigRational> for Rational {
+    fn from(value: num_rational::BigRational) -> Self {
         Self::from_big(value)
     }
 }
 
 #[cfg(feature = "num-rational-interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
-impl From<&BigRational> for Rational {
-    fn from(value: &BigRational) -> Self {
+impl From<&num_rational::BigRational> for Rational {
+    fn from(value: &num_rational::BigRational) -> Self {
         Self::from_big(value.clone())
     }
 }
 
 #[cfg(feature = "num-rational-interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
-impl From<Rational> for BigRational {
+impl From<Rational> for num_rational::BigRational {
     fn from(value: Rational) -> Self {
         value.into_big()
     }
@@ -426,7 +424,7 @@ impl From<Rational> for BigRational {
 
 #[cfg(feature = "num-rational-interop")]
 #[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
-impl From<&Rational> for BigRational {
+impl From<&Rational> for num_rational::BigRational {
     fn from(value: &Rational) -> Self {
         value.to_big()
     }
@@ -438,8 +436,10 @@ impl FromStr for Rational {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
         if let Some((num_str, den_str)) = trimmed.split_once('/') {
-            let num = BigInt::from_str(num_str.trim()).map_err(|_| NumericError::InvalidSyntax)?;
-            let den = BigInt::from_str(den_str.trim()).map_err(|_| NumericError::InvalidSyntax)?;
+            let num = num_bigint::BigInt::from_str(num_str.trim())
+                .map_err(|_| NumericError::InvalidSyntax)?;
+            let den = num_bigint::BigInt::from_str(den_str.trim())
+                .map_err(|_| NumericError::InvalidSyntax)?;
             return number::Rational::from_bigint_parts(num, den)
                 .map(Self::from_number)
                 .map_err(|_| NumericError::ZeroDenominator);

@@ -1,22 +1,20 @@
-//! Validation, scaling helpers, hold-row emission, and finalization for [`Builder`].
+//! Validation, scaling helpers, hold-row emission, and finalization for [`super::Builder`].
 
-use num_bigint::BigInt;
 use num_traits::ToPrimitive as _;
 
 use milp_exact::number;
 
-use super::{Builder, Error, PendingLevel};
 use crate::problem::{self, column, constraint, metadata, objective, scalar};
 use crate::{domain, invariant, raw, scale};
 
-impl Builder {
+impl super::Builder {
     /// Validates all cross-structure invariants and finalizes the builder into an immutable
     /// [`problem::Problem`].
-    pub fn build(mut self) -> Result<problem::Problem, Error> {
+    pub fn build(mut self) -> Result<problem::Problem, super::Error> {
         if let Some(ref prio) = self.metadata.priorities
             && prio.classes().len() != self.matrix.columns.len()
         {
-            return Err(Error::InvalidPriorities);
+            return Err(super::Error::InvalidPriorities);
         }
         for ann in &self.metadata.annotations {
             let valid_len = match ann.target() {
@@ -28,14 +26,14 @@ impl Builder {
                 }
             };
             if !valid_len {
-                return Err(Error::InvalidAnnotation);
+                return Err(super::Error::InvalidAnnotation);
             }
         }
 
         let one = number::Rational::one();
         let mut needs_rescale = self.matrix.col_scales.iter().any(|s| *s != one);
         for pending in &self.objectives.levels {
-            if let PendingLevel::Scalar {
+            if let super::PendingLevel::Scalar {
                 sense,
                 constant,
                 sigma,
@@ -56,14 +54,14 @@ impl Builder {
         for (idx, pending) in self.objectives.levels.into_iter().enumerate() {
             let is_last = idx + 1 == num_levels;
             match pending {
-                PendingLevel::Raw(lvl) => {
+                super::PendingLevel::Raw(lvl) => {
                     let expected_pos = if is_last {
                         objective::Position::Last
                     } else {
                         objective::Position::Earlier
                     };
                     if lvl.position() != expected_pos {
-                        return Err(Error::InvalidLevel {
+                        return Err(super::Error::InvalidLevel {
                             reason: "raw level positions must mark Earlier before final Last",
                         });
                     }
@@ -76,7 +74,7 @@ impl Builder {
                     }
                     resolved_levels.push(lvl);
                 }
-                PendingLevel::Scalar {
+                super::PendingLevel::Scalar {
                     objective,
                     sense,
                     constant,
@@ -91,13 +89,13 @@ impl Builder {
                     let offset = if needs_rescale {
                         0
                     } else {
-                        constant.as_i128().ok_or(Error::Overflow)?
+                        constant.as_i128().ok_or(super::Error::Overflow)?
                     };
                     let terms = self
                         .objectives
                         .objectives
                         .get(objective.slot())
-                        .ok_or(Error::UnknownObjective(objective))?
+                        .ok_or(super::Error::UnknownObjective(objective))?
                         .terms()
                         .to_vec();
                     let grid = problem::derive_grid(&self.matrix.columns, &terms, offset);
@@ -155,7 +153,10 @@ impl Builder {
         Ok(built)
     }
 
-    pub(super) fn terms_have_unit_scale(&self, terms: &[(column::Id, i64)]) -> Result<bool, Error> {
+    pub(super) fn terms_have_unit_scale(
+        &self,
+        terms: &[(column::Id, i64)],
+    ) -> Result<bool, super::Error> {
         let one = number::Rational::one();
         let mut all_unit = true;
         for &(id, _) in terms {
@@ -163,7 +164,7 @@ impl Builder {
                 .matrix
                 .col_scales
                 .get(id.slot())
-                .ok_or(Error::UnknownColumn(id))?;
+                .ok_or(super::Error::UnknownColumn(id))?;
             if *scale != one {
                 all_unit = false;
             }
@@ -175,37 +176,38 @@ impl Builder {
     pub(super) fn scale_terms_to_rational<T: scalar::Scalar>(
         &self,
         terms: impl IntoIterator<Item = (column::Id, T)>,
-    ) -> Result<Vec<(column::Id, number::Rational)>, Error> {
+    ) -> Result<Vec<(column::Id, number::Rational)>, super::Error> {
         let mut out = Vec::new();
         for (id, val) in terms {
             let col_scale = self
                 .matrix
                 .col_scales
                 .get(id.slot())
-                .ok_or(Error::UnknownColumn(id))?;
+                .ok_or(super::Error::UnknownColumn(id))?;
             let rat = scalar::into_scalar_value(val).into_rational();
             if rat.is_zero() {
                 continue;
             }
-            let scaled =
-                rat.checked_div(col_scale)
-                    .ok_or(Error::Invariant(invariant::Error::new(
-                        &"builder::col_scale",
-                    )))?;
+            let scaled = rat.checked_div(col_scale).ok_or(super::Error::Invariant(
+                invariant::Error::new(&"builder::col_scale"),
+            ))?;
             out.push((id, scaled));
         }
 
         Ok(out)
     }
 
-    pub(super) fn validate_indicator_literal(&self, literal: column::Id) -> Result<(), Error> {
+    pub(super) fn validate_indicator_literal(
+        &self,
+        literal: column::Id,
+    ) -> Result<(), super::Error> {
         let switch = self
             .matrix
             .columns
             .get(literal.slot())
-            .ok_or(Error::UnknownColumn(literal))?;
+            .ok_or(super::Error::UnknownColumn(literal))?;
         if !switch.is_binary_domain() {
-            return Err(Error::InvalidIndicator {
+            return Err(super::Error::InvalidIndicator {
                 reason: "indicator literal must be an integer variable within [0, 1]",
             });
         }
@@ -218,16 +220,16 @@ impl Builder {
         terms: Vec<(column::Id, i64)>,
         range: domain::Range,
         origin: constraint::Origin,
-    ) -> Result<constraint::Id, Error> {
+    ) -> Result<constraint::Id, super::Error> {
         let at = || invariant::Error::new(&"builder::linear");
         for &(_, coeff) in &terms {
             if coeff != 0 && !domain::Coefficient::admits(i128::from(coeff)) {
-                return Err(Error::CoefficientOutOfRange);
+                return Err(super::Error::CoefficientOutOfRange);
             }
         }
         let activity = constraint::Activity::of(&terms, &self.matrix.columns).ok_or_else(at)?;
         if !activity.meets(range) {
-            return Err(Error::Unreachable);
+            return Err(super::Error::Unreachable);
         }
 
         self.push_constraint(constraint::Constraint::linear(
@@ -239,7 +241,7 @@ impl Builder {
     pub(super) fn push_constraint(
         &mut self,
         constraint: constraint::Constraint,
-    ) -> Result<constraint::Id, Error> {
+    ) -> Result<constraint::Id, super::Error> {
         let slot = u32::try_from(self.matrix.constraints.len())
             .map_err(|_| invariant::Error::new(&"builder::push_constraint"))?;
         self.matrix.constraints.push(constraint);
@@ -248,13 +250,15 @@ impl Builder {
     }
 }
 
-pub(super) fn big_to_side(value: Option<&BigInt>) -> Result<column::Side, Error> {
+pub(super) fn big_to_side(
+    value: Option<&num_bigint::BigInt>,
+) -> Result<column::Side, super::Error> {
     let Some(v) = value else {
         return Ok(column::Side::Free);
     };
-    let bound = v.to_i64().ok_or(Error::BoundOutOfRange)?;
+    let bound = v.to_i64().ok_or(super::Error::BoundOutOfRange)?;
     if !domain::Bounds::admits(i128::from(bound)) {
-        return Err(Error::BoundOutOfRange);
+        return Err(super::Error::BoundOutOfRange);
     }
 
     Ok(column::Side::Finite(bound))
@@ -265,7 +269,7 @@ fn maybe_add_hold_row(
     columns: &[column::Column],
     level_id: objective::LevelId,
     terms: &[(column::Id, i64)],
-) -> Result<Option<constraint::Id>, Error> {
+) -> Result<Option<constraint::Id>, super::Error> {
     let mut max_act: i128 = 0;
     for &(col, coeff) in terms {
         let Some(info) = columns.get(col.slot()) else {

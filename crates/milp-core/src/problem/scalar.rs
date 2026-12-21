@@ -3,8 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
@@ -291,7 +289,7 @@ pub fn clear_rational_linear<K: Copy + Ord>(
         return Err(ScalarError::CrossedRange);
     }
 
-    let mut combined: BTreeMap<K, BigRational> = BTreeMap::new();
+    let mut combined: BTreeMap<K, num_rational::BigRational> = BTreeMap::new();
     for (key, coeff) in terms {
         if coeff.is_zero() {
             continue;
@@ -314,7 +312,7 @@ pub fn clear_rational_linear<K: Copy + Ord>(
             .chain(upper_big.as_ref()),
     );
 
-    let scaled_terms: Vec<(K, BigInt)> = combined
+    let scaled_terms: Vec<(K, num_bigint::BigInt)> = combined
         .into_iter()
         .map(|(k, v)| (k, rational::Rational::scale_to(&v, &common_den)))
         .collect();
@@ -325,7 +323,7 @@ pub fn clear_rational_linear<K: Copy + Ord>(
         .as_ref()
         .map(|v| rational::Rational::scale_to(v, &common_den));
 
-    let mut gcd = BigInt::zero();
+    let mut gcd = num_bigint::BigInt::zero();
     for (_, val) in &scaled_terms {
         gcd = integer::gcd_bigint(&gcd, val);
     }
@@ -337,11 +335,11 @@ pub fn clear_rational_linear<K: Copy + Ord>(
     }
 
     let (divisor, scale) = if gcd.is_zero() {
-        (BigInt::one(), number::Rational::one())
+        (num_bigint::BigInt::one(), number::Rational::one())
     } else {
         (
             gcd.clone(),
-            number::Rational::from_big(BigRational::new(common_den, gcd)),
+            number::Rational::from_big(num_rational::BigRational::new(common_den, gcd)),
         )
     };
 

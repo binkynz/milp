@@ -6,14 +6,13 @@ use std::collections::BTreeMap;
 use milp_core::problem::column;
 use milp_exact::integer;
 
-use super::{AGGR_CHAIN_DEPTH, BOUND_DIST_EPS, PartnerBuckets, score_aggregated_candidate};
 use crate::env as separate;
 
 pub(super) fn aggregate_seed(
     env: &separate::SeparationEnv<'_>,
     seed: &separate::BaseInequality,
     bases: &[separate::BaseInequality],
-    index: &BTreeMap<column::Id, PartnerBuckets>,
+    index: &BTreeMap<column::Id, super::PartnerBuckets>,
     work: &mut u64,
     seed_deadline: u64,
 ) -> Option<separate::BaseInequality> {
@@ -21,7 +20,7 @@ pub(super) fn aggregate_seed(
     let mut used = Vec::new();
     let mut best_overall: Option<(f64, separate::BaseInequality)> = None;
 
-    for _step in 0..AGGR_CHAIN_DEPTH {
+    for _step in 0..super::AGGR_CHAIN_DEPTH {
         if *work >= seed_deadline || env.is_cancelled() {
             break;
         }
@@ -143,8 +142,13 @@ pub(super) fn aggregate_seed(
                     rows: next_rows,
                     validity: joined_val,
                 };
-                let (eff_sq, bad_after) =
-                    score_aggregated_candidate(env, bases, &cand_base, work, target_deadline);
+                let (eff_sq, bad_after) = super::score_aggregated_candidate(
+                    env,
+                    bases,
+                    &cand_base,
+                    work,
+                    target_deadline,
+                );
                 let cand_len = cand_base.derivation.len();
                 let replace = best_step
                     .as_ref()
@@ -196,5 +200,5 @@ pub(super) fn continuous_penalty(
     let dist_hi = hi.map_or(f64::INFINITY, |u| ((u as f64) - val).max(0.0));
     let min_dist = dist_lo.min(dist_hi);
 
-    (min_dist > BOUND_DIST_EPS).then_some((false, min_dist))
+    (min_dist > super::BOUND_DIST_EPS).then_some((false, min_dist))
 }

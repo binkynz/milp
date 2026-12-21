@@ -1,8 +1,7 @@
 //! Lossless inverse and forward rescaling maps between scaled integer coordinates and
 //! [`raw::RawModel`].
 
-use num_bigint::BigInt;
-use num_traits::{One, Signed, ToPrimitive, Zero};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::{integer, number};
 
@@ -243,7 +242,7 @@ impl Rescale {
         scaled_ray: &[number::Rational],
     ) -> Result<Vec<i128>, scale::ScaleError> {
         let unscaled = self.unscale_ray(scaled_ray)?;
-        let mut lcm_den = BigInt::one();
+        let mut lcm_den = num_bigint::BigInt::one();
         let mut rationals = Vec::with_capacity(unscaled.len());
 
         for val in unscaled {
@@ -255,10 +254,10 @@ impl Rescale {
         }
 
         let mut scaled_nums = Vec::with_capacity(rationals.len());
-        let mut g = BigInt::zero();
+        let mut g = num_bigint::BigInt::zero();
         for big in rationals {
             if big.is_zero() {
-                scaled_nums.push(BigInt::zero());
+                scaled_nums.push(num_bigint::BigInt::zero());
                 continue;
             }
             let factor = &lcm_den / big.denom();

@@ -3,7 +3,6 @@
 
 use std::num::NonZeroU32;
 
-use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _};
 use thiserror::Error;
 
@@ -267,8 +266,8 @@ impl Slack {
                 if big.is_negative() {
                     return Err(HoldRuleError::NegativeSlack);
                 }
-                let n = BigInt::to_i128(big.numer()).ok_or(HoldRuleError::Overflow)?;
-                let d = BigInt::to_i128(big.denom()).ok_or(HoldRuleError::Overflow)?;
+                let n = num_bigint::BigInt::to_i128(big.numer()).ok_or(HoldRuleError::Overflow)?;
+                let d = num_bigint::BigInt::to_i128(big.denom()).ok_or(HoldRuleError::Overflow)?;
                 (n, d)
             }
         };

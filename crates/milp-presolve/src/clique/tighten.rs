@@ -3,9 +3,9 @@
 use milp_core::{clock, problem, space};
 use milp_model::kernel;
 
-use super::coeff::{assign_row_clique_groups, compute_clique_row_span, tighten_row_coefficients};
-use super::cover::ceil_log2;
-use super::fix::{apply_clique_group_fixings, apply_non_clique_implied_bounds};
+use super::coeff;
+use super::cover;
+use super::fix;
 use crate::{record, working};
 
 pub(super) struct CliqueRowGroup {
@@ -125,7 +125,7 @@ pub(super) fn tighten_with_cliques(
             u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(1),
         );
 
-        let Some(groups) = assign_row_clique_groups(
+        let Some(groups) = coeff::assign_row_clique_groups(
             ws,
             row.orig_id,
             &row.terms,
@@ -219,7 +219,7 @@ pub(super) fn tighten_with_cliques(
         if !cliques_stale
             && !clock::CancelToken::any_cancelled(cancel)
             && !clock.is_frame_expired()
-            && tighten_row_coefficients(ws, r_idx, &col_cliques, cliques, cancel, clock)
+            && coeff::tighten_row_coefficients(ws, r_idx, &col_cliques, cliques, cancel, clock)
         {
             progress = true;
             cliques_stale = true;
@@ -261,7 +261,7 @@ pub(super) fn tighten_with_gub_links(
             u64::try_from(
                 row.terms
                     .len()
-                    .saturating_mul(ceil_log2(rec.members.len()))
+                    .saturating_mul(cover::ceil_log2(rec.members.len()))
                     .div_ceil(8)
                     .max(1),
             )
@@ -327,7 +327,7 @@ pub(super) fn tighten_row_by_groups(
     }
 
     let Some((clique_least, open_least, clique_most, open_most)) =
-        compute_clique_row_span(ws, &row.terms, &term_group, groups)
+        coeff::compute_clique_row_span(ws, &row.terms, &term_group, groups)
     else {
         return Ok(None);
     };
@@ -363,7 +363,7 @@ pub(super) fn tighten_row_by_groups(
     }
 
     // Tighten clique literals and non-clique integer columns using clique-tightened bounds.
-    let fixed = apply_clique_group_fixings(
+    let fixed = fix::apply_clique_group_fixings(
         ws,
         row,
         groups,
@@ -372,7 +372,7 @@ pub(super) fn tighten_row_by_groups(
         clique_most,
         open_most,
     )?;
-    let bounded = apply_non_clique_implied_bounds(
+    let bounded = fix::apply_non_clique_implied_bounds(
         ws,
         row,
         &term_group,

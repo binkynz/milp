@@ -2,8 +2,6 @@
 
 use std::time::Instant;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _};
 
 use milp::{check, exact, exec, model, options, outcome};
@@ -381,12 +379,12 @@ fn compute_multilevel_rel_gap(
     let obj = last_rec.objective.as_ref()?.to_big();
     let bnd = last_rec.dual_bound.as_ref()?.to_big();
     let diff = (&obj - &bnd).abs();
-    let one = BigRational::from_integer(BigInt::from(1));
+    let one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
     let denom = obj.abs().max(one);
     (diff / denom).to_f64().filter(|g| g.is_finite())
 }
 
-fn fmt_big_rat(v: Option<&BigRational>) -> String {
+fn fmt_big_rat(v: Option<&num_rational::BigRational>) -> String {
     match v {
         None => "-".to_owned(),
         Some(r) if r.is_integer() => r.numer().to_string(),

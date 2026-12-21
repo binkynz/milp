@@ -1,6 +1,6 @@
 //! Little-endian Karatsuba and schoolbook polynomial multiplication modulo `P^k`.
 
-use super::{div_rem_p, modular};
+use super::modular;
 
 const KARA_LEAF: usize = 32;
 
@@ -102,7 +102,7 @@ fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
         && let (Some(&a_top), Some(&b_top), Some(last)) = (a1.first(), b1.first(), out.last_mut())
     {
         let prod = u128::from(a_top) * u128::from(b_top);
-        let (_, term) = div_rem_p::<P>(prod);
+        let (_, term) = super::div_rem_p::<P>(prod);
         let mut sum = *last + term;
         if sum >= P::PRIME {
             sum -= P::PRIME;
@@ -129,7 +129,7 @@ fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [
         }
         let mut carry = 0_u128;
         for (slot, &sum) in out.iter_mut().zip(&acc) {
-            let (q, rem) = div_rem_p::<P>(sum + carry);
+            let (q, rem) = super::div_rem_p::<P>(sum + carry);
             *slot = rem;
             carry = q;
         }
@@ -140,7 +140,7 @@ fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [
         let j_lo = (t + 1).saturating_sub(a.len());
         let j_hi = (t + 1).min(b.len());
         if j_lo >= j_hi {
-            let (q, rem) = div_rem_p::<P>(carry);
+            let (q, rem) = super::div_rem_p::<P>(carry);
             *slot = rem;
             carry = q;
             continue;
@@ -153,7 +153,7 @@ fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [
                 acc += u128::from(av) * u128::from(bv);
             }
         }
-        let (q, rem) = div_rem_p::<P>(acc);
+        let (q, rem) = super::div_rem_p::<P>(acc);
         *slot = rem;
         carry = q;
     }

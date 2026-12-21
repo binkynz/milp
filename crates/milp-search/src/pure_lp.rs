@@ -74,12 +74,6 @@ impl PureLpResult {
 }
 
 pub(crate) use self::eligibility::is_pure_lp_eligible;
-use self::feasibility::{prove_primal_feasibility, unbounded_pure_lp_result};
-use self::helpers::{
-    Allowance, build_optimality_witness, exact_bound_to_rational, stopped_result, strongest_dual,
-    verify_or_convert_primals,
-};
-use self::ray::detect_unbounded_ray_with_confirmation;
 pub(crate) use self::ray::{
     detect_unbounded_ray_with_held_levels, original_ray_at_with_held_levels,
 };
@@ -117,7 +111,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(mip_policy, global_clock, cancel)
     {
-        return Ok(stopped_result(
+        return Ok(helpers::stopped_result(
             active_level,
             reason,
             None,
@@ -138,7 +132,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(mip_policy, global_clock, cancel)
     {
-        return Ok(stopped_result(
+        return Ok(helpers::stopped_result(
             active_level,
             reason,
             None,
@@ -151,7 +145,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
     // and global work budgets only, not by the per-node work cap.
     let remaining = search::remaining_work_sub_ticks(mip_policy, global_clock);
     let mut req = root_cuts::root_lp_request(mip_policy, problem.constraints().len(), remaining);
-    let allowance = Allowance {
+    let allowance = helpers::Allowance {
         cap: (mip_policy.search.budgets.root_stage_cap.is_some() || remaining.is_some())
             .then_some(req.work),
         start: global_clock.cumulative_sub_ticks(),
@@ -243,7 +237,7 @@ struct Dispatch<'a> {
     lowered: &'a direct::LoweredModel,
     mip_policy: &'a policy::MipPolicy,
     cancel: Option<&'a clock::CancelToken>,
-    allowance: Allowance,
+    allowance: helpers::Allowance,
 }
 
 /// Solves `lp` under `req` and charges the work to `global_clock`.
@@ -297,8 +291,9 @@ fn settle(
             safe_bound, primal, ..
         } => {
             if clock::CancelToken::any_cancelled(cancel) {
-                let dual = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
-                return Ok(stopped_result(
+                let dual =
+                    safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+                return Ok(helpers::stopped_result(
                     active_level,
                     clock::StopReason::Cancelled,
                     dual,
@@ -313,7 +308,7 @@ fn settle(
             // via ray-shifted feasibility).
             if safe_bound.is_none()
                 && !problem.boxed()
-                && let Some((ray, ray_vc)) = detect_unbounded_ray_with_confirmation(
+                && let Some((ray, ray_vc)) = ray::detect_unbounded_ray_with_confirmation(
                     problem,
                     active_level,
                     held_levels,
@@ -374,14 +369,14 @@ fn settle(
                 if current_feasible {
                     let rd = work_clock.take_delta();
                     global_clock.merge_deltas([rd]);
-                    return Ok(unbounded_pure_lp_result(
+                    return Ok(feasibility::unbounded_pure_lp_result(
                         active_level,
                         ray,
                         saved_basis,
                         global_clock.level_sub_ticks(),
                     ));
                 }
-                let feas = prove_primal_feasibility(
+                let feas = feasibility::prove_primal_feasibility(
                     dispatch,
                     saved_basis,
                     ray,
@@ -396,11 +391,12 @@ fn settle(
             if lp.last_vertex_confirmation()
                 != simplex_solve::solution::VertexConfirmation::Confirmed
             {
-                let dual = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
+                let dual =
+                    safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
                 let rd = work_clock.take_delta();
                 global_clock.merge_deltas([rd]);
                 let stop = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
-                return Ok(stopped_result(
+                return Ok(helpers::stopped_result(
                     active_level,
                     stop,
                     dual,
@@ -424,7 +420,7 @@ fn settle(
                 }
                 completion::CompletionStatus::Infeasible
                 | completion::CompletionStatus::Undecided => {
-                    candidate::CandidatePoint::OriginalRational(verify_or_convert_primals(
+                    candidate::CandidatePoint::OriginalRational(helpers::verify_or_convert_primals(
                         problem, &primal,
                     )?)
                 }
@@ -448,7 +444,8 @@ fn settle(
             let eval_delta = work_clock.take_delta();
             global_clock.merge_deltas([eval_delta]);
 
-            let safe_rat = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
+            let safe_rat =
+                safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
             // A dyadic safe bound cannot reach a non-dyadic optimum and is missing when an
             // unboxed column or steered row blocks it; the exact duals of the basis then bound the
             // level, and never close optimality without a proven dual bound reaching the vertex.
@@ -463,11 +460,11 @@ fn settle(
                 .map(|raw| ctx.objective.snap_rational_to_lattice(&raw))
             };
             let Some(inc_state) = check_res.incumbent else {
-                let dual = strongest_dual(safe_rat, None, exact_dual);
+                let dual = helpers::strongest_dual(safe_rat, None, exact_dual);
                 let polish_delta = work_clock.take_delta();
                 global_clock.merge_deltas([polish_delta]);
                 let stop = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
-                return Ok(stopped_result(
+                return Ok(helpers::stopped_result(
                     active_level,
                     stop,
                     dual,
@@ -477,7 +474,7 @@ fn settle(
             };
 
             let exact_obj = inc_state.candidate.active_value.clone();
-            let dual = strongest_dual(safe_rat, Some(&exact_obj), exact_dual);
+            let dual = helpers::strongest_dual(safe_rat, Some(&exact_obj), exact_dual);
             let verified_dual_gap = dual.as_ref().is_some_and(|b| b >= &exact_obj);
             let polish_delta = work_clock.take_delta();
             global_clock.merge_deltas([polish_delta]);
@@ -502,7 +499,7 @@ fn settle(
             );
 
             if verified_dual_gap {
-                let opt_witness = build_optimality_witness(
+                let opt_witness = helpers::build_optimality_witness(
                     problem,
                     &inc_state.candidate,
                     active_level,
@@ -569,7 +566,7 @@ fn settle(
                     &mut work_clock,
                 )
             {
-                let feas = prove_primal_feasibility(
+                let feas = feasibility::prove_primal_feasibility(
                     dispatch,
                     saved_basis,
                     ray,
@@ -582,7 +579,7 @@ fn settle(
             }
             let rd = work_clock.take_delta();
             global_clock.merge_deltas([rd]);
-            Ok(stopped_result(
+            Ok(helpers::stopped_result(
                 active_level,
                 clock::StopReason::Fault,
                 None,
@@ -608,8 +605,8 @@ fn settle(
             reduced_costs: None,
         }),
         session::LpOutcome::Cutoff { safe_bound } => {
-            let dual = exact_bound_to_rational(problem, active_level, safe_bound);
-            Ok(stopped_result(
+            let dual = helpers::exact_bound_to_rational(problem, active_level, safe_bound);
+            Ok(helpers::stopped_result(
                 active_level,
                 clock::StopReason::WorkLimit,
                 Some(dual),
@@ -618,13 +615,13 @@ fn settle(
             ))
         }
         session::LpOutcome::Unsolved { cause, bound } => {
-            let dual = bound.map(|b| exact_bound_to_rational(problem, active_level, b));
+            let dual = bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
             let reason = match cause {
                 simplex_solve::Cause::Cancelled => clock::StopReason::Cancelled,
                 simplex_solve::Cause::Budget => clock::StopReason::WorkLimit,
                 _ => clock::StopReason::Fault,
             };
-            Ok(stopped_result(
+            Ok(helpers::stopped_result(
                 active_level,
                 reason,
                 dual,
@@ -731,7 +728,7 @@ mod tests {
         let obj = number::Rational::from(3_i128);
         let below = number::Rational::from(2_i128);
         let closed = |safe: Option<&number::Rational>, exact: Option<&number::Rational>| {
-            super::strongest_dual(safe.cloned(), Some(&obj), || exact.cloned())
+            super::helpers::strongest_dual(safe.cloned(), Some(&obj), || exact.cloned())
                 .is_some_and(|b| b >= obj)
         };
         // No safe or exact dual bound reaching `obj` proves optimality.
@@ -748,7 +745,7 @@ mod tests {
         let low = number::Rational::from(1_i128);
         let high = number::Rational::from(2_i128);
         let best = |safe: Option<&number::Rational>, exact: Option<&number::Rational>| {
-            super::strongest_dual(safe.cloned(), None, || exact.cloned())
+            super::helpers::strongest_dual(safe.cloned(), None, || exact.cloned())
         };
         assert_eq!(best(Some(&low), Some(&high)), Some(high.clone()));
         assert_eq!(best(Some(&high), Some(&low)), Some(high.clone()));
@@ -765,7 +762,7 @@ mod tests {
         for cap in [1_u64, 1 << 10, 1 << 30] {
             let budget = policy::DetBudget::from_sub_ticks(cap);
             let cap = budget.sub_ticks();
-            let allowance = super::Allowance {
+            let allowance = super::helpers::Allowance {
                 cap: Some(budget),
                 start: 0,
             };
@@ -774,7 +771,7 @@ mod tests {
             assert!(!allowance.exhausted(&below));
             assert!(allowance.exhausted(&at));
         }
-        let uncapped = super::Allowance {
+        let uncapped = super::helpers::Allowance {
             cap: None,
             start: 0,
         };

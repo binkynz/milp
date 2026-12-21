@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use num_bigint::BigInt;
 use proptest::prelude::*;
 
 use milp_exact::{decimal, number};
@@ -473,11 +472,11 @@ fn integer_columns_past_the_coefficient_limit_are_refused_at_their_least_value()
             dec("3"),
         )];
         let model = raw::RawModel::new("floor", cols, rows, objs).unwrap();
-        let least = BigInt::from(10_u32).pow(digits) + 1_u32;
+        let least = num_bigint::BigInt::from(10_u32).pow(digits) + 1_u32;
 
         let scaled = scale::ExactScaler::exact().scale(&model, None);
 
-        if least <= BigInt::from(domain::COEFFICIENT_LIMIT) {
+        if least <= num_bigint::BigInt::from(domain::COEFFICIENT_LIMIT) {
             assert!(scaled.is_ok(), "digits {digits}: {scaled:?}");
         } else {
             assert_eq!(

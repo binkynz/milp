@@ -9,7 +9,6 @@ use milp_model::policy;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{model as simplex_model, session as simplex_session};
 
-use super::{is_bounded_non_binary_int, projection_simplex_policy};
 use crate as heur;
 
 #[derive(Clone, Copy, Debug)]
@@ -65,7 +64,7 @@ pub(super) fn build_interior_session(
     let mut pairs: Vec<Option<InteriorPair>> = vec![None; km.num_cols()];
     let mut active_pairs: Vec<(usize, InteriorPair)> = Vec::new();
     for (col_slot, col_spec) in km.columns().iter().enumerate() {
-        if !is_bounded_non_binary_int(col_spec) {
+        if !super::is_bounded_non_binary_int(col_spec) {
             continue;
         }
         let (Some(lo), Some(hi)) = (col_spec.lower.finite(), col_spec.upper.finite()) else {
@@ -205,7 +204,7 @@ pub(super) fn build_interior_session(
     let interior_model = Arc::new(ob.build());
     let mut int_simplex = simplex_session::Session::new(
         Arc::clone(&interior_model),
-        projection_simplex_policy(lp_policy, false),
+        super::projection_simplex_policy(lp_policy, false),
     );
 
     let base_snap = base_simplex.basis(simplex_snapshot::Weights::Drop);
@@ -256,7 +255,7 @@ pub(super) fn build_interior_session(
             // rebuild a fresh session so a rejected restore never leaves partial state.
             int_simplex = simplex_session::Session::new(
                 Arc::clone(&interior_model),
-                projection_simplex_policy(lp_policy, false),
+                super::projection_simplex_policy(lp_policy, false),
             );
         }
     }

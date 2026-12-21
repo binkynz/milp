@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 
 use milp_core::problem::column;
 use milp_core::{domain, row_origin};
-use milp_cuts::TableauRowMapping;
-use milp_cuts::env::ActiveCutSnapshot;
-use milp_cuts::pool::{self, CutPool, PoolEntry};
+use milp_cuts::env;
+use milp_cuts::pool;
 use milp_model::kernel::cut;
 use milp_model::lp_bridge::{basis, session};
 
@@ -37,11 +36,11 @@ pub(crate) struct AppliedCut {
 }
 
 /// Builds borrowed [`ActiveCutSnapshot`] views for active [`PoolEntry`] records.
-pub(crate) fn active_snapshots(entries: &[PoolEntry]) -> Vec<ActiveCutSnapshot<'_>> {
+pub(crate) fn active_snapshots(entries: &[pool::PoolEntry]) -> Vec<env::ActiveCutSnapshot<'_>> {
     entries
         .iter()
         .map(|entry| {
-            ActiveCutSnapshot::new(
+            env::ActiveCutSnapshot::new(
                 entry.row_ref(),
                 Some(entry.cut()),
                 Some(entry.cut().proof()),
@@ -53,14 +52,14 @@ pub(crate) fn active_snapshots(entries: &[PoolEntry]) -> Vec<ActiveCutSnapshot<'
 
 /// Builds a [`TableauRowMapping`] from explicit `(DynamicRowId, PoolEntry)` pairs.
 pub(crate) fn tableau_mapping_from_pairs(
-    entries: &[(basis::DynamicRowId, PoolEntry)],
-) -> TableauRowMapping<'_> {
+    entries: &[(basis::DynamicRowId, pool::PoolEntry)],
+) -> milp_cuts::TableauRowMapping<'_> {
     let rows = entries
         .iter()
         .map(|(dyn_id, entry)| {
             (
                 *dyn_id,
-                ActiveCutSnapshot::new(
+                env::ActiveCutSnapshot::new(
                     entry.row_ref(),
                     Some(entry.cut()),
                     Some(entry.cut().proof()),
@@ -69,15 +68,15 @@ pub(crate) fn tableau_mapping_from_pairs(
             )
         })
         .collect();
-    TableauRowMapping::new(rows)
+    milp_cuts::TableauRowMapping::new(rows)
 }
 
 /// Builds a [`TableauRowMapping`] by matching live LP dynamic rows against active pool entries
 /// by canonical `(terms, upper)` signature.
 pub(crate) fn tableau_mapping_by_signature<'a>(
-    active_entries: &'a [PoolEntry],
+    active_entries: &'a [pool::PoolEntry],
     active_dyn_rows: Vec<session::ActiveDynamicCutRow<'_>>,
-) -> TableauRowMapping<'a> {
+) -> milp_cuts::TableauRowMapping<'a> {
     type CutSignature<'b> = (&'b [(column::Id, i64)], i64);
 
     let mut active_by_sig: BTreeMap<CutSignature<'_>, usize> = BTreeMap::new();
@@ -96,7 +95,7 @@ pub(crate) fn tableau_mapping_by_signature<'a>(
             let entry = active_entries.get(idx)?;
             Some((
                 row.row_id,
-                ActiveCutSnapshot::new(
+                env::ActiveCutSnapshot::new(
                     entry.row_ref(),
                     Some(entry.cut()),
                     Some(entry.cut().proof()),
@@ -105,7 +104,7 @@ pub(crate) fn tableau_mapping_by_signature<'a>(
             ))
         })
         .collect();
-    TableauRowMapping::new(mapping_rows)
+    milp_cuts::TableauRowMapping::new(mapping_rows)
 }
 
 /// Computes remaining active LP cut nonzero headroom under `active_cut_nnz_hard_cap(initial_nnz)`.
@@ -117,7 +116,7 @@ pub(crate) const fn hard_nnz_headroom(initial_nnz: usize, dyn_nnz_now: usize) ->
 /// Merges re-activated `pool_hits` and newly separated `accepted` cuts into one bounded batch
 /// respecting `nnz_cap`, invoking `accept_ref` to enforce caller-side deduplication.
 pub(crate) fn collect_bounded_batch(
-    cut_pool: &mut CutPool,
+    cut_pool: &mut pool::CutPool,
     pool_hits: &[pool::StampedRowRef],
     accepted: &[cut::Cut],
     pool_refs: &[pool::StampedRowRef],
@@ -181,7 +180,7 @@ pub(crate) fn collect_bounded_batch(
 /// [`session::SessionError::CutRejected`].
 pub(crate) fn append_and_bind(
     lp: &mut session::LpSession,
-    cut_pool: &mut CutPool,
+    cut_pool: &mut pool::CutPool,
     batch: Vec<QueuedCut>,
 ) -> Result<Vec<AppliedCut>, session::SessionError> {
     if batch.is_empty() {

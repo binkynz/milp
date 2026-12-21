@@ -9,17 +9,10 @@ use milp_model::kernel::{cert_policy, metrics};
 use milp_model::policy;
 use milp_presolve::postsolve;
 
-use super::metrics_merge::merge_into_metrics;
-use super::records::{
-    LevelCarryover, LevelCertResult, LevelTelemetry, RootStopCarryover, RootStopCert,
-    RootStopOutcomeState, select_surviving_tables,
-};
-use super::root_helpers::{RootStopAccounting, RootStopPayload, finalize_root_stop_result};
-use super::slice_policy::retain_tables;
-use super::{
-    CachedReducedState, ControlledSliceResult, ResumableBlockState, ResumableReadyState,
-    ResumableRootStageState, SingleLevelInput, SingleLevelResult, SolvePhaseMode,
-};
+use super::metrics_merge;
+use super::records;
+use super::root_helpers;
+use super::slice_policy;
 use crate::branch::{self, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
@@ -29,7 +22,7 @@ pub(super) struct RootOutcomeEnv<'a> {
     #[cfg(feature = "vipr")]
     pub(super) prob: &'a Arc<problem::Problem>,
     pub(super) active_level: problem::objective::LevelId,
-    pub(super) mode: SolvePhaseMode,
+    pub(super) mode: super::SolvePhaseMode,
     pub(super) table_retention: restart::TableRetention,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) root_policy: &'a policy::MipPolicy,
@@ -39,7 +32,7 @@ pub(super) struct RootOutcomeEnv<'a> {
 
 pub(super) struct RootOutcomeState {
     pub(super) ctx_arc: Arc<state::LevelContext>,
-    pub(super) input: SingleLevelInput,
+    pub(super) input: super::SingleLevelInput,
     pub(super) fixings_table: reduced_costs::GlobalFixingTable,
     pub(super) initial_postsolve: Arc<postsolve::Postsolve>,
     pub(super) carried_pseudocost_table: Option<Arc<branch::PseudocostTable>>,
@@ -70,7 +63,7 @@ pub(super) fn handle_root_infeasible(
     env: RootOutcomeEnv<'_>,
     st: RootOutcomeState,
     acct: RootOutcomeAccounting,
-) -> Result<ControlledSliceResult, search::SearchError> {
+) -> Result<super::ControlledSliceResult, search::SearchError> {
     let RootOutcomeEnv {
         #[cfg(feature = "vipr")]
         prob,
@@ -118,7 +111,7 @@ pub(super) fn handle_root_infeasible(
     {
         res.cert.vipr_proof = vipr_proof;
     }
-    Ok(ControlledSliceResult {
+    Ok(super::ControlledSliceResult {
         result: res,
         resumable: None,
     })
@@ -130,7 +123,7 @@ pub(super) fn handle_root_unbounded(
     mut acct: RootOutcomeAccounting,
     ray: Option<proof::Ray>,
     incumbent: Option<search::IncumbentRecord>,
-) -> Result<ControlledSliceResult, search::SearchError> {
+) -> Result<super::ControlledSliceResult, search::SearchError> {
     let active_level = env.active_level;
     let mip_policy = env.mip_policy;
     let cert_pol = env.cert_pol;
@@ -176,8 +169,8 @@ pub(super) fn handle_root_unbounded(
             None,
         ),
     };
-    Ok(ControlledSliceResult {
-        result: SingleLevelResult {
+    Ok(super::ControlledSliceResult {
+        result: super::SingleLevelResult {
             outcome: search::LevelOutcome {
                 level: active_level,
                 status,
@@ -191,7 +184,7 @@ pub(super) fn handle_root_unbounded(
             incumbent: final_inc,
             ray: verified_ray,
             optimality: None,
-            carryover: LevelCarryover {
+            carryover: records::LevelCarryover {
                 final_basis: input.clone_state.carried_basis,
                 surviving_cuts: input.clone_state.carried_cuts,
                 surviving_clauses: input.clone_state.carried_clauses,
@@ -202,12 +195,12 @@ pub(super) fn handle_root_unbounded(
                 cached_reduced: None,
             },
             heur_delta,
-            telemetry: LevelTelemetry {
+            telemetry: records::LevelTelemetry {
                 metrics: global_metrics,
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
             },
-            cert: LevelCertResult {
+            cert: records::LevelCertResult {
                 vipr_status: if cert_pol.emit_vipr_certificate {
                     crate::ViprStatus::NotProven
                 } else {
@@ -229,7 +222,7 @@ pub(super) fn handle_root_optimal(
     dual_bound: number::Rational,
     root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     observer: &mut dyn search::SearchObserver,
-) -> Result<ControlledSliceResult, search::SearchError> {
+) -> Result<super::ControlledSliceResult, search::SearchError> {
     let RootOutcomeEnv {
         #[cfg(feature = "vipr")]
         prob,
@@ -300,14 +293,14 @@ pub(super) fn handle_root_optimal(
         crate::ViprStatus::NotRequested
     };
     let inc_obj = final_inc.as_ref().map(|i| i.point.objective.clone());
-    let keep_reduced = retain_tables(table_retention, &ctx_arc);
-    let surviving = select_surviving_tables(
+    let keep_reduced = slice_policy::retain_tables(table_retention, &ctx_arc);
+    let surviving = records::select_surviving_tables(
         keep_reduced,
         input.clone_state,
         &fixings_table,
         active_level,
     );
-    let cached_reduced = Some(CachedReducedState {
+    let cached_reduced = Some(super::CachedReducedState {
         ctx: ctx_arc,
         pseudocost_table: keep_reduced.then_some(carried_pseudocost_table).flatten(),
         orig_fixings: if keep_reduced {
@@ -316,8 +309,8 @@ pub(super) fn handle_root_optimal(
             Vec::new()
         },
     });
-    Ok(ControlledSliceResult {
-        result: SingleLevelResult {
+    Ok(super::ControlledSliceResult {
+        result: super::SingleLevelResult {
             outcome: search::LevelOutcome {
                 level: active_level,
                 status: search::SolveStatus::Optimal,
@@ -331,7 +324,7 @@ pub(super) fn handle_root_optimal(
             incumbent: final_inc,
             ray: None,
             optimality: opt_w,
-            carryover: LevelCarryover {
+            carryover: records::LevelCarryover {
                 final_basis: surviving.final_basis,
                 surviving_cuts: surviving.surviving_cuts,
                 surviving_clauses: surviving.surviving_clauses,
@@ -342,12 +335,12 @@ pub(super) fn handle_root_optimal(
                 cached_reduced,
             },
             heur_delta: acct.heur_delta,
-            telemetry: LevelTelemetry {
+            telemetry: records::LevelTelemetry {
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
                 metrics: acct.global_metrics,
             },
-            cert: LevelCertResult {
+            cert: records::LevelCertResult {
                 vipr_status,
                 #[cfg(feature = "vipr")]
                 vipr_proof,
@@ -363,7 +356,7 @@ pub(super) fn handle_root_stopped(
     mut acct: RootOutcomeAccounting,
     stopped: RootStoppedFields,
     observer: &mut dyn search::SearchObserver,
-) -> Result<ControlledSliceResult, search::SearchError> {
+) -> Result<super::ControlledSliceResult, search::SearchError> {
     let RootOutcomeEnv {
         #[cfg(feature = "vipr")]
         prob,
@@ -400,7 +393,7 @@ pub(super) fn handle_root_stopped(
     #[cfg(feature = "vipr")]
     let mut vipr_recorder = acct.vipr_recorder;
     let merged_inc = commit::merge_inc(initial_incumbent, incumbent);
-    let final_inc = if mode == SolvePhaseMode::Full
+    let final_inc = if mode == super::SolvePhaseMode::Full
         && !matches!(
             reason,
             clock::StopReason::WorkLimit | clock::StopReason::Cancelled
@@ -434,7 +427,7 @@ pub(super) fn handle_root_stopped(
             (Some(lb), Some(inc)) => *lb >= inc.point.objective,
             _ => false,
         };
-    let resumable = if mode != SolvePhaseMode::Full && !gap_closed {
+    let resumable = if mode != super::SolvePhaseMode::Full && !gap_closed {
         suspended.map(|mut susp| {
             susp.incumbent = commit::merge_inc(susp.incumbent, final_inc.clone());
             if let root::RootResumePoint::ParRoot {
@@ -452,8 +445,8 @@ pub(super) fn handle_root_stopped(
             {
                 input.clone_state.carried_basis = Some(bas.clone());
             }
-            merge_into_metrics(&mut prior_metrics, global_metrics);
-            ResumableBlockState::RootStage(Box::new(ResumableRootStageState {
+            metrics_merge::merge_into_metrics(&mut prior_metrics, global_metrics);
+            super::ResumableBlockState::RootStage(Box::new(super::ResumableRootStageState {
                 suspended: *susp,
                 prior_metrics,
                 prior_heur: heur_scheduler.clone(),
@@ -486,24 +479,24 @@ pub(super) fn handle_root_stopped(
     } else {
         None
     };
-    finalize_root_stop_result(
-        RootStopPayload {
+    root_helpers::finalize_root_stop_result(
+        root_helpers::RootStopPayload {
             active_level,
-            outcome: RootStopOutcomeState {
+            outcome: records::RootStopOutcomeState {
                 reason,
                 best_dual_bound,
                 final_inc,
                 infeasible_or_unbounded_ray: inf_or_unb_ray,
                 root_reduced_costs,
             },
-            carryover: RootStopCarryover {
+            carryover: records::RootStopCarryover {
                 initial_postsolve,
                 table_retention,
                 carried_pseudocost_table,
                 carried_orig_fixings,
             },
             resumable,
-            cert: RootStopCert {
+            cert: records::RootStopCert {
                 cert_pol,
                 #[cfg(feature = "vipr")]
                 prob,
@@ -520,7 +513,7 @@ pub(super) fn handle_root_stopped(
         ctx_arc,
         input.clone_state,
         &fixings_table,
-        RootStopAccounting {
+        root_helpers::RootStopAccounting {
             global_metrics: acct.global_metrics,
             heur_delta: acct.heur_delta,
             global_clock: acct.global_clock,
@@ -533,7 +526,7 @@ pub(super) fn handle_root_init_ready(
     st: RootOutcomeState,
     acct: RootOutcomeAccounting,
     ready: Box<root::RootReadyState>,
-) -> Result<ControlledSliceResult, search::SearchError> {
+) -> Result<super::ControlledSliceResult, search::SearchError> {
     let RootOutcomeEnv {
         #[cfg(feature = "vipr")]
         prob,
@@ -579,9 +572,9 @@ pub(super) fn handle_root_init_ready(
         None
     };
     let resumable = if !gap_closed {
-        merge_into_metrics(&mut prior_metrics, &global_metrics);
-        Some(ResumableBlockState::ReadyForTree(Box::new(
-            ResumableReadyState {
+        metrics_merge::merge_into_metrics(&mut prior_metrics, &global_metrics);
+        Some(super::ResumableBlockState::ReadyForTree(Box::new(
+            super::ResumableReadyState {
                 ready: *ready,
                 prior_metrics,
                 prior_heur: heur_scheduler,
@@ -590,24 +583,24 @@ pub(super) fn handle_root_init_ready(
     } else {
         None
     };
-    finalize_root_stop_result(
-        RootStopPayload {
+    root_helpers::finalize_root_stop_result(
+        root_helpers::RootStopPayload {
             active_level,
-            outcome: RootStopOutcomeState {
+            outcome: records::RootStopOutcomeState {
                 reason: clock::StopReason::WorkLimit,
                 best_dual_bound,
                 final_inc,
                 infeasible_or_unbounded_ray: None,
                 root_reduced_costs,
             },
-            carryover: RootStopCarryover {
+            carryover: records::RootStopCarryover {
                 initial_postsolve,
                 table_retention,
                 carried_pseudocost_table,
                 carried_orig_fixings,
             },
             resumable,
-            cert: RootStopCert {
+            cert: records::RootStopCert {
                 cert_pol,
                 #[cfg(feature = "vipr")]
                 prob,
@@ -624,7 +617,7 @@ pub(super) fn handle_root_init_ready(
         ctx_arc,
         input.clone_state,
         &fixings_table,
-        RootStopAccounting {
+        root_helpers::RootStopAccounting {
             global_metrics,
             heur_delta,
             global_clock,

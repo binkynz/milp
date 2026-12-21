@@ -4,14 +4,13 @@ use std::sync::Arc;
 
 use milp_core::clock;
 
-use super::DualSub;
 use crate::index::Key as _;
 use crate::model::{self, builder, column, row, term};
 use crate::session::{self, snapshot};
 use crate::sifting::working_set;
 use crate::{scale, slot, state};
 
-impl DualSub {
+impl super::DualSub {
     pub(super) fn assemble_submodel(
         &mut self,
         model: &model::Model,

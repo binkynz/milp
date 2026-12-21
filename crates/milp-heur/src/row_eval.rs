@@ -12,12 +12,7 @@ mod widened;
 use milp_core::{clock, problem};
 use milp_model::kernel::model;
 
-use self::stores::{CardEvalStore, IndexedSet, IndicatorEvalStore, LinearEvalStore};
 pub use self::widened::count_widened_row_violations;
-use self::widened::{
-    WidenedRangeInfo, eval_terms_checked, eval_widened_terms, indicator_violated_at, row_eval_ops,
-    terms_all_integer,
-};
 
 /// Evaluates exact `(lo, hi)` `i128` interval violation at `act` (`0` if inside `[lo, hi]`).
 #[must_use]
@@ -49,9 +44,9 @@ pub(crate) enum RowFilterMode {
 #[derive(Clone, Debug)]
 pub struct IncrementalRows {
     mode: RowFilterMode,
-    pub(crate) linear: LinearEvalStore,
-    indicators: IndicatorEvalStore,
-    cards: CardEvalStore,
+    pub(crate) linear: stores::LinearEvalStore,
+    indicators: stores::IndicatorEvalStore,
+    cards: stores::CardEvalStore,
     has_active_constraints: bool,
 }
 
@@ -100,7 +95,7 @@ impl IncrementalRows {
         let mut acts = vec![0_i128; num_lin];
         let mut overflowed = vec![false; num_lin];
         let mut ranges = Vec::with_capacity(num_lin);
-        let mut violated_linear = IndexedSet::with_universe(num_lin);
+        let mut violated_linear = stores::IndexedSet::with_universe(num_lin);
         let mut has_active_constraints = mode != RowFilterMode::PureIntegerRows || num_card > 0;
         // Dense per-row tables: activities, overflow flags, violated positions, and the
         // active filter when rows are restricted.
@@ -120,8 +115,11 @@ impl IncrementalRows {
                 return None;
             }
             let terms = km.linear_terms(slot);
-            frame.record(clock::CounterFamily::Scan, row_eval_ops(terms.len()));
-            if mode == RowFilterMode::PureIntegerRows && !terms_all_integer(cols, terms) {
+            frame.record(
+                clock::CounterFamily::Scan,
+                widened::row_eval_ops(terms.len()),
+            );
+            if mode == RowFilterMode::PureIntegerRows && !widened::terms_all_integer(cols, terms) {
                 ranges.push((None, None));
                 continue;
             }
@@ -130,11 +128,11 @@ impl IncrementalRows {
                 *flag = true;
             }
             let (eff_range, sum, ovf) = if mode == RowFilterMode::WidenedContinuous {
-                let (widened, sum, ovf) = eval_widened_terms(km, row.range, terms, vals);
+                let (widened, sum, ovf) = widened::eval_widened_terms(km, row.range, terms, vals);
                 (widened.can_range, sum, ovf)
             } else {
                 let (lo, hi) = row.range.bounds();
-                let (sum, ovf) = eval_terms_checked(terms, vals);
+                let (sum, ovf) = widened::eval_terms_checked(terms, vals);
                 ((lo.map(i128::from), hi.map(i128::from)), sum, ovf)
             };
             ranges.push(eff_range);
@@ -164,7 +162,7 @@ impl IncrementalRows {
         let mut ind_can_ranges = Vec::with_capacity(num_ind);
         let mut ind_must_ranges = Vec::with_capacity(num_ind);
         let mut ind_lit_active = vec![false; num_ind];
-        let mut violated_indicators = IndexedSet::with_universe(num_ind);
+        let mut violated_indicators = stores::IndexedSet::with_universe(num_ind);
         for (slot, ind) in km.indicators().iter().enumerate() {
             if frame.is_expired() {
                 return None;
@@ -172,13 +170,13 @@ impl IncrementalRows {
             let terms = km.indicator_terms(slot);
             frame.record(
                 clock::CounterFamily::Scan,
-                row_eval_ops(terms.len().saturating_add(1)),
+                widened::row_eval_ops(terms.len().saturating_add(1)),
             );
             if mode == RowFilterMode::PureIntegerRows {
                 let lit_int = cols
                     .get(ind.literal.slot())
                     .is_some_and(|c| c.integrality == problem::column::Integrality::Integer);
-                if !lit_int || !terms_all_integer(cols, terms) {
+                if !lit_int || !widened::terms_all_integer(cols, terms) {
                     ind_can_ranges.push((None, None));
                     ind_must_ranges.push(None);
                     continue;
@@ -189,13 +187,13 @@ impl IncrementalRows {
                 }
             }
             let (widened, sum, ovf) = if mode == RowFilterMode::WidenedContinuous {
-                eval_widened_terms(km, ind.range, terms, vals)
+                widened::eval_widened_terms(km, ind.range, terms, vals)
             } else {
                 let (lo, hi) = ind.range.bounds();
                 let exact = (lo.map(i128::from), hi.map(i128::from));
-                let (sum, ovf) = eval_terms_checked(terms, vals);
+                let (sum, ovf) = widened::eval_terms_checked(terms, vals);
                 (
-                    WidenedRangeInfo {
+                    widened::WidenedRangeInfo {
                         can_range: exact,
                         must_range: Some(exact),
                     },
@@ -216,7 +214,7 @@ impl IncrementalRows {
             if let Some(la) = ind_lit_active.get_mut(slot) {
                 *la = lit_active;
             }
-            if indicator_violated_at(
+            if widened::indicator_violated_at(
                 ind.mode,
                 lit_active,
                 sum,
@@ -229,7 +227,7 @@ impl IncrementalRows {
         }
 
         let mut card_ones = vec![0_i128; num_card];
-        let mut violated_cards = IndexedSet::with_universe(num_card);
+        let mut violated_cards = stores::IndexedSet::with_universe(num_card);
         for (slot, card) in km.cardinalities().iter().enumerate() {
             if frame.is_expired() {
                 return None;
@@ -253,14 +251,14 @@ impl IncrementalRows {
 
         Some(Self {
             mode,
-            linear: LinearEvalStore {
+            linear: stores::LinearEvalStore {
                 active: active_linear,
                 acts,
                 overflowed,
                 ranges,
                 violated: violated_linear,
             },
-            indicators: IndicatorEvalStore {
+            indicators: stores::IndicatorEvalStore {
                 active: active_ind,
                 acts: ind_acts,
                 overflowed: ind_overflowed,
@@ -269,7 +267,7 @@ impl IncrementalRows {
                 lit_active: ind_lit_active,
                 violated: violated_indicators,
             },
-            cards: CardEvalStore {
+            cards: stores::CardEvalStore {
                 ones: card_ones,
                 violated: violated_cards,
             },

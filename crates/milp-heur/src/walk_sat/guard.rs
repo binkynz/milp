@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use milp_core::{clock, domain};
 use milp_model::kernel::{model, structure};
 
-use super::rows::{GuardRule, ImpliedGuardEdge, JumpScores};
+use super::rows;
 
 /// Guard edges between movable columns, with structural column priorities.
 pub(super) struct GuardGraph {
-    pub(super) edges: Vec<Vec<ImpliedGuardEdge>>,
+    pub(super) edges: Vec<Vec<rows::ImpliedGuardEdge>>,
     pub(super) prio: Vec<u64>,
     /// `reverse[x]` lists the columns with a guard edge to `x`.
     pub(super) reverse: Vec<Vec<usize>>,
@@ -39,7 +39,7 @@ pub(super) struct RunMemo {
 pub(super) fn build_guard_graph_and_prios(
     km: &model::Model,
     st: &structure::Structure,
-    scores: &JumpScores,
+    scores: &rows::JumpScores,
     frame: &mut clock::ClockFrame<'_>,
 ) -> GuardGraph {
     let ncols = km.num_cols();
@@ -124,9 +124,9 @@ pub(super) fn build_guard_graph_and_prios(
         let (on0_s, on0_v, off0_s, off0_v) = lit_side_val(m0.polarity);
         let (on1_s, on1_v, off1_s, off1_v) = lit_side_val(m1.polarity);
         if let Some(list) = guard_edges.get_mut(c0) {
-            list.push(ImpliedGuardEdge {
+            list.push(rows::ImpliedGuardEdge {
                 partner: c1,
-                rule: GuardRule::Implication {
+                rule: rows::GuardRule::Implication {
                     trigger_side: on0_s,
                     trigger_val: on0_v,
                     implied_side: off1_s,
@@ -134,9 +134,9 @@ pub(super) fn build_guard_graph_and_prios(
                 },
             });
             if clq.sense == structure::CliqueSense::ExactlyOne {
-                list.push(ImpliedGuardEdge {
+                list.push(rows::ImpliedGuardEdge {
                     partner: c1,
-                    rule: GuardRule::Implication {
+                    rule: rows::GuardRule::Implication {
                         trigger_side: off0_s,
                         trigger_val: off0_v,
                         implied_side: on1_s,
@@ -146,9 +146,9 @@ pub(super) fn build_guard_graph_and_prios(
             }
         }
         if let Some(list) = guard_edges.get_mut(c1) {
-            list.push(ImpliedGuardEdge {
+            list.push(rows::ImpliedGuardEdge {
                 partner: c0,
-                rule: GuardRule::Implication {
+                rule: rows::GuardRule::Implication {
                     trigger_side: on1_s,
                     trigger_val: on1_v,
                     implied_side: off0_s,
@@ -156,9 +156,9 @@ pub(super) fn build_guard_graph_and_prios(
                 },
             });
             if clq.sense == structure::CliqueSense::ExactlyOne {
-                list.push(ImpliedGuardEdge {
+                list.push(rows::ImpliedGuardEdge {
                     partner: c0,
-                    rule: GuardRule::Implication {
+                    rule: rows::GuardRule::Implication {
                         trigger_side: off1_s,
                         trigger_val: off1_v,
                         implied_side: on0_s,
@@ -183,9 +183,9 @@ pub(super) fn build_guard_graph_and_prios(
             continue;
         }
         if let Some(list) = guard_edges.get_mut(c0) {
-            list.push(ImpliedGuardEdge {
+            list.push(rows::ImpliedGuardEdge {
                 partner: c1,
-                rule: GuardRule::Implication {
+                rule: rows::GuardRule::Implication {
                     trigger_side: edge.trigger.side,
                     trigger_val: edge.trigger.value,
                     implied_side: edge.implied.side,
@@ -214,9 +214,9 @@ pub(super) fn build_guard_graph_and_prios(
                 continue;
             }
             if let Some(list) = guard_edges.get_mut(c_bin) {
-                list.push(ImpliedGuardEdge {
+                list.push(rows::ImpliedGuardEdge {
                     partner: c_var,
-                    rule: GuardRule::Vub {
+                    rule: rows::GuardRule::Vub {
                         factor: vub.factor,
                         offset: vub.offset,
                         partner_is_var: true,
@@ -224,9 +224,9 @@ pub(super) fn build_guard_graph_and_prios(
                 });
             }
             if let Some(list) = guard_edges.get_mut(c_var) {
-                list.push(ImpliedGuardEdge {
+                list.push(rows::ImpliedGuardEdge {
                     partner: c_bin,
-                    rule: GuardRule::Vub {
+                    rule: rows::GuardRule::Vub {
                         factor: vub.factor,
                         offset: vub.offset,
                         partner_is_var: false,
@@ -258,15 +258,15 @@ pub(super) fn build_guard_graph_and_prios(
                 }
             }
             if let Some(list) = guard_edges.get_mut(p_c) {
-                list.push(ImpliedGuardEdge {
+                list.push(rows::ImpliedGuardEdge {
                     partner: lit_c,
-                    rule: GuardRule::IndicatorToggle,
+                    rule: rows::GuardRule::IndicatorToggle,
                 });
             }
             if let Some(list) = guard_edges.get_mut(lit_c) {
-                list.push(ImpliedGuardEdge {
+                list.push(rows::ImpliedGuardEdge {
                     partner: p_c,
-                    rule: GuardRule::IndicatorToggle,
+                    rule: rows::GuardRule::IndicatorToggle,
                 });
             }
         }
@@ -358,15 +358,15 @@ pub(super) fn build_guard_graph_and_prios(
 }
 
 pub(super) fn implied_partner_target(
-    edge: ImpliedGuardEdge,
+    edge: rows::ImpliedGuardEdge,
     (_col_a, new_a): (usize, i64),
     (old_b, lo_b, hi_b): (i64, i64, i64),
 ) -> Option<i64> {
     match edge.rule {
-        GuardRule::IndicatorToggle => {
+        rows::GuardRule::IndicatorToggle => {
             (hi_b.saturating_sub(lo_b) == 1).then_some(if old_b == lo_b { hi_b } else { lo_b })
         }
-        GuardRule::Implication {
+        rows::GuardRule::Implication {
             trigger_side,
             trigger_val,
             implied_side,
@@ -386,7 +386,7 @@ pub(super) fn implied_partner_target(
             };
             (cand_b != old_b).then_some(cand_b)
         }
-        GuardRule::Vub {
+        rows::GuardRule::Vub {
             factor,
             offset,
             partner_is_var,

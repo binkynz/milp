@@ -1,19 +1,16 @@
-//! Sparse Markowitz Gaussian elimination fallback over exact [`BigRational`] arithmetic.
+//! Sparse Markowitz Gaussian elimination fallback over exact [`num_rational::BigRational`] arithmetic.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::atomic::AtomicBool;
 
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
-use super::{DenseEquation, Limit, PivotRow, RationalEquation, is_aborted};
-
 pub(super) fn solve_markowitz(
-    equations: Vec<RationalEquation>,
-    limit: Limit,
+    equations: Vec<super::RationalEquation>,
+    limit: super::Limit,
     abort: Option<&AtomicBool>,
-) -> Option<(BTreeMap<usize, BigRational>, u64)> {
+) -> Option<(BTreeMap<usize, num_rational::BigRational>, u64)> {
     let mut col_keys = Vec::new();
     for (terms, _) in &equations {
         for (&col, val) in terms {
@@ -41,14 +38,14 @@ pub(super) fn solve_markowitz(
             }
             dense_terms.push((k_idx, val));
         }
-        dense_eqs.push(DenseEquation {
+        dense_eqs.push(super::DenseEquation {
             terms: dense_terms,
             rhs,
         });
     }
 
     let (solved, spent) = solve_markowitz_dense(col_keys.len(), dense_eqs, limit, abort)?;
-    let out: BTreeMap<usize, BigRational> = col_keys
+    let out: BTreeMap<usize, num_rational::BigRational> = col_keys
         .into_iter()
         .zip(solved)
         .filter_map(|(key, val)| val.map(|v| (key, v)))
@@ -57,18 +54,18 @@ pub(super) fn solve_markowitz(
 }
 
 struct MarkowitzState {
-    rows: Vec<Option<DenseEquation>>,
+    rows: Vec<Option<super::DenseEquation>>,
     row_epoch: Vec<u64>,
     by_len: BinaryHeap<Reverse<(usize, usize, u64)>>,
     col_deg: Vec<usize>,
     col_rows: Vec<Vec<usize>>,
-    merge_buf: Vec<(usize, BigRational)>,
+    merge_buf: Vec<(usize, num_rational::BigRational)>,
 }
 
 impl MarkowitzState {
-    fn new(num_cols: usize, equations: Vec<DenseEquation>) -> MarkowitzState {
+    fn new(num_cols: usize, equations: Vec<super::DenseEquation>) -> MarkowitzState {
         let num_rows = equations.len();
-        let rows: Vec<Option<DenseEquation>> = equations.into_iter().map(Some).collect();
+        let rows: Vec<Option<super::DenseEquation>> = equations.into_iter().map(Some).collect();
         let row_epoch = vec![0_u64; num_rows];
         let mut by_len = BinaryHeap::with_capacity(num_rows);
         let mut col_deg = vec![0_usize; num_cols];
@@ -101,13 +98,13 @@ impl MarkowitzState {
     fn eliminate_dependents(
         &mut self,
         unknown: usize,
-        pivot_terms: &[(usize, BigRational)],
-        pivot_rhs: &BigRational,
+        pivot_terms: &[(usize, num_rational::BigRational)],
+        pivot_rhs: &num_rational::BigRational,
         dependents: &[usize],
         abort: Option<&AtomicBool>,
     ) -> Option<()> {
         for &dep_id in dependents {
-            if is_aborted(abort) {
+            if super::is_aborted(abort) {
                 return None;
             }
             let Some(slot) = self.rows.get_mut(dep_id) else {
@@ -125,7 +122,7 @@ impl MarkowitzState {
                 .terms
                 .get(unk_idx)
                 .map(|(_, val)| val.clone())
-                .unwrap_or_else(BigRational::zero);
+                .unwrap_or_else(num_rational::BigRational::zero);
             self.merge_buf.clear();
 
             {
@@ -210,16 +207,16 @@ impl MarkowitzState {
 
 pub(super) fn solve_markowitz_dense(
     num_cols: usize,
-    equations: Vec<DenseEquation>,
-    limit: Limit,
+    equations: Vec<super::DenseEquation>,
+    limit: super::Limit,
     abort: Option<&AtomicBool>,
-) -> Option<(Vec<Option<BigRational>>, u64)> {
+) -> Option<(Vec<Option<num_rational::BigRational>>, u64)> {
     let mut spent = 0_u64;
     let mut state = MarkowitzState::new(num_cols, equations);
 
-    let mut pivots: Vec<PivotRow> = Vec::new();
+    let mut pivots: Vec<super::PivotRow> = Vec::new();
     while let Some(Reverse((_, row_id, epoch))) = state.by_len.pop() {
-        if is_aborted(abort) {
+        if super::is_aborted(abort) {
             return None;
         }
         if state.row_epoch.get(row_id).copied() != Some(epoch) {
@@ -248,7 +245,7 @@ pub(super) fn solve_markowitz_dense(
             .terms
             .binary_search_by_key(&unknown, |&(col, _)| col)
             .ok()?;
-        let mut coefficient = BigRational::zero();
+        let mut coefficient = num_rational::BigRational::zero();
         let mut normalized_terms = Vec::with_capacity(eq.terms.len().saturating_sub(1));
         for (idx, (col, coeff)) in eq.terms.into_iter().enumerate() {
             if idx == piv_pos {
@@ -287,7 +284,7 @@ pub(super) fn solve_markowitz_dense(
                         spent.saturating_add(rational_words(factor).saturating_mul(pivot_words));
                 }
             }
-            if let Limit::Steps(cap) = limit
+            if let super::Limit::Steps(cap) = limit
                 && spent > cap
             {
                 return None;
@@ -301,7 +298,7 @@ pub(super) fn solve_markowitz_dense(
             )?;
         }
 
-        pivots.push(PivotRow {
+        pivots.push(super::PivotRow {
             unknown,
             terms: normalized_terms,
             rhs: normalized_rhs,
@@ -315,12 +312,12 @@ pub(super) fn solve_markowitz_dense(
 
 fn back_substitute_dense(
     num_cols: usize,
-    pivots: &[PivotRow],
+    pivots: &[super::PivotRow],
     abort: Option<&AtomicBool>,
-) -> Option<Vec<Option<BigRational>>> {
-    let mut solved: Vec<Option<BigRational>> = vec![None; num_cols];
+) -> Option<Vec<Option<num_rational::BigRational>>> {
+    let mut solved: Vec<Option<num_rational::BigRational>> = vec![None; num_cols];
     for pivot in pivots.iter().rev() {
-        if is_aborted(abort) {
+        if super::is_aborted(abort) {
             return None;
         }
         let mut value = pivot.rhs.clone();
@@ -335,6 +332,6 @@ fn back_substitute_dense(
 }
 
 #[inline]
-fn rational_words(value: &BigRational) -> u64 {
+fn rational_words(value: &num_rational::BigRational) -> u64 {
     (value.numer().bits() / 64) + (value.denom().bits() / 64) + 2
 }

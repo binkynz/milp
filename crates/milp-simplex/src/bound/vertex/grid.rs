@@ -2,102 +2,114 @@
 
 use milp_exact::wide;
 
-use super::{BoundSides, ClassifiedGrid, DyadicPoint, Fit, Interval, Vertex};
-
-impl Vertex {
+impl super::Vertex {
     #[inline]
     pub(super) fn fits_interval(
         (lower, upper): (i64, i64),
-        sides: BoundSides,
+        sides: super::BoundSides,
         exponent: i32,
-        interval: Interval,
-    ) -> Fit {
-        if let Some(fit) = Vertex::near_sides(interval, (lower, upper), sides, exponent) {
+        interval: super::Interval,
+    ) -> super::Fit {
+        if let Some(fit) = super::Vertex::near_sides(interval, (lower, upper), sides, exponent) {
             return fit;
         }
-        if sides == BoundSides::Both {
-            return Vertex::far(interval, (lower, upper), exponent);
+        if sides == super::BoundSides::Both {
+            return super::Vertex::far(interval, (lower, upper), exponent);
         }
-        Vertex::far_sides(interval, (lower, upper), sides, exponent)
+        super::Vertex::far_sides(interval, (lower, upper), sides, exponent)
     }
 
     #[inline]
     pub(super) fn fits_whole_direct(
-        sides: BoundSides,
+        sides: super::BoundSides,
         lower: i64,
         upper: i64,
         exponent: i32,
         whole: i128,
-    ) -> Fit {
-        if sides == BoundSides::None {
-            return Fit::Within;
+    ) -> super::Fit {
+        if sides == super::BoundSides::None {
+            return super::Fit::Within;
         }
-        if Vertex::GRID == 128 {
+        if super::Vertex::GRID == 128 {
             if (-128..0).contains(&exponent) {
-                let low_ok = !matches!(sides, BoundSides::Both | BoundSides::LowerOnly)
-                    || whole >= i128::from(lower);
-                let high_ok = !matches!(sides, BoundSides::Both | BoundSides::UpperOnly)
-                    || whole <= i128::from(upper);
+                let low_ok = !matches!(
+                    sides,
+                    super::BoundSides::Both | super::BoundSides::LowerOnly
+                ) || whole >= i128::from(lower);
+                let high_ok = !matches!(
+                    sides,
+                    super::BoundSides::Both | super::BoundSides::UpperOnly
+                ) || whole <= i128::from(upper);
                 return if low_ok && high_ok {
-                    Fit::Within
+                    super::Fit::Within
                 } else {
-                    Fit::Outside
+                    super::Fit::Outside
                 };
             }
             if (0..=125).contains(&exponent)
                 && let Ok(shift) = u32::try_from(exponent)
             {
                 let tol = 1_i128 << shift;
-                let low_ok = !matches!(sides, BoundSides::Both | BoundSides::LowerOnly)
-                    || whole >= i128::from(lower) - tol;
-                let high_ok = !matches!(sides, BoundSides::Both | BoundSides::UpperOnly)
-                    || whole <= i128::from(upper) + tol;
+                let low_ok = !matches!(
+                    sides,
+                    super::BoundSides::Both | super::BoundSides::LowerOnly
+                ) || whole >= i128::from(lower) - tol;
+                let high_ok = !matches!(
+                    sides,
+                    super::BoundSides::Both | super::BoundSides::UpperOnly
+                ) || whole <= i128::from(upper) + tol;
                 return if low_ok && high_ok {
-                    Fit::Within
+                    super::Fit::Within
                 } else {
-                    Fit::Outside
+                    super::Fit::Outside
                 };
             }
         }
         let w = wide::Wide::from_i128_shl128(whole);
-        Vertex::fits_interval(
+        super::Vertex::fits_interval(
             (lower, upper),
             sides,
             exponent,
-            Interval { lower: w, upper: w },
+            super::Interval { lower: w, upper: w },
         )
     }
 
     pub(super) fn far_sides(
-        interval: Interval,
+        interval: super::Interval,
         (lower, upper): (i64, i64),
-        sides: BoundSides,
+        sides: super::BoundSides,
         exponent: i32,
-    ) -> Fit {
-        let Some(tolerance) = Vertex::point(1, exponent) else {
-            return Fit::Outside;
+    ) -> super::Fit {
+        let Some(tolerance) = super::Vertex::point(1, exponent) else {
+            return super::Fit::Outside;
         };
-        if matches!(sides, BoundSides::Both | BoundSides::LowerOnly) {
+        if matches!(
+            sides,
+            super::BoundSides::Both | super::BoundSides::LowerOnly
+        ) {
             let Some(floor) =
-                Vertex::point(lower, 0).and_then(|bound| bound.checked_sub(tolerance))
+                super::Vertex::point(lower, 0).and_then(|bound| bound.checked_sub(tolerance))
             else {
-                return Fit::Outside;
+                return super::Fit::Outside;
             };
             if interval.lower < floor {
-                return Fit::Outside;
+                return super::Fit::Outside;
             }
         }
-        if matches!(sides, BoundSides::Both | BoundSides::UpperOnly) {
+        if matches!(
+            sides,
+            super::BoundSides::Both | super::BoundSides::UpperOnly
+        ) {
             let Some(ceiling) =
-                Vertex::point(upper, 0).and_then(|bound| bound.checked_add(tolerance))
+                super::Vertex::point(upper, 0).and_then(|bound| bound.checked_add(tolerance))
             else {
-                return Fit::Outside;
+                return super::Fit::Outside;
             };
             if interval.upper > ceiling {
-                return Fit::Outside;
+                return super::Fit::Outside;
             }
         }
-        Fit::Within
+        super::Fit::Within
     }
 
     // The fit read on whole parts and fractions in i128, where both ends' whole parts fit and
@@ -105,17 +117,17 @@ impl Vertex {
     // without building the grid endpoints in 384 bits.
     #[inline]
     pub(super) fn near_sides(
-        interval: Interval,
+        interval: super::Interval,
         (lower, upper): (i64, i64),
-        sides: BoundSides,
+        sides: super::BoundSides,
         exponent: i32,
-    ) -> Option<Fit> {
-        if Vertex::GRID != 128 || sides == BoundSides::None {
+    ) -> Option<super::Fit> {
+        if super::Vertex::GRID != 128 || sides == super::BoundSides::None {
             return None;
         }
         let low = interval.lower.split()?;
         let high = interval.upper.split()?;
-        Vertex::fits_split_bounds(low, high, (lower, upper), sides, exponent)
+        super::Vertex::fits_split_bounds(low, high, (lower, upper), sides, exponent)
     }
 
     #[inline]
@@ -123,16 +135,22 @@ impl Vertex {
         low: (i128, u128),
         high: (i128, u128),
         (lower, upper): (i64, i64),
-        sides: BoundSides,
+        sides: super::BoundSides,
         exponent: i32,
-    ) -> Option<Fit> {
-        if Vertex::GRID != 128 || sides == BoundSides::None {
+    ) -> Option<super::Fit> {
+        if super::Vertex::GRID != 128 || sides == super::BoundSides::None {
             return None;
         }
-        let check_low = matches!(sides, BoundSides::Both | BoundSides::LowerOnly);
-        let check_high = matches!(sides, BoundSides::Both | BoundSides::UpperOnly);
+        let check_low = matches!(
+            sides,
+            super::BoundSides::Both | super::BoundSides::LowerOnly
+        );
+        let check_high = matches!(
+            sides,
+            super::BoundSides::Both | super::BoundSides::UpperOnly
+        );
         if (-128..0).contains(&exponent) {
-            let shift = u32::try_from(Vertex::GRID.checked_add(exponent)?).ok()?;
+            let shift = u32::try_from(super::Vertex::GRID.checked_add(exponent)?).ok()?;
             let step = 1_u128.checked_shl(shift)?;
             let low_ok = !check_low || {
                 let floor = (i128::from(lower) - 1, 0_u128.wrapping_sub(step));
@@ -143,9 +161,9 @@ impl Vertex {
                 high <= ceiling
             };
             return Some(if low_ok && high_ok {
-                Fit::Within
+                super::Fit::Within
             } else {
-                Fit::Outside
+                super::Fit::Outside
             });
         }
         if (0..=125).contains(&exponent) {
@@ -160,9 +178,9 @@ impl Vertex {
                 high <= ceiling
             };
             return Some(if low_ok && high_ok {
-                Fit::Within
+                super::Fit::Within
             } else {
-                Fit::Outside
+                super::Fit::Outside
             });
         }
         None
@@ -171,44 +189,53 @@ impl Vertex {
     #[inline]
     pub(super) fn fits_split(
         bounds: (i64, i64),
-        sides: BoundSides,
+        sides: super::BoundSides,
         exponent: i32,
         whole: i128,
         frac: u128,
-    ) -> Fit {
-        if sides == BoundSides::None {
-            return Fit::Within;
+    ) -> super::Fit {
+        if sides == super::BoundSides::None {
+            return super::Fit::Within;
         }
         let point = (whole, frac);
-        if let Some(fit) = Vertex::fits_split_bounds(point, point, bounds, sides, exponent) {
+        if let Some(fit) = super::Vertex::fits_split_bounds(point, point, bounds, sides, exponent) {
             return fit;
         }
         let w = wide::Wide::from_split(whole, frac);
-        if sides == BoundSides::Both {
-            return Vertex::far(Interval { lower: w, upper: w }, bounds, exponent);
+        if sides == super::BoundSides::Both {
+            return super::Vertex::far(super::Interval { lower: w, upper: w }, bounds, exponent);
         }
-        Vertex::far_sides(Interval { lower: w, upper: w }, bounds, sides, exponent)
+        super::Vertex::far_sides(
+            super::Interval { lower: w, upper: w },
+            bounds,
+            sides,
+            exponent,
+        )
     }
 
     // The fit with both ends built on the grid.
-    pub(super) fn far(interval: Interval, (lower, upper): (i64, i64), exponent: i32) -> Fit {
-        let ends = Vertex::point(1, exponent).and_then(|tolerance| {
-            Vertex::point(lower, 0)
+    pub(super) fn far(
+        interval: super::Interval,
+        (lower, upper): (i64, i64),
+        exponent: i32,
+    ) -> super::Fit {
+        let ends = super::Vertex::point(1, exponent).and_then(|tolerance| {
+            super::Vertex::point(lower, 0)
                 .and_then(|lower| lower.checked_sub(tolerance))
-                .zip(Vertex::point(upper, 0).and_then(|upper| upper.checked_add(tolerance)))
+                .zip(super::Vertex::point(upper, 0).and_then(|upper| upper.checked_add(tolerance)))
         });
 
         match ends {
             Some((floor, ceiling)) if interval.lower >= floor && interval.upper <= ceiling => {
-                Fit::Within
+                super::Fit::Within
             }
-            _ => Fit::Outside,
+            _ => super::Fit::Outside,
         }
     }
 
     // value·2^exponent on the grid.
     pub(super) fn point(value: i64, exponent: i32) -> Option<wide::Wide> {
-        let shift = u32::try_from(Vertex::GRID.checked_add(exponent)?).ok()?;
+        let shift = u32::try_from(super::Vertex::GRID.checked_add(exponent)?).ok()?;
 
         wide::Wide::from_i128(i128::from(value)).checked_shl(shift)
     }
@@ -216,7 +243,7 @@ impl Vertex {
     // A finite f64 on the grid, classified as an exact `DyadicPoint` when no bits fall below
     // 2^-GRID or as a rounded `[lower, upper]` grid interval otherwise; None if not finite or out
     // of the 384-bit grid range.
-    pub(super) fn grid_classified(value: f64) -> Option<ClassifiedGrid> {
+    pub(super) fn grid_classified(value: f64) -> Option<super::ClassifiedGrid> {
         if !value.is_finite() {
             return None;
         }
@@ -225,8 +252,8 @@ impl Vertex {
         let fraction = bits & ((1 << 52) - 1);
         // Zero, of either sign, is most of a vertex's values: it is on the grid as it stands.
         if biased == 0 && fraction == 0 {
-            return Some(ClassifiedGrid::Split {
-                point: DyadicPoint {
+            return Some(super::ClassifiedGrid::Split {
+                point: super::DyadicPoint {
                     mantissa: 0,
                     shift: 0,
                     negative: false,
@@ -239,7 +266,7 @@ impl Vertex {
             0 => (fraction, -1074),
             _ => (fraction | (1 << 52), biased - 1075),
         };
-        let shift = exponent.checked_add(Vertex::GRID)?;
+        let shift = exponent.checked_add(super::Vertex::GRID)?;
         let negative = value.is_sign_negative();
         match u32::try_from(shift) {
             Ok(left) if left < 128 => {
@@ -257,8 +284,8 @@ impl Vertex {
                     (w as i128, f)
                 };
                 let shift_u16 = u16::try_from(left).ok()?;
-                Some(ClassifiedGrid::Split {
-                    point: DyadicPoint {
+                Some(super::ClassifiedGrid::Split {
+                    point: super::DyadicPoint {
                         mantissa,
                         shift: shift_u16,
                         negative,
@@ -270,12 +297,12 @@ impl Vertex {
             Ok(left) => {
                 let exact = wide::Wide::from_u64_shl_signed(mantissa, left, negative)?;
                 let shift_u16 = u16::try_from(left).ok()?;
-                Some(ClassifiedGrid::Exact {
-                    interval: Interval {
+                Some(super::ClassifiedGrid::Exact {
+                    interval: super::Interval {
                         lower: exact,
                         upper: exact,
                     },
-                    point: DyadicPoint {
+                    point: super::DyadicPoint {
                         mantissa,
                         shift: shift_u16,
                         negative,
@@ -293,8 +320,8 @@ impl Vertex {
                     } else {
                         (0_i128, f)
                     };
-                    return Some(ClassifiedGrid::Split {
-                        point: DyadicPoint {
+                    return Some(super::ClassifiedGrid::Split {
+                        point: super::DyadicPoint {
                             mantissa: shrunk,
                             shift: 0,
                             negative,
@@ -311,7 +338,10 @@ impl Vertex {
                 };
                 let lower = signed.floor_shr(right);
                 let upper = signed.checked_neg()?.floor_shr(right).checked_neg()?;
-                Some(ClassifiedGrid::Range(Interval { lower, upper }))
+                Some(super::ClassifiedGrid::Range(super::Interval {
+                    lower,
+                    upper,
+                }))
             }
         }
     }

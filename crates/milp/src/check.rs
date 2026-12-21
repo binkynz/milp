@@ -6,7 +6,6 @@
 
 use std::fmt;
 
-use num_bigint::BigInt;
 use num_traits::Zero as _;
 use thiserror::Error;
 
@@ -250,7 +249,8 @@ fn check_ray_with_held_levels(
             let lcm = milp_exact::rational::Rational::common_denom(scaled_rats.iter());
             let mut entries = Vec::new();
             for (slot, rat) in scaled_rats.into_iter().enumerate() {
-                let scaled_big: BigInt = milp_exact::rational::Rational::scale_to(&rat, &lcm);
+                let scaled_big: num_bigint::BigInt =
+                    milp_exact::rational::Rational::scale_to(&rat, &lcm);
                 if !scaled_big.is_zero() {
                     let s128 = i128::try_from(&scaled_big).map_err(|_| Violation::InvalidRay {
                         detail: String::from("scaled ray entry overflowed i128"),

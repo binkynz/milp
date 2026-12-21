@@ -3,10 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-use super::{ScaledSolution, digits, modular, reconstruct};
+use super::{digits, modular, reconstruct};
 
 const MIN_HINT_DIGITS_FOR_SEEDED: usize = 8;
 const HINT_CHECKPOINT_MIN_MARGIN: usize = 16;
@@ -15,14 +14,14 @@ const UNSEEDED_FAST_CHECKPOINT_LIMIT: usize = 31;
 
 enum Residual {
     Small(Vec<i128>),
-    Big(Vec<BigInt>),
+    Big(Vec<num_bigint::BigInt>),
 }
 
 pub(super) struct LiftSpec<'a> {
     pub(super) unknowns: usize,
-    pub(super) rhs: &'a [BigInt],
-    pub(super) p_big: &'a BigInt,
-    pub(super) hint_den: Option<&'a BigInt>,
+    pub(super) rhs: &'a [num_bigint::BigInt],
+    pub(super) p_big: &'a num_bigint::BigInt,
+    pub(super) hint_den: Option<&'a num_bigint::BigInt>,
     pub(super) max_steps: usize,
     pub(super) abort: Option<&'a AtomicBool>,
 }
@@ -36,11 +35,11 @@ pub(super) fn lift_i64_rows<P: modular::PrimeSpec>(
     spec: &LiftSpec<'_>,
     rows: &[Vec<(u32, i64)>],
     solve: impl Fn(&[u64], &mut [u64], &mut [u64]) -> Option<()>,
-) -> Option<ScaledSolution> {
+) -> Option<super::ScaledSolution> {
     let mut residual = match spec
         .rhs
         .iter()
-        .map(BigInt::to_i128)
+        .map(num_bigint::BigInt::to_i128)
         .collect::<Option<Vec<_>>>()
     {
         Some(small) => Residual::Small(small),
@@ -79,11 +78,11 @@ pub(super) fn lift_i64_rows<P: modular::PrimeSpec>(
 
         if all_zero {
             digits::ensure_p_powers(digits.len(), &mut p_powers);
-            let x_int: Vec<BigInt> = (0..spec.unknowns)
+            let x_int: Vec<num_bigint::BigInt> = (0..spec.unknowns)
                 .map(|col| digits::eval_coord::<P>(&digits, col, &p_powers))
                 .collect();
             if verify_integer_i64(rows, spec.rhs, &x_int) {
-                return Some((x_int, BigInt::one()));
+                return Some((x_int, num_bigint::BigInt::one()));
             }
         }
 
@@ -149,7 +148,7 @@ fn update_residual_i64<P: modular::PrimeSpec>(
     residual: &mut Residual,
     rows: &[Vec<(u32, i64)>],
     d: &[u64],
-    p_big: &BigInt,
+    p_big: &num_bigint::BigInt,
 ) -> Option<bool> {
     if let Residual::Small(small) = residual {
         let mut overflow_at = None;
@@ -189,11 +188,12 @@ fn update_residual_i64<P: modular::PrimeSpec>(
         let Some(start) = overflow_at else {
             return Some(all_zero);
         };
-        let mut big: Vec<BigInt> = small.iter().map(|&v| BigInt::from(v)).collect();
+        let mut big: Vec<num_bigint::BigInt> =
+            small.iter().map(|&v| num_bigint::BigInt::from(v)).collect();
         for (r_i, row) in big.get_mut(start..)?.iter_mut().zip(rows.get(start..)?) {
             subtract_row_i64::<P>(r_i, row, d, p_big)?;
         }
-        let big_zero = big.iter().all(BigInt::is_zero);
+        let big_zero = big.iter().all(num_bigint::BigInt::is_zero);
         *residual = Residual::Big(big);
         return Some(big_zero);
     }
@@ -213,10 +213,10 @@ fn update_residual_i64<P: modular::PrimeSpec>(
 }
 
 fn subtract_row_i64<P: modular::PrimeSpec>(
-    r_i: &mut BigInt,
+    r_i: &mut num_bigint::BigInt,
     row: &[(u32, i64)],
     d: &[u64],
-    p_big: &BigInt,
+    p_big: &num_bigint::BigInt,
 ) -> Option<()> {
     let mut small_sum = 0_i128;
     for &(col, coeff) in row {
@@ -229,20 +229,20 @@ fn subtract_row_i64<P: modular::PrimeSpec>(
         {
             small_sum = sum;
         } else {
-            *r_i -= BigInt::from(coeff) * BigInt::from(d_j);
+            *r_i -= num_bigint::BigInt::from(coeff) * num_bigint::BigInt::from(d_j);
         }
     }
     if small_sum != 0 {
-        *r_i -= BigInt::from(small_sum);
+        *r_i -= num_bigint::BigInt::from(small_sum);
     }
     divide_exact_p::<P>(r_i, p_big)
 }
 
 pub(super) fn lift_big_rows<P: modular::PrimeSpec>(
     spec: &LiftSpec<'_>,
-    rows: &[Vec<(u32, BigInt)>],
+    rows: &[Vec<(u32, num_bigint::BigInt)>],
     solve: impl Fn(&[u64], &mut [u64], &mut [u64]) -> Option<()>,
-) -> Option<ScaledSolution> {
+) -> Option<super::ScaledSolution> {
     let mut r = spec.rhs.to_vec();
     let mut digits: Vec<Vec<u64>> = Vec::new();
     let mut p_powers = vec![spec.p_big.clone()];
@@ -272,23 +272,23 @@ pub(super) fn lift_big_rows<P: modular::PrimeSpec>(
                 {
                     small_sum = sum;
                 } else {
-                    *r_i -= coeff * BigInt::from(d_j);
+                    *r_i -= coeff * num_bigint::BigInt::from(d_j);
                 }
             }
             if small_sum != 0 {
-                *r_i -= BigInt::from(small_sum);
+                *r_i -= num_bigint::BigInt::from(small_sum);
             }
             divide_exact_p::<P>(r_i, spec.p_big)?;
         }
         digits.push(d);
 
-        if r.iter().all(BigInt::is_zero) {
+        if r.iter().all(num_bigint::BigInt::is_zero) {
             digits::ensure_p_powers(digits.len(), &mut p_powers);
-            let x_int: Vec<BigInt> = (0..spec.unknowns)
+            let x_int: Vec<num_bigint::BigInt> = (0..spec.unknowns)
                 .map(|col| digits::eval_coord::<P>(&digits, col, &p_powers))
                 .collect();
             if verify_integer_big(rows, spec.rhs, &x_int) {
-                return Some((x_int, BigInt::one()));
+                return Some((x_int, num_bigint::BigInt::one()));
             }
         }
 
@@ -310,14 +310,17 @@ pub(super) fn lift_big_rows<P: modular::PrimeSpec>(
     None
 }
 
-fn divide_exact_p<P: modular::PrimeSpec>(r_i: &mut BigInt, p_big: &BigInt) -> Option<()> {
+fn divide_exact_p<P: modular::PrimeSpec>(
+    r_i: &mut num_bigint::BigInt,
+    p_big: &num_bigint::BigInt,
+) -> Option<()> {
     if let Some(val) = r_i.to_i128() {
         let (q, rem) = digits::div_rem_p::<P>(val.unsigned_abs());
         if rem != 0 {
             return None;
         }
         let q_i128 = i128::try_from(q).ok()?;
-        *r_i = BigInt::from(if val < 0 { -q_i128 } else { q_i128 });
+        *r_i = num_bigint::BigInt::from(if val < 0 { -q_i128 } else { q_i128 });
     } else {
         if !(&*r_i % p_big).is_zero() {
             return None;
@@ -328,7 +331,7 @@ fn divide_exact_p<P: modular::PrimeSpec>(r_i: &mut BigInt, p_big: &BigInt) -> Op
     Some(())
 }
 
-fn should_try_reconstruct(step: usize, hint_den: Option<&BigInt>) -> bool {
+fn should_try_reconstruct(step: usize, hint_den: Option<&num_bigint::BigInt>) -> bool {
     if step <= UNSEEDED_FAST_CHECKPOINT_LIMIT {
         return true;
     }
@@ -357,9 +360,13 @@ pub(super) fn is_checkpoint(step: usize, max_steps: usize) -> bool {
     (k - base).is_multiple_of(stride)
 }
 
-fn verify_integer_i64(rows: &[Vec<(u32, i64)>], rhs: &[BigInt], x: &[BigInt]) -> bool {
+fn verify_integer_i64(
+    rows: &[Vec<(u32, i64)>],
+    rhs: &[num_bigint::BigInt],
+    x: &[num_bigint::BigInt],
+) -> bool {
     for (row, target) in rows.iter().zip(rhs) {
-        let mut lhs = BigInt::zero();
+        let mut lhs = num_bigint::BigInt::zero();
         for &(col, coeff) in row {
             let Some(val) = x.get(col as usize) else {
                 return false;
@@ -378,12 +385,12 @@ fn verify_integer_i64(rows: &[Vec<(u32, i64)>], rhs: &[BigInt], x: &[BigInt]) ->
 
 pub(super) fn verify_common_den_i64(
     rows: &[Vec<(u32, i64)>],
-    rhs: &[BigInt],
-    nums: &[BigInt],
-    common_den: &BigInt,
+    rhs: &[num_bigint::BigInt],
+    nums: &[num_bigint::BigInt],
+    common_den: &num_bigint::BigInt,
 ) -> bool {
     for (row, target) in rows.iter().zip(rhs) {
-        let mut lhs = BigInt::zero();
+        let mut lhs = num_bigint::BigInt::zero();
         for &(col, coeff) in row {
             let Some(num) = nums.get(col as usize) else {
                 return false;
@@ -413,9 +420,13 @@ pub(super) fn verify_common_den_i64(
     true
 }
 
-fn verify_integer_big(rows: &[Vec<(u32, BigInt)>], rhs: &[BigInt], x: &[BigInt]) -> bool {
+fn verify_integer_big(
+    rows: &[Vec<(u32, num_bigint::BigInt)>],
+    rhs: &[num_bigint::BigInt],
+    x: &[num_bigint::BigInt],
+) -> bool {
     for (row, target) in rows.iter().zip(rhs) {
-        let mut lhs = BigInt::zero();
+        let mut lhs = num_bigint::BigInt::zero();
         for (col, coeff) in row {
             let Some(val) = x.get(*col as usize) else {
                 return false;
@@ -433,13 +444,13 @@ fn verify_integer_big(rows: &[Vec<(u32, BigInt)>], rhs: &[BigInt], x: &[BigInt])
 }
 
 fn verify_common_den_big(
-    rows: &[Vec<(u32, BigInt)>],
-    rhs: &[BigInt],
-    nums: &[BigInt],
-    common_den: &BigInt,
+    rows: &[Vec<(u32, num_bigint::BigInt)>],
+    rhs: &[num_bigint::BigInt],
+    nums: &[num_bigint::BigInt],
+    common_den: &num_bigint::BigInt,
 ) -> bool {
     for (row, target) in rows.iter().zip(rhs) {
-        let mut lhs = BigInt::zero();
+        let mut lhs = num_bigint::BigInt::zero();
         for (col, coeff) in row {
             let Some(num) = nums.get(*col as usize) else {
                 return false;
@@ -471,7 +482,10 @@ fn mod_p_i128<P: modular::PrimeSpec>(value: i128) -> u64 {
     }
 }
 
-pub(super) fn mod_p<P: modular::PrimeSpec>(value: &BigInt, p_big: &BigInt) -> Option<u64> {
+pub(super) fn mod_p<P: modular::PrimeSpec>(
+    value: &num_bigint::BigInt,
+    p_big: &num_bigint::BigInt,
+) -> Option<u64> {
     if let Some(signed) = value.to_i128() {
         return Some(mod_p_i128::<P>(signed));
     }

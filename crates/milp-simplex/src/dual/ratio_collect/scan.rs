@@ -2,7 +2,6 @@
 
 use std::cmp::Ordering;
 
-use super::{Filter, FilterSkip, SCAN_ABOVE, SCAN_BOUNDED};
 use crate::dual::{ratio, ratio_breakpoints as breakpoint};
 use crate::index::Key as _;
 use crate::slot;
@@ -16,7 +15,7 @@ impl breakpoint::Breakpoints {
         row: &scattered::Scattered<slot::Var>,
         state: &state::State,
         (direction, limits): (f64, ratio::Limits),
-        filter: &mut Filter,
+        filter: &mut super::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "breakpoint::collect",
@@ -199,7 +198,7 @@ impl breakpoint::Breakpoints {
         (row_values, sides, scaled, reduced): (&[f64], &[i8], &[domain::Scaled], &[f64]),
         (direction, limits): (f64, ratio::Limits),
         fixed: (&bitmap::Bitmap, u32),
-        filter: &mut Filter,
+        filter: &mut super::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "breakpoint::collect",
@@ -219,7 +218,10 @@ impl breakpoint::Breakpoints {
             let alpha = *row_values.get(slot).ok_or(missing)?;
             let directed = if DIR_POS { alpha } else { -alpha };
             if directed < pivot_tol || directed.is_nan() {
-                if MODE == SCAN_ABOVE || directed <= 0.0 || *sides.get(slot).ok_or(missing)? == 0 {
+                if MODE == super::SCAN_ABOVE
+                    || directed <= 0.0
+                    || *sides.get(slot).ok_or(missing)? == 0
+                {
                     continue;
                 }
                 let bounds = *scaled.get(slot).ok_or(missing)?;
@@ -229,21 +231,22 @@ impl breakpoint::Breakpoints {
             if *sides.get(slot).ok_or(missing)? == 0 {
                 continue;
             }
-            if MODE != SCAN_ABOVE {
+            if MODE != super::SCAN_ABOVE {
                 eligible += 1;
             }
             let d = *reduced.get(slot).ok_or(missing)?;
-            if MODE == SCAN_BOUNDED && d > thresh * directed {
-                skipped = FilterSkip::SkippedSome;
+            if MODE == super::SCAN_BOUNDED && d > thresh * directed {
+                skipped = super::FilterSkip::SkippedSome;
                 continue;
             }
-            if MODE == SCAN_ABOVE && d.partial_cmp(&(thresh * directed)) != Some(Ordering::Greater)
+            if MODE == super::SCAN_ABOVE
+                && d.partial_cmp(&(thresh * directed)) != Some(Ordering::Greater)
             {
                 continue;
             }
             let bounds = *scaled.get(slot).ok_or(missing)?;
             let relaxed = (d + dual_tol) / directed;
-            if MODE == SCAN_BOUNDED {
+            if MODE == super::SCAN_BOUNDED {
                 filter.seed(relaxed);
                 thresh = filter.thresh;
             }
@@ -281,7 +284,7 @@ impl breakpoint::Breakpoints {
         (row_values, sides, scaled, reduced): (&[f64], &[i8], &[domain::Scaled], &[f64]),
         limits: ratio::Limits,
         (fixed, fixed_count): (&bitmap::Bitmap, u32),
-        filter: &mut Filter,
+        filter: &mut super::Filter,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "breakpoint::collect",
@@ -309,28 +312,28 @@ impl breakpoint::Breakpoints {
             }
             let abs_alpha = alpha.abs();
             if abs_alpha < pivot_tol || abs_alpha.is_nan() {
-                if MODE != SCAN_ABOVE {
+                if MODE != super::SCAN_ABOVE {
                     let bounds = *scaled.get(slot).ok_or(missing)?;
                     filter.hidden += abs_alpha * (bounds.upper - bounds.lower);
                 }
                 continue;
             }
-            if MODE != SCAN_ABOVE {
+            if MODE != super::SCAN_ABOVE {
                 eligible += 1;
             }
             let &d = reduced.get(slot).ok_or(missing)?;
-            if MODE == SCAN_BOUNDED && side_f * d > thresh * abs_alpha {
-                skipped = FilterSkip::SkippedSome;
+            if MODE == super::SCAN_BOUNDED && side_f * d > thresh * abs_alpha {
+                skipped = super::FilterSkip::SkippedSome;
                 continue;
             }
-            if MODE == SCAN_ABOVE
+            if MODE == super::SCAN_ABOVE
                 && (side_f * d).partial_cmp(&(thresh * abs_alpha)) != Some(Ordering::Greater)
             {
                 continue;
             }
             let bounds = *scaled.get(slot).ok_or(missing)?;
             let relaxed = (d + side_f * dual_tol) / directed;
-            if MODE == SCAN_BOUNDED {
+            if MODE == super::SCAN_BOUNDED {
                 filter.seed(relaxed);
                 thresh = filter.thresh;
             }

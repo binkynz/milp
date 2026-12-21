@@ -6,12 +6,12 @@ use milp_core::domain;
 use milp_core::space::validity;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
-use super::graph::ConflictAdj;
+use super::graph;
 use crate::{env as separate, exact};
 
 pub(super) fn separate_odd_cycles(
     env: &separate::SeparationEnv<'_>,
-    graph: &ConflictAdj,
+    graph: &graph::ConflictAdj,
     candidates: &[(structure::BinaryLiteral, f64)],
     min_viol: f64,
     min_eff: f64,
@@ -180,7 +180,7 @@ fn accumulate_row_premise(
 }
 
 pub(super) fn shared_clique_rows(
-    graph: &ConflictAdj,
+    graph: &graph::ConflictAdj,
     clique: &[structure::BinaryLiteral],
 ) -> Vec<(cp::RowPremise, i128)> {
     let (Some(&first), Some(&second)) = (clique.first(), clique.get(1)) else {
@@ -210,7 +210,7 @@ pub(super) fn shared_clique_rows(
 pub(super) fn build_triangle_clique_cut(
     env: &separate::SeparationEnv<'_>,
     lits: &[structure::BinaryLiteral],
-    graph: &ConflictAdj,
+    graph: &graph::ConflictAdj,
     min_eff: f64,
 ) -> Option<cut::Cut> {
     let a = *lits.first()?;

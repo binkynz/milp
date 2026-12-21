@@ -9,12 +9,11 @@ use milp_model::kernel::metrics;
 use milp_model::policy;
 use milp_presolve::postsolve;
 
-use super::ActiveBlock;
 use crate::branch::reduced_costs;
 use crate::{self as search, holds_apply};
 
 pub(super) fn collect_parent_tie_fixings(
-    blocks: &[ActiveBlock],
+    blocks: &[super::ActiveBlock],
     fixed_parent_cols: &[Option<i64>],
     last_lvl_id: problem::objective::LevelId,
     no_drops: bool,
@@ -107,7 +106,7 @@ pub(super) fn merge_transition_clock(
 
 pub(super) fn reassemble_parent_incumbent(
     parent_problem: &problem::Problem,
-    blocks: &[ActiveBlock],
+    blocks: &[super::ActiveBlock],
     fixed_parent_cols: &[Option<i64>],
     fail_closed: bool,
     trail: search::IncumbentTrail,
@@ -199,7 +198,7 @@ pub(super) fn reassemble_parent_incumbent(
 /// final attribution is `carried`) is the level's first incumbent and also covers columns fixed
 /// or folded out of the remaining blocks. `O(blocks)` telemetry per level; charges no work.
 pub(super) fn level_incumbent_trail(
-    blocks: &[ActiveBlock],
+    blocks: &[super::ActiveBlock],
     carried: Option<search::IncumbentAttribution>,
 ) -> search::IncumbentTrail {
     let mut first = carried;

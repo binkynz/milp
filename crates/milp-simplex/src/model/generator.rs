@@ -10,7 +10,6 @@ mod chain;
 mod share;
 
 use rand::{Rng as _, SeedableRng as _};
-use rand_chacha::ChaCha8Rng;
 
 pub(crate) use self::chain::{Chain, Extreme};
 pub(crate) use self::share::{Floor, Share};
@@ -287,7 +286,7 @@ pub(crate) struct Partition {
 
 impl Partition {
     pub(crate) fn instance(&self) -> fixture::Instance {
-        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(self.seed);
         let mut instance = fixture::Instance::new(format!(
             "partition-{}x{}-k{}-s{}",
             self.items, self.sources, self.candidates_per_item, self.seed
@@ -419,7 +418,7 @@ pub(crate) struct Stress {
 
 impl Stress {
     pub(crate) fn instance(&self) -> fixture::Instance {
-        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(self.seed);
         let mut instance = fixture::Instance::new(format!(
             "stress-{}x{}-p{}-s{}",
             self.items, self.sources, self.stocked_percent, self.seed

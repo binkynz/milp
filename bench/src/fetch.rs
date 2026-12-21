@@ -7,10 +7,6 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use flate2::Compression;
-use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
-
 use crate::{manifest, runner};
 
 /// Executes `milp-bench fetch`.
@@ -174,7 +170,7 @@ fn fetch_netlib_entry(
 
     let compressed = if entry.url.ends_with(".gz") {
         let mut s = String::new();
-        GzDecoder::new(raw_bytes.as_slice())
+        flate2::read::GzDecoder::new(raw_bytes.as_slice())
             .read_to_string(&mut s)
             .map_err(|e| {
                 crate::BenchError::Download(format!(
@@ -205,7 +201,7 @@ fn fetch_netlib_entry(
 
     let tmp_gz = dest_dir.join(format!(".{}.mps.gz.tmp", entry.name));
     let final_gz = dest_dir.join(format!("{}.mps.gz", entry.name));
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     enc.write_all(mps_text.as_bytes())
         .map_err(|source| crate::BenchError::Io {
             path: tmp_gz.display().to_string(),

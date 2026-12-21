@@ -3,20 +3,23 @@
 use milp_core::{clock, problem};
 use milp_model::kernel::model;
 
-use super::WalkSatState;
-use super::scoring::{charge_dense_scan, column_touches};
-use super::seed::{collect_eq_zeros, collect_mixed_int_columns};
+use super::scoring;
+use super::seed;
 use crate::{row_eval, verify};
 
-impl<'a> WalkSatState<'a> {
+impl<'a> super::WalkSatState<'a> {
     pub(super) fn try_two_opt_escape(
         &mut self,
         max_pairs: usize,
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
         if self.scratch.eq_zeros.is_none() {
-            self.scratch.eq_zeros =
-                Some(collect_eq_zeros(self.prob.km, &self.vals, &self.inc, frame));
+            self.scratch.eq_zeros = Some(seed::collect_eq_zeros(
+                self.prob.km,
+                &self.vals,
+                &self.inc,
+                frame,
+            ));
         }
         let Some(eq_zeros) = self.scratch.eq_zeros.as_ref() else {
             return false;
@@ -49,8 +52,8 @@ impl<'a> WalkSatState<'a> {
                     checked += 1;
                     frame.record(
                         clock::CounterFamily::Polish,
-                        column_touches(self.prob.km, c_a)
-                            .saturating_add(column_touches(self.prob.km, c_b)),
+                        scoring::column_touches(self.prob.km, c_a)
+                            .saturating_add(scoring::column_touches(self.prob.km, c_b)),
                     );
 
                     let old_a = self.vals.get(c_a).copied().unwrap_or(0);
@@ -172,7 +175,7 @@ impl<'a> WalkSatState<'a> {
         cancel: Option<&clock::CancelToken>,
         frame: &mut clock::ClockFrame<'_>,
     ) -> Vec<i64> {
-        charge_dense_scan(frame, self.vals.len());
+        scoring::charge_dense_scan(frame, self.vals.len());
         let before = self.vals.clone();
         self.polish_feasible_objective(cancel, frame);
         let mut d_frame = frame.push_frame(Self::polish_budget_cap(self.prob.km, frame));
@@ -186,7 +189,7 @@ impl<'a> WalkSatState<'a> {
         }
         let _ = d_frame.finish();
         if self.total_violated() == 0 {
-            charge_dense_scan(frame, self.vals.len());
+            scoring::charge_dense_scan(frame, self.vals.len());
             self.vals.clone()
         } else {
             before
@@ -279,7 +282,7 @@ impl<'a> WalkSatState<'a> {
                     );
                     p_frame.record(
                         clock::CounterFamily::Polish,
-                        column_touches(self.prob.km, col),
+                        scoring::column_touches(self.prob.km, col),
                     );
                     if dv == 0 {
                         if let Some(slot_ref) = self.vals.get_mut(col) {
@@ -322,7 +325,7 @@ impl<'a> WalkSatState<'a> {
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
         let pool = mixed_int_cols_cache.get_or_insert_with(|| {
-            collect_mixed_int_columns(self.prob.km, &self.penalty.scores, frame)
+            seed::collect_mixed_int_columns(self.prob.km, &self.penalty.scores, frame)
         });
         if pool.is_empty() {
             return false;

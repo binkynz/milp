@@ -1,26 +1,19 @@
 //! Exact `i128` fast-path and `BigInt` fallback primal feasibility verification.
 
-use num_bigint::BigInt;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::domain;
 use milp_exact::{integer, number, rational};
 
-use super::{
-    EvalContext, NeedDuals, PrimalCheck, rational_from_big_pair_with_scratch,
-    rational_from_i128_pair, rational_from_owned_big_pair_with_scratch,
-};
-use crate::MirrorRow;
-
 /// Verifies exact primal feasibility of `(x_b_nums / x_den, nonbasic_vals)` against all active
 /// column boxes and row ranges, using an `i128` fast path with exact `BigInt` fallback.
 #[must_use]
 pub fn verify_primals(
-    ctx: &EvalContext<'_>,
+    ctx: &super::EvalContext<'_>,
     nonbasic_vals: &[i64],
-    x_b_nums: &[BigInt],
-    x_den: &BigInt,
-) -> Option<PrimalCheck> {
+    x_b_nums: &[num_bigint::BigInt],
+    x_den: &num_bigint::BigInt,
+) -> Option<super::PrimalCheck> {
     if !x_den.is_positive() {
         return None;
     }
@@ -33,7 +26,7 @@ pub fn verify_primals(
     if let Some(den_i128) = x_den.to_i128()
         && let Some(x_i128) = x_b_nums
             .iter()
-            .map(BigInt::to_i128)
+            .map(num_bigint::BigInt::to_i128)
             .collect::<Option<Vec<_>>>()
         && let Some(res) = verify_primals_i128(ctx, nonbasic_vals, &x_i128, den_i128)
     {
@@ -44,11 +37,11 @@ pub fn verify_primals(
 }
 
 fn verify_primals_i128(
-    ctx: &EvalContext<'_>,
+    ctx: &super::EvalContext<'_>,
     nonbasic_vals: &[i64],
     x_b_nums: &[i128],
     x_den: i128,
-) -> Option<Option<PrimalCheck>> {
+) -> Option<Option<super::PrimalCheck>> {
     for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             if (!col.free_lower.is_free() && nb_val < col.lower)
@@ -119,21 +112,23 @@ fn verify_primals_i128(
     }
     let obj_num = obj_nonbasic.checked_mul(x_den)?.checked_add(obj_basic)?;
 
-    if ctx.need_duals == NeedDuals::ScaledOnly {
+    if ctx.need_duals == super::NeedDuals::ScaledOnly {
         let mut primal_nums = Vec::with_capacity(ctx.cols.len());
         for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
             if b_slot == u32::MAX {
-                primal_nums.push(BigInt::from(i128::from(nb_val).checked_mul(x_den)?));
+                primal_nums.push(num_bigint::BigInt::from(
+                    i128::from(nb_val).checked_mul(x_den)?,
+                ));
             } else {
                 let x_num = *x_b_nums.get(usize::try_from(b_slot).ok()?)?;
-                primal_nums.push(BigInt::from(x_num));
+                primal_nums.push(num_bigint::BigInt::from(x_num));
             }
         }
 
-        return Some(Some(PrimalCheck::Scaled {
+        return Some(Some(super::PrimalCheck::Scaled {
             primal_nums,
-            objective_min_num: BigInt::from(obj_num),
-            common_den: BigInt::from(x_den),
+            objective_min_num: num_bigint::BigInt::from(obj_num),
+            common_den: num_bigint::BigInt::from(x_den),
         }));
     }
 
@@ -143,22 +138,22 @@ fn verify_primals_i128(
             scaled_primals.push(number::Rational::from(i128::from(nb_val)));
         } else {
             let x_num = *x_b_nums.get(usize::try_from(b_slot).ok()?)?;
-            scaled_primals.push(rational_from_i128_pair(x_num, x_den));
+            scaled_primals.push(super::rational_from_i128_pair(x_num, x_den));
         }
     }
 
-    Some(Some(PrimalCheck::Exact {
+    Some(Some(super::PrimalCheck::Exact {
         scaled_primals,
-        objective_min: rational_from_i128_pair(obj_num, x_den),
+        objective_min: super::rational_from_i128_pair(obj_num, x_den),
     }))
 }
 
 fn verify_primals_big(
-    ctx: &EvalContext<'_>,
+    ctx: &super::EvalContext<'_>,
     nonbasic_vals: &[i64],
-    x_b_nums: &[BigInt],
-    x_den: &BigInt,
-) -> Option<PrimalCheck> {
+    x_b_nums: &[num_bigint::BigInt],
+    x_den: &num_bigint::BigInt,
+) -> Option<super::PrimalCheck> {
     for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             if (!col.free_lower.is_free() && nb_val < col.lower)
@@ -180,14 +175,14 @@ fn verify_primals_big(
         let Some(range) = row.range else {
             continue;
         };
-        let mut basic_acc = BigInt::zero();
-        let mut nb_total = BigInt::zero();
+        let mut basic_acc = num_bigint::BigInt::zero();
+        let mut nb_total = num_bigint::BigInt::zero();
         for &(c_idx, coeff) in row.terms {
             let &b_slot = ctx.col_to_basic.get(c_idx)?;
             if b_slot == u32::MAX {
                 let &nb_val = nonbasic_vals.get(c_idx)?;
                 if nb_val != 0 {
-                    nb_total += BigInt::from(coeff) * BigInt::from(nb_val);
+                    nb_total += num_bigint::BigInt::from(coeff) * num_bigint::BigInt::from(nb_val);
                 }
             } else {
                 let x_num = x_b_nums.get(usize::try_from(b_slot).ok()?)?;
@@ -202,7 +197,7 @@ fn verify_primals_big(
         }
     }
 
-    let mut obj_num = BigInt::zero();
+    let mut obj_num = num_bigint::BigInt::zero();
     for ((&c, &b_slot), &nb_val) in ctx
         .costs_min
         .iter()
@@ -214,7 +209,7 @@ fn verify_primals_big(
         }
         if b_slot == u32::MAX {
             if nb_val != 0 {
-                obj_num += (BigInt::from(c) * BigInt::from(nb_val)) * x_den;
+                obj_num += (num_bigint::BigInt::from(c) * num_bigint::BigInt::from(nb_val)) * x_den;
             }
         } else {
             let x_num = x_b_nums.get(usize::try_from(b_slot).ok()?)?;
@@ -224,12 +219,12 @@ fn verify_primals_big(
         }
     }
 
-    if ctx.need_duals == NeedDuals::ScaledOnly {
+    if ctx.need_duals == super::NeedDuals::ScaledOnly {
         let mut primal_nums = Vec::with_capacity(ctx.cols.len());
         for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
             if b_slot == u32::MAX {
                 if nb_val == 0 {
-                    primal_nums.push(BigInt::zero());
+                    primal_nums.push(num_bigint::BigInt::zero());
                 } else {
                     primal_nums.push(x_den * nb_val);
                 }
@@ -239,7 +234,7 @@ fn verify_primals_big(
             }
         }
 
-        return Some(PrimalCheck::Scaled {
+        return Some(super::PrimalCheck::Scaled {
             primal_nums,
             objective_min_num: obj_num,
             common_den: x_den.clone(),
@@ -247,14 +242,15 @@ fn verify_primals_big(
     }
 
     let mut gcd_scratch = rational::GcdScratch::new();
-    let objective_min = rational_from_owned_big_pair_with_scratch(obj_num, x_den, &mut gcd_scratch);
+    let objective_min =
+        super::rational_from_owned_big_pair_with_scratch(obj_num, x_den, &mut gcd_scratch);
     let mut scaled_primals = Vec::with_capacity(ctx.cols.len());
     for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             scaled_primals.push(number::Rational::from(i128::from(nb_val)));
         } else {
             let x_num = x_b_nums.get(usize::try_from(b_slot).ok()?)?;
-            scaled_primals.push(rational_from_big_pair_with_scratch(
+            scaled_primals.push(super::rational_from_big_pair_with_scratch(
                 x_num,
                 x_den,
                 &mut gcd_scratch,
@@ -262,7 +258,7 @@ fn verify_primals_big(
         }
     }
 
-    Some(PrimalCheck::Exact {
+    Some(super::PrimalCheck::Exact {
         scaled_primals,
         objective_min,
     })
@@ -273,9 +269,9 @@ fn verify_primals_big(
 #[must_use]
 pub(crate) fn verify_orig_primals(
     prime_bounds: &[(Option<i64>, Option<i64>)],
-    rows: &[MirrorRow],
-    primals: &[BigInt],
-    common_den: &BigInt,
+    rows: &[crate::MirrorRow],
+    primals: &[num_bigint::BigInt],
+    common_den: &num_bigint::BigInt,
 ) -> bool {
     if !common_den.is_positive() || prime_bounds.len() != primals.len() {
         return false;
@@ -283,7 +279,7 @@ pub(crate) fn verify_orig_primals(
     if let Some(den_i128) = common_den.to_i128()
         && let Some(p_i128) = primals
             .iter()
-            .map(BigInt::to_i128)
+            .map(num_bigint::BigInt::to_i128)
             .collect::<Option<Vec<_>>>()
         && let Some(ok) = verify_orig_primals_i128(prime_bounds, rows, &p_i128, den_i128)
     {
@@ -295,7 +291,7 @@ pub(crate) fn verify_orig_primals(
 
 fn verify_orig_primals_i128(
     prime_bounds: &[(Option<i64>, Option<i64>)],
-    rows: &[MirrorRow],
+    rows: &[crate::MirrorRow],
     primals: &[i128],
     den: i128,
 ) -> Option<bool> {
@@ -333,9 +329,9 @@ fn verify_orig_primals_i128(
 
 fn verify_orig_primals_big(
     prime_bounds: &[(Option<i64>, Option<i64>)],
-    rows: &[MirrorRow],
-    primals: &[BigInt],
-    den: &BigInt,
+    rows: &[crate::MirrorRow],
+    primals: &[num_bigint::BigInt],
+    den: &num_bigint::BigInt,
 ) -> bool {
     for (&(lo, hi), x) in prime_bounds.iter().zip(primals) {
         if let Some(l) = lo
@@ -354,7 +350,7 @@ fn verify_orig_primals_big(
         let Some(range) = row.range else {
             continue;
         };
-        let mut act = BigInt::zero();
+        let mut act = num_bigint::BigInt::zero();
         for &(c_idx, coeff) in &row.terms {
             let Some(x) = primals.get(c_idx) else {
                 return false;
@@ -442,7 +438,7 @@ fn verify_linear_row_big(
     hi: Option<i64>,
     values: &[number::Rational],
 ) -> bool {
-    let mut row_den = BigInt::from(1_u8);
+    let mut row_den = num_bigint::BigInt::from(1_u8);
     for &(slot, coeff) in terms {
         if coeff == 0 {
             continue;
@@ -458,7 +454,7 @@ fn verify_linear_row_big(
         row_den = (&row_den / g) * big.denom();
     }
 
-    let mut acc = BigInt::zero();
+    let mut acc = num_bigint::BigInt::zero();
     for &(slot, coeff) in terms {
         if coeff == 0 {
             continue;
@@ -499,7 +495,11 @@ fn range_admits_i128(range: domain::Range, act_scaled: i128, den: i128) -> Optio
     })
 }
 
-fn range_admits_big(range: domain::Range, act_scaled: &BigInt, den: &BigInt) -> bool {
+fn range_admits_big(
+    range: domain::Range,
+    act_scaled: &num_bigint::BigInt,
+    den: &num_bigint::BigInt,
+) -> bool {
     match range {
         domain::Range::Equal(v) => *act_scaled == den * v,
         domain::Range::AtLeast(v) => *act_scaled >= den * v,

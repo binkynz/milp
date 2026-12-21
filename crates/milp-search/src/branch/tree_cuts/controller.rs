@@ -4,9 +4,7 @@ use milp_cuts::control as scheduler;
 use milp_exact::number;
 use milp_model::kernel::regime;
 
-use super::TreeCutController;
-
-impl TreeCutController {
+impl super::TreeCutController {
     pub(crate) fn sync_reset_if_cleared(&mut self, state: &scheduler::CutSchedulerState) {
         if self.nodes_observed > 0
             && state.rounds_completed() == 0

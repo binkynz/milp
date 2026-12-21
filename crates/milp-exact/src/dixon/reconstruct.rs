@@ -5,7 +5,6 @@
 //! using p-adic expansions", Numerische Mathematik 40(1):137-141, using an 8-coordinate probe,
 //! dual denominator hint seeding, and prefix-truncated multiplication before exact row checks.
 
-use num_bigint::BigInt;
 use num_traits::{One as _, Signed as _, Zero as _};
 
 use super::{digits, modular};
@@ -18,20 +17,20 @@ const TRANSPOSE_CELL_THRESHOLD: usize = 16_384;
 const TRANSPOSE_MIN_STEPS: usize = 16;
 
 struct Bounds {
-    modulus: BigInt,
-    num_bound: BigInt,
-    sub_bound: BigInt,
+    modulus: num_bigint::BigInt,
+    num_bound: num_bigint::BigInt,
+    sub_bound: num_bigint::BigInt,
     bound_digits_len: usize,
     prefix_len: usize,
 }
 
 pub(super) fn try_small_centered<P: modular::PrimeSpec>(
     u_digits: &[u64],
-    bound: &BigInt,
+    bound: &num_bigint::BigInt,
     bound_digits_len: usize,
-    p_powers: &[BigInt],
+    p_powers: &[num_bigint::BigInt],
     scratch: &mut Vec<u64>,
-) -> Option<BigInt> {
+) -> Option<num_bigint::BigInt> {
     let head_len = bound_digits_len.min(u_digits.len());
     let (head, tail) = u_digits.split_at(head_len);
 
@@ -65,10 +64,10 @@ pub(super) fn try_small_centered<P: modular::PrimeSpec>(
 pub(super) fn reconstruct_scaled<P: modular::PrimeSpec>(
     unknowns: usize,
     p_digits: &[Vec<u64>],
-    p_powers: &mut Vec<BigInt>,
-    p_big: &BigInt,
-    hint_den: Option<&BigInt>,
-) -> Option<(Vec<BigInt>, BigInt)> {
+    p_powers: &mut Vec<num_bigint::BigInt>,
+    p_big: &num_bigint::BigInt,
+    hint_den: Option<&num_bigint::BigInt>,
+) -> Option<(Vec<num_bigint::BigInt>, num_bigint::BigInt)> {
     let k = p_digits.len();
     let modulus = digits::modulus_pow(k, p_powers);
     let bound = (&modulus >> 1_u32).sqrt();
@@ -88,7 +87,7 @@ pub(super) fn reconstruct_scaled<P: modular::PrimeSpec>(
         p_powers,
         p_big,
         &bounds,
-        BigInt::one(),
+        num_bigint::BigInt::one(),
         hint_den,
     )
 }
@@ -101,11 +100,11 @@ pub(super) fn reconstruct_scaled<P: modular::PrimeSpec>(
 pub(super) fn reconstruct_with_hint<P: modular::PrimeSpec>(
     unknowns: usize,
     p_digits: &[Vec<u64>],
-    p_powers: &mut Vec<BigInt>,
-    p_big: &BigInt,
-    hint: &BigInt,
+    p_powers: &mut Vec<num_bigint::BigInt>,
+    p_big: &num_bigint::BigInt,
+    hint: &num_bigint::BigInt,
     hint_digits_len: usize,
-) -> Option<(Vec<BigInt>, BigInt)> {
+) -> Option<(Vec<num_bigint::BigInt>, num_bigint::BigInt)> {
     let k = p_digits.len();
     let margin = k.checked_sub(hint_digits_len)?;
     if margin < MIN_HINT_MARGIN {
@@ -143,16 +142,16 @@ pub(super) fn reconstruct_with_hint<P: modular::PrimeSpec>(
 fn reconstruct_loop<P: modular::PrimeSpec>(
     unknowns: usize,
     p_digits: &[Vec<u64>],
-    p_powers: &[BigInt],
-    p_big: &BigInt,
+    p_powers: &[num_bigint::BigInt],
+    p_big: &num_bigint::BigInt,
     bounds: &Bounds,
-    initial_den: BigInt,
-    lazy_hint: Option<&BigInt>,
-) -> Option<(Vec<BigInt>, BigInt)> {
+    initial_den: num_bigint::BigInt,
+    lazy_hint: Option<&num_bigint::BigInt>,
+) -> Option<(Vec<num_bigint::BigInt>, num_bigint::BigInt)> {
     let k = p_digits.len();
     let prefix_len = bounds.prefix_len;
     let mut common_den = initial_den;
-    let mut extra_den = BigInt::one();
+    let mut extra_den = num_bigint::BigInt::one();
     let mut den_digits = digits::to_base_p::<P>(&common_den, p_big);
     let mut col_rev = vec![0_u64; k];
     let mut col_prefix_rev = vec![0_u64; prefix_len];
@@ -232,7 +231,7 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
         };
         let col_prefix = col_digits.get(..prefix_len)?;
         if col_prefix.iter().all(|&d| d == 0) {
-            nums.push(BigInt::zero());
+            nums.push(num_bigint::BigInt::zero());
             step_dens.push(None);
             continue;
         }
@@ -276,7 +275,7 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
         step_dens.push(Some(sub_den));
     }
 
-    let mut mult = BigInt::one();
+    let mut mult = num_bigint::BigInt::one();
     for (num, factor) in nums.iter_mut().zip(step_dens.iter()).rev() {
         if !mult.is_one() && !num.is_zero() {
             *num *= &mult;
@@ -294,15 +293,15 @@ const LEHMER_LIMIT: u128 = 1_u128 << 61;
 // Asymmetric Wang rational reconstruction: finds `(num, den)` with `|num| <= num_bound`,
 // `0 < den <= den_bound`, and `num ≡ residue * den (mod modulus)`.
 pub(super) fn reconstruct_bounded(
-    residue: &BigInt,
-    modulus: &BigInt,
-    num_bound: &BigInt,
-    den_bound: &BigInt,
-) -> Option<(BigInt, BigInt)> {
+    residue: &num_bigint::BigInt,
+    modulus: &num_bigint::BigInt,
+    num_bound: &num_bigint::BigInt,
+    den_bound: &num_bigint::BigInt,
+) -> Option<(num_bigint::BigInt, num_bigint::BigInt)> {
     let mut r0 = modulus.clone();
     let mut r1 = residue.clone();
-    let mut t0 = BigInt::zero();
-    let mut t1 = BigInt::one();
+    let mut t0 = num_bigint::BigInt::zero();
+    let mut t1 = num_bigint::BigInt::one();
 
     while r1 > *num_bound {
         if let Some((a, b, c, d, even)) = lehmer_cofactors(&r0, &r1, num_bound) {
@@ -349,7 +348,7 @@ pub(super) fn reconstruct_bounded(
     Some((num, den))
 }
 
-pub(super) fn shift_right_u64(val: &BigInt, shift: u64) -> u64 {
+pub(super) fn shift_right_u64(val: &num_bigint::BigInt, shift: u64) -> u64 {
     let word = (shift / 64) as usize;
     let bit = (shift % 64) as u32;
     let mut digits = val.iter_u64_digits();
@@ -363,9 +362,9 @@ pub(super) fn shift_right_u64(val: &BigInt, shift: u64) -> u64 {
 }
 
 fn lehmer_cofactors(
-    r0: &BigInt,
-    r1: &BigInt,
-    bound: &BigInt,
+    r0: &num_bigint::BigInt,
+    r1: &num_bigint::BigInt,
+    bound: &num_bigint::BigInt,
 ) -> Option<(u64, u64, u64, u64, bool)> {
     let bits = r0.bits();
     if bits <= 64 {

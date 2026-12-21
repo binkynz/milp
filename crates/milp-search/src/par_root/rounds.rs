@@ -9,19 +9,15 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, completion_working, session, verify};
 use milp_model::policy;
 
-use super::steering::{
-    add_metrics_delta, build_role_plan, is_outcome_settled, outcome_safe_bound,
-    par_root_round_lp_cap_sub_ticks,
-};
-use super::{ParRootContinuation, ParRootOutcome, ParRootRequest, ParRootState, ParRootTargets};
+use super::steering;
 use crate::{self as search, commit, node_tasks, pure_lp, root_tasks};
 
 pub(super) fn run_parallel_rounds(
-    req_in: &ParRootRequest<'_>,
-    targets: &mut ParRootTargets<'_>,
-    acc: ParRootState,
+    req_in: &super::ParRootRequest<'_>,
+    targets: &mut super::ParRootTargets<'_>,
+    acc: super::ParRootState,
     effective_workers: usize,
-) -> Result<ParRootOutcome, search::SearchError> {
+) -> Result<super::ParRootOutcome, search::SearchError> {
     let ctx = req_in.ctx;
     let mip_policy = req_in.mip_policy;
     let execution = req_in.execution;
@@ -43,7 +39,7 @@ pub(super) fn run_parallel_rounds(
     let prob = &ctx.problems.problem;
     let mut cut_loop_advanced = false;
     let mut cut_loop_lp: Option<Box<session::LpSession>> = None;
-    let ParRootState {
+    let super::ParRootState {
         mut best_incumbent,
         mut best_safe_bound,
         mut best_basis,
@@ -62,7 +58,7 @@ pub(super) fn run_parallel_rounds(
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, global_clock, cancel)
         {
-            return Ok(ParRootOutcome::Stopped {
+            return Ok(super::ParRootOutcome::Stopped {
                 reason,
                 best_dual_bound: best_safe_bound,
                 incumbent: best_incumbent,
@@ -70,7 +66,9 @@ pub(super) fn run_parallel_rounds(
             });
         }
 
-        let primary_already_settled = last_lp_outcome.as_ref().is_some_and(is_outcome_settled);
+        let primary_already_settled = last_lp_outcome
+            .as_ref()
+            .is_some_and(steering::is_outcome_settled);
         if primary_already_settled {
             break;
         }
@@ -91,10 +89,12 @@ pub(super) fn run_parallel_rounds(
             && (root_lp_spent >= policy::DetBudget::from_ticks(16).sub_ticks()
                 || par_pol.initial_lp_before_spawn.is_off());
 
-        let base_worker_budget =
-            par_root_round_lp_cap_sub_ticks(round_idx, mip_policy.search.budgets.root_stage_cap);
+        let base_worker_budget = steering::par_root_round_lp_cap_sub_ticks(
+            round_idx,
+            mip_policy.search.budgets.root_stage_cap,
+        );
 
-        let role_plan = build_role_plan(effective_workers, par_pol, allow_aux);
+        let role_plan = steering::build_role_plan(effective_workers, par_pol, allow_aux);
         let env = Arc::new(root_tasks::ParRootEnv {
             ctx: Arc::clone(ctx),
             mip_policy: *mip_policy,
@@ -126,7 +126,7 @@ pub(super) fn run_parallel_rounds(
         let mut worker_outputs: Vec<root_tasks::RootTaskOutput> = match exec_res {
             Ok(list) => list.into_iter().collect::<Result<Vec<_>, _>>()?,
             Err(exec::ExecError::Cancelled { .. }) => {
-                return Ok(ParRootOutcome::Stopped {
+                return Ok(super::ParRootOutcome::Stopped {
                     reason: clock::StopReason::Cancelled,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
@@ -157,7 +157,7 @@ pub(super) fn run_parallel_rounds(
         let mut round_cut_loop_settled = false;
 
         for wout in worker_outputs {
-            add_metrics_delta(delta, &wout.metrics_delta);
+            steering::add_metrics_delta(delta, &wout.metrics_delta);
             // Never poison tree LNS cooldowns with misses from unsettled par_root steering rounds,
             // while still preserving CutoffJump outcomes, LNS hits, and sub-MIP cost samples.
             if wout.role == search::RootTaskRole::DiveWorker {
@@ -245,7 +245,7 @@ pub(super) fn run_parallel_rounds(
             match wout.role {
                 search::RootTaskRole::CutLoop => {
                     if let Some(out) = wout.lp.lp_outcome {
-                        if let Some(sb) = outcome_safe_bound(&out) {
+                        if let Some(sb) = steering::outcome_safe_bound(&out) {
                             let r = ctx.objective.bound_from_safe(sb.value());
                             if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                                 best_safe_bound = Some(r);
@@ -276,7 +276,7 @@ pub(super) fn run_parallel_rounds(
                             if let clock::CheckOutcome::Stop(reason) =
                                 search::check_budget(mip_policy, global_clock, cancel)
                             {
-                                return Ok(ParRootOutcome::Stopped {
+                                return Ok(super::ParRootOutcome::Stopped {
                                     reason,
                                     best_dual_bound: best_safe_bound,
                                     incumbent: best_incumbent,
@@ -284,16 +284,16 @@ pub(super) fn run_parallel_rounds(
                                 });
                             }
                             if !batch_within_stop {
-                                return Ok(ParRootOutcome::Stopped {
+                                return Ok(super::ParRootOutcome::Stopped {
                                     reason: clock::StopReason::WorkLimit,
                                     best_dual_bound: best_safe_bound,
                                     incumbent: best_incumbent,
                                     candidate_ray,
                                 });
                             }
-                            return Ok(ParRootOutcome::Infeasible);
+                            return Ok(super::ParRootOutcome::Infeasible);
                         }
-                        let is_terminal = is_outcome_settled(&out);
+                        let is_terminal = steering::is_outcome_settled(&out);
                         if is_terminal || !round_cut_loop_settled {
                             if wout.lp.primals.is_some() {
                                 steering_primals = wout.lp.primals.clone();
@@ -310,7 +310,9 @@ pub(super) fn run_parallel_rounds(
                                 cut_loop_advanced = true;
                             }
                             if is_terminal
-                                || !last_lp_outcome.as_ref().is_some_and(is_outcome_settled)
+                                || !last_lp_outcome
+                                    .as_ref()
+                                    .is_some_and(steering::is_outcome_settled)
                             {
                                 last_lp_outcome = Some(out);
                             }
@@ -336,7 +338,7 @@ pub(super) fn run_parallel_rounds(
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, global_clock, cancel)
         {
-            return Ok(ParRootOutcome::Stopped {
+            return Ok(super::ParRootOutcome::Stopped {
                 reason,
                 best_dual_bound: best_safe_bound,
                 incumbent: best_incumbent,
@@ -344,7 +346,7 @@ pub(super) fn run_parallel_rounds(
             });
         }
         if !batch_within_stop {
-            return Ok(ParRootOutcome::Stopped {
+            return Ok(super::ParRootOutcome::Stopped {
                 reason: clock::StopReason::WorkLimit,
                 best_dual_bound: best_safe_bound,
                 incumbent: best_incumbent,
@@ -353,7 +355,9 @@ pub(super) fn run_parallel_rounds(
         }
 
         // Adopt settled AuxSettlement cleanly if primary was unsettled (`aux_settle_adopt_settled`).
-        let primary_settled = last_lp_outcome.as_ref().is_some_and(is_outcome_settled);
+        let primary_settled = last_lp_outcome
+            .as_ref()
+            .is_some_and(steering::is_outcome_settled);
         if !primary_settled
             && let Some((settlement, aux_rc)) = aux_settlement
             && mip_policy.lp_bridge.aux_settle_adopt_settled.is_on()
@@ -361,7 +365,7 @@ pub(super) fn run_parallel_rounds(
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, global_clock, cancel)
             {
-                return Ok(ParRootOutcome::Stopped {
+                return Ok(super::ParRootOutcome::Stopped {
                     reason,
                     best_dual_bound: best_safe_bound,
                     incumbent: best_incumbent,
@@ -411,7 +415,7 @@ pub(super) fn run_parallel_rounds(
                     cut_loop_advanced = false;
                     match adopted.outcome {
                         basis::SettledOutcome::Infeasible { .. } => {
-                            return Ok(ParRootOutcome::Infeasible);
+                            return Ok(super::ParRootOutcome::Infeasible);
                         }
                         basis::SettledOutcome::Cutoff { bound } => {
                             let r = ctx.objective.bound_from_safe(bound.value());
@@ -514,7 +518,7 @@ pub(super) fn run_parallel_rounds(
                     cut_loop_advanced = false;
                 }
                 completion_working::SettleDecision::PrimaryInfeasible { .. } => {
-                    return Ok(ParRootOutcome::Infeasible);
+                    return Ok(super::ParRootOutcome::Infeasible);
                 }
                 completion_working::SettleDecision::PrimaryCutoff { safe_bound } => {
                     let r = ctx.objective.bound_from_safe(safe_bound.value());
@@ -541,7 +545,10 @@ pub(super) fn run_parallel_rounds(
             }
         }
 
-        if last_lp_outcome.as_ref().is_some_and(is_outcome_settled) {
+        if last_lp_outcome
+            .as_ref()
+            .is_some_and(steering::is_outcome_settled)
+        {
             break;
         }
     }
@@ -575,10 +582,10 @@ pub(super) fn run_parallel_rounds(
     {
         candidate_ray = Some(ray.clone());
         if best_incumbent.is_some() {
-            return Ok(ParRootOutcome::Unbounded {
+            return Ok(super::ParRootOutcome::Unbounded {
                 ray: Some(ray),
                 incumbent: best_incumbent.clone(),
-                continuation: Box::new(ParRootContinuation {
+                continuation: Box::new(super::ParRootContinuation {
                     primals: settled_primals,
                     steering_primals,
                     basis: best_basis,
@@ -591,8 +598,8 @@ pub(super) fn run_parallel_rounds(
         }
     }
 
-    Ok(ParRootOutcome::ContinueToCuts(Box::new(
-        ParRootContinuation {
+    Ok(super::ParRootOutcome::ContinueToCuts(Box::new(
+        super::ParRootContinuation {
             primals: settled_primals,
             steering_primals,
             basis: best_basis,

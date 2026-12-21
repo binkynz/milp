@@ -1,13 +1,11 @@
 //! Exact rational verification of LP optimality, Farkas infeasibility, and recession rays.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::domain;
 use milp_core::problem::objective;
 
-use super::spec::{LpBoundCheck, RowSpec};
+use super::spec;
 
 /// Inputs for exact optimal LP verification independent of any solver facade types.
 #[derive(Clone, Debug)]
@@ -15,25 +13,25 @@ pub struct OptimalLpWitness<'a> {
     /// Optimization sense.
     pub sense: objective::Sense,
     /// Column bounds.
-    pub bounds: &'a [LpBoundCheck],
+    pub bounds: &'a [spec::LpBoundCheck],
     /// Linear rows.
-    pub rows: &'a [RowSpec],
+    pub rows: &'a [spec::RowSpec],
     /// Objective coefficients in column order.
     pub costs: &'a [i64],
     /// Claimed optimal objective.
-    pub objective: &'a BigRational,
+    pub objective: &'a num_rational::BigRational,
     /// Claimed safe dual bound.
-    pub safe_dual_bound: &'a BigRational,
+    pub safe_dual_bound: &'a num_rational::BigRational,
     /// Exact primal values in column order.
-    pub primals: &'a [BigRational],
+    pub primals: &'a [num_rational::BigRational],
     /// Optional exact dual values in row order (`None` skips dual verification when absent).
-    pub duals: Option<&'a [BigRational]>,
+    pub duals: Option<&'a [num_rational::BigRational]>,
     /// Optional per-column claimed reduced costs.
-    pub reduced_costs: Option<&'a [Option<BigRational>]>,
+    pub reduced_costs: Option<&'a [Option<num_rational::BigRational>]>,
 }
 
 /// Independently verifies an optimal LP witness (primals, objective, safe bound, dual signs,
-/// reduced costs, and complementary slackness) in exact [`BigRational`] arithmetic.
+/// reduced costs, and complementary slackness) in exact [`num_rational::BigRational`] arithmetic.
 pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), String> {
     let bound_ok = match witness.sense {
         objective::Sense::Minimize => witness.safe_dual_bound <= witness.objective,
@@ -56,41 +54,51 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
 
     for (idx, (r, &b)) in witness.primals.iter().zip(witness.bounds).enumerate() {
         match b {
-            LpBoundCheck::Bounded { lower, upper } => {
-                if *r < BigRational::from_integer(BigInt::from(lower))
-                    || *r > BigRational::from_integer(BigInt::from(upper))
+            spec::LpBoundCheck::Bounded { lower, upper } => {
+                if *r < num_rational::BigRational::from_integer(num_bigint::BigInt::from(lower))
+                    || *r > num_rational::BigRational::from_integer(num_bigint::BigInt::from(upper))
                 {
                     return Err(format!("primal x[{idx}] = {r} outside [{lower}, {upper}]"));
                 }
             }
-            LpBoundCheck::AtLeast(lo) => {
-                if *r < BigRational::from_integer(BigInt::from(lo)) {
+            spec::LpBoundCheck::AtLeast(lo) => {
+                if *r < num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo)) {
                     return Err(format!("primal x[{idx}] = {r} < {lo}"));
                 }
             }
-            LpBoundCheck::AtMost(hi) => {
-                if *r > BigRational::from_integer(BigInt::from(hi)) {
+            spec::LpBoundCheck::AtMost(hi) => {
+                if *r > num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi)) {
                     return Err(format!("primal x[{idx}] = {r} > {hi}"));
                 }
             }
-            LpBoundCheck::Free => {}
+            spec::LpBoundCheck::Free => {}
         }
     }
 
     for (idx, row) in witness.rows.iter().enumerate() {
-        let mut act = BigRational::zero();
+        let mut act = num_rational::BigRational::zero();
         for &(col, coeff) in &row.terms {
             if let Some(xv) = witness.primals.get(col) {
-                act += xv * BigRational::from_integer(BigInt::from(coeff));
+                act +=
+                    xv * num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
             }
         }
         let ok = match row.range {
-            domain::Range::Equal(v) => act == BigRational::from_integer(BigInt::from(v)),
-            domain::Range::AtLeast(v) => act >= BigRational::from_integer(BigInt::from(v)),
-            domain::Range::AtMost(v) => act <= BigRational::from_integer(BigInt::from(v)),
+            domain::Range::Equal(v) => {
+                act == num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
+            }
+            domain::Range::AtLeast(v) => {
+                act >= num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
+            }
+            domain::Range::AtMost(v) => {
+                act <= num_rational::BigRational::from_integer(num_bigint::BigInt::from(v))
+            }
             domain::Range::Between(b) => {
-                act >= BigRational::from_integer(BigInt::from(b.lower()))
-                    && act <= BigRational::from_integer(BigInt::from(b.upper()))
+                act >= num_rational::BigRational::from_integer(num_bigint::BigInt::from(b.lower()))
+                    && act
+                        <= num_rational::BigRational::from_integer(num_bigint::BigInt::from(
+                            b.upper(),
+                        ))
             }
         };
         if !ok {
@@ -98,9 +106,9 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
         }
     }
 
-    let mut exact_obj = BigRational::zero();
+    let mut exact_obj = num_rational::BigRational::zero();
     for (xv, &cost) in witness.primals.iter().zip(witness.costs) {
-        exact_obj += xv * BigRational::from_integer(BigInt::from(cost));
+        exact_obj += xv * num_rational::BigRational::from_integer(num_bigint::BigInt::from(cost));
     }
     if exact_obj != *witness.objective {
         return Err(format!(
@@ -114,13 +122,13 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
     };
 
     let sign = if witness.sense == objective::Sense::Maximize {
-        BigInt::from(-1)
+        num_bigint::BigInt::from(-1)
     } else {
-        BigInt::from(1)
+        num_bigint::BigInt::from(1)
     };
     let mut y_min = Vec::with_capacity(duals.len());
     for (idx, (dv, row)) in duals.iter().zip(witness.rows).enumerate() {
-        let y_i = dv * BigRational::from_integer(sign.clone());
+        let y_i = dv * num_rational::BigRational::from_integer(sign.clone());
         let sign_ok = match row.range {
             domain::Range::AtLeast(_) => !y_i.is_negative(),
             domain::Range::AtMost(_) => !y_i.is_positive(),
@@ -135,10 +143,10 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
         y_min.push(y_i);
     }
 
-    let mut d_exact: Vec<BigRational> = witness
+    let mut d_exact: Vec<num_rational::BigRational> = witness
         .costs
         .iter()
-        .map(|&c| BigRational::from_integer(BigInt::from(c) * &sign))
+        .map(|&c| num_rational::BigRational::from_integer(num_bigint::BigInt::from(c) * &sign))
         .collect();
     for (row, y_i) in witness.rows.iter().zip(&y_min) {
         if y_i.is_zero() {
@@ -146,7 +154,8 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
         }
         for &(col, coeff) in &row.terms {
             if let Some(slot) = d_exact.get_mut(col) {
-                *slot -= y_i * BigRational::from_integer(BigInt::from(coeff));
+                *slot -=
+                    y_i * num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
             }
         }
     }
@@ -158,7 +167,7 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
         if let Some(rcs) = witness.reduced_costs
             && let Some(Some(rc)) = rcs.get(col)
         {
-            let claimed_rc = rc * BigRational::from_integer(sign.clone());
+            let claimed_rc = rc * num_rational::BigRational::from_integer(sign.clone());
             if *d_calc != claimed_rc {
                 return Err(format!(
                     "reduced cost mismatch on col {col}: computed {d_calc} != claimed {claimed_rc}"
@@ -166,20 +175,22 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
             }
         }
         let (has_lo, lo_val, has_hi, hi_val) = match b {
-            LpBoundCheck::Bounded { lower, upper } => (true, lower, true, upper),
-            LpBoundCheck::AtLeast(lo) => (true, lo, false, 0),
-            LpBoundCheck::AtMost(hi) => (false, 0, true, hi),
-            LpBoundCheck::Free => (false, 0, false, 0),
+            spec::LpBoundCheck::Bounded { lower, upper } => (true, lower, true, upper),
+            spec::LpBoundCheck::AtLeast(lo) => (true, lo, false, 0),
+            spec::LpBoundCheck::AtMost(hi) => (false, 0, true, hi),
+            spec::LpBoundCheck::Free => (false, 0, false, 0),
         };
         if d_calc.is_positive()
-            && (!has_lo || *xv != BigRational::from_integer(BigInt::from(lo_val)))
+            && (!has_lo
+                || *xv != num_rational::BigRational::from_integer(num_bigint::BigInt::from(lo_val)))
         {
             return Err(format!(
                 "col {col} has positive reduced cost {d_calc} away from lower bound"
             ));
         }
         if d_calc.is_negative()
-            && (!has_hi || *xv != BigRational::from_integer(BigInt::from(hi_val)))
+            && (!has_hi
+                || *xv != num_rational::BigRational::from_integer(num_bigint::BigInt::from(hi_val)))
         {
             return Err(format!(
                 "col {col} has negative reduced cost {d_calc} away from upper bound"
@@ -190,18 +201,18 @@ pub fn verify_lp_optimal_exact(witness: &OptimalLpWitness<'_>) -> Result<(), Str
     Ok(())
 }
 
-/// Independently verifies a Farkas infeasibility certificate in exact [`BigRational`] arithmetic.
+/// Independently verifies a Farkas infeasibility certificate in exact [`num_rational::BigRational`] arithmetic.
 pub fn verify_lp_infeasible_exact(
-    bounds: &[LpBoundCheck],
-    rows: &[RowSpec],
-    claimed_margin: &BigRational,
-    multipliers: &[BigRational],
+    bounds: &[spec::LpBoundCheck],
+    rows: &[spec::RowSpec],
+    claimed_margin: &num_rational::BigRational,
+    multipliers: &[num_rational::BigRational],
 ) -> Result<(), String> {
     if !claimed_margin.is_positive() {
         return Err(format!("Farkas margin is not positive: {claimed_margin}"));
     }
 
-    let mut row_part = BigRational::zero();
+    let mut row_part = num_rational::BigRational::zero();
     for (idx, (row, v_i)) in rows.iter().zip(multipliers).enumerate() {
         if v_i.is_zero() {
             continue;
@@ -227,42 +238,46 @@ pub fn verify_lp_infeasible_exact(
                 }
             }
         };
-        row_part += v_i * BigRational::from_integer(BigInt::from(side));
+        row_part += v_i * num_rational::BigRational::from_integer(num_bigint::BigInt::from(side));
     }
 
-    let mut col_coeff = vec![BigRational::zero(); bounds.len()];
+    let mut col_coeff = vec![num_rational::BigRational::zero(); bounds.len()];
     for (row, v_i) in rows.iter().zip(multipliers) {
         if v_i.is_zero() {
             continue;
         }
         for &(col, coeff) in &row.terms {
             if let Some(slot) = col_coeff.get_mut(col) {
-                *slot -= v_i * BigRational::from_integer(BigInt::from(coeff));
+                *slot -=
+                    v_i * num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
             }
         }
     }
 
-    let mut col_part = BigRational::zero();
+    let mut col_part = num_rational::BigRational::zero();
     for (col, (d_j, &b)) in col_coeff.iter().zip(bounds).enumerate() {
         if d_j.is_zero() {
             continue;
         }
-        let side = if d_j.is_positive() {
-            match b {
-                LpBoundCheck::Bounded { lower, .. } | LpBoundCheck::AtLeast(lower) => lower,
-                LpBoundCheck::AtMost(_) | LpBoundCheck::Free => {
-                    return Err(format!("Farkas col {col} uses free lower side"));
+        let side =
+            if d_j.is_positive() {
+                match b {
+                    spec::LpBoundCheck::Bounded { lower, .. }
+                    | spec::LpBoundCheck::AtLeast(lower) => lower,
+                    spec::LpBoundCheck::AtMost(_) | spec::LpBoundCheck::Free => {
+                        return Err(format!("Farkas col {col} uses free lower side"));
+                    }
                 }
-            }
-        } else {
-            match b {
-                LpBoundCheck::Bounded { upper, .. } | LpBoundCheck::AtMost(upper) => upper,
-                LpBoundCheck::AtLeast(_) | LpBoundCheck::Free => {
-                    return Err(format!("Farkas col {col} uses free upper side"));
+            } else {
+                match b {
+                    spec::LpBoundCheck::Bounded { upper, .. }
+                    | spec::LpBoundCheck::AtMost(upper) => upper,
+                    spec::LpBoundCheck::AtLeast(_) | spec::LpBoundCheck::Free => {
+                        return Err(format!("Farkas col {col} uses free upper side"));
+                    }
                 }
-            }
-        };
-        col_part += d_j * BigRational::from_integer(BigInt::from(side));
+            };
+        col_part += d_j * num_rational::BigRational::from_integer(num_bigint::BigInt::from(side));
     }
 
     let margin = row_part + col_part;
@@ -276,8 +291,8 @@ pub fn verify_lp_infeasible_exact(
 /// Independently verifies an unbounded LP recession ray in exact integer arithmetic.
 pub fn verify_lp_ray_exact(
     sense: objective::Sense,
-    bounds: &[LpBoundCheck],
-    rows: &[RowSpec],
+    bounds: &[spec::LpBoundCheck],
+    rows: &[spec::RowSpec],
     costs: &[i64],
     steps: &[i128],
 ) -> Result<(), String> {
@@ -287,13 +302,13 @@ pub fn verify_lp_ray_exact(
 
     for (idx, (&step, &b)) in steps.iter().zip(bounds).enumerate() {
         match b {
-            LpBoundCheck::Bounded { .. } if step != 0 => {
+            spec::LpBoundCheck::Bounded { .. } if step != 0 => {
                 return Err(format!("ray moves bounded var {idx} by {step}"));
             }
-            LpBoundCheck::AtLeast(_) if step < 0 => {
+            spec::LpBoundCheck::AtLeast(_) if step < 0 => {
                 return Err(format!("ray violates lower bound on var {idx} ({step})"));
             }
-            LpBoundCheck::AtMost(_) if step > 0 => {
+            spec::LpBoundCheck::AtMost(_) if step > 0 => {
                 return Err(format!("ray violates upper bound on var {idx} ({step})"));
             }
             _ => {}

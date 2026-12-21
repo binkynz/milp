@@ -5,9 +5,8 @@ use std::collections::BTreeSet;
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
 
-use super::RawClique;
-use super::cover_index::{CoverIndex, push_unique_implication};
-use super::extract_cards::{KnapsackRowMeta, emit_knapsack_cliques};
+use super::cover_index;
+use super::extract_cards;
 use crate::{math, working};
 
 pub(super) struct LinearImplicationCtx<'a> {
@@ -78,7 +77,7 @@ pub(super) fn populate_two_var_linear_implications(
                         let dst_node = dst.saturating_mul(2);
                         ctx.adj.push((trig_node, dst_node));
                         ctx.adj.push((dst_node ^ 1, trig_node ^ 1));
-                        push_unique_implication(
+                        cover_index::push_unique_implication(
                             ctx.implications,
                             ctx.seen_imps,
                             kernel::structure::ImplicationEdge {
@@ -95,7 +94,7 @@ pub(super) fn populate_two_var_linear_implications(
                         let dst_node = dst.saturating_mul(2) | 1;
                         ctx.adj.push((trig_node, dst_node));
                         ctx.adj.push((dst_node ^ 1, trig_node ^ 1));
-                        push_unique_implication(
+                        cover_index::push_unique_implication(
                             ctx.implications,
                             ctx.seen_imps,
                             kernel::structure::ImplicationEdge {
@@ -175,7 +174,7 @@ pub(super) fn record_scalar_bound_implications(
         && let Ok(val) = i64::try_from(raw_lb)
         && (o.lower_open || val > b.lower())
     {
-        push_unique_implication(
+        cover_index::push_unique_implication(
             implications,
             seen_imps,
             kernel::structure::ImplicationEdge {
@@ -198,7 +197,7 @@ pub(super) fn record_scalar_bound_implications(
         && let Ok(val) = i64::try_from(raw_ub)
         && (o.upper_open || val < b.upper())
     {
-        push_unique_implication(
+        cover_index::push_unique_implication(
             implications,
             seen_imps,
             kernel::structure::ImplicationEdge {
@@ -213,8 +212,8 @@ pub(super) fn record_scalar_bound_implications(
 
 pub(super) fn extract_linear_cliques(
     ws: &working::Working,
-    raw: &mut Vec<RawClique>,
-    index: &mut CoverIndex,
+    raw: &mut Vec<super::RawClique>,
+    index: &mut cover_index::CoverIndex,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
@@ -261,7 +260,7 @@ pub(super) fn extract_linear_cliques(
                 };
                 let pure_at_most_one = row.lower.is_none()
                     && matches!(sense, kernel::structure::CliqueSense::AtMostOne);
-                raw.push(RawClique {
+                raw.push(super::RawClique {
                     members,
                     sense,
                     orig_id: row.orig_id,
@@ -293,7 +292,7 @@ pub(super) fn extract_linear_cliques(
                 };
                 let pure_at_most_one = row.upper.is_none()
                     && matches!(sense, kernel::structure::CliqueSense::AtMostOne);
-                raw.push(RawClique {
+                raw.push(super::RawClique {
                     members,
                     sense,
                     orig_id: row.orig_id,
@@ -399,10 +398,10 @@ pub(super) fn extract_linear_cliques(
                 && let Some(norm_rhs) = eff_u.checked_add(neg_sum)
                 && norm_rhs > 0
             {
-                emit_knapsack_cliques(
+                extract_cards::emit_knapsack_cliques(
                     &bin_terms,
                     norm_rhs,
-                    KnapsackRowMeta {
+                    extract_cards::KnapsackRowMeta {
                         orig_id: row.orig_id,
                         linear_row_idx: r_idx,
                         flip_polarity: false,
@@ -435,10 +434,10 @@ pub(super) fn extract_linear_cliques(
                 && let Some(norm_rhs) = eff_u_neg.checked_add(pos_sum)
                 && norm_rhs > 0
             {
-                emit_knapsack_cliques(
+                extract_cards::emit_knapsack_cliques(
                     &bin_terms,
                     norm_rhs,
-                    KnapsackRowMeta {
+                    extract_cards::KnapsackRowMeta {
                         orig_id: row.orig_id,
                         linear_row_idx: r_idx,
                         flip_polarity: true,

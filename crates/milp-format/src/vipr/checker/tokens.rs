@@ -1,7 +1,5 @@
 //! Whitespace tokenizer and strict exact rational parser for VIPR 1.0/1.1 text.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::Zero as _;
 
 /// Whitespace tokenizer for VIPR 1.0/1.1 text skipping `%` comment lines.
@@ -64,13 +62,13 @@ impl<'t> Tokens<'t> {
     }
 
     /// Parses the next token as an exact rational (`p/q`, decimal, or integer).
-    pub fn value(&mut self) -> Result<BigRational, String> {
+    pub fn value(&mut self) -> Result<num_rational::BigRational, String> {
         let word = self.word()?;
         Tokens::rational(word).ok_or_else(|| format!("a value expected, {word} read"))
     }
 
     /// Parses the next token as a rational endpoint or `None` for `inf`/`-inf`/`+inf`.
-    pub fn end(&mut self) -> Result<Option<BigRational>, String> {
+    pub fn end(&mut self) -> Result<Option<num_rational::BigRational>, String> {
         let word = self.word()?;
         match word {
             "inf" | "-inf" | "+inf" => Ok(None),
@@ -85,7 +83,7 @@ impl<'t> Tokens<'t> {
         self.words.get(self.at).copied()
     }
 
-    fn parse_signed_digits(raw: &str) -> Option<BigInt> {
+    fn parse_signed_digits(raw: &str) -> Option<num_bigint::BigInt> {
         let unsigned = raw
             .strip_prefix('-')
             .or_else(|| raw.strip_prefix('+'))
@@ -96,14 +94,14 @@ impl<'t> Tokens<'t> {
         raw.parse().ok()
     }
 
-    fn rational(word: &str) -> Option<BigRational> {
+    fn rational(word: &str) -> Option<num_rational::BigRational> {
         if let Some((numerator, denominator)) = word.split_once('/') {
             let numerator = Tokens::parse_signed_digits(numerator)?;
             let denominator = Tokens::parse_signed_digits(denominator)?;
             if denominator.is_zero() {
                 return None;
             }
-            return Some(BigRational::new(numerator, denominator));
+            return Some(num_rational::BigRational::new(numerator, denominator));
         }
         let (negative, unsigned) = match word.strip_prefix('-') {
             Some(rest) => (true, rest),
@@ -128,9 +126,9 @@ impl<'t> Tokens<'t> {
         let mut digits = String::with_capacity(whole.len().saturating_add(fraction.len()));
         digits.push_str(whole);
         digits.push_str(fraction);
-        let magnitude: BigInt = digits.parse().ok()?;
-        let scale = BigInt::from(10).pow(u32::try_from(fraction.len()).ok()?);
-        let value = BigRational::new(magnitude, scale);
+        let magnitude: num_bigint::BigInt = digits.parse().ok()?;
+        let scale = num_bigint::BigInt::from(10).pow(u32::try_from(fraction.len()).ok()?);
+        let value = num_rational::BigRational::new(magnitude, scale);
         Some(if negative { -value } else { value })
     }
 }

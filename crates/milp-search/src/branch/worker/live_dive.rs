@@ -8,10 +8,10 @@ use milp_model::kernel::{dive, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
-use super::path_cache::collect_valid_global_fixings;
-use super::step::NodeRunSpec;
-use super::sync::build_propagate_state;
-use super::{PendingWorkerOutput, WorkerState, live_dive_ops};
+use super::live_dive_ops;
+use super::path_cache;
+use super::step;
+use super::sync;
 use crate::branch::{self, explain, state, store, trail};
 
 /// Inputs configuring a credit-gated live-node warm-basis dive on [`WorkerState`].
@@ -19,7 +19,7 @@ use crate::branch::{self, explain, state, store, trail};
 #[derive(Clone, Copy)]
 pub struct LiveNodeDiveRequest<'a> {
     /// Active node execution context and exact bounds/holds.
-    pub spec: &'a NodeRunSpec<'a>,
+    pub spec: &'a step::NodeRunSpec<'a>,
     /// Fractional node just branched upon.
     pub node: &'a store::StoredNode,
     /// Optimal LP relaxation vector solved at `node`.
@@ -67,7 +67,7 @@ pub(super) enum NodeReplayMode {
 }
 
 pub(super) struct LiveDiveChoiceContext<'a> {
-    pub(super) spec: &'a NodeRunSpec<'a>,
+    pub(super) spec: &'a step::NodeRunSpec<'a>,
     pub(super) branch_trail: &'a trail::BranchTrail,
     pub(super) primal: &'a [f64],
     pub(super) obj_coeffs: &'a [f64],
@@ -77,7 +77,7 @@ pub(super) struct LiveDiveChoiceContext<'a> {
     pub(super) arm: dive::DiveArm,
 }
 
-impl WorkerState {
+impl super::WorkerState {
     /// Executes a short `DetClock`-bounded guided dive directly on the worker's already-factored
     /// warm [`session::LpSession`] and [`trail::BranchTrail`], restoring both trail and hot basis
     /// cleanly before returning.
@@ -124,7 +124,7 @@ impl WorkerState {
                     u64::try_from(scan_ops).unwrap_or(u64::MAX),
                 );
             }
-            let incoming_global = collect_valid_global_fixings(req.spec);
+            let incoming_global = path_cache::collect_valid_global_fixings(req.spec);
             self.active_path.rewind_to_lca(
                 &mut self.relaxation,
                 req.spec,
@@ -208,10 +208,10 @@ impl WorkerState {
                 .deltas
                 .len()
                 .min(req.node.payload.deltas.len());
-            let mut replay_pending = PendingWorkerOutput::default();
+            let mut replay_pending = super::PendingWorkerOutput::default();
             let prop_ok =
                 if start_delta == 0 {
-                    let mut prop_st = build_propagate_state(
+                    let mut prop_st = sync::build_propagate_state(
                         req.spec,
                         req.node,
                         &mut self.relaxation,
@@ -277,7 +277,7 @@ impl WorkerState {
                     if !delta_ok {
                         false
                     } else {
-                        let mut prop_st = build_propagate_state(
+                        let mut prop_st = sync::build_propagate_state(
                             req.spec,
                             req.node,
                             &mut self.relaxation,

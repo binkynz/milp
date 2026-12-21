@@ -4,9 +4,6 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
-
 use milp_core::raw as core_raw;
 use milp_exact::decimal;
 
@@ -28,7 +25,7 @@ pub(in crate::mps) fn write(mps: &mps::Mps, path: &Path) -> Result<(), mps::Erro
         return fs::write(path, text).map_err(io);
     }
 
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     encoder.write_all(text.as_bytes()).map_err(io)?;
     fs::write(path, encoder.finish().map_err(io)?).map_err(io)
 }

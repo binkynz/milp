@@ -337,45 +337,58 @@ pub(crate) fn finalize_tree_vipr(
 
 #[cfg(test)]
 mod tests {
-    use super::combine_vipr_status;
-    use crate::ViprStatus;
 
     #[test]
     fn combine_vipr_status_preserves_budget_capped_and_not_proven() {
         assert_eq!(
-            combine_vipr_status(ViprStatus::NotRequested, ViprStatus::Certified),
-            ViprStatus::Certified
+            super::combine_vipr_status(
+                crate::ViprStatus::NotRequested,
+                crate::ViprStatus::Certified
+            ),
+            crate::ViprStatus::Certified
         );
         assert_eq!(
-            combine_vipr_status(ViprStatus::BudgetCapped, ViprStatus::Certified),
-            ViprStatus::BudgetCapped
+            super::combine_vipr_status(
+                crate::ViprStatus::BudgetCapped,
+                crate::ViprStatus::Certified
+            ),
+            crate::ViprStatus::BudgetCapped
         );
         assert_eq!(
-            combine_vipr_status(ViprStatus::Certified, ViprStatus::NotProven),
-            ViprStatus::NotProven
+            super::combine_vipr_status(crate::ViprStatus::Certified, crate::ViprStatus::NotProven),
+            crate::ViprStatus::NotProven
         );
         assert_eq!(
-            combine_vipr_status(ViprStatus::NotProven, ViprStatus::BudgetCapped),
-            ViprStatus::BudgetCapped
+            super::combine_vipr_status(
+                crate::ViprStatus::NotProven,
+                crate::ViprStatus::BudgetCapped
+            ),
+            crate::ViprStatus::BudgetCapped
         );
     }
 
     #[cfg(feature = "vipr")]
     #[test]
     fn record_level_vipr_updates_in_place_and_keeps_budget_capped() {
-        use milp_core::problem::objective::LevelId;
+        use milp_core::problem::objective;
 
         let mut entries = Vec::new();
-        let l0 = LevelId::new(0);
-        let l1 = LevelId::new(1);
-        super::record_level_vipr(&mut entries, l0, ViprStatus::NotProven, None);
-        super::record_level_vipr(&mut entries, l0, ViprStatus::Certified, None);
+        let l0 = objective::LevelId::new(0);
+        let l1 = objective::LevelId::new(1);
+        super::record_level_vipr(&mut entries, l0, crate::ViprStatus::NotProven, None);
+        super::record_level_vipr(&mut entries, l0, crate::ViprStatus::Certified, None);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries.first().map(|e| e.1), Some(ViprStatus::Certified));
+        assert_eq!(
+            entries.first().map(|e| e.1),
+            Some(crate::ViprStatus::Certified)
+        );
 
-        super::record_level_vipr(&mut entries, l1, ViprStatus::BudgetCapped, None);
-        super::record_level_vipr(&mut entries, l1, ViprStatus::NotProven, None);
+        super::record_level_vipr(&mut entries, l1, crate::ViprStatus::BudgetCapped, None);
+        super::record_level_vipr(&mut entries, l1, crate::ViprStatus::NotProven, None);
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries.get(1).map(|e| e.1), Some(ViprStatus::BudgetCapped));
+        assert_eq!(
+            entries.get(1).map(|e| e.1),
+            Some(crate::ViprStatus::BudgetCapped)
+        );
     }
 }

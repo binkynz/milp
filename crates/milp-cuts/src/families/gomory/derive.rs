@@ -7,8 +7,7 @@ use milp_core::space::validity;
 use milp_exact::integer;
 use milp_model::kernel::cut;
 
-use super::CandidateRow;
-use super::multipliers::derive_gmi_cut_from_multipliers;
+use super::multipliers;
 use super::tableau as gomory_tableau;
 use crate::{env as separate, exact, settings};
 
@@ -97,7 +96,7 @@ fn row_inf_norm(
 
 pub(super) fn derive_gmi_cut(
     ctx: &gomory_tableau::GomoryContext<'_>,
-    cand: CandidateRow,
+    cand: super::CandidateRow,
     raw_rho: &[(gomory_tableau::TableauRowOrigin, f64)],
     bound_sides: &[exact::BoundSides],
     row_norms: &mut BTreeMap<gomory_tableau::TableauRowOrigin, u64>,
@@ -163,7 +162,7 @@ pub(super) fn derive_gmi_cut(
 
 fn derive_gmi_cut_with_precision(
     ctx: &gomory_tableau::GomoryContext<'_>,
-    cand: CandidateRow,
+    cand: super::CandidateRow,
     raw_rho: &[(gomory_tableau::TableauRowOrigin, f64)],
     bound_sides: &[exact::BoundSides],
     precision: MultiplierPrecision,
@@ -218,12 +217,12 @@ fn derive_gmi_cut_with_precision(
         return None;
     }
 
-    derive_gmi_cut_from_multipliers(ctx, cand, multipliers, bound_sides, work)
+    multipliers::derive_gmi_cut_from_multipliers(ctx, cand, multipliers, bound_sides, work)
 }
 
 fn derive_gmi_cut_scale_aware(
     ctx: &gomory_tableau::GomoryContext<'_>,
-    cand: CandidateRow,
+    cand: super::CandidateRow,
     raw_rho: &[(gomory_tableau::TableauRowOrigin, f64)],
     bound_sides: &[exact::BoundSides],
     row_norms: &mut BTreeMap<gomory_tableau::TableauRowOrigin, u64>,
@@ -290,7 +289,7 @@ fn derive_gmi_cut_scale_aware(
 
 fn derive_gmi_cut_scale_aware_with_precision(
     ctx: &gomory_tableau::GomoryContext<'_>,
-    cand: CandidateRow,
+    cand: super::CandidateRow,
     scaled_rho: &[(gomory_tableau::TableauRowOrigin, f64, f64)],
     bound_sides: &[exact::BoundSides],
     precision: ContribPrecision,
@@ -358,5 +357,5 @@ fn derive_gmi_cut_scale_aware_with_precision(
         }
     }
 
-    derive_gmi_cut_from_multipliers(ctx, cand, multipliers, bound_sides, work)
+    multipliers::derive_gmi_cut_from_multipliers(ctx, cand, multipliers, bound_sides, work)
 }

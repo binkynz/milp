@@ -16,9 +16,6 @@ use milp_core::space::validity;
 use milp_model::kernel::cut;
 use milp_model::kernel::structure;
 
-use self::dp::{
-    GubLiftWindow, dp_scan_ops, gub_dp_insert, rebuild_dp_without_group, up_lift_group_items,
-};
 use crate::env as separate;
 use crate::families::knapsack;
 
@@ -417,11 +414,11 @@ fn lift_gub_cover(
     for &c in &minimal {
         cover_groups.insert(c.g_idx);
         lifted_map.insert(c.g_idx, vec![(c.rep_lit, 1_i128, c.rep_w)]);
-        knapsack::dp_insert(&mut dp, 1, c.rep_w);
-        *work = work.saturating_add(dp_scan_ops(dp_len));
+        knapsack::lift::dp_insert(&mut dp, 1, c.rep_w);
+        *work = work.saturating_add(dp::dp_scan_ops(dp_len));
     }
 
-    let mut window = GubLiftWindow {
+    let mut window = dp::GubLiftWindow {
         rhs,
         cap_cur: input.capacity,
         dp_len,
@@ -486,10 +483,11 @@ fn lift_gub_cover(
         if env.is_cancelled() || *work >= env.control.budget {
             return None;
         }
-        let mut dp_without_g = rebuild_dp_without_group(dp_len, c.g_idx, &lifted_map, &[], work);
+        let mut dp_without_g =
+            dp::rebuild_dp_without_group(dp_len, c.g_idx, &lifted_map, &[], work);
         let mut new_entries = lifted_map.get(&c.g_idx)?.clone();
-        up_lift_group_items(&dp_without_g, &window, &lift_now, &mut new_entries)?;
-        gub_dp_insert(&mut dp_without_g, &new_entries, work);
+        dp::up_lift_group_items(&dp_without_g, &window, &lift_now, &mut new_entries)?;
+        dp::gub_dp_insert(&mut dp_without_g, &new_entries, work);
         dp = dp_without_g;
         lifted_map.insert(c.g_idx, new_entries);
     }
@@ -538,8 +536,8 @@ fn lift_gub_cover(
             return None;
         }
         let mut new_entries: Vec<(structure::BinaryLiteral, i128, i128)> = Vec::new();
-        if up_lift_group_items(&dp, &window, &lift_now, &mut new_entries)? {
-            gub_dp_insert(&mut dp, &new_entries, work);
+        if dp::up_lift_group_items(&dp, &window, &lift_now, &mut new_entries)? {
+            dp::gub_dp_insert(&mut dp, &new_entries, work);
             lifted_map.insert(g_idx, new_entries);
         }
     }
@@ -565,7 +563,7 @@ fn lift_gub_cover(
                 .flatten()
                 .is_some_and(|dw| dw <= window.cap_cur)
         })?;
-        *work = work.saturating_add(dp_scan_ops(window.dp_len));
+        *work = work.saturating_add(dp::dp_scan_ops(window.dp_len));
         let beta = i128::try_from(m_max)
             .ok()?
             .saturating_sub(window.rhs)
@@ -574,8 +572,8 @@ fn lift_gub_cover(
         if beta > 0 {
             f1_lifted.push((lit, beta, w));
             if let Ok(step) = usize::try_from(beta) {
-                knapsack::dp_insert(&mut dp, step, w);
-                *work = work.saturating_add(dp_scan_ops(window.dp_len));
+                knapsack::lift::dp_insert(&mut dp, step, w);
+                *work = work.saturating_add(dp::dp_scan_ops(window.dp_len));
             }
         }
     }
@@ -586,17 +584,17 @@ fn lift_gub_cover(
         }
         if let Some(existing) = lifted_map.get(&g_idx).cloned() {
             let mut dp_without_g =
-                rebuild_dp_without_group(window.dp_len, g_idx, &lifted_map, &f1_lifted, work);
+                dp::rebuild_dp_without_group(window.dp_len, g_idx, &lifted_map, &f1_lifted, work);
             let mut new_entries = existing;
-            if up_lift_group_items(&dp_without_g, &window, &f0_items, &mut new_entries)? {
-                gub_dp_insert(&mut dp_without_g, &new_entries, work);
+            if dp::up_lift_group_items(&dp_without_g, &window, &f0_items, &mut new_entries)? {
+                dp::gub_dp_insert(&mut dp_without_g, &new_entries, work);
                 dp = dp_without_g;
                 lifted_map.insert(g_idx, new_entries);
             }
         } else {
             let mut new_entries = Vec::new();
-            if up_lift_group_items(&dp, &window, &f0_items, &mut new_entries)? {
-                gub_dp_insert(&mut dp, &new_entries, work);
+            if dp::up_lift_group_items(&dp, &window, &f0_items, &mut new_entries)? {
+                dp::gub_dp_insert(&mut dp, &new_entries, work);
                 lifted_map.insert(g_idx, new_entries);
             }
         }
@@ -610,8 +608,8 @@ fn lift_gub_cover(
         let mut items = group.items.clone();
         sort_items_desc(&mut items);
         let mut new_entries: Vec<(structure::BinaryLiteral, i128, i128)> = Vec::new();
-        if up_lift_group_items(&dp, &window, &items, &mut new_entries)? {
-            gub_dp_insert(&mut dp, &new_entries, work);
+        if dp::up_lift_group_items(&dp, &window, &items, &mut new_entries)? {
+            dp::gub_dp_insert(&mut dp, &new_entries, work);
             lifted_map.insert(g_idx, new_entries);
         }
     }
@@ -642,7 +640,7 @@ fn lift_gub_cover(
         final_lifted.push((lit, beta));
     }
 
-    knapsack::build_knapsack_cut(
+    knapsack::lift::build_knapsack_cut(
         env,
         &row_premises,
         &knapsack_data.bound_premises,
@@ -660,9 +658,7 @@ mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, problem};
     use milp_model::kernel::{cut, cut_proof as cp, model, structure};
-    use milp_testkit::proptest_config;
 
-    use super::{build_gub_groups, separate_gub_knapsack};
     use crate::env as separate;
     use crate::families::knapsack;
     use crate::{exact, settings};
@@ -821,7 +817,7 @@ mod tests {
             let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
             let mut work = 0_u64;
             let mut emitted = Vec::new();
-            separate_gub_knapsack(
+            super::separate_gub_knapsack(
                 &env,
                 &mut lookup,
                 &k_data,
@@ -862,7 +858,7 @@ mod tests {
         let mut neg_cuts = Vec::new();
         let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
         let mut work = 0_u64;
-        separate_gub_knapsack(
+        super::separate_gub_knapsack(
             &env,
             &mut lookup,
             &k_data,
@@ -886,7 +882,7 @@ mod tests {
         let mut zero_cuts = Vec::new();
         let mut lookup0 = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
         let mut work0 = 0_u64;
-        separate_gub_knapsack(
+        super::separate_gub_knapsack(
             &zero_env,
             &mut lookup0,
             &k_data,
@@ -911,11 +907,13 @@ mod tests {
             separate::RelaxationState::new(&no_clq_cs, &no_clq_rs, &point),
             separate::SeparationScope::root(no_clq_prob.validity(), objective::LevelId::new(0)),
         );
-        assert!(build_gub_groups(&no_clq_env, no_clq_data.validity, &no_clq_wlits).is_none());
+        assert!(
+            super::build_gub_groups(&no_clq_env, no_clq_data.validity, &no_clq_wlits).is_none()
+        );
     }
 
     proptest! {
-        #![proptest_config(proptest_config(32))]
+        #![proptest_config(milp_testkit::proptest_config(32))]
 
         #[test]
         fn gub_knapsack_cuts_are_valid_against_brute_force_and_deterministic(
@@ -949,7 +947,7 @@ mod tests {
                 let mut lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
                 let mut work = 0_u64;
                 let mut out = Vec::new();
-                separate_gub_knapsack(
+                super::separate_gub_knapsack(
                     &env,
                     &mut lookup,
                     &k_data,

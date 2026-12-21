@@ -330,13 +330,12 @@ impl Distrust {
 
 #[cfg(test)]
 mod tests {
-    use super::{Escalation, Inverse, Tested};
     use crate::factor::policy as factor_policy;
     use crate::model::{builder, fixture, row};
     use crate::{policy, scale, session};
 
-    impl Inverse {
-        pub(crate) fn resumes_as(&self, other: &Inverse) -> bool {
+    impl super::Inverse {
+        pub(crate) fn resumes_as(&self, other: &super::Inverse) -> bool {
             self.factor.resumes_as(&other.factor)
                 && (self.status, self.tested, self.schedule, self.mismatch)
                     == (other.status, other.tested, other.schedule, other.mismatch)
@@ -369,7 +368,7 @@ mod tests {
         }
 
         pub(crate) fn corrupt(&mut self, times: f64) -> Result<(), session::InvariantError> {
-            self.tested = Tested::Untested;
+            self.tested = super::Tested::Untested;
             self.factor.corrupt(times)
         }
     }
@@ -386,7 +385,7 @@ mod tests {
     #[test]
     fn mismatch_and_solve_error_budgets_escalate_independently() {
         let scaling = tiny_scaling();
-        let mut inv = Inverse::new(&scaling, policy::SimplexPolicy::default());
+        let mut inv = super::Inverse::new(&scaling, policy::SimplexPolicy::default());
         inv.begin();
 
         let first_tol = inv.pivot_tolerance();
@@ -407,15 +406,15 @@ mod tests {
         // Mismatch escalation spends one step per LU threshold and grows pivot tolerance.
         let steps = policy::LU_THRESHOLDS.len();
         for _ in 0..steps.saturating_sub(1) {
-            assert_eq!(inv.mismatched(), Escalation::Raised);
+            assert_eq!(inv.mismatched(), super::Escalation::Raised);
         }
         assert!(inv.pivot_tolerance() > first_tol);
-        assert_eq!(inv.mismatched(), Escalation::Exhausted);
+        assert_eq!(inv.mismatched(), super::Escalation::Exhausted);
 
         // `begin()` resets the ladder for the next solve.
         inv.begin();
         assert_eq!(inv.ladder().0, policy::LU_THRESHOLDS[0]);
         assert_eq!(inv.pivot_tolerance(), first_tol);
-        assert_eq!(inv.mismatched(), Escalation::Raised);
+        assert_eq!(inv.mismatched(), super::Escalation::Raised);
     }
 }

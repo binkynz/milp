@@ -6,8 +6,7 @@ use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{metrics, regime};
 use milp_model::policy;
 
-use super::RootResumePoint;
-use super::schedule::Stage4WorkerRole;
+use super::schedule;
 use crate::branch::{state, trail};
 use crate::{self as search, commit, epoch};
 
@@ -170,7 +169,7 @@ pub(super) const fn stage4_completion_cap_sub(phase_cap: u64, lp_comp_cap: u64) 
 /// Per-role completion headroom for concurrent Stage-4 roles, split evenly across completion-using
 /// roles so the parallel batch cannot exceed `rem_stage4_comp` regardless of worker count.
 pub(super) fn parallel_stage4_per_role_comp(
-    roles: &[Stage4WorkerRole],
+    roles: &[schedule::Stage4WorkerRole],
     sibling_cap: u64,
     rem_stage4_comp: u64,
     has_continuous: bool,
@@ -212,11 +211,11 @@ pub(super) fn apply_before_lp_fixings_to_trail(
     }
 }
 
-pub(super) fn resume_point_lb(point: &RootResumePoint) -> Option<number::Rational> {
+pub(super) fn resume_point_lb(point: &super::RootResumePoint) -> Option<number::Rational> {
     match point {
-        RootResumePoint::ParRoot { root_lb, .. }
-        | RootResumePoint::RootCuts { root_lb, .. }
-        | RootResumePoint::Stage4 { root_lb, .. } => root_lb.clone(),
+        super::RootResumePoint::ParRoot { root_lb, .. }
+        | super::RootResumePoint::RootCuts { root_lb, .. }
+        | super::RootResumePoint::Stage4 { root_lb, .. } => root_lb.clone(),
     }
 }
 

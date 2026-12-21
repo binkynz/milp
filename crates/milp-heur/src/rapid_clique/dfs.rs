@@ -4,8 +4,7 @@
 use milp_core::{clock, problem};
 use milp_model::kernel::{model, propagation, structure, trail};
 
-use super::seed_and_sweep_boxes;
-use super::tracker::ClauseTracker;
+use super::tracker;
 use crate as heur;
 use crate::verify;
 
@@ -21,7 +20,7 @@ pub(super) struct DfsContext<'a> {
 }
 
 pub(super) struct DfsState<'a> {
-    pub(super) tracker: &'a mut ClauseTracker,
+    pub(super) tracker: &'a mut tracker::ClauseTracker,
     pub(super) cur_trail: &'a mut trail::Trail,
     pub(super) prop: &'a mut propagation::Propagation,
     pub(super) backtracks_left: usize,
@@ -230,7 +229,7 @@ pub(super) fn dfs_clauses(
         };
         if synced && unit_nogood.is_none() && next_cid.is_none() {
             if !verify::has_continuous_columns(ctx.km) {
-                let (vals, all_linear_sat) = seed_and_sweep_boxes(
+                let (vals, all_linear_sat) = super::seed_and_sweep_boxes(
                     ctx.km,
                     ctx.st,
                     state.cur_trail.boxes(),

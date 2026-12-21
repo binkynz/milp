@@ -3,8 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use num_rational::BigRational;
-
 use milp_core::{domain, problem, row_origin};
 use milp_simplex::{model as simplex_model, session as simplex_session, solve};
 
@@ -201,9 +199,9 @@ impl session::LpSession {
     /// appends it to the active relaxation, returning the created [`basis::DynamicRowId`] handle.
     pub fn append_scaled_cut(
         &mut self,
-        terms: &[(problem::column::Id, BigRational)],
-        lower: Option<&BigRational>,
-        upper: Option<&BigRational>,
+        terms: &[(problem::column::Id, num_rational::BigRational)],
+        lower: Option<&num_rational::BigRational>,
+        upper: Option<&num_rational::BigRational>,
     ) -> Result<basis::DynamicRowId, session::SessionError> {
         let cap = self.policy.row_scale_max_shift.get();
         let scaled = milp_lp::scale::scale_rational_row_outward(terms, lower, upper, cap)?;

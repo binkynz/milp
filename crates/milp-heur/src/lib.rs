@@ -95,7 +95,7 @@ pub enum ExecutionStage {
     Polish,
 }
 
-use milp_model::kernel::dive::DiveArm;
+use milp_model::kernel::dive as kernel_dive;
 
 /// Canonical solver primal heuristic rule family.
 #[non_exhaustive]
@@ -122,7 +122,7 @@ pub enum RuleFamily {
     /// Two-stage linear feasibility pump.
     FeasibilityPump,
     /// Eight-arm LP-guided diving rule.
-    Dive(DiveArm),
+    Dive(kernel_dive::DiveArm),
     /// Relaxation-enforced neighborhood search prior to incumbents.
     Rens,
     /// Relaxation-induced neighborhood search.
@@ -155,14 +155,14 @@ impl RuleFamily {
         Self::FeasibilityJump,
         Self::CutoffJump,
         Self::FeasibilityPump,
-        Self::Dive(DiveArm::Fractional),
-        Self::Dive(DiveArm::Coefficient),
-        Self::Dive(DiveArm::VectorLength),
-        Self::Dive(DiveArm::Linesearch),
-        Self::Dive(DiveArm::Guided),
-        Self::Dive(DiveArm::BasisRoom),
-        Self::Dive(DiveArm::Conflict),
-        Self::Dive(DiveArm::Pseudocost),
+        Self::Dive(kernel_dive::DiveArm::Fractional),
+        Self::Dive(kernel_dive::DiveArm::Coefficient),
+        Self::Dive(kernel_dive::DiveArm::VectorLength),
+        Self::Dive(kernel_dive::DiveArm::Linesearch),
+        Self::Dive(kernel_dive::DiveArm::Guided),
+        Self::Dive(kernel_dive::DiveArm::BasisRoom),
+        Self::Dive(kernel_dive::DiveArm::Conflict),
+        Self::Dive(kernel_dive::DiveArm::Pseudocost),
         Self::Rens,
         Self::Rins,
         Self::Crossover,

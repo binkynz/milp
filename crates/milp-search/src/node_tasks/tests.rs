@@ -7,7 +7,7 @@ use milp_model::kernel::{conflict, metrics, model, structure, trail};
 use milp_model::kernel::{cut, cut_proof};
 use milp_model::policy;
 
-use super::gating::assignment_needs_local_boxes;
+use super::gating;
 use crate::branch::{self, reduced_costs, state, worker};
 use crate::epoch;
 
@@ -1510,7 +1510,7 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
     ] {
         let assign = mk_assign(epoch::TreeHeurMode::SingleSlot, Some(global_lns));
         assert!(
-            !assignment_needs_local_boxes(&view, &assign),
+            !gating::assignment_needs_local_boxes(&view, &assign),
             "global LNS rule {global_lns:?} must ignore local node branching boxes"
         );
     }
@@ -1526,13 +1526,13 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
     ] {
         let assign = mk_assign(epoch::TreeHeurMode::SingleSlot, Some(local_rule));
         assert!(
-            assignment_needs_local_boxes(&view, &assign),
+            gating::assignment_needs_local_boxes(&view, &assign),
             "local rule {local_rule:?} must retain local node boxes"
         );
     }
 
     let deferred = mk_assign(epoch::TreeHeurMode::DeferredRoot, None);
-    assert!(assignment_needs_local_boxes(&view, &deferred));
+    assert!(gating::assignment_needs_local_boxes(&view, &deferred));
 }
 
 #[test]

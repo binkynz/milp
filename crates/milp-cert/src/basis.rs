@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{One as _, Signed as _};
 
 use milp_core::domain;
@@ -70,9 +68,9 @@ pub struct ViprConstraintSpec {
     /// Inequality or equality relation sense.
     pub sense: ViprSense,
     /// Exact rational right-hand side.
-    pub rhs: BigRational,
+    pub rhs: num_rational::BigRational,
     /// Explicit `(col_index, coeff)` terms, or `None` to use the VIPR `OBJ` shorthand.
-    pub terms: Option<Vec<(usize, BigRational)>>,
+    pub terms: Option<Vec<(usize, num_rational::BigRational)>>,
 }
 
 impl ViprConstraintSpec {
@@ -80,8 +78,8 @@ impl ViprConstraintSpec {
     #[must_use]
     pub const fn new(
         sense: ViprSense,
-        rhs: BigRational,
-        terms: Option<Vec<(usize, BigRational)>>,
+        rhs: num_rational::BigRational,
+        terms: Option<Vec<(usize, num_rational::BigRational)>>,
     ) -> Self {
         Self { sense, rhs, terms }
     }
@@ -91,14 +89,14 @@ impl ViprConstraintSpec {
     pub fn absurd() -> Self {
         Self {
             sense: ViprSense::AtLeast,
-            rhs: BigRational::one(),
+            rhs: num_rational::BigRational::one(),
             terms: Some(Vec::new()),
         }
     }
 
     /// Creates an objective lower-bound constraint `c^T x >= bound` using `OBJ` shorthand.
     #[must_use]
-    pub const fn objective_at_least(bound: BigRational) -> Self {
+    pub const fn objective_at_least(bound: num_rational::BigRational) -> Self {
         Self {
             sense: ViprSense::AtLeast,
             rhs: bound,
@@ -126,14 +124,14 @@ pub enum ProofNodeKind {
         /// Derived linear inequality.
         constraint: ViprConstraintSpec,
         /// `(premise_step, multiplier)` pairs.
-        terms: Vec<(ProofStepId, BigRational)>,
+        terms: Vec<(ProofStepId, num_rational::BigRational)>,
     },
     /// Chvátal-Gomory rounded linear combination (`rnd`) of earlier proof steps.
     Rounded {
         /// Rounded integer-coefficient inequality.
         constraint: ViprConstraintSpec,
         /// `(premise_step, multiplier)` pairs.
-        terms: Vec<(ProofStepId, BigRational)>,
+        terms: Vec<(ProofStepId, num_rational::BigRational)>,
     },
     /// Complementary disjunction discharge (`uns`) uniting two branch proofs.
     Unsplit {
@@ -179,7 +177,7 @@ pub enum ProvedClaim {
         /// Proof step deriving the objective bound.
         step: ProofStepId,
         /// Exact rational objective lower bound (without constant offset).
-        bound: BigRational,
+        bound: num_rational::BigRational,
     },
 }
 
@@ -200,13 +198,13 @@ pub struct ActiveBound {
     /// Proof step stating the bound.
     pub step: ProofStepId,
     /// Exact rational value of the bound.
-    pub value: BigRational,
+    pub value: num_rational::BigRational,
 }
 
 impl ActiveBound {
     /// Creates an [`ActiveBound`].
     #[must_use]
-    pub const fn new(step: ProofStepId, value: BigRational) -> Self {
+    pub const fn new(step: ProofStepId, value: num_rational::BigRational) -> Self {
         Self { step, value }
     }
 }
@@ -239,7 +237,7 @@ impl NodeActiveBounds {
 
     /// Tightens column `col` on `side` with assumption step `step` at integer `value`.
     pub fn tighten(&mut self, col: usize, side: domain::Side, step: ProofStepId, value: i64) {
-        let rat = BigRational::from_integer(BigInt::from(value));
+        let rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(value));
         match side {
             domain::Side::Lower => {
                 if let Some(slot) = self.lower.get_mut(col) {
@@ -279,14 +277,14 @@ pub trait ProofSink {
     fn push_linear(
         &mut self,
         constraint: ViprConstraintSpec,
-        terms: Vec<(Self::Ref, BigRational)>,
+        terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError>;
 
     /// Appends a Chvátal-Gomory rounded linear combination (`rnd`) step.
     fn push_rounded(
         &mut self,
         constraint: ViprConstraintSpec,
-        terms: Vec<(Self::Ref, BigRational)>,
+        terms: Vec<(Self::Ref, num_rational::BigRational)>,
     ) -> Result<Self::Ref, cert::ViprError>;
 
     /// Appends an unsplit disjunction elimination (`uns`) step uniting two branch consequences.
@@ -306,10 +304,10 @@ pub trait BoundTable<R: Clone> {
     fn col_count(&self) -> usize;
 
     /// Returns the tightest lower bound `(step, value)` for `col_slot`, if finite.
-    fn lower_bound(&self, col_slot: usize) -> Option<(R, &BigRational)>;
+    fn lower_bound(&self, col_slot: usize) -> Option<(R, &num_rational::BigRational)>;
 
     /// Returns the tightest upper bound `(step, value)` for `col_slot`, if finite.
-    fn upper_bound(&self, col_slot: usize) -> Option<(R, &BigRational)>;
+    fn upper_bound(&self, col_slot: usize) -> Option<(R, &num_rational::BigRational)>;
 }
 
 impl BoundTable<ProofStepId> for NodeActiveBounds {
@@ -317,14 +315,14 @@ impl BoundTable<ProofStepId> for NodeActiveBounds {
         self.lower.len().min(self.upper.len())
     }
 
-    fn lower_bound(&self, col_slot: usize) -> Option<(ProofStepId, &BigRational)> {
+    fn lower_bound(&self, col_slot: usize) -> Option<(ProofStepId, &num_rational::BigRational)> {
         self.lower
             .get(col_slot)
             .and_then(|o| o.as_ref())
             .map(|b| (b.step, &b.value))
     }
 
-    fn upper_bound(&self, col_slot: usize) -> Option<(ProofStepId, &BigRational)> {
+    fn upper_bound(&self, col_slot: usize) -> Option<(ProofStepId, &num_rational::BigRational)> {
         self.upper
             .get(col_slot)
             .and_then(|o| o.as_ref())
@@ -342,9 +340,9 @@ pub(crate) struct ProblemHeader {
 pub(crate) struct ProblemAxioms {
     pub col_lower: Vec<Option<ActiveBound>>,
     pub col_upper: Vec<Option<ActiveBound>>,
-    pub row_lower: Vec<Option<(ProofStepId, BigRational)>>,
-    pub row_upper: Vec<Option<(ProofStepId, BigRational)>>,
-    pub row_eq: Vec<Option<(ProofStepId, BigRational)>>,
+    pub row_lower: Vec<Option<(ProofStepId, num_rational::BigRational)>>,
+    pub row_upper: Vec<Option<(ProofStepId, num_rational::BigRational)>>,
+    pub row_eq: Vec<Option<(ProofStepId, num_rational::BigRational)>>,
     pub axiom_lines: BTreeMap<ProofStepId, u64>,
 }
 
@@ -352,9 +350,9 @@ impl ProblemAxioms {
     pub(crate) fn new(
         col_lower: Vec<Option<ActiveBound>>,
         col_upper: Vec<Option<ActiveBound>>,
-        row_lower: Vec<Option<(ProofStepId, BigRational)>>,
-        row_upper: Vec<Option<(ProofStepId, BigRational)>>,
-        row_eq: Vec<Option<(ProofStepId, BigRational)>>,
+        row_lower: Vec<Option<(ProofStepId, num_rational::BigRational)>>,
+        row_upper: Vec<Option<(ProofStepId, num_rational::BigRational)>>,
+        row_eq: Vec<Option<(ProofStepId, num_rational::BigRational)>>,
         nodes: &[ProofNode],
     ) -> Self {
         Self {
@@ -370,8 +368,8 @@ impl ProblemAxioms {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectiveBasis {
-    pub terms: Vec<(usize, BigRational)>,
-    pub offset: BigRational,
+    pub terms: Vec<(usize, num_rational::BigRational)>,
+    pub offset: num_rational::BigRational,
     pub grid: Option<i128>,
 }
 
@@ -390,7 +388,7 @@ impl ProblemBasis {
         vipr_problem: format_vipr::writer::Problem,
         initial_con_count: u64,
         axioms: ProblemAxioms,
-        terms: Vec<(usize, BigRational)>,
+        terms: Vec<(usize, num_rational::BigRational)>,
         offset: i128,
         grid: Option<i128>,
     ) -> Self {
@@ -402,7 +400,7 @@ impl ProblemBasis {
             axioms,
             objective: ObjectiveBasis {
                 terms,
-                offset: BigRational::from_integer(BigInt::from(offset)),
+                offset: num_rational::BigRational::from_integer(num_bigint::BigInt::from(offset)),
                 grid,
             },
         }
@@ -422,7 +420,7 @@ impl ProblemBasis {
 
     /// Returns the constant objective offset of the certified level.
     #[must_use]
-    pub const fn objective_offset(&self) -> &BigRational {
+    pub const fn objective_offset(&self) -> &num_rational::BigRational {
         &self.objective.offset
     }
 
@@ -434,7 +432,7 @@ impl ProblemBasis {
 
     /// Returns the objective `(col_slot, coeff)` terms in raw model coordinates.
     #[must_use]
-    pub fn objective_terms(&self) -> &[(usize, BigRational)] {
+    pub fn objective_terms(&self) -> &[(usize, num_rational::BigRational)] {
         &self.objective.terms
     }
 
@@ -473,8 +471,8 @@ impl ProblemBasis {
     pub fn pick_row_axiom(
         &self,
         c_slot: usize,
-        mult: &BigRational,
-    ) -> Result<(ProofStepId, &BigRational), cert::ViprError> {
+        mult: &num_rational::BigRational,
+    ) -> Result<(ProofStepId, &num_rational::BigRational), cert::ViprError> {
         if mult.is_positive() {
             if let Some(Some((step, rhs))) = self.axioms.row_lower.get(c_slot) {
                 return Ok((*step, rhs));
@@ -500,7 +498,7 @@ impl ProblemBasis {
         &self,
         c_slot: usize,
         side: domain::Side,
-    ) -> Result<(ProofStepId, &BigRational), cert::ViprError> {
+    ) -> Result<(ProofStepId, &num_rational::BigRational), cert::ViprError> {
         match side {
             domain::Side::Lower => self
                 .axioms
@@ -531,9 +529,9 @@ pub struct CutoffPremise {
     /// Step stating `c^T x <= unscaled_rhs` (equal to `below_asm` when `g == 1`).
     pub cutoff_step: ProofStepId,
     /// Scaled right-hand side `k_rhs`.
-    pub k_rhs: BigRational,
+    pub k_rhs: num_rational::BigRational,
     /// Unscaled right-hand side `k_rhs * g` (`incumbent - offset - g`).
-    pub unscaled_rhs: BigRational,
+    pub unscaled_rhs: num_rational::BigRational,
 }
 
 impl CutoffPremise {
@@ -542,8 +540,8 @@ impl CutoffPremise {
     pub const fn new(
         below_asm: ProofStepId,
         cutoff_step: ProofStepId,
-        k_rhs: BigRational,
-        unscaled_rhs: BigRational,
+        k_rhs: num_rational::BigRational,
+        unscaled_rhs: num_rational::BigRational,
     ) -> Self {
         Self {
             below_asm,

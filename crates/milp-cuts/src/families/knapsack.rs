@@ -19,7 +19,6 @@ use milp_core::space::validity;
 use milp_exact::integer;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
-use self::lift::{build_knapsack_cut, dp_insert, dp_up_lift, lift_cover};
 use crate::env as separate;
 use crate::exact;
 use crate::families::knapsack::gub as knapsack_gub;
@@ -545,7 +544,7 @@ fn separate_knapsack(
             }
             if !f1.is_empty() {
                 for order in [CoverOrder::Density, CoverOrder::Value] {
-                    let cand_cut = lift_cover(
+                    let cand_cut = lift::lift_cover(
                         env,
                         knapsack,
                         CoverPartition {
@@ -571,7 +570,7 @@ fn separate_knapsack(
     let all_cand: Vec<(structure::BinaryLiteral, i128)> = frac.into_iter().chain(f1_cand).collect();
     if !all_cand.is_empty() {
         for order in [CoverOrder::Density, CoverOrder::Value] {
-            let cand_cut = lift_cover(
+            let cand_cut = lift::lift_cover(
                 env,
                 knapsack,
                 CoverPartition {

@@ -1,12 +1,11 @@
 //! Backward triangular solves (`Uᵀ z = w`) over the row-wise upper factor.
 
-use super::Upper;
 use crate::factor::route;
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::{policy, session, slot};
 
-impl Upper {
+impl super::Upper {
     // Uᵀ z = w, first pivot first, walked like the FTRAN.
     pub(crate) fn btran(
         &mut self,

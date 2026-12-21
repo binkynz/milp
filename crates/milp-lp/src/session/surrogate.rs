@@ -3,7 +3,6 @@
 
 use std::sync::atomic::AtomicBool;
 
-use num_rational::BigRational;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::{clock, domain, scale as core_scale};
@@ -13,35 +12,31 @@ use milp_simplex::{
     solve as simplex_solve,
 };
 
-use super::ExactLpSession;
-use super::model::rebuild_simplex_session;
-use super::solve::CallBudget;
+use super::model;
+use super::solve;
 use crate::polish;
-use crate::reconstruct::{self, VerifyTarget};
-use crate::verify::{NeedDuals, PrimalCheck};
-use crate::{
-    LpError, LpRay, LpSense, LpSolution, MirrorObjective, MirrorRow, StopReason,
-    map_simplex_solve_err, recession,
-};
+use crate::recession;
+use crate::reconstruct;
+use crate::verify;
 
-impl ExactLpSession {
+impl super::ExactLpSession {
     pub(super) fn settle_surrogate_ray(
         &mut self,
-        ray: LpRay,
-        mut call_budget: CallBudget,
+        ray: crate::LpRay,
+        mut call_budget: solve::CallBudget,
         cancel: Option<&AtomicBool>,
         clk: &mut clock::DetClock,
-    ) -> Result<LpSolution, LpError> {
+    ) -> Result<crate::LpSolution, crate::LpError> {
         let Some(budget) = call_budget.remaining_budget() else {
-            return Ok(LpSolution::unsolved_with_stop(
-                StopReason::WorkLimit,
+            return Ok(crate::LpSolution::unsolved_with_stop(
+                crate::StopReason::WorkLimit,
                 None,
                 self.pivots(),
                 self.work_units(),
             ));
         };
-        let zero_obj = MirrorObjective {
-            sense: LpSense::Minimize,
+        let zero_obj = crate::MirrorObjective {
+            sense: crate::LpSense::Minimize,
             terms: Vec::new(),
             rescale: core_scale::ObjectiveRescale::new(
                 self.model.objective().rescale.sense(),
@@ -49,7 +44,7 @@ impl ExactLpSession {
                 number::Rational::zero(),
             ),
         };
-        let (mut feas_sess, feas_col_ids, feas_row_ids) = rebuild_simplex_session(
+        let (mut feas_sess, feas_col_ids, feas_row_ids) = model::rebuild_simplex_session(
             self.model.prime_bounds(),
             self.model.rows(),
             &zero_obj,
@@ -60,13 +55,13 @@ impl ExactLpSession {
         let step_start = clk.spent_sub_ticks();
         let feas_out = feas_sess
             .solve_with_clock(req, cancel, clk)
-            .map_err(map_simplex_solve_err)?;
+            .map_err(crate::map_simplex_solve_err)?;
         call_budget.record_work(clk.spent_sub_ticks().saturating_sub(step_start));
 
         enum FeasPhase {
             ConfirmedOptimal,
-            Infeasible(Box<LpSolution>),
-            Stopped(StopReason),
+            Infeasible(Box<crate::LpSolution>),
+            Stopped(crate::StopReason),
         }
         let mut phase = match feas_out {
             simplex_solve::Outcome::Infeasible(farkas) => FeasPhase::Infeasible(Box::new(
@@ -78,33 +73,33 @@ impl ExactLpSession {
                 {
                     FeasPhase::ConfirmedOptimal
                 } else {
-                    FeasPhase::Stopped(StopReason::Aborted)
+                    FeasPhase::Stopped(crate::StopReason::Aborted)
                 }
             }
             simplex_solve::Outcome::Unsolved(unsolved) => {
                 FeasPhase::Stopped(match unsolved.cause {
-                    simplex_solve::Cause::Budget => StopReason::WorkLimit,
-                    simplex_solve::Cause::Cancelled => StopReason::Cancelled,
-                    _ => StopReason::Aborted,
+                    simplex_solve::Cause::Budget => crate::StopReason::WorkLimit,
+                    simplex_solve::Cause::Cancelled => crate::StopReason::Cancelled,
+                    _ => crate::StopReason::Aborted,
                 })
             }
-            _ => FeasPhase::Stopped(StopReason::Aborted),
+            _ => FeasPhase::Stopped(crate::StopReason::Aborted),
         };
         let mut feas_pivots = feas_sess.counters().pivots;
         call_budget.record_pivots(feas_pivots);
 
         if matches!(
             phase,
-            FeasPhase::ConfirmedOptimal | FeasPhase::Stopped(StopReason::Aborted)
+            FeasPhase::ConfirmedOptimal | FeasPhase::Stopped(crate::StopReason::Aborted)
         ) {
             let costs_min = vec![0_i64; self.model.num_vars()];
-            let verify_target = VerifyTarget {
+            let verify_target = reconstruct::VerifyTarget {
                 prime_bounds: self.model.prime_bounds(),
                 rows: self.model.rows(),
                 col_ids: &feas_col_ids,
                 row_ids: &feas_row_ids,
                 costs_min: &costs_min,
-                need_duals: NeedDuals::ScaledOnly,
+                need_duals: verify::NeedDuals::ScaledOnly,
             };
             let needs_polish = !matches!(phase, FeasPhase::ConfirmedOptimal) || {
                 let snap = feas_sess.basis(simplex_session::snapshot::Weights::Drop);
@@ -149,20 +144,20 @@ impl ExactLpSession {
         self.pivots_offset = self.pivots_offset.saturating_add(feas_pivots);
         match phase {
             FeasPhase::Infeasible(sol) => Ok(*sol),
-            FeasPhase::Stopped(StopReason::Aborted) => {
+            FeasPhase::Stopped(crate::StopReason::Aborted) => {
                 if let Some(shifted) =
                     self.prove_lp_feasibility_along_ray(&ray, &mut call_budget, cancel, clk)?
                 {
                     return Ok(shifted);
                 }
-                Ok(LpSolution::unsolved_with_stop(
-                    StopReason::Aborted,
+                Ok(crate::LpSolution::unsolved_with_stop(
+                    crate::StopReason::Aborted,
                     None,
                     self.pivots(),
                     self.work_units(),
                 ))
             }
-            FeasPhase::Stopped(reason) => Ok(LpSolution::unsolved_with_stop(
+            FeasPhase::Stopped(reason) => Ok(crate::LpSolution::unsolved_with_stop(
                 reason,
                 None,
                 self.pivots(),
@@ -174,11 +169,11 @@ impl ExactLpSession {
 
     fn prove_lp_feasibility_along_ray(
         &mut self,
-        ray: &LpRay,
-        call_budget: &mut CallBudget,
+        ray: &crate::LpRay,
+        call_budget: &mut solve::CallBudget,
         cancel: Option<&AtomicBool>,
         clk: &mut clock::DetClock,
-    ) -> Result<Option<LpSolution>, LpError> {
+    ) -> Result<Option<crate::LpSolution>, crate::LpError> {
         let Some(budget) = call_budget.remaining_budget() else {
             return Ok(None);
         };
@@ -204,7 +199,7 @@ impl ExactLpSession {
                 rel_rows.push(row.clone());
                 continue;
             };
-            let mut act_r = BigRational::zero();
+            let mut act_r = num_rational::BigRational::zero();
             for &(slot, coeff) in &row.terms {
                 if coeff != 0
                     && let Some(dr) = ray_scaled.get(slot)
@@ -220,15 +215,15 @@ impl ExactLpSession {
             } else {
                 r_lo.map(domain::Range::AtLeast)
             };
-            rel_rows.push(MirrorRow {
+            rel_rows.push(crate::MirrorRow {
                 terms: row.terms.clone(),
                 range: next_range,
                 scale: row.scale.clone(),
             });
         }
 
-        let zero_obj = MirrorObjective {
-            sense: LpSense::Minimize,
+        let zero_obj = crate::MirrorObjective {
+            sense: crate::LpSense::Minimize,
             terms: Vec::new(),
             rescale: core_scale::ObjectiveRescale::new(
                 self.model.objective().rescale.sense(),
@@ -237,13 +232,13 @@ impl ExactLpSession {
             ),
         };
         let (mut rel_sess, rel_col_ids, rel_row_ids) =
-            rebuild_simplex_session(&rel_bounds, &rel_rows, &zero_obj, self.policy)?;
+            model::rebuild_simplex_session(&rel_bounds, &rel_rows, &zero_obj, self.policy)?;
         let req = simplex_solve::Request::new(budget)
             .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
         let step_start = clk.spent_sub_ticks();
         let out = rel_sess
             .solve_with_clock(req, cancel, clk)
-            .map_err(map_simplex_solve_err)?;
+            .map_err(crate::map_simplex_solve_err)?;
         call_budget.record_work(clk.spent_sub_ticks().saturating_sub(step_start));
 
         enum RelOutcome {
@@ -276,13 +271,13 @@ impl ExactLpSession {
             ))),
             RelOutcome::ConfirmedOptimal => {
                 let costs_min = vec![0_i64; n];
-                let target = VerifyTarget {
+                let target = reconstruct::VerifyTarget {
                     prime_bounds: &rel_bounds,
                     rows: &rel_rows,
                     col_ids: &rel_col_ids,
                     row_ids: &rel_row_ids,
                     costs_min: &costs_min,
-                    need_duals: NeedDuals::ScaledOnly,
+                    need_duals: verify::NeedDuals::ScaledOnly,
                 };
                 let snap = rel_sess.basis(simplex_session::snapshot::Weights::Drop);
                 let Some(recon) =
@@ -290,18 +285,18 @@ impl ExactLpSession {
                 else {
                     return Ok(None);
                 };
-                let base_vals: Vec<BigRational> = match recon.primal {
-                    PrimalCheck::Exact { scaled_primals, .. } => scaled_primals
+                let base_vals: Vec<num_rational::BigRational> = match recon.primal {
+                    verify::PrimalCheck::Exact { scaled_primals, .. } => scaled_primals
                         .into_iter()
                         .map(number::Rational::into_big_rational)
                         .collect(),
-                    PrimalCheck::Scaled {
+                    verify::PrimalCheck::Scaled {
                         primal_nums,
                         common_den,
                         ..
                     } => primal_nums
                         .into_iter()
-                        .map(|num| BigRational::new(num, common_den.clone()))
+                        .map(|num| num_rational::BigRational::new(num, common_den.clone()))
                         .collect(),
                 };
                 if recession::shifted_point_feasible(

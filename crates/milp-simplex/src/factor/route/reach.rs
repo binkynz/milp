@@ -1,15 +1,14 @@
 //! Reachable pivot discovery and ordering over a factor's dependency graph.
 
-use super::{Direction, Reach};
 use crate::sparse::bitmap;
 use crate::{index, session, slot};
 
-impl Reach {
+impl super::Reach {
     const MIN_HIER_PLACES: usize = 64;
     const SUMMARY_WORDS_PER_PLACE: usize = 2;
 
-    pub(crate) fn new() -> Reach {
-        Reach {
+    pub(crate) fn new() -> super::Reach {
+        super::Reach {
             mark: index::Vec::new(),
             generation: 0,
             bfs: Vec::new(),
@@ -64,7 +63,7 @@ impl Reach {
     // or one found twice, is an invariant error.
     pub(crate) fn sort(
         &mut self,
-        direction: Direction,
+        direction: super::Direction,
         places: u32,
     ) -> Result<(), session::InvariantError> {
         if self.found.is_empty() {
@@ -72,16 +71,16 @@ impl Reach {
         }
         let k = self.found.len();
         let summary_words = bitmap::HierBitmap::summary_words_for(places);
-        if k <= Reach::MIN_HIER_PLACES
-            || summary_words > k.saturating_mul(Reach::SUMMARY_WORDS_PER_PLACE)
+        if k <= super::Reach::MIN_HIER_PLACES
+            || summary_words > k.saturating_mul(super::Reach::SUMMARY_WORDS_PER_PLACE)
         {
             match direction {
-                Direction::Forward => self.found.sort_unstable(),
-                Direction::Backward => self.found.sort_unstable_by(|a, b| b.cmp(a)),
+                super::Direction::Forward => self.found.sort_unstable(),
+                super::Direction::Backward => self.found.sort_unstable_by(|a, b| b.cmp(a)),
             }
             let max_place = match direction {
-                Direction::Forward => self.found.last().copied(),
-                Direction::Backward => self.found.first().copied(),
+                super::Direction::Forward => self.found.last().copied(),
+                super::Direction::Backward => self.found.first().copied(),
             };
             if max_place.is_some_and(|p| p >= places)
                 || self
@@ -127,9 +126,9 @@ impl Reach {
 
 // Field by field, so that copying into an existing value reuses its buffers. The bitmap is
 // empty between solves.
-impl Clone for Reach {
-    fn clone(&self) -> Reach {
-        Reach {
+impl Clone for super::Reach {
+    fn clone(&self) -> super::Reach {
+        super::Reach {
             mark: self.mark.clone(),
             generation: self.generation,
             bfs: self.bfs.clone(),
@@ -139,7 +138,7 @@ impl Clone for Reach {
         }
     }
 
-    fn clone_from(&mut self, source: &Reach) {
+    fn clone_from(&mut self, source: &super::Reach) {
         self.mark.clone_from(&source.mark);
         self.generation = source.generation;
         self.bfs.clone_from(&source.bfs);

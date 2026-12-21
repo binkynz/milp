@@ -30,7 +30,6 @@ mod tests;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use num_rational::BigRational;
 use thiserror::Error;
 
 use milp_core::problem::{column, constraint, objective};
@@ -371,7 +370,7 @@ impl ViprRecorder {
     pub fn assume_gridded_cutoff(
         &mut self,
         incumbent_with_offset: &number::Rational,
-    ) -> Result<Option<(basis::ProofStepId, BigRational)>, ViprError> {
+    ) -> Result<Option<(basis::ProofStepId, num_rational::BigRational)>, ViprError> {
         let out = self.dag.assume_gridded_cutoff(incumbent_with_offset)?;
         self.account_and_check_cap()?;
         Ok(out)
@@ -440,14 +439,15 @@ impl ViprRecorder {
             ProofClaimState::Unproven
         };
 
-        let witness: Option<Vec<(usize, BigRational)>> = incumbent_values.map(|vals| {
-            vals.iter()
-                .take(self.problem_col_count)
-                .enumerate()
-                .filter(|(_, v)| !v.is_zero())
-                .map(|(col, v)| (col, v.to_big_rational()))
-                .collect()
-        });
+        let witness: Option<Vec<(usize, num_rational::BigRational)>> =
+            incumbent_values.map(|vals| {
+                vals.iter()
+                    .take(self.problem_col_count)
+                    .enumerate()
+                    .filter(|(_, v)| !v.is_zero())
+                    .map(|(col, v)| (col, v.to_big_rational()))
+                    .collect()
+            });
 
         let bytes = emit::emit_vipr_bytes(
             &self.dag,
@@ -570,7 +570,7 @@ fn estimate_bound_assumption_bytes(val: i64) -> u64 {
     81u64.saturating_add(rhs_bytes)
 }
 
-fn estimate_rational_bytes(q: &BigRational) -> u64 {
+fn estimate_rational_bytes(q: &num_rational::BigRational) -> u64 {
     let bits = q.numer().bits().saturating_add(q.denom().bits());
     bits.div_ceil(8)
 }

@@ -18,13 +18,6 @@ use std::fmt;
 
 use milp_core::{clock, problem, space};
 
-use self::build::{
-    EdgeListBuilder, GraphBuildOut, assign_canonical_colors, canonical_objective_profiles,
-    collect_freeze_masks, collect_tie_coords, populate_cardinality_vertices,
-    populate_column_vertices, populate_indicator_vertices, populate_linear_vertices,
-    populate_tie_vertices,
-};
-
 /// Policy for handling `Problem::tie()` entries during symmetry detection.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -125,7 +118,7 @@ impl SymGraph {
         clock: &mut clock::DetClock,
     ) -> Result<Self, GraphError> {
         let num_cols = problem.columns().len();
-        let (frozen_cols, frozen_cons) = collect_freeze_masks(problem, ctx);
+        let (frozen_cols, frozen_cons) = build::collect_freeze_masks(problem, ctx);
 
         let mut linear_slots = Vec::new();
         let mut ind_slots = Vec::new();
@@ -139,7 +132,7 @@ impl SymGraph {
             }
         }
 
-        let tie_coords = collect_tie_coords(problem, ctx.tie_action);
+        let tie_coords = build::collect_tie_coords(problem, ctx.tie_action);
         let num_verts = num_cols
             .saturating_add(linear_slots.len())
             .saturating_add(ind_slots.len())
@@ -149,12 +142,12 @@ impl SymGraph {
             return Err(GraphError::VertexOverflow(num_verts));
         }
 
-        let col_obj_profiles = canonical_objective_profiles(problem, clock)?;
+        let col_obj_profiles = build::canonical_objective_profiles(problem, clock)?;
         let mut roles = Vec::with_capacity(num_verts);
         let mut sigs = Vec::with_capacity(num_verts);
-        let mut edges = EdgeListBuilder::with_vertices(num_verts);
+        let mut edges = build::EdgeListBuilder::with_vertices(num_verts);
 
-        populate_column_vertices(
+        build::populate_column_vertices(
             problem,
             &frozen_cols,
             &col_obj_profiles,
@@ -164,16 +157,16 @@ impl SymGraph {
         );
 
         let mut v_cursor = num_cols;
-        let mut out = GraphBuildOut {
+        let mut out = build::GraphBuildOut {
             v_cursor: &mut v_cursor,
             roles: &mut roles,
             sigs: &mut sigs,
             edges: &mut edges,
         };
-        populate_linear_vertices(problem, &linear_slots, &frozen_cons, &mut out, clock)?;
-        populate_indicator_vertices(problem, &ind_slots, &frozen_cons, &mut out, clock)?;
-        populate_cardinality_vertices(problem, &card_slots, &frozen_cons, &mut out, clock);
-        populate_tie_vertices(
+        build::populate_linear_vertices(problem, &linear_slots, &frozen_cons, &mut out, clock)?;
+        build::populate_indicator_vertices(problem, &ind_slots, &frozen_cons, &mut out, clock)?;
+        build::populate_cardinality_vertices(problem, &card_slots, &frozen_cons, &mut out, clock);
+        build::populate_tie_vertices(
             problem,
             ctx.tie_action,
             &tie_coords,
@@ -184,7 +177,7 @@ impl SymGraph {
         )?;
 
         let (init_colors, num_colors, has_non_singleton_col_cell) =
-            assign_canonical_colors(&sigs, num_cols);
+            build::assign_canonical_colors(&sigs, num_cols);
         let (row_offsets, adj_targets, adj_colors) = edges.into_csr(clock);
 
         Ok(Self {
@@ -279,14 +272,12 @@ pub(super) fn accumulate_terms(
 mod tests {
     use milp_core::{clock, domain, problem};
 
-    use super::{DetectionContext, GraphError, SymGraph, accumulate_terms};
-
     #[test]
     fn accumulate_terms_and_graph_reject_overflow_and_build_colors() {
         let x0 = problem::column::Id::new(0);
         assert_eq!(
-            accumulate_terms(&[(x0, i64::MAX), (x0, 1)]).unwrap_err(),
-            GraphError::CoefficientOverflow
+            super::accumulate_terms(&[(x0, i64::MAX), (x0, 1)]).unwrap_err(),
+            super::GraphError::CoefficientOverflow
         );
         let mut b = problem::builder::Builder::new();
         let a = b.add_binary().unwrap();
@@ -298,7 +289,8 @@ mod tests {
         let prob = b.build().unwrap();
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
-        let g = SymGraph::from_problem(&prob, DetectionContext::default(), &mut clk).unwrap();
+        let g = super::SymGraph::from_problem(&prob, super::DetectionContext::default(), &mut clk)
+            .unwrap();
         assert_eq!(g.num_cols(), 2);
         assert_eq!(g.num_verts(), 3);
         assert!(g.has_symmetric_candidate_columns());

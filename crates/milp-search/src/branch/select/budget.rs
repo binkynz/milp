@@ -3,11 +3,6 @@
 use milp_model::kernel::metrics;
 use milp_model::policy;
 
-use super::{
-    DEFAULT_PROBE_MIN_PIVOTS, DEFAULT_SB_WORK_CAP_SUB_TICKS, DEPTH_HALF_LIFE, MIN_SB_SCALE_PPM,
-    MIN_SB_WORK_CAP_SUB_TICKS, MIN_SHARE_PPM, PPM_SCALE, SB_PROBE_LOOKAHEAD_MULT,
-    SB_WARMUP_FLOOR_SUB_TICKS, WORKER_HEADROOM_MIN_DEPTH,
-};
 use crate::branch::{self, strong_cache};
 
 #[derive(Clone, Copy, Debug)]
@@ -74,18 +69,18 @@ pub(super) fn compute_sb_budget_with_context(
     let node_lp_sub = input.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let effective_lp_sub = node_lp_sub
         .saturating_add(root_lp_sub.min(node_lp_sub))
-        .saturating_add(SB_WARMUP_FLOOR_SUB_TICKS);
+        .saturating_add(super::SB_WARMUP_FLOOR_SUB_TICKS);
     // No share cliff: an SB share above target shrinks probes and work smoothly via `share_ppm`.
     let mut allow_sb = (ctx.total_eligible > 1 || (input.depth == 0 && ctx.total_eligible == 1))
         && ctx.resolve_pass < 2
         && input.policy.probe.max_pivots.get() > 0
         && !ctx.was_in_cooldown;
 
-    let depth_ppm = PPM_SCALE.saturating_mul(DEPTH_HALF_LIFE)
-        / DEPTH_HALF_LIFE.saturating_add(u64::from(input.depth));
+    let depth_ppm = super::PPM_SCALE.saturating_mul(super::DEPTH_HALF_LIFE)
+        / super::DEPTH_HALF_LIFE.saturating_add(u64::from(input.depth));
     let reliable_count = ctx.total_eligible.saturating_sub(ctx.unreliable_count);
     let rel_denom = ctx.total_integer_cols.max(ctx.total_eligible).max(1);
-    let rel_scale_ppm = PPM_SCALE.saturating_sub(
+    let rel_scale_ppm = super::PPM_SCALE.saturating_sub(
         750_000_u64.saturating_mul(u64::try_from(reliable_count).unwrap_or(u64::MAX))
             / u64::try_from(rel_denom).unwrap_or(1),
     );
@@ -93,29 +88,34 @@ pub(super) fn compute_sb_budget_with_context(
     // Below the root, the other workers' in-flight probes (each within the base cap) count
     // toward the share, so concurrent SB throttles on the same continuous scale.
     let workers = u64::try_from(ctx.active_workers.max(1)).unwrap_or(1);
-    let in_flight_sub = if input.depth >= WORKER_HEADROOM_MIN_DEPTH {
-        DEFAULT_SB_WORK_CAP_SUB_TICKS.saturating_mul(workers.saturating_sub(1))
+    let in_flight_sub = if input.depth >= super::WORKER_HEADROOM_MIN_DEPTH {
+        super::DEFAULT_SB_WORK_CAP_SUB_TICKS.saturating_mul(workers.saturating_sub(1))
     } else {
         0
     };
     let projected_sb_sub = sb_sub.saturating_add(in_flight_sub);
     let share_ppm = if projected_sb_sub <= target_sb_sub {
-        PPM_SCALE
+        super::PPM_SCALE
     } else {
-        (target_sb_sub.saturating_mul(PPM_SCALE) / projected_sb_sub).clamp(MIN_SHARE_PPM, PPM_SCALE)
+        (target_sb_sub.saturating_mul(super::PPM_SCALE) / projected_sb_sub)
+            .clamp(super::MIN_SHARE_PPM, super::PPM_SCALE)
     };
     let combined_scale_ppm =
         ((u128::from(depth_ppm) * u128::from(rel_scale_ppm) * u128::from(share_ppm))
-            / (u128::from(PPM_SCALE) * u128::from(PPM_SCALE)))
-        .clamp(u128::from(MIN_SB_SCALE_PPM), u128::from(PPM_SCALE));
-    let combined_u64 = u64::try_from(combined_scale_ppm).unwrap_or(PPM_SCALE);
+            / (u128::from(super::PPM_SCALE) * u128::from(super::PPM_SCALE)))
+        .clamp(
+            u128::from(super::MIN_SB_SCALE_PPM),
+            u128::from(super::PPM_SCALE),
+        );
+    let combined_u64 = u64::try_from(combined_scale_ppm).unwrap_or(super::PPM_SCALE);
 
-    let base_work = DEFAULT_SB_WORK_CAP_SUB_TICKS;
-    let min_work = MIN_SB_WORK_CAP_SUB_TICKS;
-    let scaled_work =
-        u64::try_from((u128::from(base_work) * u128::from(share_ppm)) / u128::from(PPM_SCALE))
-            .unwrap_or(base_work)
-            .clamp(min_work, base_work);
+    let base_work = super::DEFAULT_SB_WORK_CAP_SUB_TICKS;
+    let min_work = super::MIN_SB_WORK_CAP_SUB_TICKS;
+    let scaled_work = u64::try_from(
+        (u128::from(base_work) * u128::from(share_ppm)) / u128::from(super::PPM_SCALE),
+    )
+    .unwrap_or(base_work)
+    .clamp(min_work, base_work);
     let streak_shift = ctx.zero_gain_streak.min(8);
     let work_cap = if input.policy.sb_backoff.enabled.is_on() && streak_shift > 0 {
         let backoff_work = (base_work >> streak_shift).clamp(min_work, base_work);
@@ -126,17 +126,21 @@ pub(super) fn compute_sb_budget_with_context(
 
     let lookahead_cap = usize::try_from(input.policy.probe.lookahead_cap.get()).unwrap_or(8);
     // Patience scales smoothly in [0.5, 1.0] with the top-ranked unreliable/uninitialized fraction.
-    let patience_ppm = 500_000_u64.saturating_add(ctx.top_unreliable_frac_ppm.min(PPM_SCALE) / 2);
+    let patience_ppm =
+        500_000_u64.saturating_add(ctx.top_unreliable_frac_ppm.min(super::PPM_SCALE) / 2);
     let lookahead_scale_ppm = ((u128::from(combined_u64) * u128::from(patience_ppm))
-        / u128::from(PPM_SCALE))
-    .clamp(u128::from(MIN_SB_SCALE_PPM), u128::from(PPM_SCALE));
+        / u128::from(super::PPM_SCALE))
+    .clamp(
+        u128::from(super::MIN_SB_SCALE_PPM),
+        u128::from(super::PPM_SCALE),
+    );
     let eff_lookahead = scale_nonzero(
         lookahead_cap,
-        u64::try_from(lookahead_scale_ppm).unwrap_or(PPM_SCALE),
+        u64::try_from(lookahead_scale_ppm).unwrap_or(super::PPM_SCALE),
     )
     .min(lookahead_cap);
     let scaled_probes = scale_nonzero(
-        lookahead_cap.saturating_mul(SB_PROBE_LOOKAHEAD_MULT),
+        lookahead_cap.saturating_mul(super::SB_PROBE_LOOKAHEAD_MULT),
         combined_u64,
     );
     let max_probes = if ctx.resolve_pass >= 1 {
@@ -164,10 +168,10 @@ pub(super) fn adaptive_probe_policy(
     let mut decayed = decay_probe_policy(probe_policy, zero_gain_streak);
     let base = decayed.base_pivots.get();
     let max = decayed.max_pivots.get().max(base);
-    let depth_ppm = PPM_SCALE.saturating_mul(DEPTH_HALF_LIFE)
-        / DEPTH_HALF_LIFE.saturating_add(u64::from(depth));
+    let depth_ppm = super::PPM_SCALE.saturating_mul(super::DEPTH_HALF_LIFE)
+        / super::DEPTH_HALF_LIFE.saturating_add(u64::from(depth));
     let span = u64::from(max.saturating_sub(base));
-    let bonus = u32::try_from(span.saturating_mul(depth_ppm) / PPM_SCALE).unwrap_or(0);
+    let bonus = u32::try_from(span.saturating_mul(depth_ppm) / super::PPM_SCALE).unwrap_or(0);
     let adaptive = base.saturating_add(bonus).min(max);
     decayed.base_pivots = policy::PositiveCount::const_new(adaptive.max(1));
 
@@ -180,7 +184,7 @@ pub(super) fn decay_probe_policy(
 ) -> policy::BranchProbePolicy {
     let streak_shift = zero_gain_streak.min(8);
     if streak_shift > 0 {
-        let base_floor = DEFAULT_PROBE_MIN_PIVOTS
+        let base_floor = super::DEFAULT_PROBE_MIN_PIVOTS
             .min(probe_policy.base_pivots.get())
             .min(probe_policy.max_pivots.get());
         let decayed_base = (probe_policy.base_pivots.get() >> streak_shift).max(base_floor);
@@ -202,8 +206,8 @@ pub(super) fn scale_nonzero(base: usize, scale_ppm: u64) -> usize {
     }
     let scaled = (u128::from(u64::try_from(base).unwrap_or(u64::MAX))
         .saturating_mul(u128::from(scale_ppm))
-        .saturating_add(u128::from(PPM_SCALE / 2)))
-        / u128::from(PPM_SCALE);
+        .saturating_add(u128::from(super::PPM_SCALE / 2)))
+        / u128::from(super::PPM_SCALE);
 
     usize::try_from(scaled).unwrap_or(usize::MAX).max(1)
 }

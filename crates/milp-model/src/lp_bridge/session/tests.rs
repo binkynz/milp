@@ -1,8 +1,5 @@
 //! Core unit tests for incremental [`session::LpSession`] operations.
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{builder, column, constraint, objective};
@@ -53,7 +50,9 @@ fn incremental_session_tightens_appends_cut_and_undoes_domain_cleanly() {
 
     let mark = lp.mark();
     let _ = lp.tighten_column(x0, domain::Side::Upper, 1).unwrap();
-    let q = |n: i64, d: i64| BigRational::new(BigInt::from(n), BigInt::from(d));
+    let q = |n: i64, d: i64| {
+        num_rational::BigRational::new(num_bigint::BigInt::from(n), num_bigint::BigInt::from(d))
+    };
     // Cut: 1/2 x0 + 1/2 x1 >= 3/2  ==>  x0 + x1 >= 3
     let _ = lp
         .append_scaled_cut(&[(x0, q(1, 2)), (x1, q(1, 2))], Some(&q(3, 2)), None)

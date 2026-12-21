@@ -7,14 +7,12 @@ use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
-use super::strengthen_remainder_params;
 use crate::env as separate;
 use crate::exact;
-use crate::exact::ShiftedIntVar as PureIntVar;
 
 #[derive(Clone, Debug)]
 pub(super) struct PureRow {
-    pub(super) integers: Vec<PureIntVar>,
+    pub(super) integers: Vec<exact::ShiftedIntVar>,
     upper: i128,
     row_premises: Vec<(cp::RowPremise, i128)>,
     bound_premises: Vec<(cp::ColumnPremise, i128)>,
@@ -134,13 +132,13 @@ impl PureRow {
             }
         }
 
-        let int_vars: Vec<PureIntVar> = integers
+        let int_vars: Vec<exact::ShiftedIntVar> = integers
             .into_iter()
             .filter(|&(_, c)| c != 0)
             .map(|(col, coeff)| {
                 let sides = env.relaxation.col_sides.get(col.slot())?;
                 let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
-                PureIntVar::new(col, sides.exact_lower(), sides.exact_upper(), coeff, val)
+                exact::ShiftedIntVar::new(col, sides.exact_lower(), sides.exact_upper(), coeff, val)
             })
             .collect::<Option<Vec<_>>>()?;
 
@@ -172,7 +170,7 @@ impl PureRow {
 
     pub(super) fn shifted_upper_complemented(
         base_shifted_upper: i128,
-        cand: &PureIntVar,
+        cand: &exact::ShiftedIntVar,
     ) -> Option<i128> {
         let (_, old_const) = cand.shift.apply(cand.coeff)?;
         let flipped_var = (*cand).complemented()?;
@@ -226,7 +224,7 @@ impl PureRow {
             shifted.push((v, s_coeff));
         }
 
-        let params = strengthen_remainder_params(upper, divisor)?;
+        let params = super::strengthen_remainder_params(upper, divisor)?;
         let remainder = params.remainder;
         let keep = params.keep;
         let quotient = params.quotient;

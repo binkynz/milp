@@ -8,14 +8,10 @@ use milp_exact::number;
 use milp_model::kernel::{conflict, metrics};
 use milp_model::policy;
 
-use super::ActiveBlock;
-use super::decompose::{
-    SplitAction, SplitContext, can_auto_split_from, collect_split_face_fixings, policy_for_level,
-    try_split_block_after_level,
-};
-use super::loop_step::LevelAccumulators;
-use super::project::set_local_hold;
-use super::reassemble::{map_fixings_to_working, merge_transition_clock};
+use super::decompose;
+use super::loop_step;
+use super::project;
+use super::reassemble;
 use crate as search;
 use crate::{coordinator, holds, holds_apply};
 
@@ -34,14 +30,14 @@ pub(super) struct TransitionContext<'a> {
 }
 
 pub(super) struct TransitionTables<'a> {
-    pub(super) blocks: Vec<ActiveBlock>,
+    pub(super) blocks: Vec<super::ActiveBlock>,
     pub(super) fixed_parent_cols: &'a mut [Option<i64>],
     pub(super) all_fixed_obj_offsets: &'a mut [i128],
     pub(super) hold_table: &'a holds::HoldTable,
 }
 
 pub(super) struct TransitionOutcome {
-    pub(super) blocks: Vec<ActiveBlock>,
+    pub(super) blocks: Vec<super::ActiveBlock>,
     pub(super) pending_infeasible: bool,
     pub(super) trans_sub: u64,
 }
@@ -49,7 +45,7 @@ pub(super) struct TransitionOutcome {
 pub(super) fn advance_blocks_to_next_level(
     tctx: &TransitionContext<'_>,
     tables: TransitionTables<'_>,
-    acc: &mut LevelAccumulators,
+    acc: &mut loop_step::LevelAccumulators,
 ) -> Result<TransitionOutcome, search::SearchError> {
     let TransitionTables {
         blocks,
@@ -70,7 +66,8 @@ pub(super) fn advance_blocks_to_next_level(
         problem::objective::LevelId::new(u32::try_from(next_lvl_idx).unwrap_or(0)),
         |(id, _)| *id,
     );
-    let next_level_policy = policy_for_level(tctx.mip_policy, tctx.level_overrides, next_lvl_id);
+    let next_level_policy =
+        decompose::policy_for_level(tctx.mip_policy, tctx.level_overrides, next_lvl_id);
     let next_lex_pol = &next_level_policy.search.lex_hold;
     let installed_parent_lim = hold_table
         .exact_holds_for_component(0, next_lvl_idx)
@@ -82,7 +79,7 @@ pub(super) fn advance_blocks_to_next_level(
         next_level_policy.execution.family_weights(),
     );
     let can_split_next = !hold_table.has_dropped()
-        && can_auto_split_from(
+        && decompose::can_auto_split_from(
             tctx.problem,
             tctx.level_defs,
             next_level_policy,
@@ -113,7 +110,7 @@ pub(super) fn advance_blocks_to_next_level(
             None
         };
         if let Some(ref block_lim) = next_limit {
-            set_local_hold(&mut block.local_exact_holds, tctx.lvl_id, block_lim.clone());
+            project::set_local_hold(&mut block.local_exact_holds, tctx.lvl_id, block_lim.clone());
         }
 
         let exact_hold_satisfied = tctx.level_all_optimal
@@ -166,7 +163,7 @@ pub(super) fn advance_blocks_to_next_level(
                         }
                     });
             block.working.carried_fixings =
-                map_fixings_to_working(&block.working.carried_fixings, ps_ref);
+                reassemble::map_fixings_to_working(&block.working.carried_fixings, ps_ref);
             block.working.carried_clauses =
                 conflict::ConflictStore::from_policy(&next_level_policy.kernel);
             block.working.carried_cuts = pool::CutPool::with_capacity(
@@ -181,7 +178,7 @@ pub(super) fn advance_blocks_to_next_level(
             // Apply ONLY face fixings and prior column tightenings onto the hold-free
             // `base_problem` before splitting so dense objective hold rows never couple
             // independent components; lower `local_exact_holds` onto children afterward.
-            let split_fixings = collect_split_face_fixings(
+            let split_fixings = decompose::collect_split_face_fixings(
                 &block.working.base_problem,
                 &block.working.current_problem,
                 &face_fixings,
@@ -205,23 +202,23 @@ pub(super) fn advance_blocks_to_next_level(
                 continue;
             }
 
-            let split_ctx = SplitContext {
+            let split_ctx = decompose::SplitContext {
                 lvl_id: tctx.lvl_id,
                 next_lvl_idx,
                 exact_hold_satisfied,
                 mip_policy: next_level_policy,
             };
-            match try_split_block_after_level(
+            match decompose::try_split_block_after_level(
                 block,
                 &split_ctx,
                 fixed_parent_cols,
                 all_fixed_obj_offsets,
                 &mut trans_clk,
             ) {
-                SplitAction::Infeasible => {
+                decompose::SplitAction::Infeasible => {
                     pending_infeasible = true;
                 }
-                SplitAction::Unsplit(mut unsplit_block) => {
+                decompose::SplitAction::Unsplit(mut unsplit_block) => {
                     let consistent = unsplit_block.working.tighten_holds_with_fixings(
                         &unsplit_block.local_exact_holds,
                         &face_fixings,
@@ -234,7 +231,7 @@ pub(super) fn advance_blocks_to_next_level(
                     }
                     next_blocks.push(*unsplit_block);
                 }
-                SplitAction::Children(children) => {
+                decompose::SplitAction::Children(children) => {
                     for mut child in children {
                         let consistent = child.working.tighten_holds_with_fixings(
                             &child.local_exact_holds,
@@ -283,7 +280,7 @@ pub(super) fn advance_blocks_to_next_level(
         }
     }
 
-    let trans_sub = merge_transition_clock(
+    let trans_sub = reassemble::merge_transition_clock(
         next_level_policy,
         &mut acc.cumulative_sub_ticks,
         &mut acc.cumulative_stats,
@@ -310,7 +307,6 @@ mod tests {
     use milp_model::kernel::metrics;
     use milp_model::policy;
 
-    use super::{ActiveBlock, LevelAccumulators, TransitionContext, TransitionTables};
     use crate::holds;
 
     #[test]
@@ -379,7 +375,7 @@ mod tests {
         let mut working = holds::LexWorkingClone::new(base_prob.clone(), &mip);
         working.current_problem = cur_prob;
 
-        let block = ActiveBlock {
+        let block = super::super::ActiveBlock {
             orig_col_map: None,
             working,
             warm_starts: Vec::new(),
@@ -413,7 +409,7 @@ mod tests {
 
         let mut fixed_parent_cols = vec![None; 2];
         let mut all_fixed_obj_offsets = vec![0_i128; 2];
-        let mut acc = LevelAccumulators {
+        let mut acc = super::super::loop_step::LevelAccumulators {
             cumulative_sub_ticks: 0,
             cumulative_stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
             total_metrics: metrics::Metrics::new(),
@@ -428,7 +424,7 @@ mod tests {
         };
 
         let out = super::advance_blocks_to_next_level(
-            &TransitionContext {
+            &super::TransitionContext {
                 problem: &base_prob,
                 level_defs: &level_defs,
                 mip_policy: &mip,
@@ -441,7 +437,7 @@ mod tests {
                 kind,
                 comb_inc: Some(&reading),
             },
-            TransitionTables {
+            super::TransitionTables {
                 blocks: vec![block],
                 fixed_parent_cols: &mut fixed_parent_cols,
                 all_fixed_obj_offsets: &mut all_fixed_obj_offsets,

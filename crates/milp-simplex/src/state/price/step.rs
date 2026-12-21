@@ -1,12 +1,11 @@
 //! Incremental dual and reduced-cost step updates across pivot rows.
 
-use super::Price;
 use crate::index::Key as _;
 use crate::sparse::scattered;
 use crate::state::partition;
 use crate::{session, slot};
 
-impl Price {
+impl super::Price {
     // The dual step y += θρ_r with d_j −= θα_rj over the nonbasic entries of the pivot row. The
     // leaving variable gets d_p = −θ, which has the sign the bound it leaves to needs. Every
     // nonbasic the step leaves beyond the tolerance on its current side is listed; `settle`, once
@@ -126,7 +125,7 @@ impl Price {
                 return Err(missing);
             }
             if all_lower_structurals {
-                Price::step_dense_lower(
+                super::Price::step_dense_lower(
                     (
                         row_values.get(..structurals).ok_or(missing)?,
                         sides.get(..structurals).ok_or(missing)?,
@@ -135,7 +134,7 @@ impl Price {
                     (theta, tolerance),
                     &mut self.crossed,
                 );
-                Price::step_dense_general(
+                super::Price::step_dense_general(
                     u32::try_from(structurals).map_err(|_| missing)?,
                     (
                         row_values.get(structurals..n).ok_or(missing)?,
@@ -146,7 +145,7 @@ impl Price {
                     &mut self.crossed,
                 );
             } else {
-                Price::step_dense_general(
+                super::Price::step_dense_general(
                     0,
                     (
                         row_values,
@@ -330,7 +329,7 @@ impl Price {
             (0_u32..).zip(alpha_rem.iter().zip(side_rem).zip(d_rem.iter_mut()))
         {
             if alpha != 0.0 && side != 0 {
-                Price::step_entry(
+                super::Price::step_entry(
                     slot::Var::from_slot(base.saturating_add(offset)),
                     alpha,
                     side,

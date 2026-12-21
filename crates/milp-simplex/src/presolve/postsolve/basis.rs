@@ -1,12 +1,11 @@
 //! Basis snapshot reconstruction and steepest-edge weight adaptation for postsolve.
 
-use super::{PostsolveError, PostsolveStack, Reduction, RowRestSide};
 use crate::index::Key as _;
 use crate::model::{self, column, row, term};
 use crate::session::snapshot;
 use crate::{policy, slot};
 
-impl PostsolveStack {
+impl super::PostsolveStack {
     /// Uncrushes a reduced-model basis [`snapshot::Snapshot`] (and optional reduced primal iterate)
     /// back onto `orig_model`.
     ///
@@ -22,15 +21,15 @@ impl PostsolveStack {
         orig_model: &model::Model,
         reduced: &snapshot::Snapshot,
         reduced_primals: Option<&[f64]>,
-    ) -> Result<snapshot::Snapshot, PostsolveError> {
+    ) -> Result<snapshot::Snapshot, super::PostsolveError> {
         if orig_model.columns() != self.orig_columns || orig_model.rows() != self.orig_rows {
-            return Err(PostsolveError::InvalidIndex);
+            return Err(super::PostsolveError::InvalidIndex);
         }
         let expected_red = self.col_map.iter().filter(|m| m.is_some()).count();
         if let Some(rp) = reduced_primals
             && rp.len() != expected_red
         {
-            return Err(PostsolveError::LengthMismatch {
+            return Err(super::PostsolveError::LengthMismatch {
                 expected: expected_red,
                 got: rp.len(),
             });
@@ -44,15 +43,18 @@ impl PostsolveStack {
             if let Some(red_col) = mapped {
                 let status = reduced
                     .status(*red_col)
-                    .ok_or(PostsolveError::InvalidIndex)?;
+                    .ok_or(super::PostsolveError::InvalidIndex)?;
                 *col_statuses
                     .get_mut(orig_slot)
-                    .ok_or(PostsolveError::InvalidIndex)? = status;
+                    .ok_or(super::PostsolveError::InvalidIndex)? = status;
                 if let (Some(rp), Some(p)) = (reduced_primals, primals.as_mut()) {
-                    let red_slot =
-                        usize::try_from(red_col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-                    let val = *rp.get(red_slot).ok_or(PostsolveError::InvalidIndex)?;
-                    *p.get_mut(orig_slot).ok_or(PostsolveError::InvalidIndex)? = val;
+                    let red_slot = usize::try_from(red_col.get())
+                        .map_err(|_| super::PostsolveError::InvalidIndex)?;
+                    let val = *rp
+                        .get(red_slot)
+                        .ok_or(super::PostsolveError::InvalidIndex)?;
+                    *p.get_mut(orig_slot)
+                        .ok_or(super::PostsolveError::InvalidIndex)? = val;
                 }
             }
         }
@@ -60,19 +62,19 @@ impl PostsolveStack {
             if let Some(red_row) = mapped {
                 let status = reduced
                     .row_status(*red_row)
-                    .ok_or(PostsolveError::InvalidIndex)?;
+                    .ok_or(super::PostsolveError::InvalidIndex)?;
                 *row_statuses
                     .get_mut(orig_r_slot)
-                    .ok_or(PostsolveError::InvalidIndex)? = status;
+                    .ok_or(super::PostsolveError::InvalidIndex)? = status;
             }
         }
 
         for step in self.steps.iter().rev() {
             match step {
-                Reduction::FixedVar { col, value }
-                | Reduction::ParallelFixed { col, value, .. } => {
-                    let col_slot =
-                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                super::Reduction::FixedVar { col, value }
+                | super::Reduction::ParallelFixed { col, value, .. } => {
+                    let col_slot = usize::try_from(col.get())
+                        .map_err(|_| super::PostsolveError::InvalidIndex)?;
                     let var = slot::Var::from_slot(col.get());
                     let (orig_lo, orig_hi) = orig_model
                         .boxes()
@@ -94,12 +96,13 @@ impl PostsolveStack {
                     };
                     *col_statuses
                         .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = status;
+                        .ok_or(super::PostsolveError::InvalidIndex)? = status;
                     if let Some(p) = primals.as_mut() {
-                        *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = *value as f64;
+                        *p.get_mut(col_slot)
+                            .ok_or(super::PostsolveError::InvalidIndex)? = *value as f64;
                     }
                 }
-                Reduction::SubstitutedCol {
+                super::Reduction::SubstitutedCol {
                     col,
                     row,
                     row_side,
@@ -121,7 +124,7 @@ impl PostsolveStack {
                         primals.as_deref_mut(),
                     )?;
                 }
-                Reduction::SubstitutedScaledCol {
+                super::Reduction::SubstitutedScaledCol {
                     col,
                     row,
                     row_side,
@@ -143,7 +146,7 @@ impl PostsolveStack {
                         primals.as_deref_mut(),
                     )?;
                 }
-                Reduction::ParallelMerged {
+                super::Reduction::ParallelMerged {
                     col,
                     partner,
                     partner_bounds,
@@ -159,7 +162,7 @@ impl PostsolveStack {
                         primals.as_deref_mut(),
                     )?;
                 }
-                Reduction::ParallelScaledMerged {
+                super::Reduction::ParallelScaledMerged {
                     col,
                     partner,
                     partner_bounds,
@@ -176,28 +179,29 @@ impl PostsolveStack {
                         primals.as_deref_mut(),
                     )?;
                 }
-                Reduction::ParallelRowMerged {
+                super::Reduction::ParallelRowMerged {
                     keeper,
                     absorbed,
                     same_sign,
                     keeper_owns_lower,
                     keeper_owns_upper,
                 } => {
-                    let keeper_slot =
-                        usize::try_from(keeper.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let keeper_slot = usize::try_from(keeper.get())
+                        .map_err(|_| super::PostsolveError::InvalidIndex)?;
                     let absorbed_slot = usize::try_from(absorbed.get())
-                        .map_err(|_| PostsolveError::InvalidIndex)?;
+                        .map_err(|_| super::PostsolveError::InvalidIndex)?;
                     let keeper_status = *row_statuses
                         .get(keeper_slot)
-                        .ok_or(PostsolveError::InvalidIndex)?;
+                        .ok_or(super::PostsolveError::InvalidIndex)?;
                     match keeper_status {
                         snapshot::Status::Lower if !*keeper_owns_lower => {
                             *row_statuses
                                 .get_mut(keeper_slot)
-                                .ok_or(PostsolveError::InvalidIndex)? = snapshot::Status::Basic;
+                                .ok_or(super::PostsolveError::InvalidIndex)? =
+                                snapshot::Status::Basic;
                             *row_statuses
                                 .get_mut(absorbed_slot)
-                                .ok_or(PostsolveError::InvalidIndex)? = if *same_sign {
+                                .ok_or(super::PostsolveError::InvalidIndex)? = if *same_sign {
                                 snapshot::Status::Lower
                             } else {
                                 snapshot::Status::Upper
@@ -206,10 +210,11 @@ impl PostsolveStack {
                         snapshot::Status::Upper if !*keeper_owns_upper => {
                             *row_statuses
                                 .get_mut(keeper_slot)
-                                .ok_or(PostsolveError::InvalidIndex)? = snapshot::Status::Basic;
+                                .ok_or(super::PostsolveError::InvalidIndex)? =
+                                snapshot::Status::Basic;
                             *row_statuses
                                 .get_mut(absorbed_slot)
-                                .ok_or(PostsolveError::InvalidIndex)? = if *same_sign {
+                                .ok_or(super::PostsolveError::InvalidIndex)? = if *same_sign {
                                 snapshot::Status::Upper
                             } else {
                                 snapshot::Status::Lower
@@ -233,9 +238,9 @@ impl PostsolveStack {
                 &adapted.stale_positions,
                 Some(reduced),
             )
-            .map_err(|_| PostsolveError::InvalidIndex),
+            .map_err(|_| super::PostsolveError::InvalidIndex),
             None => snapshot::Snapshot::from_statuses(orig_model, &all)
-                .map_err(|_| PostsolveError::InvalidIndex),
+                .map_err(|_| super::PostsolveError::InvalidIndex),
         }
     }
 }
@@ -246,18 +251,20 @@ struct AdaptedWeights {
 }
 
 fn build_adapted_weights(
-    stack: &PostsolveStack,
+    stack: &super::PostsolveStack,
     reduced: &snapshot::Snapshot,
     col_statuses: &[snapshot::Status],
     row_statuses: &[snapshot::Status],
-) -> Result<Option<AdaptedWeights>, PostsolveError> {
+) -> Result<Option<AdaptedWeights>, super::PostsolveError> {
     let Some(red_weights) = reduced.carried_weights() else {
         return Ok(None);
     };
-    let red_cols = usize::try_from(reduced.columns()).map_err(|_| PostsolveError::InvalidIndex)?;
-    let red_rows = usize::try_from(reduced.rows()).map_err(|_| PostsolveError::InvalidIndex)?;
+    let red_cols =
+        usize::try_from(reduced.columns()).map_err(|_| super::PostsolveError::InvalidIndex)?;
+    let red_rows =
+        usize::try_from(reduced.rows()).map_err(|_| super::PostsolveError::InvalidIndex)?;
     if red_weights.len() != red_rows {
-        return Err(PostsolveError::InvalidIndex);
+        return Err(super::PostsolveError::InvalidIndex);
     }
 
     let mut red_col_weights = vec![None; red_cols];
@@ -265,21 +272,21 @@ fn build_adapted_weights(
     let mut red_basic_idx = 0_usize;
 
     for (c_slot, dst) in red_col_weights.iter_mut().enumerate() {
-        let col_slot = u32::try_from(c_slot).map_err(|_| PostsolveError::InvalidIndex)?;
+        let col_slot = u32::try_from(c_slot).map_err(|_| super::PostsolveError::InvalidIndex)?;
         if reduced.column_status_at(col_slot) == Some(snapshot::Status::Basic) {
             *dst = red_weights.get(red_basic_idx).copied();
             red_basic_idx = red_basic_idx.saturating_add(1);
         }
     }
     for (r_slot, dst) in red_row_weights.iter_mut().enumerate() {
-        let row_slot = u32::try_from(r_slot).map_err(|_| PostsolveError::InvalidIndex)?;
+        let row_slot = u32::try_from(r_slot).map_err(|_| super::PostsolveError::InvalidIndex)?;
         if reduced.row_status_at(row_slot) == Some(snapshot::Status::Basic) {
             *dst = red_weights.get(red_basic_idx).copied();
             red_basic_idx = red_basic_idx.saturating_add(1);
         }
     }
     if red_basic_idx != red_weights.len() {
-        return Err(PostsolveError::InvalidIndex);
+        return Err(super::PostsolveError::InvalidIndex);
     }
 
     let mut adapted = Vec::with_capacity(row_statuses.len());
@@ -289,7 +296,7 @@ fn build_adapted_weights(
         if status != snapshot::Status::Basic {
             continue;
         }
-        let pos = u32::try_from(adapted.len()).map_err(|_| PostsolveError::InvalidIndex)?;
+        let pos = u32::try_from(adapted.len()).map_err(|_| super::PostsolveError::InvalidIndex)?;
         let mapped = stack
             .col_map
             .get(orig_c_slot)
@@ -303,7 +310,7 @@ fn build_adapted_weights(
         if status != snapshot::Status::Basic {
             continue;
         }
-        let pos = u32::try_from(adapted.len()).map_err(|_| PostsolveError::InvalidIndex)?;
+        let pos = u32::try_from(adapted.len()).map_err(|_| super::PostsolveError::InvalidIndex)?;
         let mapped = stack
             .row_map
             .get(orig_r_slot)
@@ -338,7 +345,7 @@ fn push_adapted_weight(
 struct SubstitutedColSpec<'a> {
     col: column::Id,
     row: row::Id,
-    row_side: RowRestSide,
+    row_side: super::RowRestSide,
     divisor: i64,
     rhs: i64,
     terms: &'a [(column::Id, term::Coefficient)],
@@ -349,30 +356,35 @@ fn restore_substituted_basis_col(
     col_statuses: &mut [snapshot::Status],
     row_statuses: &mut [snapshot::Status],
     primals: Option<&mut [f64]>,
-) -> Result<(), PostsolveError> {
+) -> Result<(), super::PostsolveError> {
     if spec.divisor == 0 {
-        return Err(PostsolveError::ArithmeticOverflow);
+        return Err(super::PostsolveError::ArithmeticOverflow);
     }
-    let col_slot = usize::try_from(spec.col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-    let row_slot = usize::try_from(spec.row.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+    let col_slot =
+        usize::try_from(spec.col.get()).map_err(|_| super::PostsolveError::InvalidIndex)?;
+    let row_slot =
+        usize::try_from(spec.row.get()).map_err(|_| super::PostsolveError::InvalidIndex)?;
     *col_statuses
         .get_mut(col_slot)
-        .ok_or(PostsolveError::InvalidIndex)? = snapshot::Status::Basic;
+        .ok_or(super::PostsolveError::InvalidIndex)? = snapshot::Status::Basic;
     *row_statuses
         .get_mut(row_slot)
-        .ok_or(PostsolveError::InvalidIndex)? = match spec.row_side {
-        RowRestSide::Lower => snapshot::Status::Lower,
-        RowRestSide::Upper => snapshot::Status::Upper,
+        .ok_or(super::PostsolveError::InvalidIndex)? = match spec.row_side {
+        super::RowRestSide::Lower => snapshot::Status::Lower,
+        super::RowRestSide::Upper => snapshot::Status::Upper,
     };
     if let Some(p) = primals {
         let mut acc = spec.rhs as f64;
         for &(other, a) in spec.terms {
             let other_slot =
-                usize::try_from(other.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-            let x_other = *p.get(other_slot).ok_or(PostsolveError::InvalidIndex)?;
+                usize::try_from(other.get()).map_err(|_| super::PostsolveError::InvalidIndex)?;
+            let x_other = *p
+                .get(other_slot)
+                .ok_or(super::PostsolveError::InvalidIndex)?;
             acc -= x_other * (a.get() as f64);
         }
-        *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = acc / (spec.divisor as f64);
+        *p.get_mut(col_slot)
+            .ok_or(super::PostsolveError::InvalidIndex)? = acc / (spec.divisor as f64);
     }
     Ok(())
 }
@@ -385,17 +397,18 @@ fn restore_parallel_basis_pair(
     scale_f: f64,
     col_statuses: &mut [snapshot::Status],
     primals: Option<&mut [f64]>,
-) -> Result<(), PostsolveError> {
-    let partner_slot = usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
-    let col_slot = usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+) -> Result<(), super::PostsolveError> {
+    let partner_slot =
+        usize::try_from(partner.get()).map_err(|_| super::PostsolveError::InvalidIndex)?;
+    let col_slot = usize::try_from(col.get()).map_err(|_| super::PostsolveError::InvalidIndex)?;
     let partner_status = *col_statuses
         .get(partner_slot)
-        .ok_or(PostsolveError::InvalidIndex)?;
+        .ok_or(super::PostsolveError::InvalidIndex)?;
     match partner_status {
         snapshot::Status::Lower | snapshot::Status::Upper => {
             *col_statuses
                 .get_mut(col_slot)
-                .ok_or(PostsolveError::InvalidIndex)? = partner_status;
+                .ok_or(super::PostsolveError::InvalidIndex)? = partner_status;
             if let Some(p) = primals {
                 let (x_part, x_col) = if partner_status == snapshot::Status::Lower {
                     (partner_bounds.lower() as f64, col_bounds.lower() as f64)
@@ -403,13 +416,16 @@ fn restore_parallel_basis_pair(
                     (partner_bounds.upper() as f64, col_bounds.upper() as f64)
                 };
                 *p.get_mut(partner_slot)
-                    .ok_or(PostsolveError::InvalidIndex)? = x_part;
-                *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = x_col;
+                    .ok_or(super::PostsolveError::InvalidIndex)? = x_part;
+                *p.get_mut(col_slot)
+                    .ok_or(super::PostsolveError::InvalidIndex)? = x_col;
             }
         }
         snapshot::Status::Basic => {
             if let Some(p) = primals {
-                let sum_val = *p.get(partner_slot).ok_or(PostsolveError::InvalidIndex)?;
+                let sum_val = *p
+                    .get(partner_slot)
+                    .ok_or(super::PostsolveError::InvalidIndex)?;
                 let col_lo = col_bounds.lower() as f64;
                 let part_lo = partner_bounds.lower() as f64;
                 let part_hi = partner_bounds.upper() as f64;
@@ -417,26 +433,28 @@ fn restore_parallel_basis_pair(
                 if cand_partner <= part_hi + 1e-9 {
                     *col_statuses
                         .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = snapshot::Status::Lower;
-                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = col_lo;
+                        .ok_or(super::PostsolveError::InvalidIndex)? = snapshot::Status::Lower;
+                    *p.get_mut(col_slot)
+                        .ok_or(super::PostsolveError::InvalidIndex)? = col_lo;
                     *p.get_mut(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = cand_partner.max(part_lo);
+                        .ok_or(super::PostsolveError::InvalidIndex)? = cand_partner.max(part_lo);
                 } else {
                     *col_statuses
                         .get_mut(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = snapshot::Status::Upper;
+                        .ok_or(super::PostsolveError::InvalidIndex)? = snapshot::Status::Upper;
                     *col_statuses
                         .get_mut(col_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = snapshot::Status::Basic;
+                        .ok_or(super::PostsolveError::InvalidIndex)? = snapshot::Status::Basic;
                     *p.get_mut(partner_slot)
-                        .ok_or(PostsolveError::InvalidIndex)? = part_hi;
-                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
+                        .ok_or(super::PostsolveError::InvalidIndex)? = part_hi;
+                    *p.get_mut(col_slot)
+                        .ok_or(super::PostsolveError::InvalidIndex)? =
                         (sum_val - part_hi) / scale_f;
                 }
             } else {
                 *col_statuses
                     .get_mut(col_slot)
-                    .ok_or(PostsolveError::InvalidIndex)? = snapshot::Status::Lower;
+                    .ok_or(super::PostsolveError::InvalidIndex)? = snapshot::Status::Lower;
             }
         }
     }

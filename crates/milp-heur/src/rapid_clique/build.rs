@@ -6,11 +6,9 @@ use std::collections::BinaryHeap;
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure};
 
-use super::tracker::{
-    AssignmentTrail, Clause, ClauseGraph, ClauseLit, ClauseTracker, HubCoverState, NogoodStore,
-};
+use super::tracker;
 
-impl ClauseTracker {
+impl tracker::ClauseTracker {
     pub(super) fn build(
         km: &model::Model,
         st: &structure::Structure,
@@ -57,13 +55,13 @@ impl ClauseTracker {
                 clock::CounterFamily::Detection,
                 u64::try_from(clq.members.len().div_ceil(8)).unwrap_or(1),
             );
-            let lits: Vec<ClauseLit> = clq
+            let lits: Vec<tracker::ClauseLit> = clq
                 .members
                 .iter()
                 .filter_map(|m| {
                     let col = m.column.slot();
                     if col < ncols {
-                        Some(ClauseLit {
+                        Some(tracker::ClauseLit {
                             col,
                             true_val: match m.polarity {
                                 structure::BinaryPolarity::One => 1,
@@ -89,7 +87,7 @@ impl ClauseTracker {
                     list.push((cid, lit.true_val));
                 }
             }
-            clauses.push(Clause {
+            clauses.push(tracker::Clause {
                 min_true,
                 max_true,
                 lits,
@@ -111,10 +109,10 @@ impl ClauseTracker {
                 clock::CounterFamily::Detection,
                 u64::try_from(members.len().div_ceil(8)).unwrap_or(1),
             );
-            let lits: Vec<ClauseLit> = members
+            let lits: Vec<tracker::ClauseLit> = members
                 .iter()
                 .filter(|c| c.slot() < ncols)
-                .map(|c| ClauseLit {
+                .map(|c| tracker::ClauseLit {
                     col: c.slot(),
                     true_val: 1,
                 })
@@ -138,7 +136,7 @@ impl ClauseTracker {
                     list.push((cid, lit.true_val));
                 }
             }
-            clauses.push(Clause {
+            clauses.push(tracker::Clause {
                 min_true,
                 max_true,
                 lits,
@@ -350,7 +348,7 @@ impl ClauseTracker {
             u64::try_from(num_clauses.div_ceil(8).max(1)).unwrap_or(1),
         );
         Some(Self {
-            graph: ClauseGraph {
+            graph: tracker::ClauseGraph {
                 clauses,
                 clause_tie_inv,
                 col_to_clauses,
@@ -360,14 +358,14 @@ impl ClauseTracker {
                 open_heap,
                 covered_heap: BinaryHeap::new(),
             },
-            hubs: HubCoverState {
+            hubs: tracker::HubCoverState {
                 col_guard_hub,
                 hub_enable_val,
                 hub_cover_clauses,
                 hub_cover_count: vec![0; num_clauses],
                 hub_undo_log: Vec::new(),
             },
-            nogoods: NogoodStore {
+            nogoods: tracker::NogoodStore {
                 nogoods: Vec::new(),
                 col_to_nogoods: vec![Vec::new(); ncols],
                 unit_nogood_queue: Vec::new(),
@@ -375,7 +373,7 @@ impl ClauseTracker {
                 nogood_seen: vec![0; ncols],
                 nogood_stamp: 0,
             },
-            trail: AssignmentTrail {
+            trail: tracker::AssignmentTrail {
                 lit_state: vec![None; ncols],
                 lit_undo: Vec::new(),
                 undo_log: Vec::new(),
@@ -425,13 +423,13 @@ impl ClauseTracker {
                 Some(seen) if *seen == stamp => continue,
                 Some(seen) => *seen = stamp,
                 None => {
-                    if lits.iter().any(|l: &ClauseLit| l.col == col) {
+                    if lits.iter().any(|l: &tracker::ClauseLit| l.col == col) {
                         continue;
                     }
                 }
             }
             let true_val = 1 - bad_val;
-            lits.push(ClauseLit { col, true_val });
+            lits.push(tracker::ClauseLit { col, true_val });
             match self.trail.lit_state.get(col).copied().flatten() {
                 Some(v) if v == true_val => true_count = true_count.saturating_add(1),
                 Some(_) => false_count = false_count.saturating_add(1),
@@ -451,7 +449,7 @@ impl ClauseTracker {
                 list.push((nid, lit.true_val));
             }
         }
-        self.nogoods.nogoods.push(Clause {
+        self.nogoods.nogoods.push(tracker::Clause {
             min_true: 1,
             max_true: lits.len(),
             lits,
@@ -526,7 +524,7 @@ fn extract_unit_binary_clause(
     cols: &[model::ColumnSpec],
     terms: &[model::CsrTerm],
     range: domain::Range,
-) -> Option<Clause> {
+) -> Option<tracker::Clause> {
     let mut lits = Vec::with_capacity(terms.len());
     let mut neg_count: i128 = 0;
 
@@ -536,12 +534,12 @@ fn extract_unit_binary_clause(
             return None;
         }
         if term.coeff == 1 {
-            lits.push(ClauseLit {
+            lits.push(tracker::ClauseLit {
                 col: term.column.slot(),
                 true_val: 1,
             });
         } else if term.coeff == -1 {
-            lits.push(ClauseLit {
+            lits.push(tracker::ClauseLit {
                 col: term.column.slot(),
                 true_val: 0,
             });
@@ -570,7 +568,7 @@ fn extract_unit_binary_clause(
         return None;
     }
 
-    Some(Clause {
+    Some(tracker::Clause {
         min_true,
         max_true,
         lits,

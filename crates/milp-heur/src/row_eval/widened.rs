@@ -3,8 +3,6 @@
 use milp_core::{clock, domain, problem};
 use milp_model::kernel::model;
 
-use super::{IncrementalRows, range_exact_violation_i128};
-
 /// Scan ops for evaluating one row of `len` terms: the integrality/widening pass and the
 /// exact activity pass at the base-row `len / 4` term rate, plus one op for the per-row
 /// range build and violated-list bookkeeping.
@@ -31,7 +29,7 @@ pub fn count_widened_row_violations(
         let terms = km.linear_terms(r);
         clock.record(clock::CounterFamily::Scan, row_eval_ops(terms.len()));
         let (widened, sum, ovf) = eval_widened_terms(km, row.range, terms, vals);
-        if ovf || range_exact_violation_i128(widened.can_range, sum) > 0 {
+        if ovf || super::range_exact_violation_i128(widened.can_range, sum) > 0 {
             viols = viols.saturating_add(1);
         }
     }
@@ -73,7 +71,7 @@ pub fn count_widened_row_violations(
         for c in ccols {
             ones = ones.saturating_add(i128::from(vals.get(c.slot()).copied().unwrap_or(0)));
         }
-        if IncrementalRows::card_violated(card, ones) {
+        if super::IncrementalRows::card_violated(card, ones) {
             viols = viols.saturating_add(1);
         }
     }
@@ -106,8 +104,8 @@ pub(super) fn indicator_violated_at(
     if ovf {
         return true;
     }
-    let can_hold = range_exact_violation_i128(can_range, act) == 0;
-    let must_hold = must_range.is_some_and(|mr| range_exact_violation_i128(mr, act) == 0);
+    let can_hold = super::range_exact_violation_i128(can_range, act) == 0;
+    let must_hold = must_range.is_some_and(|mr| super::range_exact_violation_i128(mr, act) == 0);
 
     match mode {
         problem::constraint::IndicatorMode::If => lit_active && !can_hold,

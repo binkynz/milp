@@ -24,7 +24,6 @@ pub(crate) use self::check::{
 pub use self::check::{
     pure_integer_rows_satisfied, verify_integer_values, verify_rational_candidate,
 };
-use self::completion_stage::completion_budgets;
 pub(crate) use self::completion_stage::{
     CompletionTarget, RuleOutcome, SkeletonCompletionCtx, complete_or_defer_i64,
     complete_pending_skeleton, completion_overhead_sub_ticks, initial_propagation_cap_sub_ticks,
@@ -204,7 +203,7 @@ pub(crate) fn complete_and_verify_target(
     );
 
     let (work_cap, pivot_cap) =
-        completion_budgets(km, lp_policy, target.work_cap_override_sub_ticks);
+        completion_stage::completion_budgets(km, lp_policy, target.work_cap_override_sub_ticks);
     let req = completion::CompletionRequest::new(km, &fixed, lp_policy)
         .with_objective(target.active_slot);
     let status = completion::solve_exact_completion_metered(
@@ -255,7 +254,7 @@ pub fn complete_fixed_integers(
         u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
     );
 
-    let (work_cap, pivot_cap) = completion_budgets(km, lp_policy, None);
+    let (work_cap, pivot_cap) = completion_stage::completion_budgets(km, lp_policy, None);
     let req = completion::CompletionRequest::new(km, fixed, lp_policy).with_objective(0);
     let status = completion::solve_exact_completion_metered(
         &req,
@@ -287,8 +286,6 @@ pub fn rational_to_f64(value: &number::Rational) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
 
     use milp_core::{clock, problem};
     use milp_exact::number;
@@ -508,7 +505,7 @@ mod tests {
                 || clk_feas.family_count(clock::CounterFamily::Factorisation) > 0
         );
 
-        let (work_cap, pivot_cap) = super::completion_budgets(&km, &lp_pol, None);
+        let (work_cap, pivot_cap) = super::completion_stage::completion_budgets(&km, &lp_pol, None);
         assert!(work_cap.sub_ticks() >= clock::DetClock::work_units_to_sub_ticks(16_384));
         assert!(pivot_cap >= 512);
 
@@ -727,10 +724,11 @@ mod tests {
             let km = model::Model::from_problem(&prob).expect("km");
 
             let spec = km.levels().first().expect("lvl");
-            let mut expected = BigRational::from_integer(BigInt::from(spec.offset));
+            let mut expected =
+                num_rational::BigRational::from_integer(num_bigint::BigInt::from(spec.offset));
             for term in km.level_terms(0) {
                 if let Some(val) = vals.get(term.column.slot()) {
-                    expected += val.to_big_rational() * BigInt::from(term.coeff);
+                    expected += val.to_big_rational() * num_bigint::BigInt::from(term.coeff);
                 }
             }
             let got = super::evaluate_level_objective_exact(&km, 0, &vals);

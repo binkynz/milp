@@ -5,8 +5,6 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _};
 
 use milp::{check, exec, mps, options, outcome};
@@ -481,7 +479,7 @@ fn evaluate_miplib_outcome(
         _ => out.dual_bound().map(|r| r.to_big()),
     };
 
-    let solution_vals: Option<Vec<BigRational>> = out
+    let solution_vals: Option<Vec<num_rational::BigRational>> = out
         .solution()
         .map(|sol| sol.values().iter().map(|r| r.to_big()).collect());
 
@@ -548,7 +546,7 @@ fn evaluate_miplib_outcome(
         None
     } else if let (Some(obj), Some(bnd)) = (&objective, &bound) {
         let diff = (obj - bnd).abs();
-        let one = BigRational::from_integer(BigInt::from(1));
+        let one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
         let denom = obj.abs().max(one);
         (diff / denom).to_f64().filter(|g| g.is_finite())
     } else {
@@ -648,7 +646,7 @@ fn outcome_status_str(out: &outcome::Outcome, timed_out: bool) -> &'static str {
     }
 }
 
-fn fmt_rat(v: Option<&BigRational>) -> String {
+fn fmt_rat(v: Option<&num_rational::BigRational>) -> String {
     match v {
         None => "-".to_owned(),
         Some(r) if r.is_integer() => r.numer().to_string(),
@@ -773,8 +771,6 @@ fn error_row(
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-    use num_rational::BigRational;
 
     use milp_format::mps as fmt_mps;
 
@@ -898,7 +894,7 @@ mod tests {
 
     #[test]
     fn reference_bound_preserves_best_vs_optimal_and_sense() {
-        let hundred = BigRational::from_integer(BigInt::from(100));
+        let hundred = num_rational::BigRational::from_integer(num_bigint::BigInt::from(100));
         let best_entry = synthetic_entry("best", Some("100"));
         assert_eq!(
             super::reference_bound(&best_entry, fmt_mps::Sense::Minimise),

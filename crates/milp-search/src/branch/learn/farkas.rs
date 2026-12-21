@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use num_bigint::{BigInt, Sign};
 use num_traits::{ToPrimitive as _, Zero as _};
 
 use milp_core::clock;
@@ -13,8 +12,7 @@ use milp_core::space::validity;
 use milp_model::kernel::{conflict, model, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 
-use super::farkas_extract::{extract_farkas_narrow, extract_farkas_wide};
-use super::{LearnContext, join_validity};
+use super::farkas_extract;
 use crate::branch::{trail, validity_guard};
 
 pub(super) struct FarkasConflictAnalysis {
@@ -52,7 +50,7 @@ pub(super) fn checked_mul_pow2_i128(val: i128, shift: u32) -> Option<i128> {
 }
 
 pub(super) fn resolve_farkas_row<'a>(
-    ctx: LearnContext<'a>,
+    ctx: super::LearnContext<'a>,
     active_level: objective::LevelId,
     origin: &'a session::FarkasRowOrigin,
     validity_scope: validity::Validity,
@@ -62,14 +60,14 @@ pub(super) fn resolve_farkas_row<'a>(
         session::FarkasRowOrigin::LinearRow(slot) => {
             let row_spec = km.linear_rows().get(*slot)?;
             let row_val = row_origin_validity(row_spec.origin, ctx.base_validity, active_level);
-            let joined = join_validity(validity_scope, row_val, ctx.lineage)?;
+            let joined = super::join_validity(validity_scope, row_val, ctx.lineage)?;
             let terms = km.linear_terms(*slot);
             let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
             Some((joined, row_spec.range, ResolvedRowTerms::Linear(terms), op))
         }
         session::FarkasRowOrigin::CardinalityRow(slot) => {
             let card_spec = km.cardinalities().get(*slot)?;
-            let joined = join_validity(
+            let joined = super::join_validity(
                 validity_scope,
                 row_origin_validity(card_spec.origin, ctx.base_validity, active_level),
                 ctx.lineage,
@@ -85,12 +83,12 @@ pub(super) fn resolve_farkas_row<'a>(
         }
         session::FarkasRowOrigin::GlobalCut { terms, range } => {
             let cut_val = objective::View::new(active_level, objective::Position::Last).at_cutoff();
-            let joined = join_validity(validity_scope, cut_val, ctx.lineage)?;
+            let joined = super::join_validity(validity_scope, cut_val, ctx.lineage)?;
             let op = u64::try_from(terms.len()).unwrap_or(1).max(1);
             Some((joined, *range, ResolvedRowTerms::Pairs(terms), op))
         }
         session::FarkasRowOrigin::NodeLocal { terms, range } => {
-            let joined = join_validity(
+            let joined = super::join_validity(
                 validity_scope,
                 validity::Validity::below(ctx.node_id),
                 ctx.lineage,
@@ -132,13 +130,13 @@ impl ExactWeight for u128 {
     }
 }
 
-impl ExactWeight for BigInt {
+impl ExactWeight for num_bigint::BigInt {
     fn is_zero_weight(&self) -> bool {
-        <BigInt as num_traits::Zero>::is_zero(self)
+        <num_bigint::BigInt as num_traits::Zero>::is_zero(self)
     }
 
     fn checked_mul_u64(&self, rhs: u64) -> Option<Self> {
-        Some(self * BigInt::from(rhs))
+        Some(self * num_bigint::BigInt::from(rhs))
     }
 
     fn checked_sub_assign(&mut self, rhs: &Self) -> bool {
@@ -176,7 +174,7 @@ pub(super) struct FarkasColumnBound {
 
 #[derive(Clone, Copy)]
 pub(super) struct WidenEnv<'a> {
-    pub(super) ctx: LearnContext<'a>,
+    pub(super) ctx: super::LearnContext<'a>,
     pub(super) active_position: objective::Position,
     pub(super) branch_trail: &'a trail::BranchTrail,
     pub(super) clauses: &'a conflict::ConflictStore,
@@ -303,7 +301,7 @@ pub(super) fn widen_farkas_candidates<W: ExactWeight>(
 }
 
 pub(super) fn read_farkas_candidate_bound(
-    ctx: LearnContext<'_>,
+    ctx: super::LearnContext<'_>,
     col: column::Id,
     is_positive_coeff: bool,
     branch_trail: &trail::BranchTrail,
@@ -363,7 +361,7 @@ pub(super) fn finalize_farkas_analysis(
 }
 
 pub(super) fn extract_farkas_conflict(
-    ctx: LearnContext<'_>,
+    ctx: super::LearnContext<'_>,
     active_position: objective::Position,
     ray: &session::FarkasRay,
     branch_trail: &trail::BranchTrail,
@@ -377,7 +375,14 @@ pub(super) fn extract_farkas_conflict(
         .map(|e| i32::from(e.multiplier.exponent))
         .max()?;
 
-    match extract_farkas_narrow(ctx, active_position, max_exp, ray, branch_trail, clauses) {
+    match farkas_extract::extract_farkas_narrow(
+        ctx,
+        active_position,
+        max_exp,
+        ray,
+        branch_trail,
+        clauses,
+    ) {
         NarrowFarkas::Done { analysis, ops } => {
             clock.record(clock::CounterFamily::Correction384, ops.max(1));
             analysis
@@ -386,7 +391,7 @@ pub(super) fn extract_farkas_conflict(
             if ops > 0 {
                 clock.record(clock::CounterFamily::Correction384, ops);
             }
-            extract_farkas_wide(
+            farkas_extract::extract_farkas_wide(
                 ctx,
                 active_position,
                 max_exp,
@@ -408,23 +413,25 @@ fn row_origin_validity(
 }
 
 pub(super) fn accumulate_farkas_row(
-    acc: &mut BTreeMap<column::Id, BigInt>,
-    rhs: &mut BigInt,
-    neg_mult: &BigInt,
+    acc: &mut BTreeMap<column::Id, num_bigint::BigInt>,
+    rhs: &mut num_bigint::BigInt,
+    neg_mult: &num_bigint::BigInt,
     range: domain::Range,
     terms: impl Iterator<Item = (column::Id, i64)>,
 ) -> Option<()> {
     let (lo, hi) = range.bounds();
-    let row_rhs = if neg_mult.sign() == Sign::Minus {
+    let row_rhs = if neg_mult.sign() == num_bigint::Sign::Minus {
         lo?
     } else {
         hi?
     };
-    *rhs += neg_mult * BigInt::from(row_rhs);
+    *rhs += neg_mult * num_bigint::BigInt::from(row_rhs);
     for (col, coeff) in terms {
         if coeff != 0 {
-            let delta = neg_mult * BigInt::from(coeff);
-            let entry = acc.entry(col).or_insert_with(|| BigInt::from(0_i64));
+            let delta = neg_mult * num_bigint::BigInt::from(coeff);
+            let entry = acc
+                .entry(col)
+                .or_insert_with(|| num_bigint::BigInt::from(0_i64));
             *entry += delta;
         }
     }
@@ -432,11 +439,16 @@ pub(super) fn accumulate_farkas_row(
     Some(())
 }
 
-pub(super) fn floor_div_bigint(num: &BigInt, den: &BigInt) -> BigInt {
+pub(super) fn floor_div_bigint(
+    num: &num_bigint::BigInt,
+    den: &num_bigint::BigInt,
+) -> num_bigint::BigInt {
     let q = num / den;
     let r = num % den;
-    if !r.is_zero() && ((num.sign() == Sign::Minus) != (den.sign() == Sign::Minus)) {
-        q - BigInt::from(1_i8)
+    if !r.is_zero()
+        && ((num.sign() == num_bigint::Sign::Minus) != (den.sign() == num_bigint::Sign::Minus))
+    {
+        q - num_bigint::BigInt::from(1_i8)
     } else {
         q
     }

@@ -16,11 +16,6 @@ mod engine;
 mod rules;
 mod state;
 pub use self::activity::{CardActivity, RowActivity};
-use self::activity::{compute_row_max_spread, term_spread};
-use self::bounds::usize_ops;
-use self::state::{
-    ActivityStore, BitQueue, DirtyQueues, PendingWorkOps, TrailSyncCache, UndoEntry,
-};
 
 /// Specific constraint or structural witness that detected a propagation conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,10 +84,10 @@ impl Checkpoint {
 #[derive(Clone, Debug)]
 pub struct Propagation {
     model: Arc<model::Model>,
-    sync: TrailSyncCache,
-    activities: ActivityStore,
-    queues: DirtyQueues,
-    work: PendingWorkOps,
+    sync: state::TrailSyncCache,
+    activities: state::ActivityStore,
+    queues: state::DirtyQueues,
+    work: state::PendingWorkOps,
 }
 
 impl Propagation {
@@ -123,7 +118,7 @@ impl Propagation {
         prop.work.setup_ops = prop
             .work
             .setup_ops
-            .saturating_add(usize_ops(prop.queued_len()));
+            .saturating_add(bounds::usize_ops(prop.queued_len()));
         prop
     }
 
@@ -151,7 +146,7 @@ impl Propagation {
             .map(|slot| {
                 let terms = model.linear_terms(slot);
                 touched = touched.saturating_add(terms.len()).saturating_add(1);
-                compute_row_max_spread(terms, &boxes_cache)
+                activity::compute_row_max_spread(terms, &boxes_cache)
             })
             .collect::<Vec<_>>();
         let ind_act = (0..model.num_indicators())
@@ -169,21 +164,21 @@ impl Propagation {
             })
             .collect::<Vec<_>>();
 
-        let linear_queue = BitQueue::new_empty(model.num_linear());
-        let ind_queue = BitQueue::new_empty(model.num_indicators());
-        let card_queue = BitQueue::new_empty(model.num_cardinalities());
-        let col_struct_queue = BitQueue::new_empty(model.num_cols());
+        let linear_queue = state::BitQueue::new_empty(model.num_linear());
+        let ind_queue = state::BitQueue::new_empty(model.num_indicators());
+        let card_queue = state::BitQueue::new_empty(model.num_cardinalities());
+        let col_struct_queue = state::BitQueue::new_empty(model.num_cols());
 
         Self {
             model,
-            sync: TrailSyncCache {
+            sync: state::TrailSyncCache {
                 boxes_cache,
                 synced_trail_len: 0,
                 synced_serial: None,
                 undo_log: Vec::new(),
                 log_base_len: 0,
             },
-            activities: ActivityStore {
+            activities: state::ActivityStore {
                 linear_act,
                 linear_max_spreads,
                 ind_act,
@@ -191,14 +186,14 @@ impl Propagation {
                 objective_cache: None,
                 clique_watches: Vec::new(),
             },
-            queues: DirtyQueues {
+            queues: state::DirtyQueues {
                 linear_queue,
                 ind_queue,
                 card_queue,
                 col_struct_queue,
             },
-            work: PendingWorkOps {
-                setup_ops: usize_ops(touched),
+            work: state::PendingWorkOps {
+                setup_ops: bounds::usize_ops(touched),
                 pending_propagation_ops: 0,
                 pending_scan_ops: 0,
             },
@@ -220,7 +215,7 @@ impl Propagation {
             .saturating_add(model.num_cardinalities());
         let queued = rows.saturating_add(model.num_cols());
 
-        Self::idle_setup_ops_for(model).saturating_add(usize_ops(queued))
+        Self::idle_setup_ops_for(model).saturating_add(bounds::usize_ops(queued))
     }
 
     /// Propagation operations of one fixpoint sweep from the full root queue on `model`
@@ -228,7 +223,7 @@ impl Propagation {
     #[must_use]
     pub fn sweep_ops_for(model: &model::Model) -> u64 {
         Self::row_and_column_count(model)
-            .saturating_add(usize_ops(model.total_nnz()).saturating_mul(2))
+            .saturating_add(bounds::usize_ops(model.total_nnz()).saturating_mul(2))
     }
 
     /// Returns, from model sizes alone, an upper estimate of the Propagation operations of one
@@ -244,7 +239,7 @@ impl Propagation {
     #[must_use]
     pub fn fixing_pass_ops_for(model: &model::Model) -> u64 {
         Self::row_and_column_count(model).saturating_add(
-            usize_ops(model.total_nnz()).saturating_mul(Self::FIXING_PASS_OPS_PER_NNZ),
+            bounds::usize_ops(model.total_nnz()).saturating_mul(Self::FIXING_PASS_OPS_PER_NNZ),
         )
     }
 
@@ -260,7 +255,7 @@ impl Propagation {
             .saturating_add(model.num_indicators())
             .saturating_add(model.num_cardinalities());
 
-        usize_ops(rows.saturating_add(model.num_cols()))
+        bounds::usize_ops(rows.saturating_add(model.num_cols()))
     }
 
     /// Returns, from model sizes alone, exactly the [`Self::setup_ops`] count that
@@ -275,7 +270,7 @@ impl Propagation {
             .saturating_add(model.num_indicators())
             .saturating_add(model.num_cardinalities());
 
-        usize_ops(touched)
+        bounds::usize_ops(touched)
     }
 
     /// Returns the number of elements (column boxes, row slots, CSR entries, and initially
@@ -363,7 +358,7 @@ impl Propagation {
                 restore_ops = restore_ops.saturating_add(ops);
             }
         }
-        self.add_pending_scan(usize_ops(ncols.saturating_add(self.queued_len())));
+        self.add_pending_scan(bounds::usize_ops(ncols.saturating_add(self.queued_len())));
         self.add_pending_propagation(restore_ops);
         self.sync.undo_log.clear();
         self.sync.log_base_len = trail.len();
@@ -392,14 +387,14 @@ impl Propagation {
     pub fn rollback_to(&mut self, cp: Checkpoint) {
         let mut restore_ops = 0_u64;
         while self.sync.undo_log.len() > cp.undo_len {
-            let Some(UndoEntry { col, old_box, .. }) = self.sync.undo_log.pop() else {
+            let Some(state::UndoEntry { col, old_box, .. }) = self.sync.undo_log.pop() else {
                 break;
             };
             restore_ops =
                 restore_ops.saturating_add(self.restore_col_box_without_enqueue(col, old_box));
         }
         self.add_pending_propagation(restore_ops);
-        self.add_pending_scan(usize_ops(self.queued_len()));
+        self.add_pending_scan(bounds::usize_ops(self.queued_len()));
         self.queues.linear_queue.clear();
         self.queues.ind_queue.clear();
         self.queues.card_queue.clear();
@@ -454,7 +449,7 @@ impl Propagation {
         let mut adjust_ops = 0_u64;
         if shared < self.sync.synced_trail_len {
             let mut popped = Vec::new();
-            while let Some(&UndoEntry { col, old_box, tag }) = self.sync.undo_log.last()
+            while let Some(&state::UndoEntry { col, old_box, tag }) = self.sync.undo_log.last()
                 && tag >= shared
             {
                 self.sync.undo_log.pop();
@@ -470,7 +465,7 @@ impl Propagation {
                 popped.sort_unstable();
                 popped.dedup();
             }
-            self.add_pending_scan(usize_ops(popped.len()));
+            self.add_pending_scan(bounds::usize_ops(popped.len()));
             for &col in &popped {
                 let (Some(&old_box), Some(&new_box)) = (
                     self.sync.boxes_cache.get(col.slot()),
@@ -541,7 +536,7 @@ mod tests {
     use milp_core::problem::{builder, column, constraint, objective};
     use milp_exact::number;
 
-    use super::bounds::{div_ceil_i128, div_floor_i128};
+    use super::bounds;
     use crate::kernel::{model, propagation, structure, trail};
 
     #[test]
@@ -2065,8 +2060,8 @@ mod tests {
             i128::from(i64::MAX) + 11,
         ];
         for &n in &nums {
-            assert_eq!(div_floor_i128(n, 0), None);
-            assert_eq!(div_ceil_i128(n, -2), None);
+            assert_eq!(bounds::div_floor_i128(n, 0), None);
+            assert_eq!(bounds::div_ceil_i128(n, -2), None);
             for d in [
                 1_i128,
                 2,
@@ -2081,8 +2076,8 @@ mod tests {
                 } else {
                     q.checked_add(1)
                 };
-                assert_eq!(div_floor_i128(n, d), Some(q), "floor {n}/{d}");
-                assert_eq!(div_ceil_i128(n, d), c, "ceil {n}/{d}");
+                assert_eq!(bounds::div_floor_i128(n, d), Some(q), "floor {n}/{d}");
+                assert_eq!(bounds::div_ceil_i128(n, d), c, "ceil {n}/{d}");
             }
         }
     }
@@ -2092,7 +2087,7 @@ mod tests {
         use std::collections::BTreeSet;
 
         for &cap in &[0_usize, 1, 64, 65, 4096, 4097, 8192] {
-            let mut q = super::BitQueue::new_empty(cap);
+            let mut q = super::state::BitQueue::new_empty(cap);
             let mut ref_set = BTreeSet::new();
             assert!(q.is_empty());
             assert_eq!(q.len(), 0);

@@ -12,8 +12,6 @@ use std::collections::BTreeSet;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use num_bigint::{BigInt, BigUint, Sign};
-use num_rational::BigRational;
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use crate::integer;
@@ -24,31 +22,40 @@ pub use dyadic::Dyadic;
 pub struct Rational;
 
 impl Rational {
-    /// Wraps an `i64` as an exact [`BigRational`].
-    pub fn integer(value: i64) -> BigRational {
-        BigRational::from_integer(BigInt::from(value))
+    /// Wraps an `i64` as an exact [`num_rational::BigRational`].
+    pub fn integer(value: i64) -> num_rational::BigRational {
+        num_rational::BigRational::from_integer(num_bigint::BigInt::from(value))
     }
 
-    /// Converts a slice of finite `f64` values into exact [`BigRational`]s, returning `None` if
+    /// Converts a slice of finite `f64` values into exact [`num_rational::BigRational`]s, returning `None` if
     /// any element is non-finite.
-    pub fn floats(values: &[f64]) -> Option<Vec<BigRational>> {
+    pub fn floats(values: &[f64]) -> Option<Vec<num_rational::BigRational>> {
         values
             .iter()
-            .map(|&value| BigRational::from_float(value))
+            .map(|&value| num_rational::BigRational::from_float(value))
             .collect()
     }
 
     /// Computes exact `(numerator / denominator) * 2^exponent`, returning `None` when
     /// `denominator == 0`.
-    pub fn scaled(numerator: i64, denominator: i64, exponent: i32) -> Option<BigRational> {
+    pub fn scaled(
+        numerator: i64,
+        denominator: i64,
+        exponent: i32,
+    ) -> Option<num_rational::BigRational> {
         if denominator == 0 {
             return None;
         }
         if numerator == 0 {
-            return Some(BigRational::zero());
+            return Some(num_rational::BigRational::zero());
         }
-        let base = BigRational::new(BigInt::from(numerator), BigInt::from(denominator));
-        let power = BigRational::from_integer(BigInt::one() << exponent.unsigned_abs());
+        let base = num_rational::BigRational::new(
+            num_bigint::BigInt::from(numerator),
+            num_bigint::BigInt::from(denominator),
+        );
+        let power = num_rational::BigRational::from_integer(
+            num_bigint::BigInt::one() << exponent.unsigned_abs(),
+        );
 
         if exponent >= 0 {
             Some(base * power)
@@ -58,36 +65,40 @@ impl Rational {
     }
 
     /// Computes non-negative `gcd(a, b)` using Lehmer reduction for multi-limb inputs.
-    pub fn gcd(a: BigInt, b: BigInt) -> BigInt {
+    pub fn gcd(a: num_bigint::BigInt, b: num_bigint::BigInt) -> num_bigint::BigInt {
         let g = gcd_biguint_ref(a.magnitude(), b.magnitude());
 
-        BigInt::from_biguint(Sign::Plus, g)
+        num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, g)
     }
 
     /// Computes non-negative `lcm(a, b)` (`0` if either input is zero).
-    pub fn lcm(a: &BigInt, b: &BigInt) -> BigInt {
+    pub fn lcm(a: &num_bigint::BigInt, b: &num_bigint::BigInt) -> num_bigint::BigInt {
         integer::lcm_bigint(a, b)
     }
 
     /// Computes the least common multiple of the denominators of all nonzero entries in `values`.
-    pub fn common_denom<'a>(values: impl Iterator<Item = &'a BigRational>) -> BigInt {
-        let denoms: BTreeSet<&BigInt> = values
+    pub fn common_denom<'a>(
+        values: impl Iterator<Item = &'a num_rational::BigRational>,
+    ) -> num_bigint::BigInt {
+        let denoms: BTreeSet<&num_bigint::BigInt> = values
             .filter(|value| !value.is_zero() && !value.denom().is_one())
-            .map(BigRational::denom)
+            .map(num_rational::BigRational::denom)
             .collect();
 
         denoms
             .into_iter()
-            .fold(BigInt::one(), |acc, den| Rational::lcm(&acc, den))
+            .fold(num_bigint::BigInt::one(), |acc, den| {
+                Rational::lcm(&acc, den)
+            })
     }
 
     /// Computes the least common multiple of the denominators of all nonzero entries in `values`,
     /// returning `None` promptly if `abort` is signaled.
     pub fn common_denom_abort<'a>(
-        values: impl Iterator<Item = &'a BigRational>,
+        values: impl Iterator<Item = &'a num_rational::BigRational>,
         abort: Option<&AtomicBool>,
-    ) -> Option<BigInt> {
-        let mut denoms: BTreeSet<&BigInt> = BTreeSet::new();
+    ) -> Option<num_bigint::BigInt> {
+        let mut denoms: BTreeSet<&num_bigint::BigInt> = BTreeSet::new();
         for (idx, value) in values.enumerate() {
             if idx & 0xFF == 0 && abort.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
                 return None;
@@ -97,7 +108,7 @@ impl Rational {
             }
         }
 
-        let mut acc = BigInt::one();
+        let mut acc = num_bigint::BigInt::one();
         for den in denoms {
             if abort.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
                 return None;
@@ -108,10 +119,13 @@ impl Rational {
         Some(acc)
     }
 
-    /// Scales `value` by a multiple `common_den` of its denominator into an exact [`BigInt`].
-    pub fn scale_to(value: &BigRational, common_den: &BigInt) -> BigInt {
+    /// Scales `value` by a multiple `common_den` of its denominator into an exact [`num_bigint::BigInt`].
+    pub fn scale_to(
+        value: &num_rational::BigRational,
+        common_den: &num_bigint::BigInt,
+    ) -> num_bigint::BigInt {
         if value.is_zero() {
-            BigInt::zero()
+            num_bigint::BigInt::zero()
         } else if common_den.is_one() || value.denom() == common_den {
             value.numer().clone()
         } else if value.denom().is_one() {
@@ -123,15 +137,17 @@ impl Rational {
 
     /// Scales rational direction `values` to their smallest non-zero primitive `i128` multiple,
     /// returning `None` if all entries are zero or any scaled entry overflows `i128`.
-    pub fn scale_to_primitive_i128(values: &[BigRational]) -> Option<Vec<i128>> {
+    pub fn scale_to_primitive_i128(values: &[num_rational::BigRational]) -> Option<Vec<i128>> {
         let common = Rational::common_denom(values.iter());
-        let scaled: Vec<BigInt> = values
+        let scaled: Vec<num_bigint::BigInt> = values
             .iter()
             .map(|value| Rational::scale_to(value, &common))
             .collect();
-        let divisor = scaled.iter().fold(BigInt::zero(), |acc, value| {
-            integer::gcd_bigint(&acc, value)
-        });
+        let divisor = scaled
+            .iter()
+            .fold(num_bigint::BigInt::zero(), |acc, value| {
+                integer::gcd_bigint(&acc, value)
+            });
         if divisor.is_zero() {
             return None;
         }
@@ -142,7 +158,7 @@ impl Rational {
     }
 
     /// Returns `Some(k)` if `value == 2^k` for a positive integer `value`, or `None` otherwise.
-    pub fn power_of_two_shift(value: &BigInt) -> Option<u32> {
+    pub fn power_of_two_shift(value: &num_bigint::BigInt) -> Option<u32> {
         if !value.is_positive() {
             return None;
         }
@@ -155,13 +171,16 @@ impl Rational {
         }
     }
 
-    /// Converts `(numerators, denominator)` into reduced [`BigRational`] entries, taking the
+    /// Converts `(numerators, denominator)` into reduced [`num_rational::BigRational`] entries, taking the
     /// bit-shift fast path whenever `denominator` is a power of two.
-    pub fn to_rationals(numerators: &[BigInt], denominator: &BigInt) -> Vec<BigRational> {
+    pub fn to_rationals(
+        numerators: &[num_bigint::BigInt],
+        denominator: &num_bigint::BigInt,
+    ) -> Vec<num_rational::BigRational> {
         if denominator.is_one() {
             return numerators
                 .iter()
-                .map(|num| BigRational::from_integer(num.clone()))
+                .map(|num| num_rational::BigRational::from_integer(num.clone()))
                 .collect();
         }
         if let Some(shift) = Rational::power_of_two_shift(denominator) {
@@ -175,9 +194,9 @@ impl Rational {
             .iter()
             .map(|num| {
                 if num.is_zero() {
-                    BigRational::zero()
+                    num_rational::BigRational::zero()
                 } else {
-                    BigRational::new(num.clone(), denominator.clone())
+                    num_rational::BigRational::new(num.clone(), denominator.clone())
                 }
             })
             .collect()
@@ -185,12 +204,12 @@ impl Rational {
 
     /// Computes exact `sum_i costs[i] * (numerators[i] / denominator)` with one final GCD.
     pub fn dot_scaled(
-        costs: &[BigRational],
-        numerators: &[BigInt],
-        denominator: &BigInt,
-    ) -> BigRational {
+        costs: &[num_rational::BigRational],
+        numerators: &[num_bigint::BigInt],
+        denominator: &num_bigint::BigInt,
+    ) -> num_rational::BigRational {
         let cost_den = Rational::common_denom(costs.iter());
-        let mut acc = BigInt::zero();
+        let mut acc = num_bigint::BigInt::zero();
         for (cost, num) in costs.iter().zip(numerators) {
             if cost.is_zero() || num.is_zero() {
                 continue;
@@ -202,7 +221,7 @@ impl Rational {
             }
         }
         if acc.is_zero() {
-            return BigRational::zero();
+            return num_rational::BigRational::zero();
         }
         let total_den = if cost_den.is_one() {
             denominator.clone()
@@ -212,18 +231,21 @@ impl Rational {
             cost_den * denominator
         };
         if total_den.is_one() {
-            BigRational::from_integer(acc)
+            num_rational::BigRational::from_integer(acc)
         } else {
-            BigRational::new(acc, total_den)
+            num_rational::BigRational::new(acc, total_den)
         }
     }
 
     /// Computes exact `sum_i costs[i] * values[i]` over a single shared denominator.
-    pub fn dot(costs: &[BigRational], values: &[BigRational]) -> BigRational {
+    pub fn dot(
+        costs: &[num_rational::BigRational],
+        values: &[num_rational::BigRational],
+    ) -> num_rational::BigRational {
         let cost_den = Rational::common_denom(costs.iter());
         let val_den = Rational::common_denom(values.iter());
 
-        let mut acc = BigInt::zero();
+        let mut acc = num_bigint::BigInt::zero();
         for (cost, value) in costs.iter().zip(values) {
             if cost.is_zero() || value.is_zero() {
                 continue;
@@ -238,13 +260,13 @@ impl Rational {
         }
 
         if acc.is_zero() {
-            return BigRational::zero();
+            return num_rational::BigRational::zero();
         }
         let denom = &cost_den * &val_den;
         if denom.is_one() {
-            BigRational::from_integer(acc)
+            num_rational::BigRational::from_integer(acc)
         } else {
-            BigRational::new(acc, denom)
+            num_rational::BigRational::new(acc, denom)
         }
     }
 }
@@ -282,7 +304,7 @@ fn trim_limbs(limbs: &mut Vec<u64>) {
     }
 }
 
-fn load_shifted_limbs(val: &BigUint, shift: u64, out: &mut Vec<u64>) {
+fn load_shifted_limbs(val: &num_bigint::BigUint, shift: u64, out: &mut Vec<u64>) {
     out.clear();
     let word_shift = usize::try_from(shift / 64).unwrap_or(usize::MAX);
     let bit_shift = u32::try_from(shift % 64).unwrap_or(0);
@@ -367,16 +389,16 @@ fn limbs_to_u128(limbs: &[u64]) -> u128 {
     u128::from(lo) | (u128::from(hi) << 64)
 }
 
-fn limbs_to_biguint(limbs: &[u64]) -> BigUint {
+fn limbs_to_biguint(limbs: &[u64]) -> num_bigint::BigUint {
     if limbs.is_empty() {
-        return BigUint::zero();
+        return num_bigint::BigUint::zero();
     }
     let mut u32s = Vec::with_capacity(limbs.len().saturating_mul(2));
     for &w in limbs {
         u32s.push(u32::try_from(w & 0xffff_ffff).unwrap_or(0));
         u32s.push(u32::try_from(w >> 32).unwrap_or(0));
     }
-    BigUint::new(u32s)
+    num_bigint::BigUint::new(u32s)
 }
 
 #[inline]
@@ -483,10 +505,10 @@ fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64
 }
 
 pub(crate) fn gcd_biguint_ref_with_scratch(
-    a: &BigUint,
-    b: &BigUint,
+    a: &num_bigint::BigUint,
+    b: &num_bigint::BigUint,
     scratch: &mut GcdScratch,
-) -> BigUint {
+) -> num_bigint::BigUint {
     if a.is_zero() {
         return b.clone();
     }
@@ -504,10 +526,10 @@ pub(crate) fn gcd_biguint_ref_with_scratch(
             mem::swap(&mut scratch.a, &mut scratch.b);
         }
         if is_one_limbs(&scratch.b) {
-            return BigUint::one() << shift;
+            return num_bigint::BigUint::one() << shift;
         }
         if scratch.a.len() <= 2 {
-            return BigUint::from(integer::gcd_u128(
+            return num_bigint::BigUint::from(integer::gcd_u128(
                 limbs_to_u128(&scratch.a),
                 limbs_to_u128(&scratch.b),
             )) << shift;
@@ -539,22 +561,23 @@ pub(crate) fn gcd_biguint_ref_with_scratch(
     limbs_to_biguint(&scratch.a) << shift
 }
 
-pub(crate) fn gcd_biguint_ref(a: &BigUint, b: &BigUint) -> BigUint {
+pub(crate) fn gcd_biguint_ref(
+    a: &num_bigint::BigUint,
+    b: &num_bigint::BigUint,
+) -> num_bigint::BigUint {
     let mut scratch = GcdScratch::new();
     gcd_biguint_ref_with_scratch(a, b, &mut scratch)
 }
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::{BigInt, BigUint, Sign};
-    use num_rational::BigRational;
     use num_traits::{One as _, Signed as _, Zero as _};
     use proptest::prelude::*;
 
     use crate::rational;
 
-    fn rat(num: i64, den: i64) -> BigRational {
-        BigRational::new(BigInt::from(num), BigInt::from(den))
+    fn rat(num: i64, den: i64) -> num_rational::BigRational {
+        num_rational::BigRational::new(num_bigint::BigInt::from(num), num_bigint::BigInt::from(den))
     }
 
     #[test]
@@ -564,27 +587,27 @@ mod tests {
 
         assert_eq!(
             rational::Rational::common_denom(costs.iter()),
-            BigInt::from(12)
+            num_bigint::BigInt::from(12)
         );
         assert_eq!(
             rational::Rational::common_denom(vals.iter()),
-            BigInt::from(234)
+            num_bigint::BigInt::from(234)
         );
 
-        let expected: BigRational = costs.iter().zip(&vals).map(|(c, v)| c * v).sum();
+        let expected: num_rational::BigRational = costs.iter().zip(&vals).map(|(c, v)| c * v).sum();
         assert_eq!(rational::Rational::dot(&costs, &vals), expected);
 
         let int_costs = [rat(2, 1), rat(-3, 1), rat(0, 1)];
         let common_vals = [rat(5, 7), rat(4, 7), rat(9, 7)];
-        let expected_int: BigRational =
+        let expected_int: num_rational::BigRational =
             int_costs.iter().zip(&common_vals).map(|(c, v)| c * v).sum();
         assert_eq!(
             rational::Rational::dot(&int_costs, &common_vals),
             expected_int
         );
 
-        let val_den = BigInt::from(234);
-        let val_nums: Vec<BigInt> = vals
+        let val_den = num_bigint::BigInt::from(234);
+        let val_nums: Vec<num_bigint::BigInt> = vals
             .iter()
             .map(|v| rational::Rational::scale_to(v, &val_den))
             .collect();
@@ -595,8 +618,12 @@ mod tests {
         assert_eq!(
             rational::Rational::dot_scaled(
                 &int_costs,
-                &[BigInt::from(5), BigInt::from(4), BigInt::from(9)],
-                &BigInt::from(7),
+                &[
+                    num_bigint::BigInt::from(5),
+                    num_bigint::BigInt::from(4),
+                    num_bigint::BigInt::from(9)
+                ],
+                &num_bigint::BigInt::from(7),
             ),
             expected_int
         );
@@ -621,14 +648,15 @@ mod tests {
         ];
         for &v in &samples {
             let d = rational::Dyadic::from_float(v).unwrap();
-            let expected = BigRational::from_float(v).unwrap();
+            let expected = num_rational::BigRational::from_float(v).unwrap();
             assert_eq!(d.to_rational(), expected, "v={v}");
             for bound in [-1_000_000_i64, -1, 0, 1, 1_000_000] {
                 let (num, shift) = d.sub_i64(bound);
                 let got = rational::Dyadic::from_bigint_shifted(num, shift);
                 assert_eq!(
                     got,
-                    &expected - BigRational::from_integer(BigInt::from(bound))
+                    &expected
+                        - num_rational::BigRational::from_integer(num_bigint::BigInt::from(bound))
                 );
             }
         }
@@ -637,15 +665,15 @@ mod tests {
         assert!(rational::Dyadic::from_float(f64::NEG_INFINITY).is_none());
 
         assert_eq!(
-            rational::Rational::power_of_two_shift(&BigInt::from(1)),
+            rational::Rational::power_of_two_shift(&num_bigint::BigInt::from(1)),
             Some(0)
         );
         assert_eq!(
-            rational::Rational::power_of_two_shift(&(BigInt::from(1) << 127)),
+            rational::Rational::power_of_two_shift(&(num_bigint::BigInt::from(1) << 127)),
             Some(127)
         );
         assert_eq!(
-            rational::Rational::power_of_two_shift(&BigInt::from(6)),
+            rational::Rational::power_of_two_shift(&num_bigint::BigInt::from(6)),
             None
         );
 
@@ -654,12 +682,17 @@ mod tests {
             for exp in [-25_i32, -10, 0, 10] {
                 let tol = rational::Rational::scaled(10, 10_000_000, exp).unwrap();
                 let k = i64::from(shift) + i64::from(exp);
-                let mut candidates = vec![BigInt::from(0), BigInt::from(1), BigInt::from(2)];
+                let mut candidates = vec![
+                    num_bigint::BigInt::from(0),
+                    num_bigint::BigInt::from(1),
+                    num_bigint::BigInt::from(2),
+                ];
                 if k >= 0 {
-                    let exact = (BigInt::from(1) << (k as u32)) / BigInt::from(factor);
+                    let exact = (num_bigint::BigInt::from(1) << (k as u32))
+                        / num_bigint::BigInt::from(factor);
                     for delta in [-2_i64, -1, 0, 1, 2] {
-                        let c = &exact + BigInt::from(delta);
-                        if c >= BigInt::from(0) {
+                        let c = &exact + num_bigint::BigInt::from(delta);
+                        if c >= num_bigint::BigInt::from(0) {
                             candidates.push(c);
                         }
                     }
@@ -675,8 +708,8 @@ mod tests {
 
     #[test]
     fn lehmer_gcd_matches_multi_thousand_bit_fibonacci_and_multiples() {
-        let mut f0 = BigInt::from(0);
-        let mut f1 = BigInt::from(1);
+        let mut f0 = num_bigint::BigInt::from(0);
+        let mut f1 = num_bigint::BigInt::from(1);
         for _ in 0..5000 {
             let next = &f0 + &f1;
             f0 = f1;
@@ -684,16 +717,23 @@ mod tests {
         }
         assert_eq!(
             rational::Rational::gcd(f0.clone(), f1.clone()),
-            BigInt::one()
+            num_bigint::BigInt::one()
         );
 
-        let factor = (BigInt::from(1) << 2500) + BigInt::from(123_456_789_u64);
+        let factor =
+            (num_bigint::BigInt::from(1) << 2500) + num_bigint::BigInt::from(123_456_789_u64);
         assert_eq!(
             rational::Rational::gcd(&f0 * &factor, &f1 * &factor),
             factor
         );
-        assert_eq!(rational::Rational::gcd(BigInt::zero(), f0.clone()), f0);
-        assert_eq!(rational::Rational::gcd(-f0.clone(), BigInt::zero()), f0);
+        assert_eq!(
+            rational::Rational::gcd(num_bigint::BigInt::zero(), f0.clone()),
+            f0
+        );
+        assert_eq!(
+            rational::Rational::gcd(-f0.clone(), num_bigint::BigInt::zero()),
+            f0
+        );
 
         let mut scratch = rational::GcdScratch::new();
         let prod_a = (&f0 * &factor).into_parts().1;
@@ -704,17 +744,17 @@ mod tests {
         );
         // Repeated scratch reuse across powers of 2, 128-bit boundaries, and huge gaps.
         for bits in [1_u32, 63, 64, 65, 127, 128, 129, 256, 512, 1024, 2048, 4096] {
-            let p2 = BigUint::one() << bits;
+            let p2 = num_bigint::BigUint::one() << bits;
             let shifted = (&p2 + 1_u64) << 17_u32;
             let g_p2 =
                 rational::gcd_biguint_ref_with_scratch(&p2, &(p2.clone() << 7_u32), &mut scratch);
             assert_eq!(g_p2, p2);
             let g_gap = rational::gcd_biguint_ref_with_scratch(
                 &shifted,
-                &BigUint::from(3_u64),
+                &num_bigint::BigUint::from(3_u64),
                 &mut scratch,
             );
-            let g_ref = rational::gcd_biguint_ref(&shifted, &BigUint::from(3_u64));
+            let g_ref = rational::gcd_biguint_ref(&shifted, &num_bigint::BigUint::from(3_u64));
             assert_eq!(g_gap, g_ref);
         }
     }
@@ -748,55 +788,60 @@ mod tests {
     #[test]
     fn lcm_and_scaled_handle_negative_and_zero_inputs() {
         assert_eq!(
-            rational::Rational::lcm(&BigInt::from(-3), &BigInt::from(5)),
-            BigInt::from(15)
+            rational::Rational::lcm(&num_bigint::BigInt::from(-3), &num_bigint::BigInt::from(5)),
+            num_bigint::BigInt::from(15)
         );
         assert_eq!(
-            rational::Rational::lcm(&BigInt::from(1), &BigInt::from(-5)),
-            BigInt::from(5)
+            rational::Rational::lcm(&num_bigint::BigInt::from(1), &num_bigint::BigInt::from(-5)),
+            num_bigint::BigInt::from(5)
         );
         assert_eq!(
-            rational::Rational::lcm(&BigInt::from(-5), &BigInt::from(1)),
-            BigInt::from(5)
+            rational::Rational::lcm(&num_bigint::BigInt::from(-5), &num_bigint::BigInt::from(1)),
+            num_bigint::BigInt::from(5)
         );
         assert_eq!(
-            rational::Rational::lcm(&BigInt::from(-4), &BigInt::from(-6)),
-            BigInt::from(12)
+            rational::Rational::lcm(&num_bigint::BigInt::from(-4), &num_bigint::BigInt::from(-6)),
+            num_bigint::BigInt::from(12)
         );
         assert_eq!(
-            rational::Rational::lcm(&BigInt::from(0), &BigInt::from(5)),
-            BigInt::from(0)
+            rational::Rational::lcm(&num_bigint::BigInt::from(0), &num_bigint::BigInt::from(5)),
+            num_bigint::BigInt::from(0)
         );
         assert_eq!(
-            rational::Rational::lcm(&BigInt::from(-5), &BigInt::from(0)),
-            BigInt::from(0)
+            rational::Rational::lcm(&num_bigint::BigInt::from(-5), &num_bigint::BigInt::from(0)),
+            num_bigint::BigInt::from(0)
         );
         assert_eq!(
-            rational::Rational::lcm(&BigInt::from(0), &BigInt::from(0)),
-            BigInt::from(0)
+            rational::Rational::lcm(&num_bigint::BigInt::from(0), &num_bigint::BigInt::from(0)),
+            num_bigint::BigInt::from(0)
         );
 
         assert_eq!(rational::Rational::scaled(3, 0, 2), None);
         assert_eq!(
             rational::Rational::scaled(3, 4, 3),
-            Some(BigRational::from_integer(BigInt::from(6)))
+            Some(num_rational::BigRational::from_integer(
+                num_bigint::BigInt::from(6)
+            ))
         );
         assert_eq!(
             rational::Rational::scaled(3, 4, -2),
-            Some(BigRational::new(BigInt::from(3), BigInt::from(16)))
+            Some(num_rational::BigRational::new(
+                num_bigint::BigInt::from(3),
+                num_bigint::BigInt::from(16)
+            ))
         );
         assert_eq!(
             rational::Rational::scaled(0, 7, i32::MIN),
-            Some(BigRational::zero())
+            Some(num_rational::BigRational::zero())
         );
         assert_eq!(
             rational::Rational::scaled(0, -7, i32::MAX),
-            Some(BigRational::zero())
+            Some(num_rational::BigRational::zero())
         );
 
         let dyad = rational::Dyadic::from_float(0.25).unwrap();
-        assert_eq!(dyad.scaled_to(2), Some(BigInt::from(1)));
-        assert_eq!(dyad.scaled_to(4), Some(BigInt::from(4)));
+        assert_eq!(dyad.scaled_to(2), Some(num_bigint::BigInt::from(1)));
+        assert_eq!(dyad.scaled_to(4), Some(num_bigint::BigInt::from(4)));
         assert_eq!(dyad.scaled_to(1), None);
         assert_eq!(
             rational::Dyadic {
@@ -804,7 +849,7 @@ mod tests {
                 exponent: -10
             }
             .scaled_to(0),
-            Some(BigInt::from(0))
+            Some(num_bigint::BigInt::from(0))
         );
     }
 
@@ -817,7 +862,7 @@ mod tests {
             neg_a in any::<bool>(),
             neg_b in any::<bool>(),
         ) {
-            let words_to_uint = |ws: &[u64]| -> BigUint {
+            let words_to_uint = |ws: &[u64]| -> num_bigint::BigUint {
                 let mut u32s = Vec::with_capacity(ws.len() * 2);
                 for &w in ws {
                     let lo = u32::try_from(w & 0xffff_ffff).unwrap_or(0);
@@ -825,20 +870,20 @@ mod tests {
                     u32s.push(lo);
                     u32s.push(hi);
                 }
-                BigUint::from_slice(&u32s)
+                num_bigint::BigUint::from_slice(&u32s)
             };
             let ua = words_to_uint(&limbs_a);
             let ub = words_to_uint(&limbs_b);
             let ug = words_to_uint(&limbs_g);
-            let mul_g = if ug.is_zero() { BigUint::one() } else { ug };
-            let sign_a = if neg_a { Sign::Minus } else { Sign::Plus };
-            let sign_b = if neg_b { Sign::Minus } else { Sign::Plus };
-            let a = BigInt::from_biguint(sign_a, &ua * &mul_g);
-            let b = BigInt::from_biguint(sign_b, &ub * &mul_g);
+            let mul_g = if ug.is_zero() { num_bigint::BigUint::one() } else { ug };
+            let sign_a = if neg_a { num_bigint::Sign::Minus } else { num_bigint::Sign::Plus };
+            let sign_b = if neg_b { num_bigint::Sign::Minus } else { num_bigint::Sign::Plus };
+            let a = num_bigint::BigInt::from_biguint(sign_a, &ua * &mul_g);
+            let b = num_bigint::BigInt::from_biguint(sign_b, &ub * &mul_g);
             let got = rational::Rational::gcd(a.clone(), b.clone());
             let mut scratch = rational::GcdScratch::new();
-            let got_scratch = BigInt::from_biguint(
-                Sign::Plus,
+            let got_scratch = num_bigint::BigInt::from_biguint(
+                num_bigint::Sign::Plus,
                 rational::gcd_biguint_ref_with_scratch(a.magnitude(), b.magnitude(), &mut scratch),
             );
             let got_int = crate::integer::gcd_bigint(&a, &b);

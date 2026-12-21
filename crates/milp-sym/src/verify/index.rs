@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 
 use milp_core::clock;
 
-use super::Permutation;
-
 #[derive(Clone, Debug)]
 pub(super) struct ColRowIndex {
     offsets: Vec<usize>,
@@ -81,7 +79,7 @@ impl<T: Ord + Clone> IndexedRows<T> {
     }
 }
 
-pub(super) fn collect_touched_rows(by_col: &ColRowIndex, perm: &Permutation) -> Vec<usize> {
+pub(super) fn collect_touched_rows(by_col: &ColRowIndex, perm: &super::Permutation) -> Vec<usize> {
     let mut touched = Vec::new();
     for &(col, img) in &perm.support {
         if col == img {

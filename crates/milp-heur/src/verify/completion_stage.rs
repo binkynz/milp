@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigInt;
 use num_traits::Zero as _;
 
 use milp_core::{clock, problem};
@@ -10,11 +9,8 @@ use milp_model::kernel::{model, propagation, trail};
 use milp_model::lp_bridge::{completion, session};
 use milp_model::policy;
 
-use super::check::{
-    pure_integer_rows_satisfied, verify_integer_values_at, verify_rational_candidate_at,
-};
-use super::objective::has_continuous_columns;
-use super::{AttemptEnd, CompletionBasis, SkeletonCompletion, complete_and_verify_target};
+use super::check;
+use super::objective;
 use crate as heur;
 
 pub(super) fn completion_budgets(
@@ -287,12 +283,12 @@ pub(crate) fn rank_skeletons_by_int_obj(
         clock::CounterFamily::Scan,
         u64::try_from(rank_ops.div_ceil(8).max(1)).unwrap_or(1),
     );
-    let mut keyed: Vec<(BigInt, usize, PendingSkeleton)> = skeletons
+    let mut keyed: Vec<(num_bigint::BigInt, usize, PendingSkeleton)> = skeletons
         .iter()
         .cloned()
         .enumerate()
         .map(|(idx, skel)| {
-            let mut int_obj = BigInt::zero();
+            let mut int_obj = num_bigint::BigInt::zero();
             for term in terms {
                 let c_slot = term.column.slot();
                 if cols
@@ -302,7 +298,7 @@ pub(crate) fn rank_skeletons_by_int_obj(
                     && v != 0
                     && term.coeff != 0
                 {
-                    int_obj += BigInt::from(term.coeff) * BigInt::from(v);
+                    int_obj += num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
                 }
             }
             (int_obj, idx, skel)
@@ -325,12 +321,12 @@ pub(crate) fn complete_or_defer_i64(
     if vals.len() != km.num_cols() {
         return Ok(RuleOutcome::None);
     }
-    if !pure_integer_rows_satisfied(km, vals, clock) {
+    if !check::pure_integer_rows_satisfied(km, vals, clock) {
         return Ok(RuleOutcome::None);
     }
-    if !has_continuous_columns(km) {
+    if !objective::has_continuous_columns(km) {
         return Ok(
-            match verify_integer_values_at(
+            match check::verify_integer_values_at(
                 km,
                 vals,
                 target.active_slot,
@@ -353,7 +349,7 @@ pub(crate) fn complete_or_defer_i64(
     }
 
     Ok(
-        match complete_and_verify_target(km, vals, lp_policy, target, cancel, clock)? {
+        match super::complete_and_verify_target(km, vals, lp_policy, target, cancel, clock)? {
             Some(cand) => RuleOutcome::Candidate(cand),
             None => RuleOutcome::None,
         },
@@ -366,7 +362,7 @@ pub(crate) struct SkeletonCompletionCtx<'a> {
     /// Caller's working LP, re-solved warm when present.
     pub(crate) live_lp: Option<&'a mut session::LpSession>,
     /// Basis an earlier expired attempt on this skeleton reached.
-    pub(crate) warm: Option<&'a CompletionBasis>,
+    pub(crate) warm: Option<&'a super::CompletionBasis>,
     pub(crate) work_cap: clock::QuantizedCap,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
@@ -376,7 +372,7 @@ pub(crate) struct SkeletonCompletionCtx<'a> {
 pub(crate) fn completion_overhead_sub_ticks(
     km: &model::Model,
     live_lp: Option<&session::LpSession>,
-    warm: Option<&CompletionBasis>,
+    warm: Option<&super::CompletionBasis>,
     weights: clock::FamilyWeights,
 ) -> u64 {
     let ints = km.num_integer_cols();
@@ -389,11 +385,11 @@ pub(crate) fn completion_overhead_sub_ticks(
         u64::try_from(scans).unwrap_or(u64::MAX),
     );
     let lp_sub = match (live_lp, warm) {
-        (Some(_), Some(CompletionBasis::Cold(_))) | (None, _) => 0,
+        (Some(_), Some(super::CompletionBasis::Cold(_))) | (None, _) => 0,
         (Some(lp), None) => lp
             .hold_charge_sub_ticks(weights)
             .saturating_add(lp.restore_charge_sub_ticks(weights)),
-        (Some(lp), Some(CompletionBasis::Working(_))) => lp
+        (Some(lp), Some(super::CompletionBasis::Working(_))) => lp
             .hold_charge_sub_ticks(weights)
             .saturating_mul(2)
             .saturating_add(lp.restore_charge_sub_ticks(weights)),
@@ -411,17 +407,17 @@ pub(crate) fn complete_pending_skeleton(
     skeleton: &PendingSkeleton,
     ctx: SkeletonCompletionCtx<'_>,
     clock: &mut clock::DetClock,
-) -> Result<SkeletonCompletion, heur::HeurError> {
-    let settled = |candidate| SkeletonCompletion {
+) -> Result<super::SkeletonCompletion, heur::HeurError> {
+    let settled = |candidate| super::SkeletonCompletion {
         candidate,
-        end: AttemptEnd::Settled,
+        end: super::AttemptEnd::Settled,
         resume_basis: None,
     };
     if skeleton.values.len() != km.num_cols() {
         return Ok(settled(None));
     }
-    if !has_continuous_columns(km) {
-        return verify_integer_values_at(
+    if !objective::has_continuous_columns(km) {
+        return check::verify_integer_values_at(
             km,
             &skeleton.values,
             skeleton.active_slot,
@@ -452,8 +448,8 @@ pub(crate) fn complete_pending_skeleton(
     );
     let mut resume_basis = None;
     let (working_warm, cold_warm) = match ctx.warm {
-        Some(CompletionBasis::Working(state)) => (Some(state), None),
-        Some(CompletionBasis::Cold(state)) => (None, Some(state)),
+        Some(super::CompletionBasis::Working(state)) => (Some(state), None),
+        Some(super::CompletionBasis::Cold(state)) => (None, Some(state)),
         None => (None, None),
     };
     // A reduced-LP basis resumes on the reduced LP only; a working basis needs the live LP.
@@ -473,7 +469,7 @@ pub(crate) fn complete_pending_skeleton(
                 cancel_flag,
                 attempt.clock_mut(),
             )?;
-            resume_basis = done.resume_basis.map(CompletionBasis::Working);
+            resume_basis = done.resume_basis.map(super::CompletionBasis::Working);
             match done.status {
                 completion::CompletionStatus::Undecided
                     if resume_basis.is_none()
@@ -506,7 +502,7 @@ pub(crate) fn complete_pending_skeleton(
                 cancel_flag,
                 attempt.clock_mut(),
             );
-            resume_basis = done.resume_basis.map(CompletionBasis::Cold);
+            resume_basis = done.resume_basis.map(super::CompletionBasis::Cold);
             done.status
         }
     };
@@ -514,23 +510,25 @@ pub(crate) fn complete_pending_skeleton(
     let _ = attempt.finish();
 
     let candidate = match status {
-        completion::CompletionStatus::OptimalExact { values } => verify_rational_candidate_at(
-            km,
-            None,
-            values,
-            CompletionTarget::new(skeleton.source, skeleton.rule, false, skeleton.active_slot),
-            clock,
-        )?,
+        completion::CompletionStatus::OptimalExact { values } => {
+            check::verify_rational_candidate_at(
+                km,
+                None,
+                values,
+                CompletionTarget::new(skeleton.source, skeleton.rule, false, skeleton.active_slot),
+                clock,
+            )?
+        }
         completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => None,
     };
 
     let end = if expired && candidate.is_none() {
-        AttemptEnd::Expired
+        super::AttemptEnd::Expired
     } else {
-        AttemptEnd::Settled
+        super::AttemptEnd::Settled
     };
 
-    Ok(SkeletonCompletion {
+    Ok(super::SkeletonCompletion {
         candidate,
         end,
         resume_basis,

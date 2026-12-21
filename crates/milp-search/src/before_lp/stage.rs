@@ -2,15 +2,13 @@
 
 use std::sync::Arc;
 
-use milp_core::clock::DetClock;
 use milp_core::{clock, exec};
 use milp_exact::number;
 use milp_heur::{self as heur, adapter, scheduler, suite};
 use milp_model::kernel::{metrics, regime};
 use milp_model::policy;
 
-use super::job::{JobOutput, JobRequest, JobSpec, absorb_job};
-use super::{PreLpPlan, PreLpStagePlan};
+use super::job;
 use crate::branch::state;
 use crate::{self as search, node_tasks};
 
@@ -31,8 +29,8 @@ pub(super) struct StageRunRequest<'a> {
     pub(super) ctx: &'a Arc<state::LevelContext>,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) execution: &'a exec::Execution,
-    pub(super) plan: &'a PreLpPlan,
-    pub(super) stage_plan: PreLpStagePlan,
+    pub(super) plan: &'a super::PreLpPlan,
+    pub(super) stage_plan: super::PreLpStagePlan,
     pub(super) later_reserved_sub_ticks: u64,
     pub(super) seed: Option<Arc<[i64]>>,
     pub(super) outer_cap_sub_ticks: Option<u64>,
@@ -64,7 +62,8 @@ pub(super) fn run_stage(
     let jobs = req.stage_plan.stage.jobs();
     let stage_plan = req.stage_plan;
     let has_cont = km.has_continuous_columns();
-    let sibling_floor = DetClock::work_units_to_sub_ticks(adapter::SIBLING_COMPLETION_MIN_WU);
+    let sibling_floor =
+        clock::DetClock::work_units_to_sub_ticks(adapter::SIBLING_COMPLETION_MIN_WU);
     let sibling_cap = if has_cont {
         Some(adapter::sibling_completion_cap_for_policy(
             km,
@@ -79,7 +78,7 @@ pub(super) fn run_stage(
         let job_budget = stage_plan.job_budget_for_index(job_index);
         let completion_headroom =
             sibling_cap.map_or(0, |cap| cap.min(job_budget.max(sibling_floor)));
-        JobSpec {
+        job::JobSpec {
             stage: stage_plan.stage,
             budget_sub_ticks: job_budget,
             frame_sub_ticks: job_budget.saturating_add(completion_headroom),
@@ -111,7 +110,7 @@ pub(super) fn run_stage(
             .max(1)
         }
     });
-    let frame_cap_for = move |job_spec: JobSpec, job_index: usize| {
+    let frame_cap_for = move |job_spec: job::JobSpec, job_index: usize| {
         let (num, den) = stage_plan.job_weight_fraction(job_index);
         let share = stage_outer_rem.map(|rem| (rem.saturating_mul(num) / den).max(1));
         clip_to_budget(job_spec.frame_sub_ticks, share)
@@ -128,7 +127,7 @@ pub(super) fn run_stage(
             }
             heur_manager.begin_call(rule, &view);
             let job_spec = job_spec_for(job_index);
-            let job_out = run_pre_lp_job(JobRequest {
+            let job_out = run_pre_lp_job(job::JobRequest {
                 job_index,
                 spec: job_spec,
                 frame_cap_sub_ticks: frame_cap_for(job_spec, job_index),
@@ -142,7 +141,7 @@ pub(super) fn run_stage(
                 cancel: req.cancel,
             })?;
             let job_spent = job_out.spent_sub_ticks;
-            let candidates = absorb_job(
+            let candidates = job::absorb_job(
                 job_out,
                 req.seed.as_deref(),
                 (heur_scheduler, heur_delta, delta, pipeline_spent),
@@ -206,7 +205,7 @@ pub(super) fn run_stage(
                 break;
             }
             let job_spec = job_spec_for(job_index);
-            let job_out = run_pre_lp_job(JobRequest {
+            let job_out = run_pre_lp_job(job::JobRequest {
                 job_index,
                 spec: job_spec,
                 frame_cap_sub_ticks: frame_cap_for(job_spec, job_index),
@@ -224,7 +223,7 @@ pub(super) fn run_stage(
         }
         Ok::<_, search::SearchError>(outs)
     });
-    let mut job_outs: Vec<JobOutput> = match raw_res {
+    let mut job_outs: Vec<job::JobOutput> = match raw_res {
         Ok(list) => {
             let mut flat = Vec::new();
             for worker_outs in list {
@@ -248,7 +247,7 @@ pub(super) fn run_stage(
         if let Some(r) = rule {
             heur_manager.begin_call(r, &gate_clk.view());
         }
-        let candidates = absorb_job(
+        let candidates = job::absorb_job(
             job_out,
             req.seed.as_deref(),
             (heur_scheduler, heur_delta, delta, pipeline_spent),
@@ -341,7 +340,9 @@ fn verify_first(
 }
 
 /// Runs one stage job (a single rule family) in a fresh suite on its own clock.
-pub(super) fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError> {
+pub(super) fn run_pre_lp_job(
+    req: job::JobRequest<'_>,
+) -> Result<job::JobOutput, search::SearchError> {
     let mip_policy = req.mip_policy;
     let rule_slice = req
         .spec
@@ -376,7 +377,7 @@ pub(super) fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::S
     let _ = frame.finish();
     let spent = clk.spent_sub_ticks().saturating_sub(t0);
     let sw = suite_driver.last_stage_work();
-    Ok(JobOutput {
+    Ok(job::JobOutput {
         job_index: req.job_index,
         candidates,
         heur_delta: suite_driver.take_last_delta(),

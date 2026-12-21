@@ -9,12 +9,8 @@ use milp_exact::number;
 use milp_model::kernel::model;
 use milp_model::policy;
 
-use super::build::{RowActivityStatus, classify_linear_row};
-use super::{
-    ProjectedSubModel, SubMipExtraInput, SubMipOutcome, SubMipReach, SubMipSpec, SubMipStopMode,
-    SubSolveRequest, SubSolveRunner, build_sub_model, compute_cutoff_bound_i64, run_submip,
-    run_submip_with_extras, submip_presolve_cap_sub_ticks,
-};
+use super::SubSolveRunner;
+use super::build;
 use crate as heur;
 
 struct CountingMockRunner {
@@ -34,19 +30,19 @@ impl CountingMockRunner {
 impl SubSolveRunner for CountingMockRunner {
     fn solve_submip(
         &self,
-        req: SubSolveRequest<'_>,
+        req: super::SubSolveRequest<'_>,
         _cancel: Option<&clock::CancelToken>,
         _clock: &mut clock::DetClock,
-    ) -> Result<SubMipOutcome, heur::HeurError> {
+    ) -> Result<super::SubMipOutcome, heur::HeurError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if req.extras.sub_solver.is_some() {
             self.saw_nested_runner.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(SubMipOutcome {
+        Ok(super::SubMipOutcome {
             candidate: None,
             lp_solves: 3,
             presolve_infeasible: false,
-            reach: SubMipReach::RootSolved {
+            reach: super::SubMipReach::RootSolved {
                 after_root_sub_ticks: 10,
                 to_first_leaf_sub_ticks: None,
                 expired: false,
@@ -80,7 +76,7 @@ fn simple_binary_km() -> (model::Model, problem::column::Id, problem::column::Id
 #[test]
 fn run_submip_without_runner_returns_not_run() {
     let (km, x0, _) = simple_binary_km();
-    let spec = SubMipSpec::from_fixed(
+    let spec = super::SubMipSpec::from_fixed(
         vec![(x0, 0)],
         heur::CandidateSource::Rins,
         Some(heur::RuleFamily::Rins),
@@ -89,10 +85,10 @@ fn run_submip_without_runner_returns_not_run() {
     let lp_pol = policy::LpBridgePolicy::default();
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
 
-    let out = run_submip_with_extras(
+    let out = super::run_submip_with_extras(
         &km,
         &spec,
-        SubMipExtraInput::default(),
+        super::SubMipExtraInput::default(),
         &heur_pol,
         &lp_pol,
         None,
@@ -102,16 +98,16 @@ fn run_submip_without_runner_returns_not_run() {
     assert!(out.candidate.is_none());
     assert_eq!(out.lp_solves, 0);
     assert!(!out.presolve_infeasible);
-    assert_eq!(out.reach, SubMipReach::NotRun);
+    assert_eq!(out.reach, super::SubMipReach::NotRun);
 
-    let cand = run_submip(&km, &spec, &heur_pol, &lp_pol, None, &mut clk).expect("ok");
+    let cand = super::run_submip(&km, &spec, &heur_pol, &lp_pol, None, &mut clk).expect("ok");
     assert!(cand.is_none());
 }
 
 #[test]
 fn run_submip_dispatches_to_mock_runner_and_strips_nested_runner() {
     let (km, x0, _) = simple_binary_km();
-    let spec = SubMipSpec::from_fixed(
+    let spec = super::SubMipSpec::from_fixed(
         vec![(x0, 0)],
         heur::CandidateSource::Rins,
         Some(heur::RuleFamily::Rins),
@@ -121,15 +117,15 @@ fn run_submip_dispatches_to_mock_runner_and_strips_nested_runner() {
     let lp_pol = policy::LpBridgePolicy::default();
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
 
-    let extras = SubMipExtraInput::default().with_sub_solver(Some(&runner));
-    let out =
-        run_submip_with_extras(&km, &spec, extras, &heur_pol, &lp_pol, None, &mut clk).expect("ok");
+    let extras = super::SubMipExtraInput::default().with_sub_solver(Some(&runner));
+    let out = super::run_submip_with_extras(&km, &spec, extras, &heur_pol, &lp_pol, None, &mut clk)
+        .expect("ok");
     assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
     assert_eq!(runner.saw_nested_runner.load(Ordering::Relaxed), 0);
     assert_eq!(out.lp_solves, 3);
     assert!(matches!(
         out.reach,
-        SubMipReach::RootSolved {
+        super::SubMipReach::RootSolved {
             after_root_sub_ticks: 10,
             ..
         }
@@ -139,14 +135,15 @@ fn run_submip_dispatches_to_mock_runner_and_strips_nested_runner() {
     let mut disabled = heur_pol;
     disabled.submip.enabled = policy::Switch::Off;
     let out_off =
-        run_submip_with_extras(&km, &spec, extras, &disabled, &lp_pol, None, &mut clk).expect("ok");
+        super::run_submip_with_extras(&km, &spec, extras, &disabled, &lp_pol, None, &mut clk)
+            .expect("ok");
     assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(out_off.reach, SubMipReach::NotRun);
+    assert_eq!(out_off.reach, super::SubMipReach::NotRun);
 
     // Cancelled token short-circuits before calling the runner.
     let cancel = clock::CancelToken::new();
     cancel.cancel();
-    let out_cancel = run_submip_with_extras(
+    let out_cancel = super::run_submip_with_extras(
         &km,
         &spec,
         extras,
@@ -157,7 +154,7 @@ fn run_submip_dispatches_to_mock_runner_and_strips_nested_runner() {
     )
     .expect("ok");
     assert_eq!(runner.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(out_cancel.reach, SubMipReach::NotRun);
+    assert_eq!(out_cancel.reach, super::SubMipReach::NotRun);
 }
 
 #[test]
@@ -169,49 +166,49 @@ fn linear_row_implied_redundancy_detects_always_satisfied_rows() {
     let sub1 = problem::column::Id::new(1);
 
     assert_eq!(
-        classify_linear_row(
+        build::classify_linear_row(
             &lower_dense,
             &upper_dense,
             &new_to_old,
             &[(sub0, 1), (sub1, 1)],
             domain::Range::AtMost(2),
         ),
-        RowActivityStatus::Redundant,
+        build::RowActivityStatus::Redundant,
     );
     assert_eq!(
-        classify_linear_row(
+        build::classify_linear_row(
             &lower_dense,
             &upper_dense,
             &new_to_old,
             &[(sub0, 1), (sub1, 1)],
             domain::Range::AtMost(1),
         ),
-        RowActivityStatus::Active,
+        build::RowActivityStatus::Active,
     );
 
     let tightened_upper = [domain::Endpoint::Finite(0), domain::Endpoint::Finite(1)];
     assert_eq!(
-        classify_linear_row(
+        build::classify_linear_row(
             &lower_dense,
             &tightened_upper,
             &new_to_old,
             &[(sub0, 1), (sub1, 1)],
             domain::Range::AtMost(1),
         ),
-        RowActivityStatus::Redundant,
+        build::RowActivityStatus::Redundant,
     );
 
     let open_lower = [domain::Endpoint::Finite(9), domain::Endpoint::Finite(0)];
     let open_upper = [domain::Endpoint::Free, domain::Endpoint::Finite(1)];
     assert_eq!(
-        classify_linear_row(
+        build::classify_linear_row(
             &open_lower,
             &open_upper,
             &new_to_old,
             &[(sub0, 10), (sub1, 1)],
             domain::Range::Equal(0),
         ),
-        RowActivityStatus::Infeasible,
+        build::RowActivityStatus::Infeasible,
     );
 }
 
@@ -246,7 +243,7 @@ fn build_sub_model_returns_none_when_fixed_and_tightened_bounds_leave_row_infeas
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
     let heur_pol = policy::HeurPolicy::default();
 
-    let spec = SubMipSpec {
+    let spec = super::SubMipSpec {
         fixed_integers: vec![(z, 0)],
         tightened_bounds: vec![(x0, domain::Side::Lower, 9)],
         extra_rows: Vec::new(),
@@ -255,11 +252,11 @@ fn build_sub_model_returns_none_when_fixed_and_tightened_bounds_leave_row_infeas
         source: heur::CandidateSource::Rins,
         rule: Some(heur::RuleFamily::Rins),
         active_slot: 0,
-        stop_mode: SubMipStopMode::ContinueImproving,
+        stop_mode: super::SubMipStopMode::ContinueImproving,
     };
 
     let mut frame = clk.push_frame(heur_pol.submip.submip_work_cap.as_cap());
-    let built = build_sub_model(&km, &spec, &[], &mut frame).expect("build ok");
+    let built = build::build_sub_model(&km, &spec, &[], &mut frame).expect("build ok");
     let _ = frame.finish();
     assert!(built.is_none());
 }
@@ -287,7 +284,7 @@ fn build_sub_model_enforces_cutoff_bound_for_pure_int_and_continuous_objectives(
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
 
     // Fixing x0 = 0 leaves 5*x1 >= 5 alongside the injected strict cutoff row 5*x1 <= 4.
-    let spec_tie = SubMipSpec {
+    let spec_tie = super::SubMipSpec {
         fixed_integers: vec![(x0, 0)],
         tightened_bounds: Vec::new(),
         extra_rows: Vec::new(),
@@ -296,16 +293,16 @@ fn build_sub_model_enforces_cutoff_bound_for_pure_int_and_continuous_objectives(
         source: heur::CandidateSource::Rins,
         rule: Some(heur::RuleFamily::Rins),
         active_slot: 0,
-        stop_mode: SubMipStopMode::ContinueImproving,
+        stop_mode: super::SubMipStopMode::ContinueImproving,
     };
     let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let proj_tie = ProjectedSubModel::build(&km, &spec_tie, &[], &mut frame)
+    let proj_tie = super::ProjectedSubModel::build(&km, &spec_tie, &[], &mut frame)
         .expect("ok")
         .expect("single-row activity overlaps until propagation");
     let _ = frame.finish();
     assert!(proj_tie.is_cutoff_exact_strict(&km, &spec_tie));
     assert_eq!(
-        compute_cutoff_bound_i64(&km, &proj_tie.fixed_dense, &spec_tie),
+        build::compute_cutoff_bound_i64(&km, &proj_tie.fixed_dense, &spec_tie),
         Some(4)
     );
     let has_cutoff_row = proj_tie
@@ -321,28 +318,28 @@ fn build_sub_model_enforces_cutoff_bound_for_pure_int_and_continuous_objectives(
     assert!(has_cutoff_row);
 
     // Fixing x0 = 0 and tightening x1 >= 1 makes the strict cutoff row 5*x1 <= 4 infeasible at build time.
-    let spec_infeas = SubMipSpec {
+    let spec_infeas = super::SubMipSpec {
         tightened_bounds: vec![(x1, domain::Side::Lower, 1)],
         ..spec_tie.clone()
     };
     let mut frame_inf = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let built_inf = build_sub_model(&km, &spec_infeas, &[], &mut frame_inf).expect("ok");
+    let built_inf = build::build_sub_model(&km, &spec_infeas, &[], &mut frame_inf).expect("ok");
     let _ = frame_inf.finish();
     assert!(built_inf.is_none());
 
     // With cutoff 6, x1 <= 1 remains feasible and is marked exact-strict.
-    let spec_ok = SubMipSpec {
+    let spec_ok = super::SubMipSpec {
         cutoff_objective_upper: Some(number::Rational::from(6_i64)),
         ..spec_tie
     };
     let mut frame2 = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let proj = ProjectedSubModel::build(&km, &spec_ok, &[], &mut frame2)
+    let proj = super::ProjectedSubModel::build(&km, &spec_ok, &[], &mut frame2)
         .expect("ok")
         .expect("feasible");
     let _ = frame2.finish();
     assert!(proj.is_cutoff_exact_strict(&km, &spec_ok));
     assert_eq!(
-        compute_cutoff_bound_i64(&km, &proj.fixed_dense, &spec_ok),
+        build::compute_cutoff_bound_i64(&km, &proj.fixed_dense, &spec_ok),
         Some(5)
     );
 }
@@ -351,26 +348,32 @@ fn build_sub_model_enforces_cutoff_bound_for_pure_int_and_continuous_objectives(
 fn submip_presolve_budget_scales_with_nnz() {
     let cap_1024 = policy::DetBudget::from_ticks(1_024).sub_ticks();
     assert_eq!(
-        submip_presolve_cap_sub_ticks(cap_1024, 20),
+        super::submip_presolve_cap_sub_ticks(cap_1024, 20),
         clock::DetClock::work_units_to_sub_ticks(32_768)
     );
     assert_eq!(
-        submip_presolve_cap_sub_ticks(cap_1024, 5_000),
+        super::submip_presolve_cap_sub_ticks(cap_1024, 5_000),
         clock::DetClock::work_units_to_sub_ticks(40_000)
     );
     let cap_64 = policy::DetBudget::from_ticks(64).sub_ticks();
-    assert_eq!(submip_presolve_cap_sub_ticks(cap_64, 20_000), cap_64 / 4);
     assert_eq!(
-        submip_presolve_cap_sub_ticks(cap_1024, 20_000),
+        super::submip_presolve_cap_sub_ticks(cap_64, 20_000),
+        cap_64 / 4
+    );
+    assert_eq!(
+        super::submip_presolve_cap_sub_ticks(cap_1024, 20_000),
         clock::DetClock::work_units_to_sub_ticks(160_000)
     );
     let tiny_cap_in = policy::DetBudget::from_ticks(1).sub_ticks();
     assert_eq!(
-        submip_presolve_cap_sub_ticks(tiny_cap_in, 5_000),
+        super::submip_presolve_cap_sub_ticks(tiny_cap_in, 5_000),
         tiny_cap_in / 4
     );
     assert_eq!(
-        submip_presolve_cap_sub_ticks(policy::DetBudget::from_ticks(10_000).sub_ticks(), 100_000,),
+        super::submip_presolve_cap_sub_ticks(
+            policy::DetBudget::from_ticks(10_000).sub_ticks(),
+            100_000,
+        ),
         clock::DetClock::work_units_to_sub_ticks(524_288)
     );
 }
@@ -405,7 +408,7 @@ fn compute_cutoff_bound_respects_offsets_and_continuous_objectives() {
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
 
     let cutoff_val = number::Rational::new(21_i128, 2_i128).expect("rational");
-    let spec_cutoff = SubMipSpec {
+    let spec_cutoff = super::SubMipSpec {
         fixed_integers: vec![(x1, 1)],
         tightened_bounds: Vec::new(),
         extra_rows: Vec::new(),
@@ -414,16 +417,16 @@ fn compute_cutoff_bound_respects_offsets_and_continuous_objectives() {
         source: heur::CandidateSource::Rins,
         rule: Some(heur::RuleFamily::Rins),
         active_slot: 0,
-        stop_mode: SubMipStopMode::ContinueImproving,
+        stop_mode: super::SubMipStopMode::ContinueImproving,
     };
     let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let proj = ProjectedSubModel::build(&km, &spec_cutoff, &[], &mut frame)
+    let proj = super::ProjectedSubModel::build(&km, &spec_cutoff, &[], &mut frame)
         .expect("ok")
         .expect("feasible");
     let _ = frame.finish();
     // 21/2 - (offset 4 + fixed 5*1) = 3/2 -> ceil 2 (non-strict due to continuous z).
     assert_eq!(
-        compute_cutoff_bound_i64(&km, &proj.fixed_dense, &spec_cutoff),
+        build::compute_cutoff_bound_i64(&km, &proj.fixed_dense, &spec_cutoff),
         Some(2)
     );
     assert!(!proj.is_cutoff_exact_strict(&km, &spec_cutoff));
@@ -436,17 +439,17 @@ fn compute_cutoff_bound_respects_offsets_and_continuous_objectives() {
     });
     assert!(has_cutoff_row);
 
-    let spec_override = SubMipSpec {
+    let spec_override = super::SubMipSpec {
         override_objective: Some(vec![(x0, 1_i64)]),
         ..spec_cutoff
     };
     let mut frame_ovr = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let proj_ovr = ProjectedSubModel::build(&km, &spec_override, &[], &mut frame_ovr)
+    let proj_ovr = super::ProjectedSubModel::build(&km, &spec_override, &[], &mut frame_ovr)
         .expect("ok")
         .expect("feasible");
     let _ = frame_ovr.finish();
     assert_eq!(
-        compute_cutoff_bound_i64(&km, &proj_ovr.fixed_dense, &spec_override),
+        build::compute_cutoff_bound_i64(&km, &proj_ovr.fixed_dense, &spec_override),
         None
     );
     assert!(!proj_ovr.is_cutoff_exact_strict(&km, &spec_override));
@@ -476,7 +479,7 @@ fn compute_cutoff_bound_uses_strict_int_minus_one_only_on_pure_int_last_level() 
     let km = model::Model::from_problem(&prob).expect("km");
     let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
 
-    let mut spec = SubMipSpec {
+    let mut spec = super::SubMipSpec {
         fixed_integers: vec![(x0, 1)],
         tightened_bounds: Vec::new(),
         extra_rows: Vec::new(),
@@ -485,16 +488,16 @@ fn compute_cutoff_bound_uses_strict_int_minus_one_only_on_pure_int_last_level() 
         source: heur::CandidateSource::Rins,
         rule: Some(heur::RuleFamily::Rins),
         active_slot: 0,
-        stop_mode: SubMipStopMode::ContinueImproving,
+        stop_mode: super::SubMipStopMode::ContinueImproving,
     };
     let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let proj = ProjectedSubModel::build(&km, &spec, &[], &mut frame)
+    let proj = super::ProjectedSubModel::build(&km, &spec, &[], &mut frame)
         .expect("ok")
         .expect("feasible");
     let _ = frame.finish();
     // 14 - (offset 5 + fixed 2*1) = 7 -> strict int minus 1 = 6.
     assert_eq!(
-        compute_cutoff_bound_i64(&km, &proj.fixed_dense, &spec),
+        build::compute_cutoff_bound_i64(&km, &proj.fixed_dense, &spec),
         Some(6)
     );
     assert!(proj.is_cutoff_exact_strict(&km, &spec));
@@ -508,7 +511,7 @@ fn compute_cutoff_bound_uses_strict_int_minus_one_only_on_pure_int_last_level() 
 
     spec.override_objective = Some(vec![(x1, 1_i64)]);
     assert_eq!(
-        compute_cutoff_bound_i64(&km, &proj.fixed_dense, &spec),
+        build::compute_cutoff_bound_i64(&km, &proj.fixed_dense, &spec),
         None
     );
     assert!(!proj.is_cutoff_exact_strict(&km, &spec));
@@ -532,17 +535,17 @@ fn compute_cutoff_bound_uses_strict_int_minus_one_only_on_pure_int_last_level() 
     .expect("l1");
     let eprob = eb.build().expect("eprob");
     let ekm = model::Model::from_problem(&eprob).expect("ekm");
-    let espec = SubMipSpec {
+    let espec = super::SubMipSpec {
         fixed_integers: Vec::new(),
         ..spec.clone()
     };
     let mut eframe = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let eproj = ProjectedSubModel::build(&ekm, &espec, &[], &mut eframe)
+    let eproj = super::ProjectedSubModel::build(&ekm, &espec, &[], &mut eframe)
         .expect("ok")
         .expect("feasible");
     let _ = eframe.finish();
     assert_eq!(
-        compute_cutoff_bound_i64(&ekm, &eproj.fixed_dense, &espec),
+        build::compute_cutoff_bound_i64(&ekm, &eproj.fixed_dense, &espec),
         Some(14)
     );
     assert!(!eproj.is_cutoff_exact_strict(&ekm, &espec));
@@ -560,12 +563,12 @@ fn compute_cutoff_bound_uses_strict_int_minus_one_only_on_pure_int_last_level() 
     let cprob = cb.build().expect("cprob");
     let ckm = model::Model::from_problem(&cprob).expect("ckm");
     let mut cframe = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let cproj = ProjectedSubModel::build(&ckm, &espec, &[], &mut cframe)
+    let cproj = super::ProjectedSubModel::build(&ckm, &espec, &[], &mut cframe)
         .expect("ok")
         .expect("feasible");
     let _ = cframe.finish();
     assert_eq!(
-        compute_cutoff_bound_i64(&ckm, &cproj.fixed_dense, &espec),
+        build::compute_cutoff_bound_i64(&ckm, &cproj.fixed_dense, &espec),
         Some(14)
     );
     assert!(!cproj.is_cutoff_exact_strict(&ckm, &espec));

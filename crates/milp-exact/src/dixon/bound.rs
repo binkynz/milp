@@ -1,7 +1,5 @@
 //! Adaptive Hadamard-derived step ceilings for bounded p-adic Dixon lifting.
 
-use num_bigint::BigInt;
-
 use super::reconstruct;
 
 const MIN_STEP_CAP: usize = 16;
@@ -28,7 +26,7 @@ impl ScaledAcc {
         Self { mantissa, shift }
     }
 
-    fn from_abs_bigint(val: &BigInt) -> Self {
+    fn from_abs_bigint(val: &num_bigint::BigInt) -> Self {
         let bits = val.bits();
         if bits == 0 {
             return Self::default();
@@ -175,7 +173,7 @@ fn normalize_prod_ceil(val: u128) -> (u128, u64) {
 pub(super) fn compute_max_steps_i64(
     unknowns: usize,
     rows: &[Vec<(u32, i64)>],
-    rhs: &[BigInt],
+    rhs: &[num_bigint::BigInt],
 ) -> usize {
     let mut row_prod = NormProductBound::one();
     let mut col_sq = vec![ScaledAcc::default(); unknowns];
@@ -225,8 +223,8 @@ pub(super) fn compute_max_steps_i64(
 
 pub(super) fn compute_max_steps_big(
     unknowns: usize,
-    rows: &[Vec<(u32, BigInt)>],
-    rhs: &[BigInt],
+    rows: &[Vec<(u32, num_bigint::BigInt)>],
+    rhs: &[num_bigint::BigInt],
 ) -> usize {
     let mut row_prod = NormProductBound::one();
     let mut col_sq = vec![ScaledAcc::default(); unknowns];
@@ -278,7 +276,7 @@ fn hadamard_step_ceiling(
     unknowns: usize,
     row_prod: NormProductBound,
     col_prod: NormProductBound,
-    rhs: &[BigInt],
+    rhs: &[num_bigint::BigInt],
 ) -> usize {
     let mut b_l1 = ScaledAcc::default();
     let mut b_l2_sq = ScaledAcc::default();

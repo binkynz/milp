@@ -10,8 +10,6 @@ use milp_exact::number;
 use milp_model::kernel::cut_proof as pf;
 use milp_model::policy;
 
-use super::BoundSides;
-
 pub(super) fn update_proof_for_coarsening(
     proof: &pf::CutProof,
     div: i128,
@@ -76,7 +74,7 @@ pub(super) fn update_proof_for_coarsening(
 
 fn col_bound_for_scope(
     col: &column::Column,
-    sides: Option<&BoundSides>,
+    sides: Option<&super::BoundSides>,
     is_global: bool,
     side: domain::Side,
 ) -> Option<i64> {
@@ -101,7 +99,7 @@ fn col_bound_for_scope(
 /// linear/Chvátal-Gomory rule enforced by the VIPR proof generator.
 pub(crate) fn is_combined_proof_certifiable(
     problem: &problem::Problem,
-    bound_sides: &[BoundSides],
+    bound_sides: &[super::BoundSides],
     proof_validity: validity::Validity,
     terms: &[(column::Id, i128)],
     upper: i128,
@@ -299,7 +297,7 @@ pub(crate) fn is_combined_proof_certifiable(
 /// linear or Chvátal-Gomory [`pf::CombinedProof`].
 pub(crate) fn certifiable_combined_proof(
     problem: &problem::Problem,
-    bound_sides: &[BoundSides],
+    bound_sides: &[super::BoundSides],
     proof_validity: validity::Validity,
     terms: &[(column::Id, i128)],
     upper: i128,
@@ -389,7 +387,6 @@ mod tests {
     use milp_core::space::{node, validity};
     use milp_model::kernel::{cut_proof as pf, structure};
     use milp_model::policy;
-    use milp_testkit::proptest_config;
 
     use crate::exact;
 
@@ -795,7 +792,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(proptest_config(32))]
+        #![proptest_config(milp_testkit::proptest_config(32))]
 
         #[test]
         fn cg_rounded_combined_proof_is_exact_on_single_binary_row(
