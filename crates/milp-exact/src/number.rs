@@ -152,22 +152,53 @@ impl Rational {
         }
 
         let g = rational::gcd_biguint_ref_with_scratch(&n_abs, &d_abs, scratch);
-        let (rn_abs, rd_abs) = if g.is_one() {
-            (n_abs, d_abs)
-        } else {
-            (n_abs / &g, d_abs / &g)
-        };
-        let sign = if negative {
-            num_bigint::Sign::Minus
-        } else {
-            num_bigint::Sign::Plus
-        };
-        let reduced_n = num_bigint::BigInt::from_biguint(sign, rn_abs);
-        let reduced_d = num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, rd_abs);
+        Ok(finish_reduced_bigint_parts(n_abs, d_abs, &g, negative))
+    }
 
-        Ok(Rational::from_big(num_rational::BigRational::new_raw(
-            reduced_n, reduced_d,
-        )))
+    /// Constructs a canonical reduced [`Rational`] from `numer` divided by the signed denominator
+    /// whose magnitude is cached in `fixed_gcd` (negated when `denom_is_negative` is `true`).
+    pub fn from_bigint_parts_with_fixed_denom(
+        numer: num_bigint::BigInt,
+        denom_is_negative: bool,
+        fixed_gcd: &mut rational::FixedDenomGcd,
+    ) -> Result<Self, NumericError> {
+        let d_abs = fixed_gcd.denom();
+        if d_abs.is_zero() {
+            return Err(NumericError::ZeroDenominator);
+        }
+        if numer.is_zero() {
+            return Ok(Rational::zero());
+        }
+        let negative = numer.is_negative() ^ denom_is_negative;
+        let n_abs = numer.into_parts().1;
+        if &n_abs == d_abs {
+            return Ok(if negative {
+                Rational::from(-1_i128)
+            } else {
+                Rational::one()
+            });
+        }
+        if d_abs.is_one() {
+            if let Some(n_u128) = n_abs.to_u128() {
+                return Ok(Rational::from_u128_parts_reduced(n_u128, 1, negative));
+            }
+            let signed_n = if negative {
+                num_bigint::BigInt::from_biguint(num_bigint::Sign::Minus, n_abs)
+            } else {
+                num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, n_abs)
+            };
+
+            return Ok(Rational::from_big(num_rational::BigRational::from_integer(
+                signed_n,
+            )));
+        }
+        if let (Some(n_u128), Some(d_u128)) = (n_abs.to_u128(), d_abs.to_u128()) {
+            return Ok(Rational::from_u128_parts(n_u128, d_u128, negative));
+        }
+
+        let g = fixed_gcd.gcd(&n_abs);
+        let d_abs = fixed_gcd.denom().clone();
+        Ok(finish_reduced_bigint_parts(n_abs, d_abs, &g, negative))
     }
 
     /// Converts a [`num_rational::BigRational`] into a canonical [`Rational`], normalizing inline whenever both
@@ -514,4 +545,26 @@ impl Rational {
 
         Some(Rational::from_u128_parts_reduced(num, den, negative))
     }
+}
+
+fn finish_reduced_bigint_parts(
+    n_abs: num_bigint::BigUint,
+    d_abs: num_bigint::BigUint,
+    g: &num_bigint::BigUint,
+    negative: bool,
+) -> Rational {
+    let (rn_abs, rd_abs) = if g.is_one() {
+        (n_abs, d_abs)
+    } else {
+        (n_abs / g, d_abs / g)
+    };
+    let sign = if negative {
+        num_bigint::Sign::Minus
+    } else {
+        num_bigint::Sign::Plus
+    };
+    let reduced_n = num_bigint::BigInt::from_biguint(sign, rn_abs);
+    let reduced_d = num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, rd_abs);
+
+    Rational::from_big(num_rational::BigRational::new_raw(reduced_n, reduced_d))
 }

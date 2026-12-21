@@ -1,8 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
 use milp_core::{clock, raw, scale as core_scale};
 use milp_exact::number;
-use milp_simplex::{model as simplex_model, policy as simplex_policy};
+use milp_simplex::{
+    model as simplex_model, policy as simplex_policy, presolve as simplex_presolve,
+};
 
 use crate::polish;
 
@@ -96,4 +101,282 @@ fn build_presolved_optimal_solution_returns_overflow_on_zero_col_scale() {
     )
     .expect_err("zero col scale must fail closed with Overflow");
     assert_eq!(err, crate::LpError::Overflow);
+}
+
+fn term_coeff(val: i64) -> simplex_model::term::Coefficient {
+    simplex_model::term::Coefficient::new(val).unwrap()
+}
+
+fn col_bounds(lo: i64, hi: i64) -> simplex_model::column::Bounds {
+    simplex_model::column::Bounds::new(lo, hi).unwrap()
+}
+
+fn terms(
+    pairs: impl IntoIterator<Item = (simplex_model::column::Id, i64)>,
+) -> simplex_model::term::Terms {
+    simplex_model::term::Terms::new(pairs.into_iter().map(|(c, v)| (c, term_coeff(v)))).unwrap()
+}
+
+#[test]
+fn abs_rem_and_reduce_quotient_handle_i64_min_and_negative_values() {
+    let min_u64 = NonZeroU64::new(i64::MIN.unsigned_abs()).unwrap();
+    let six = NonZeroU64::new(6).unwrap();
+    assert_eq!(super::abs_rem_u64(&num_bigint::BigInt::from(0), min_u64), 0);
+    assert_eq!(
+        super::abs_rem_u64(&num_bigint::BigInt::from(-1), min_u64),
+        1
+    );
+    assert_eq!(
+        super::abs_rem_u64(&num_bigint::BigInt::from(i64::MIN), min_u64),
+        0
+    );
+
+    let neg_half = -(num_bigint::BigInt::from(3_u64) * num_bigint::BigInt::from(1_u64 << 62));
+    let (acc_red, k_red) = super::reduce_quotient(neg_half.clone(), min_u64);
+    assert_eq!(acc_red, num_bigint::BigInt::from(-3_i64));
+    assert_eq!(k_red, 2);
+    assert_eq!(
+        num_rational::BigRational::new(acc_red, num_bigint::BigInt::from(k_red)),
+        num_rational::BigRational::new(neg_half, num_bigint::BigInt::from(min_u64.get()))
+    );
+
+    let neg_two_sixths = num_bigint::BigInt::from(-10_i64);
+    let (red_n, red_d) = super::reduce_quotient(neg_two_sixths, six);
+    assert_eq!(red_n, num_bigint::BigInt::from(-5_i64));
+    assert_eq!(red_d, 3);
+
+    let wide = -(num_bigint::BigInt::from(1_u64) << 130_u32) - num_bigint::BigInt::from(2_u64);
+    let (wide_n, wide_d) = super::reduce_quotient(wide.clone(), six);
+    assert_eq!(wide_d, 1);
+    assert_eq!(wide_n * 6_u64, wide);
+
+    let wide_part =
+        -((num_bigint::BigInt::from(1_u64) << 130_u32) + num_bigint::BigInt::from(6_u64));
+    let (wp_n, wp_d) = super::reduce_quotient(wide_part.clone(), six);
+    assert_eq!(wp_d, 3);
+    assert_eq!(
+        num_rational::BigRational::new(wp_n, num_bigint::BigInt::from(wp_d)),
+        num_rational::BigRational::new(wide_part, num_bigint::BigInt::from(6_u64))
+    );
+}
+
+#[test]
+fn postsolve_substituted_scaled_col_reduces_gcd_and_matches_exact_fraction() {
+    let mut b = simplex_model::builder::Builder::new();
+    let s = b.column(col_bounds(-10, 10)).unwrap();
+    let x = b.column(col_bounds(0, 10)).unwrap();
+    let y = b.column(col_bounds(0, 10)).unwrap();
+    // 6 s + x + y = 3 -> s = (3 - x - y) / 6; with x = 4, y = 1 -> acc = -2, gcd(|-2|, 6) = 2.
+    b.row(
+        terms([(s, 6), (x, 1), (y, 1)]),
+        simplex_model::row::Range::Equal(3),
+    )
+    .unwrap();
+    b.row(
+        terms([(x, 1), (y, 1)]),
+        simplex_model::row::Range::AtLeast(1),
+    )
+    .unwrap();
+    b.row(
+        terms([(x, 1), (y, -1)]),
+        simplex_model::row::Range::AtMost(5),
+    )
+    .unwrap();
+    let (b, _) = b.objective(terms([(s, 6), (x, 2), (y, 3)])).unwrap();
+    let model = Arc::new(b.build());
+    let simplex_presolve::Outcome::Presolved(presolved) = simplex_presolve::presolve(&model) else {
+        panic!("expected presolved");
+    };
+    assert!(presolved.stack().steps().iter().any(|step| matches!(
+        step,
+        simplex_presolve::Reduction::SubstitutedScaledCol { coeff: 6, .. }
+    )));
+
+    let rows = [
+        crate::MirrorRow {
+            terms: vec![(0, 6), (1, 1), (2, 1)],
+            range: Some(simplex_model::row::Range::Equal(3)),
+            scale: number::Rational::one(),
+        },
+        crate::MirrorRow {
+            terms: vec![(1, 1), (2, 1)],
+            range: Some(simplex_model::row::Range::AtLeast(1)),
+            scale: number::Rational::one(),
+        },
+        crate::MirrorRow {
+            terms: vec![(1, 1), (2, -1)],
+            range: Some(simplex_model::row::Range::AtMost(5)),
+            scale: number::Rational::one(),
+        },
+    ];
+    let objective = crate::MirrorObjective {
+        sense: crate::LpSense::Minimize,
+        terms: vec![(0, 6), (1, 2), (2, 3)],
+        rescale: core_scale::ObjectiveRescale::new(
+            raw::RawSense::Minimize,
+            number::Rational::one(),
+            number::Rational::zero(),
+        ),
+    };
+    let col_scales = [const { number::Rational::one() }; 3];
+    let input = super::PresolveInput {
+        model: &model,
+        policy: simplex_policy::SimplexPolicy::default(),
+        prime_bounds: &[
+            (Some(-10), Some(10)),
+            (Some(0), Some(10)),
+            (Some(0), Some(10)),
+        ],
+        rows: &rows,
+        objective: &objective,
+        col_scales: &col_scales,
+    };
+    let stack = presolved.stack();
+    let red_len = stack.col_map().iter().filter(|m| m.is_some()).count();
+    let red_for = |x_val: i64, y_val: i64| -> Vec<num_bigint::BigInt> {
+        let mut v = vec![num_bigint::BigInt::from(0_i64); red_len];
+        if let Some(rc) = stack.col_map().get(1).copied().flatten()
+            && let Some(slot) = v.get_mut(rc.get() as usize)
+        {
+            *slot = num_bigint::BigInt::from(x_val);
+        }
+        if let Some(rc) = stack.col_map().get(2).copied().flatten()
+            && let Some(slot) = v.get_mut(rc.get() as usize)
+        {
+            *slot = num_bigint::BigInt::from(y_val);
+        }
+        v
+    };
+    let expected_red_obj = |orig_obj: i64| -> num_bigint::BigInt {
+        (num_bigint::BigInt::from(orig_obj) - num_bigint::BigInt::from(stack.objective_offset()))
+            / num_bigint::BigInt::from(stack.objective_gcd())
+    };
+    // Positive acc: (x, y) = (0, 1) -> acc = 2, k = 6, gcd(2, 6) = 2, k_red = 3, s = 1/3.
+    let red_nums_pos = red_for(0, 1);
+    let common_den = num_bigint::BigInt::from(1_i64);
+    let (obj_pos, primals_pos) = super::postsolve_and_verify(
+        &input,
+        stack,
+        &red_nums_pos,
+        &expected_red_obj(5),
+        &common_den,
+    )
+    .expect("postsolve must succeed with gcd(2, 6) = 2");
+    assert_eq!(
+        primals_pos.first(),
+        Some(&number::Rational::new(1, 3).unwrap())
+    );
+    assert_eq!(primals_pos.get(1), Some(&number::Rational::from(0_i128)));
+    assert_eq!(primals_pos.get(2), Some(&number::Rational::from(1_i128)));
+    assert_eq!(obj_pos, number::Rational::from(5_i128));
+
+    // Negative acc: (x, y) = (4, 1) -> acc = -2, k = 6, gcd(|-2|, 6) = 2, k_red = 3, s = -1/3.
+    let red_nums_neg = red_for(4, 1);
+    let (obj_neg, primals_neg) = super::postsolve_and_verify(
+        &input,
+        stack,
+        &red_nums_neg,
+        &expected_red_obj(9),
+        &common_den,
+    )
+    .expect("postsolve must succeed with negative acc and gcd(|-2|, 6) = 2");
+    assert_eq!(
+        primals_neg.first(),
+        Some(&number::Rational::new(-1, 3).unwrap())
+    );
+    assert_eq!(primals_neg.get(1), Some(&number::Rational::from(4_i128)));
+    assert_eq!(primals_neg.get(2), Some(&number::Rational::from(1_i128)));
+    assert_eq!(obj_neg, number::Rational::from(9_i128));
+}
+
+#[test]
+fn postsolve_parallel_scaled_merged_reduces_gcd_and_matches_exact_fraction() {
+    let run_case = |x_hi: i64, y_lo: i64, expected_x: i128, expected_y: (i128, i128)| {
+        let mut b = simplex_model::builder::Builder::new();
+        let x = b.column(col_bounds(0, x_hi)).unwrap();
+        let y = b.column(col_bounds(y_lo, 4)).unwrap();
+        let w = b.column(col_bounds(0, 5)).unwrap();
+        // A_y = 6 * A_x and c_y = 6 * c_x.
+        b.row(
+            terms([(x, 2), (y, 12), (w, 1)]),
+            simplex_model::row::Range::AtLeast(6),
+        )
+        .unwrap();
+        b.row(
+            terms([(x, -1), (y, -6), (w, 1)]),
+            simplex_model::row::Range::AtMost(1),
+        )
+        .unwrap();
+        let (b, _) = b.objective(terms([(x, 2), (y, 12), (w, 1)])).unwrap();
+        let model = Arc::new(b.build());
+        let simplex_presolve::Outcome::Presolved(presolved) = simplex_presolve::presolve(&model)
+        else {
+            panic!("expected presolved");
+        };
+        assert!(presolved.stack().steps().iter().any(|step| matches!(
+            step,
+            simplex_presolve::Reduction::ParallelScaledMerged { scale, .. } if scale.get() == 6
+        )));
+
+        let rows = [
+            crate::MirrorRow {
+                terms: vec![(0, 2), (1, 12), (2, 1)],
+                range: Some(simplex_model::row::Range::AtLeast(6)),
+                scale: number::Rational::one(),
+            },
+            crate::MirrorRow {
+                terms: vec![(0, -1), (1, -6), (2, 1)],
+                range: Some(simplex_model::row::Range::AtMost(1)),
+                scale: number::Rational::one(),
+            },
+        ];
+        let objective = crate::MirrorObjective {
+            sense: crate::LpSense::Minimize,
+            terms: vec![(0, 2), (1, 12), (2, 1)],
+            rescale: core_scale::ObjectiveRescale::new(
+                raw::RawSense::Minimize,
+                number::Rational::one(),
+                number::Rational::zero(),
+            ),
+        };
+        let col_scales = [const { number::Rational::one() }; 3];
+        let input = super::PresolveInput {
+            model: &model,
+            policy: simplex_policy::SimplexPolicy::default(),
+            prime_bounds: &[
+                (Some(0), Some(x_hi)),
+                (Some(y_lo), Some(4)),
+                (Some(0), Some(5)),
+            ],
+            rows: &rows,
+            objective: &objective,
+            col_scales: &col_scales,
+        };
+        let red_nums = [
+            num_bigint::BigInt::from(3_i64),
+            num_bigint::BigInt::from(4_i64),
+        ];
+        let common_den = num_bigint::BigInt::from(1_i64);
+        let red_obj = num_bigint::BigInt::from(10_i64);
+        let (obj, primals) = super::postsolve_and_verify(
+            &input,
+            presolved.stack(),
+            &red_nums,
+            &red_obj,
+            &common_den,
+        )
+        .expect("postsolve must succeed with gcd(|rem|, 6) = 2");
+        assert_eq!(primals.first(), Some(&number::Rational::from(expected_x)));
+        assert_eq!(
+            primals.get(1),
+            Some(&number::Rational::new(expected_y.0, expected_y.1).unwrap())
+        );
+        assert_eq!(primals.get(2), Some(&number::Rational::from(4_i128)));
+        assert_eq!(obj, number::Rational::from(10_i128));
+    };
+
+    // Positive rem: (z, w) = (3, 4), x in [0, 1], y in [0, 4] -> x = 1, rem = 2, y = 1/3.
+    run_case(1, 0, 1, (1, 3));
+    // Negative rem: (z, w) = (3, 4), x in [0, 5], y in [-1, 4] -> x = 5, rem = -2, y = -1/3.
+    run_case(5, -1, 5, (-1, 3));
 }

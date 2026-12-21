@@ -349,7 +349,8 @@ fn verify_duals_big(
                 }
             }
 
-            let mut gcd_scratch = rational::GcdScratch::new();
+            let mut fixed_gcd = rational::FixedDenomGcd::new(y_den.magnitude());
+            let y_den_neg = y_den.is_negative();
             let mut duals_min = vec![number::Rational::zero(); ctx.rows.len()];
             for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
                 if y.is_zero() {
@@ -357,7 +358,12 @@ fn verify_duals_big(
                 }
                 let r_idx = usize::try_from(r_slot).ok()?;
                 if let Some(dst) = duals_min.get_mut(r_idx) {
-                    *dst = super::rational_from_big_pair_with_scratch(y, y_den, &mut gcd_scratch)?;
+                    *dst = number::Rational::from_bigint_parts_with_fixed_denom(
+                        y.clone(),
+                        y_den_neg,
+                        &mut fixed_gcd,
+                    )
+                    .ok()?;
                 }
             }
             let reduced_costs_min = at_y
@@ -370,11 +376,12 @@ fn verify_duals_big(
                     } else if rc_num.is_zero() {
                         Some(number::Rational::zero())
                     } else {
-                        super::rational_from_owned_big_pair_with_scratch(
+                        number::Rational::from_bigint_parts_with_fixed_denom(
                             rc_num,
-                            y_den,
-                            &mut gcd_scratch,
+                            y_den_neg,
+                            &mut fixed_gcd,
                         )
+                        .ok()
                     }
                 })
                 .collect::<Option<Vec<_>>>()?;

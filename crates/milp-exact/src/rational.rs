@@ -297,6 +297,67 @@ impl GcdScratch {
     }
 }
 
+/// Call-frame-local GCD workspace caching the trailing-zero shift and shifted odd limbs of a
+/// fixed shared denominator across a batch of numerators.
+#[derive(Clone, Debug)]
+pub struct FixedDenomGcd {
+    denom_abs: num_bigint::BigUint,
+    denom_tz: u64,
+    denom_odd: Vec<u64>,
+    scratch: GcdScratch,
+}
+
+impl FixedDenomGcd {
+    /// Precomputes the trailing-zero shift and odd limbs for `denom`.
+    #[must_use]
+    pub fn new(denom: &num_bigint::BigUint) -> Self {
+        let mut denom_odd = Vec::new();
+        let denom_tz = if denom.is_zero() {
+            0
+        } else {
+            let tz = denom.trailing_zeros().unwrap_or(0);
+            load_shifted_limbs(denom, tz, &mut denom_odd);
+            tz
+        };
+        Self {
+            denom_abs: denom.clone(),
+            denom_tz,
+            denom_odd,
+            scratch: GcdScratch::new(),
+        }
+    }
+
+    /// Returns the fixed denominator magnitude cached by this helper.
+    #[must_use]
+    pub const fn denom(&self) -> &num_bigint::BigUint {
+        &self.denom_abs
+    }
+
+    /// Computes `gcd(value, denom)` reusing the cached odd limbs and scratch workspace.
+    #[must_use]
+    pub fn gcd(&mut self, value: &num_bigint::BigUint) -> num_bigint::BigUint {
+        if self.denom_odd.is_empty() {
+            return value.clone();
+        }
+        if value.is_zero() {
+            return self.denom_abs.clone();
+        }
+        if value.is_one() || (self.denom_tz == 0 && is_one_limbs(&self.denom_odd)) {
+            return num_bigint::BigUint::one();
+        }
+        let tz_a = value.trailing_zeros().unwrap_or(0);
+        let shift = tz_a.min(self.denom_tz);
+        if is_one_limbs(&self.denom_odd) {
+            return num_bigint::BigUint::one() << shift;
+        }
+        load_shifted_limbs(value, tz_a, &mut self.scratch.a);
+        self.scratch.b.clear();
+        self.scratch.b.extend_from_slice(&self.denom_odd);
+
+        gcd_odd_limbs_with_scratch(shift, &mut self.scratch)
+    }
+}
+
 #[inline]
 fn trim_limbs(limbs: &mut Vec<u64>) {
     while limbs.last() == Some(&0) {
@@ -520,23 +581,7 @@ fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64
     trim_limbs(out);
 }
 
-pub(crate) fn gcd_biguint_ref_with_scratch(
-    a: &num_bigint::BigUint,
-    b: &num_bigint::BigUint,
-    scratch: &mut GcdScratch,
-) -> num_bigint::BigUint {
-    if a.is_zero() {
-        return b.clone();
-    }
-    if b.is_zero() {
-        return a.clone();
-    }
-    let tz_a = a.trailing_zeros().unwrap_or(0);
-    let tz_b = b.trailing_zeros().unwrap_or(0);
-    let shift = tz_a.min(tz_b);
-    load_shifted_limbs(a, tz_a, &mut scratch.a);
-    load_shifted_limbs(b, tz_b, &mut scratch.b);
-
+fn gcd_odd_limbs_with_scratch(shift: u64, scratch: &mut GcdScratch) -> num_bigint::BigUint {
     while !scratch.b.is_empty() {
         if cmp_limbs(&scratch.a, &scratch.b) == Ordering::Less {
             mem::swap(&mut scratch.a, &mut scratch.b);
@@ -574,6 +619,29 @@ pub(crate) fn gcd_biguint_ref_with_scratch(
     }
 
     limbs_to_biguint(&scratch.a) << shift
+}
+
+pub(crate) fn gcd_biguint_ref_with_scratch(
+    a: &num_bigint::BigUint,
+    b: &num_bigint::BigUint,
+    scratch: &mut GcdScratch,
+) -> num_bigint::BigUint {
+    if a.is_zero() {
+        return b.clone();
+    }
+    if b.is_zero() {
+        return a.clone();
+    }
+    if a.is_one() || b.is_one() {
+        return num_bigint::BigUint::one();
+    }
+    let tz_a = a.trailing_zeros().unwrap_or(0);
+    let tz_b = b.trailing_zeros().unwrap_or(0);
+    let shift = tz_a.min(tz_b);
+    load_shifted_limbs(a, tz_a, &mut scratch.a);
+    load_shifted_limbs(b, tz_b, &mut scratch.b);
+
+    gcd_odd_limbs_with_scratch(shift, scratch)
 }
 
 pub(crate) fn gcd_biguint_ref(
@@ -866,6 +934,57 @@ mod tests {
             .scaled_to(0),
             Some(num_bigint::BigInt::from(0))
         );
+    }
+
+    #[test]
+    fn fixed_denom_gcd_matches_ref_across_edge_cases_and_wide_gaps() {
+        let one = num_bigint::BigUint::one();
+        let zero = num_bigint::BigUint::zero();
+        let denoms = [
+            zero.clone(),
+            one.clone(),
+            num_bigint::BigUint::from(16_u64),
+            &one << 130_u32,
+            ((&one << 200_u32) + 17_u64) * 3_u64,
+            ((&one << 300_u32) + 123_456_789_u64) << 73_u32,
+            ((&one << 1024_u32) - 1_u64) * 7_u64,
+        ];
+        let nums = [
+            zero,
+            one.clone(),
+            num_bigint::BigUint::from(3_u64),
+            num_bigint::BigUint::from(24_u64),
+            &one << 12_u32,
+            &one << 130_u32,
+            &one << 350_u32,
+            ((&one << 300_u32) + 123_456_789_u64) * 5_u64,
+            ((&one << 1024_u32) - 1_u64) * 21_u64,
+            ((&one << 1400_u32) + 99_u64) << 19_u32,
+        ];
+        for den in &denoms {
+            let mut fixed = rational::FixedDenomGcd::new(den);
+            assert_eq!(fixed.denom(), den);
+            for num in &nums {
+                assert_eq!(
+                    fixed.gcd(num),
+                    rational::gcd_biguint_ref(num, den),
+                    "num={num}, den={den}"
+                );
+            }
+        }
+        // Confirm one fast path returns 1 without loading scratch limbs.
+        let mut scratch = rational::GcdScratch::new();
+        let huge = (&one << 1000_u32) + 13_u64;
+        assert_eq!(
+            rational::gcd_biguint_ref_with_scratch(&huge, &one, &mut scratch),
+            one
+        );
+        assert_eq!(
+            rational::gcd_biguint_ref_with_scratch(&one, &huge, &mut scratch),
+            one
+        );
+        assert!(scratch.a.is_empty());
+        assert!(scratch.b.is_empty());
     }
 
     proptest! {

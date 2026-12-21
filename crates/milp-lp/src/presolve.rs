@@ -6,12 +6,13 @@
 #[cfg(test)]
 mod tests;
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use num_traits::{One as _, Signed as _, Zero as _};
 
 use milp_core::{clock, raw, scale as core_scale};
-use milp_exact::number;
+use milp_exact::{integer, number, rational};
 use milp_simplex::{
     model as simplex_model, policy as simplex_policy, presolve as simplex_presolve,
     session as simplex_session, solve as simplex_solve,
@@ -467,6 +468,26 @@ fn build_presolved_optimal_solution(
     ))
 }
 
+fn abs_rem_u64(val: &num_bigint::BigInt, divisor: NonZeroU64) -> u64 {
+    let divisor = divisor.get();
+    if divisor == 1 {
+        return 0;
+    }
+    let d = u128::from(divisor);
+    let mut rem = 0_u128;
+    for limb in val.magnitude().iter_u64_digits().rev() {
+        rem = ((rem << 64) | u128::from(limb)) % d;
+    }
+    u64::try_from(rem).unwrap_or(0)
+}
+
+fn reduce_quotient(num: num_bigint::BigInt, den: NonZeroU64) -> (num_bigint::BigInt, u64) {
+    let den_u64 = den.get();
+    let g = integer::gcd_u64(abs_rem_u64(&num, den), den_u64);
+    let num_red = if g > 1 { num / g } else { num };
+    (num_red, den_u64 / g)
+}
+
 /// Uncrushes reduced integer numerators through `stack` and verifies every original bound, row,
 /// and objective identity in exact `i128`/`BigInt` arithmetic.
 #[must_use]
@@ -548,20 +569,19 @@ pub(crate) fn postsolve_and_verify(
                 if *coeff < 0 {
                     acc = -acc;
                 }
-                let k_big = num_bigint::BigInt::from(coeff.unsigned_abs());
+                let k_u64 = NonZeroU64::new(coeff.unsigned_abs())?;
+                let (acc_red, k_red) = reduce_quotient(acc, k_u64);
                 let slot = col.get() as usize;
-                if (&acc % &k_big).is_zero() {
-                    *primals.get_mut(slot)? = acc / &k_big;
-                } else {
+                if k_red > 1 {
                     for p in &mut primals {
                         if !p.is_zero() {
-                            *p *= &k_big;
+                            *p *= k_red;
                         }
                     }
-                    common_den *= &k_big;
-                    obj_scale *= &k_big;
-                    *primals.get_mut(slot)? = acc;
+                    common_den *= k_red;
+                    obj_scale *= k_red;
                 }
+                *primals.get_mut(slot)? = acc_red;
             }
             simplex_presolve::Reduction::ParallelMerged {
                 col,
@@ -590,26 +610,27 @@ pub(crate) fn postsolve_and_verify(
                 let partner_slot = partner.get() as usize;
                 let col_slot = col.get() as usize;
                 let sum_val = primals.get(partner_slot)?.clone();
-                let k_big = num_bigint::BigInt::from(scale.get());
-                let col_lo = scaled_i64(col_bounds.lower(), &common_den) * &k_big;
+                let k_u64 = scale.get();
+                let col_lo = scaled_i64(col_bounds.lower(), &common_den) * k_u64;
                 let part_hi = scaled_i64(partner_bounds.upper(), &common_den);
                 let cand = &sum_val - &col_lo;
                 let x_partner = if cand <= part_hi { cand } else { part_hi };
                 let rem = &sum_val - &x_partner;
-                if (&rem % &k_big).is_zero() {
-                    *primals.get_mut(partner_slot)? = x_partner;
-                    *primals.get_mut(col_slot)? = rem / &k_big;
-                } else {
+                let (rem_red, k_red) = reduce_quotient(rem, *scale);
+                let partner_val = if k_red > 1 {
                     for p in &mut primals {
                         if !p.is_zero() {
-                            *p *= &k_big;
+                            *p *= k_red;
                         }
                     }
-                    common_den *= &k_big;
-                    obj_scale *= &k_big;
-                    *primals.get_mut(partner_slot)? = x_partner * &k_big;
-                    *primals.get_mut(col_slot)? = rem;
-                }
+                    common_den *= k_red;
+                    obj_scale *= k_red;
+                    x_partner * k_red
+                } else {
+                    x_partner
+                };
+                *primals.get_mut(partner_slot)? = partner_val;
+                *primals.get_mut(col_slot)? = rem_red;
             }
             simplex_presolve::Reduction::ParallelRowMerged { .. } => {}
             _ => return None,
@@ -633,13 +654,14 @@ pub(crate) fn postsolve_and_verify(
         return None;
     }
 
-    let mut scratch = milp_exact::rational::GcdScratch::new();
+    let mut fixed_gcd = rational::FixedDenomGcd::new(common_den.magnitude());
     let scaled_obj =
-        verify::rational_from_owned_big_pair_with_scratch(orig_obj_num, &common_den, &mut scratch)?;
+        number::Rational::from_bigint_parts_with_fixed_denom(orig_obj_num, false, &mut fixed_gcd)
+            .ok()?;
     let scaled_primals = primals
         .into_iter()
         .map(|num| {
-            verify::rational_from_owned_big_pair_with_scratch(num, &common_den, &mut scratch)
+            number::Rational::from_bigint_parts_with_fixed_denom(num, false, &mut fixed_gcd).ok()
         })
         .collect::<Option<Vec<_>>>()?;
 

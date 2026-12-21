@@ -167,6 +167,109 @@ fn from_bigint_parts_with_scratch_covers_zero_sign_inline_and_reuse() {
 }
 
 #[test]
+fn from_bigint_parts_with_fixed_denom_covers_zero_sign_inline_and_big() {
+    let mut zero_gcd = rational::FixedDenomGcd::new(&num_bigint::BigUint::zero());
+    assert_eq!(
+        number::Rational::from_bigint_parts_with_fixed_denom(
+            num_bigint::BigInt::from(0),
+            false,
+            &mut zero_gcd,
+        ),
+        Err(number::NumericError::ZeroDenominator)
+    );
+
+    let mut one_gcd = rational::FixedDenomGcd::new(&num_bigint::BigUint::one());
+    assert_eq!(
+        number::Rational::from_bigint_parts_with_fixed_denom(
+            num_bigint::BigInt::from(1),
+            true,
+            &mut one_gcd,
+        )
+        .unwrap()
+        .as_i128(),
+        Some(-1)
+    );
+    assert_eq!(
+        number::Rational::from_bigint_parts_with_fixed_denom(
+            num_bigint::BigInt::one() << 127_u32,
+            true,
+            &mut one_gcd,
+        )
+        .unwrap()
+        .as_i128(),
+        Some(i128::MIN)
+    );
+
+    let big_den_mag = (num_bigint::BigUint::one() << 140_u32) + num_bigint::BigUint::from(19_u64);
+    let mut big_gcd = rational::FixedDenomGcd::new(&(&big_den_mag * 35_u64));
+    let big_den_neg =
+        num_bigint::BigInt::from_biguint(num_bigint::Sign::Minus, big_gcd.denom().clone());
+    assert_eq!(
+        number::Rational::from_bigint_parts_with_fixed_denom(
+            num_bigint::BigInt::zero(),
+            true,
+            &mut big_gcd,
+        )
+        .unwrap()
+        .as_ratio_i128(),
+        Some((0, 1))
+    );
+    assert_eq!(
+        number::Rational::from_bigint_parts_with_fixed_denom(
+            big_den_neg.clone(),
+            true,
+            &mut big_gcd,
+        )
+        .unwrap(),
+        number::Rational::one()
+    );
+    assert_eq!(
+        number::Rational::from_bigint_parts_with_fixed_denom(
+            -big_den_neg.clone(),
+            true,
+            &mut big_gcd,
+        )
+        .unwrap(),
+        number::Rational::from(-1_i128)
+    );
+    let n_pos = num_bigint::BigInt::from_biguint(num_bigint::Sign::Plus, &big_den_mag * 21_u64);
+    assert_eq!(
+        number::Rational::from_bigint_parts_with_fixed_denom(n_pos, true, &mut big_gcd)
+            .unwrap()
+            .as_ratio_i128(),
+        Some((-3, 5))
+    );
+
+    // u128::MAX denominator (> i128::MAX) reduces inline when reduced denom fits in i128,
+    // and stays Big when irreducible.
+    let mut u128_max_gcd = rational::FixedDenomGcd::new(&num_bigint::BigUint::from(u128::MAX));
+    let reduced = number::Rational::from_bigint_parts_with_fixed_denom(
+        num_bigint::BigInt::from(3_u64),
+        true,
+        &mut u128_max_gcd,
+    )
+    .unwrap();
+    assert_eq!(
+        reduced.as_ratio_i128(),
+        Some((-1, i128::try_from(u128::MAX / 3).unwrap()))
+    );
+    let irreducible = number::Rational::from_bigint_parts_with_fixed_denom(
+        num_bigint::BigInt::from(1_u64),
+        true,
+        &mut u128_max_gcd,
+    )
+    .unwrap();
+    assert_eq!(irreducible.as_ratio_i128(), None);
+    assert_eq!(
+        irreducible.to_big_rational(),
+        num_rational::BigRational::new(
+            num_bigint::BigInt::from(-1),
+            num_bigint::BigInt::from(u128::MAX),
+        )
+    );
+}
+
+#[test]
 fn small_and_big_eq_ord_hash_agree_after_normalization() {
     let big_one = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1));
     let huge = num_rational::BigRational::from_integer(num_bigint::BigInt::from(1) << 200);
