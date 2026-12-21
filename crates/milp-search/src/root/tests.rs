@@ -1536,3 +1536,210 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
         "Stage 4 L incumbent timestamps must be an exact prefix of 2*L"
     );
 }
+
+#[test]
+fn parallel_stage4_surplus_budget_avoids_false_work_limit_when_verify_exceeds_reserve() {
+    struct ExpensiveLazyCheck {
+        support: Vec<milp_core::problem::column::Id>,
+        charge_units: u64,
+    }
+    impl milp_core::space::lazy::LazyFamily for ExpensiveLazyCheck {
+        fn id(&self) -> milp_core::space::lazy::Id {
+            milp_core::space::lazy::Id::new(0)
+        }
+        fn capabilities(&self) -> milp_core::space::lazy::Capabilities {
+            milp_core::space::lazy::Capabilities::IntegralOnly
+        }
+        fn support(&self) -> &[milp_core::problem::column::Id] {
+            &self.support
+        }
+        fn owned(&self) -> &[milp_core::problem::column::Id] {
+            &[]
+        }
+        fn check(
+            &self,
+            _pt: &milp_core::space::Point,
+            meter: &mut milp_core::space::lazy::Meter,
+        ) -> milp_core::space::lazy::Verdict {
+            meter.charge(self.charge_units);
+            milp_core::space::lazy::Verdict::Holds
+        }
+        fn complete(
+            &self,
+            pt: &milp_core::space::Point,
+            _meter: &mut milp_core::space::lazy::Meter,
+        ) -> Option<milp_core::space::Point> {
+            Some(pt.clone())
+        }
+        fn separate(
+            &self,
+            _point: &milp_core::space::Relaxed,
+            _out: &mut Vec<milp_core::problem::constraint::LinearConstraint>,
+            _meter: &mut milp_core::space::lazy::Meter,
+        ) {
+        }
+        fn locks(
+            &self,
+            _column: milp_core::problem::column::Id,
+        ) -> Option<milp_core::space::lazy::Locks> {
+            None
+        }
+    }
+
+    let mut mb = builder::Builder::new();
+    let origin =
+        milp_core::problem::constraint::Origin::Model(milp_core::problem::constraint::Tag::new(0));
+    let vars: Vec<_> = (0..4).map(|_| mb.add_binary().expect("bin")).collect();
+    let terms: Vec<_> = vars.iter().map(|&v| (v, 1_i64)).collect();
+    mb.add_linear_domain(terms, domain::Range::Equal(1), origin)
+        .expect("eq");
+    mb.add_level(
+        objective::Sense::Minimize,
+        vars.iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(i + 1).unwrap_or(1))),
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .expect("obj");
+    let base_prob = mb.build().expect("prob");
+    let base_bundle =
+        crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(base_prob.clone()))
+            .expect("base bundle");
+    let weights = policy::MipPolicy::default().execution.family_weights();
+    let verify_reserve =
+        crate::worker_budget::stage4_verify_reserve_sub_ticks(&weights, &base_bundle.kernel_model);
+    let lazy_charge_units = verify_reserve.max(1).saturating_mul(20);
+    let fam = std::sync::Arc::new(ExpensiveLazyCheck {
+        support: vars,
+        charge_units: lazy_charge_units,
+    });
+    let prob = std::sync::Arc::new(
+        base_prob
+            .with_families(milp_core::space::lazy::Families::new(vec![fam]))
+            .expect("with lazy"),
+    );
+    let bundle = crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob))
+        .expect("bundle");
+    let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+    let lowered = std::sync::Arc::new(
+        milp_model::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"),
+    );
+
+    let role_budget = clock::DetClock::work_units_to_sub_ticks(200);
+    const ROUNDING_ONLY: &[heur::RuleFamily] = &[heur::RuleFamily::Rounding];
+    let roles = [
+        schedule::Stage4WorkerRole {
+            kind: schedule::Stage4PassKind::Constructive,
+            rules: ROUNDING_ONLY,
+            budget_sub_ticks: role_budget,
+        },
+        schedule::Stage4WorkerRole {
+            kind: schedule::Stage4PassKind::Constructive,
+            rules: ROUNDING_ONLY,
+            budget_sub_ticks: role_budget,
+        },
+    ];
+    let role_budgets: Vec<(u64, bool)> = roles
+        .iter()
+        .map(|r| (r.budget_sub_ticks, r.kind.uses_completion_headroom()))
+        .collect();
+    let planned_caps = crate::worker_budget::stage4_worker_planned_caps(
+        2,
+        &role_budgets,
+        false,
+        0,
+        verify_reserve,
+    );
+    let total_planned: u64 = planned_caps.iter().copied().sum();
+    let lazy_cost_sub = weights.charge_for(clock::CounterFamily::Propagation, lazy_charge_units);
+    assert!(
+        lazy_cost_sub > verify_reserve,
+        "test setup must make candidate verification exceed stage4_verify_reserve_sub_ticks"
+    );
+    // Finite global_rem strictly exceeds sum(planned_caps) and leaves generous room for the
+    // lazy check on both workers.
+    let finite_limit = total_planned.saturating_add(lazy_cost_sub.saturating_mul(16));
+
+    let wcount = exec::WorkerCount::new(2).expect("2 workers");
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(wcount)).expect("pool");
+    let execution = exec::Execution::Pool {
+        pool,
+        workers: wcount,
+    };
+
+    let run_par = |work_limit: Option<policy::DetBudget>| {
+        let mut mip_policy = policy::MipPolicy::default();
+        mip_policy.execution.workers = policy::WorkerCount::const_clamped(2);
+        mip_policy.execution.work_limit = work_limit;
+        let mut suite = heur::suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+        let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+        let mut best = None;
+        let mut verified = Vec::new();
+        let mut obs = search::NullObserver;
+        let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+        let mut global_metrics = milp_model::kernel::metrics::Metrics::new();
+        let primals = vec![1.0, 0.0, 0.0, 0.0];
+        let spend = super::parallel::run_parallel_stage4_workers(
+            super::parallel::Stage4ParallelContext {
+                ctx: &ctx,
+                mip_policy: &mip_policy,
+                execution: &execution,
+                exact_held: &[],
+                cancel: None,
+                relax: super::parallel::Stage4Relaxation {
+                    lowered: &lowered,
+                    warm_basis: None,
+                    final_primals: Some(&primals),
+                    root_lb: None,
+                    best_incumbent: None,
+                },
+                plan: super::parallel::Stage4WorkPlan {
+                    pool_entries: &[],
+                    roles: &roles,
+                    w_ref: role_budget,
+                    rem_stage4_comp: 0,
+                    remaining_root_cap: Some(role_budget),
+                },
+            },
+            super::heur_pass::RootIncumbentTargets {
+                suite: &mut suite,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
+                best: &mut best,
+                verified: &mut verified,
+                observer: &mut obs,
+            },
+            (&mut global_clock, &mut global_metrics),
+        )
+        .expect("parallel stage4");
+        (
+            spend,
+            best.map(|b| b.point.objective),
+            global_clock.cumulative_sub_ticks(),
+        )
+    };
+
+    let (spend_unlim, obj_unlim, clk_unlim) = run_par(None);
+    let (spend_fin, obj_fin, clk_fin) =
+        run_par(Some(policy::DetBudget::from_sub_ticks(finite_limit)));
+
+    assert!(
+        spend_unlim.total_spent_sub_ticks > total_planned,
+        "test must overrun planned_caps ({} <= {total_planned})",
+        spend_unlim.total_spent_sub_ticks
+    );
+    assert!(obj_unlim.is_some(), "expected feasible incumbent");
+    assert!(!spend_unlim.hit_global_stop);
+    assert!(
+        !spend_fin.hit_global_stop,
+        "finite global_rem > sum(planned_caps) with surplus headroom must not report false WorkLimit"
+    );
+    assert_eq!(obj_fin, obj_unlim);
+    assert_eq!(
+        spend_fin.total_spent_sub_ticks,
+        spend_unlim.total_spent_sub_ticks
+    );
+    assert_eq!(clk_fin, clk_unlim);
+}

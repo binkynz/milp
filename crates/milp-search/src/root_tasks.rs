@@ -10,8 +10,8 @@ use milp_model::kernel::{metrics, regime};
 use milp_model::lp_bridge::{basis, direct, session, verify};
 use milp_model::policy;
 
-use crate as search;
 use crate::branch::{reduced_costs, state};
+use crate::{self as search, worker_budget};
 
 /// LP outcome, basis, primal iterate, reduced costs, and optional session from a root task.
 #[derive(Default)]
@@ -41,6 +41,7 @@ pub(crate) struct RootTaskOutput {
     pub(crate) artifacts: RootTaskArtifacts,
     pub(crate) metrics_delta: metrics::MetricsDelta,
     pub(crate) clock_delta: clock::ClockDelta,
+    pub(crate) stopped_by_stop_frame: bool,
 }
 
 /// Shared read-only environment passed to all parallel root workers (`Send + Sync`).
@@ -53,17 +54,31 @@ pub(crate) struct ParRootEnv {
     pub(crate) incumbent_bound: Option<number::Rational>,
     pub(crate) round_index: u32,
     pub(crate) worker_stage_budget_sub_ticks: u64,
-    pub(crate) worker_stop_sub_ticks: Option<u64>,
+    pub(crate) worker_stop_sub_ticks: Option<Arc<[u64]>>,
     pub(crate) root_lp_sub_ticks: u64,
     pub(crate) heur_scheduler: Box<scheduler::HeurScheduler>,
 }
 
 impl ParRootEnv {
-    /// Per-worker outer stop cap derived from remaining global work: ends each task's frame
-    /// cleanly so the merged round sum stays within global remaining work, without entering
-    /// the budget the task plans against.
-    fn stop_cap(&self) -> Option<u64> {
-        self.worker_stop_sub_ticks.map(|rem| rem.max(1))
+    /// Per-worker outer stop cap allocated by water-filling across active workers in canonical
+    /// `WorkerId` order, ending each task's frame cleanly without entering its planning budget.
+    fn stop_cap(&self, worker_id: clock::WorkerId) -> Option<u64> {
+        self.worker_stop_sub_ticks
+            .as_deref()
+            .and_then(|caps| caps.get(worker_id.index()).copied())
+    }
+
+    fn cap_spec(&self, dive_setup_sub_ticks: u64) -> worker_budget::ParRootCapSpec {
+        worker_budget::ParRootCapSpec {
+            worker_stage_budget_sub_ticks: self.worker_stage_budget_sub_ticks,
+            root_lp_sub_ticks: self.root_lp_sub_ticks,
+            nnz: self.ctx.problems.kernel_model.total_nnz(),
+            round_index: self.round_index,
+            dive_share: self.mip_policy.search.root_roles.dive_fractional,
+            has_incumbent: self.incumbent_bound.is_some(),
+            dive_setup_sub_ticks,
+            root_stage_cap: self.mip_policy.search.budgets.root_stage_cap,
+        }
     }
 }
 
@@ -81,6 +96,19 @@ pub(crate) fn run_root_worker_task(
 
     match role {
         search::RootTaskRole::CutLoop => {
+            let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec(0));
+            let stop_cap = env.stop_cap(worker_id);
+            if stop_cap == Some(0) {
+                return Ok(RootTaskOutput {
+                    worker_id,
+                    role,
+                    lp: RootLpResult::default(),
+                    artifacts: RootTaskArtifacts::default(),
+                    metrics_delta: delta,
+                    clock_delta: clk.take_delta(),
+                    stopped_by_stop_frame: true,
+                });
+            }
             let mut lp = session::LpSession::from_lowered(
                 Arc::clone(&env.lowered),
                 env.mip_policy.lp_bridge,
@@ -93,15 +121,21 @@ pub(crate) fn run_root_worker_task(
             }
 
             let t_lp = clk.spent_sub_ticks();
-            let frame_cap = env.worker_stage_budget_sub_ticks.max(1);
-            let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, env.stop_cap());
+            let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, stop_cap);
             let req = crate::root_cuts::purge::root_lp_request(
                 &env.mip_policy,
                 prob.constraints().len(),
                 Some(frame_cap),
             );
             let out = lp.solve(req, cancel, frame.clock_mut())?;
+            let frame_expired = frame.is_expired();
             let _ = frame.finish();
+            let stopped_by_stop_frame = worker_budget::frame_stopped_by_stop_cap(
+                frame_cap,
+                stop_cap,
+                frame_expired,
+                worker_budget::lp_outcome_may_be_stop_affected(&out),
+            );
             delta.lp_solves = delta.lp_solves.saturating_add(1);
             delta.simplex_pivots = delta.simplex_pivots.saturating_add(lp.last_solve_pivots());
             let lp_delta = clk.spent_sub_ticks().saturating_sub(t_lp);
@@ -142,14 +176,26 @@ pub(crate) fn run_root_worker_task(
                 },
                 metrics_delta: delta,
                 clock_delta: clk_delta,
+                stopped_by_stop_frame,
             })
         }
         search::RootTaskRole::AuxLp => {
             // Meter auxiliary LP creation and solve strictly with DetClock frames without dimension blacklists.
+            let frame_cap = worker_budget::par_root_worker_planned_cap(role, env.cap_spec(0));
+            let stop_cap = env.stop_cap(worker_id);
+            if stop_cap == Some(0) {
+                return Ok(RootTaskOutput {
+                    worker_id,
+                    role,
+                    lp: RootLpResult::default(),
+                    artifacts: RootTaskArtifacts::default(),
+                    metrics_delta: delta,
+                    clock_delta: clk.take_delta(),
+                    stopped_by_stop_frame: true,
+                });
+            }
             let t_setup = clk.spent_sub_ticks();
-            let aux_cap = aux_lp_budget_for_env(env);
-            let frame_cap = aux_cap.min(env.worker_stage_budget_sub_ticks).max(1);
-            let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, env.stop_cap());
+            let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, stop_cap);
             let mut aux = session::LpSession::from_lowered(
                 Arc::clone(&env.lowered),
                 alternate_aux_lp_policy(env.mip_policy.lp_bridge, env.round_index),
@@ -159,10 +205,17 @@ pub(crate) fn run_root_worker_task(
             }
             let mut req = session::LpRequest::from_policy(&env.mip_policy.lp_bridge)
                 .with_reduced_costs(policy::Switch::On);
-            let cap = clock::QuantizedCap::from_sub_ticks(aux_cap);
+            let cap = clock::QuantizedCap::from_sub_ticks(frame_cap);
             req.work = policy::DetBudget::from_sub_ticks(cap.sub_ticks().max(1));
             let out = aux.solve(req, cancel, frame.clock_mut())?;
+            let frame_expired = frame.is_expired();
             let _ = frame.finish();
+            let stopped_by_stop_frame = worker_budget::frame_stopped_by_stop_cap(
+                frame_cap,
+                stop_cap,
+                frame_expired,
+                worker_budget::lp_outcome_may_be_stop_affected(&out),
+            );
             delta.lp_solves = delta.lp_solves.saturating_add(1);
             delta.simplex_pivots = delta.simplex_pivots.saturating_add(aux.last_solve_pivots());
             let total_spent = clk.spent_sub_ticks();
@@ -195,6 +248,7 @@ pub(crate) fn run_root_worker_task(
                 artifacts: RootTaskArtifacts::default(),
                 metrics_delta: delta,
                 clock_delta: clk_delta,
+                stopped_by_stop_frame,
             })
         }
         search::RootTaskRole::DiveWorker => {
@@ -216,8 +270,11 @@ fn run_dive_worker_task(
         &env.mip_policy.execution.family_weights(),
         &env.ctx.problems.kernel_model,
     );
-    let dive_budget = dive_worker_budget_for_env(env, setup_sub);
-    if dive_budget == 0 {
+    let stage_cap = worker_budget::par_root_worker_planned_cap(
+        search::RootTaskRole::DiveWorker,
+        env.cap_spec(setup_sub),
+    );
+    if stage_cap == 0 {
         return Ok(RootTaskOutput {
             worker_id,
             role: search::RootTaskRole::DiveWorker,
@@ -225,11 +282,22 @@ fn run_dive_worker_task(
             artifacts: RootTaskArtifacts::default(),
             metrics_delta: delta,
             clock_delta: clk.take_delta(),
+            stopped_by_stop_frame: false,
         });
     }
-    let stage_cap =
-        dive_worker_stage_cap(dive_budget, env.mip_policy.search.budgets.root_stage_cap);
-    let mut frame = clk.push_bounded_frame_sub_ticks(stage_cap, env.stop_cap());
+    let stop_cap = env.stop_cap(worker_id);
+    if stop_cap == Some(0) {
+        return Ok(RootTaskOutput {
+            worker_id,
+            role: search::RootTaskRole::DiveWorker,
+            lp: RootLpResult::default(),
+            artifacts: RootTaskArtifacts::default(),
+            metrics_delta: delta,
+            clock_delta: clk.take_delta(),
+            stopped_by_stop_frame: true,
+        });
+    }
+    let mut frame = clk.push_bounded_frame_sub_ticks(stage_cap, stop_cap);
     let mut suite_driver = Box::new(suite::HeurSuite::new(
         env.mip_policy.heur,
         env.mip_policy.lp_bridge,
@@ -284,7 +352,10 @@ fn run_dive_worker_task(
         sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
+    let frame_expired = frame.is_expired();
     let _ = frame.finish();
+    let stopped_by_stop_frame =
+        worker_budget::frame_stopped_by_stop_cap(stage_cap, stop_cap, frame_expired, true);
     let spent = clk.spent_sub_ticks().saturating_sub(t_heur);
     let sw = suite_driver.last_stage_work();
     let sub_mip_ticks = sw.sub_mip_sub_ticks.min(spent);
@@ -308,6 +379,7 @@ fn run_dive_worker_task(
         },
         metrics_delta: delta,
         clock_delta: clk_delta,
+        stopped_by_stop_frame,
     })
 }
 
@@ -447,160 +519,4 @@ fn alternate_aux_lp_policy(
     };
 
     base
-}
-
-fn aux_lp_budget_sub_ticks(
-    worker_stage_budget_sub_ticks: u64,
-    root_lp_sub_ticks: u64,
-    nnz: usize,
-) -> u64 {
-    let nnz_seed = clock::DetClock::work_units_to_sub_ticks(
-        u64::try_from(nnz.max(1)).unwrap_or(1).saturating_mul(64),
-    );
-    let scaled_cap = root_lp_sub_ticks.max(nnz_seed).max(1);
-    worker_stage_budget_sub_ticks.min(scaled_cap).max(1)
-}
-
-fn aux_lp_budget_for_env(env: &ParRootEnv) -> u64 {
-    aux_lp_budget_sub_ticks(
-        env.worker_stage_budget_sub_ticks,
-        env.root_lp_sub_ticks,
-        env.ctx.problems.kernel_model.total_nnz(),
-    )
-}
-
-fn dive_worker_budget_sub_ticks(
-    anchor_sub_ticks: u64,
-    round_index: u32,
-    dive_share: policy::RootRoleShare,
-    has_incumbent: bool,
-    setup_sub: u64,
-) -> u64 {
-    let role_cap = if has_incumbent {
-        dive_share.cap_with_incumbent.sub_ticks()
-    } else {
-        dive_share.cap_without_incumbent.sub_ticks()
-    };
-    if dive_share.weight_per_mille.get() == 0 || role_cap == 0 {
-        return 0;
-    }
-    let shift = if round_index > 2 { 2 } else { round_index };
-    let role_share = dive_share.share_sub_ticks(anchor_sub_ticks, has_incumbent);
-    let base = (role_share >> shift).max(1);
-    base.saturating_add(setup_sub)
-}
-
-const fn dive_worker_stage_cap(dive_budget: u64, root_stage_cap: Option<policy::DetBudget>) -> u64 {
-    let capped = match root_stage_cap {
-        Some(cap) => {
-            let c = cap.sub_ticks();
-            let c_nz = if c == 0 { 1 } else { c };
-            if dive_budget < c_nz {
-                dive_budget
-            } else {
-                c_nz
-            }
-        }
-        None => dive_budget,
-    };
-    if capped == 0 { 1 } else { capped }
-}
-
-fn dive_worker_budget_for_env(env: &ParRootEnv, setup_sub: u64) -> u64 {
-    let anchor = env.root_lp_sub_ticks.max(env.worker_stage_budget_sub_ticks);
-    dive_worker_budget_sub_ticks(
-        anchor,
-        env.round_index,
-        env.mip_policy.search.root_roles.dive_fractional,
-        env.incumbent_bound.is_some(),
-        setup_sub,
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use milp_core::clock;
-    use milp_model::policy;
-
-    #[test]
-    fn dive_worker_budget_scales_with_root_roles_and_respects_zero_weight() {
-        let wu = clock::DetClock::work_units_to_sub_ticks;
-        let roles = policy::RootRolePolicy::default();
-        let large_anchor = wu(20_000);
-        let r0 =
-            super::dive_worker_budget_sub_ticks(large_anchor, 0, roles.dive_fractional, false, 0);
-        let r1 =
-            super::dive_worker_budget_sub_ticks(large_anchor, 1, roles.dive_fractional, false, 0);
-        let r2 =
-            super::dive_worker_budget_sub_ticks(large_anchor, 2, roles.dive_fractional, false, 0);
-        assert_eq!(r0, wu(20_000 * 180 / 1_000));
-        assert_eq!(r1, r0 >> 1);
-        assert_eq!(r2, r0 >> 2);
-
-        let zero_share = policy::RootRoleShare::new(0, 1_000, 1_000);
-        assert_eq!(
-            super::dive_worker_budget_sub_ticks(large_anchor, 0, zero_share, false, wu(100)),
-            0
-        );
-
-        let zero_cap_share = policy::RootRoleShare::new(180, 0, 0);
-        assert_eq!(
-            super::dive_worker_budget_sub_ticks(large_anchor, 0, zero_cap_share, false, wu(100)),
-            0
-        );
-
-        let huge_anchor = policy::DetBudget::from_ticks(100_000).sub_ticks();
-        let cap = roles.dive_fractional.cap_without_incumbent.sub_ticks();
-        for round in 0..=4_u32 {
-            let shift = round.min(2);
-            assert_eq!(
-                super::dive_worker_budget_sub_ticks(
-                    huge_anchor,
-                    round,
-                    roles.dive_fractional,
-                    false,
-                    0
-                ),
-                cap >> shift
-            );
-        }
-
-        // Round-0 DiveWorker preserves full role share + O(nnz) setup above the 512-tick LP round
-        // cap while honoring explicit `root_stage_cap` limits.
-        let setup_sub = wu(300_000);
-        let r0_with_setup = super::dive_worker_budget_sub_ticks(
-            huge_anchor,
-            0,
-            roles.dive_fractional,
-            false,
-            setup_sub,
-        );
-        assert!(r0_with_setup > policy::DetBudget::from_ticks(512).sub_ticks());
-        assert_eq!(
-            super::dive_worker_stage_cap(r0_with_setup, None),
-            r0_with_setup
-        );
-        let explicit_cap = policy::DetBudget::from_ticks(640);
-        assert_eq!(
-            super::dive_worker_stage_cap(r0_with_setup, Some(explicit_cap)),
-            explicit_cap.sub_ticks()
-        );
-    }
-
-    #[test]
-    fn aux_lp_budget_scales_with_root_lp_and_model_nnz_without_fixed_wall() {
-        let wu = clock::DetClock::work_units_to_sub_ticks;
-        assert_eq!(
-            super::aux_lp_budget_sub_ticks(wu(10_000), wu(4_000), 10),
-            wu(4_000)
-        );
-        assert_eq!(
-            super::aux_lp_budget_sub_ticks(wu(64), wu(4_000), 10),
-            wu(64)
-        );
-        assert_eq!(
-            super::aux_lp_budget_sub_ticks(wu(50_000), 0, 100),
-            wu(6_400)
-        );
-    }
 }

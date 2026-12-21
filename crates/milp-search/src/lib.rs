@@ -39,6 +39,7 @@ mod sub_presolve;
 mod sub_solve;
 mod tie_passes;
 mod vipr_bridge;
+mod worker_budget;
 
 pub use self::branch::BranchError;
 pub use self::outcome::{
@@ -396,14 +397,25 @@ pub(crate) fn with_optional_stop_frame<T>(
     stop_sub_ticks: Option<u64>,
     op: impl FnOnce(&mut clock::DetClock) -> T,
 ) -> T {
+    with_optional_stop_frame_expired(clk, stop_sub_ticks, op).0
+}
+
+/// Runs `op` under an outer stop frame when `stop_sub_ticks` is `Some`, returning both the
+/// result and whether the frame was expired on exit.
+pub(crate) fn with_optional_stop_frame_expired<T>(
+    clk: &mut clock::DetClock,
+    stop_sub_ticks: Option<u64>,
+    op: impl FnOnce(&mut clock::DetClock) -> T,
+) -> (T, bool) {
     match stop_sub_ticks {
         Some(limit) => {
             let mut frame = clk.push_stop_frame_sub_ticks(limit.max(1));
             let res = op(frame.clock_mut());
+            let expired = frame.is_expired();
             let _ = frame.finish();
-            res
+            (res, expired)
         }
-        None => op(clk),
+        None => (op(clk), false),
     }
 }
 

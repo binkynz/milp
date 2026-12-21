@@ -10,7 +10,7 @@ use milp_model::lp_bridge::{basis, completion_working, session, verify};
 use milp_model::policy;
 
 use super::steering;
-use crate::{self as search, commit, node_tasks, root_tasks};
+use crate::{self as search, commit, node_tasks, root_tasks, worker_budget};
 
 pub(super) fn run_parallel_rounds(
     req_in: &super::ParRootRequest<'_>,
@@ -73,10 +73,6 @@ pub(super) fn run_parallel_rounds(
         }
 
         let global_rem_sub_ticks = search::remaining_work_sub_ticks(mip_policy, global_clock);
-        let worker_stop_sub_ticks = global_rem_sub_ticks.map(|rem| {
-            rem.div_ceil(u64::try_from(effective_workers.max(1)).unwrap_or(1))
-                .max(1)
-        });
         let root_lp_spent = delta
             .phase_sub_ticks
             .get(metrics::Phase::RootLp.index())
@@ -92,8 +88,27 @@ pub(super) fn run_parallel_rounds(
             round_idx,
             mip_policy.search.budgets.root_stage_cap,
         );
-
         let role_plan = steering::build_role_plan(effective_workers, par_pol, allow_aux);
+        let dive_setup_sub_ticks = search::root::schedule::lp_role_setup_sub_ticks(
+            &mip_policy.execution.family_weights(),
+            &ctx.problems.kernel_model,
+        );
+        let cap_spec = worker_budget::ParRootCapSpec {
+            worker_stage_budget_sub_ticks: base_worker_budget,
+            root_lp_sub_ticks: root_lp_spent,
+            nnz: ctx.problems.kernel_model.total_nnz(),
+            round_index: round_idx,
+            dive_share: mip_policy.search.root_roles.dive_fractional,
+            has_incumbent: best_incumbent.is_some(),
+            dive_setup_sub_ticks,
+            root_stage_cap: mip_policy.search.budgets.root_stage_cap,
+        };
+        let worker_stop_sub_ticks = worker_budget::par_root_water_fill_stop_caps(
+            &role_plan,
+            cap_spec,
+            global_rem_sub_ticks,
+        )
+        .map(Arc::<[u64]>::from);
         let env = Arc::new(root_tasks::ParRootEnv {
             ctx: Arc::clone(ctx),
             mip_policy: *mip_policy,
@@ -139,11 +154,7 @@ pub(super) fn run_parallel_rounds(
             worker_outputs.sort_by_key(|o| o.worker_id);
         }
 
-        let any_worker_hit_stop = worker_stop_sub_ticks.is_some_and(|cap| {
-            worker_outputs
-                .iter()
-                .any(|w| w.clock_delta.sub_ticks() >= cap)
-        });
+        let any_worker_hit_stop = worker_outputs.iter().any(|w| w.stopped_by_stop_frame);
         let clock_deltas: Vec<clock::ClockDelta> =
             worker_outputs.iter().map(|w| w.clock_delta).collect();
         global_clock.merge_deltas(clock_deltas);

@@ -13,7 +13,7 @@ use super::budgets;
 use super::heur_pass;
 use super::schedule;
 use crate::branch::state;
-use crate::{self as search, commit, node_tasks};
+use crate::{self as search, commit, node_tasks, worker_budget};
 
 pub(super) struct Stage4WorkerOutput {
     pub(super) worker: clock::WorkerId,
@@ -25,6 +25,7 @@ pub(super) struct Stage4WorkerOutput {
     pub(super) sub_mip_sub_ticks: u64,
     pub(super) heur_lp_sub_ticks: u64,
     pub(super) clock_delta: clock::ClockDelta,
+    pub(super) stopped_by_stop_frame: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,12 +124,25 @@ pub(super) fn run_parallel_stage4_workers(
     let base_scheduler = heur_scheduler.clone();
     let roles: Arc<[schedule::Stage4WorkerRole]> = Arc::from(par.plan.roles);
     let workers = num_workers.min(roles.len()).max(1);
-    let worker_stop = global_rem.map(|rem| {
-        rem.div_ceil(u64::try_from(workers.max(1)).unwrap_or(1))
-            .max(1)
-    });
     let w_ref = par.plan.w_ref;
     let no_root_stage_cap = par.plan.remaining_root_cap.is_none();
+    let role_budgets: Vec<(u64, bool)> = roles
+        .iter()
+        .map(|r| (r.budget_sub_ticks, r.kind.uses_completion_headroom()))
+        .collect();
+    let verify_reserve = worker_budget::stage4_verify_reserve_sub_ticks(
+        &mip_policy.execution.family_weights(),
+        &par.ctx.problems.kernel_model,
+    );
+    let planned_caps = worker_budget::stage4_worker_planned_caps(
+        workers,
+        &role_budgets,
+        no_root_stage_cap,
+        comp_headroom,
+        verify_reserve,
+    );
+    let worker_stops: Option<Arc<[u64]>> =
+        worker_budget::water_fill_stop_caps(&planned_caps, global_rem).map(Arc::<[u64]>::from);
     let found_work_sub_ticks = global_clock.level_sub_ticks();
     let discovery = search::Discovery::new(
         heur::ExecutionStage::Root,
@@ -165,29 +179,37 @@ pub(super) fn run_parallel_stage4_workers(
                 .as_ref()
                 .map(|prims| space::Relaxed::new(prims.clone()));
 
+            let worker_stop = worker_stops
+                .as_deref()
+                .and_then(|caps| caps.get(wid.index()).copied());
             let mut cands = Vec::new();
             let mut worker_delta = scheduler::SchedulerDelta::new();
             let mut spent = 0_u64;
             let mut comp_spent_sub_ticks = 0_u64;
             let mut sub_mip_sub_ticks = 0_u64;
             let mut heur_lp_sub_ticks = 0_u64;
+            let mut stopped_by_stop_frame = false;
             for role_idx in schedule::stage4_worker_role_indices(wid, workers, roles.len()) {
                 let Some(role) = roles.get(role_idx).copied() else {
                     continue;
                 };
                 let search_budget = role.budget_sub_ticks.max(1);
-                let worker_comp = if no_root_stage_cap && role.kind.uses_completion_headroom() {
-                    comp_headroom
-                } else {
-                    0
-                };
+                let worker_comp = worker_budget::stage4_role_worker_comp(
+                    role.kind.uses_completion_headroom(),
+                    no_root_stage_cap,
+                    comp_headroom,
+                );
                 let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
-                // Per-worker stop frame derived from remaining global work, never a role budget.
+                // Per-worker stop frame allocated by water-filling across active workers, never a role budget.
                 let stop_cap = worker_stop.map(|ws| ws.saturating_sub(spent));
-                if unclipped_frame_cap == 0
-                    || stop_cap == Some(0)
-                    || clock::CancelToken::any_cancelled(cancel_owned.as_ref())
-                {
+                if unclipped_frame_cap == 0 {
+                    break;
+                }
+                if stop_cap == Some(0) {
+                    stopped_by_stop_frame = true;
+                    break;
+                }
+                if clock::CancelToken::any_cancelled(cancel_owned.as_ref()) {
                     break;
                 }
                 let t0 = clk.spent_sub_ticks();
@@ -207,6 +229,7 @@ pub(super) fn run_parallel_stage4_workers(
                     sub_solver: Some(&crate::sub_solve::SUB_SOLVER),
                 };
                 cands.extend(worker_suite.run_stage(req, frame.clock_mut())?);
+                let frame_expired = frame.is_expired();
                 let _ = frame.finish();
                 worker_delta.merge(&worker_suite.take_last_delta());
                 let role_spent = clk.spent_sub_ticks().saturating_sub(t0);
@@ -217,44 +240,65 @@ pub(super) fn run_parallel_stage4_workers(
                 sub_mip_sub_ticks =
                     sub_mip_sub_ticks.saturating_add(sw.sub_mip_sub_ticks.min(role_spent));
                 heur_lp_sub_ticks = heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
+                if worker_budget::frame_stopped_by_stop_cap(
+                    unclipped_frame_cap,
+                    stop_cap,
+                    frame_expired,
+                    true,
+                ) {
+                    stopped_by_stop_frame = true;
+                    break;
+                }
             }
             let root_heur_sub_ticks = spent.saturating_sub(sub_mip_sub_ticks);
 
             let verify_t0 = clk.spent_sub_ticks();
             let mut verified = Vec::new();
             let mut local_bound = inc_bound.clone();
-            for cand in cands {
-                let verify_stop = worker_stop.map(|ws| ws.saturating_sub(clk.spent_sub_ticks()));
-                if verify_stop == Some(0)
-                    || clock::CancelToken::any_cancelled(cancel_owned.as_ref())
-                {
-                    break;
-                }
-                let evaluated =
-                    search::with_optional_stop_frame(&mut clk, verify_stop, |active_clk| {
-                        node_tasks::incumbent_from_heur_candidate(
-                            node_tasks::HeurEvalInput {
-                                ctx: &ctx_arc,
-                                mip_policy: &mip_policy,
-                                incumbent_bound: local_bound.as_ref(),
-                                held_limits: &exact_held,
-                                found_at_node: 0,
-                                found_work_sub_ticks,
-                                discovery,
-                                cancel: cancel_owned.as_ref(),
-                            },
-                            cand,
-                            active_clk,
-                        )
-                    });
-                if let Some(rec) = evaluated {
-                    if local_bound
-                        .as_ref()
-                        .is_none_or(|b| rec.point.objective < *b)
-                    {
-                        local_bound = Some(rec.point.objective.clone());
+            if !stopped_by_stop_frame {
+                for cand in cands {
+                    let verify_stop =
+                        worker_stop.map(|ws| ws.saturating_sub(clk.spent_sub_ticks()));
+                    if verify_stop == Some(0) {
+                        stopped_by_stop_frame = true;
+                        break;
                     }
-                    verified.push(rec);
+                    if clock::CancelToken::any_cancelled(cancel_owned.as_ref()) {
+                        break;
+                    }
+                    let (evaluated, eval_expired) = search::with_optional_stop_frame_expired(
+                        &mut clk,
+                        verify_stop,
+                        |active_clk| {
+                            node_tasks::incumbent_from_heur_candidate(
+                                node_tasks::HeurEvalInput {
+                                    ctx: &ctx_arc,
+                                    mip_policy: &mip_policy,
+                                    incumbent_bound: local_bound.as_ref(),
+                                    held_limits: &exact_held,
+                                    found_at_node: 0,
+                                    found_work_sub_ticks,
+                                    discovery,
+                                    cancel: cancel_owned.as_ref(),
+                                },
+                                cand,
+                                active_clk,
+                            )
+                        },
+                    );
+                    if verify_stop.is_some() && eval_expired {
+                        stopped_by_stop_frame = true;
+                        break;
+                    }
+                    if let Some(rec) = evaluated {
+                        if local_bound
+                            .as_ref()
+                            .is_none_or(|b| rec.point.objective < *b)
+                        {
+                            local_bound = Some(rec.point.objective.clone());
+                        }
+                        verified.push(rec);
+                    }
                 }
             }
             let verify_spent = clk.spent_sub_ticks().saturating_sub(verify_t0);
@@ -271,6 +315,7 @@ pub(super) fn run_parallel_stage4_workers(
                 sub_mip_sub_ticks,
                 heur_lp_sub_ticks,
                 clock_delta: clk.take_delta(),
+                stopped_by_stop_frame,
             })
         },
     );
@@ -282,8 +327,7 @@ pub(super) fn run_parallel_stage4_workers(
     };
     sorted.sort_by_key(|w| w.worker);
 
-    let hit_global_stop =
-        worker_stop.is_some_and(|ws| sorted.iter().any(|w| w.clock_delta.sub_ticks() >= ws));
+    let hit_global_stop = sorted.iter().any(|w| w.stopped_by_stop_frame);
     let clk_deltas: Vec<clock::ClockDelta> = sorted.iter().map(|w| w.clock_delta).collect();
     global_clock.merge_deltas(clk_deltas);
     let batch_end_sub_ticks = global_clock.cumulative_sub_ticks();
