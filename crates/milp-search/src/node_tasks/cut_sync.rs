@@ -1,4 +1,5 @@
-//! Synchronization of shared pool cuts into a worker's LP relaxation before node solves.
+//! Synchronization of shared pool cuts into a worker's LP relaxation before node solves, and
+//! per-node VIPR proof step recording (`record_node_step_vipr`).
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;

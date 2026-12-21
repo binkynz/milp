@@ -2510,24 +2510,50 @@ pub(super) mod cut {
         let large_model = Arc::new(fixture::model(&large_job));
         let mut ref_large =
             session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
+        let ref_start = std::time::Instant::now();
         let expected_large = match ref_large.solve(full_request()).unwrap() {
             solve::Outcome::Optimal(view) => view.safe().unwrap().unwrap().value(),
             other => panic!("expected optimal on large job, got {other:?}"),
         };
+        let ref_elapsed = ref_start.elapsed();
+        let ref_pivots = ref_large.counters().pivots;
+        assert!(
+            ref_pivots >= 128,
+            "expected large job to require >= 128 pivots so dual cancel poll window exists, got {ref_pivots}"
+        );
         let mut engine =
             session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let mut delay = std::time::Duration::from_micros(250);
+        let mut lo = std::time::Duration::ZERO;
+        let mut hi = ref_elapsed.max(std::time::Duration::from_millis(1));
         let mut cancelled_mid_solve = false;
-        for _ in 0..16 {
+        let mut last_cancelled = false;
+        for attempt in 0..64 {
             engine =
                 session::Session::new(Arc::clone(&large_model), policy::SimplexPolicy::default());
             cancel_flag.store(false, Ordering::Relaxed);
+            let delay = lo + (hi.saturating_sub(lo) / 2);
+            let ready = Arc::new(std::sync::Barrier::new(2));
+            let done = Arc::new(AtomicBool::new(false));
             let flag_tx = Arc::clone(&cancel_flag);
+            let ready_tx = Arc::clone(&ready);
+            let done_tx = Arc::clone(&done);
             let tripper = std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                flag_tx.store(true, Ordering::Relaxed);
+                ready_tx.wait();
+                if attempt < 32 {
+                    std::thread::sleep(delay);
+                } else {
+                    let target = std::time::Instant::now() + delay;
+                    while std::time::Instant::now() < target && !done_tx.load(Ordering::Relaxed) {
+                        std::thread::yield_now();
+                    }
+                }
+                if !done_tx.load(Ordering::Relaxed) {
+                    flag_tx.store(true, Ordering::Relaxed);
+                }
             });
+            ready.wait();
+            let solve_start = std::time::Instant::now();
             let cancelled = {
                 let outcome = engine
                     .solve_with_cancel(full_request(), Some(cancel_flag.as_ref()))
@@ -2540,21 +2566,34 @@ pub(super) mod cut {
                     })
                 )
             };
+            let solve_elapsed = solve_start.elapsed();
+            done.store(true, Ordering::Relaxed);
             let _ = tripper.join();
+            last_cancelled = cancelled;
             let pivots = engine.counters().pivots;
             if cancelled && pivots >= 64 {
                 cancelled_mid_solve = true;
                 break;
             }
-            if pivots == 0 {
-                delay = delay.saturating_mul(2);
+            if cancelled {
+                // Cancelled during startup/factorization or before the 64-pivot poll window.
+                lo = lo.max(delay);
             } else {
-                delay = (delay / 2).max(std::time::Duration::from_micros(50));
+                // Solve completed before the flag tripped.
+                hi = delay.min(solve_elapsed).max(lo);
+            }
+            if hi.saturating_sub(lo) < std::time::Duration::from_micros(5) {
+                // Widen bracket when scheduling jitter collapses the search window.
+                lo /= 2;
+                hi = solve_elapsed
+                    .max(ref_elapsed)
+                    .max(delay.saturating_mul(2))
+                    .max(std::time::Duration::from_micros(200));
             }
         }
         assert!(
             cancelled_mid_solve,
-            "expected mid-solve cancel after >= 64 pivots, last pivots={}",
+            "expected mid-solve cancel after >= 64 pivots, last cancelled={last_cancelled}, last pivots={}, ref_pivots={ref_pivots}, ref_elapsed={ref_elapsed:?}",
             engine.counters().pivots
         );
         assert!(cancel_flag.load(Ordering::Relaxed));

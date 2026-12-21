@@ -31,11 +31,34 @@ fn refuses_to_write_an_empty_column_when_there_is_no_row() {
         written.text(),
         Err(mps::Error::Unwritable { column, .. }) if column == "x0"
     ));
-    let path = std::env::temp_dir().join("milp-format-unwritable.mps");
+    let path = TempFile(std::env::temp_dir().join(unique_name("unwritable", "mps")));
     assert!(matches!(
-        written.write(&path),
+        written.write(&path.0),
         Err(mps::Error::Unwritable { .. })
     ));
+}
+
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn unique_name(tag: &str, ext: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "milp-format-{tag}-{}-{stamp}-{seq}.{ext}",
+        std::process::id()
+    )
 }
 
 #[test]

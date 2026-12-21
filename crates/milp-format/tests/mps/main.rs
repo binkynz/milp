@@ -55,12 +55,37 @@ fn round_trips_gzipped_mps_file() {
         original
     );
 
-    let directory = std::env::temp_dir().join("milp-format-gzip");
-    fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("sample.mps.gz");
+    let directory = TempDir::create("gzip");
+    let path = directory.0.join("sample.mps.gz");
     original.write(&path).unwrap();
     assert_eq!(mps::Mps::read(&path).unwrap(), original);
-    let _ = fs::remove_file(&path);
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn create(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "milp-format-{tag}-{}-{stamp}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
