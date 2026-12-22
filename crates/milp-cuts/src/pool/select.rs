@@ -339,13 +339,12 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
         req.budgets.active_footprint.active_lp_nnz >= req.budgets.active_footprint.soft_cap;
 
     let obj_vec = pool_obj::objective_vector(problem, req.relaxation.level, &mut work_ops);
-    let mut prepared: Vec<(f64, usize, cut::Cut, Option<row_origin::RowRef>)> =
-        Vec::with_capacity(candidates.len());
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(candidates.len());
     let mut rejected_count = 0_usize;
 
     for (idx, mut cand) in candidates.into_iter().enumerate() {
         work_ops = work_ops.saturating_add(1);
-        let mut superseded_dormant = match match_existing_or_pool(
+        let mut replaced = match match_existing_or_pool(
             &existing_by_digest,
             req.cut_pool,
             req.pool_dedup_scope,
@@ -384,7 +383,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
             {
                 cand = repaired;
             }
-            superseded_dormant = match match_existing_or_pool(
+            replaced = match match_existing_or_pool(
                 &existing_by_digest,
                 req.cut_pool,
                 req.pool_dedup_scope,
@@ -415,12 +414,17 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
         let mut score = raw_eff
             * (1.0 + INTEGRAL_SUPPORT_BONUS * int_ratio + OBJ_PARALLELISM_BONUS * obj_par)
             * inc_scale;
-        if soft_pressure && !violated_active_cuts.is_empty() {
-            let max_cos = max_cosine_against(&cand, &violated_active_cuts, &mut work_ops);
-            score += SOFT_CAP_DIVERSITY_TIE_WEIGHT * (1.0 - max_cos).clamp(0.0, 1.0);
-        }
+        let max_cos = if soft_pressure && !violated_active_cuts.is_empty() {
+            let mc = max_cosine_against(&cand, &violated_active_cuts, &mut work_ops);
+            if mc.is_finite() {
+                score += SOFT_CAP_DIVERSITY_TIE_WEIGHT * (1.0 - mc).clamp(0.0, 1.0);
+            }
+            Some(mc)
+        } else {
+            None
+        };
 
-        prepared.push((score, idx, cand, superseded_dormant));
+        prepared.push((score, idx, cand, replaced, max_cos));
     }
 
     prepared.sort_by(|left, right| {
@@ -437,7 +441,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
     let mut replaced_pool_refs: Vec<(row_origin::RowRef, cut::Cut)> = Vec::new();
     let mut replaced_seen: BTreeSet<row_origin::RowRef> = BTreeSet::new();
     let mut total_nnz = 0_usize;
-    let best_score = prepared.first().map_or(0.0, |(score, _, _, _)| *score);
+    let best_score = prepared.first().map_or(0.0, |(score, _, _, _, _)| *score);
     let escalated_ortho = (SOFT_CAP_ORTHO_MULTIPLIER * base_ortho)
         .max(SOFT_CAP_ESCALATED_ORTHO)
         .clamp(0.0, 0.99);
@@ -448,7 +452,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
         .min(NEAR_BEST_COSINE_CAP)
         .max(max_sim);
 
-    for (score, _, cand, superseded_dormant) in prepared {
+    for (score, _, cand, replaced, max_cos) in prepared {
         let nnz = cand.support();
         let active_nnz_after = req
             .budgets
@@ -477,28 +481,16 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
             } else {
                 max_sim
             };
-            let orthogonal_accepted = accepted.iter().all(|prev| {
-                // Fast 64-bit hash-mask pre-check skips dot-product entirely when column masks are disjoint.
-                if (prev.hash().mask & cand.hash().mask) == 0 {
-                    return true;
-                }
-                work_ops = work_ops.saturating_add(
-                    u64::try_from(prev.support().min(cand.support()).div_ceil(8).max(1))
-                        .unwrap_or(1),
-                );
-                cand.parallelism(prev) <= sim_limit
-            });
-            orthogonal_accepted
-                && violated_active_cuts.iter().all(|prev| {
-                    if (prev.hash().mask & cand.hash().mask) == 0 {
-                        return true;
-                    }
-                    work_ops = work_ops.saturating_add(
-                        u64::try_from(prev.support().min(cand.support()).div_ceil(8).max(1))
-                            .unwrap_or(1),
-                    );
-                    cand.parallelism(prev) <= sim_limit
-                })
+            let orthogonal_accepted = accepted
+                .iter()
+                .all(|prev| is_ortho(&cand, prev, sim_limit, &mut work_ops));
+            let orthogonal_active = match max_cos {
+                Some(mc) => mc <= sim_limit,
+                None => violated_active_cuts
+                    .iter()
+                    .all(|&prev| is_ortho(&cand, prev, sim_limit, &mut work_ops)),
+            };
+            orthogonal_accepted && orthogonal_active
         };
 
         if !orthogonal_ok {
@@ -509,7 +501,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
                     && prev.upper() <= cand.upper()
             });
             if !dominated_by_accepted {
-                if let Some(rref) = superseded_dormant
+                if let Some(rref) = replaced
                     && replaced_seen.insert(rref)
                 {
                     replaced_pool_refs.push((rref, cand.clone()));
@@ -518,7 +510,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
             }
             continue;
         }
-        if let Some(rref) = superseded_dormant
+        if let Some(rref) = replaced
             && replaced_seen.insert(rref)
         {
             replaced_pool_refs.push((rref, cand.clone()));
@@ -535,6 +527,25 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
         rejected_count,
         work_ops,
     }
+}
+
+type Prepared = (
+    f64,
+    usize,
+    cut::Cut,
+    Option<row_origin::RowRef>,
+    Option<f64>,
+);
+
+fn is_ortho(cand: &cut::Cut, prev: &cut::Cut, sim_limit: f64, work_ops: &mut u64) -> bool {
+    // Fast 64-bit hash-mask pre-check skips dot-product entirely when column masks are disjoint.
+    if (prev.hash().mask & cand.hash().mask) == 0 {
+        return true;
+    }
+    *work_ops = work_ops.saturating_add(
+        u64::try_from(prev.support().min(cand.support()).div_ceil(8).max(1)).unwrap_or(1),
+    );
+    cand.parallelism(prev) <= sim_limit
 }
 
 enum PoolLookup {
@@ -605,6 +616,16 @@ fn inspect_pool_entry(
     None
 }
 
+fn fold_max_cosine(max_cos: f64, sim: f64) -> f64 {
+    if !sim.is_finite() || !max_cos.is_finite() {
+        f64::NAN
+    } else if sim > max_cos {
+        sim
+    } else {
+        max_cos
+    }
+}
+
 fn max_cosine_against(cand: &cut::Cut, cuts: &[&cut::Cut], work_ops: &mut u64) -> f64 {
     let mut max_cos = 0.0_f64;
     for &prev in cuts {
@@ -614,10 +635,7 @@ fn max_cosine_against(cand: &cut::Cut, cuts: &[&cut::Cut], work_ops: &mut u64) -
         *work_ops = work_ops.saturating_add(
             u64::try_from(prev.support().min(cand.support()).div_ceil(8).max(1)).unwrap_or(1),
         );
-        let sim = cand.parallelism(prev);
-        if sim.is_finite() && sim > max_cos {
-            max_cos = sim;
-        }
+        max_cos = fold_max_cosine(max_cos, cand.parallelism(prev));
     }
     max_cos
 }
@@ -1478,5 +1496,122 @@ mod tests {
         assert_eq!(root_val_sel.accepted.len(), 1);
         let tightened_root = root_val_sel.accepted.first().expect("tightened root");
         assert_eq!(tightened_root.validity(), root_level_val);
+    }
+
+    #[test]
+    fn soft_pressure_caches_active_cosine_and_preserves_non_finite_rejection() {
+        use milp_core::row_origin;
+
+        // Non-finite cosines must poison the cached max to NaN so `max_cos <= sim_limit` rejects.
+        assert!(super::fold_max_cosine(0.25, f64::NAN).is_nan());
+        assert!(super::fold_max_cosine(0.25, f64::INFINITY).is_nan());
+        assert!(super::fold_max_cosine(0.25, f64::NEG_INFINITY).is_nan());
+        assert!(super::fold_max_cosine(f64::NAN, 0.1).is_nan());
+        let nan_within_limit = super::fold_max_cosine(0.25, f64::NAN) <= 0.99;
+        assert!(!nan_within_limit);
+        assert_eq!(super::fold_max_cosine(0.25, 0.6), 0.6);
+        assert_eq!(super::fold_max_cosine(0.6, 0.25), 0.6);
+
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(-10, 10).expect("x0");
+        let x1 = b.add_integer(-10, 10).expect("x1");
+        let x2 = b.add_integer(-10, 10).expect("x2");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                domain::Range::AtMost(10),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let cfg = settings::CutSettings::from_policy(policy::CutsPolicy::default());
+        let proof = cut_proof::CutProof {
+            validity: prob.validity(),
+            evidence: cut_proof::ProofEvidence::Combined(cut_proof::CombinedProof {
+                rows: vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 10),
+                    1,
+                )],
+                columns: Vec::new(),
+                divisor: 1,
+                round: cut_proof::RoundMode::Exact,
+            }),
+        };
+
+        // Violated active cut `x0 + x1 <= 0` at `point = [4.0, 0.0, 4.0]`.
+        let active_cut = cut::Cut::new(
+            cut::SeparatorSlot::Mir,
+            vec![(x0, 1), (x1, 1)],
+            0,
+            proof.clone(),
+        )
+        .expect("active");
+        let active_snaps = [crate::env::ActiveCutSnapshot::new(
+            row_origin::RowRef::Pool(row_origin::PoolRef::new(11)),
+            Some(&active_cut),
+            Some(active_cut.proof()),
+            active_cut.validity(),
+        )];
+        let point = [4.0_f64, 0.0_f64, 4.0_f64];
+
+        // Orthogonal boundary cut with overlapping hash mask (`x0 - x1 <= 0`, cos == 0.0).
+        let orth_cut = cut::Cut::new(
+            cut::SeparatorSlot::Flow,
+            vec![(x0, 1), (x1, -1)],
+            0,
+            proof.clone(),
+        )
+        .expect("orth");
+        // Near-parallel cut (`x0 + x2 <= 0`, cos == 0.5): accepted at default max_sim (0.90),
+        // rejected at soft-pressure escalated_max_sim (<= 0.34).
+        let near_parallel = cut::Cut::new(
+            cut::SeparatorSlot::Knapsack,
+            vec![(x0, 1), (x2, 1)],
+            0,
+            proof,
+        )
+        .expect("near_parallel");
+        assert!((active_cut.parallelism(&orth_cut) - 0.0).abs() <= 1e-12);
+        assert!((active_cut.parallelism(&near_parallel) - 0.5).abs() <= 1e-12);
+
+        let orig_nnz = 3_usize;
+        let soft_cap = pool_select::active_cut_nnz_soft_cap(orig_nnz);
+        let req_normal =
+            pool_select::SelectionRequest::new(&prob, &col_sides, &point, None, &cfg, 8, 1_024)
+                .with_active_cuts(&active_snaps);
+        let req_soft =
+            pool_select::SelectionRequest::new(&prob, &col_sides, &point, None, &cfg, 8, 1_024)
+                .with_active_cuts(&active_snaps)
+                .with_active_lp_footprint(orig_nnz, soft_cap);
+
+        // Single orthogonal cut with overlapping mask: caching eliminates the duplicate scan,
+        // so soft-pressure `work_ops` equals non-soft `work_ops` exactly.
+        let orth_normal = pool_select::select_cuts(&req_normal, vec![orth_cut.clone()]);
+        let orth_soft = pool_select::select_cuts(&req_soft, vec![orth_cut.clone()]);
+        assert_eq!(orth_normal.accepted.len(), 1);
+        assert_eq!(orth_soft.accepted.len(), 1);
+        assert_eq!(orth_soft.work_ops, orth_normal.work_ops);
+
+        // Combined candidates: near-parallel cut is accepted normally, rejected under soft cap,
+        // while orthogonal boundary cut is accepted in both cases with no duplicate active scan.
+        let both_normal =
+            pool_select::select_cuts(&req_normal, vec![orth_cut.clone(), near_parallel.clone()]);
+        let both_soft = pool_select::select_cuts(&req_soft, vec![orth_cut, near_parallel]);
+        assert_eq!(both_normal.accepted.len(), 2);
+        assert_eq!(both_normal.rejected_count, 0);
+        assert_eq!(both_soft.accepted.len(), 1);
+        assert_eq!(both_soft.rejected_count, 1);
+        assert_eq!(both_soft.unselected_valid.len(), 1);
+        // Caching avoids any second scan against `violated_active_cuts`; moreover, rejecting
+        // `near_parallel` first keeps `accepted` empty when checking `orth_cut`.
+        assert!(both_soft.work_ops < both_normal.work_ops);
     }
 }

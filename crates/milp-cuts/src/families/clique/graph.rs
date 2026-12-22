@@ -411,14 +411,17 @@ fn extract_binary_packing(
                     constraint,
                     side,
                     divisor: 1,
-                    ..
+                    value,
                 },
                 1,
             ),
         ] = base.rows.as_slice()
             && let Ok(div_i64) = i64::try_from(min_w)
         {
-            vec![(cp::RowPremise::problem(*constraint, *side, div_i64, 1), 1)]
+            vec![(
+                cp::RowPremise::problem(*constraint, *side, div_i64, *value),
+                1,
+            )]
         } else {
             Vec::new()
         }
@@ -434,4 +437,55 @@ fn extract_binary_packing(
         divisor: min_w,
         validity: scope,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_model::kernel::{cut_proof as cp, structure};
+
+    use crate::{env as separate, exact};
+
+    #[test]
+    fn extract_binary_packing_preserves_unscaled_axiom_value_when_dividing() {
+        // 3*x0 + 3*x1 <= 3 has min_w = 3, needs_rounding = false, and unscaled axiom value = 3.
+        let mut pb = builder::Builder::new();
+        let x0 = pb.add_binary().expect("x0");
+        let x1 = pb.add_binary().expect("x1");
+        let r0 = pb
+            .add_linear_domain(
+                vec![(x0, 3), (x1, 3)],
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        let lvl = pb
+            .add_level(
+                objective::Sense::Minimize,
+                [(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+        let prob = pb.build().expect("prob");
+        let stores = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [0.6_f64, 0.6_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), lvl),
+        );
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let base = bases.first().expect("packing base");
+        let mut work = 0_u64;
+        let clique = super::extract_binary_packing(&env, base, &mut work).expect("indexed clique");
+        assert_eq!(clique.divisor, 3);
+        assert_eq!(
+            clique.linear_rows,
+            vec![(cp::RowPremise::problem(r0, domain::Side::Upper, 3, 3), 1)]
+        );
+    }
 }
