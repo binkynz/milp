@@ -63,7 +63,7 @@ pub(super) fn build_interior_session(
             .get(col_slot)
             .copied()
             .and_then(|base_sid| base_simplex.bounds(bound::Target::Column(base_sid)));
-        let (live_lo, live_hi) = super::live_endpoint_bounds(col_spec, base_bounds);
+        let (live_lo, live_hi) = super::objective::live_endpoint_bounds(col_spec, base_bounds);
         let bounds =
             domain::Bounds::steered(live_lo, live_hi).map_err(direct::DirectError::from)?;
         let steering = simplex_model::column::Steering::of(side_role(live_lo), side_role(live_hi));
@@ -76,7 +76,7 @@ pub(super) fn build_interior_session(
     let mut pairs: Vec<Option<InteriorPair>> = vec![None; km.num_cols()];
     let mut active_pairs: Vec<(usize, InteriorPair)> = Vec::new();
     for (col_slot, col_spec) in km.columns().iter().enumerate() {
-        if !super::is_bounded_non_binary_int(col_spec) {
+        if !super::objective::is_bounded_non_binary_int(col_spec) {
             continue;
         }
         let base_bounds = base
@@ -84,7 +84,7 @@ pub(super) fn build_interior_session(
             .get(col_slot)
             .copied()
             .and_then(|base_sid| base_simplex.bounds(bound::Target::Column(base_sid)));
-        let (live_lo, live_hi) = super::live_endpoint_bounds(col_spec, base_bounds);
+        let (live_lo, live_hi) = super::objective::live_endpoint_bounds(col_spec, base_bounds);
         let (Some(lo), Some(hi)) = (live_lo.finite(), live_hi.finite()) else {
             continue;
         };
@@ -225,7 +225,7 @@ pub(super) fn build_interior_session(
     let interior_model = Arc::new(ob.build());
     let mut int_simplex = simplex_session::Session::new(
         Arc::clone(&interior_model),
-        super::projection_simplex_policy(lp_policy, false),
+        super::objective::projection_simplex_policy(lp_policy, false),
     );
 
     let base_snap = base_simplex.basis(simplex_snapshot::Weights::Drop);
@@ -276,7 +276,7 @@ pub(super) fn build_interior_session(
             // rebuild a fresh session so a rejected restore never leaves partial state.
             int_simplex = simplex_session::Session::new(
                 Arc::clone(&interior_model),
-                super::projection_simplex_policy(lp_policy, false),
+                super::objective::projection_simplex_policy(lp_policy, false),
             );
         }
     }

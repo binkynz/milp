@@ -5,17 +5,14 @@
 //! [`Decimal`] so integer literals infer naturally as `i64` without accidental floating-point
 //! conversion.
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::iter::Sum;
-use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::str::FromStr;
 
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
 use milp_exact::{decimal, number, rational as exact_rational};
+
+mod ops;
 
 pub use milp_lp::ScalingError;
 pub use milp_lp::scale::ScaledRow;
@@ -340,208 +337,6 @@ impl Rational {
     }
 }
 
-impl fmt::Debug for Rational {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-impl fmt::Display for Rational {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.inner, f)
-    }
-}
-
-macro_rules! impl_rational_ord_hash {
-    () => {
-        impl PartialEq for Rational {
-            fn eq(&self, other: &Self) -> bool {
-                self.inner == other.inner
-            }
-        }
-        impl PartialOrd for Rational {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for Rational {
-            fn cmp(&self, other: &Self) -> Ordering {
-                self.inner.cmp(&other.inner)
-            }
-        }
-        impl Hash for Rational {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.inner.hash(state);
-            }
-        }
-        impl Default for Rational {
-            fn default() -> Self {
-                Self::ZERO
-            }
-        }
-    };
-}
-impl_rational_ord_hash!();
-
-macro_rules! impl_rational_from_int {
-    ($($t:ty => $f:expr),+ $(,)?) => {$(
-        impl From<$t> for Rational {
-            fn from(value: $t) -> Self { $f(value) }
-        }
-    )+};
-}
-impl_rational_from_int!(
-    i32 => |v| Self::from_i64(i64::from(v)),
-    i64 => Self::from_i64,
-    i128 => Self::from_i128,
-    &Decimal => Self::from_decimal,
-    Decimal => |v: Decimal| Self::from_decimal(&v),
-);
-
-#[cfg(feature = "num-rational-interop")]
-#[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
-impl From<num_rational::BigRational> for Rational {
-    fn from(value: num_rational::BigRational) -> Self {
-        Self::from_big(value)
-    }
-}
-
-#[cfg(feature = "num-rational-interop")]
-#[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
-impl From<&num_rational::BigRational> for Rational {
-    fn from(value: &num_rational::BigRational) -> Self {
-        Self::from_big(value.clone())
-    }
-}
-
-#[cfg(feature = "num-rational-interop")]
-#[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
-impl From<Rational> for num_rational::BigRational {
-    fn from(value: Rational) -> Self {
-        value.into_big()
-    }
-}
-
-#[cfg(feature = "num-rational-interop")]
-#[cfg_attr(docsrs, doc(cfg(feature = "num-rational-interop")))]
-impl From<&Rational> for num_rational::BigRational {
-    fn from(value: &Rational) -> Self {
-        value.to_big()
-    }
-}
-
-impl FromStr for Rational {
-    type Err = NumericError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-        if let Some((num_str, den_str)) = trimmed.split_once('/') {
-            let num = num_bigint::BigInt::from_str(num_str.trim())
-                .map_err(|_| NumericError::InvalidSyntax)?;
-            let den = num_bigint::BigInt::from_str(den_str.trim())
-                .map_err(|_| NumericError::InvalidSyntax)?;
-            return number::Rational::from_bigint_parts(num, den)
-                .map(Self::from_number)
-                .map_err(|_| NumericError::ZeroDenominator);
-        }
-
-        let dec = Decimal::from_str(trimmed)?;
-        Ok(Self::from_decimal(&dec))
-    }
-}
-
-impl Neg for Rational {
-    type Output = Self;
-
-    fn neg(self) -> Self::Output {
-        Self { inner: -self.inner }
-    }
-}
-
-impl Neg for &Rational {
-    type Output = Rational;
-
-    fn neg(self) -> Self::Output {
-        self.negated()
-    }
-}
-
-macro_rules! impl_rational_binop {
-    ($trait:ident, $method:ident, $op:tt) => {
-        impl $trait for Rational {
-            type Output = Rational;
-
-            fn $method(self, rhs: Self) -> Self::Output {
-                Rational {
-                    inner: self.inner $op rhs.inner,
-                }
-            }
-        }
-
-        impl $trait<&Rational> for Rational {
-            type Output = Rational;
-
-            fn $method(self, rhs: &Rational) -> Self::Output {
-                Rational {
-                    inner: self.inner $op &rhs.inner,
-                }
-            }
-        }
-
-        impl $trait<Rational> for &Rational {
-            type Output = Rational;
-
-            fn $method(self, rhs: Rational) -> Self::Output {
-                Rational {
-                    inner: &self.inner $op rhs.inner,
-                }
-            }
-        }
-
-        impl $trait<&Rational> for &Rational {
-            type Output = Rational;
-
-            fn $method(self, rhs: &Rational) -> Self::Output {
-                Rational {
-                    inner: &self.inner $op &rhs.inner,
-                }
-            }
-        }
-    };
-}
-
-impl_rational_binop!(Add, add, +);
-impl_rational_binop!(Sub, sub, -);
-impl_rational_binop!(Mul, mul, *);
-
-impl Div for Rational {
-    type Output = Result<Rational, NumericError>;
-
-    fn div(self, rhs: Self) -> Self::Output {
-        self.checked_div(&rhs).ok_or(NumericError::ZeroDenominator)
-    }
-}
-
-impl Div<&Rational> for &Rational {
-    type Output = Result<Rational, NumericError>;
-
-    fn div(self, rhs: &Rational) -> Self::Output {
-        self.checked_div(rhs).ok_or(NumericError::ZeroDenominator)
-    }
-}
-
-impl Sum for Rational {
-    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.fold(Self::ZERO, |acc, item| acc + item)
-    }
-}
-
-impl<'a> Sum<&'a Rational> for Rational {
-    fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
-        iter.fold(Self::ZERO, |acc, item| acc + item)
-    }
-}
-
 /// Exact decimal literal (`Decimal::from_str("0.5")`) preserved with zero binary rounding.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Decimal {
@@ -573,34 +368,6 @@ impl Decimal {
     #[must_use]
     pub fn to_f64_lossy(&self) -> f64 {
         self.to_rational().to_f64_lossy()
-    }
-}
-
-impl Default for Decimal {
-    fn default() -> Self {
-        Self::zero()
-    }
-}
-
-impl fmt::Display for Decimal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.inner, f)
-    }
-}
-
-impl From<i64> for Decimal {
-    fn from(value: i64) -> Self {
-        Self::from_i64(value)
-    }
-}
-
-impl FromStr for Decimal {
-    type Err = NumericError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        decimal::Decimal::from_str(s.trim())
-            .map_err(|_| NumericError::InvalidSyntax)
-            .map(|inner| Self { inner })
     }
 }
 
