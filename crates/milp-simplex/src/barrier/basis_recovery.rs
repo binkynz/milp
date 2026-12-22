@@ -95,13 +95,13 @@ pub fn recover_basis<'s>(
 }
 
 // The basis the pushes reached and the engine to finish from it.
-struct Landing {
-    basis: snapshot::Snapshot,
-    method: policy::Method,
+pub(super) struct Landing {
+    pub(super) basis: snapshot::Snapshot,
+    pub(super) method: policy::Method,
 }
 
 // `None` if the clock or the caller stopped before there was a nonsingular basis.
-fn land(
+pub(super) fn land(
     session: &session::Session,
     point: &barrier::Point,
     cancel: Option<&clock::CancelToken>,

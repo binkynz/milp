@@ -7,9 +7,10 @@
 //! Identical models, policies and clock frames give bit-identical reports: orderings break ties
 //! by index, and work is charged to the caller's [`clock::DetClock`] by operation count.
 
+pub(crate) mod arm;
 mod basis_recovery;
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 mod form;
 mod graph;
 mod hsd;
@@ -20,6 +21,7 @@ mod order;
 mod problem;
 mod scaling;
 mod schur;
+pub(crate) mod stepper;
 mod symbolic;
 #[cfg(test)]
 mod tests;
@@ -192,67 +194,29 @@ pub fn solve(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<BarrierReport, Error> {
-    let problem =
-        problem::Problem::read(model, objective).ok_or(Error::UnknownObjective(objective))?;
-    let pose = match policy.orientation {
-        Orientation::Shorter => form::shorter(&problem),
-        Orientation::Fixed(pose) => pose,
+    let plan = stepper::Plan::pose(model, objective, policy, clock)?;
+    let mut stats = plan.stats();
+    let stepper = match plan.analyse(clock)? {
+        stepper::Analysis::Counted(analysed) => match analysed.stepper(clock)? {
+            stepper::Allocation::Ready(stepper) => Some(stepper),
+            stepper::Allocation::Expired(_) => None,
+        },
+        stepper::Analysis::Expired(_) => None,
     };
-    let form = form::Form::new(&problem, pose)?;
-    kernel::Step::Setup.charge(clock, kernel::ops(32 * form.by_column.nonzeros()));
-    let equations = kernel::narrow(form.equations(), "barrier::solve")?;
-    let kept = match policy.dense_columns {
-        DenseColumns::Split => graph::split(&form.by_column, equations),
-        DenseColumns::Keep => vec![true; form.cost.len()],
-    };
-
-    let mut stats = BarrierStats {
-        iterations: 0,
-        pose,
-        equations: form.equations(),
-        factor_entries: 0,
-        factor_operations: 0,
-        dense_columns: 0,
-        dependent_rows: 0,
-    };
-    let Some(mut solver) = kkt::Solver::new(&form, &kept, clock)? else {
+    let Some(mut stepper) = stepper else {
         return Ok(BarrierReport {
             outcome: BarrierOutcome::WorkLimit(None),
             stats,
         });
     };
-    let limits = hsd::Limits {
-        iterations: policy.max_iterations,
-        tolerance: policy.tolerance,
-        cancel,
-    };
-    let finish = hsd::run(&problem, &form, &mut solver, limits, clock)?;
-    kernel::Step::Pass.charge(clock, kernel::ops(8 * form.by_column.nonzeros()));
-    stats.iterations = finish.iterations;
-    stats.factor_entries = solver.entries();
-    stats.factor_operations = solver.operations();
-    stats.dense_columns = solver.separated();
-    stats.dependent_rows = solver.dependent();
-
-    let outcome = match finish.end {
-        hsd::End::Optimal => {
-            BarrierOutcome::Optimal(point(&problem, finish.pair, &finish.earlier)?)
-        }
-        hsd::End::Infeasible => BarrierOutcome::Infeasible(finish.pair.y),
-        hsd::End::Unbounded => BarrierOutcome::Unbounded(finish.pair.x),
-        hsd::End::IterationLimit => {
-            BarrierOutcome::IterationLimit(point(&problem, finish.pair, &finish.earlier)?)
-        }
-        hsd::End::WorkLimit => {
-            BarrierOutcome::WorkLimit(Some(point(&problem, finish.pair, &finish.earlier)?))
-        }
-        hsd::End::Cancelled => {
-            BarrierOutcome::Cancelled(point(&problem, finish.pair, &finish.earlier)?)
-        }
-        hsd::End::Numerical => {
-            BarrierOutcome::Numerical(point(&problem, finish.pair, &finish.earlier)?)
+    let outcome = loop {
+        match stepper.step(cancel, clock)? {
+            stepper::Progress::Moved => {}
+            stepper::Progress::Expired => break stepper.expire(clock)?,
+            stepper::Progress::Ended(outcome) => break outcome,
         }
     };
+    stats = stepper.stats(stats);
     Ok(BarrierReport { outcome, stats })
 }
 

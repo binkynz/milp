@@ -1,6 +1,7 @@
 //! Symbolic `L D Lᵀ` analysis: elimination tree, postorder, column pattern of `L`, and panels.
 //!
-//! Computed once per solve; every numeric factorization reuses the pattern.
+//! Computed once per solve; every numeric factorization reuses the pattern. [`Profile`] prices the
+//! factorization first, so a caller can turn it down before anything of its size is allocated.
 //!
 //! # References
 //!
@@ -32,14 +33,24 @@ pub(super) struct Symbolic {
     operations: u64,
 }
 
-impl Symbolic {
-    /// Analyses `graph` under `order`, or returns `None` once the clock frame expires or its
-    /// planning budget cannot cover even one numeric factorization.
-    pub(super) fn analyse(
+/// Column counts of `L` for a graph and an order, enough to price a factorization before any
+/// pattern is stored.
+#[derive(Clone, Debug)]
+pub(super) struct Profile {
+    order: Vec<u32>,
+    position: Vec<u32>,
+    parent: Vec<u32>,
+    counts: Vec<usize>,
+    operations: u64,
+}
+
+impl Profile {
+    /// Counts the fill of `graph` under `order`, or returns `None` once the clock frame expires.
+    pub(super) fn count(
         graph: &graph::Graph,
         order: &[u32],
         clock: &mut clock::DetClock,
-    ) -> Result<Option<Symbolic>, session::InvariantError> {
+    ) -> Result<Option<Profile>, session::InvariantError> {
         let position = inverse(order)?;
         let parent = tree(graph, order, &position)?;
         let post = postorder(&parent)?;
@@ -56,54 +67,68 @@ impl Symbolic {
             *kernel::at_mut(&mut counts, column as usize, SITE)? += 1;
             Ok(())
         })?;
-        if !counted {
-            return Ok(None);
-        }
+        let operations = counts.iter().fold(0_u64, |total, &count| {
+            let count = kernel::ops(count);
+            total.saturating_add(count.saturating_mul(count + 3) / 2 + 1)
+        });
 
-        let mut start = Vec::with_capacity(order.len() + 1);
+        Ok(counted.then_some(Profile {
+            order,
+            position,
+            parent,
+            counts,
+            operations,
+        }))
+    }
+
+    /// Entries of `L` below its diagonal.
+    pub(super) fn entries(&self) -> usize {
+        self.counts.iter().sum()
+    }
+
+    /// Multiply-add estimate of one numeric factorization.
+    pub(super) fn operations(&self) -> u64 {
+        self.operations
+    }
+
+    /// Stores the pattern of `graph`, or returns `None` once the clock frame expires.
+    pub(super) fn fill(
+        &self,
+        graph: &graph::Graph,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<Symbolic>, session::InvariantError> {
+        let mut start = Vec::with_capacity(self.order.len() + 1);
         let mut total = 0_usize;
-        let mut operations = 0_u64;
         start.push(0);
-        for &count in &counts {
+        for &count in &self.counts {
             total += count;
             start.push(total);
-            let count = kernel::ops(count);
-            operations = operations.saturating_add(count.saturating_mul(count + 3) / 2 + 1);
-        }
-        // A factorization takes at least one step for every four multiply-adds.
-        let charge = clock.weights().charge_for(
-            clock::CounterFamily::Factorisation,
-            kernel::Step::Factor.price(operations / 4),
-        );
-        if clock
-            .frame_budget_remaining_sub_ticks()
-            .is_some_and(|left| left < charge)
-        {
-            return Ok(None);
         }
 
         let mut next = start.clone();
         let mut index = vec![0_u32; total];
-        let filled = walk(graph, (&order, &position), &parent, clock, |column, row| {
+        let vertices = (self.order.as_slice(), self.position.as_slice());
+        let filled = walk(graph, vertices, &self.parent, clock, |column, row| {
             let slot = kernel::at_mut(&mut next, column as usize, SITE)?;
             *kernel::at_mut(&mut index, *slot, SITE)? = row;
             *slot += 1;
             Ok(())
         })?;
-
-        let (panels, owner) = panels(&parent, &counts)?;
+        let (panels, owner) = panels(&self.parent, &self.counts)?;
 
         Ok(filled.then_some(Symbolic {
             panels,
             owner,
-            order,
-            position,
+            order: self.order.clone(),
+            position: self.position.clone(),
             start,
             index,
-            operations,
+            operations: self.operations,
         }))
     }
+}
 
+impl Symbolic {
     pub(super) fn dimension(&self) -> usize {
         self.order.len()
     }
@@ -276,7 +301,6 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use milp_core::clock;
     use milp_core::index::Key as _;
 
     use crate::barrier::{fixture, graph, kernel, symbolic};
@@ -338,33 +362,39 @@ mod tests {
     fn a_clique_is_cut_into_panels_of_bounded_width() {
         let everyone = graph(150, &[(0..150).collect()]);
         let order: Vec<u32> = (0..150).collect();
-        let symbolic = symbolic::Symbolic::analyse(&everyone, &order, &mut fixture::clock())
-            .unwrap()
-            .unwrap();
+        let symbolic = fixture::symbolic(&everyone, &order, &mut fixture::clock());
 
         assert_eq!(symbolic.panels(), &[0, 64, 128, 150]);
         assert_eq!(symbolic.entries(), 150 * 149 / 2);
     }
 
+    // Neither stage reads what a frame has left, only that it expired.
     #[test]
-    fn a_budget_below_one_factorization_declines_before_any_is_started() {
-        let everyone = graph(600, &[(0..600).collect()]);
-        let order: Vec<u32> = (0..600).collect();
-        let mut whole = fixture::clock();
-        let symbolic = symbolic::Symbolic::analyse(&everyone, &order, &mut whole)
-            .unwrap()
-            .unwrap();
-        let least = whole.weights().charge_for(
-            clock::CounterFamily::Factorisation,
-            kernel::Step::Factor.price(symbolic.operations() / 4),
-        );
-        let mut clock = fixture::clock();
-        let mut frame = clock.push_frame_sub_ticks(whole.view().spent_sub_ticks() + least / 2);
+    fn a_frame_stops_the_analysis_but_never_steers_it() {
+        let everyone = graph(1800, &[(0..1800).collect()]);
+        let order: Vec<u32> = (0..1800).collect();
+        let analyse = |budget: Option<u64>, stop: u64| {
+            let mut clock = fixture::clock();
+            let mut frame = match budget {
+                Some(budget) => clock.push_bounded_frame_sub_ticks(budget, Some(stop)),
+                None => clock.push_stop_frame_sub_ticks(stop),
+            };
+            let clock = frame.clock_mut();
+            let profile = symbolic::Profile::count(&everyone, &order, clock).unwrap()?;
+            let symbolic = profile.fill(&everyone, clock).unwrap()?;
+            Some((symbolic, clock.spent_sub_ticks()))
+        };
+        let (symbolic, spent) = analyse(None, u64::MAX).unwrap();
+        let mut price = fixture::clock();
+        kernel::Step::Factor.charge(&mut price, symbolic.operations() / 4);
+        assert!(spent < price.spent_sub_ticks(), "{spent}");
 
         assert_eq!(
-            symbolic::Symbolic::analyse(&everyone, &order, frame.clock_mut()),
-            Ok(None)
+            analyse(Some(spent + 1), u64::MAX),
+            Some((symbolic, spent)),
+            "a budget far below one factorization"
         );
+        assert_eq!(analyse(None, spent / 2), None);
     }
 
     proptest! {
@@ -376,9 +406,7 @@ mod tests {
             order in Just((0_u32..30).collect::<Vec<u32>>()).prop_shuffle(),
         ) {
             let graph = graph(30, &cliques);
-            let symbolic = symbolic::Symbolic::analyse(&graph, &order, &mut fixture::clock())
-                .unwrap()
-                .unwrap();
+            let symbolic = fixture::symbolic(&graph, &order, &mut fixture::clock());
             for (at, rows) in eliminated(&graph, &symbolic).iter().enumerate() {
                 prop_assert_eq!(column(&symbolic, at), rows.as_slice());
             }

@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use crate::basis::maintenance as trust;
+use crate::dual::iteration;
 use crate::model::{
     column, objective, row, {builder, fixture},
 };
 use crate::policy;
 use crate::session::{self, driver};
+use crate::sparse::scattered;
 use crate::{bound, counter, solve};
 
 const BUDGET: solve::Budget = solve::Budget::new(solve::Pivots::new(100_000));
@@ -204,6 +206,67 @@ fn the_drift_guard_recomputes_once_the_carried_updates_reach_its_limit() {
 
     assert!(checked.iter().any(|&checked| checked), "{checked:?}");
     assert!(checked.iter().any(|&checked| !checked), "{checked:?}");
+}
+
+// Iterates once more from a checked optimum with the cost of a basic column altered, that column's
+// value off by `drift` and the factor by the relative `error`; returns the acceptance rebuilds
+// that took. The sampled solve is too loose to show the error.
+fn accepted_again(drift: f64, error: f64) -> u64 {
+    let (model, columns) = super::faults::covering();
+    let mut loose = policy::SimplexPolicy::default();
+    loose.acceptance.solve_error = 1e-3;
+    let mut engine = session::Session::new(model, loose);
+    optimum(&mut engine, &columns, 0);
+    let basic = columns
+        .iter()
+        .copied()
+        .find(|&column| engine.state.partition().is_basic(column.into()).unwrap())
+        .unwrap();
+    engine.state.perturb(basic.into(), 1e-3).unwrap();
+    let mut basics = scattered::Scattered::new(engine.model().rows());
+    for (position, var) in engine.state.partition().positions() {
+        let by = if var == basic.into() { drift } else { 0.0 };
+        let value = engine.state.primal().value(var).unwrap() + by;
+        basics
+            .add(position, value, scattered::Mode::Sparse)
+            .unwrap();
+    }
+    engine.state.load_basics(&basics).unwrap();
+    let inverse = engine.shared_basis_mut().inverse_mut();
+    inverse.corrupt(1.0 + error).unwrap();
+    let before = engine.counters();
+
+    let dual = engine.engines.dual_mut();
+    dual.begin(&mut engine.basis, BUDGET.pivots, None);
+    let exit = dual
+        .iterate(
+            &mut engine.basis,
+            &mut engine.state,
+            engine.spec.problem.scaling(),
+            &mut engine.stats.counters,
+            None,
+            &mut milp_core::clock::DetClock::new(
+                milp_core::clock::WorkerId::MAIN,
+                milp_core::clock::FamilyWeights::default(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(exit, iteration::Exit::Optimal);
+    audited(&mut engine);
+
+    let after = engine.counters();
+    assert_eq!(
+        after.search.carried_acceptances,
+        before.search.carried_acceptances + 1
+    );
+    after.rebuilds.verification.possibly_optimal - before.rebuilds.verification.possibly_optimal
+}
+
+#[test]
+fn a_repriced_iterate_is_rebuilt_only_when_a_residual_is_beyond_tolerance() {
+    assert_eq!(accepted_again(0.0, 0.0), 0);
+    assert_eq!(accepted_again(1e-7, 0.0), 1);
+    assert_eq!(accepted_again(0.0, 1e-6), 1);
 }
 
 // A child of a checked optimum starts its pivots on the true costs: the perturbation waits for a

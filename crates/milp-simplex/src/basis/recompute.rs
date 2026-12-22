@@ -4,6 +4,7 @@
 //! factored basis [`super::inverse::Inverse`], charging every structural scan to
 //! [`crate::counter::Counters`].
 
+mod carried;
 mod primal;
 
 use milp_core::index::Key as _;
@@ -150,6 +151,20 @@ impl Recompute {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Residual, session::InvariantError> {
         self.pass_over_scoped(scaling, state, scope);
+        let largest = self.solve_duals(inverse, state)?;
+        let residual = state.load_duals_scoped(&self.duals, scaling, scope)?;
+        Ok(maintenance::Residual::of(
+            residual,
+            tolerance * (1.0 + largest),
+        ))
+    }
+
+    // `y = B⁻ᵀc_B` under the working costs into `self.duals`; returns the largest basic cost.
+    fn solve_duals(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        state: &state::State,
+    ) -> Result<f64, session::InvariantError> {
         self.positions.clear();
         let mut largest: f64 = 0.0;
         for (position, var) in state.partition().positions() {
@@ -163,12 +178,7 @@ impl Recompute {
         }
         self.positions.tidy();
         inverse.btran(&self.positions, &mut self.duals, route::Purpose::Dual)?;
-
-        let residual = state.load_duals_scoped(&self.duals, scaling, scope)?;
-        Ok(maintenance::Residual::of(
-            residual,
-            tolerance * (1.0 + largest),
-        ))
+        Ok(largest)
     }
 
     /// `y` and `d` under the working costs, then every nonbasic flipped to the bound its `d_j` selects.

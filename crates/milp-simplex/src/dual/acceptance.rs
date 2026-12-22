@@ -100,7 +100,7 @@ impl Acceptance {
         }
         if self.rounds < self.limit && basis.trust().accept() == maintenance::Accept::Carry {
             if basis.test_factor(state, scaling)? == maintenance::Residual::Within {
-                return self.carry(
+                let carried = self.carry(
                     CarryContext {
                         basis: &mut basis,
                         perturbation: &mut step.perturbation,
@@ -109,7 +109,10 @@ impl Acceptance {
                         counters,
                     },
                     allowance,
-                );
+                )?;
+                if let Some(verdict) = carried {
+                    return Ok(verdict);
+                }
             }
             basis.distrust_from_trouble();
         }
@@ -193,12 +196,14 @@ impl Acceptance {
     // whenever no basic cost was altered (y stays unchanged, altered nonbasics recompute
     // d_j = c_j - a_j^T y and flip if wrong-signed), falling back to full recomputation whenever
     // any basic cost was altered or a value is not finite; what flips moves x_B through one
-    // solve, and a row left infeasible sends the solve back to the dual simplex.
+    // solve, and a row left infeasible sends the solve back to the dual simplex. `None` when the
+    // factor passed its sampled solve but recomputing the duals finds a residual beyond tolerance,
+    // so the iterate needs a rebuild.
     fn carry(
         &mut self,
         ctx: CarryContext<'_, '_>,
         allowance: domain::Allowance,
-    ) -> Result<Verdict, session::InvariantError> {
+    ) -> Result<Option<Verdict>, session::InvariantError> {
         let CarryContext {
             basis,
             perturbation,
@@ -216,7 +221,9 @@ impl Acceptance {
                 && basis.restore_carried(state, scaling)? == basis::verify::Restored::Carried;
             if !carried {
                 state.restore_costs();
-                basis.reprice(state, scaling)?;
+                if basis.reprice_carried(state, scaling)? == maintenance::Residual::Beyond {
+                    return Ok(None);
+                }
                 repriced = true;
             }
             basis.primal(state, scaling)?;
@@ -224,7 +231,7 @@ impl Acceptance {
 
         if !basis.feasible(state, allowance)? {
             counters.cleaned_up();
-            return Ok(self.cleanup());
+            return Ok(Some(self.cleanup()));
         }
         #[cfg(debug_assertions)]
         {
@@ -240,7 +247,7 @@ impl Acceptance {
         } else {
             Branch::Carried
         };
-        Ok(Verdict::Optimal)
+        Ok(Some(Verdict::Optimal))
     }
 
     // A few rounds without converging is numerical trouble, not optimality.

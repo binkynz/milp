@@ -201,12 +201,12 @@ impl<'b> DualBasis<'b> {
         self.shared.restore_carried(state, scaling)
     }
 
-    pub(crate) fn reprice(
+    pub(crate) fn reprice_carried(
         &mut self,
         state: &mut state::State,
         scaling: &scale::Scaling,
-    ) -> Result<(), session::InvariantError> {
-        self.shared.reprice(state, scaling)
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        self.shared.reprice_carried(state, scaling)
     }
 
     pub(crate) fn recompute_duals(

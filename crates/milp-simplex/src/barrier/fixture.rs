@@ -4,27 +4,46 @@ use rand::{Rng as _, SeedableRng as _};
 
 use milp_core::clock;
 
+use super::{form, graph, kkt, symbolic};
 use crate::model::{self, builder, column, objective, row, term};
 
 /// Lower and upper side of a column or row; `None` is open.
-pub(super) type Sides = (Option<i64>, Option<i64>);
+pub(crate) type Sides = (Option<i64>, Option<i64>);
 
 // Finite stand-in for an open column side; the barrier must never lean on it.
 const STAND_IN: i64 = 1_000_000;
 
 /// A model, its objective, and the optimal value where one is known.
-pub(super) struct Program {
-    pub(super) model: model::Model,
-    pub(super) objective: objective::Id,
-    pub(super) optimum: i64,
+pub(crate) struct Program {
+    pub(crate) model: model::Model,
+    pub(crate) objective: objective::Id,
+    pub(crate) optimum: i64,
 }
 
-pub(super) fn clock() -> clock::DetClock {
+pub(crate) fn clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
 }
 
+/// Analyses `graph` under `order` to the end.
+pub(super) fn symbolic(
+    graph: &graph::Graph,
+    order: &[u32],
+    clock: &mut clock::DetClock,
+) -> symbolic::Symbolic {
+    let profile = symbolic::Profile::count(graph, order, clock).unwrap();
+
+    profile.unwrap().fill(graph, clock).unwrap().unwrap()
+}
+
+/// Analyses and allocates the normal equations of `form` over the `kept` columns.
+pub(super) fn solver(form: &form::Form, kept: &[bool], clock: &mut clock::DetClock) -> kkt::Solver {
+    let analysis = kkt::Analysis::new(form, kept, clock).unwrap();
+
+    analysis.unwrap().solver(form, clock).unwrap().unwrap()
+}
+
 /// The values `order` names, in its order.
-pub(super) fn picked(values: &[f64], order: &[u32]) -> Vec<f64> {
+pub(crate) fn picked(values: &[f64], order: &[u32]) -> Vec<f64> {
     order
         .iter()
         .map(|&at| *values.get(at as usize).unwrap())
@@ -32,7 +51,7 @@ pub(super) fn picked(values: &[f64], order: &[u32]) -> Vec<f64> {
 }
 
 /// Builds `min cᵀx` over column boxes and row ranges given as sparse lines.
-pub(super) fn program(
+pub(crate) fn program(
     columns: &[Sides],
     rows: &[(Vec<(usize, i64)>, Sides)],
     cost: &[i64],
@@ -90,16 +109,27 @@ pub(super) fn program(
 /// Columns cycle through nonnegative, upper-only, boxed, free and fixed ones, and rows through
 /// equalities, both one-sided kinds and two-sided ranges.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Planted {
-    pub(super) rows: usize,
-    pub(super) columns: usize,
+pub(crate) struct Planted {
+    pub(crate) rows: usize,
+    pub(crate) columns: usize,
     /// Extra columns with an entry in every row.
-    pub(super) dense: usize,
-    pub(super) seed: u64,
+    pub(crate) dense: usize,
+    pub(crate) seed: u64,
 }
 
 impl Planted {
-    pub(super) fn program(self) -> Program {
+    pub(crate) fn program(self) -> Program {
+        self.covering(|rng, _| rng.gen_range(0..self.rows))
+    }
+
+    /// The same kind of program with each column inside `width` neighbouring rows, so that its
+    /// normal equations hardly fill.
+    pub(crate) fn banded(self, width: usize) -> Program {
+        self.covering(|rng, column| (column + rng.gen_range(0..width)) % self.rows)
+    }
+
+    // `cover` picks the further rows of a column.
+    fn covering(self, cover: impl Fn(&mut rand_chacha::ChaCha8Rng, usize) -> usize) -> Program {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(self.seed);
         let mut lines: Vec<Vec<(usize, i64)>> = vec![Vec::new(); self.rows];
         let mut sides = Vec::new();
@@ -109,7 +139,7 @@ impl Planted {
         for column in 0..self.columns + self.dense {
             let covered: Vec<usize> = if column < self.columns {
                 let mut covered: Vec<usize> = vec![column % self.rows];
-                covered.extend((0..2).map(|_| rng.gen_range(0..self.rows)));
+                covered.extend((0..2).map(|_| cover(&mut rng, column)));
                 covered.sort_unstable();
                 covered.dedup();
                 covered
@@ -169,7 +199,7 @@ impl Planted {
 }
 
 /// Balanced transportation program whose unit costs all tie, so every vertex is degenerate.
-pub(super) fn transport(plants: usize, markets: usize, demand: i64) -> Program {
+pub(crate) fn transport(plants: usize, markets: usize, demand: i64) -> Program {
     let supply = |plant: usize| {
         (0..markets)
             .map(|market| (plant * markets + market, 1))
@@ -195,7 +225,7 @@ pub(super) fn transport(plants: usize, markets: usize, demand: i64) -> Program {
 }
 
 /// A chain of balance rows; `closed` bounds the flow it carries, otherwise the cost falls forever.
-pub(super) fn chain(length: usize, closed: bool) -> Program {
+pub(crate) fn chain(length: usize, closed: bool) -> Program {
     let mut columns: Vec<Sides> = vec![(Some(0), None); length];
     let mut optimum = 0;
     if closed {

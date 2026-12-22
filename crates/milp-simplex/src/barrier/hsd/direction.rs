@@ -159,7 +159,7 @@ mod tests {
                 let mut clock = fixture::clock();
                 let form = form::Form::new(&problem, pose).unwrap();
                 let kept = vec![true; form.cost.len()];
-                let mut solver = kkt::Solver::new(&form, &kept, &mut clock).unwrap().unwrap();
+                let mut solver = fixture::solver(&form, &kept, &mut clock);
                 let point = point::Point::start(&form);
                 let shifts = kkt::Shifts {
                     primal: 1e-12,

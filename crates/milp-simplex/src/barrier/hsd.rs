@@ -61,7 +61,7 @@ pub(super) enum End {
     Numerical,
 }
 
-/// The pair a trajectory ended on, and how many steps it took.
+/// The pair a trajectory ended on.
 #[derive(Clone, Debug)]
 pub(super) struct Finish {
     pub(super) end: End,
@@ -69,7 +69,6 @@ pub(super) struct Finish {
     /// An iterate met before it, with at least [`SPAN`] times its complementarity unless the
     /// trajectory was shorter than that.
     pub(super) earlier: form::Pair,
-    pub(super) iterations: u32,
 }
 
 /// Stopping rules of a trajectory.
@@ -81,26 +80,11 @@ pub(super) struct Limits<'a> {
 }
 
 // The best pair met so far, by its worst relative residual.
+#[derive(Clone, Debug)]
 struct Best {
     pair: form::Pair,
     earlier: form::Pair,
     score: f64,
-}
-
-impl Best {
-    // Once the tolerance is met, whatever stops the trajectory leaves an optimal pair.
-    fn finish(self, end: End, tolerance: f64, iterations: u32) -> Finish {
-        Finish {
-            end: if self.score <= tolerance {
-                End::Optimal
-            } else {
-                end
-            },
-            pair: self.pair,
-            earlier: self.earlier,
-            iterations,
-        }
-    }
 }
 
 // What the current point says about going on.
@@ -111,6 +95,7 @@ enum Verdict {
 }
 
 // Two iterates passed on the way, `SPAN` apart in complementarity, and that of the nearer one.
+#[derive(Clone, Debug)]
 struct Trail {
     far: form::Pair,
     near: form::Pair,
@@ -139,86 +124,147 @@ impl Trail {
     }
 }
 
-/// Runs the trajectory to one of its [`End`]s.
-pub(super) fn run(
-    problem: &problem::Problem,
-    form: &form::Form,
-    solver: &mut kkt::Solver,
-    limits: Limits<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<Finish, session::InvariantError> {
-    let mut point = point::Point::start(form);
-    let start = point.residual(form)?.largest().max(1.0);
-    let mut shifts = SHIFTS;
-    let mut lifts = 0;
-    let first = form.recover(point.primal(), &point.y, point.tau)?;
-    let mut best = Best {
-        pair: first.clone(),
-        earlier: first.clone(),
-        score: f64::INFINITY,
-    };
-    let mut trail = Trail {
-        far: first.clone(),
-        near: first,
-        product: f64::INFINITY,
-    };
+/// How one [`Trajectory::step`] went.
+pub(super) enum Progress {
+    Moved,
+    /// The clock frame ran out; the point stands and the step can be taken again.
+    Expired,
+    Ended(Finish),
+}
 
-    for iteration in 0..=limits.iterations {
-        let finish = |end, best: Best| best.finish(end, limits.tolerance, iteration);
-        let residual = point.residual(form)?;
-        trail.pass(form, &point, residual.product)?;
-        match judge(problem, form, &point, limits.tolerance, (&trail, &mut best))? {
-            Verdict::Continue => {}
-            Verdict::Stop(end) => return Ok(finish(end, best)),
-            Verdict::Ray(end, pair) => {
-                return Ok(Finish {
-                    end,
-                    pair,
-                    earlier: trail.far,
-                    iterations: iteration,
-                });
-            }
+/// A trajectory that can stop between steps and go on later.
+#[derive(Clone, Debug)]
+pub(super) struct Trajectory {
+    point: point::Point,
+    // Largest residual of the first point.
+    start: f64,
+    // Residual of the current point once it has been judged.
+    judged: Option<point::Residual>,
+    shifts: kkt::Shifts,
+    lifts: u32,
+    best: Best,
+    trail: Trail,
+    iteration: u32,
+}
+
+impl Trajectory {
+    pub(super) fn start(form: &form::Form) -> Result<Trajectory, session::InvariantError> {
+        let point = point::Point::start(form);
+        let start = point.residual(form)?.largest().max(1.0);
+        let first = form.recover(point.primal(), &point.y, point.tau)?;
+
+        Ok(Trajectory {
+            point,
+            start,
+            judged: None,
+            shifts: SHIFTS,
+            lifts: 0,
+            best: Best {
+                pair: first.clone(),
+                earlier: first.clone(),
+                score: f64::INFINITY,
+            },
+            trail: Trail {
+                far: first.clone(),
+                near: first,
+                product: f64::INFINITY,
+            },
+            iteration: 0,
+        })
+    }
+
+    pub(super) fn iterations(&self) -> u32 {
+        self.iteration
+    }
+
+    /// The best pair met so far. Once the tolerance is met, whatever stops the trajectory leaves
+    /// an optimal one.
+    pub(super) fn finish(&self, end: End, tolerance: f64) -> Finish {
+        Finish {
+            end: if self.best.score <= tolerance {
+                End::Optimal
+            } else {
+                end
+            },
+            pair: self.best.pair.clone(),
+            earlier: self.best.earlier.clone(),
         }
-        kernel::Step::Pass.charge(clock, kernel::ops(8 * form.by_column.nonzeros()));
-        if iteration == limits.iterations {
-            return Ok(finish(End::IterationLimit, best));
+    }
+
+    /// Judges the current point and moves it by one step.
+    pub(super) fn step(
+        &mut self,
+        problem: &problem::Problem,
+        form: &form::Form,
+        solver: &mut kkt::Solver,
+        limits: Limits<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Progress, session::InvariantError> {
+        let finish = |own: &Trajectory, end| Progress::Ended(own.finish(end, limits.tolerance));
+        let residual = if let Some(residual) = self.judged.take() {
+            residual
+        } else {
+            let residual = self.point.residual(form)?;
+            self.trail.pass(form, &self.point, residual.product)?;
+            let judged = (&self.trail, &mut self.best);
+            match judge(problem, form, &self.point, limits.tolerance, judged)? {
+                Verdict::Continue => {}
+                Verdict::Stop(end) => return Ok(finish(self, end)),
+                Verdict::Ray(end, pair) => {
+                    return Ok(Progress::Ended(Finish {
+                        end,
+                        pair,
+                        earlier: self.trail.far.clone(),
+                    }));
+                }
+            }
+            kernel::Step::Pass.charge(clock, kernel::ops(8 * form.by_column.nonzeros()));
+            residual
+        };
+        if self.iteration == limits.iterations {
+            return Ok(finish(self, End::IterationLimit));
         }
         if clock.is_frame_expired() {
-            return Ok(finish(End::WorkLimit, best));
+            self.judged = Some(residual);
+            return Ok(Progress::Expired);
         }
         if clock::CancelToken::any_cancelled(limits.cancel) {
-            return Ok(finish(End::Cancelled, best));
+            self.judged = Some(residual);
+            return Ok(finish(self, End::Cancelled));
         }
 
         // A factor that fails or barely moves the point is retried with heavier shifts.
         loop {
-            let step = advance(form, solver, &point, (&residual, start), shifts, clock)?;
-            match step {
-                Step::Expired => return Ok(finish(End::WorkLimit, best)),
-                Step::Moved { next, length } if length > SHORT_STEP || lifts == MAX_LIFTS => {
-                    if length <= SHORT_STEP * SHORT_STEP {
-                        return Ok(finish(End::Numerical, best));
-                    }
-                    point = next;
-                    if length > SETTLED_STEP && lifts > 0 {
-                        lifts -= 1;
-                        shifts.primal /= LIFT;
-                        shifts.dual /= LIFT;
-                    }
-                    break;
+            let before = (&residual, self.start);
+            match advance(form, solver, &self.point, before, self.shifts, clock)? {
+                Step::Expired => {
+                    self.judged = Some(residual);
+                    return Ok(Progress::Expired);
                 }
-                Step::Failed if lifts == MAX_LIFTS => {
-                    return Ok(finish(End::Numerical, best));
+                Step::Moved { next, length } if length > SHORT_STEP || self.lifts == MAX_LIFTS => {
+                    if length <= SHORT_STEP * SHORT_STEP {
+                        return Ok(finish(self, End::Numerical));
+                    }
+                    self.point = next;
+                    self.iteration += 1;
+                    if length > SETTLED_STEP && self.lifts > 0 {
+                        self.lifts -= 1;
+                        self.shifts.primal /= LIFT;
+                        self.shifts.dual /= LIFT;
+                    }
+                    return Ok(Progress::Moved);
+                }
+                Step::Failed if self.lifts == MAX_LIFTS => {
+                    return Ok(finish(self, End::Numerical));
                 }
                 Step::Failed | Step::Moved { .. } => {
-                    lifts += 1;
-                    shifts.primal *= LIFT;
-                    shifts.dual *= LIFT;
+                    self.lifts += 1;
+                    self.shifts.primal *= LIFT;
+                    self.shifts.dual *= LIFT;
                 }
             }
         }
     }
-    Err(session::InvariantError { at: "barrier::hsd" })
 }
 
 // Tests the current point against the problem itself, in both roles the embedding allows.

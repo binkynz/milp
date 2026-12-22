@@ -366,7 +366,7 @@ mod tests {
     use milp_core::clock;
     use milp_core::index::Key as _;
 
-    use crate::barrier::{graph, order, symbolic};
+    use crate::barrier::{fixture, graph, order};
     use crate::{slot, sparse};
 
     fn clock() -> clock::DetClock {
@@ -405,10 +405,7 @@ mod tests {
     }
 
     fn factor_entries(graph: &graph::Graph, order: &[u32]) -> usize {
-        symbolic::Symbolic::analyse(graph, order, &mut clock())
-            .unwrap()
-            .unwrap()
-            .entries()
+        fixture::symbolic(graph, order, &mut clock()).entries()
     }
 
     #[test]

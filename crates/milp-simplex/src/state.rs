@@ -421,6 +421,22 @@ impl State {
             .load_scoped(solved, scaling, &self.costs, &self.partition, scope)
     }
 
+    // `load_duals_scoped` over every column, adding `A x` to the compensated row sums on the way.
+    pub(crate) fn load_duals_summing(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+        sums: (&mut [f64], &mut [f64]),
+    ) -> Result<f64, session::InvariantError> {
+        self.price.load_summing(
+            solved,
+            scaling,
+            &self.costs,
+            &self.partition,
+            (self.primal.values(), sums),
+        )
+    }
+
     pub(crate) fn load_duals_compensated_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,

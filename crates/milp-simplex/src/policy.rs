@@ -13,12 +13,14 @@
 #![deny(dead_code)]
 
 pub(crate) mod numerical;
+mod race;
 
 pub use self::numerical::{
     AcceptancePolicy, DenseBump, DensityRatio, Feasibility, Mismatch, NumericalPolicy,
     Perturbation, PerturbationPolicy, Pivoting, Raise, RefactorPolicy, RefactorTrigger, Schedule,
     Step, Window,
 };
+pub use self::race::{RaceBudget, RacePolicy};
 
 /// Exhaustive solver configuration passed when constructing a [`crate::session::Session`].
 ///
@@ -33,6 +35,8 @@ pub struct SimplexPolicy {
     pub pricing: PricingPolicy,
     /// Algorithm family dispatch, warm-start preference, basis crash, and hypersparsity mode.
     pub dispatch: DispatchPolicy,
+    /// Race between the selected simplex engine and the barrier on cold solves.
+    pub race: RacePolicy,
     /// Column sifting working-set seeding, purging, strategy, and diversion settings.
     pub sifting: SiftingPolicy,
     /// Routine basis refactorization trigger, cycle-guard window, and dense-bump gate.

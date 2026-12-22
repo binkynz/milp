@@ -107,7 +107,7 @@ impl Rebuilt {
                 (old.engines.clone_dual(), old.engines.clone_primal()),
                 (old.spec.settings, old.last_engine),
             );
-            engine.history.continuation = old.history.continuation;
+            engine.history.continuation = old.lanes.continuation(old.history.continuation);
             engine.history.optimum = old.history.optimum;
             return Ok(Rebuilt {
                 engine,

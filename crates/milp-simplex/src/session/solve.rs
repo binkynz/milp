@@ -6,7 +6,7 @@ use crate::basis as shared_basis;
 use crate::bound::{self, correction, evaluation, proof};
 use crate::cert;
 use crate::model::row;
-use crate::session::driver;
+use crate::session::{driver, race};
 use crate::solve::{self, solution, tableau};
 
 impl super::Session {
@@ -138,7 +138,10 @@ impl super::Session {
         if let Some(err) = self.history.init_fault {
             return Err(solve::Error::Invariant(err));
         }
-        driver::SolveDriver::drive(self, request, cancel, clock)
+        match race::Race::enter(self, &request) {
+            Some(race) => race.drive(self, request, cancel, clock),
+            None => driver::SolveDriver::drive(self, request, cancel, clock),
+        }
     }
 
     /// Borrows a read-only [`tableau::Tableau`] over the last verified optimum's basis and factor,

@@ -186,7 +186,7 @@ impl Border {
 mod tests {
     use milp_core::index::Key as _;
 
-    use crate::barrier::{fixture, graph, numeric, order, problem, schur, symbolic, weighted};
+    use crate::barrier::{fixture, graph, numeric, order, problem, schur, weighted};
     use crate::{slot, sparse};
 
     // A band of short columns with `dense` full ones, all but the short ones separated.
@@ -221,9 +221,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let order = order::minimum_degree(&graph, &mut clock).unwrap().unwrap();
-            let symbolic = symbolic::Symbolic::analyse(&graph, &order, &mut clock)
-                .unwrap()
-                .unwrap();
+            let symbolic = fixture::symbolic(&graph, &order, &mut clock);
             let matrix = weighted::Weighted::new(&by_column, &kept, &symbolic).unwrap();
             let mut factor = numeric::Factor::new(&symbolic);
             let shifts = vec![0.0; rows as usize];
@@ -268,9 +266,7 @@ mod tests {
         let graph = graph::Graph::normal(&by_row, &by_column, &kept, &mut clock)
             .unwrap()
             .unwrap();
-        let symbolic = symbolic::Symbolic::analyse(&graph, &[0, 1, 2], &mut clock)
-            .unwrap()
-            .unwrap();
+        let symbolic = fixture::symbolic(&graph, &[0, 1, 2], &mut clock);
         let border = schur::Border::new(&kept, &symbolic).unwrap();
         let mut shifts = vec![0.0; 3];
         border

@@ -9,6 +9,7 @@ pub(crate) mod driver;
 mod engine;
 pub mod hold;
 mod modify;
+pub mod race;
 pub mod rebuilt;
 mod root;
 pub mod rowset;
@@ -88,6 +89,7 @@ pub struct Session {
     proofs: Proofs,
     history: History,
     stats: Stats,
+    lanes: race::Lanes,
     tableau_workspace: Option<Box<workspace::Workspace>>,
 }
 
@@ -476,6 +478,7 @@ impl Session {
                 init_fault: None,
             },
             stats: Stats::default(),
+            lanes: race::Lanes::default(),
             tableau_workspace: None,
         }
     }

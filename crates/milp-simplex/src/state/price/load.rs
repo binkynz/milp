@@ -27,6 +27,37 @@ impl super::Price {
         Ok(residual)
     }
 
+    /// [`Self::load_scoped`] over every column that also adds `A x` to compensated row sums.
+    pub(crate) fn load_summing(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+        scaling: &scale::Scaling,
+        costs: &cost::Costs,
+        partition: &partition::Partition,
+        (x, (sums, comps)): (&[f64], (&mut [f64], &mut [f64])),
+    ) -> Result<f64, session::InvariantError> {
+        self.load_solved(solved)?;
+        let mut x = x.iter();
+        self.load_all_plain_working(
+            scaling,
+            costs.working_slice(),
+            partition,
+            |rows, entries| {
+                let value = x.next().copied().unwrap_or(f64::NAN);
+                if value == 0.0 {
+                    return;
+                }
+                for (&row, &entry) in rows.iter().zip(entries) {
+                    if let (Some(sum), Some(comp)) =
+                        (sums.get_mut(row.slot()), comps.get_mut(row.slot()))
+                    {
+                        neumaier_step(sum, comp, entry * value);
+                    }
+                }
+            },
+        )
+    }
+
     pub(crate) fn load_compensated_scoped(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
@@ -111,21 +142,12 @@ impl super::Price {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(f64, u64, f64), session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
-        self.crossed.clear();
-
-        let solved_values = solved.values();
-        let y_slice = self.y.values_mut();
-        if solved_values.len() < y_slice.len() {
-            return Err(missing);
-        }
-        if let Some(src) = solved_values.get(..y_slice.len()) {
-            y_slice.copy_from_slice(src);
-        }
+        self.load_solved(solved)?;
 
         if let (partition::scope::ColumnScope::All, DotMode::Plain, CostSource::Working(working)) =
             (scope, mode, costs)
         {
-            let residual = self.load_all_plain_working(scaling, working, partition)?;
+            let residual = self.load_all_plain_working(scaling, working, partition, |_, _| {})?;
             return Ok((residual, 0, 0.0));
         }
 
@@ -245,11 +267,28 @@ impl super::Price {
         Ok((residual, scanned, max_basic_abs))
     }
 
+    fn load_solved(
+        &mut self,
+        solved: &scattered::Scattered<slot::Row>,
+    ) -> Result<(), session::InvariantError> {
+        self.crossed.clear();
+
+        let y = self.y.values_mut();
+        let solved = solved
+            .values()
+            .get(..y.len())
+            .ok_or(session::InvariantError { at: "price::load" })?;
+        y.copy_from_slice(solved);
+        Ok(())
+    }
+
+    // `visit` sees every structural column in order.
     fn load_all_plain_working(
         &mut self,
         scaling: &scale::Scaling,
         working: &[f64],
         partition: &partition::Partition,
+        mut visit: impl FnMut(&[slot::Row], &[f64]),
     ) -> Result<f64, session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
         let y_values = self.y.values();
@@ -284,6 +323,7 @@ impl super::Price {
                         dot += value * y;
                     }
                 }
+                visit(col_rows, col_values);
                 let d = cost - dot;
                 if side == 0 {
                     if d.is_nan() || d.abs() > residual {

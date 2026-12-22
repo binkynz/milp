@@ -44,6 +44,7 @@ impl Continuation {
 }
 
 /// Terminal exit of a single engine pass prior to session conclusion and outcome mapping.
+#[derive(Debug)]
 pub(super) enum Ended {
     Optimal,
     Infeasible(cert::Farkas),

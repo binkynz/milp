@@ -94,6 +94,11 @@ impl Trail {
         Mark::new(self.engine, top)
     }
 
+    /// Whether no change stands since the engine was built.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn push(&mut self, entry: Entry) {
         self.entries.push(Stamped::new(entry, self.next));
         self.next = self.next.following();

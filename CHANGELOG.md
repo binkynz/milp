@@ -20,7 +20,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   accounting, bounded parallel execution, and exact rational feasibility/objective verification.
 - **Exact-certified simplex LP engine (`milp-simplex`):** Dual simplex, two-phase primal simplex,
   and in-place sifting solvers with steepest-edge/Devex pricing, bound-flipping ratio tests, and
-  unforgeable primal/dual/Farkas/ray certificates.
+  unforgeable primal/dual/Farkas/ray certificates. Cold automatic LP solves may race an
+  interior-point barrier with crossover against the selected simplex engine deterministically
+  (`SimplexPolicy::race` disables it; `Session::set_execution` configures thread execution).
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.

@@ -21,6 +21,7 @@ const CONJUGATE_GOAL: f64 = 1e-6;
 const REFINED: f64 = 1e-9;
 
 /// Factorization state for the normal equations of one [`form::Form`].
+#[derive(Clone, Debug)]
 pub(super) struct Solver {
     matrix: weighted::Weighted,
     symbolic: symbolic::Symbolic,
@@ -47,34 +48,89 @@ pub(super) struct Solution {
     pub(super) error: f64,
 }
 
-impl Solver {
-    /// Orders and analyses the normal equations, or returns `None` once the clock frame expires.
+/// Ordered and counted normal equations, before anything of the factor's size exists.
+#[derive(Clone, Debug)]
+pub(super) struct Analysis {
+    graph: graph::Graph,
+    profile: symbolic::Profile,
+    kept: Vec<bool>,
+}
+
+impl Analysis {
+    /// Orders the normal equations over the `kept` columns, or returns `None` once the clock
+    /// frame expires.
     pub(super) fn new(
         form: &form::Form,
         kept: &[bool],
         clock: &mut clock::DetClock,
-    ) -> Result<Option<Solver>, session::InvariantError> {
+    ) -> Result<Option<Analysis>, session::InvariantError> {
         let Some(graph) = graph::Graph::normal(&form.by_row, &form.by_column, kept, clock)? else {
             return Ok(None);
         };
         let Some(order) = order::minimum_degree(&graph, clock)? else {
             return Ok(None);
         };
-        let Some(symbolic) = symbolic::Symbolic::analyse(&graph, &order, clock)? else {
+        let profile = symbolic::Profile::count(&graph, &order, clock)?;
+
+        Ok(profile.map(|profile| Analysis {
+            graph,
+            profile,
+            kept: kept.to_vec(),
+        }))
+    }
+
+    /// Multiply-adds of one numeric factorization of the sparse part.
+    pub(super) fn operations(&self) -> u64 {
+        self.profile.operations()
+    }
+
+    /// Charged operations of one factorization, dense border included, and `solves` unrefined
+    /// solves.
+    pub(super) fn step(&self, form: &form::Form, solves: u64) -> u64 {
+        let width = kernel::ops(self.kept.iter().filter(|&&kept| !kept).count());
+        let (entries, dimension) = (self.profile.entries(), form.equations());
+        let substitutions = width.saturating_mul(kernel::ops(entries + dimension));
+        let products = (width.saturating_mul(width + 1) / 2)
+            .saturating_mul(kernel::ops(dimension).saturating_add(width));
+        let each = solve_operations(form, entries, width as usize);
+
+        kernel::Step::Factor
+            .price((self.operations() / 4).saturating_add(products))
+            .saturating_add(
+                kernel::Step::Solve
+                    .price(substitutions.saturating_add(solves.saturating_mul(each))),
+            )
+    }
+
+    /// Stores the factor's pattern, or returns `None` once the clock frame expires.
+    pub(super) fn solver(
+        &self,
+        form: &form::Form,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<Solver>, session::InvariantError> {
+        let Some(symbolic) = self.profile.fill(&self.graph, clock)? else {
             return Ok(None);
         };
 
         Ok(Some(Solver {
-            matrix: weighted::Weighted::new(&form.by_column, kept, &symbolic)?,
+            matrix: weighted::Weighted::new(&form.by_column, &self.kept, &symbolic)?,
             factor: numeric::Factor::new(&symbolic),
-            border: schur::Border::new(kept, &symbolic)?,
-            diagonal: vec![0.0; kept.len()],
-            weights: vec![0.0; kept.len()],
+            border: schur::Border::new(&self.kept, &symbolic)?,
+            diagonal: vec![0.0; self.kept.len()],
+            weights: vec![0.0; self.kept.len()],
             shift: 0.0,
             symbolic,
         }))
     }
+}
 
+fn solve_operations(form: &form::Form, entries: usize, border: usize) -> u64 {
+    let border = 2 * border * form.equations();
+
+    kernel::ops(2 * entries + 6 * form.by_column.nonzeros() + border)
+}
+
+impl Solver {
     pub(super) fn entries(&self) -> usize {
         self.symbolic.entries()
     }
@@ -85,9 +141,7 @@ impl Solver {
 
     /// Multiply-adds of one unrefined solve.
     pub(super) fn solve_operations(&self, form: &form::Form) -> u64 {
-        let border = 2 * self.border.width() * self.symbolic.dimension();
-
-        kernel::ops(2 * self.symbolic.entries() + 6 * form.by_column.nonzeros() + border)
+        solve_operations(form, self.symbolic.entries(), self.border.width())
     }
 
     pub(super) fn separated(&self) -> usize {
@@ -370,7 +424,7 @@ mod tests {
                         primal: shift,
                         dual: shift,
                     };
-                    let mut solver = kkt::Solver::new(&form, &kept, &mut clock).unwrap().unwrap();
+                    let mut solver = fixture::solver(&form, &kept, &mut clock);
                     assert_eq!(solver.separated() > 0, dense > 0);
                     assert_eq!(
                         solver.refactor(&form, &diagonal, shifts, &mut clock),

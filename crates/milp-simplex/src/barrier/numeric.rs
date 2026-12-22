@@ -465,9 +465,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let order = order::minimum_degree(&graph, &mut clock).unwrap().unwrap();
-            let symbolic = symbolic::Symbolic::analyse(&graph, &order, &mut clock)
-                .unwrap()
-                .unwrap();
+            let symbolic = fixture::symbolic(&graph, &order, &mut clock);
 
             System {
                 factor: numeric::Factor::new(&symbolic),

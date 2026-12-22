@@ -1,0 +1,245 @@
+//! A resumable barrier solve carried through to a certified vertex.
+//!
+//! The interior-point steps, the recovery of a basis and the simplex polish all run on the arm's
+//! own work count, so the arm is settled only once a session of its own stands at an optimum.
+
+use std::sync::Arc;
+
+use milp_core::clock;
+
+use super::{basis_recovery, stepper};
+use crate::model;
+use crate::session;
+use crate::solve;
+use crate::{barrier, policy};
+
+// Times a step may run out of the arm's own grant before the arm gives up. The caller's stops and
+// cancellations do not count.
+const STRIKES: u32 = 2;
+// Steps' worth of work the arm may run past a horizon to finish what it began.
+const OVERRUN: u64 = 4;
+
+/// What the arm works on next.
+#[derive(Debug)]
+enum Stage {
+    Interior(Box<stepper::Stepper>),
+    Landing(Box<barrier::Point>),
+    Polish(Box<session::Session>),
+    Settled(Box<session::Session>),
+    Retired,
+}
+
+/// An interior-point solve, its basis recovery and its polish as one resumable computation.
+#[derive(Debug)]
+pub(crate) struct Arm {
+    stage: Stage,
+    model: Arc<model::Model>,
+    settings: policy::SimplexPolicy,
+    spent: u64,
+    // Work a stage may take past the horizon.
+    overrun: u64,
+    strikes: u32,
+}
+
+impl Arm {
+    /// Starts from an allocated `stepper` whose steps are expected to take `step` sub-ticks.
+    /// `settings` configure the session that certifies the vertex.
+    pub(crate) fn new(
+        stepper: Box<stepper::Stepper>,
+        step: u64,
+        (model, settings): (Arc<model::Model>, policy::SimplexPolicy),
+    ) -> Arm {
+        Arm {
+            stage: Stage::Interior(stepper),
+            model,
+            settings,
+            spent: 0,
+            overrun: step.saturating_mul(OVERRUN),
+            strikes: 0,
+        }
+    }
+
+    /// Sub-ticks the arm has worked.
+    pub(crate) fn spent(&self) -> u64 {
+        self.spent
+    }
+
+    /// The session standing at the certified vertex, if the arm has settled. The arm is retired
+    /// by it.
+    pub(crate) fn take(&mut self) -> Option<Box<session::Session>> {
+        match std::mem::replace(&mut self.stage, Stage::Retired) {
+            Stage::Settled(session) => Some(session),
+            stage => {
+                self.stage = stage;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn settled(&self) -> bool {
+        matches!(self.stage, Stage::Settled(_))
+    }
+
+    /// Whether the arm gave up; the other arm decides the solve.
+    pub(crate) fn retired(&self) -> bool {
+        matches!(self.stage, Stage::Retired)
+    }
+
+    /// Works until its own count reaches `horizon` or it ends, and never beyond `ceiling` further
+    /// sub-ticks. What it began before the horizon it finishes past it.
+    pub(crate) fn advance(
+        &mut self,
+        horizon: u64,
+        ceiling: u64,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), barrier::Error> {
+        let mut outer = clock.push_stop_frame_sub_ticks(ceiling);
+        while self.spent < horizon
+            && !self.settled()
+            && !self.retired()
+            && !outer.is_expired()
+            && !clock::CancelToken::any_cancelled(cancel)
+        {
+            let past = match self.stage {
+                // A recovery is given as much work again as the steps before it.
+                Stage::Landing(_) => self.overrun.max(self.spent),
+                _ => self.overrun,
+            };
+            let grant = (horizon - self.spent).saturating_add(past);
+            let mut frame = outer.push_stop_frame_sub_ticks(grant);
+            let stage = std::mem::replace(&mut self.stage, Stage::Retired);
+            let (stage, progressed) =
+                self.work(stage, horizon - self.spent, cancel, frame.clock_mut())?;
+            self.spent = self.spent.saturating_add(frame.finish());
+            self.stage = stage;
+            let cut = outer.is_expired() || clock::CancelToken::any_cancelled(cancel);
+            if progressed {
+                self.strikes = 0;
+            } else if !cut {
+                self.strikes += 1;
+                if self.strikes >= STRIKES {
+                    self.stage = Stage::Retired;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Advances one stage by about `share` sub-ticks; `false` if the frame ran out before anything
+    // lasting came of it.
+    fn work(
+        &self,
+        stage: Stage,
+        share: u64,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(Stage, bool), barrier::Error> {
+        let until = clock.spent_sub_ticks().saturating_add(share);
+        match stage {
+            Stage::Interior(mut stepper) => {
+                let mut moved = false;
+                while clock.spent_sub_ticks() < until {
+                    match stepper.step(cancel, clock)? {
+                        stepper::Progress::Moved => moved = true,
+                        stepper::Progress::Expired
+                        | stepper::Progress::Ended(barrier::BarrierOutcome::Cancelled(_)) => {
+                            return Ok((Stage::Interior(stepper), moved));
+                        }
+                        stepper::Progress::Ended(barrier::BarrierOutcome::Optimal(point)) => {
+                            return Ok((Stage::Landing(Box::new(point)), true));
+                        }
+                        stepper::Progress::Ended(_) => return Ok((Stage::Retired, true)),
+                    }
+                }
+                Ok((Stage::Interior(stepper), true))
+            }
+            Stage::Landing(point) => {
+                let mut own = session::Session::new(Arc::clone(&self.model), self.settings);
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    self.model.pass().count().saturating_mul(2),
+                );
+                let mut stats = barrier::RecoveryStats::default();
+                let landing = basis_recovery::land(&own, &point, cancel, clock, &mut stats)?;
+                let Some(landing) = landing else {
+                    return Ok((Stage::Landing(point), false));
+                };
+                own.load(&landing.basis)?;
+                own.set_method(landing.method)?;
+                Ok((Stage::Polish(Box::new(own)), true))
+            }
+            Stage::Polish(mut own) => {
+                let before = own.counters().pivots;
+                let request = solve::Request {
+                    budget: solve::Budget::new(solve::Pivots::new(u32::MAX)),
+                    cutoff: None,
+                    bound: solve::Bound::SteeringOnly,
+                };
+                let settled = match own.solve_with_clock(request, cancel, clock)? {
+                    // An optimum on a stand-in for an open side is not a vertex yet.
+                    solve::Outcome::Optimal(view) => Some(
+                        view.vertex_confirmation()
+                            == solve::solution::VertexConfirmation::Confirmed,
+                    ),
+                    solve::Outcome::Unsolved(solve::Unsolved {
+                        cause: solve::Cause::Budget | solve::Cause::Cancelled,
+                        ..
+                    }) => None,
+                    _ => Some(false),
+                };
+                Ok(match settled {
+                    Some(true) => (Stage::Settled(own), true),
+                    Some(false) => (Stage::Retired, true),
+                    None => {
+                        let progressed = own.counters().pivots > before;
+                        (Stage::Polish(own), progressed)
+                    }
+                })
+            }
+            Stage::Settled(_) | Stage::Retired => Ok((stage, true)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::barrier::fixture;
+
+    // The token is set once the arm is at work, where `advance` no longer looks at it.
+    #[test]
+    fn a_step_cancelled_on_the_way_can_be_taken_again() {
+        let program = fixture::Planted {
+            rows: 60,
+            columns: 120,
+            dense: 0,
+            seed: 1,
+        }
+        .banded(6);
+        let model = Arc::new(program.model);
+        let mut clock = fixture::clock();
+        let barrier = barrier::BarrierPolicy::default();
+        let plan = stepper::Plan::pose(&model, program.objective, &barrier, &mut clock).unwrap();
+        let stepper::Analysis::Counted(analysed) = plan.analyse(&mut clock).unwrap() else {
+            panic!("no frame is active");
+        };
+        let step = analysed.step_sub_ticks(clock.weights());
+        let stepper::Allocation::Ready(stepper) = analysed.stepper(&mut clock).unwrap() else {
+            panic!("no frame is active");
+        };
+        let settings = policy::SimplexPolicy::default();
+        let mut arm = Arm::new(stepper, step, (model, settings));
+        let cancel = clock::CancelToken::new();
+        cancel.cancel();
+
+        let stage = std::mem::replace(&mut arm.stage, Stage::Retired);
+        let (stage, progressed) = arm.work(stage, step, Some(&cancel), &mut clock).unwrap();
+        assert!(matches!(stage, Stage::Interior(_)));
+        assert!(!progressed);
+
+        arm.stage = stage;
+        arm.advance(u64::MAX, u64::MAX, None, &mut clock).unwrap();
+        assert!(arm.take().unwrap().is_optimal());
+    }
+}

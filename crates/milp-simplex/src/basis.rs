@@ -378,6 +378,20 @@ impl Basis {
         )
     }
 
+    /// [`Basis::reprice`], returning the residuals of the carried `x` and the fresh `y`.
+    pub(crate) fn reprice_carried(
+        &mut self,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        self.maintenance.recompute.reprice_carried(
+            &mut self.inverse,
+            scaling,
+            state,
+            &self.tolerances,
+        )
+    }
+
     pub(crate) fn reprice(
         &mut self,
         state: &mut state::State,
