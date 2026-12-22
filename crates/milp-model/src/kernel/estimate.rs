@@ -214,21 +214,12 @@ impl BoundSum {
         loop {
             let s = pow2_neg(self.shift);
             let x = sign * (z * s - anchor * s);
-            if x.is_finite() {
-                let t = self.sum + x;
-                if t.is_finite() {
-                    let c = if self.sum.abs() >= x.abs() {
-                        (self.sum - t) + x
-                    } else {
-                        (x - t) + self.sum
-                    };
-                    let next_comp = self.compensation + c;
-                    if next_comp.is_finite() {
-                        self.sum = t;
-                        self.compensation = next_comp;
-                        return;
-                    }
-                }
+            if x.is_finite()
+                && let Some((sum, comp)) = neumaier_add(self.sum, self.compensation, x)
+            {
+                self.sum = sum;
+                self.compensation = comp;
+                return;
             }
             if self.shift >= 1022 {
                 return;
@@ -258,6 +249,22 @@ impl BoundSum {
 
         bounded + self.unbounded as f64 * (incumbent - root)
     }
+}
+
+/// Performs one Neumaier compensated addition step `(sum, comp) + x`, returning `None` when
+/// either intermediate result overflows to a non-finite value.
+fn neumaier_add(sum: f64, comp: f64, x: f64) -> Option<(f64, f64)> {
+    let t = sum + x;
+    if !t.is_finite() {
+        return None;
+    }
+    let c = if sum.abs() >= x.abs() {
+        (sum - t) + x
+    } else {
+        (x - t) + sum
+    };
+    let next_comp = comp + c;
+    next_comp.is_finite().then_some((t, next_comp))
 }
 
 /// Open frontier at a barrier, as the coordinator sees it.

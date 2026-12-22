@@ -305,7 +305,7 @@ pub(super) fn tighten_with_gub_links(
         };
         let (Some(row_ref), Some(rec)) = (
             ws.form.rows.get(r_idx).filter(|r| r.live),
-            cliques.records().get(link.clique_index),
+            cliques.record(link.clique_index),
         ) else {
             continue;
         };
@@ -351,7 +351,7 @@ pub(super) fn tighten_with_gub_links(
         }
         let selected = std::mem::take(&mut selected_buf);
         let Some(mut grp) =
-            group::finish_clique_group(link.clique_index, rec, selected, const_offset)
+            group::finish_clique_group(link.clique_index.slot(), rec, selected, const_offset)
         else {
             continue;
         };

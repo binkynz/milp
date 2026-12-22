@@ -92,6 +92,14 @@ pub enum DirectError {
     },
 }
 
+impl From<session::InvariantError> for DirectError {
+    fn from(error: session::InvariantError) -> Self {
+        Self::Simplex {
+            error: solve::Error::Invariant(error),
+        }
+    }
+}
+
 /// Lowered [`simplex_model::Model`] paired with canonical MIP column, row,
 /// cardinality, and objective handle mappings.
 #[non_exhaustive]
@@ -403,7 +411,7 @@ pub(crate) fn solve_session_detailed(
         match outcome {
             solve::Outcome::Optimal(view) => {
                 let vertex_confirmation = view.vertex_confirmation();
-                let objective_approx = view.objective().map_err(solve::Error::Invariant)?;
+                let objective_approx = view.objective()?;
                 let verified = Box::new(verify::extract_safe_bounds(
                     &view,
                     options.bound_mode,

@@ -18,15 +18,29 @@ use milp_model::kernel;
 
 use super::{clique, record, working};
 
+/// Column-index remapping from original slots to reduced column identifiers.
+#[derive(Clone, Copy)]
+pub(super) struct ColumnMap<'a> {
+    pub(super) orig_to_red: &'a [Option<problem::column::Id>],
+    pub(super) kept_orig_slots: &'a [usize],
+}
+
+/// Constraint-index remapping from original constraint slots to reduced identifiers.
+#[derive(Clone, Copy)]
+pub(super) struct ConstraintMap<'a> {
+    pub(super) count: usize,
+    pub(super) orig_to_red: &'a BTreeMap<usize, problem::constraint::Id>,
+}
+
 pub(super) fn remap_tie(
     orig: &problem::metadata::TieOrder,
-    orig_to_red: &[Option<problem::column::Id>],
+    cols: ColumnMap<'_>,
 ) -> problem::metadata::TieOrder {
     let entries: Vec<_> = orig
         .entries()
         .iter()
         .filter_map(|e| {
-            let red_c = orig_to_red.get(e.column().slot()).copied().flatten()?;
+            let red_c = cols.orig_to_red.get(e.column().slot()).copied().flatten()?;
             Some(problem::metadata::TieEntry::new(
                 e.coordinate(),
                 red_c,
@@ -40,12 +54,13 @@ pub(super) fn remap_tie(
 
 pub(super) fn remap_priorities(
     orig: &problem::metadata::PriorityOrder,
-    kept_orig_slots: &[usize],
+    cols: ColumnMap<'_>,
 ) -> problem::metadata::PriorityOrder {
     if orig.classes().is_empty() && orig.indicators().is_none() {
         return problem::metadata::PriorityOrder::default();
     }
-    let classes: Vec<_> = kept_orig_slots
+    let classes: Vec<_> = cols
+        .kept_orig_slots
         .iter()
         .map(|&s| orig.classes().get(s).copied().flatten())
         .collect();
@@ -55,15 +70,15 @@ pub(super) fn remap_priorities(
 
 pub(super) fn remap_annotations(
     orig: &problem::metadata::Annotations,
-    kept_orig_slots: &[usize],
-    num_red_cons: usize,
-    orig_cid_to_red: &BTreeMap<usize, problem::constraint::Id>,
+    cols: ColumnMap<'_>,
+    cons: ConstraintMap<'_>,
 ) -> problem::metadata::Annotations {
     let mut entries = Vec::with_capacity(orig.entries().len());
     for entry in orig.entries() {
         match entry.target() {
             problem::metadata::AnnotationTarget::Columns => {
-                let vals: Vec<_> = kept_orig_slots
+                let vals: Vec<_> = cols
+                    .kept_orig_slots
                     .iter()
                     .map(|&s| entry.values().get(s).copied().flatten())
                     .collect();
@@ -74,8 +89,8 @@ pub(super) fn remap_annotations(
                 ));
             }
             problem::metadata::AnnotationTarget::Constraints => {
-                let mut vals = vec![None; num_red_cons];
-                for (&orig_slot, &red_cid) in orig_cid_to_red {
+                let mut vals = vec![None; cons.count];
+                for (&orig_slot, &red_cid) in cons.orig_to_red {
                     if let Some(dst) = vals.get_mut(red_cid.slot()) {
                         *dst = entry.values().get(orig_slot).copied().flatten();
                     }
@@ -94,19 +109,19 @@ pub(super) fn remap_annotations(
 
 pub(super) fn remap_keys(
     orig: &problem::metadata::Keys,
-    kept_orig_slots: &[usize],
-    num_red_cons: usize,
-    orig_cid_to_red: &BTreeMap<usize, problem::constraint::Id>,
+    cols: ColumnMap<'_>,
+    cons: ConstraintMap<'_>,
 ) -> problem::metadata::Keys {
     if orig.is_empty() {
         return problem::metadata::Keys::default();
     }
-    let col_keys: Vec<_> = kept_orig_slots
+    let col_keys: Vec<_> = cols
+        .kept_orig_slots
         .iter()
         .map(|&s| orig.columns().get(s).copied().flatten())
         .collect();
-    let mut con_keys = vec![None; num_red_cons];
-    for (&orig_slot, &red_cid) in orig_cid_to_red {
+    let mut con_keys = vec![None; cons.count];
+    for (&orig_slot, &red_cid) in cons.orig_to_red {
         if let Some(dst) = con_keys.get_mut(red_cid.slot()) {
             *dst = orig.constraints().get(orig_slot).copied().flatten();
         }
@@ -163,7 +178,7 @@ pub(super) fn merge_preserved_structure(
         seen_cliques.insert((rec.members.clone(), rec.sense), idx);
     }
 
-    let mut seen_gubs: BTreeSet<(problem::column::Id, usize)> = structure
+    let mut seen_gubs: BTreeSet<(problem::column::Id, kernel::structure::CliqueId)> = structure
         .gubs
         .links()
         .iter()
@@ -286,13 +301,15 @@ pub(super) fn merge_preserved_structure(
                 continue;
             }
             if let Some(red_target) = orig_to_red.get(link.target.slot()).copied().flatten()
-                && let Some(red_clique_idx) =
-                    ca_clique_to_red.get(link.clique_index).copied().flatten()
-                && seen_gubs.insert((red_target, red_clique_idx))
+                && let Some(red_clique_idx) = ca_clique_to_red
+                    .get(link.clique_index.slot())
+                    .copied()
+                    .flatten()
+                && seen_gubs.insert((red_target, kernel::structure::CliqueId::new(red_clique_idx)))
             {
                 structure.gubs.insert(kernel::structure::GubLink {
                     target: red_target,
-                    clique_index: red_clique_idx,
+                    clique_index: kernel::structure::CliqueId::new(red_clique_idx),
                     support: link
                         .support
                         .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
@@ -519,7 +536,7 @@ mod tests {
         });
         ca.gubs.insert(structure::GubLink {
             target: x0,
-            clique_index: c_idx,
+            clique_index: structure::CliqueId::new(c_idx),
             support: None,
             validity: root_val,
         });

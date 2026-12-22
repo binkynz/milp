@@ -18,19 +18,20 @@ pub(super) fn extract_structure_gubs(
         return;
     }
 
-    let mut seen_gubs: BTreeSet<(column::Id, usize)> = BTreeSet::new();
+    let mut seen_gubs: BTreeSet<(column::Id, super::CliqueId)> = BTreeSet::new();
     for (c_idx, rec) in out.cliques.records().iter().enumerate() {
         if clock.is_frame_expired() {
             return;
         }
         clock.record(clock::CounterFamily::Detection, 1);
+        let c_id = super::CliqueId::new(c_idx);
         if rec.sense == super::CliqueSense::ExactlyOne
             && let Some(first) = rec.members.first()
-            && seen_gubs.insert((first.column, c_idx))
+            && seen_gubs.insert((first.column, c_id))
         {
             out.gubs.insert(super::GubLink {
                 target: first.column,
-                clique_index: c_idx,
+                clique_index: c_id,
                 support: rec.support,
                 validity: rec.validity,
             });
@@ -123,7 +124,7 @@ pub(super) struct WeightedGubScratch {
     /// Binary terms as `(column, term index)` sorted by column.
     sorted_terms: Vec<(column::Id, usize)>,
     /// Per-clique verdict from [`sole_uncovered_term`], memoized for the current row.
-    sole_uncovered: BTreeMap<usize, Option<usize>>,
+    sole_uncovered: BTreeMap<super::CliqueId, Option<usize>>,
     /// Best covering clique per target term index.
     per_target: BTreeMap<usize, CoverChoice>,
 }
@@ -143,7 +144,7 @@ struct CoverRank {
 #[derive(Clone, Copy)]
 struct CoverChoice {
     rank: CoverRank,
-    clique: usize,
+    clique: super::CliqueId,
 }
 
 impl CoverChoice {
@@ -167,7 +168,7 @@ pub(super) fn find_weighted_gub(
     cliques: &super::CliqueTable,
     scratch: &mut WeightedGubScratch,
     clock: &mut clock::DetClock,
-) -> Option<(column::Id, usize)> {
+) -> Option<(column::Id, super::CliqueId)> {
     let rest_len = bin_terms.len().saturating_sub(1);
     if rest_len < 2 || clock.is_frame_expired() {
         return None;
@@ -234,14 +235,15 @@ pub(super) fn find_weighted_gub(
             if clock.is_frame_expired() {
                 break;
             }
-            let Some(rec) = cliques.records().get(c_idx) else {
+            let c_id = super::CliqueId::new(c_idx);
+            let Some(rec) = cliques.record(c_id) else {
                 continue;
             };
             if rec.support == Some(row_id) || rec.members.len() < rest_len {
                 clock.record(clock::CounterFamily::Detection, 1);
                 continue;
             }
-            let verdict = if let Some(&v) = scratch.sole_uncovered.get(&c_idx) {
+            let verdict = if let Some(&v) = scratch.sole_uncovered.get(&c_id) {
                 clock.record(clock::CounterFamily::Detection, 1);
                 v
             } else {
@@ -257,7 +259,7 @@ pub(super) fn find_weighted_gub(
                     .unwrap_or(1),
                 );
                 let v = sole_uncovered_term(rec, &scratch.sorted_terms);
-                scratch.sole_uncovered.insert(c_idx, v);
+                scratch.sole_uncovered.insert(c_id, v);
                 v
             };
             let Some(target_idx) = verdict else {
@@ -277,7 +279,7 @@ pub(super) fn find_weighted_gub(
                     shortness: usize::MAX.saturating_sub(rec.members.len()),
                     row_supported: rec.support.is_some(),
                 },
-                clique: c_idx,
+                clique: c_id,
             };
             let slot = scratch.per_target.entry(target_idx).or_insert(choice);
             if choice.beats(*slot) {
@@ -286,9 +288,9 @@ pub(super) fn find_weighted_gub(
         }
     }
 
-    let mut best: Option<(bool, bool, usize, u64, column::Id, usize)> = None;
-    for (&target_idx, &CoverChoice { clique: c_idx, .. }) in &scratch.per_target {
-        let (Some(t), Some(rec)) = (bin_terms.get(target_idx), cliques.records().get(c_idx)) else {
+    let mut best: Option<(bool, bool, usize, u64, column::Id, super::CliqueId)> = None;
+    for (&target_idx, &CoverChoice { clique: c_id, .. }) in &scratch.per_target {
+        let (Some(t), Some(rec)) = (bin_terms.get(target_idx), cliques.record(c_id)) else {
             continue;
         };
         let key = (
@@ -297,7 +299,7 @@ pub(super) fn find_weighted_gub(
             usize::MAX.saturating_sub(rec.members.len()),
             t.coeff.unsigned_abs(),
             t.column,
-            c_idx,
+            c_id,
         );
         let better = best.is_none_or(|b| {
             (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
@@ -355,7 +357,7 @@ pub(super) fn find_covering_clique(
     bin_terms: &[model::CsrTerm],
     cliques: &super::CliqueTable,
     clock: &mut clock::DetClock,
-) -> Option<usize> {
+) -> Option<super::CliqueId> {
     if bin_terms.len() < 2 || clock.is_frame_expired() {
         return None;
     }
@@ -375,12 +377,13 @@ pub(super) fn find_covering_clique(
     }
     let (rarest_col, _) = rarest?;
 
-    let mut best: Option<(bool, bool, usize, bool, usize)> = None;
+    let mut best: Option<(bool, bool, usize, bool, super::CliqueId)> = None;
     for &c_idx in cliques.cliques_of(rarest_col) {
         if clock.is_frame_expired() {
             break;
         }
-        let Some(rec) = cliques.records().get(c_idx) else {
+        let c_id = super::CliqueId::new(c_idx);
+        let Some(rec) = cliques.record(c_id) else {
             continue;
         };
         if rec.support == Some(row_id) || rec.members.len() < bin_terms.len() {
@@ -412,7 +415,7 @@ pub(super) fn find_covering_clique(
             rec.members.len() == bin_terms.len(),
             usize::MAX.saturating_sub(rec.members.len()),
             rec.support.is_some(),
-            c_idx,
+            c_id,
         );
         let better = best.is_none_or(|b| {
             (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
@@ -423,20 +426,20 @@ pub(super) fn find_covering_clique(
         }
     }
 
-    best.map(|(_, _, _, _, c_idx)| c_idx)
+    best.map(|(_, _, _, _, c_id)| c_id)
 }
 
 impl super::CliqueTable {
     pub(super) fn retain_with_map<F: FnMut(validity::Validity) -> bool>(
         &mut self,
         mut pred: F,
-    ) -> Vec<Option<usize>> {
+    ) -> Vec<Option<super::CliqueId>> {
         let mut next = 0_usize;
         let mut remap = Vec::with_capacity(self.records.len());
         self.records.retain(|rec| {
             let keep = pred(rec.validity);
             remap.push(keep.then(|| {
-                let id = next;
+                let id = super::CliqueId::new(next);
                 next = next.saturating_add(1);
                 id
             }));
@@ -456,15 +459,15 @@ impl super::GubTable {
     pub(super) fn retain_with_clique_map<F: FnMut(validity::Validity) -> bool>(
         &mut self,
         mut pred: F,
-        map: &[Option<usize>],
+        map: &[Option<super::CliqueId>],
     ) {
         self.links.retain_mut(|link| {
             if !pred(link.validity) {
                 return false;
             }
-            match map.get(link.clique_index).copied().flatten() {
-                Some(new_idx) => {
-                    link.clique_index = new_idx;
+            match map.get(link.clique_index.slot()).copied().flatten() {
+                Some(new_id) => {
+                    link.clique_index = new_id;
                     true
                 }
                 None => false,

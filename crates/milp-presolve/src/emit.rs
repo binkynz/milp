@@ -20,6 +20,10 @@ use milp_model::kernel;
 use super::emit_structure;
 use super::{postsolve, record, working};
 
+fn inv(site: &'static &'static str) -> record::PresolveError {
+    record::PresolveError::Invariant(invariant::Error::new(site))
+}
+
 /// Output bundle returned by compiling a finalized [`working::Working`] state.
 pub struct EmittedReduction {
     /// Validated reduced problem containing surviving linear, indicator, cardinality,
@@ -122,9 +126,7 @@ pub fn emit_reduced(
         let elim = ws.cols.eliminated.get(slot).copied().unwrap_or(false);
         let is_referenced = referenced.get(slot).copied().unwrap_or(false);
         if elim && is_referenced {
-            return Err(record::PresolveError::Invariant(invariant::Error::new(
-                &"emit::referenced_eliminated_col",
-            )));
+            return Err(inv(&"emit::referenced_eliminated_col"));
         }
         let slot_u32 =
             u32::try_from(slot).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
@@ -216,14 +218,14 @@ pub fn emit_reduced(
             u32::try_from(slot).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
         let val = ws
             .fixed_value(slot_u32)
-            .ok_or(record::PresolveError::Invariant(invariant::Error::new(
-                &"emit::unfixed_eliminated_col",
-            )))?;
-        let fixing = ws.xform.col_fixings.get(slot).copied().flatten().ok_or(
-            record::PresolveError::Invariant(invariant::Error::new(
-                &"emit::missing_eliminated_col_fixing",
-            )),
-        )?;
+            .ok_or_else(|| inv(&"emit::unfixed_eliminated_col"))?;
+        let fixing = ws
+            .xform
+            .col_fixings
+            .get(slot)
+            .copied()
+            .flatten()
+            .ok_or_else(|| inv(&"emit::missing_eliminated_col_fixing"))?;
         if let Some(f) = col_fates.get_mut(slot) {
             *f = postsolve::Fate::Fixed { value: val, fixing };
         }
@@ -364,9 +366,7 @@ pub fn emit_reduced(
             .get(ind.literal as usize)
             .copied()
             .flatten()
-            .ok_or(record::PresolveError::Invariant(invariant::Error::new(
-                &"emit::indicator_unmapped_literal",
-            )))?;
+            .ok_or_else(|| inv(&"emit::indicator_unmapped_literal"))?;
         let (terms, constant_shift) = fold::remap_and_fold_terms(&ind.terms, &orig_to_red, ws)?;
         let rem_lo = match ind.lower {
             Some(l) => Some(
@@ -437,15 +437,11 @@ pub fn emit_reduced(
                 }
                 Some(0) => {}
                 Some(_) => {
-                    return Err(record::PresolveError::Invariant(invariant::Error::new(
-                        &"emit::cardinality_non_binary_fixed",
-                    )));
+                    return Err(inv(&"emit::cardinality_non_binary_fixed"));
                 }
                 None => {
                     if kept.is_none() {
-                        return Err(record::PresolveError::Invariant(invariant::Error::new(
-                            &"emit::cardinality_unmapped_free_col",
-                        )));
+                        return Err(inv(&"emit::cardinality_unmapped_free_col"));
                     }
                     total_free = total_free
                         .checked_add(1)
@@ -464,9 +460,7 @@ pub fn emit_reduced(
             }
         };
         if violated {
-            return Err(record::PresolveError::Invariant(invariant::Error::new(
-                &"emit::cardinality_infeasible",
-            )));
+            return Err(inv(&"emit::cardinality_infeasible"));
         }
         if red_cols.is_empty()
             || (matches!(card.sense, problem::constraint::CardinalitySense::AtLeast)
@@ -562,20 +556,18 @@ pub fn emit_reduced(
         ));
     }
 
-    let red_tie = emit_structure::remap_tie(orig.tie(), &orig_to_red);
-    let red_priorities = emit_structure::remap_priorities(orig.priorities(), &kept_orig_slots);
-    let red_annotations = emit_structure::remap_annotations(
-        orig.annotations(),
-        &kept_orig_slots,
-        red_constraints.len(),
-        &orig_cid_to_red,
-    );
-    let red_keys = emit_structure::remap_keys(
-        orig.keys(),
-        &kept_orig_slots,
-        red_constraints.len(),
-        &orig_cid_to_red,
-    );
+    let col_map = emit_structure::ColumnMap {
+        orig_to_red: &orig_to_red,
+        kept_orig_slots: &kept_orig_slots,
+    };
+    let con_map = emit_structure::ConstraintMap {
+        count: red_constraints.len(),
+        orig_to_red: &orig_cid_to_red,
+    };
+    let red_tie = emit_structure::remap_tie(orig.tie(), col_map);
+    let red_priorities = emit_structure::remap_priorities(orig.priorities(), col_map);
+    let red_annotations = emit_structure::remap_annotations(orig.annotations(), col_map, con_map);
+    let red_keys = emit_structure::remap_keys(orig.keys(), col_map, con_map);
 
     let mut red_problem = problem::Problem::new(
         problem::column::Columns::new(red_columns),
@@ -719,7 +711,7 @@ mod tests {
         });
         ca.gubs.insert(structure::GubLink {
             target: x,
-            clique_index: c_idx,
+            clique_index: structure::CliqueId::new(c_idx),
             support: None,
             validity: root_val,
         });

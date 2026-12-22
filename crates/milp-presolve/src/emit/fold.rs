@@ -117,11 +117,11 @@ pub(super) fn remap_and_fold_terms(
         if let Some(red_id) = orig_to_red.get(orig_slot as usize).copied().flatten() {
             remapped.push((red_id, coeff));
         } else {
-            let fixed_v = ws
-                .fixed_value(orig_slot)
-                .ok_or(record::PresolveError::Invariant(invariant::Error::new(
+            let fixed_v = ws.fixed_value(orig_slot).ok_or_else(|| {
+                record::PresolveError::Invariant(invariant::Error::new(
                     &"emit::fold::unfixed_dropped_col",
-                )))?;
+                ))
+            })?;
             let add = i128::from(coeff)
                 .checked_mul(i128::from(fixed_v))
                 .ok_or(record::PresolveError::ArithmeticOverflow)?;

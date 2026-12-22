@@ -301,20 +301,18 @@ pub(super) fn build_problem_slice(
         ));
     }
 
-    let tie = emit_structure::remap_tie(parent.tie(), &parent_to_slice);
-    let priorities = emit_structure::remap_priorities(parent.priorities(), &kept_orig_slots);
-    let annotations = emit_structure::remap_annotations(
-        parent.annotations(),
-        &kept_orig_slots,
-        constraints.len(),
-        &orig_cid_to_slice,
-    );
-    let keys = emit_structure::remap_keys(
-        parent.keys(),
-        &kept_orig_slots,
-        constraints.len(),
-        &orig_cid_to_slice,
-    );
+    let col_map = emit_structure::ColumnMap {
+        orig_to_red: &parent_to_slice,
+        kept_orig_slots: &kept_orig_slots,
+    };
+    let con_map = emit_structure::ConstraintMap {
+        count: constraints.len(),
+        orig_to_red: &orig_cid_to_slice,
+    };
+    let tie = emit_structure::remap_tie(parent.tie(), col_map);
+    let priorities = emit_structure::remap_priorities(parent.priorities(), col_map);
+    let annotations = emit_structure::remap_annotations(parent.annotations(), col_map, con_map);
+    let keys = emit_structure::remap_keys(parent.keys(), col_map, con_map);
 
     let base = problem::Problem::new(
         problem::column::Columns::new(slice_cols),

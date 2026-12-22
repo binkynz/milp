@@ -158,7 +158,7 @@ fn extract_dedup_cliques(
         {
             gubs.insert(kernel::structure::GubLink {
                 target: first.column,
-                clique_index: clique_idx,
+                clique_index: kernel::structure::CliqueId::new(clique_idx),
                 support: cid_opt,
                 validity: root_val,
             });
@@ -498,7 +498,7 @@ fn extract_gub_links(
         return;
     }
 
-    let mut seen_gubs: BTreeSet<(problem::column::Id, usize)> = gubs
+    let mut seen_gubs: BTreeSet<(problem::column::Id, kernel::structure::CliqueId)> = gubs
         .links()
         .iter()
         .map(|link| (link.target, link.clique_index))
@@ -562,10 +562,11 @@ fn extract_gub_links(
                 && let Some(c_idx) = search.covering_clique(target_slot, &bin_terms, clock)
             {
                 let target = problem::column::Id::new(target_slot);
-                if seen_gubs.insert((target, c_idx)) {
+                let c_id = kernel::structure::CliqueId::new(c_idx);
+                if seen_gubs.insert((target, c_id)) {
                     gubs.insert(kernel::structure::GubLink {
                         target,
-                        clique_index: c_idx,
+                        clique_index: c_id,
                         support: Some(row_id),
                         validity,
                     });
@@ -580,10 +581,11 @@ fn extract_gub_links(
             let best = search.leave_one_out_cover(&bin_terms, cancel, clock);
             if let Some((t_slot, c_idx)) = best {
                 let target = problem::column::Id::new(t_slot);
-                if seen_gubs.insert((target, c_idx)) {
+                let c_id = kernel::structure::CliqueId::new(c_idx);
+                if seen_gubs.insert((target, c_id)) {
                     gubs.insert(kernel::structure::GubLink {
                         target,
-                        clique_index: c_idx,
+                        clique_index: c_id,
                         support: Some(row_id),
                         validity,
                     });

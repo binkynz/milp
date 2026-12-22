@@ -5,6 +5,7 @@ use milp_core::domain;
 use milp_core::invariant;
 use milp_core::problem::objective;
 use milp_core::space::{node as space_node, validity};
+use milp_core::util;
 
 use crate::kernel::trail;
 
@@ -442,15 +443,12 @@ pub(super) fn is_clause_valid_for_any_lineage(
 }
 
 pub(super) fn hash_literals(lits: &[trail::Literal]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut h = util::fnv1a_64(&[]);
     for lit in lits {
-        let side_tag = 1_u64 + u64::from(matches!(lit.side, domain::Side::Upper));
-        h ^= u64::from(lit.column.get());
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        h ^= side_tag;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        h ^= lit.value.cast_unsigned();
-        h = h.wrapping_mul(0x0100_0000_01b3);
+        let side_tag = 1_u8 + u8::from(matches!(lit.side, domain::Side::Upper));
+        h = util::fnv1a_64_update(h, &lit.column.get().to_le_bytes());
+        h = util::fnv1a_64_update(h, &[side_tag]);
+        h = util::fnv1a_64_update(h, &lit.value.to_le_bytes());
     }
 
     h

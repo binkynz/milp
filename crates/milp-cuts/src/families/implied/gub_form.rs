@@ -55,7 +55,7 @@ pub(super) fn emit_gub_link_cuts(
         let Some(row_id) = link.support else {
             continue;
         };
-        let Some(rec) = env.model.structure.cliques.records().get(link.clique_index) else {
+        let Some(rec) = env.model.structure.cliques.record(link.clique_index) else {
             continue;
         };
         if rec.members.len() < 2

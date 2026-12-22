@@ -87,6 +87,24 @@ pub enum CliqueSense {
     ExactlyOne,
 }
 
+/// Typed dense index of a clique record inside [`CliqueTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliqueId(usize);
+
+impl CliqueId {
+    /// Wraps a dense zero-based clique slot index.
+    #[must_use]
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Returns the zero-based clique slot index.
+    #[must_use]
+    pub const fn slot(self) -> usize {
+        self.0
+    }
+}
+
 /// Binary literal clique tagged with optional support constraint and [`validity::Validity`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CliqueRecord {
@@ -146,6 +164,12 @@ impl CliqueTable {
         &self.records
     }
 
+    /// Returns the clique record identified by `id`, if present.
+    #[must_use]
+    pub fn record(&self, id: CliqueId) -> Option<&CliqueRecord> {
+        self.records.get(id.slot())
+    }
+
     /// Clique indices incident to `col`.
     #[must_use]
     pub fn cliques_of(&self, col: column::Id) -> &[usize] {
@@ -179,7 +203,7 @@ pub struct GubLink {
     /// Linked variable column.
     pub target: column::Id,
     /// Clique index in [`CliqueTable`].
-    pub clique_index: usize,
+    pub clique_index: CliqueId,
     /// Support constraint identifier, if known.
     pub support: Option<constraint::Id>,
     /// Validity scope.
@@ -696,7 +720,7 @@ mod tests {
         bin_terms: &[model::CsrTerm],
         cliques: &structure::CliqueTable,
         clock: &mut clock::DetClock,
-    ) -> Option<(column::Id, usize)> {
+    ) -> Option<(column::Id, structure::CliqueId)> {
         let mut target_order: Vec<(usize, u64, column::Id)> = bin_terms
             .iter()
             .enumerate()
@@ -704,7 +728,7 @@ mod tests {
             .collect();
         target_order.sort_by(|l, r| r.1.cmp(&l.1).then_with(|| l.2.cmp(&r.2)));
         let mut rest: Vec<model::CsrTerm> = Vec::new();
-        let mut best: Option<(bool, bool, usize, u64, column::Id, usize)> = None;
+        let mut best: Option<(bool, bool, usize, u64, column::Id, structure::CliqueId)> = None;
         for &(skip_idx, _, _) in &target_order {
             if clock.is_frame_expired() {
                 break;
@@ -723,7 +747,7 @@ mod tests {
                 }
             }
             if let Some(c_idx) = gub::find_covering_clique(row_id, t.column, &rest, cliques, clock)
-                && let Some(rec) = cliques.records().get(c_idx)
+                && let Some(rec) = cliques.record(c_idx)
             {
                 let key = (
                     rec.sense == structure::CliqueSense::ExactlyOne,
@@ -843,10 +867,10 @@ mod tests {
     fn covers_rest(
         bin_terms: &[model::CsrTerm],
         target: column::Id,
-        c_idx: usize,
+        c_idx: structure::CliqueId,
         cliques: &structure::CliqueTable,
     ) -> bool {
-        let Some(rec) = cliques.records().get(c_idx) else {
+        let Some(rec) = cliques.record(c_idx) else {
             return false;
         };
         let rest = bin_terms.iter().filter(|t| t.column != target);
@@ -867,7 +891,7 @@ mod tests {
         target: column::Id,
         bin_terms: &[model::CsrTerm],
         cliques: &structure::CliqueTable,
-    ) -> Option<usize> {
+    ) -> Option<structure::CliqueId> {
         if bin_terms.len() < 2 {
             return None;
         }
@@ -899,7 +923,7 @@ mod tests {
             );
             best = best.max(Some((key, std::cmp::Reverse(c_idx))));
         }
-        best.map(|(_, std::cmp::Reverse(c_idx))| c_idx)
+        best.map(|(_, std::cmp::Reverse(c_idx))| structure::CliqueId::new(c_idx))
     }
 
     #[test]
@@ -1080,7 +1104,7 @@ mod tests {
         for (target, clique_index) in [(20_u32, 0), (21_u32, 1), (22_u32, 2)] {
             st.gubs.insert(structure::GubLink {
                 target: column::Id::new(target),
-                clique_index,
+                clique_index: structure::CliqueId::new(clique_index),
                 support: None,
                 validity: all,
             });
@@ -1092,7 +1116,10 @@ mod tests {
         let pairs: Vec<_> = links.iter().map(|l| (l.target, l.clique_index)).collect();
         assert_eq!(
             pairs,
-            vec![(column::Id::new(21), 0), (column::Id::new(22), 1)]
+            vec![
+                (column::Id::new(21), structure::CliqueId::new(0)),
+                (column::Id::new(22), structure::CliqueId::new(1)),
+            ]
         );
     }
 }
