@@ -23,6 +23,8 @@ never internal refactors, threshold tuning, or private module reorganizations.
   unforgeable primal/dual/Farkas/ray certificates. Cold automatic LP solves may race an
   interior-point barrier with crossover against the selected simplex engine deterministically
   (`SimplexPolicy::race` disables it; `Session::set_execution` configures thread execution).
+  Added `Session::with_method` (RAII guard) and `Session::apply_config`; a failed
+  `Session::set_scaling` now preserves the previous scaling.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
