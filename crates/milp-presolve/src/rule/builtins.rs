@@ -244,7 +244,9 @@ impl PresolveRule for ParallelRowsRule {
         clock: &mut clock::DetClock,
     ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
-        let status = map_progress(reduce::merge_parallel_rows(working, ctx.cancel, clock));
+        let status = map_progress(reduce::parallel_rows::merge_parallel_rows(
+            working, ctx.cancel, clock,
+        ));
         finish_yield(before, working, status)
     }
 }
@@ -293,7 +295,7 @@ impl PresolveRule for ParallelColsRule {
         clock: &mut clock::DetClock,
     ) -> Result<super::ReductionYield, record::PresolveError> {
         let before = WorkingSnapshot::capture(working);
-        let status = map_progress(reduce::merge_parallel_cols(
+        let status = map_progress(reduce::parallel_cols::merge_parallel_cols(
             working,
             ctx.acceptance,
             ctx.cancel,

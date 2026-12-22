@@ -194,7 +194,7 @@ pub(super) fn apply_doubleton_substitution(
         }
     }
 
-    let applied = reduce::subst::apply_formula_substitution_tracking(
+    let applied = reduce::subst::apply::apply_formula_substitution_tracking(
         ws,
         pivot_row_idx,
         pivot_row_id,

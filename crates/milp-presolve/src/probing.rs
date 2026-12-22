@@ -107,6 +107,7 @@ pub(crate) fn run_with_policy(
         let _ = cover_frame.finish();
         if any_cover_progress {
             loop_state.progress = true;
+            loop_state.mark_cond_prober_dirty();
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return Ok(loop_state.progress);
             }
@@ -149,6 +150,7 @@ struct ProbeLoopState {
     progress: bool,
     cost: cover::ProbeCost,
     harvest: harvest::HarvestState,
+    cond_prober: Option<cover::prober::SwitchProber>,
 }
 
 impl ProbeLoopState {
@@ -160,6 +162,13 @@ impl ProbeLoopState {
             progress: false,
             cost: cover::ProbeCost::default(),
             harvest: harvest::HarvestState::default(),
+            cond_prober: None,
+        }
+    }
+
+    fn mark_cond_prober_dirty(&mut self) {
+        if let Some(sp) = self.cond_prober.as_mut() {
+            sp.mark_dirty();
         }
     }
 }
@@ -254,6 +263,7 @@ fn probe_candidate_slice(
                 if fix_out.reductions > 0 {
                     slice_reductions = slice_reductions.saturating_add(fix_out.reductions);
                     state.progress = true;
+                    state.mark_cond_prober_dirty();
                     engine.refresh_changed_cols(ws, &fix_out.changed_cols, clock);
                 }
             }
@@ -266,6 +276,7 @@ fn probe_candidate_slice(
                 if fix_out.reductions > 0 {
                     slice_reductions = slice_reductions.saturating_add(fix_out.reductions);
                     state.progress = true;
+                    state.mark_cond_prober_dirty();
                     engine.refresh_changed_cols(ws, &fix_out.changed_cols, clock);
                 }
             }
@@ -302,6 +313,7 @@ fn probe_candidate_slice(
                 if harvest_out.reductions > 0 {
                     slice_reductions = slice_reductions.saturating_add(harvest_out.reductions);
                     state.progress = true;
+                    state.mark_cond_prober_dirty();
                     engine.refresh_incremental(
                         ws,
                         &harvest_out.changed_cols,
@@ -347,7 +359,7 @@ fn maybe_refute_branch(
     let before = env.clock.spent_sub_ticks();
     let witness = {
         let mut ref_frame = env.clock.push_frame_sub_ticks(state.cond_cover_rem);
-        cover::conditional::check_conditional_covering_refutation(
+        cover::conditional::check_conditional_covering_refutation_with_prober(
             env.ws,
             env.engine,
             env.implications,
@@ -356,6 +368,7 @@ fn maybe_refute_branch(
                 probe_val,
                 changes,
             },
+            &mut state.cond_prober,
             env.cancel,
             ref_frame.clock_mut(),
         )?

@@ -21,7 +21,7 @@ pub(crate) mod conditional;
 pub(crate) mod extract;
 mod margins;
 mod margins_cached;
-mod prober;
+pub(crate) mod prober;
 pub(crate) mod refute;
 
 #[cfg(test)]

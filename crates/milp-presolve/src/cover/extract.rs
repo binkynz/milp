@@ -104,9 +104,8 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::Cover
     }
 
     for row in &ws.form.rows {
-        let nonzero_terms = row.terms.iter().filter(|&&(_, a)| a != 0).count();
         if let Some(group) = extract_linear_covering_group(ws, row, None)
-            && nonzero_terms >= 3
+            && row.terms.iter().filter(|&&(_, a)| a != 0).count() >= 3
         {
             groups.push(group);
         }
@@ -123,17 +122,28 @@ pub(crate) fn extract_covering_groups(ws: &working::Working) -> Vec<super::Cover
     groups
 }
 
-pub(super) fn extract_linear_covering_group(
+pub(super) fn extract_linear_covering_group_with_buf(
     ws: &working::Working,
     row: &working::WorkingRow,
     overrides: Option<&[(u32, (i64, i64))]>,
+    literals_buf: &mut Vec<(u32, i64)>,
 ) -> Option<super::CoveringGroup> {
     if !row.live || row.terms.len() < 2 || row.shadow_of_indicator.is_some() {
         return None;
     }
 
-    extract_linear_covering_side(ws, row, overrides, domain::Side::Upper)
-        .or_else(|| extract_linear_covering_side(ws, row, overrides, domain::Side::Lower))
+    extract_linear_covering_side(ws, row, overrides, domain::Side::Upper, literals_buf).or_else(
+        || extract_linear_covering_side(ws, row, overrides, domain::Side::Lower, literals_buf),
+    )
+}
+
+pub(super) fn extract_linear_covering_group(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+    overrides: Option<&[(u32, (i64, i64))]>,
+) -> Option<super::CoveringGroup> {
+    let mut literals_buf = Vec::new();
+    extract_linear_covering_group_with_buf(ws, row, overrides, &mut literals_buf)
 }
 
 fn extract_linear_covering_side(
@@ -141,6 +151,7 @@ fn extract_linear_covering_side(
     row: &working::WorkingRow,
     overrides: Option<&[(u32, (i64, i64))]>,
     side: domain::Side,
+    literals: &mut Vec<(u32, i64)>,
 ) -> Option<super::CoveringGroup> {
     let (raw_rhs, negate) = match side {
         domain::Side::Upper => (row.upper?, false),
@@ -152,7 +163,7 @@ fn extract_linear_covering_side(
         raw_rhs
     };
     let mut neg_count = 0_i128;
-    let mut literals = Vec::new();
+    literals.clear();
     let mut has_new_fixing = overrides.is_none();
 
     for &(s, a) in &row.terms {
@@ -211,7 +222,7 @@ fn extract_linear_covering_side(
     };
 
     Some(super::CoveringGroup {
-        literals,
+        literals: literals.clone(),
         budget_k,
         sense,
         source: row.orig_id,

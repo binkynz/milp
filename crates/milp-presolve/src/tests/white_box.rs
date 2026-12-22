@@ -910,7 +910,7 @@ fn mixed_structure_indicators_shifted_cols_dominance() {
         let mut ws_s =
             presolve::working::Working::from_problem(&prob_shift, None, &mut clk_s).unwrap();
         assert!(
-            presolve::reduce::merge_parallel_cols(
+            presolve::reduce::parallel_cols::merge_parallel_cols(
                 &mut ws_s,
                 space::Acceptance::Every,
                 None,
@@ -2010,7 +2010,7 @@ fn parallel_cols_row_heavy_transpose_and_append_only_inc_ladder() {
         assert_eq!(ws.total_live_nnz(), ws.compute_live_nnz());
 
         // Merge parallel columns `(p0, p1)` across `n_rows` without mid-transpose expiry.
-        let merged = presolve::reduce::merge_parallel_cols(
+        let merged = presolve::reduce::parallel_cols::merge_parallel_cols(
             &mut ws,
             space::Acceptance::Every,
             None,

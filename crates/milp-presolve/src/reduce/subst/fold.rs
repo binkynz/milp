@@ -249,7 +249,7 @@ fn try_fold_continuous_slack(
     }
     let def_orig_id = def_row.orig_id;
 
-    super::apply_formula_substitution(
+    super::apply::apply_formula_substitution(
         ws,
         def_inc.row_idx,
         def_orig_id,

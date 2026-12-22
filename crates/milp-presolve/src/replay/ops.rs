@@ -267,11 +267,11 @@ pub(super) fn replay_row_merged_step(
     idx: usize,
     contradiction: Option<&record::Contradiction>,
 ) -> Result<Option<replay::ReplayReport>, replay::ReplayError> {
-    let mut merge_res = reduce::replay_merge_parallel_rows(ws, k_idx, o_idx);
+    let mut merge_res = reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx);
     if matches!(merge_res, Ok(false)) {
         let _ = ws.fold_linear_row_in_place(k_idx);
         let _ = ws.fold_linear_row_in_place(o_idx);
-        merge_res = reduce::replay_merge_parallel_rows(ws, k_idx, o_idx);
+        merge_res = reduce::parallel_rows::replay_merge_parallel_rows(ws, k_idx, o_idx);
     }
     match merge_res {
         Ok(true) => Ok(None),
@@ -443,7 +443,7 @@ fn try_apply_slack_fold(
     }
     let mut ignored = Vec::new();
     matches!(
-        reduce::subst::apply_formula_substitution_tracking(
+        reduce::subst::apply::apply_formula_substitution_tracking(
             ws,
             r_idx,
             None,

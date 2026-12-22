@@ -111,6 +111,7 @@ pub(super) fn tighten_with_cliques(
 
     let mut progress = false;
     let mut scratch = coeff::CliqueScratch::default();
+    let mut row_terms_buf: Vec<(u32, i64)> = Vec::new();
     for r_idx in 0..ws.form.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
@@ -141,12 +142,23 @@ pub(super) fn tighten_with_cliques(
         if groups.is_empty() {
             continue;
         }
-        let Some(row) = ws.form.rows.get(r_idx).cloned() else {
-            continue;
+        let (row_orig_id, row_guard, row_lower, row_upper) = {
+            let Some(row_ref) = ws.form.rows.get(r_idx) else {
+                continue;
+            };
+            row_terms_buf.clear();
+            row_terms_buf.extend_from_slice(&row_ref.terms);
+            (row_ref.orig_id, row_ref.guard, row_ref.lower, row_ref.upper)
+        };
+        let row_meta = fix::RowView {
+            terms: &row_terms_buf,
+            lower: row_lower,
+            upper: row_upper,
+            orig_id: row_orig_id,
         };
 
         let Some((row_progress, (clique_least, open_least, clique_most, open_most))) =
-            tighten_row_by_groups(ws, r_idx, &row, &groups)?
+            tighten_row_by_groups(ws, r_idx, row_meta, &groups, &mut scratch.term_group)?
         else {
             continue;
         };
@@ -163,30 +175,26 @@ pub(super) fn tighten_with_cliques(
         // this rule already weakened (or from no row) is not implied by the reduced rows, so
         // two rows could otherwise drop each other's side and the reduced model would admit
         // points the original rejects.
-        let backing_rows = (row.orig_id.is_some()
-            && matches!(row.guard, working::Guard::Open)
+        let backing_rows = (row_orig_id.is_some()
+            && matches!(row_guard, working::Guard::Open)
             && !matches!(acceptance, space::Acceptance::Refusing)
             && !ws.cliques.backing_rows.contains(&r_idx))
-        .then(|| clique_backing_rows(ws, cliques, &groups, row.orig_id))
+        .then(|| clique_backing_rows(ws, cliques, &groups, row_orig_id))
         .flatten();
         if let Some(backing) = backing_rows {
-            let upper_redundant = row
-                .upper
-                .is_none_or(|hi| open_most == 0 && clique_most <= hi);
-            let lower_redundant = row
-                .lower
-                .is_none_or(|lo| open_least == 0 && clique_least >= lo);
+            let upper_redundant = row_upper.is_none_or(|hi| open_most == 0 && clique_most <= hi);
+            let lower_redundant = row_lower.is_none_or(|lo| open_least == 0 && clique_least >= lo);
             let weakened = if upper_redundant && lower_redundant {
                 if ws.retire_row(r_idx) {
                     ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-                    if let Some(id) = row.orig_id {
+                    if let Some(id) = row_orig_id {
                         ws.log.records.push(record::Record::RowRemoved { row: id });
                     }
                     true
                 } else {
                     false
                 }
-            } else if upper_redundant && row.upper.is_some() {
+            } else if upper_redundant && row_upper.is_some() {
                 if let Some(r_mut) = ws.form.rows.get_mut(r_idx)
                     && r_mut.live
                 {
@@ -197,7 +205,7 @@ pub(super) fn tighten_with_cliques(
                     false
                 }
             } else if lower_redundant
-                && row.lower.is_some()
+                && row_lower.is_some()
                 && let Some(r_mut) = ws.form.rows.get_mut(r_idx)
                 && r_mut.live
             {
@@ -224,7 +232,15 @@ pub(super) fn tighten_with_cliques(
         if !cliques_stale
             && !clock::CancelToken::any_cancelled(cancel)
             && !clock.is_frame_expired()
-            && coeff::tighten_row_coefficients(ws, r_idx, &col_cliques, cliques, cancel, clock)
+            && coeff::tighten_row_coefficients_with_scratch(
+                ws,
+                r_idx,
+                &col_cliques,
+                cliques,
+                &mut scratch,
+                cancel,
+                clock,
+            )
         {
             progress = true;
             cliques_stale = true;
@@ -245,6 +261,8 @@ pub(super) fn tighten_with_gub_links(
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
+    let mut term_group_buf: Vec<Option<usize>> = Vec::new();
+    let mut row_terms_buf: Vec<(u32, i64)> = Vec::new();
     for link in gubs.links() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
@@ -305,10 +323,17 @@ pub(super) fn tighten_with_gub_links(
         else {
             continue;
         };
-        let Some(row) = ws.form.rows.get(r_idx).cloned() else {
-            continue;
+        row_terms_buf.clear();
+        row_terms_buf.extend_from_slice(&row_ref.terms);
+        let row_meta = fix::RowView {
+            terms: &row_terms_buf,
+            lower: row_ref.lower,
+            upper: row_ref.upper,
+            orig_id: row_ref.orig_id,
         };
-        if let Some((row_progress, _)) = tighten_row_by_groups(ws, r_idx, &row, &[group])? {
+        if let Some((row_progress, _)) =
+            tighten_row_by_groups(ws, r_idx, row_meta, &[group], &mut term_group_buf)?
+        {
             progress |= row_progress;
         }
     }
@@ -324,10 +349,12 @@ pub(super) type CliqueRowSpan = (i128, usize, i128, usize);
 pub(super) fn tighten_row_by_groups(
     ws: &mut working::Working,
     r_idx: usize,
-    row: &working::WorkingRow,
+    row: fix::RowView<'_>,
     groups: &[CliqueRowGroup],
+    term_group: &mut Vec<Option<usize>>,
 ) -> Result<Option<(bool, CliqueRowSpan)>, record::Contradiction> {
-    let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];
+    term_group.clear();
+    term_group.resize(row.terms.len(), None);
     for (g_idx, grp) in groups.iter().enumerate() {
         for &(t_idx, _, _, _) in &grp.terms {
             if let Some(slot) = term_group.get_mut(t_idx) {
@@ -337,7 +364,7 @@ pub(super) fn tighten_row_by_groups(
     }
 
     let Some((clique_least, open_least, clique_most, open_most)) =
-        coeff::compute_clique_row_span(ws, &row.terms, &term_group, groups)
+        coeff::compute_clique_row_span(ws, row.terms, term_group, groups)
     else {
         return Ok(None);
     };
@@ -385,7 +412,7 @@ pub(super) fn tighten_row_by_groups(
     let bounded = fix::apply_non_clique_implied_bounds(
         ws,
         row,
-        &term_group,
+        term_group,
         clique_least,
         open_least,
         clique_most,

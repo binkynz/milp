@@ -30,7 +30,7 @@ pub(super) struct CachedMarginCtx<'a> {
 }
 
 #[inline]
-fn col_effects_get(
+pub(super) fn col_effects_get(
     col_effects: &[(u32, Vec<ColSwitchEffect>)],
     col: u32,
 ) -> Option<&[ColSwitchEffect]> {
@@ -207,7 +207,8 @@ pub(super) fn compute_cover_margins_cached(
     cached: &CachedCoverRow,
     ctx: &CachedMarginCtx<'_>,
     goal: margins::SideGoal,
-) -> (Option<margins::CoverMarginSummary>, usize) {
+    scratch: &mut margins::MarginScratch,
+) -> (Option<margins::MarginStats>, usize) {
     let is_open_side = match goal {
         margins::SideGoal::AtLeast(_) => cached.span.open_most > 0,
         margins::SideGoal::AtMost(_) => cached.span.open_least > 0,
@@ -220,9 +221,8 @@ pub(super) fn compute_cover_margins_cached(
         margins::SideGoal::AtLeast(_) => cached.span.most,
         margins::SideGoal::AtMost(_) => cached.span.least,
     };
-    let mut switch_deltas = vec![0_i128; ctx.surviving_len];
+    scratch.prepare_deltas(ctx.surviving_len);
     let mut ops = cached.affected_terms.len();
-    let mut tight_off_list: Vec<(usize, i128, i128)> = Vec::new();
 
     for &(col, a) in &cached.affected_terms {
         let idx = col as usize;
@@ -238,7 +238,7 @@ pub(super) fn compute_cover_margins_cached(
         let Some(effects) = col_effects_get(ctx.col_effects, col) else {
             continue;
         };
-        tight_off_list.clear();
+        scratch.tight_off_list.clear();
         for eff in effects {
             let Some(pos) = ctx.surviving_pos.get(eff.switch_slot).copied().flatten() else {
                 continue;
@@ -259,15 +259,16 @@ pub(super) fn compute_cover_margins_cached(
                 return (None, ops);
             };
             if margins::strictly_tighter(off_val, global_extreme, goal) {
-                tight_off_list.push((pos, off_val, on_val));
+                scratch.tight_off_list.push((pos, off_val, on_val));
             }
         }
 
-        if tight_off_list.is_empty() {
+        if scratch.tight_off_list.is_empty() {
             continue;
         }
-        if tight_off_list.len() == 1 {
-            let (pos, off_val, on_val) = tight_off_list.first().copied().unwrap_or((0, 0, 0));
+        if scratch.tight_off_list.len() == 1 {
+            let (pos, off_val, on_val) =
+                scratch.tight_off_list.first().copied().unwrap_or((0, 0, 0));
             let Some(next_base) = shift_bound(base_bound, global_extreme, off_val) else {
                 return (None, ops);
             };
@@ -275,20 +276,31 @@ pub(super) fn compute_cover_margins_cached(
             let Some(gain) = margins::beneficial_delta(off_val, on_val, goal) else {
                 return (None, ops);
             };
-            if let Some(sd) = switch_deltas.get_mut(pos) {
+            if let Some(sd) = scratch.switch_deltas.get_mut(pos) {
                 let Some(next_sd) = (*sd).checked_add(gain) else {
                     return (None, ops);
                 };
                 *sd = next_sd;
             }
-        } else if tight_off_list.len() > ctx.budget_k {
-            let mut offs: Vec<i128> = tight_off_list.iter().map(|&(_, off_v, _)| off_v).collect();
+        } else if scratch.tight_off_list.len() > ctx.budget_k {
+            scratch.offs.clear();
+            scratch
+                .offs
+                .extend(scratch.tight_off_list.iter().map(|&(_, off_v, _)| off_v));
             match goal {
-                margins::SideGoal::AtLeast(_) => offs.sort_unstable_by(|x, y| y.cmp(x)),
-                margins::SideGoal::AtMost(_) => offs.sort_unstable(),
+                margins::SideGoal::AtLeast(_) => scratch.offs.sort_unstable_by(|x, y| y.cmp(x)),
+                margins::SideGoal::AtMost(_) => scratch.offs.sort_unstable(),
             }
-            let safe_idx = offs.len().saturating_sub(1).saturating_sub(ctx.budget_k);
-            let kth_safe = offs.get(safe_idx).copied().unwrap_or(global_extreme);
+            let safe_idx = scratch
+                .offs
+                .len()
+                .saturating_sub(1)
+                .saturating_sub(ctx.budget_k);
+            let kth_safe = scratch
+                .offs
+                .get(safe_idx)
+                .copied()
+                .unwrap_or(global_extreme);
             let Some(next_base) = shift_bound(base_bound, global_extreme, kth_safe) else {
                 return (None, ops);
             };
@@ -297,7 +309,7 @@ pub(super) fn compute_cover_margins_cached(
     }
 
     (
-        margins::summarize_cover_margins(base_bound, switch_deltas, ctx.budget_k, goal),
+        margins::summarize_cover_margins_into(base_bound, ctx.budget_k, goal, scratch),
         ops,
     )
 }
@@ -476,7 +488,9 @@ mod tests {
             overrides: &[],
         };
         let goal = margins::SideGoal::AtLeast(base - 20 * i128::from(coeff));
-        let (summary, _) = super::compute_cover_margins_cached(&ws, &cached, &ctx, goal);
+        let mut scratch = margins::MarginScratch::default();
+        let (summary, _) =
+            super::compute_cover_margins_cached(&ws, &cached, &ctx, goal, &mut scratch);
         let summary = summary.expect("exact delta update must not overflow");
         let expected_base = base - i128::from(coeff);
         assert_eq!(summary.base_bound, expected_base);

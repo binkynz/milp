@@ -122,7 +122,7 @@ pub fn substitute_equalities_with_policy(
         rewritten_rows.clear();
         let applied = match choice {
             RoundPivotChoice::Implied(formula, net_fill) => {
-                let ok = reduce::subst::apply_formula_substitution_tracking(
+                let ok = reduce::subst::apply::apply_formula_substitution_tracking(
                     ws,
                     r_idx,
                     orig_id,

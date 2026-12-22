@@ -541,8 +541,13 @@ mod tests {
         });
 
         assert!(
-            reduce::merge_parallel_cols(&mut ws, space::Acceptance::Every, None, &mut clk)
-                .expect("merge")
+            reduce::parallel_cols::merge_parallel_cols(
+                &mut ws,
+                space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .expect("merge")
         );
         assert!(ws.log.probe_observations.is_empty());
 

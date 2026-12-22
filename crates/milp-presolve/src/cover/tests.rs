@@ -845,30 +845,36 @@ fn conditional_linear_at_least_and_ranged_covering_refutation_parametric() {
 #[test]
 fn cover_margins_return_none_on_i128_overflow_instead_of_wrapping_or_saturating() {
     let half_plus_one = i128::MAX / 2 + 1;
+    let mut scratch = super::margins::MarginScratch {
+        switch_deltas: vec![half_plus_one, half_plus_one],
+        ..Default::default()
+    };
     assert!(
-        super::margins::summarize_cover_margins(
+        super::margins::summarize_cover_margins_into(
             0,
-            vec![half_plus_one, half_plus_one],
             2,
             super::margins::SideGoal::AtLeast(0),
+            &mut scratch,
         )
         .is_none()
     );
+    scratch.switch_deltas = vec![10];
     assert!(
-        super::margins::summarize_cover_margins(
+        super::margins::summarize_cover_margins_into(
             i128::MAX,
-            vec![10],
             1,
             super::margins::SideGoal::AtLeast(0),
+            &mut scratch,
         )
         .is_none()
     );
+    scratch.switch_deltas = vec![10];
     assert!(
-        super::margins::summarize_cover_margins(
+        super::margins::summarize_cover_margins_into(
             i128::MIN,
-            vec![10],
             1,
             super::margins::SideGoal::AtMost(0),
+            &mut scratch,
         )
         .is_none()
     );
@@ -1151,4 +1157,382 @@ fn extract_covering_groups_preserves_fixed_linear_and_native_cardinality_residua
             .expect("verify_replay must confirm DisjunctiveCover after ColumnFixed");
         assert!(rep.contradiction_confirmed);
     }
+}
+
+#[test]
+fn switch_prober_dirty_flag_survives_early_returns_and_invalidates_stale_spans() {
+    let tag = constraint::Tag::new(0);
+    let mut mb = builder::Builder::new();
+    let v = mb.add_binary().unwrap();
+    let excess = mb.add_integer(0, 2).unwrap();
+    let u0 = mb.add_binary().unwrap();
+    let u1 = mb.add_binary().unwrap();
+    let u2 = mb.add_binary().unwrap();
+    let x = mb.add_integer(0, 10).unwrap();
+    // Conditional cover revealed when excess is fixed to 0: u0 + u1 + u2 <= 1.
+    mb.add_linear_domain(
+        vec![(u0, 1), (u1, 1), (u2, 1), (excess, -1)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    // Linear row whose cached base span changes when x's upper bound is tightened.
+    mb.add_linear_domain(
+        vec![(x, 1), (u0, 1)],
+        domain::Range::AtMost(11),
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    mb.objective(vec![(v, 1)]).unwrap();
+    let prob = mb.build().unwrap();
+
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+    let imp = kernel::structure::ImplicationTable::new();
+    let mut engine = crate::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
+
+    // 1. Prime cached base span for row 1 with x in [0, 10] -> most = 11.
+    let mut sp = super::prober::SwitchProber::new(&ws);
+    sp.begin_branch();
+    let old_span = sp.ensure_row_span(&ws, 1, &mut clk).expect("old span");
+    assert_eq!(old_span.most, 11);
+
+    // 2. Mutate ws (tighten x <= 3) and mark the reused SwitchProber dirty.
+    let x_slot = u32::try_from(x.slot()).unwrap();
+    let v_slot = u32::try_from(v.slot()).unwrap();
+    let excess_slot = u32::try_from(excess.slot()).unwrap();
+    assert!(matches!(
+        ws.tighten_bound(x_slot, domain::Side::Upper, 3, record::Fixing::Probed, None),
+        working::BoundUpdate::Updated
+    ));
+    sp.mark_dirty();
+    let mut prober_slot = Some(sp);
+
+    // 3a. Early return via empty candidate_rows must NOT clear dirty flag.
+    let empty_res = super::conditional::check_conditional_covering_refutation_with_prober(
+        &ws,
+        &mut engine,
+        &imp,
+        super::conditional::ProbeRefutationContext {
+            probe_col: v_slot,
+            probe_val: 0,
+            changes: &[],
+        },
+        &mut prober_slot,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(empty_res.is_none());
+
+    // 3b. Early return via cancellation before any group extraction must NOT clear dirty flag.
+    let cancel = clock::CancelToken::new();
+    cancel.cancel();
+    let cancel_changes = [crate::disjunctive::BranchChange {
+        col: excess_slot,
+        lower: 0,
+        upper: 0,
+    }];
+    let cancel_res = super::conditional::check_conditional_covering_refutation_with_prober(
+        &ws,
+        &mut engine,
+        &imp,
+        super::conditional::ProbeRefutationContext {
+            probe_col: v_slot,
+            probe_val: 0,
+            changes: &cancel_changes,
+        },
+        &mut prober_slot,
+        Some(&cancel),
+        &mut clk,
+    )
+    .unwrap();
+    assert!(cancel_res.is_none());
+
+    // 4. Subsequent active call extracts the conditional covering group, syncs, and refreshes
+    //    the stale base_row_span from 11 down to 4 (matching a brand-new SwitchProber).
+    let active_res = super::conditional::check_conditional_covering_refutation_with_prober(
+        &ws,
+        &mut engine,
+        &imp,
+        super::conditional::ProbeRefutationContext {
+            probe_col: v_slot,
+            probe_val: 0,
+            changes: &cancel_changes,
+        },
+        &mut prober_slot,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(active_res.is_none());
+
+    let mut sp = prober_slot.expect("prober retained");
+    // Step 4 must have synced and replaced the stale cached span (11) with the fresh one (4).
+    assert_eq!(
+        sp.base_row_spans
+            .get(1)
+            .copied()
+            .flatten()
+            .flatten()
+            .map(|s| s.most),
+        Some(4)
+    );
+    sp.begin_branch();
+    let refreshed_span = sp
+        .ensure_row_span(&ws, 1, &mut clk)
+        .expect("refreshed span");
+    let mut fresh = super::prober::SwitchProber::new(&ws);
+    fresh.begin_branch();
+    let fresh_span = fresh.ensure_row_span(&ws, 1, &mut clk).expect("fresh span");
+    assert_eq!(refreshed_span.most, 4);
+    assert_eq!(refreshed_span, fresh_span);
+}
+
+#[test]
+fn cover_margins_indexed_matches_unindexed_across_cases() {
+    let tag = constraint::Tag::new(0);
+    let mut mb = builder::Builder::new();
+    let s0 = mb.add_binary().unwrap();
+    let s1 = mb.add_binary().unwrap();
+    let s2 = mb.add_binary().unwrap();
+    let s3 = mb.add_binary().unwrap();
+    let c_untouched = mb.add_integer(1, 5).unwrap();
+    let c_single = mb.add_integer(0, 10).unwrap();
+    let c_multi_over = mb.add_integer(0, 12).unwrap();
+    let c_multi_under = mb.add_integer(0, 8).unwrap();
+
+    // Row 0 mixes untouched, single-switch, multi-switch (> budget_k), and multi-switch (<= budget_k).
+    mb.add_linear_domain(
+        vec![
+            (c_untouched, 2),
+            (c_single, 3),
+            (c_multi_over, -4),
+            (c_multi_under, 5),
+        ],
+        domain::Range::between(0, 40).unwrap(),
+        constraint::Origin::Model(tag),
+    )
+    .unwrap();
+    mb.objective(vec![(s0, 1)]).unwrap();
+    let prob = mb.build().unwrap();
+
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+    let row = ws.form.rows.first().expect("row 0");
+
+    let active_switches = vec![
+        (0_usize, u32::try_from(s0.slot()).unwrap(), 1_i64),
+        (1_usize, u32::try_from(s1.slot()).unwrap(), 1_i64),
+        (2_usize, u32::try_from(s2.slot()).unwrap(), 1_i64),
+        (3_usize, u32::try_from(s3.slot()).unwrap(), 1_i64),
+    ];
+    let c_single_slot = u32::try_from(c_single.slot()).unwrap();
+    let c_multi_over_slot = u32::try_from(c_multi_over.slot()).unwrap();
+    let c_multi_under_slot = u32::try_from(c_multi_under.slot()).unwrap();
+
+    let off_maps: Vec<super::SortedBounds> = vec![
+        super::sorted_bounds_from_iter([
+            (c_single_slot, (0, 2)),
+            (c_multi_over_slot, (3, 12)),
+            (c_multi_under_slot, (0, 3)),
+        ]),
+        super::sorted_bounds_from_iter([
+            (c_multi_over_slot, (5, 12)),
+            (c_multi_under_slot, (0, 5)),
+        ]),
+        super::sorted_bounds_from_iter([(c_multi_over_slot, (2, 9))]),
+        super::sorted_bounds_from_iter([]),
+    ];
+    let on_maps: Vec<super::SortedBounds> = vec![
+        super::sorted_bounds_from_iter([
+            (c_single_slot, (0, 9)),
+            (c_multi_over_slot, (1, 10)),
+            (c_multi_under_slot, (0, 7)),
+        ]),
+        super::sorted_bounds_from_iter([(c_multi_over_slot, (0, 6))]),
+        super::sorted_bounds_from_iter([(c_multi_over_slot, (4, 12))]),
+        super::sorted_bounds_from_iter([(c_single_slot, (1, 10))]),
+    ];
+
+    let (col_effects, _, _) =
+        super::margins_cached::build_col_switch_effects(&ws, &active_switches, &off_maps, &on_maps);
+    let surviving_pos: Vec<Option<usize>> = (0..active_switches.len()).map(Some).collect();
+    let indexed = super::margins::IndexedSwitchEffects {
+        col_effects: &col_effects,
+        surviving_pos: &surviving_pos,
+    };
+
+    for budget_k in [1_usize, 2, 3] {
+        let table = super::margins::CoverSwitchTable {
+            budget_k,
+            active_switches: &active_switches,
+            off_maps: &off_maps,
+            on_maps: &on_maps,
+            cover_source: None,
+        };
+        for goal in [
+            super::margins::SideGoal::AtLeast(15),
+            super::margins::SideGoal::AtMost(10),
+        ] {
+            let mut s_plain = super::margins::MarginScratch::default();
+            let mut s_idx = super::margins::MarginScratch::default();
+            let plain_stats = super::margins::compute_cover_margins_into(
+                &ws,
+                row,
+                &table,
+                None,
+                None,
+                goal,
+                &mut s_plain,
+            )
+            .expect("plain stats");
+            let idx_stats = super::margins::compute_cover_margins_into(
+                &ws,
+                row,
+                &table,
+                Some(indexed),
+                None,
+                goal,
+                &mut s_idx,
+            )
+            .expect("indexed stats");
+
+            assert_eq!(idx_stats.base_bound, plain_stats.base_bound);
+            assert_eq!(idx_stats.top_k_sum, plain_stats.top_k_sum);
+            assert_eq!(idx_stats.top_k_minus_1, plain_stats.top_k_minus_1);
+            assert_eq!(idx_stats.k1th_delta, plain_stats.k1th_delta);
+            assert_eq!(idx_stats.overall_reachable, plain_stats.overall_reachable);
+            assert_eq!(s_idx.switch_deltas, s_plain.switch_deltas);
+            assert_eq!(s_idx.ranked, s_plain.ranked);
+
+            s_plain.fill_rank_of_pos(active_switches.len());
+            s_idx.fill_rank_of_pos(active_switches.len());
+            assert_eq!(s_idx.rank_of_pos, s_plain.rank_of_pos);
+            for pos in 0..active_switches.len() {
+                assert_eq!(
+                    idx_stats.check_switch_forcing_bounds(&s_idx, pos, budget_k, goal),
+                    plain_stats.check_switch_forcing_bounds(&s_plain, pos, budget_k, goal),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn switch_prober_reused_preserves_exact_scan_clock_metering_across_calls() {
+    let tag = constraint::Tag::new(0);
+    let mut mb = builder::Builder::new();
+    let v = mb.add_binary().expect("v");
+    let excess = mb.add_integer(0, 2).expect("excess");
+    let u0 = mb.add_binary().expect("u0");
+    let u1 = mb.add_binary().expect("u1");
+    let u2 = mb.add_binary().expect("u2");
+    let x = mb.add_integer(0, 10).expect("x");
+    // Conditional cover revealed when excess is fixed to 0: u0 + u1 + u2 <= 1.
+    mb.add_linear_domain(
+        vec![(u0, 1), (u1, 1), (u2, 1), (excess, -1)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(tag),
+    )
+    .expect("cover row");
+    // Linear row touched during switch probing whose base span is cached in SwitchProber.
+    mb.add_linear_domain(
+        vec![(x, 1), (u0, 1)],
+        domain::Range::AtMost(11),
+        constraint::Origin::Model(tag),
+    )
+    .expect("span row");
+    mb.objective(vec![(v, 1)]).expect("obj");
+    let prob = mb.build().expect("prob");
+
+    let mut init_clk =
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let ws = working::Working::from_problem(&prob, None, &mut init_clk).expect("ws");
+    let imp = kernel::structure::ImplicationTable::new();
+    let mut engine = crate::disjunctive::SparseBranchEngine::new(&ws, &mut init_clk);
+
+    let v_slot = u32::try_from(v.slot()).expect("v_slot");
+    let excess_slot = u32::try_from(excess.slot()).expect("excess_slot");
+    let changes = [crate::disjunctive::BranchChange {
+        col: excess_slot,
+        lower: 0,
+        upper: 0,
+    }];
+    let ctx = super::conditional::ProbeRefutationContext {
+        probe_col: v_slot,
+        probe_val: 0,
+        changes: &changes,
+    };
+
+    // Call 1 warms base_row_spans on the reused SwitchProber.
+    let mut prober_slot: Option<super::prober::SwitchProber> = None;
+    let mut clk_warm =
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let _res1 = super::conditional::check_conditional_covering_refutation_with_prober(
+        &ws,
+        &mut engine,
+        &imp,
+        ctx,
+        &mut prober_slot,
+        None,
+        &mut clk_warm,
+    )
+    .expect("call 1");
+    assert!(
+        prober_slot
+            .as_ref()
+            .and_then(|sp| sp.base_row_spans.get(1).copied())
+            .flatten()
+            .flatten()
+            .is_some(),
+        "row 1 base span must be cached after call 1"
+    );
+
+    // Call 2 reuses the warm SwitchProber and must match a fresh SwitchProber's DetClock exactly.
+    let mut clk_reused =
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let res_reused = super::conditional::check_conditional_covering_refutation_with_prober(
+        &ws,
+        &mut engine,
+        &imp,
+        ctx,
+        &mut prober_slot,
+        None,
+        &mut clk_reused,
+    )
+    .expect("call 2 reused");
+
+    let mut clk_fresh =
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let res_fresh = super::conditional::check_conditional_covering_refutation(
+        &ws,
+        &mut engine,
+        &imp,
+        ctx,
+        None,
+        &mut clk_fresh,
+    )
+    .expect("call 2 fresh");
+
+    assert_eq!(res_reused, res_fresh);
+    assert_eq!(clk_reused.spent_sub_ticks(), clk_fresh.spent_sub_ticks());
+
+    // Within a single call, touching the same row twice charges Scan only once;
+    // invalidating base spans resets the scan stamp so the next touch charges once again.
+    let mut sp = prober_slot.expect("retained prober");
+    sp.sync_for_working(&ws);
+    sp.begin_branch();
+    let mut clk_span =
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let _s1 = sp.ensure_row_span(&ws, 1, &mut clk_span).expect("s1");
+    let after_first = clk_span.spent_sub_ticks();
+    assert!(after_first > 0);
+    sp.begin_branch();
+    let _s2 = sp.ensure_row_span(&ws, 1, &mut clk_span).expect("s2");
+    assert_eq!(clk_span.spent_sub_ticks(), after_first);
+    sp.invalidate_base_spans(&ws);
+    sp.begin_branch();
+    let _s3 = sp.ensure_row_span(&ws, 1, &mut clk_span).expect("s3");
+    assert_eq!(clk_span.spent_sub_ticks(), after_first.saturating_mul(2));
 }

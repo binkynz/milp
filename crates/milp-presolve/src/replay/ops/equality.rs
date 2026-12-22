@@ -86,7 +86,7 @@ fn try_apply_equality_substitution(
     };
     let mut ignored = Vec::new();
     matches!(
-        reduce::subst::apply_formula_substitution_tracking(
+        reduce::subst::apply::apply_formula_substitution_tracking(
             ws,
             r_idx,
             None,

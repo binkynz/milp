@@ -184,7 +184,7 @@ fn probe_fold_and_merge_row(
         }
     }
     matches!(
-        reduce::merge_parallel_rows(&mut snap, None, clock),
+        reduce::parallel_rows::merge_parallel_rows(&mut snap, None, clock),
         Err(record::Contradiction::Row { row: d_row, .. }) if d_row == row
     )
 }
@@ -404,10 +404,11 @@ fn confirm_contradiction_inner(
                     Ok(changed) => changed,
                     Err(ref deduced) => return matches_row(deduced),
                 };
-                let merge_changed = match reduce::merge_parallel_rows(ws, None, clock) {
-                    Ok(changed) => changed,
-                    Err(ref deduced) => return matches_row(deduced),
-                };
+                let merge_changed =
+                    match reduce::parallel_rows::merge_parallel_rows(ws, None, clock) {
+                        Ok(changed) => changed,
+                        Err(ref deduced) => return matches_row(deduced),
+                    };
                 let clique_analysis = match clique::run(ws, space::Acceptance::Every, None, clock) {
                     Ok(analysis) => analysis,
                     Err(ref deduced) => return matches_row(deduced),

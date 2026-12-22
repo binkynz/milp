@@ -6,9 +6,18 @@ use milp_model::kernel;
 use super::tighten;
 use crate::{math, record, working};
 
+/// Borrowed view of the row fields read during clique-group fixing and bound tightening.
+#[derive(Clone, Copy)]
+pub(super) struct RowView<'a> {
+    pub(super) terms: &'a [(u32, i64)],
+    pub(super) lower: Option<i128>,
+    pub(super) upper: Option<i128>,
+    pub(super) orig_id: Option<problem::constraint::Id>,
+}
+
 pub(super) fn apply_clique_group_fixings(
     ws: &mut working::Working,
-    row: &working::WorkingRow,
+    row: RowView<'_>,
     groups: &[tighten::CliqueRowGroup],
     clique_least: i128,
     open_least: usize,
@@ -132,7 +141,7 @@ pub(super) fn leave_one_out((first, second): TwoExtremes, pos: usize) -> Option<
 
 pub(super) fn apply_non_clique_implied_bounds(
     ws: &mut working::Working,
-    row: &working::WorkingRow,
+    row: RowView<'_>,
     term_group: &[Option<usize>],
     clique_least: i128,
     open_least: usize,

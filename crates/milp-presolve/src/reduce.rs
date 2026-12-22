@@ -15,15 +15,14 @@
 
 pub(crate) mod dominance;
 pub(crate) mod dual;
+pub(crate) mod parallel_cols;
+pub(crate) mod parallel_rows;
 pub(crate) mod subst;
 pub(crate) mod witness;
 
-use std::collections::{BTreeMap, BTreeSet};
+use milp_core::{clock, problem};
 
-use milp_core::{clock, domain, problem, space};
-use milp_exact::integer;
-
-use super::{math, record, replay, working};
+use super::{math, record, working};
 
 /// Runs Savelsbergh unit-span coefficient tightening on open linear constraints
 /// to fixpoint per row under `DetClock` and cancellation.
@@ -156,505 +155,6 @@ pub fn tighten_coefficients(
     }
 
     Ok(progress)
-}
-
-type RowTermSignature = Vec<(u32, i64)>;
-
-#[derive(Clone, Copy)]
-struct ParallelRowEntry {
-    row_idx: usize,
-    flip_sign: bool,
-    scale_abs: i128,
-}
-
-/// Detects parallel rows having proportional normalized terms, merges their side intervals
-/// `max(lo)`..`min(hi)` cleanly, and retires redundant absorbed rows.
-pub fn merge_parallel_rows(
-    ws: &mut working::Working,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
-    let mut buckets: BTreeMap<RowTermSignature, Vec<ParallelRowEntry>> = BTreeMap::new();
-
-    for (r_idx, row) in ws.form.rows.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            break;
-        }
-        if !replay::ops::is_open_linear_row(row) || row.terms.is_empty() {
-            continue;
-        }
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
-        );
-        if let Some((sig, entry)) = normalized_row_signature(&row.terms, r_idx) {
-            buckets.entry(sig).or_default().push(entry);
-        }
-    }
-
-    let mut progress = false;
-    for group in buckets.into_values() {
-        if group.len() < 2 {
-            continue;
-        }
-        let Some(&keeper) = group.first() else {
-            continue;
-        };
-        let keeper_idx = keeper.row_idx;
-        let keep_flip = keeper.flip_sign;
-        let keep_scale = keeper.scale_abs;
-        let keeper_id = ws.form.rows.get(keeper_idx).and_then(|r| r.orig_id);
-
-        for &other in group.iter().skip(1) {
-            let other_idx = other.row_idx;
-            let other_flip = other.flip_sign;
-            let other_scale = other.scale_abs;
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return Ok(progress);
-            }
-            // Rewrite `other` sides in keeper's sign/scale coordinates safely using LCM or cross multiplication:
-            let (Some(k_row), Some(o_row)) = (
-                ws.form.rows.get(keeper_idx).cloned(),
-                ws.form.rows.get(other_idx).cloned(),
-            ) else {
-                continue;
-            };
-            if !replay::ops::is_open_linear_row(&k_row) || !replay::ops::is_open_linear_row(&o_row)
-            {
-                continue;
-            }
-            let same_sign = keep_flip == other_flip;
-            let Some((scaled_lo, scaled_hi)) = rescale_parallel_sides(
-                o_row.lower,
-                o_row.upper,
-                same_sign,
-                keep_scale,
-                other_scale,
-            ) else {
-                continue;
-            };
-            progress |= absorb_parallel_row(
-                ws,
-                (keeper_idx, keeper_id),
-                (other_idx, o_row.orig_id),
-                (scaled_lo, scaled_hi),
-                working::RecordLog::Emit,
-            )?;
-        }
-    }
-
-    Ok(progress)
-}
-
-fn rescale_parallel_sides(
-    lower: Option<i128>,
-    upper: Option<i128>,
-    same_sign: bool,
-    keep_scale: i128,
-    other_scale: i128,
-) -> Option<(Option<i128>, Option<i128>)> {
-    let (o_lo, o_hi) = if same_sign {
-        (lower, upper)
-    } else {
-        let neg_lo = match upper {
-            Some(u) => Some(u.checked_neg()?),
-            None => None,
-        };
-        let neg_hi = match lower {
-            Some(l) => Some(l.checked_neg()?),
-            None => None,
-        };
-        (neg_lo, neg_hi)
-    };
-    if other_scale == keep_scale {
-        return Some((o_lo, o_hi));
-    }
-    let scale_side = |side: Option<i128>| -> Option<Option<i128>> {
-        match side {
-            None => Some(None),
-            Some(v) => {
-                let prod = v.checked_mul(keep_scale)?;
-                if prod.checked_rem(other_scale)? != 0 {
-                    return None;
-                }
-                Some(Some(prod.checked_div(other_scale)?))
-            }
-        }
-    };
-    Some((scale_side(o_lo)?, scale_side(o_hi)?))
-}
-
-fn resolve_row_ref(
-    ws: &working::Working,
-    r_idx: usize,
-    orig_id: Option<problem::constraint::Id>,
-) -> Option<record::RowRef> {
-    orig_id.map(record::RowRef::Original).or_else(|| {
-        ws.form
-            .row_to_synthetic
-            .get(&r_idx)
-            .copied()
-            .map(record::RowRef::Synthetic)
-    })
-}
-
-fn absorb_parallel_row(
-    ws: &mut working::Working,
-    (keeper_idx, keeper_id): (usize, Option<problem::constraint::Id>),
-    (other_idx, other_id): (usize, Option<problem::constraint::Id>),
-    (o_lo, o_hi): (Option<i128>, Option<i128>),
-    log: working::RecordLog,
-) -> Result<bool, record::Contradiction> {
-    let k_ref = resolve_row_ref(ws, keeper_idx, keeper_id);
-    let o_ref = resolve_row_ref(ws, other_idx, other_id);
-    let conflict_ref = keeper_id
-        .or(other_id)
-        .map(record::RowRef::Original)
-        .or(k_ref)
-        .or(o_ref)
-        .or_else(|| ws.row_ref(keeper_idx))
-        .or_else(|| ws.row_ref(other_idx))
-        .unwrap_or(record::RowRef::Synthetic(u32::MAX));
-    let Some(k_row) = ws.form.rows.get_mut(keeper_idx) else {
-        return Ok(false);
-    };
-    let next_lo = match (k_row.lower, o_lo) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    let next_hi = match (k_row.upper, o_hi) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    if let (Some(l), Some(u)) = (next_lo, next_hi)
-        && l > u
-    {
-        let c = record::Contradiction::Row {
-            row: conflict_ref,
-            least: l,
-            most: u,
-        };
-        ws.record_contradiction(c.clone());
-        return Err(c);
-    }
-    if next_lo.is_some_and(|v| !math::side_fits(v)) || next_hi.is_some_and(|v| !math::side_fits(v))
-    {
-        return Ok(false);
-    }
-    k_row.lower = next_lo;
-    k_row.upper = next_hi;
-
-    if ws.retire_row(other_idx) {
-        ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
-    }
-    if matches!(log, working::RecordLog::Emit) {
-        match (k_ref, o_ref) {
-            (Some(record::RowRef::Original(into)), Some(record::RowRef::Original(absorbed))) => {
-                ws.log
-                    .records
-                    .push(record::Record::RowMerged { into, absorbed });
-            }
-            (Some(into), Some(absorbed)) => {
-                ws.log
-                    .records
-                    .push(record::Record::SyntheticRowMerged { into, absorbed });
-            }
-            _ => {}
-        }
-    }
-    ws.mark_row_dirty(keeper_idx);
-
-    Ok(true)
-}
-
-pub(super) fn replay_merge_parallel_rows(
-    ws: &mut working::Working,
-    keeper_idx: usize,
-    other_idx: usize,
-) -> Result<bool, record::Contradiction> {
-    let (Some(k_row), Some(o_row)) = (
-        ws.form.rows.get(keeper_idx).cloned(),
-        ws.form.rows.get(other_idx).cloned(),
-    ) else {
-        return Ok(false);
-    };
-    if !replay::ops::is_open_linear_row(&k_row) || !replay::ops::is_open_linear_row(&o_row) {
-        return Ok(false);
-    }
-    let (Some((k_sig, k_ent)), Some((o_sig, o_ent))) = (
-        normalized_row_signature(&k_row.terms, keeper_idx),
-        normalized_row_signature(&o_row.terms, other_idx),
-    ) else {
-        return Ok(false);
-    };
-    if k_sig != o_sig {
-        return Ok(false);
-    }
-    let same_sign = k_ent.flip_sign == o_ent.flip_sign;
-    let Some((scaled_lo, scaled_hi)) = rescale_parallel_sides(
-        o_row.lower,
-        o_row.upper,
-        same_sign,
-        k_ent.scale_abs,
-        o_ent.scale_abs,
-    ) else {
-        return Ok(false);
-    };
-    absorb_parallel_row(
-        ws,
-        (keeper_idx, None),
-        (other_idx, None),
-        (scaled_lo, scaled_hi),
-        working::RecordLog::Suppress,
-    )
-}
-
-/// Merges identical/parallel unfixed integer or continuous columns (same integrality)
-/// with compatible zero-based domains `[0, u]` and identical objective profiles across all levels.
-pub fn merge_parallel_cols(
-    ws: &mut working::Working,
-    acceptance: space::Acceptance,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, record::Contradiction> {
-    if matches!(acceptance, space::Acceptance::Refusing)
-        || clock::CancelToken::any_cancelled(cancel)
-        || clock.is_frame_expired()
-    {
-        return Ok(false);
-    }
-
-    let n = ws.cols.boxes.len();
-    type ColSignature = (bool, Vec<i128>, Vec<(usize, i64)>);
-    let mut sig_groups: BTreeMap<ColSignature, Vec<u32>> = BTreeMap::new();
-    let transpose_wu = u64::try_from(
-        ws.total_live_nnz()
-            .saturating_add(ws.form.rows.len())
-            .div_ceil(8)
-            .max(1),
-    )
-    .unwrap_or(1);
-    clock.record(clock::CounterFamily::Detection, transpose_wu);
-    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-        return Ok(false);
-    }
-    let live_by_col = live_row_coefficients_by_column(ws, n);
-
-    for idx in 0..n {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            break;
-        }
-        if idx.is_multiple_of(8) {
-            clock.record(clock::CounterFamily::Detection, 1);
-        }
-        let Ok(slot) = u32::try_from(idx) else {
-            break;
-        };
-        if ws.cols.eliminated.get(idx).copied().unwrap_or(true)
-            || ws.cols.col_guards.get(idx).copied() == Some(working::Guard::Protected)
-            || ws.cols.level_cols.get(idx).copied().unwrap_or(false)
-            || has_live_indicator_or_card(ws, idx)
-        {
-            continue;
-        }
-        let (Some(&b), Some(&o), Some(&kind)) = (
-            ws.cols.boxes.get(idx),
-            ws.cols.opens.get(idx),
-            ws.cols.kinds.get(idx),
-        ) else {
-            continue;
-        };
-        if !o.both_bounded() || b.lower() >= b.upper() {
-            continue;
-        }
-        let is_int = matches!(kind, problem::column::Integrality::Integer);
-
-        let mut row_profile = Vec::new();
-        if let Some(inc) = ws.inc.row_inc.get(idx) {
-            let col_entries = live_by_col.get(idx).map_or(&[][..], Vec::as_slice);
-            for &r_idx in inc {
-                if let Some(row) = ws.form.rows.get(r_idx)
-                    && let Ok(pos) = col_entries.binary_search_by_key(&r_idx, |&(r, _)| r)
-                    && let Some(&(_, coeff)) = col_entries.get(pos)
-                {
-                    if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
-                        row_profile.clear();
-                        break;
-                    }
-                    row_profile.push((r_idx, coeff));
-                }
-            }
-        }
-        if row_profile.is_empty() {
-            continue;
-        }
-        row_profile.sort_unstable();
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(row_profile.len()).unwrap_or(u64::MAX),
-        );
-        let obj_profile: Vec<i128> = ws
-            .form
-            .objectives
-            .iter()
-            .map(|o| o.terms.get(&slot).copied().unwrap_or(0))
-            .collect();
-        sig_groups
-            .entry((is_int, obj_profile, row_profile))
-            .or_default()
-            .push(slot);
-    }
-
-    let mut progress = false;
-    let mut invalidated_probe_cols = BTreeSet::new();
-    for cols in sig_groups.into_values() {
-        if cols.len() < 2 {
-            continue;
-        }
-        let Some(&rep) = cols.first() else {
-            continue;
-        };
-        let Some(&rep_box) = ws.cols.boxes.get(rep as usize) else {
-            continue;
-        };
-        let mut combined_lo = i128::from(rep_box.lower());
-        let mut combined_hi = i128::from(rep_box.upper());
-        let mut absorbed_list = Vec::new();
-        for &other in cols.iter().skip(1) {
-            let Some(&other_box) = ws.cols.boxes.get(other as usize) else {
-                continue;
-            };
-            let other_lo = other_box.lower();
-            let other_hi = other_box.upper();
-            let (Some(next_lo), Some(next_hi)) = (
-                combined_lo.checked_add(i128::from(other_lo)),
-                combined_hi.checked_add(i128::from(other_hi)),
-            ) else {
-                break;
-            };
-            if !domain::Bounds::admits(next_lo) || !domain::Bounds::admits(next_hi) {
-                break;
-            }
-            let Ok(step_rep_lo) = i64::try_from(combined_lo) else {
-                break;
-            };
-            combined_lo = next_lo;
-            combined_hi = next_hi;
-            absorbed_list.push((other, other_lo, other_hi, step_rep_lo));
-        }
-        if absorbed_list.is_empty() {
-            continue;
-        }
-        let (Ok(rep_lo64), Ok(rep_hi64)) = (i64::try_from(combined_lo), i64::try_from(combined_hi))
-        else {
-            continue;
-        };
-        let Ok(new_rep_box) = domain::Bounds::new(rep_lo64, rep_hi64) else {
-            continue;
-        };
-        if let Some(b) = ws.cols.boxes.get_mut(rep as usize) {
-            *b = new_rep_box;
-        }
-        ws.dirty.binary_dirty = true;
-
-        for (absorbed, absorbed_lower, absorbed_upper, rep_lower) in absorbed_list {
-            // Remove absorbed column from all live linear rows & objectives cleanly (`rep` represents sum!).
-            ws.remove_column_from_rows(absorbed);
-            for obj in &mut ws.form.objectives {
-                obj.terms.remove(&absorbed);
-            }
-            if let Some(elim) = ws.cols.eliminated.get_mut(absorbed as usize) {
-                *elim = true;
-                ws.log.counts.cols_removed = ws.log.counts.cols_removed.saturating_add(1);
-            }
-            let merge = working::ParallelMerge {
-                absorbed,
-                rep,
-                absorbed_lower,
-                absorbed_upper,
-                rep_lower,
-            };
-            ws.xform.push_merge(merge);
-            invalidated_probe_cols.insert(rep);
-            invalidated_probe_cols.insert(absorbed);
-            ws.log.records.push(record::Record::ColumnsMerged {
-                into: problem::column::Id::new(rep),
-                absorbed: problem::column::Id::new(absorbed),
-            });
-            progress = true;
-        }
-        ws.mark_col_rows_dirty(rep);
-    }
-    if !invalidated_probe_cols.is_empty() && !ws.log.probe_observations.is_empty() {
-        ws.log
-            .probe_observations
-            .retain(|obs| !invalidated_probe_cols.contains(&obs.column));
-        for obs in &mut ws.log.probe_observations {
-            obs.implied
-                .retain(|&(col, _, _)| !invalidated_probe_cols.contains(&col));
-        }
-        ws.log.probe_observations.retain(|obs| {
-            !obs.implied.is_empty() || !matches!(obs.verdict, record::ProbeVerdict::Feasible)
-        });
-    }
-
-    Ok(progress)
-}
-
-/// Transposes the live linear rows into per-column `(row, coefficient)` lists in one
-/// non-truncating `O(nnz)` sweep.
-fn live_row_coefficients_by_column(
-    ws: &working::Working,
-    num_cols: usize,
-) -> Vec<Vec<(usize, i64)>> {
-    let mut by_col: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_cols];
-    for (r_idx, row) in ws.form.rows.iter().enumerate() {
-        if !row.live {
-            continue;
-        }
-        for &(slot, coeff) in &row.terms {
-            if let Ok(col) = usize::try_from(slot)
-                && let Some(list) = by_col.get_mut(col)
-                && list.last().map(|&(r, _)| r) != Some(r_idx)
-            {
-                list.push((r_idx, coeff));
-            }
-        }
-    }
-    by_col
-}
-
-fn normalized_row_signature(
-    terms: &[(u32, i64)],
-    row_idx: usize,
-) -> Option<(RowTermSignature, ParallelRowEntry)> {
-    let first = terms.first()?;
-    let flip = first.1 < 0;
-    let mut g = 0_u64;
-    for &(_, a) in terms {
-        g = integer::gcd_u64(g, a.unsigned_abs());
-    }
-    if g == 0 {
-        return None;
-    }
-    let g_i128 = i128::from(g);
-    let mut sig = Vec::with_capacity(terms.len());
-    for &(slot, a) in terms {
-        let signed = if flip { -i128::from(a) } else { i128::from(a) };
-        let reduced = i64::try_from(signed / g_i128).ok()?;
-        sig.push((slot, reduced));
-    }
-
-    Some((
-        sig,
-        ParallelRowEntry {
-            row_idx,
-            flip_sign: flip,
-            scale_abs: g_i128,
-        },
-    ))
 }
 
 pub(super) fn has_live_indicator_or_card(ws: &working::Working, idx: usize) -> bool {
@@ -1857,7 +1357,7 @@ mod tests {
                 row.live = false;
             }
             let n = ws.cols.boxes.len();
-            let by_col = reduce::live_row_coefficients_by_column(&ws, n);
+            let by_col = reduce::parallel_cols::live_row_coefficients_by_column(&ws, n);
             assert_eq!(by_col.len(), n);
             for idx in 0..n {
                 let slot = u32::try_from(idx).unwrap();
@@ -1928,9 +1428,13 @@ mod tests {
         let mut ws = ws_init;
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let mut frame = clk.push_frame_sub_ticks(1);
-        let merged =
-            reduce::merge_parallel_cols(&mut ws, space::Acceptance::Every, None, frame.clock_mut())
-                .expect("ok");
+        let merged = reduce::parallel_cols::merge_parallel_cols(
+            &mut ws,
+            space::Acceptance::Every,
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
         assert!(!merged);
         assert!(frame.is_expired());
     }
@@ -1995,7 +1499,7 @@ mod tests {
             }
 
             let mut mclk = test_clock();
-            assert!(!reduce::merge_parallel_rows(&mut ws, None, &mut mclk).unwrap());
+            assert!(!reduce::parallel_rows::merge_parallel_rows(&mut ws, None, &mut mclk).unwrap());
             assert!(ws.form.rows.get(shadow_idx).is_some_and(|r| r.live));
             assert!(ws.form.rows.get(promoted_idx).is_some_and(|r| r.live));
             assert_eq!(
@@ -2006,10 +1510,20 @@ mod tests {
             assert!(ws.log.records.is_empty());
 
             assert!(
-                !reduce::replay_merge_parallel_rows(&mut ws, shadow_idx, promoted_idx).unwrap()
+                !reduce::parallel_rows::replay_merge_parallel_rows(
+                    &mut ws,
+                    shadow_idx,
+                    promoted_idx
+                )
+                .unwrap()
             );
             assert!(
-                !reduce::replay_merge_parallel_rows(&mut ws, promoted_idx, shadow_idx).unwrap()
+                !reduce::parallel_rows::replay_merge_parallel_rows(
+                    &mut ws,
+                    promoted_idx,
+                    shadow_idx
+                )
+                .unwrap()
             );
             assert!(ws.form.rows.get(shadow_idx).is_some_and(|r| r.live));
             assert!(ws.form.rows.get(promoted_idx).is_some_and(|r| r.live));
@@ -2067,23 +1581,23 @@ mod tests {
     fn rescale_parallel_sides_rejects_neg_and_mul_overflow() {
         // Unchecked negation of i128::MIN when flipping sign must abort cleanly.
         assert_eq!(
-            super::rescale_parallel_sides(Some(i128::MIN), None, false, 1, 1),
+            super::parallel_rows::rescale_parallel_sides(Some(i128::MIN), None, false, 1, 1),
             None
         );
         assert_eq!(
-            super::rescale_parallel_sides(None, Some(i128::MIN), false, 1, 1),
+            super::parallel_rows::rescale_parallel_sides(None, Some(i128::MIN), false, 1, 1),
             None
         );
         // Product overflows i128 even though i128::MIN is divisible by 4; must return None.
         let half_min_minus_1 = (i128::MIN / 2) - 1;
         assert_eq!(half_min_minus_1.saturating_mul(2) % 4, 0);
         assert_eq!(
-            super::rescale_parallel_sides(Some(half_min_minus_1), None, true, 2, 4),
+            super::parallel_rows::rescale_parallel_sides(Some(half_min_minus_1), None, true, 2, 4),
             None
         );
         // Exact non-overflowing rescale still succeeds.
         assert_eq!(
-            super::rescale_parallel_sides(Some(-6), Some(12), false, 2, 3),
+            super::parallel_rows::rescale_parallel_sides(Some(-6), Some(12), false, 2, 3),
             Some((Some(-8), Some(4)))
         );
     }

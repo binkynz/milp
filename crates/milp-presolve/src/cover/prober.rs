@@ -18,13 +18,54 @@ struct GroupStamp {
     cur_group_stamp: u32,
 }
 
-pub(super) struct SwitchProber {
+/// Per-call row scan-charge stamp so reused [`SwitchProber`] instances preserve identical
+/// [`clock::DetClock`] metering while keeping cached base row spans.
+struct ScanStamp {
+    row_stamp: Vec<u32>,
+    cur_stamp: u32,
+}
+
+impl ScanStamp {
+    fn new(num_rows: usize) -> Self {
+        Self {
+            row_stamp: vec![0; num_rows],
+            cur_stamp: 1,
+        }
+    }
+
+    fn begin_call(&mut self, num_rows: usize) {
+        if self.row_stamp.len() < num_rows {
+            self.row_stamp.resize(num_rows, 0);
+        }
+        if self.cur_stamp >= u32::MAX - 2 {
+            self.row_stamp.fill(0);
+            self.cur_stamp = 0;
+        }
+        self.cur_stamp = self.cur_stamp.saturating_add(1);
+    }
+
+    fn take_charge(&mut self, r_idx: usize) -> bool {
+        let Some(slot) = self.row_stamp.get_mut(r_idx) else {
+            return false;
+        };
+        if *slot == self.cur_stamp {
+            return false;
+        }
+        *slot = self.cur_stamp;
+        true
+    }
+}
+
+pub(crate) struct SwitchProber {
     pub(super) base_row_spans: Vec<Option<Option<math::Span>>>,
     pub(super) cols: disjunctive::stamp::StampedColBounds,
     pub(super) rows: disjunctive::stamp::StampedRowSpans,
     wave: WaveState,
     group: GroupStamp,
+    scan: ScanStamp,
     pub(super) implied_buf: Vec<(u32, domain::Side, i64)>,
+    free_cols_buf: Vec<u32>,
+    dirty: bool,
 }
 
 impl SwitchProber {
@@ -48,7 +89,10 @@ impl SwitchProber {
                 group_col_stamp: vec![0; num_cols],
                 cur_group_stamp: 0,
             },
+            scan: ScanStamp::new(num_rows),
             implied_buf: Vec::new(),
+            free_cols_buf: Vec::new(),
+            dirty: false,
         }
     }
 
@@ -69,11 +113,37 @@ impl SwitchProber {
         self.group.group_col_stamp.get(col as usize).copied() == Some(self.group.cur_group_stamp)
     }
 
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub(super) fn invalidate_base_spans(&mut self, ws: &working::Working) {
         if self.base_row_spans.len() < ws.form.rows.len() {
             self.base_row_spans.resize(ws.form.rows.len(), None);
         }
         self.base_row_spans.fill(None);
+        self.scan.begin_call(ws.form.rows.len());
+        self.dirty = false;
+    }
+
+    pub(super) fn sync_for_working(&mut self, ws: &working::Working) {
+        let num_rows = ws.form.rows.len();
+        let num_cols = ws.cols.boxes.len();
+        if self.base_row_spans.len() < num_rows {
+            self.base_row_spans.resize(num_rows, None);
+            self.wave.wave_row_stamp.resize(num_rows, 0);
+            self.rows.ensure_capacity(num_rows);
+        }
+        let prev_cols = self.group.group_col_stamp.len();
+        if prev_cols < num_cols {
+            self.group.group_col_stamp.resize(num_cols, 0);
+            self.cols.extend_from_working(ws, prev_cols);
+        }
+        if self.dirty {
+            self.base_row_spans.fill(None);
+            self.dirty = false;
+        }
+        self.scan.begin_call(num_rows);
     }
 
     pub(super) fn begin_branch(&mut self) {
@@ -93,14 +163,18 @@ impl SwitchProber {
         if let Some(span) = self.rows.get_stamped(r_idx) {
             return Some(span);
         }
-        let cached = match self.base_row_spans.get(r_idx).copied()? {
+        let entry = self.base_row_spans.get(r_idx).copied()?;
+        if self.scan.take_charge(r_idx) {
+            let row = ws.form.rows.get(r_idx)?;
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+        }
+        let cached = match entry {
             Some(span_opt) => span_opt?,
             None => {
                 let row = ws.form.rows.get(r_idx)?;
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
-                );
                 let computed = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
                 if let Some(slot) = self.base_row_spans.get_mut(r_idx) {
                     *slot = Some(computed);
@@ -422,7 +496,8 @@ impl SwitchProber {
                             u64::try_from(card.columns.len().div_ceil(8).max(1)).unwrap_or(1),
                         );
                         let mut ones = 0_u32;
-                        let mut free_cols = Vec::new();
+                        let mut free_cols = std::mem::take(&mut self.free_cols_buf);
+                        free_cols.clear();
                         for &member in &card.columns {
                             if let Some((mlo, mhi, false, false)) = self.cols.cur_box(ws, member) {
                                 if mlo == 1 && mhi == 1 {
@@ -436,6 +511,7 @@ impl SwitchProber {
                         let (force_lo, force_hi) = match card.sense {
                             problem::constraint::CardinalitySense::AtMost => {
                                 if ones > card.rhs {
+                                    self.free_cols_buf = free_cols;
                                     return disjunctive::BranchOutcome::Infeasible {
                                         witness: card.orig_id,
                                     };
@@ -444,6 +520,7 @@ impl SwitchProber {
                             }
                             problem::constraint::CardinalitySense::AtLeast => {
                                 if ones.saturating_add(free_u32) < card.rhs {
+                                    self.free_cols_buf = free_cols;
                                     return disjunctive::BranchOutcome::Infeasible {
                                         witness: card.orig_id,
                                     };
@@ -452,6 +529,7 @@ impl SwitchProber {
                             }
                             problem::constraint::CardinalitySense::Equal => {
                                 if ones > card.rhs || ones.saturating_add(free_u32) < card.rhs {
+                                    self.free_cols_buf = free_cols;
                                     return disjunctive::BranchOutcome::Infeasible {
                                         witness: card.orig_id,
                                     };
@@ -466,18 +544,20 @@ impl SwitchProber {
                                 domain::Side::Lower
                             };
                             let val_to_set = i64::from(!force_hi);
-                            for m in free_cols {
+                            for &m in &free_cols {
                                 if self
                                     .cols
                                     .tighten_branch_col(ws, m, side, val_to_set)
                                     .is_none()
                                 {
+                                    self.free_cols_buf = free_cols;
                                     return disjunctive::BranchOutcome::Infeasible {
                                         witness: card.orig_id,
                                     };
                                 }
                             }
                         }
+                        self.free_cols_buf = free_cols;
                     }
                 }
             }

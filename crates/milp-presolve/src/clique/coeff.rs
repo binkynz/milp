@@ -14,13 +14,15 @@ pub(super) struct CliqueScratch {
     hits: Vec<(usize, usize, kernel::structure::BinaryPolarity)>,
     runs: Vec<(usize, usize)>,
     term_assigned: Vec<bool>,
+    pub(super) term_group: Vec<Option<usize>>,
 }
 
-pub(super) fn tighten_row_coefficients(
+pub(super) fn tighten_row_coefficients_with_scratch(
     ws: &mut working::Working,
     r_idx: usize,
     col_cliques: &[Vec<(usize, kernel::structure::BinaryPolarity)>],
     cliques: &kernel::structure::CliqueTable,
+    scratch: &mut CliqueScratch,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
@@ -39,12 +41,13 @@ pub(super) fn tighten_row_coefficients(
         clock::CounterFamily::Detection,
         u64::try_from(row_ref.terms.len().div_ceil(8)).unwrap_or(u64::MAX),
     );
-    let Some(mut groups) = assign_row_clique_groups(
+    let Some(mut groups) = assign_row_clique_groups_with_scratch(
         ws,
         row_ref.orig_id,
         &row_ref.terms,
         col_cliques,
         cliques,
+        scratch,
         cancel,
         clock,
     ) else {
@@ -53,7 +56,10 @@ pub(super) fn tighten_row_coefficients(
     if groups.is_empty() {
         return false;
     }
-    let mut term_group: Vec<Option<usize>> = vec![None; row_ref.terms.len()];
+    let terms_len = row_ref.terms.len();
+    let term_group = &mut scratch.term_group;
+    term_group.clear();
+    term_group.resize(terms_len, None);
     for (g_idx, grp) in groups.iter().enumerate() {
         for &(t_idx, _, _, _) in &grp.terms {
             if let Some(slot) = term_group.get_mut(t_idx) {
@@ -62,7 +68,7 @@ pub(super) fn tighten_row_coefficients(
         }
     }
     let Some((mut clique_least, open_least, mut clique_most, open_most)) =
-        compute_clique_row_span(ws, &row_ref.terms, &term_group, &groups)
+        compute_clique_row_span(ws, &row_ref.terms, term_group, &groups)
     else {
         return false;
     };
@@ -73,13 +79,10 @@ pub(super) fn tighten_row_coefficients(
         _ => return false,
     };
 
-    let Some(row) = ws.form.rows.get(r_idx).cloned() else {
-        return false;
-    };
-    let mut terms = row.terms;
-    let mut cur_lo = row.lower;
-    let mut cur_hi = row.upper;
-    let orig_id = row.orig_id;
+    let mut cur_lo = row_ref.lower;
+    let mut cur_hi = row_ref.upper;
+    let orig_id = row_ref.orig_id;
+    let mut owned_terms: Option<Vec<(u32, i64)>> = None;
     let mut any_changed = false;
 
     loop {
@@ -89,17 +92,22 @@ pub(super) fn tighten_row_coefficients(
         if any_changed {
             clock.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms.len().div_ceil(8)).unwrap_or(u64::MAX),
+                u64::try_from(terms_len.div_ceil(8)).unwrap_or(u64::MAX),
             );
         }
         let mut step_applied = false;
         let mut state_ok = true;
 
-        for pos in 0..terms.len() {
+        for pos in 0..terms_len {
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 break;
             }
-            let Some(&(slot, a)) = terms.get(pos) else {
+            let term_opt = match (&owned_terms, ws.form.rows.get(r_idx)) {
+                (Some(t), _) => t.get(pos).copied(),
+                (None, Some(r)) => r.terms.get(pos).copied(),
+                (None, None) => None,
+            };
+            let Some((slot, a)) = term_opt else {
                 continue;
             };
             if a.unsigned_abs() <= 1
@@ -138,7 +146,7 @@ pub(super) fn tighten_row_coefficients(
                 pos,
                 a,
                 upper_side,
-                &term_group,
+                term_group,
                 &groups,
                 span_anchor,
             ) else {
@@ -153,7 +161,16 @@ pub(super) fn tighten_row_coefficients(
                 continue;
             };
 
-            if let Some(entry) = terms.get_mut(pos) {
+            let terms_mut = match owned_terms {
+                Some(ref mut t) => t,
+                None => {
+                    let Some(cloned) = ws.form.rows.get(r_idx).map(|r| r.terms.clone()) else {
+                        break;
+                    };
+                    owned_terms.insert(cloned)
+                }
+            };
+            if let Some(entry) = terms_mut.get_mut(pos) {
                 entry.1 = step.new_coeff;
             }
             cur_lo = step.next_lower;
@@ -175,7 +192,7 @@ pub(super) fn tighten_row_coefficients(
                     new_a: step.new_coeff,
                     col_lower: bounds.lower(),
                 },
-                &term_group,
+                term_group,
                 &mut groups,
                 &mut clique_least,
                 &mut clique_most,
@@ -194,7 +211,7 @@ pub(super) fn tighten_row_coefficients(
         }
     }
 
-    if any_changed {
+    if any_changed && let Some(terms) = owned_terms {
         if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
             row_mut.terms = terms;
             row_mut.lower = cur_lo;

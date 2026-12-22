@@ -566,9 +566,13 @@ fn pass_gate_reruns_an_idle_pass_after_a_later_pass_changes_the_model() {
             !gate.should_run(1, crate::ws_revision(&ws)),
             "pairs={pairs}"
         );
-        let merged =
-            crate::reduce::merge_parallel_cols(&mut ws, space::Acceptance::Every, None, &mut clk)
-                .unwrap();
+        let merged = crate::reduce::parallel_cols::merge_parallel_cols(
+            &mut ws,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .unwrap();
         assert!(merged, "pairs={pairs}: parallel columns did not merge");
         assert!(gate.should_run(1, crate::ws_revision(&ws)), "pairs={pairs}");
     }

@@ -34,6 +34,27 @@ pub(crate) fn check_conditional_covering_refutation(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<Option<problem::constraint::Id>>, record::Contradiction> {
+    let mut prober_slot: Option<prober::SwitchProber> = None;
+    check_conditional_covering_refutation_with_prober(
+        ws,
+        engine,
+        implications,
+        probe_ctx,
+        &mut prober_slot,
+        cancel,
+        clock,
+    )
+}
+
+pub(crate) fn check_conditional_covering_refutation_with_prober(
+    ws: &working::Working,
+    engine: &mut disjunctive::SparseBranchEngine,
+    implications: &kernel::structure::ImplicationTable,
+    probe_ctx: ProbeRefutationContext<'_>,
+    prober: &mut Option<prober::SwitchProber>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<Option<problem::constraint::Id>>, record::Contradiction> {
     let probe_col = probe_ctx.probe_col;
     let probe_val = probe_ctx.probe_val;
     let changes = probe_ctx.changes;
@@ -67,7 +88,8 @@ pub(crate) fn check_conditional_covering_refutation(
     candidate_rows.dedup();
     let overrides = super::sorted_bounds_from_iter(raw_overrides);
 
-    let mut prober: Option<prober::SwitchProber> = None;
+    let mut literals_buf: Vec<(u32, i64)> = Vec::new();
+    let mut synced = false;
 
     for r_idx in candidate_rows {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -76,13 +98,24 @@ pub(crate) fn check_conditional_covering_refutation(
         let Some(row) = ws.form.rows.get(r_idx) else {
             continue;
         };
-        if extract::extract_linear_covering_group(ws, row, None).is_some() {
+        if extract::extract_linear_covering_group_with_buf(ws, row, None, &mut literals_buf)
+            .is_some()
+        {
             continue;
         }
-        let Some(group) = extract::extract_linear_covering_group(ws, row, Some(&overrides)) else {
+        let Some(group) = extract::extract_linear_covering_group_with_buf(
+            ws,
+            row,
+            Some(&overrides),
+            &mut literals_buf,
+        ) else {
             continue;
         };
         let sp = prober.get_or_insert_with(|| prober::SwitchProber::new(ws));
+        if !synced {
+            sp.sync_for_working(ws);
+            synced = true;
+        }
         let _ = engine;
         match evaluate_covering_group_conditional(
             ws,
@@ -201,13 +234,18 @@ pub(super) fn evaluate_covering_group_conditional(
     }
     let mut budget_rem = budget;
     let mut row_cache: BTreeMap<usize, margins_cached::CachedCoverRow> = BTreeMap::new();
+    let mut margin_scratch = margins::MarginScratch::default();
+    let mut force_on = Vec::with_capacity(surviving.len());
+    let mut force_off = Vec::with_capacity(surviving.len());
 
     loop {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return GroupEvalOutcome::NoRefutation;
         }
-        let mut force_on = vec![false; surviving.len()];
-        let mut force_off = vec![false; surviving.len()];
+        force_on.clear();
+        force_on.resize(surviving.len(), false);
+        force_off.clear();
+        force_off.resize(surviving.len(), false);
         let switch_table = margins::CoverSwitchTable {
             budget_k: budget_rem,
             active_switches: &surviving,
@@ -270,6 +308,7 @@ pub(super) fn evaluate_covering_group_conditional(
                             overrides: &frozen_overrides,
                         },
                         goal,
+                        &mut margin_scratch,
                     );
                     clock.record(
                         clock::CounterFamily::Propagation,
@@ -288,30 +327,27 @@ pub(super) fn evaluate_covering_group_conditional(
                         )
                         .unwrap_or(1),
                     );
-                    margins::compute_cover_margins(
+                    margins::compute_cover_margins_into(
                         ws,
                         row,
                         &switch_table,
+                        None,
                         Some(&frozen_overrides),
                         goal,
+                        &mut margin_scratch,
                     )
                 };
 
-                let Some(summary) = summary_opt else {
+                let Some(stats) = summary_opt else {
                     continue;
                 };
-                if margins::is_violated(summary.overall_reachable, goal) {
+                if margins::is_violated(stats.overall_reachable, goal) {
                     return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
                 }
-                let rank_of_pos = margins::build_rank_of_pos(&summary.ranked, surviving.len());
+                margin_scratch.fill_rank_of_pos(surviving.len());
                 for pos in 0..surviving.len() {
-                    let (need_on, need_off) = margins::check_switch_forcing_bounds(
-                        &summary,
-                        pos,
-                        &rank_of_pos,
-                        budget_rem,
-                        goal,
-                    );
+                    let (need_on, need_off) =
+                        stats.check_switch_forcing_bounds(&margin_scratch, pos, budget_rem, goal);
                     if need_on && let Some(slot) = force_on.get_mut(pos) {
                         *slot = true;
                     }

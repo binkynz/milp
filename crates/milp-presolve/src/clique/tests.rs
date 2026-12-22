@@ -1512,8 +1512,16 @@ fn tighten_row_coefficients_avoids_duplicate_sweep_zero_clock_charge_ladder() {
 
         let mut clk = test_clock();
         let before = clk.spent_sub_ticks();
-        let changed =
-            coeff::tighten_row_coefficients(&mut ws, 1, &col_cliques, &cliques, None, &mut clk);
+        let mut scratch = coeff::CliqueScratch::default();
+        let changed = coeff::tighten_row_coefficients_with_scratch(
+            &mut ws,
+            1,
+            &col_cliques,
+            &cliques,
+            &mut scratch,
+            None,
+            &mut clk,
+        );
         assert!(!changed, "len={len}");
         let spent = clk.spent_sub_ticks().saturating_sub(before);
 

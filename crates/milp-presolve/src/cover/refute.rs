@@ -76,6 +76,7 @@ pub(crate) fn run_cardinality_covering_refutations(
 
     let mut progress = false;
     let mut prober = prober::SwitchProber::new(ws);
+    let mut margin_scratch = margins::MarginScratch::default();
     let start_sub = clock.spent_sub_ticks();
     let start_fixings = ws.log.counts.probing_fixings;
     let mut switches_probed = 0_u64;
@@ -273,9 +274,15 @@ pub(crate) fn run_cardinality_covering_refutations(
             continue;
         }
 
-        // Collect all candidate linear rows touching ANY column affected by these switches.
-        let candidate_rows =
-            margins_cached::collect_candidate_rows(ws, &active_switches, &off_maps, &on_maps);
+        // Collect all candidate linear rows and index per-column switch effects once per group.
+        let (col_effects, candidate_rows, _) =
+            margins_cached::build_col_switch_effects(ws, &active_switches, &off_maps, &on_maps);
+        let mut surviving_pos: Vec<Option<usize>> = vec![None; k];
+        for (pos, &(s_idx, _, _)) in active_switches.iter().enumerate() {
+            if let Some(slot) = surviving_pos.get_mut(s_idx) {
+                *slot = Some(pos);
+            }
+        }
 
         let switch_table = margins::CoverSwitchTable {
             budget_k: budget,
@@ -290,17 +297,19 @@ pub(crate) fn run_cardinality_covering_refutations(
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return Ok(progress);
             }
-            let Some(row) = ws.form.rows.get(r_idx).cloned() else {
-                continue;
+            let (row_len, lo_opt, hi_opt) = {
+                let Some(row) = ws.form.rows.get(r_idx) else {
+                    continue;
+                };
+                if !row.live {
+                    continue;
+                }
+                (row.terms.len(), row.lower, row.upper)
             };
-            if !row.live {
-                continue;
-            }
             clock.record(
                 clock::CounterFamily::Propagation,
                 u64::try_from(
-                    row.terms
-                        .len()
+                    row_len
                         .saturating_add(active_switches.len())
                         .div_ceil(8)
                         .max(1),
@@ -309,20 +318,30 @@ pub(crate) fn run_cardinality_covering_refutations(
             );
 
             // Check `lower` side (`a^T x >= L` via maximizing contributions) and `upper` side (`<= U`).
-            if let Some(lo_target) = row.lower {
-                group_progress |= margins::evaluate_cover_side(
+            if let Some(lo_target) = lo_opt {
+                group_progress |= margins::evaluate_cover_side_indexed(
                     ws,
-                    &row,
+                    r_idx,
                     &switch_table,
+                    margins::IndexedSwitchEffects {
+                        col_effects: &col_effects,
+                        surviving_pos: &surviving_pos,
+                    },
                     margins::SideGoal::AtLeast(lo_target),
+                    &mut margin_scratch,
                 )?;
             }
-            if let Some(hi_target) = row.upper {
-                group_progress |= margins::evaluate_cover_side(
+            if let Some(hi_target) = hi_opt {
+                group_progress |= margins::evaluate_cover_side_indexed(
                     ws,
-                    &row,
+                    r_idx,
                     &switch_table,
+                    margins::IndexedSwitchEffects {
+                        col_effects: &col_effects,
+                        surviving_pos: &surviving_pos,
+                    },
                     margins::SideGoal::AtMost(hi_target),
+                    &mut margin_scratch,
                 )?;
             }
         }
