@@ -7,11 +7,12 @@
 //! - Philip E. Gill, Walter Murray, Michael A. Saunders, Margaret H. Wright (1989). A practical anti-cycling procedure for linearly constrained optimization. Mathematical Programming 45(1-3):437-474.
 //! - István Maros (2003). Computational Techniques of the Simplex Method. International Series in Operations Research & Management Science 61. Kluwer, Boston.
 
+mod phase2;
+
 use crate::basis::{self, recovery};
-use crate::model::{self, column};
-use crate::primal::phase;
+use crate::model;
 use crate::state::{self, partition};
-use crate::{policy, session, slot};
+use crate::{session, slot};
 
 /// Whether the LU factorization has accumulated updates that raised its dynamic pivot tolerance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +191,7 @@ pub(crate) fn choose_phase2(
     entering: EnteringInfo,
     params: RatioParams,
 ) -> Result<(StepOutcome, u64), session::InvariantError> {
-    choose_phase2_inner(
+    phase2::choose_phase2_inner(
         basis,
         (Some(model), Some(basis.recovery())),
         state,
@@ -208,391 +209,7 @@ pub(crate) fn choose_phase2_unmodeled(
     entering: EnteringInfo,
     params: RatioParams,
 ) -> Result<(StepOutcome, u64), session::InvariantError> {
-    choose_phase2_inner(basis, (None, None), state, entering, params)
-}
-
-fn choose_phase2_inner(
-    basis: &basis::Basis,
-    (model, recovery): (Option<&model::Model>, Option<&recovery::Recovery>),
-    state: &state::State,
-    entering: EnteringInfo,
-    params: RatioParams,
-) -> Result<(StepOutcome, u64), session::InvariantError> {
-    let column = basis.workspace().column();
-    let partition = state.partition();
-    let freshness = FactorFreshness::from_basis(basis);
-    let (low_e, up_e) = state.domain().get(entering.var)?;
-    let opp_side = opposite_side(entering.side)?;
-    let opp_bound_finite = match opp_side {
-        partition::Status::Lower | partition::Status::Basic(_) => low_e.is_finite(),
-        partition::Status::Upper => up_e.is_finite(),
-    };
-    let opp_role = match model {
-        Some(m) => {
-            phase::effective_steering(m, state.domain(), entering.var).side(bound_side(opp_side))
-        }
-        None => {
-            if opp_bound_finite {
-                column::SideRole::Owned
-            } else {
-                column::SideRole::Steering
-            }
-        }
-    };
-    let x_e = state.primal().value(entering.var)?;
-    let span = if !opp_bound_finite {
-        f64::INFINITY
-    } else if state.domain().is_free_interior(entering.var, x_e) {
-        match opp_side {
-            partition::Status::Lower | partition::Status::Basic(_) => (x_e - low_e).max(0.0),
-            partition::Status::Upper => (up_e - x_e).max(0.0),
-        }
-    } else {
-        (up_e - low_e).max(0.0)
-    };
-
-    let delta = match params.polish {
-        PolishMode::BlandStrict => 0.0,
-        PolishMode::Standard => params.expand_delta,
-    };
-
-    let max_alpha = column
-        .entries()
-        .map(|(_, a)| a.abs())
-        .fold(0.0_f64, f64::max);
-    let noise_floor = params.pivot_tol.max(1e-12 * max_alpha);
-    let pivot_floor = params.pivot_tol.max(params.pivot_rel * max_alpha);
-    let min_safe_alpha = policy::LU_PIVOT_ABSOLUTE.max(1e-10 * max_alpha);
-
-    let init_relaxed = if opp_role == column::SideRole::Owned && span.is_finite() {
-        span + delta
-    } else {
-        f64::INFINITY
-    };
-    let init_exact = if opp_role == column::SideRole::Owned {
-        span
-    } else {
-        f64::INFINITY
-    };
-    let mut min_owned_relaxed = init_relaxed;
-    let mut min_owned_exact = init_exact;
-    let mut min_steered_relaxed = if span.is_finite() {
-        span + delta
-    } else {
-        f64::INFINITY
-    };
-    let mut min_steered_exact = span;
-    let mut any_owned_blocker = false;
-    let mut any_tiny_owned_blocker = false;
-    let mut owned_subfloor_best: Option<Leaving> = None;
-    let mut tiny_owned_best: Option<Leaving> = None;
-    let mut steered_subfloor_best: Option<Leaving> = None;
-    let mut saw_tabu_subfloor = false;
-    let mut scan_ops = 0_u64;
-
-    // Pass 1: partition owned vs steering blockers cleanly across `[noise_floor, inf)` and guard
-    // tiny owned pivots against accidentally escaping onto `±2^53` steering stand-ins.
-    for (position, alpha) in column.entries() {
-        scan_ops = scan_ops.saturating_add(1);
-        let dir = -entering.sign.factor() * alpha;
-        let alpha_abs = alpha.abs();
-        let tiny_floor = if model.is_some() {
-            TINY_OWNED_PIVOT
-        } else {
-            params.pivot_tol
-        };
-        if alpha_abs < tiny_floor {
-            continue;
-        }
-        let basic = partition.basic_at(position)?;
-        let x_b = state.primal().value(basic)?;
-        let (low_b, up_b) = state.domain().get(basic)?;
-        let steering = model.map(|m| phase::effective_steering(m, state.domain(), basic));
-
-        let (slack, out_side, is_owned) = if dir < 0.0 {
-            if !low_b.is_finite() {
-                continue;
-            }
-            let owned = steering.is_none_or(|s| !s.lower.is_steering());
-            if !owned && x_b <= low_b {
-                continue;
-            }
-            (x_b - low_b, partition::Status::Lower, owned)
-        } else if up_b.is_finite() {
-            let owned = steering.is_none_or(|s| !s.upper.is_steering());
-            if !owned && x_b >= up_b {
-                continue;
-            }
-            (up_b - x_b, partition::Status::Upper, owned)
-        } else {
-            continue;
-        };
-
-        let rate = dir.abs();
-        let exact = slack.max(0.0) / rate;
-        let relaxed = (slack + delta).max(0.0) / rate;
-        if alpha_abs < noise_floor {
-            if is_owned {
-                any_tiny_owned_blocker = true;
-                if !is_tabu(recovery, position, entering.var)
-                    && tiny_owned_best.is_none_or(|prev| exact < prev.step)
-                {
-                    tiny_owned_best = Some(Leaving {
-                        position,
-                        var: basic,
-                        side: out_side,
-                        alpha,
-                        step: exact,
-                        class: StepClass::of(exact),
-                    });
-                }
-            }
-            continue;
-        }
-        if is_owned {
-            any_owned_blocker = true;
-            if exact < min_owned_exact {
-                min_owned_exact = exact;
-            }
-            if relaxed < min_owned_relaxed {
-                min_owned_relaxed = relaxed;
-            }
-            if alpha_abs < pivot_floor {
-                if is_tabu(recovery, position, entering.var) {
-                    saw_tabu_subfloor = true;
-                } else {
-                    let replace = owned_subfloor_best.is_none_or(|prev| {
-                        exact
-                            .total_cmp(&prev.step)
-                            .then_with(|| prev.alpha.abs().total_cmp(&alpha_abs))
-                            .is_lt()
-                    });
-                    if replace {
-                        owned_subfloor_best = Some(Leaving {
-                            position,
-                            var: basic,
-                            side: out_side,
-                            alpha,
-                            step: exact,
-                            class: StepClass::of(exact),
-                        });
-                    }
-                }
-            }
-        } else {
-            if exact < min_steered_exact {
-                min_steered_exact = exact;
-            }
-            if relaxed < min_steered_relaxed {
-                min_steered_relaxed = relaxed;
-            }
-            if alpha_abs < pivot_floor && !is_tabu(recovery, position, entering.var) {
-                let replace = steered_subfloor_best.is_none_or(|prev| {
-                    exact
-                        .total_cmp(&prev.step)
-                        .then_with(|| prev.alpha.abs().total_cmp(&alpha_abs))
-                        .is_lt()
-                });
-                if replace {
-                    steered_subfloor_best = Some(Leaving {
-                        position,
-                        var: basic,
-                        side: out_side,
-                        alpha,
-                        step: exact,
-                        class: StepClass::of(exact),
-                    });
-                }
-            }
-        }
-    }
-
-    if !any_owned_blocker && any_tiny_owned_blocker {
-        if model.is_some()
-            && opp_role == column::SideRole::Owned
-            && span.is_finite()
-            && let Some(tiny) = tiny_owned_best
-            && span <= tiny.step
-        {
-            return Ok((
-                StepOutcome::FlipEntering {
-                    step: span,
-                    class: StepClass::of(span),
-                },
-                scan_ops,
-            ));
-        }
-        if freshness == FactorFreshness::Stale {
-            return Ok((StepOutcome::RefactorNeeded, scan_ops));
-        }
-        if let Some(tiny) = tiny_owned_best
-            && tiny.alpha.abs() >= min_safe_alpha
-        {
-            return Ok((StepOutcome::Pivot(tiny), scan_ops));
-        }
-        return Ok((StepOutcome::TabuBlocked, scan_ops));
-    }
-
-    let use_owned_only = any_owned_blocker || any_tiny_owned_blocker;
-    let min_exact = if use_owned_only {
-        min_owned_exact
-    } else {
-        min_steered_exact
-    };
-    let step_cap = match (use_owned_only, params.polish) {
-        (true, PolishMode::BlandStrict) => min_owned_exact,
-        (true, PolishMode::Standard) => min_owned_relaxed,
-        (false, PolishMode::BlandStrict) => min_steered_exact,
-        (false, PolishMode::Standard) => min_steered_relaxed,
-    };
-    if !step_cap.is_finite() {
-        return Ok((StepOutcome::SteeredUnbounded, scan_ops));
-    }
-
-    if model.is_some() && opp_role == column::SideRole::Owned && span <= min_exact {
-        return Ok((
-            StepOutcome::FlipEntering {
-                step: span,
-                class: StepClass::of(span),
-            },
-            scan_ops,
-        ));
-    }
-
-    // Pass 2: select candidate inside `step_cap` with largest `|alpha|` (or smallest var for Bland).
-    let mut chosen: Option<Leaving> = None;
-    let mut saw_tabu_blocker = false;
-    for (position, alpha) in column.entries() {
-        scan_ops = scan_ops.saturating_add(1);
-        let dir = -entering.sign.factor() * alpha;
-        if alpha.abs() < pivot_floor {
-            continue;
-        }
-        let basic = partition.basic_at(position)?;
-        let x_b = state.primal().value(basic)?;
-        let (low_b, up_b) = state.domain().get(basic)?;
-        let steering = model.map(|m| phase::effective_steering(m, state.domain(), basic));
-        let (slack, out_side, is_owned) = if dir < 0.0 {
-            if !low_b.is_finite() {
-                continue;
-            }
-            let owned = steering.is_none_or(|s| !s.lower.is_steering());
-            if !owned && x_b <= low_b {
-                continue;
-            }
-            ((x_b - low_b).max(0.0), partition::Status::Lower, owned)
-        } else if up_b.is_finite() {
-            let owned = steering.is_none_or(|s| !s.upper.is_steering());
-            if !owned && x_b >= up_b {
-                continue;
-            }
-            ((up_b - x_b).max(0.0), partition::Status::Upper, owned)
-        } else {
-            continue;
-        };
-        if use_owned_only && !is_owned {
-            continue;
-        }
-        let ratio = slack / dir.abs();
-        if ratio > step_cap {
-            continue;
-        }
-        if is_tabu(recovery, position, entering.var) {
-            saw_tabu_blocker = true;
-            continue;
-        }
-        let cand = Leaving {
-            position,
-            var: basic,
-            side: out_side,
-            alpha,
-            step: ratio,
-            class: StepClass::of(ratio),
-        };
-        let replace = match chosen {
-            None => true,
-            Some(prev) => match params.polish {
-                PolishMode::BlandStrict => cand.var < prev.var,
-                PolishMode::Standard => cand
-                    .alpha
-                    .abs()
-                    .total_cmp(&prev.alpha.abs())
-                    .then_with(|| prev.var.cmp(&cand.var))
-                    .is_gt(),
-            },
-        };
-        if replace {
-            chosen = Some(cand);
-        }
-    }
-
-    let subfloor_best = if use_owned_only {
-        owned_subfloor_best
-    } else {
-        steered_subfloor_best
-    };
-    if chosen.is_none()
-        && let Some(fallback) = subfloor_best
-        && fallback.step <= step_cap
-    {
-        if freshness == FactorFreshness::Stale {
-            return Ok((StepOutcome::RefactorNeeded, scan_ops));
-        }
-        if fallback.alpha.abs() >= min_safe_alpha {
-            return Ok((StepOutcome::Pivot(fallback), scan_ops));
-        }
-        return Ok((StepOutcome::TabuBlocked, scan_ops));
-    }
-
-    if chosen.is_none() && (saw_tabu_blocker || (saw_tabu_subfloor && step_cap.is_finite())) {
-        return Ok((StepOutcome::TabuBlocked, scan_ops));
-    }
-
-    if opp_role == column::SideRole::Owned
-        && span.is_finite()
-        && (span <= min_exact || chosen.is_none())
-    {
-        return Ok((
-            StepOutcome::FlipEntering {
-                step: span,
-                class: StepClass::of(span),
-            },
-            scan_ops,
-        ));
-    }
-
-    if opp_role == column::SideRole::Steering
-        && !any_owned_blocker
-        && !any_tiny_owned_blocker
-        && span.is_finite()
-        && span <= min_exact
-    {
-        return Ok((
-            StepOutcome::FlipEntering {
-                step: span,
-                class: StepClass::of(span),
-            },
-            scan_ops,
-        ));
-    }
-
-    match chosen {
-        Some(leaving) => Ok((StepOutcome::Pivot(leaving), scan_ops)),
-        None => {
-            if opp_role == column::SideRole::Steering && span.is_finite() && !any_tiny_owned_blocker
-            {
-                Ok((
-                    StepOutcome::FlipEntering {
-                        step: span,
-                        class: StepClass::of(span),
-                    },
-                    scan_ops,
-                ))
-            } else {
-                Ok((StepOutcome::SteeredUnbounded, scan_ops))
-            }
-        }
-    }
+    phase2::choose_phase2_inner(basis, (None, None), state, entering, params)
 }
 
 #[inline]
@@ -894,5 +511,179 @@ mod tests {
         };
         let (outcome, _) = ratio::choose_phase2(&bs, &model, &st, enter_x0, params).unwrap();
         assert!(matches!(outcome, ratio::StepOutcome::TabuBlocked));
+    }
+
+    #[test]
+    fn choose_phase2_unmodeled_zero_pivot_rel_keeps_candidates_below_noise_floor() {
+        // Build a 4-row triangular basis `[1, -k; 0, 1, -k; 0, 0, 1, -k; 0, 0, 0, 1]` with
+        // `k = 100_000`, so `ftran` on `x0` yields amplitudes spanning ~1e15 across positions 0..4.
+        // With `pivot_rel = 0.0`, `pivot_floor = pivot_tol < noise_floor = 1e-12 * max_alpha`,
+        // and Pass 2 must still select the smallest-step owned blocker inside `[pivot_floor, noise_floor)`.
+        const K: i64 = 100_000;
+        let mut b = builder::Builder::new();
+        let x4 = b.column(fixture::bounds(0, 1_000_000)).unwrap();
+        let x1 = b.column(fixture::bounds(0, 1_000_000)).unwrap();
+        let x2 = b.column(fixture::bounds(0, 1_000_000)).unwrap();
+        let x3 = b.column(fixture::bounds(0, 1_000_000)).unwrap();
+        let x0 = b.column(fixture::bounds(0, 1_000_000)).unwrap();
+        b.row(fixture::terms([(x1, 1), (x2, -K)]), row::Range::Equal(0))
+            .unwrap();
+        b.row(fixture::terms([(x2, 1), (x3, -K)]), row::Range::Equal(0))
+            .unwrap();
+        b.row(fixture::terms([(x3, 1), (x4, -K)]), row::Range::Equal(0))
+            .unwrap();
+        // Row 3: x4 + x0 <= 5 (exact = 5.0 with smallest |alpha| < noise_floor).
+        b.row(fixture::terms([(x4, 1), (x0, 1)]), row::Range::AtMost(5))
+            .unwrap();
+        // Row 4: 100 * x0 <= 1000 (exact = 10.0, larger |alpha|).
+        b.row(fixture::terms([(x0, 100)]), row::Range::AtMost(1_000))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x0, -1)])).unwrap();
+        let model = Arc::new(b.build());
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        let mut bs = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
+        let mut cnt = counter::Counters::default();
+        let mut dummy_pricing =
+            pricing::Pricing::new(st.partition().vars(), policy::PrimalPricing::Auto);
+        let mut adapter =
+            acceptance::PricingAdapter::new(&mut dummy_pricing, st.partition().vars());
+        assert!(
+            bs.refactor(&mut st, &scaling, &mut cnt, &mut adapter, None, None)
+                .unwrap()
+                .is_some()
+        );
+        // Pivot x1, x2, x3, x4 into rows 0, 1, 2, 3 to form the amplifying triangular basis.
+        for (pos_idx, var_id) in [(0, x1), (1, x2), (2, x3), (3, x4)] {
+            let v: slot::Var = var_id.into();
+            let pos = slot::Position::from_slot(pos_idx);
+            bs.ftran_column(&scaling, v).unwrap();
+            st.placement()
+                .pivot(pos, v, bs.workspace().column(), partition::Status::Lower)
+                .unwrap();
+            let _ = bs.primal_exchange(pos, v).unwrap();
+        }
+        bs.recompute_primals(&scaling, &mut st).unwrap();
+        // Give x1, x2, x3 ample slack above their lower bounds so row 3 (smallest |alpha|) is the
+        // true minimum-step owned blocker while positions 0..2 drive `noise_floor` above `alpha_3`.
+        st.primal_mut().set(x1.into(), 1.0e20).unwrap();
+        st.primal_mut().set(x2.into(), 1.0e15).unwrap();
+        st.primal_mut().set(x3.into(), 1.0e10).unwrap();
+        let s4 = scaling.logical_of(slot::Row::from_slot(4)).unwrap();
+        st.primal_mut().set(s4, 1.0e6).unwrap();
+
+        let x0_var: slot::Var = x0.into();
+        bs.ftran_column(&scaling, x0_var).unwrap();
+        let max_alpha = bs
+            .workspace()
+            .column()
+            .entries()
+            .map(|(_, a)| a.abs())
+            .fold(0.0_f64, f64::max);
+        let alpha_3_signed = bs
+            .workspace()
+            .column()
+            .value(slot::Position::from_slot(3))
+            .unwrap();
+        let alpha_3 = alpha_3_signed.abs();
+        let x4_var = st
+            .partition()
+            .basic_at(slot::Position::from_slot(3))
+            .unwrap();
+        let (x4_lo, x4_hi) = st.domain().get(x4_var).unwrap();
+        // Position 3 sits strictly at its blocking bound (`exact = 0.0`), while positions 0..2
+        // sit strictly above/below by a tiny step `1e-11` (well inside their box and > 0.0).
+        if -alpha_3_signed < 0.0 {
+            st.primal_mut().set(x4_var, x4_lo).unwrap();
+        } else {
+            st.primal_mut().set(x4_var, x4_hi).unwrap();
+        }
+        for p in 0..3_u32 {
+            let pos = slot::Position::from_slot(p);
+            let bv = st.partition().basic_at(pos).unwrap();
+            let a = bs.workspace().column().value(pos).unwrap();
+            let (lo, hi) = st.domain().get(bv).unwrap();
+            let step = (hi - lo) * 0.5 / a.abs();
+            let use_step = step.min(1e-11);
+            if -a < 0.0 {
+                st.primal_mut().set(bv, lo + a.abs() * use_step).unwrap();
+            } else {
+                st.primal_mut().set(bv, hi - a.abs() * use_step).unwrap();
+            }
+        }
+        let bv4 = st
+            .partition()
+            .basic_at(slot::Position::from_slot(4))
+            .unwrap();
+        let a4 = bs
+            .workspace()
+            .column()
+            .value(slot::Position::from_slot(4))
+            .unwrap();
+        let (lo4, hi4) = st.domain().get(bv4).unwrap();
+        if -a4 < 0.0 {
+            st.primal_mut().set(bv4, lo4 + a4.abs() * 5.0).unwrap();
+        } else {
+            st.primal_mut().set(bv4, hi4 - a4.abs() * 5.0).unwrap();
+        }
+        let pivot_tol = (alpha_3 * 0.5).min(1e-9);
+        let noise_floor = pivot_tol.max(1e-12 * max_alpha);
+        assert!(
+            pivot_tol <= alpha_3 && alpha_3 < noise_floor,
+            "expected pivot_floor ({pivot_tol:e}) <= alpha_3 ({alpha_3:e}) < noise_floor ({noise_floor:e}) with max_alpha={max_alpha:e}"
+        );
+
+        let enter_x0 = ratio::EnteringInfo {
+            var: x0_var,
+            side: partition::Status::Lower,
+            sign: ratio::MovementSign::Increase,
+            reduced: -1.0,
+        };
+        let params_bland = ratio::RatioParams {
+            primal_tol: 1e-7,
+            dual_tol: 1e-7,
+            pivot_tol,
+            pivot_rel: 0.0,
+            expand_delta: 0.0,
+            polish: ratio::PolishMode::BlandStrict,
+        };
+        let (out_bland, _) =
+            ratio::choose_phase2_unmodeled(&bs, &st, enter_x0, params_bland).unwrap();
+        match out_bland {
+            ratio::StepOutcome::Pivot(leaving) => {
+                assert_eq!(leaving.position, slot::Position::from_slot(3));
+            }
+            other => panic!("expected Pivot at position 3, got {other:?}"),
+        }
+
+        // Standard mode with pivot_rel = 0.0 also visits position 3 (largest |alpha| <= step_cap
+        // picks position 0 when all are non-tabu, so forbidding positions 0..3 strictly verifies
+        // position 3 in `[pivot_floor, noise_floor)` is never dropped).
+        let params_std = ratio::RatioParams {
+            polish: ratio::PolishMode::Standard,
+            ..params_bland
+        };
+        let (out_std, _) = ratio::choose_phase2_unmodeled(&bs, &st, enter_x0, params_std).unwrap();
+        match out_std {
+            ratio::StepOutcome::Pivot(leaving) => {
+                assert_eq!(leaving.position, slot::Position::from_slot(0));
+            }
+            other => panic!("expected Standard Pivot at position 0, got {other:?}"),
+        }
+
+        // Modeled choose_phase2 with tabu on positions 0..3 (so only position 3 in
+        // `[pivot_floor, noise_floor)` is non-tabu at `exact = 0.0 < min_owned_exact`) must pick
+        // position 3 rather than returning `TabuBlocked`.
+        for p in 0..3_u32 {
+            bs.recovery_mut()
+                .forbid(recovery::Change::new(slot::Position::from_slot(p), x0_var));
+        }
+        let (out_tabu, _) = ratio::choose_phase2(&bs, &model, &st, enter_x0, params_std).unwrap();
+        match out_tabu {
+            ratio::StepOutcome::Pivot(leaving) => {
+                assert_eq!(leaving.position, slot::Position::from_slot(3));
+            }
+            other => panic!("expected Pivot at position 3 with positions 0..3 tabu, got {other:?}"),
+        }
     }
 }

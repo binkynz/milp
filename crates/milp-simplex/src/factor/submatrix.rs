@@ -7,11 +7,12 @@
 //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
+mod step;
+
 use milp_core::index::{self, Key as _};
 
 use crate::factor::{arena, eta, upper};
-use crate::slot;
-use crate::{policy, session};
+use crate::{session, slot};
 
 // The active entries, stored by row with their values and by position as a pattern. Each entry
 // records the slot of its twin in the other line, so a position's values are read through its
@@ -47,7 +48,9 @@ pub(crate) struct Maxima {
 // the pivot searches' scans that steer the refactorisation schedule.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Step {
-    pivot_row: Vec<(slot::Position, f64, u32)>,
+    pivot_row_pos: Vec<slot::Position>,
+    pivot_row_val: Vec<f64>,
+    pivot_row_slot: Vec<u32>,
     pivot_column: Vec<(slot::Row, u32)>,
     fills: Vec<(slot::Position, f64)>,
     drops: Vec<(slot::Position, u32)>,
@@ -61,6 +64,19 @@ pub(crate) struct Step {
 pub(crate) struct Workspace {
     entries: Vec<(u32, u32)>,
     generation: u32,
+}
+
+// The row and column position chosen as the pivot of one elimination step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pivot {
+    pub(crate) row: slot::Row,
+    pub(crate) position: slot::Position,
+}
+
+// The triangular factors appended to during one elimination step.
+pub(crate) struct Factors<'a> {
+    pub(crate) upper: &'a mut upper::Upper,
+    pub(crate) lower: &'a mut eta::Etas,
 }
 
 impl Submatrix {
@@ -143,15 +159,6 @@ impl Submatrix {
         (owner == position).then_some((value, len))
     }
 
-    pub(crate) fn value(&self, row: slot::Row, position: slot::Position) -> Option<f64> {
-        let &entry = self
-            .column(position)?
-            .iter()
-            .find(|&&(entry, _)| entry == row)?;
-
-        self.at(position, entry)
-    }
-
     // The largest magnitude in the position, and how many entries finding it read.
     fn column_max(&self, position: slot::Position) -> Option<(f64, u64)> {
         let column = self.column(position)?;
@@ -182,6 +189,38 @@ impl Submatrix {
             self.unlink_row_at(row, u32::try_from(slot).map_err(|_| missing)?, position)?;
 
         Ok((value, in_column, (slot as u64).saturating_add(1)))
+    }
+
+    // Removes the entry at `slot` if it still holds `position`, returning `Some(in_column)` when
+    // unlinked or `None` when another entry was swapped into `slot`.
+    fn try_unlink_row_at(
+        &mut self,
+        row: slot::Row,
+        slot: u32,
+        position: slot::Position,
+    ) -> Result<Option<u32>, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "submatrix::unlink_row",
+        };
+        let matches = self
+            .row(row)
+            .and_then(|line| line.get(slot as usize))
+            .is_some_and(|&(owner, _, _)| owner == position);
+        if !matches {
+            return Ok(None);
+        }
+        let (_, _, in_column) = self.rows.remove_at(row, slot)?;
+        self.nonzeros = self.nonzeros.saturating_sub(1);
+
+        if let Some(&(moved, _, twin)) = self.row(row).and_then(|line| line.get(slot as usize)) {
+            let (_, back) = self
+                .columns
+                .line_mut(moved)
+                .and_then(|line| line.get_mut(twin as usize))
+                .ok_or(missing)?;
+            *back = slot;
+        }
+        Ok(Some(in_column))
     }
 
     // The same, with the entry's slot in the row already known from the position's pattern, so
@@ -304,60 +343,46 @@ impl Maxima {
     pub(crate) fn take_read(&mut self) -> u64 {
         std::mem::take(&mut self.read)
     }
+}
 
-    // One entry of the position went from `old` to `new`; zero stands for an entry that is
-    // absent before or after.
-    #[inline]
-    fn change(
-        &mut self,
-        position: slot::Position,
-        old: f64,
-        new: f64,
-    ) -> Result<(), session::InvariantError> {
-        let maximum = self
-            .columns
-            .get_mut(position)
-            .ok_or(session::InvariantError {
-                at: "maxima::change",
-            })?;
-        let Maximum::Known(value) = *maximum else {
-            return Ok(());
-        };
-        if value.is_nan() {
-            *maximum = Maximum::Stale;
-            return Ok(());
-        }
-        let (old, new) = (old.abs(), new.abs());
-        if old < value {
-            if new > value || new.is_nan() {
-                *maximum = Maximum::Known(new);
-            }
-        } else if new >= old {
-            *maximum = Maximum::Known(new);
-        } else {
-            *maximum = Maximum::Stale;
-        }
-        Ok(())
+#[inline]
+fn change_max(
+    columns: &mut [Maximum],
+    position: slot::Position,
+    old: f64,
+    new: f64,
+) -> Result<(), session::InvariantError> {
+    let maximum = columns
+        .get_mut(position.slot())
+        .ok_or(session::InvariantError {
+            at: "maxima::change",
+        })?;
+    let Maximum::Known(value) = *maximum else {
+        return Ok(());
+    };
+    if value.is_nan() {
+        *maximum = Maximum::Stale;
+        return Ok(());
     }
-}
-
-// The row and column position chosen as the pivot of one elimination step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Pivot {
-    pub(crate) row: slot::Row,
-    pub(crate) position: slot::Position,
-}
-
-// The triangular factors appended to during one elimination step.
-pub(crate) struct Factors<'a> {
-    pub(crate) upper: &'a mut upper::Upper,
-    pub(crate) lower: &'a mut eta::Etas,
+    let (old, new) = (old.abs(), new.abs());
+    if old < value {
+        if new > value || new.is_nan() {
+            *maximum = Maximum::Known(new);
+        }
+    } else if new >= old {
+        *maximum = Maximum::Known(new);
+    } else {
+        *maximum = Maximum::Stale;
+    }
+    Ok(())
 }
 
 impl Step {
     pub(crate) fn new() -> Step {
         Step {
-            pivot_row: Vec::new(),
+            pivot_row_pos: Vec::new(),
+            pivot_row_val: Vec::new(),
+            pivot_row_slot: Vec::new(),
             pivot_column: Vec::new(),
             fills: Vec::new(),
             drops: Vec::new(),
@@ -379,217 +404,6 @@ impl Step {
     pub(crate) fn touched_columns(&self) -> &[slot::Position] {
         &self.touched_columns
     }
-
-    pub(crate) fn run(
-        &mut self,
-        matrix: &mut Submatrix,
-        maxima: &mut Maxima,
-        pivot_cell: Pivot,
-        factors: Factors<'_>,
-        workspace: &mut Workspace,
-    ) -> Result<(), session::InvariantError> {
-        let Pivot { row, position } = pivot_cell;
-        let Factors { upper, lower } = factors;
-        let missing = session::InvariantError { at: "step::run" };
-        let pivot = matrix.value(row, position).ok_or(missing)?;
-
-        self.touched_rows.clear();
-        self.touched_columns.clear();
-        self.pivot_row.clear();
-        self.pivot_row.extend(
-            matrix
-                .row(row)
-                .ok_or(missing)?
-                .iter()
-                .filter(|&&(entry, _, _)| entry != position)
-                .copied(),
-        );
-        self.pivot_column.clear();
-        self.pivot_column.extend(
-            matrix
-                .column(position)
-                .ok_or(missing)?
-                .iter()
-                .filter(|&&(entry, _)| entry != row)
-                .copied(),
-        );
-
-        upper.pivot(row, position, pivot)?;
-        for &(after, value, slot) in &self.pivot_row {
-            upper.push(row, after, value)?;
-            matrix.unlink_column_at(after, slot, row)?;
-            maxima.change(after, value, 0.0)?;
-            self.touched_columns.push(after);
-        }
-
-        let pivot_column = std::mem::take(&mut self.pivot_column);
-        let has_pivot_row = !self.pivot_row.is_empty();
-        for &(below, slot) in &pivot_column {
-            let (entry, _) = matrix.unlink_row_at(below, slot, position)?;
-            let multiplier = entry / pivot;
-            lower.push(below, multiplier);
-            if has_pivot_row {
-                self.update(matrix, maxima, below, multiplier, workspace)?;
-            }
-            self.touched_rows.push(below);
-        }
-        self.pivot_column = pivot_column;
-        lower.finish(row)?;
-
-        matrix.clear(row, position)
-    }
-
-    pub(crate) fn run_column_singleton(
-        &mut self,
-        matrix: &mut Submatrix,
-        maxima: &mut Maxima,
-        pivot_cell: Pivot,
-        pivot: f64,
-        upper: &mut upper::Upper,
-    ) -> Result<(), session::InvariantError> {
-        let Pivot { row, position } = pivot_cell;
-        let missing = session::InvariantError {
-            at: "step::run_column_singleton",
-        };
-
-        self.touched_rows.clear();
-        self.touched_columns.clear();
-        upper.pivot(row, position, pivot)?;
-
-        let row_len = matrix.row_length(row).ok_or(missing)?;
-        if row_len > 1 {
-            self.pivot_row.clear();
-            self.pivot_row.extend(
-                matrix
-                    .row(row)
-                    .ok_or(missing)?
-                    .iter()
-                    .filter(|&&(entry, _, _)| entry != position)
-                    .copied(),
-            );
-            for &(after, value, slot) in &self.pivot_row {
-                upper.push(row, after, value)?;
-                matrix.unlink_column_at(after, slot, row)?;
-                maxima.change(after, value, 0.0)?;
-                self.touched_columns.push(after);
-            }
-        }
-
-        matrix.clear(row, position)
-    }
-
-    pub(crate) fn run_row_singleton(
-        &mut self,
-        matrix: &mut Submatrix,
-        pivot_cell: Pivot,
-        pivot: f64,
-        factors: Factors<'_>,
-    ) -> Result<(), session::InvariantError> {
-        let Pivot { row, position } = pivot_cell;
-        let Factors { upper, lower } = factors;
-        let missing = session::InvariantError {
-            at: "step::run_row_singleton",
-        };
-
-        self.touched_rows.clear();
-        self.touched_columns.clear();
-        upper.pivot(row, position, pivot)?;
-
-        let col_len = matrix.column_length(position).ok_or(missing)?;
-        if col_len > 1 {
-            self.pivot_column.clear();
-            self.pivot_column.extend(
-                matrix
-                    .column(position)
-                    .ok_or(missing)?
-                    .iter()
-                    .filter(|&&(entry, _)| entry != row)
-                    .copied(),
-            );
-            for &(below, slot) in &self.pivot_column {
-                let (entry, _) = matrix.unlink_row_at(below, slot, position)?;
-                lower.push(below, entry / pivot);
-                self.touched_rows.push(below);
-            }
-            lower.finish(row)?;
-        }
-
-        matrix.clear(row, position)
-    }
-
-    // Row `below` −= multiplier · pivot row, dropping entries that cancel to zero.
-    fn update(
-        &mut self,
-        matrix: &mut Submatrix,
-        maxima: &mut Maxima,
-        below: slot::Row,
-        multiplier: f64,
-        workspace: &mut Workspace,
-    ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "step::update" };
-        // A pivot row with no entry beyond the pivot changes no row below it; most of a nearly
-        // slack basis's rows pivot so, and their rows below can be long.
-        if self.pivot_row.is_empty() {
-            return Ok(());
-        }
-
-        workspace.begin();
-        let entries = matrix.row(below).ok_or(missing)?;
-        for (slot, &(entry, _, _)) in (0_u32..).zip(entries) {
-            workspace.remember(entry.slot(), slot);
-        }
-        self.eliminated = self
-            .eliminated
-            .saturating_add(entries.len() as u64)
-            .saturating_add(self.pivot_row.len() as u64);
-
-        self.drops.clear();
-        self.fills.clear();
-        {
-            let row_line = matrix.rows.line_mut(below).ok_or(missing)?;
-            for &(after, value, _) in &self.pivot_row {
-                let change = -multiplier * value;
-
-                match workspace.recall(after.slot()) {
-                    Some(slot) => {
-                        let (_, entry, _) = row_line.get_mut(slot as usize).ok_or(missing)?;
-                        let old = *entry;
-                        let new = old + change;
-                        *entry = new;
-
-                        maxima.change(after, old, new)?;
-                        if new.abs() < policy::ZERO {
-                            self.drops.push((after, slot));
-                        }
-                    }
-                    None if change.abs() >= policy::ZERO => {
-                        self.fills.push((after, change));
-                    }
-                    None => {}
-                }
-            }
-        }
-        for &(after, change) in &self.fills {
-            matrix.insert(below, after, change)?;
-            maxima.change(after, 0.0, change)?;
-        }
-
-        for &(after, slot) in &self.drops {
-            let direct = matrix
-                .row(below)
-                .and_then(|line| line.get(slot as usize))
-                .is_some_and(|&(entry, _, _)| entry == after);
-            let (_, in_column, in_row) = if direct {
-                let (_, in_column) = matrix.unlink_row_at(below, slot, after)?;
-                (0.0, in_column, 1_u64)
-            } else {
-                matrix.unlink_row(below, after)?
-            };
-            matrix.unlink_column_at(after, in_column, below)?;
-            self.eliminated = self.eliminated.saturating_add(in_row);
-        }
-        Ok(())
-    }
 }
 
 impl Workspace {
@@ -604,30 +418,6 @@ impl Workspace {
         self.entries.clear();
         self.entries.resize(size as usize, (0, 0));
         self.generation = 0;
-    }
-
-    fn begin(&mut self) {
-        match self.generation.checked_add(1) {
-            Some(generation) => self.generation = generation,
-            None => {
-                self.entries.fill((0, 0));
-                self.generation = 1;
-            }
-        }
-    }
-
-    #[inline]
-    fn remember(&mut self, key: usize, value: u32) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            *entry = (self.generation, value);
-        }
-    }
-
-    #[inline]
-    fn recall(&self, key: usize) -> Option<u32> {
-        let &(mark, slot) = self.entries.get(key)?;
-
-        (mark == self.generation).then_some(slot)
     }
 }
 
@@ -792,9 +582,9 @@ mod tests {
 
         // old=1.0 < 5.0 and new=NaN sets Known(NaN); subsequent finite update must mark Stale
         // instead of overwriting Known(NaN) with Known(2.0).
-        maxima.change(pos, 1.0, f64::NAN).unwrap();
+        super::change_max(maxima.columns.values_mut(), pos, 1.0, f64::NAN).unwrap();
         assert!(maxima.known(pos).is_some_and(f64::is_nan));
-        maxima.change(pos, 1.0, 2.0).unwrap();
+        super::change_max(maxima.columns.values_mut(), pos, 1.0, 2.0).unwrap();
         assert_eq!(maxima.known(pos), None);
     }
 }
