@@ -28,6 +28,20 @@ struct Bounds {
     prefix_len: usize,
 }
 
+#[derive(Default)]
+struct ReconstructScratch {
+    r0: Vec<u64>,
+    r1: Vec<u64>,
+    bound_limbs: Vec<u64>,
+    t0: Vec<u64>,
+    t1: Vec<u64>,
+    nr0: Vec<u64>,
+    nr1: Vec<u64>,
+    nt0: Vec<u64>,
+    nt1: Vec<u64>,
+    sub_digits: Vec<u64>,
+}
+
 pub(super) fn try_small_centered<P: modular::PrimeSpec>(
     u_digits: &[u64],
     bound: &num_bigint::BigInt,
@@ -47,13 +61,13 @@ pub(super) fn try_small_centered<P: modular::PrimeSpec>(
 
     if tail.iter().all(|&d| d == P::PRIME - 1)
         && let Some(first_nz) = head.iter().position(|&d| d != 0)
+        && let Some((_, nonzero_tail)) = head.split_at_checked(first_nz)
+        && let Some((&first_val, rest)) = nonzero_tail.split_first()
     {
         scratch.clear();
         scratch.resize(first_nz, 0);
-        if let Some(&first_val) = head.get(first_nz) {
-            scratch.push(P::PRIME - first_val);
-        }
-        for &d in head.get(first_nz + 1..).unwrap_or(&[]) {
+        scratch.push(P::PRIME - first_val);
+        for &d in rest {
             scratch.push((P::PRIME - 1) - d);
         }
         let val = digits::eval_slice::<P>(scratch, p_powers);
@@ -75,7 +89,7 @@ pub(super) fn reconstruct_scaled<P: modular::PrimeSpec>(
     let k = p_digits.len();
     let modulus = digits::modulus_pow(k, p_powers);
     let bound = (&modulus >> 1_u32).sqrt();
-    let bound_digits_len = digits::to_base_p::<P>(&bound, p_big).len().max(1);
+    let bound_digits_len = digits::base_p_len::<P>(&bound, p_powers, p_big);
     let prefix_len = bound_digits_len.saturating_add(PREFIX_MARGIN_DIGITS).min(k);
     let bounds = Bounds {
         modulus,
@@ -122,7 +136,7 @@ pub(super) fn reconstruct_with_hint<P: modular::PrimeSpec>(
     let modulus = digits::modulus_pow(k, p_powers);
     let sub_bound = digits::modulus_pow(sub_digits, p_powers);
     let num_bound = (&modulus >> 1_u32) / &sub_bound;
-    let bound_digits_len = digits::to_base_p::<P>(&num_bound, p_big).len().max(1);
+    let bound_digits_len = digits::base_p_len::<P>(&num_bound, p_powers, p_big);
     let prefix_len = bound_digits_len.saturating_add(PREFIX_MARGIN_DIGITS).min(k);
     let bounds = Bounds {
         modulus,
@@ -157,22 +171,39 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
     let mut common_den = initial_den;
     let mut extra_den = num_bigint::BigInt::one();
     let mut den_digits = digits::to_base_p::<P>(&common_den, p_big);
-    let mut col_rev = vec![0_u64; k];
-    let mut col_prefix_rev = vec![0_u64; prefix_len];
+    let mut col_le = vec![0_u64; k];
+    let mut col_prefix_le = vec![0_u64; prefix_len];
     let mut u_digits = vec![0_u64; k];
     let mut mul_scratch = Vec::new();
     let mut next_den_digits = Vec::new();
     let mut scratch = Vec::with_capacity(bounds.bound_digits_len);
+    let mut rec_scratch = ReconstructScratch::default();
     let mut hint_tried = false;
 
     // Fast probe on up to `PROBE_COORDS` spread-out coordinates before assembling all columns.
     let stride = (unknowns / PROBE_COORDS).max(1);
     for col in (0..unknowns).step_by(stride).take(PROBE_COORDS) {
-        if !digits::gather_col_digits_rev(p_digits.get(..prefix_len)?, col, &mut col_prefix_rev) {
-            continue;
-        }
-        let u_prefix = u_digits.get_mut(..prefix_len)?;
-        digits::mul_mod_pk::<P>(&col_prefix_rev, &den_digits, u_prefix);
+        let u_prefix = if den_digits.len() <= 32 {
+            if !digits::gather_col_digits_rev(p_digits.get(..prefix_len)?, col, &mut col_prefix_le)
+            {
+                continue;
+            }
+            let dst = u_digits.get_mut(..prefix_len)?;
+            digits::mul_mod_pk::<P>(&col_prefix_le, &den_digits, dst);
+            dst
+        } else {
+            if !digits::gather_col_digits_le(p_digits.get(..prefix_len)?, col, &mut col_prefix_le) {
+                continue;
+            }
+            let dst = u_digits.get_mut(..prefix_len)?;
+            digits::karatsuba::mul_mod_pk_le_into::<P>(
+                &col_prefix_le,
+                &den_digits,
+                dst,
+                &mut mul_scratch,
+            );
+            dst
+        };
         if try_small_centered::<P>(
             u_prefix,
             &bounds.num_bound,
@@ -184,15 +215,23 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
         {
             continue;
         }
+        let mut hint_overwrote = false;
         if !hint_tried
             && common_den.is_one()
             && let Some(hint) = lazy_hint
             && *hint <= bounds.sub_bound
         {
             hint_tried = true;
+            hint_overwrote = true;
             let hint_digits = digits::to_base_p::<P>(hint, p_big);
+            digits::gather_col_digits_le(p_digits.get(..prefix_len)?, col, &mut col_prefix_le);
             let u_prefix = u_digits.get_mut(..prefix_len)?;
-            digits::mul_mod_pk::<P>(&col_prefix_rev, &hint_digits, u_prefix);
+            digits::karatsuba::mul_mod_pk_le_into::<P>(
+                &col_prefix_le,
+                &hint_digits,
+                u_prefix,
+                &mut mul_scratch,
+            );
             if try_small_centered::<P>(
                 u_prefix,
                 &bounds.num_bound,
@@ -208,22 +247,38 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
                 continue;
             }
         }
-        digits::gather_col_digits_rev(p_digits, col, &mut col_rev);
-        digits::mul_mod_pk::<P>(&col_rev, &den_digits, &mut u_digits);
+        if prefix_len < k || hint_overwrote {
+            digits::gather_col_digits_le(p_digits, col, &mut col_le);
+            digits::karatsuba::mul_mod_pk_le_into::<P>(
+                &col_le,
+                &den_digits,
+                &mut u_digits,
+                &mut mul_scratch,
+            );
+        }
         let u = digits::eval_slice::<P>(&u_digits, p_powers);
-        let (_, sub_den) =
-            reconstruct_bounded(&u, &bounds.modulus, &bounds.num_bound, &bounds.sub_bound)?;
+        let (_, sub_den) = if extra_den.is_one() {
+            reconstruct_bounded(&u, &bounds.modulus, &bounds.num_bound, &bounds.sub_bound)?
+        } else {
+            reconstruct_bounded_with_scratch(
+                &u,
+                &bounds.modulus,
+                &bounds.num_bound,
+                &bounds.sub_bound,
+                &mut rec_scratch,
+            )?
+        };
         extra_den *= &sub_den;
         if extra_den > bounds.sub_bound {
             return None;
         }
         common_den *= &sub_den;
-        mul_den_digits_incremental::<P>(
+        mul_den_digits_incremental_with_buf::<P>(
             &mut den_digits,
             &sub_den,
-            p_big,
             &mut next_den_digits,
             &mut mul_scratch,
+            &mut rec_scratch.sub_digits,
         );
     }
 
@@ -236,8 +291,8 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
         let col_digits: &[u64] = match &transposed {
             Some(table) => table.get(col * k..(col + 1) * k)?,
             None => {
-                digits::gather_col_digits_le(p_digits, col, &mut col_rev);
-                &col_rev
+                digits::gather_col_digits_le(p_digits, col, &mut col_le);
+                &col_le
             }
         };
         let col_prefix = col_digits.get(..prefix_len)?;
@@ -265,38 +320,45 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
             continue;
         }
 
-        digits::karatsuba::mul_mod_pk_le_into::<P>(
-            col_digits,
-            &den_digits,
-            &mut u_digits,
-            &mut mul_scratch,
-        );
-        if let Some(centered) = try_small_centered::<P>(
-            &u_digits,
-            &bounds.num_bound,
-            bounds.bound_digits_len,
-            p_powers,
-            &mut scratch,
-        ) {
-            nums.push(centered);
-            step_dens.push(None);
-            continue;
+        if prefix_len < k {
+            digits::karatsuba::mul_mod_pk_le_into::<P>(
+                col_digits,
+                &den_digits,
+                &mut u_digits,
+                &mut mul_scratch,
+            );
+            if let Some(centered) = try_small_centered::<P>(
+                &u_digits,
+                &bounds.num_bound,
+                bounds.bound_digits_len,
+                p_powers,
+                &mut scratch,
+            ) {
+                nums.push(centered);
+                step_dens.push(None);
+                continue;
+            }
         }
         let u = digits::eval_slice::<P>(&u_digits, p_powers);
-        let (sub_num, sub_den) =
-            reconstruct_bounded(&u, &bounds.modulus, &bounds.num_bound, &bounds.sub_bound)?;
+        let (sub_num, sub_den) = reconstruct_bounded_with_scratch(
+            &u,
+            &bounds.modulus,
+            &bounds.num_bound,
+            &bounds.sub_bound,
+            &mut rec_scratch,
+        )?;
         let next_extra = &extra_den * &sub_den;
         if next_extra > bounds.sub_bound {
             return None;
         }
         extra_den = next_extra;
         common_den *= &sub_den;
-        mul_den_digits_incremental::<P>(
+        mul_den_digits_incremental_with_buf::<P>(
             &mut den_digits,
             &sub_den,
-            p_big,
             &mut next_den_digits,
             &mut mul_scratch,
+            &mut rec_scratch.sub_digits,
         );
         nums.push(sub_num);
         step_dens.push(Some(sub_den));
@@ -315,24 +377,24 @@ fn reconstruct_loop<P: modular::PrimeSpec>(
     Some((nums, common_den))
 }
 
-pub(super) fn mul_den_digits_incremental<P: modular::PrimeSpec>(
+fn mul_den_digits_incremental_with_buf<P: modular::PrimeSpec>(
     den_digits: &mut Vec<u64>,
     sub_den: &num_bigint::BigInt,
-    p_big: &num_bigint::BigInt,
     next_digits: &mut Vec<u64>,
     mul_scratch: &mut Vec<u64>,
+    sub_digits: &mut Vec<u64>,
 ) {
     debug_assert!(!sub_den.is_negative());
     if sub_den.is_one() || den_digits.is_empty() {
         return;
     }
-    let sub_digits = digits::to_base_p::<P>(sub_den, p_big);
+    digits::to_base_p_into::<P>(sub_den, sub_digits);
     if sub_digits.is_empty() {
         den_digits.clear();
         return;
     }
     if let [1] = den_digits.as_slice() {
-        *den_digits = sub_digits;
+        mem::swap(den_digits, sub_digits);
         return;
     }
     let prod_len = den_digits.len().saturating_add(sub_digits.len());
@@ -343,7 +405,7 @@ pub(super) fn mul_den_digits_incremental<P: modular::PrimeSpec>(
     }
     digits::karatsuba::mul_base_p_full_scratch::<P>(
         den_digits,
-        &sub_digits,
+        sub_digits,
         next_digits,
         mul_scratch,
     );
@@ -365,6 +427,17 @@ pub(super) fn reconstruct_bounded(
     num_bound: &num_bigint::BigInt,
     den_bound: &num_bigint::BigInt,
 ) -> Option<(num_bigint::BigInt, num_bigint::BigInt)> {
+    let mut scratch = ReconstructScratch::default();
+    reconstruct_bounded_with_scratch(residue, modulus, num_bound, den_bound, &mut scratch)
+}
+
+fn reconstruct_bounded_with_scratch(
+    residue: &num_bigint::BigInt,
+    modulus: &num_bigint::BigInt,
+    num_bound: &num_bigint::BigInt,
+    den_bound: &num_bigint::BigInt,
+    sc: &mut ReconstructScratch,
+) -> Option<(num_bigint::BigInt, num_bigint::BigInt)> {
     if residue.is_negative()
         || !modulus.is_positive()
         || num_bound.is_negative()
@@ -381,79 +454,73 @@ pub(super) fn reconstruct_bounded(
         residue
     };
 
-    let mut r0 = Vec::new();
-    let mut r1 = Vec::new();
-    let mut bound_limbs = Vec::new();
-    rational::gcd::load_shifted_limbs(modulus.magnitude(), 0, &mut r0);
-    rational::gcd::load_shifted_limbs(residue.magnitude(), 0, &mut r1);
-    rational::gcd::load_shifted_limbs(num_bound.magnitude(), 0, &mut bound_limbs);
-    let bound_bits = rational::gcd::limbs_bit_len(&bound_limbs);
+    rational::gcd::load_shifted_limbs(modulus.magnitude(), 0, &mut sc.r0);
+    rational::gcd::load_shifted_limbs(residue.magnitude(), 0, &mut sc.r1);
+    rational::gcd::load_shifted_limbs(num_bound.magnitude(), 0, &mut sc.bound_limbs);
+    let bound_bits = rational::gcd::limbs_bit_len(&sc.bound_limbs);
 
-    let mut t0 = Vec::new();
-    let mut t1 = vec![1_u64];
-    let mut nr0 = Vec::new();
-    let mut nr1 = Vec::new();
-    let mut nt0 = Vec::new();
-    let mut nt1 = Vec::new();
+    sc.t0.clear();
+    sc.t1.clear();
+    sc.t1.push(1_u64);
     let mut t1_neg = false;
 
-    while rational::gcd::cmp_limbs(&r1, &bound_limbs) == Ordering::Greater {
-        let r0_bits = rational::gcd::limbs_bit_len(&r0);
-        let r1_bits = rational::gcd::limbs_bit_len(&r1);
+    while rational::gcd::cmp_limbs(&sc.r1, &sc.bound_limbs) == Ordering::Greater {
+        let r0_bits = rational::gcd::limbs_bit_len(&sc.r0);
+        let r1_bits = rational::gcd::limbs_bit_len(&sc.r1);
         if r0_bits > 128
             && r0_bits.saturating_sub(r1_bits) <= 64
             && let Some(m) =
-                rational::gcd::lehmer_cofactors_limbs_bounded(&r0, &r1, r0_bits, bound_bits)
+                rational::gcd::lehmer_cofactors_limbs_bounded(&sc.r0, &sc.r1, r0_bits, bound_bits)
         {
             if m.even {
-                rational::gcd::fused_sub_mul_limbs(&r0, m.a, &r1, m.b, &mut nr0);
-                rational::gcd::fused_sub_mul_limbs(&r1, m.d, &r0, m.c, &mut nr1);
-                rational::gcd::fused_add_mul_limbs(&t0, m.a, &t1, m.b, &mut nt0);
-                rational::gcd::fused_add_mul_limbs(&t1, m.d, &t0, m.c, &mut nt1);
+                rational::gcd::fused_sub_mul_limbs(&sc.r0, m.a, &sc.r1, m.b, &mut sc.nr0);
+                rational::gcd::fused_sub_mul_limbs(&sc.r1, m.d, &sc.r0, m.c, &mut sc.nr1);
+                rational::gcd::fused_add_mul_limbs(&sc.t0, m.a, &sc.t1, m.b, &mut sc.nt0);
+                rational::gcd::fused_add_mul_limbs(&sc.t1, m.d, &sc.t0, m.c, &mut sc.nt1);
             } else {
-                rational::gcd::fused_sub_mul_limbs(&r1, m.b, &r0, m.a, &mut nr0);
-                rational::gcd::fused_sub_mul_limbs(&r0, m.c, &r1, m.d, &mut nr1);
-                rational::gcd::fused_add_mul_limbs(&t1, m.b, &t0, m.a, &mut nt0);
-                rational::gcd::fused_add_mul_limbs(&t0, m.c, &t1, m.d, &mut nt1);
+                rational::gcd::fused_sub_mul_limbs(&sc.r1, m.b, &sc.r0, m.a, &mut sc.nr0);
+                rational::gcd::fused_sub_mul_limbs(&sc.r0, m.c, &sc.r1, m.d, &mut sc.nr1);
+                rational::gcd::fused_add_mul_limbs(&sc.t1, m.b, &sc.t0, m.a, &mut sc.nt0);
+                rational::gcd::fused_add_mul_limbs(&sc.t0, m.c, &sc.t1, m.d, &mut sc.nt1);
                 t1_neg = !t1_neg;
             }
-            debug_assert!(rational::gcd::cmp_limbs(&nr1, &bound_limbs) == Ordering::Greater);
-            mem::swap(&mut r0, &mut nr0);
-            mem::swap(&mut r1, &mut nr1);
-            mem::swap(&mut t0, &mut nt0);
-            mem::swap(&mut t1, &mut nt1);
-        } else if r0_bits == r1_bits && rational::gcd::cmp_limbs(&r0, &r1) != Ordering::Less {
-            rational::gcd::fused_sub_mul_limbs(&r0, 1, &r1, 1, &mut nr1);
-            rational::gcd::fused_add_mul_limbs(&t0, 1, &t1, 1, &mut nt1);
-            mem::swap(&mut r0, &mut r1);
-            mem::swap(&mut r1, &mut nr1);
-            mem::swap(&mut t0, &mut t1);
-            mem::swap(&mut t1, &mut nt1);
+            debug_assert!(rational::gcd::cmp_limbs(&sc.nr1, &sc.bound_limbs) == Ordering::Greater);
+            mem::swap(&mut sc.r0, &mut sc.nr0);
+            mem::swap(&mut sc.r1, &mut sc.nr1);
+            mem::swap(&mut sc.t0, &mut sc.nt0);
+            mem::swap(&mut sc.t1, &mut sc.nt1);
+        } else if r0_bits == r1_bits && rational::gcd::cmp_limbs(&sc.r0, &sc.r1) != Ordering::Less {
+            rational::gcd::fused_sub_mul_limbs(&sc.r0, 1, &sc.r1, 1, &mut sc.nr1);
+            rational::gcd::fused_add_mul_limbs(&sc.t0, 1, &sc.t1, 1, &mut sc.nt1);
+            mem::swap(&mut sc.r0, &mut sc.r1);
+            mem::swap(&mut sc.r1, &mut sc.nr1);
+            mem::swap(&mut sc.t0, &mut sc.t1);
+            mem::swap(&mut sc.t1, &mut sc.nt1);
             t1_neg = !t1_neg;
         } else {
-            let r0_big = rational::gcd::limbs_to_biguint(&r0);
-            let r1_big = rational::gcd::limbs_to_biguint(&r1);
+            let r0_big = rational::gcd::limbs_to_biguint(&sc.r0);
+            let r1_big = rational::gcd::limbs_to_biguint(&sc.r1);
             let q = &r0_big / &r1_big;
             let r2 = r0_big - &q * &r1_big;
-            let t0_big = rational::gcd::limbs_to_biguint(&t0);
-            let t1_big = rational::gcd::limbs_to_biguint(&t1);
+            let t0_big = rational::gcd::limbs_to_biguint(&sc.t0);
+            let t1_big = rational::gcd::limbs_to_biguint(&sc.t1);
             let t2 = t0_big + &q * &t1_big;
-            mem::swap(&mut r0, &mut r1);
-            rational::gcd::load_shifted_limbs(&r2, 0, &mut r1);
-            mem::swap(&mut t0, &mut t1);
-            rational::gcd::load_shifted_limbs(&t2, 0, &mut t1);
+            mem::swap(&mut sc.r0, &mut sc.r1);
+            rational::gcd::load_shifted_limbs(&r2, 0, &mut sc.r1);
+            mem::swap(&mut sc.t0, &mut sc.t1);
+            rational::gcd::load_shifted_limbs(&t2, 0, &mut sc.t1);
             t1_neg = !t1_neg;
         }
     }
 
-    if r1.is_empty() || t1.is_empty() {
+    if sc.r1.is_empty() || sc.t1.is_empty() {
         return None;
     }
-    let den_u = rational::gcd::limbs_to_biguint(&t1);
+    let den_u = rational::gcd::limbs_to_biguint(&sc.t1);
     if den_u > *den_bound.magnitude() {
         return None;
     }
-    let num_u = rational::gcd::limbs_to_biguint(&r1);
+    let num_u = rational::gcd::limbs_to_biguint(&sc.r1);
     if num_u > *num_bound.magnitude() {
         return None;
     }
@@ -486,6 +553,22 @@ mod tests {
     use num_traits::{One as _, Signed as _, Zero as _};
 
     use crate::dixon::{digits, modular};
+
+    fn mul_den_digits_incremental<P: modular::PrimeSpec>(
+        den_digits: &mut Vec<u64>,
+        sub_den: &num_bigint::BigInt,
+        next_digits: &mut Vec<u64>,
+        mul_scratch: &mut Vec<u64>,
+    ) {
+        let mut sub_digits = Vec::new();
+        super::mul_den_digits_incremental_with_buf::<P>(
+            den_digits,
+            sub_den,
+            next_digits,
+            mul_scratch,
+            &mut sub_digits,
+        );
+    }
 
     fn euclid_reconstruct(
         residue: &num_bigint::BigInt,
@@ -603,7 +686,7 @@ mod tests {
                         &residue,
                         &modulus,
                         &big_num_bound,
-                        &small_den_bound
+                        &small_den_bound,
                     ),
                     euclid_reconstruct(&residue, &modulus, &big_num_bound, &small_den_bound),
                     "asymmetric bits={bits}"
@@ -695,10 +778,9 @@ mod tests {
         let mut mul_scratch = Vec::new();
         for factor in &factors {
             common_den *= factor;
-            super::mul_den_digits_incremental::<P>(
+            mul_den_digits_incremental::<P>(
                 &mut den_digits,
                 factor,
-                &p_big,
                 &mut next_digits,
                 &mut mul_scratch,
             );
@@ -706,10 +788,9 @@ mod tests {
             assert_eq!(den_digits, expected, "factor bits={}", factor.bits());
         }
         // Zero clears den_digits cleanly.
-        super::mul_den_digits_incremental::<P>(
+        mul_den_digits_incremental::<P>(
             &mut den_digits,
             &num_bigint::BigInt::zero(),
-            &p_big,
             &mut next_digits,
             &mut mul_scratch,
         );
@@ -720,5 +801,54 @@ mod tests {
     fn incremental_den_digits_matches_full_base_p_encoding_for_both_primes() {
         check_incremental_den_digits::<modular::PrimaryPrime>();
         check_incremental_den_digits::<modular::SecondaryPrime>();
+    }
+
+    fn check_nonmatching_lazy_hint_when_prefix_equals_k<P: modular::PrimeSpec>() {
+        let p_big = num_bigint::BigInt::from(P::PRIME);
+        let mut p_powers = vec![p_big.clone()];
+        let k = 4_usize;
+        let modulus = digits::modulus_pow(k, &mut p_powers);
+        let bound = (&modulus >> 1_u32).sqrt();
+        // Verify prefix_len == k for this configuration.
+        let bound_digits_len = digits::base_p_len::<P>(&bound, &mut p_powers, &p_big);
+        assert_eq!(bound_digits_len.saturating_add(2).min(k), k);
+
+        // Choose hints <= bound that fail try_small_centered for x[0] = 7/5:
+        // (a) divisible by 5 so (7/5) * hint is an exact integer > bound, and
+        // (b) non-divisible by 5 so (7/5) * hint mod P^4 is a large residue.
+        let base_hint = (&bound * 4_u32) / 5_u32;
+        let div5_hint = &base_hint - (&base_hint % 5_u32);
+        let non_div5_hint = &div5_hint + 1_u32;
+        assert!(div5_hint <= bound && (&div5_hint * 7_u32) / 5_u32 > bound);
+        assert!(non_div5_hint <= bound && (&non_div5_hint % 5_u32) == num_bigint::BigInt::one());
+
+        let num = num_bigint::BigInt::from(7_i64);
+        let den = num_bigint::BigInt::from(5_i64);
+        let inv5 = mod_inv(&den, &modulus).expect("5 invertible mod P^4");
+        let residue = ((&num * &inv5) % &modulus + &modulus) % &modulus;
+        let col_digits = digits::to_base_p::<P>(&residue, &p_big);
+        let mut p_digits = vec![vec![0_u64]; k];
+        for (step, &d) in col_digits.iter().enumerate() {
+            if let Some(slot) = p_digits.get_mut(step).and_then(|row| row.first_mut()) {
+                *slot = d;
+            }
+        }
+
+        let got_baseline =
+            super::reconstruct_scaled::<P>(1, &p_digits, &mut p_powers, &p_big, None)
+                .expect("baseline reconstruction must succeed");
+        assert_eq!(got_baseline, (vec![num], den));
+        for hint in [&div5_hint, &non_div5_hint] {
+            let got_with_hint =
+                super::reconstruct_scaled::<P>(1, &p_digits, &mut p_powers, &p_big, Some(hint))
+                    .expect("reconstruction with non-matching lazy_hint must succeed");
+            assert_eq!(got_with_hint, got_baseline);
+        }
+    }
+
+    #[test]
+    fn reconstruct_scaled_recovers_after_failed_lazy_hint_when_prefix_equals_k() {
+        check_nonmatching_lazy_hint_when_prefix_equals_k::<modular::PrimaryPrime>();
+        check_nonmatching_lazy_hint_when_prefix_equals_k::<modular::SecondaryPrime>();
     }
 }

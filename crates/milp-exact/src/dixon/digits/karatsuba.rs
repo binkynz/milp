@@ -24,6 +24,30 @@ pub(crate) fn mul_mod_pk_le_into<P: modular::PrimeSpec>(
         }
         return;
     }
+    if let [d0] = b {
+        let copy = k.min(a.len());
+        let d0_u = u128::from(*d0);
+        let mut carry = 0_u128;
+        if let (Some(dst), Some(src)) = (out.get_mut(..copy), a.get(..copy)) {
+            for (slot, &av) in dst.iter_mut().zip(src) {
+                let (q, rem) = super::div_rem_p::<P>(u128::from(av) * d0_u + carry);
+                *slot = rem;
+                carry = q;
+            }
+        }
+        if let Some(tail) = out.get_mut(copy..) {
+            for slot in tail {
+                if carry == 0 {
+                    *slot = 0;
+                } else {
+                    let (q, rem) = super::div_rem_p::<P>(carry);
+                    *slot = rem;
+                    carry = q;
+                }
+            }
+        }
+        return;
+    }
     let a_clamped = a.get(..k.min(a.len())).unwrap_or(a);
     let b_clamped = b.get(..k.min(b.len())).unwrap_or(b);
     let (lhs, rhs) = if a_clamped.len() >= b_clamped.len() {
@@ -56,8 +80,10 @@ fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
     if k == 0 {
         return;
     }
-    let a_clamped = lhs.get(..k.min(lhs.len())).unwrap_or(lhs);
-    let b_clamped = rhs.get(..k.min(rhs.len())).unwrap_or(rhs);
+    let a_len = trim_len(lhs.get(..k.min(lhs.len())).unwrap_or(lhs));
+    let b_len = trim_len(rhs.get(..k.min(rhs.len())).unwrap_or(rhs));
+    let a_clamped = lhs.get(..a_len).unwrap_or(&[]);
+    let b_clamped = rhs.get(..b_len).unwrap_or(&[]);
     let (lhs, rhs) = if a_clamped.len() >= b_clamped.len() {
         (a_clamped, b_clamped)
     } else {
@@ -89,12 +115,10 @@ fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
         tail.fill(0);
     }
     if !b1.is_empty() {
-        hi.fill(0);
         mul_mod_pk_le_scratch::<P>(a0, b1, hi, rest);
         add_base_p_at::<P>(out, h, hi);
     }
     if !a1.is_empty() {
-        hi.fill(0);
         mul_mod_pk_le_scratch::<P>(a1, b0, hi, rest);
         add_base_p_at::<P>(out, h, hi);
     }
@@ -112,26 +136,43 @@ fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
 }
 
 fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
-    if out.len() <= 128 && b.len() <= KARA_LEAF {
-        let mut acc = [0_u128; 128];
+    if b.len() <= KARA_LEAF {
+        const BLOCK: usize = 128;
+        let mut acc = [0_u128; BLOCK + KARA_LEAF];
+        let mut carry = 0_u128;
         let out_len = out.len();
-        for (i, &av) in a.iter().take(out_len).enumerate() {
-            if av == 0 {
-                continue;
-            }
-            let a_u = u128::from(av);
-            let limit = (out_len - i).min(b.len());
-            if let (Some(dst), Some(bs)) = (acc.get_mut(i..i + limit), b.get(..limit)) {
-                for (d, &bv) in dst.iter_mut().zip(bs) {
-                    *d += a_u * u128::from(bv);
+        let b_len = b.len();
+        let mut off = 0_usize;
+        while off < out_len {
+            let chunk_len = (out_len - off).min(BLOCK);
+            if let Some(a_chunk) = a.get(off..(off + chunk_len).min(a.len())) {
+                for (ai, &av) in a_chunk.iter().enumerate() {
+                    if av == 0 {
+                        continue;
+                    }
+                    let a_u = u128::from(av);
+                    let limit = (out_len - off - ai).min(b_len);
+                    if let (Some(dst), Some(bs)) = (acc.get_mut(ai..ai + limit), b.get(..limit)) {
+                        for (d, &bv) in dst.iter_mut().zip(bs) {
+                            *d += a_u * u128::from(bv);
+                        }
+                    }
                 }
             }
-        }
-        let mut carry = 0_u128;
-        for (slot, &sum) in out.iter_mut().zip(&acc) {
-            let (q, rem) = super::div_rem_p::<P>(sum + carry);
-            *slot = rem;
-            carry = q;
+            if let Some(dst_out) = out.get_mut(off..off + chunk_len) {
+                for (slot, &sum) in dst_out.iter_mut().zip(&acc) {
+                    let (q, rem) = super::div_rem_p::<P>(sum + carry);
+                    *slot = rem;
+                    carry = q;
+                }
+            }
+            off += chunk_len;
+            if off < out_len {
+                acc.copy_within(chunk_len..chunk_len + b_len, 0);
+                if let Some(rest) = acc.get_mut(b_len..chunk_len + b_len) {
+                    rest.fill(0);
+                }
+            }
         }
         return;
     }
@@ -148,14 +189,21 @@ fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [
         let i_lo = (t + 1) - j_hi;
         let i_hi = (t + 1) - j_lo;
         let mut acc = carry;
+        let mut next_carry = 0_u128;
         if let (Some(a_sl), Some(b_sl)) = (a.get(i_lo..i_hi), b.get(j_lo..j_hi)) {
-            for (&av, &bv) in a_sl.iter().rev().zip(b_sl) {
-                acc += u128::from(av) * u128::from(bv);
+            for (a_chunk, b_chunk) in a_sl.rchunks(64).zip(b_sl.chunks(64)) {
+                let mut block = 0_u128;
+                for (&av, &bv) in a_chunk.iter().rev().zip(b_chunk) {
+                    block += u128::from(av) * u128::from(bv);
+                }
+                let (q, r) = super::div_rem_p::<P>(block);
+                next_carry += q;
+                acc += u128::from(r);
             }
         }
         let (q, rem) = super::div_rem_p::<P>(acc);
         *slot = rem;
-        carry = q;
+        carry = next_carry + q;
     }
 }
 
@@ -260,22 +308,40 @@ pub(crate) fn mul_base_p_full_scratch<P: modular::PrimeSpec>(
 }
 
 fn add_base_p_buf<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
-    let max_len = a.len().max(b.len());
+    let common = a.len().min(b.len());
     let mut carry = 0_u64;
     let mut written = 0_usize;
-    for i in 0..max_len {
-        let av = a.get(i).copied().unwrap_or(0);
-        let bv = b.get(i).copied().unwrap_or(0);
-        let mut sum = av + bv + carry;
-        if sum >= P::PRIME {
-            sum -= P::PRIME;
-            carry = 1;
-        } else {
-            carry = 0;
-        }
-        if let Some(slot) = out.get_mut(i) {
+    if let (Some(a_lo), Some(b_lo), Some(out_lo)) =
+        (a.get(..common), b.get(..common), out.get_mut(..common))
+    {
+        for ((&av, &bv), slot) in a_lo.iter().zip(b_lo).zip(out_lo.iter_mut()) {
+            let mut sum = av + bv + carry;
+            if sum >= P::PRIME {
+                sum -= P::PRIME;
+                carry = 1;
+            } else {
+                carry = 0;
+            }
             *slot = sum;
-            written = i + 1;
+        }
+        written = common;
+    }
+    let tail = if a.len() >= b.len() {
+        a.get(common..).unwrap_or(&[])
+    } else {
+        b.get(common..).unwrap_or(&[])
+    };
+    if let Some(out_hi) = out.get_mut(written..) {
+        for (&tv, slot) in tail.iter().zip(out_hi.iter_mut()) {
+            let mut sum = tv + carry;
+            if sum >= P::PRIME {
+                sum -= P::PRIME;
+                carry = 1;
+            } else {
+                carry = 0;
+            }
+            *slot = sum;
+            written += 1;
         }
     }
     if carry != 0
@@ -289,49 +355,73 @@ fn add_base_p_buf<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) 
 
 fn add_base_p_at<P: modular::PrimeSpec>(acc: &mut [u64], offset: usize, term: &[u64]) {
     let term_len = trim_len(term);
-    let mut carry = 0_u64;
     let Some(dst) = acc.get_mut(offset..) else {
         return;
     };
-    for (idx, slot) in dst.iter_mut().enumerate() {
-        let tv = if idx < term_len {
-            term.get(idx).copied().unwrap_or(0)
-        } else {
+    let Some(src) = term.get(..term_len) else {
+        return;
+    };
+    let mut carry = 0_u64;
+    let split = src.len().min(dst.len());
+    if let Some(dst_lo) = dst.get_mut(..split) {
+        for (slot, &tv) in dst_lo.iter_mut().zip(src) {
+            let mut sum = *slot + tv + carry;
+            if sum >= P::PRIME {
+                sum -= P::PRIME;
+                carry = 1;
+            } else {
+                carry = 0;
+            }
+            *slot = sum;
+        }
+    }
+    if carry != 0
+        && let Some(dst_hi) = dst.get_mut(split..)
+    {
+        for slot in dst_hi {
+            let mut sum = *slot + carry;
+            if sum >= P::PRIME {
+                sum -= P::PRIME;
+                carry = 1;
+            } else {
+                carry = 0;
+            }
+            *slot = sum;
             if carry == 0 {
                 break;
             }
-            0
-        };
-        let mut sum = *slot + tv + carry;
-        if sum >= P::PRIME {
-            sum -= P::PRIME;
-            carry = 1;
-        } else {
-            carry = 0;
         }
-        *slot = sum;
     }
 }
 
 fn sub_base_p_in_place<P: modular::PrimeSpec>(acc: &mut [u64], rhs: &[u64]) {
     let rhs_len = trim_len(rhs);
+    let Some(src) = rhs.get(..rhs_len) else {
+        return;
+    };
     let mut borrow = 0_u64;
-    for (idx, slot) in acc.iter_mut().enumerate() {
-        let rv = if idx < rhs_len {
-            rhs.get(idx).copied().unwrap_or(0)
-        } else {
-            if borrow == 0 {
+    let split = src.len().min(acc.len());
+    if let Some(acc_lo) = acc.get_mut(..split) {
+        for (slot, &rv) in acc_lo.iter_mut().zip(src) {
+            let sub = rv + borrow;
+            if *slot >= sub {
+                *slot -= sub;
+                borrow = 0;
+            } else {
+                *slot = *slot + P::PRIME - sub;
+                borrow = 1;
+            }
+        }
+    }
+    if borrow != 0
+        && let Some(acc_hi) = acc.get_mut(split..)
+    {
+        for slot in acc_hi {
+            if *slot >= borrow {
+                *slot -= borrow;
                 break;
             }
-            0
-        };
-        let sub = rv + borrow;
-        if *slot >= sub {
-            *slot -= sub;
-            borrow = 0;
-        } else {
-            *slot = *slot + P::PRIME - sub;
-            borrow = 1;
+            *slot = *slot + P::PRIME - borrow;
         }
     }
 }

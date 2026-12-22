@@ -43,17 +43,12 @@ impl PrimeSpec for SecondaryPrime {
     const COMPLEMENT: u128 = 31;
 }
 
-#[derive(Clone, Copy, Debug)]
-struct LowerEntry {
-    row: u32,
-    factor: u64,
-}
-
 #[derive(Clone, Debug)]
 struct LowerTriangular {
     pivots: Vec<u32>,
     offsets: Vec<usize>,
-    entries: Vec<LowerEntry>,
+    rows: Vec<u32>,
+    factors: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,17 +58,12 @@ struct UpperPivot {
     inv_pivot: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct UpperEntry {
-    col: u32,
-    val: u64,
-}
-
 #[derive(Clone, Debug)]
 struct UpperTriangular {
     pivots: Vec<UpperPivot>,
     offsets: Vec<usize>,
-    entries: Vec<UpperEntry>,
+    cols: Vec<u32>,
+    vals: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,11 +120,13 @@ impl Factor {
         let mut l_piv = Vec::with_capacity(unknowns);
         let mut l_off = Vec::with_capacity(unknowns + 1);
         l_off.push(0);
-        let mut l_entries = Vec::new();
+        let mut l_rows = Vec::new();
+        let mut l_factors = Vec::new();
         let mut u_pivots = Vec::with_capacity(unknowns);
         let mut u_off = Vec::with_capacity(unknowns + 1);
         u_off.push(0);
-        let mut u_entries = Vec::new();
+        let mut u_cols = Vec::new();
+        let mut u_vals = Vec::new();
 
         let mut work_val = vec![0_u64; unknowns];
         let mut work_mark = vec![0_u32; unknowns];
@@ -165,18 +157,19 @@ impl Factor {
 
             let piv_entries = std::mem::take(rows.get_mut(pivot_row as usize)?);
             let mut pivot_val = 0_u64;
-            let u_start = u_entries.len();
+            let u_start = u_cols.len();
             for &(c, v) in &piv_entries {
                 if c == pivot_col {
                     pivot_val = v;
                 } else {
-                    u_entries.push(UpperEntry { col: c, val: v });
+                    u_cols.push(c);
+                    u_vals.push(v);
                     let deg = col_deg.get_mut(c as usize)?;
                     *deg = deg.checked_sub(1)?;
                     col_buckets.update(c, *deg as usize)?;
                 }
             }
-            let u_end = u_entries.len();
+            let u_end = u_cols.len();
             let inv_pivot = inv_mod::<P>(pivot_val)?;
             u_pivots.push(UpperPivot {
                 row: pivot_row,
@@ -203,7 +196,9 @@ impl Factor {
                 }
             }
 
-            let l_start = l_entries.len();
+            let l_start = l_rows.len();
+            let u_col_slice = u_cols.get(u_start..u_end)?;
+            let u_val_slice = u_vals.get(u_start..u_end)?;
 
             for &other_r in &affected {
                 if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -235,14 +230,11 @@ impl Factor {
                 }
 
                 let factor = mul_mod::<P>(other_val, inv_pivot);
-                l_entries.push(LowerEntry {
-                    row: other_r,
-                    factor,
-                });
+                l_rows.push(other_r);
+                l_factors.push(factor);
 
-                for entry in u_entries.get(u_start..u_end)? {
-                    let delta = mul_mod::<P>(factor, entry.val);
-                    let c = entry.col;
+                for (&c, &u_val) in u_col_slice.iter().zip(u_val_slice) {
+                    let delta = mul_mod::<P>(factor, u_val);
                     let c_idx = c as usize;
                     let mark = work_mark.get_mut(c_idx)?;
                     if *mark == stamp {
@@ -286,9 +278,9 @@ impl Factor {
                     row_buckets.update(other_r, new_deg)?;
                 }
             }
-            if l_entries.len() > l_start {
+            if l_rows.len() > l_start {
                 l_piv.push(pivot_row);
-                l_off.push(l_entries.len());
+                l_off.push(l_rows.len());
             }
         }
 
@@ -296,12 +288,14 @@ impl Factor {
             lower: LowerTriangular {
                 pivots: l_piv,
                 offsets: l_off,
-                entries: l_entries,
+                rows: l_rows,
+                factors: l_factors,
             },
             upper: UpperTriangular {
                 pivots: u_pivots,
                 offsets: u_off,
-                entries: u_entries,
+                cols: u_cols,
+                vals: u_vals,
             },
         })
     }
@@ -313,33 +307,56 @@ impl Factor {
         x: &mut [u64],
     ) -> Option<()> {
         z.copy_from_slice(rhs);
-        for (idx, &pivot_row) in self.lower.pivots.iter().enumerate() {
+        for (&pivot_row, range) in self.lower.pivots.iter().zip(self.lower.offsets.windows(2)) {
             let z_p = *z.get(pivot_row as usize)?;
             if z_p == 0 {
                 continue;
             }
-            let start = *self.lower.offsets.get(idx)?;
-            let end = *self.lower.offsets.get(idx + 1)?;
-            for entry in self.lower.entries.get(start..end)? {
-                let prod = mul_mod::<P>(entry.factor, z_p);
-                let slot = z.get_mut(entry.row as usize)?;
+            let [start, end] = *range else {
+                return None;
+            };
+            let rows = self.lower.rows.get(start..end)?;
+            let factors = self.lower.factors.get(start..end)?;
+            for (&row, &factor) in rows.iter().zip(factors) {
+                let prod = mul_mod::<P>(factor, z_p);
+                let slot = z.get_mut(row as usize)?;
                 *slot = sub_mod::<P>(*slot, prod);
             }
         }
 
         x.fill(0);
-        for (idx, pivot) in self.upper.pivots.iter().enumerate().rev() {
-            let start = *self.upper.offsets.get(idx)?;
-            let end = *self.upper.offsets.get(idx + 1)?;
+        for (pivot, range) in self
+            .upper
+            .pivots
+            .iter()
+            .zip(self.upper.offsets.windows(2))
+            .rev()
+        {
+            let [start, end] = *range else {
+                return None;
+            };
             let mut acc = *z.get(pivot.row as usize)?;
-            for chunk in self.upper.entries.get(start..end)?.chunks(DOT_CHUNK) {
+            let cols = self.upper.cols.get(start..end)?;
+            let vals = self.upper.vals.get(start..end)?;
+            if cols.len() <= DOT_CHUNK {
                 let mut block = 0_u128;
-                for entry in chunk {
-                    let x_c = *x.get(entry.col as usize)?;
-                    block += u128::from(entry.val) * u128::from(x_c);
+                for (&col, &val) in cols.iter().zip(vals) {
+                    let x_c = *x.get(col as usize)?;
+                    block += u128::from(val) * u128::from(x_c);
                 }
                 if block != 0 {
                     acc = sub_mod::<P>(acc, fold_u128::<P>(block));
+                }
+            } else {
+                for (col_chunk, val_chunk) in cols.chunks(DOT_CHUNK).zip(vals.chunks(DOT_CHUNK)) {
+                    let mut block = 0_u128;
+                    for (&col, &val) in col_chunk.iter().zip(val_chunk) {
+                        let x_c = *x.get(col as usize)?;
+                        block += u128::from(val) * u128::from(x_c);
+                    }
+                    if block != 0 {
+                        acc = sub_mod::<P>(acc, fold_u128::<P>(block));
+                    }
                 }
             }
             *x.get_mut(pivot.col as usize)? = mul_mod::<P>(acc, pivot.inv_pivot);
@@ -356,31 +373,56 @@ impl Factor {
     ) -> Option<()> {
         acc.copy_from_slice(rhs);
         y.fill(0);
-        for (idx, pivot) in self.upper.pivots.iter().enumerate() {
+        for (pivot, range) in self.upper.pivots.iter().zip(self.upper.offsets.windows(2)) {
             let val = mul_mod::<P>(*acc.get(pivot.col as usize)?, pivot.inv_pivot);
             *y.get_mut(pivot.row as usize)? = val;
             if val != 0 {
-                let start = *self.upper.offsets.get(idx)?;
-                let end = *self.upper.offsets.get(idx + 1)?;
-                for entry in self.upper.entries.get(start..end)? {
-                    let slot = acc.get_mut(entry.col as usize)?;
-                    *slot = sub_mod::<P>(*slot, mul_mod::<P>(entry.val, val));
+                let [start, end] = *range else {
+                    return None;
+                };
+                let cols = self.upper.cols.get(start..end)?;
+                let vals = self.upper.vals.get(start..end)?;
+                for (&col, &u_val) in cols.iter().zip(vals) {
+                    let slot = acc.get_mut(col as usize)?;
+                    *slot = sub_mod::<P>(*slot, mul_mod::<P>(u_val, val));
                 }
             }
         }
 
-        for (idx, &pivot_row) in self.lower.pivots.iter().enumerate().rev() {
-            let start = *self.lower.offsets.get(idx)?;
-            let end = *self.lower.offsets.get(idx + 1)?;
+        for (&pivot_row, range) in self
+            .lower
+            .pivots
+            .iter()
+            .zip(self.lower.offsets.windows(2))
+            .rev()
+        {
+            let [start, end] = *range else {
+                return None;
+            };
             let mut cur = *y.get(pivot_row as usize)?;
-            for chunk in self.lower.entries.get(start..end)?.chunks(DOT_CHUNK) {
+            let rows = self.lower.rows.get(start..end)?;
+            let factors = self.lower.factors.get(start..end)?;
+            if rows.len() <= DOT_CHUNK {
                 let mut block = 0_u128;
-                for entry in chunk {
-                    let y_t = *y.get(entry.row as usize)?;
-                    block += u128::from(entry.factor) * u128::from(y_t);
+                for (&row, &factor) in rows.iter().zip(factors) {
+                    let y_t = *y.get(row as usize)?;
+                    block += u128::from(factor) * u128::from(y_t);
                 }
                 if block != 0 {
                     cur = sub_mod::<P>(cur, fold_u128::<P>(block));
+                }
+            } else {
+                for (row_chunk, factor_chunk) in
+                    rows.chunks(DOT_CHUNK).zip(factors.chunks(DOT_CHUNK))
+                {
+                    let mut block = 0_u128;
+                    for (&row, &factor) in row_chunk.iter().zip(factor_chunk) {
+                        let y_t = *y.get(row as usize)?;
+                        block += u128::from(factor) * u128::from(y_t);
+                    }
+                    if block != 0 {
+                        cur = sub_mod::<P>(cur, fold_u128::<P>(block));
+                    }
                 }
             }
             *y.get_mut(pivot_row as usize)? = cur;
@@ -403,7 +445,12 @@ pub(super) fn fold_u128<P: PrimeSpec>(x: u128) -> u64 {
 
 #[inline]
 pub(super) fn sub_mod<P: PrimeSpec>(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { P::PRIME - (b - a) }
+    let diff = a.wrapping_sub(b);
+    if a >= b {
+        diff
+    } else {
+        diff.wrapping_add(P::PRIME)
+    }
 }
 
 #[inline]
@@ -466,7 +513,7 @@ mod tests {
             rows.push(row);
         }
         let factor = super::Factor::build::<super::PrimaryPrime>(n, rows.clone(), None).unwrap();
-        let fill = factor.lower.entries.len() + factor.upper.entries.len();
+        let fill = factor.lower.rows.len() + factor.upper.cols.len();
         assert!(fill < 260, "fill={fill}");
         let rhs: Vec<u64> = (0..n).map(|i| (i as u64) + 1).collect();
         let (mut work, mut x) = (vec![0_u64; n], vec![0_u64; n]);

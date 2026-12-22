@@ -1,7 +1,7 @@
 //! Base-`P` binary-splitting digit evaluation and 4-way blocked modular polynomial arithmetic.
 //!
 //! Supports p-adic lifting following John D. Dixon (1982), "Exact solution of linear equations
-//! using p-adic expansions", Numerische Mathematik 40(1):137-141, with stack-buffered 32-digit
+//! using p-adic expansions", Numerische Mathematik 40(1):137-141, with stack-buffered 64-digit
 //! leaves and 4-way output-blocked multiplication modulo 61-bit primes `P_1 = 2^61 - 1` and
 //! `P_2 = 2^61 - 31`.
 
@@ -12,7 +12,7 @@ use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use super::modular;
 
 const MUL_CHUNK: usize = 64;
-const EVAL_LEAF: usize = 32;
+const EVAL_LEAF: usize = 64;
 
 pub(super) fn ensure_p_powers(len: usize, p_powers: &mut Vec<num_bigint::BigInt>) {
     while (1_usize << p_powers.len()) <= len {
@@ -82,6 +82,20 @@ fn eval_range<P: modular::PrimeSpec>(
         }
         return num_bigint::BigInt::from(i128::from(d1) * P::P_I128 + i128::from(d0));
     }
+    if len <= EVAL_LEAF {
+        let mut leaf = [0_u64; EVAL_LEAF];
+        let mut used = 0_usize;
+        if let (Some(dst_slice), Some(src_slice)) = (leaf.get_mut(..len), digits.get(start..end)) {
+            for (idx, (dst, step)) in dst_slice.iter_mut().zip(src_slice).enumerate() {
+                let d = step.get(col).copied().unwrap_or(0);
+                *dst = d;
+                if d != 0 {
+                    used = idx + 1;
+                }
+            }
+        }
+        return eval_slice_leaf::<P>(leaf.get(..used).unwrap_or(&[]));
+    }
 
     let bit = (usize::BITS - 1 - (len - 1).leading_zeros()) as usize;
     let mid = start + (1_usize << bit);
@@ -115,31 +129,83 @@ pub(super) fn div_rem_p<P: modular::PrimeSpec>(x: u128) -> (u128, u64) {
     (q0 + q1 + extra, rem)
 }
 
-pub(super) fn to_base_p<P: modular::PrimeSpec>(
+pub(super) fn base_p_len<P: modular::PrimeSpec>(
     value: &num_bigint::BigInt,
+    p_powers: &mut Vec<num_bigint::BigInt>,
     p_big: &num_bigint::BigInt,
-) -> Vec<u64> {
+) -> usize {
     if value.is_zero() || value.is_negative() {
-        return Vec::new();
+        return 1;
     }
     if let Some(mut v) = value.to_u128() {
-        let mut out = Vec::new();
+        let mut len = 0_usize;
+        while v > 0 {
+            let (q, _) = div_rem_p::<P>(v);
+            len += 1;
+            v = q;
+        }
+        return len.max(1);
+    }
+    let bits = value.bits();
+    let p_bits = u64::from(modular::PRIME_BITS);
+    let mut len = usize::try_from((bits - 1) / p_bits).unwrap_or(0) + 1;
+    // Since P >= 2^61 - 31, Bernoulli's inequality yields P^len > 2^(61*len - 1) for all
+    // len <= 1_000_000_000. Thus whenever bits < 61 * len, value < P^len is unconditional.
+    if len <= 1_000_000_000 && !bits.is_multiple_of(p_bits) {
+        return len;
+    }
+    let mut p_pow = modulus_pow(len, p_powers);
+    while *value >= p_pow {
+        len += 1;
+        p_pow *= p_big;
+    }
+    len
+}
+
+pub(super) fn to_base_p<P: modular::PrimeSpec>(
+    value: &num_bigint::BigInt,
+    _p_big: &num_bigint::BigInt,
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    to_base_p_into::<P>(value, &mut out);
+    out
+}
+
+pub(super) fn to_base_p_into<P: modular::PrimeSpec>(
+    value: &num_bigint::BigInt,
+    out: &mut Vec<u64>,
+) {
+    out.clear();
+    if value.is_zero() || value.is_negative() {
+        return;
+    }
+    if let Some(mut v) = value.to_u128() {
         while v > 0 {
             let (q, r) = div_rem_p::<P>(v);
             out.push(r);
             v = q;
         }
-        return out;
+        return;
     }
 
-    let mut cur = value.clone();
-    let mut out = Vec::new();
-    while cur.is_positive() {
-        let rem = (&cur % p_big).to_u64().unwrap_or(0);
-        out.push(rem);
-        cur /= p_big;
+    let mut limbs: Vec<u64> = value.iter_u64_digits().collect();
+    let est = usize::try_from(value.bits() / u64::from(modular::PRIME_BITS))
+        .unwrap_or(0)
+        .saturating_add(2);
+    out.reserve(est);
+    while !limbs.is_empty() {
+        let mut rem = 0_u128;
+        for limb in limbs.iter_mut().rev() {
+            let cur = (rem << 64) | u128::from(*limb);
+            let (q, r) = div_rem_p::<P>(cur);
+            *limb = q as u64;
+            rem = u128::from(r);
+        }
+        while limbs.last() == Some(&0) {
+            limbs.pop();
+        }
+        out.push(rem as u64);
     }
-    out
 }
 
 pub(super) fn gather_col_digits_rev(digits: &[Vec<u64>], col: usize, col_rev: &mut [u64]) -> bool {
@@ -325,6 +391,9 @@ fn eval_slice_leaf<P: modular::PrimeSpec>(digits: &[u64]) -> num_bigint::BigInt 
     let mut limbs = [0_u64; EVAL_LEAF];
     let mut used = 0_usize;
     for &digit in digits.iter().rev() {
+        if used == 0 && digit == 0 {
+            continue;
+        }
         let mut carry = u128::from(digit);
         for slot in limbs.iter_mut().take(used) {
             let val = u128::from(*slot) * P::P_U128 + carry;
@@ -342,11 +411,9 @@ fn eval_slice_leaf<P: modular::PrimeSpec>(digits: &[u64]) -> num_bigint::BigInt 
         return num_bigint::BigInt::zero();
     }
     let mut words = [0_u32; EVAL_LEAF * 2];
-    for (idx, &limb) in limbs.iter().take(used).enumerate() {
-        if let Some(lo) = words.get_mut(idx * 2) {
+    for (pair, &limb) in words.chunks_exact_mut(2).zip(limbs.iter().take(used)) {
+        if let [lo, hi] = pair {
             *lo = limb as u32;
-        }
-        if let Some(hi) = words.get_mut(idx * 2 + 1) {
             *hi = (limb >> 32) as u32;
         }
     }
@@ -389,6 +456,8 @@ pub(super) fn transpose_digits_le(digits: &[Vec<u64>], unknowns: usize) -> Vec<u
 
 #[cfg(test)]
 mod tests {
+    use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
+
     use crate::dixon::{digits, modular};
 
     fn mul_mod_pk_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
@@ -479,5 +548,52 @@ mod tests {
     fn karatsuba_mul_mod_pk_matches_bigint() {
         check_karatsuba_for_prime::<modular::PrimaryPrime>();
         check_karatsuba_for_prime::<modular::SecondaryPrime>();
+    }
+
+    fn check_base_p_conversion<P: modular::PrimeSpec>() {
+        let p_big = num_bigint::BigInt::from(P::PRIME);
+        let one = num_bigint::BigInt::one();
+        let mut p_powers = vec![p_big.clone()];
+        let mut values = vec![
+            num_bigint::BigInt::zero(),
+            num_bigint::BigInt::from(-1_i64),
+            one.clone(),
+            num_bigint::BigInt::from(P::PRIME - 1),
+            p_big.clone(),
+            &p_big + &one,
+            (&one << 61_u32) - &one,
+            &one << 61_u32,
+        ];
+        for exp in [2_usize, 3, 4, 31, 32, 64, 128] {
+            let pk = digits::modulus_pow(exp, &mut p_powers);
+            values.push(&pk - &one);
+            values.push(pk.clone());
+            values.push(&pk + &one);
+            let pow2 = &one << (61 * exp as u32);
+            values.push(&pow2 - &one);
+            values.push(pow2);
+        }
+        for val in &values {
+            let got_digits = digits::to_base_p::<P>(val, &p_big);
+            let mut ref_digits = Vec::new();
+            let mut cur = val.clone();
+            while cur.is_positive() {
+                ref_digits.push((&cur % &p_big).to_u64().unwrap_or(0));
+                cur /= &p_big;
+            }
+            assert_eq!(got_digits, ref_digits, "to_base_p mismatch for val={val}");
+            let got_len = digits::base_p_len::<P>(val, &mut p_powers, &p_big);
+            assert_eq!(
+                got_len,
+                ref_digits.len().max(1),
+                "base_p_len mismatch for val={val}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_p_len_and_to_base_p_match_reference_at_boundaries() {
+        check_base_p_conversion::<modular::PrimaryPrime>();
+        check_base_p_conversion::<modular::SecondaryPrime>();
     }
 }

@@ -12,9 +12,141 @@ const HINT_CHECKPOINT_MIN_MARGIN: usize = 16;
 const SMALL_CHECKPOINT_STRIDE_LIMIT: usize = 256;
 const UNSEEDED_FAST_CHECKPOINT_LIMIT: usize = 31;
 
+struct SignedLimbs {
+    neg: bool,
+    limbs: Vec<u64>,
+}
+
+impl SignedLimbs {
+    fn from_i128(val: i128) -> Self {
+        let mut s = Self {
+            neg: val < 0,
+            limbs: Vec::with_capacity(2),
+        };
+        let mag = val.unsigned_abs();
+        if mag != 0 {
+            s.limbs.push(mag as u64);
+            let hi = (mag >> 64) as u64;
+            if hi != 0 {
+                s.limbs.push(hi);
+            }
+        }
+        s
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    #[inline]
+    fn mod_p<P: modular::PrimeSpec>(&self) -> u64 {
+        let base_mod = 8_u128 * P::COMPLEMENT;
+        let mut rem = 0_u64;
+        for &limb in self.limbs.iter().rev() {
+            rem = modular::fold_u128::<P>(u128::from(rem) * base_mod + u128::from(limb));
+        }
+        if self.neg && rem != 0 {
+            P::PRIME - rem
+        } else {
+            rem
+        }
+    }
+
+    fn add_signed_u128(&mut self, add_neg: bool, mag: u128) {
+        if mag == 0 {
+            return;
+        }
+        if self.limbs.is_empty() {
+            self.neg = add_neg;
+            self.limbs.push(mag as u64);
+            let hi = (mag >> 64) as u64;
+            if hi != 0 {
+                self.limbs.push(hi);
+            }
+            return;
+        }
+        if self.neg == add_neg {
+            let mut carry = mag;
+            for slot in &mut self.limbs {
+                let sum = u128::from(*slot) + (carry & u128::from(u64::MAX));
+                *slot = sum as u64;
+                carry = (carry >> 64) + (sum >> 64);
+                if carry == 0 {
+                    break;
+                }
+            }
+            while carry != 0 {
+                self.limbs.push(carry as u64);
+                carry >>= 64;
+            }
+            return;
+        }
+        let ge = if self.limbs.len() > 2 {
+            true
+        } else {
+            let lo = self.limbs.first().copied().unwrap_or(0);
+            let hi = self.limbs.get(1).copied().unwrap_or(0);
+            (u128::from(lo) | (u128::from(hi) << 64)) >= mag
+        };
+        if ge {
+            let mut sub = mag;
+            let mut borrow = 0_u64;
+            for slot in &mut self.limbs {
+                let s_lo = sub as u64;
+                sub >>= 64;
+                let (d1, b1) = slot.overflowing_sub(s_lo);
+                let (d2, b2) = d1.overflowing_sub(borrow);
+                *slot = d2;
+                borrow = u64::from(b1) | u64::from(b2);
+                if sub == 0 && borrow == 0 {
+                    break;
+                }
+            }
+            while self.limbs.last() == Some(&0) {
+                self.limbs.pop();
+            }
+            if self.limbs.is_empty() {
+                self.neg = false;
+            }
+        } else {
+            let lo = self.limbs.first().copied().unwrap_or(0);
+            let hi = self.limbs.get(1).copied().unwrap_or(0);
+            let diff = mag - (u128::from(lo) | (u128::from(hi) << 64));
+            self.neg = add_neg;
+            self.limbs.clear();
+            self.limbs.push(diff as u64);
+            let d_hi = (diff >> 64) as u64;
+            if d_hi != 0 {
+                self.limbs.push(d_hi);
+            }
+        }
+    }
+
+    fn div_exact_p<P: modular::PrimeSpec>(&mut self) -> Option<()> {
+        let mut rem = 0_u128;
+        for limb in self.limbs.iter_mut().rev() {
+            let cur = (rem << 64) | u128::from(*limb);
+            let (q, r) = digits::div_rem_p::<P>(cur);
+            *limb = q as u64;
+            rem = u128::from(r);
+        }
+        if rem != 0 {
+            return None;
+        }
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        if self.limbs.is_empty() {
+            self.neg = false;
+        }
+        Some(())
+    }
+}
+
 enum Residual {
     Small(Vec<i128>),
-    Big(Vec<num_bigint::BigInt>),
+    Big(Vec<SignedLimbs>),
 }
 
 pub(super) struct LiftSpec<'a> {
@@ -43,7 +175,15 @@ pub(super) fn lift_i64_rows<P: modular::PrimeSpec>(
         .collect::<Option<Vec<_>>>()
     {
         Some(small) => Residual::Small(small),
-        None => Residual::Big(spec.rhs.to_vec()),
+        None => Residual::Big(
+            spec.rhs
+                .iter()
+                .map(|v| SignedLimbs {
+                    neg: v.sign() == num_bigint::Sign::Minus,
+                    limbs: v.iter_u64_digits().collect(),
+                })
+                .collect(),
+        ),
     };
     let mut digits: Vec<Vec<u64>> = Vec::new();
     let mut p_powers = vec![spec.p_big.clone()];
@@ -51,7 +191,7 @@ pub(super) fn lift_i64_rows<P: modular::PrimeSpec>(
     let mut work = vec![0_u64; spec.unknowns];
     let hint_digits_len = spec
         .hint_den
-        .map(|hint| digits::to_base_p::<P>(hint, spec.p_big).len().max(1));
+        .map(|hint| digits::base_p_len::<P>(hint, &mut p_powers, spec.p_big));
 
     for step in 0..spec.max_steps {
         if is_aborted(spec.abort) {
@@ -65,7 +205,7 @@ pub(super) fn lift_i64_rows<P: modular::PrimeSpec>(
             }
             Residual::Big(big) => {
                 for (slot, rem) in r_p.iter_mut().zip(big) {
-                    *slot = mod_p::<P>(rem, spec.p_big)?;
+                    *slot = rem.mod_p::<P>();
                 }
             }
         }
@@ -73,7 +213,7 @@ pub(super) fn lift_i64_rows<P: modular::PrimeSpec>(
         let mut d = vec![0_u64; spec.unknowns];
         solve(&r_p, &mut work, &mut d)?;
 
-        let all_zero = update_residual_i64::<P>(&mut residual, rows, &d, spec.p_big)?;
+        let all_zero = update_residual_i64::<P>(&mut residual, rows, &d)?;
         digits.push(d);
 
         if all_zero {
@@ -148,7 +288,6 @@ fn update_residual_i64<P: modular::PrimeSpec>(
     residual: &mut Residual,
     rows: &[Vec<(u32, i64)>],
     d: &[u64],
-    p_big: &num_bigint::BigInt,
 ) -> Option<bool> {
     if let Residual::Small(small) = residual {
         let mut overflow_at = None;
@@ -188,12 +327,11 @@ fn update_residual_i64<P: modular::PrimeSpec>(
         let Some(start) = overflow_at else {
             return Some(all_zero);
         };
-        let mut big: Vec<num_bigint::BigInt> =
-            small.iter().map(|&v| num_bigint::BigInt::from(v)).collect();
+        let mut big: Vec<SignedLimbs> = small.iter().map(|&v| SignedLimbs::from_i128(v)).collect();
         for (r_i, row) in big.get_mut(start..)?.iter_mut().zip(rows.get(start..)?) {
-            subtract_row_i64::<P>(r_i, row, d, p_big)?;
+            subtract_row_i64_limbs::<P>(r_i, row, d)?;
         }
-        let big_zero = big.iter().all(num_bigint::BigInt::is_zero);
+        let big_zero = big.iter().all(SignedLimbs::is_zero);
         *residual = Residual::Big(big);
         return Some(big_zero);
     }
@@ -201,7 +339,7 @@ fn update_residual_i64<P: modular::PrimeSpec>(
     if let Residual::Big(big) = residual {
         let mut all_zero = true;
         for (r_i, row) in big.iter_mut().zip(rows) {
-            subtract_row_i64::<P>(r_i, row, d, p_big)?;
+            subtract_row_i64_limbs::<P>(r_i, row, d)?;
             if !r_i.is_zero() {
                 all_zero = false;
             }
@@ -212,30 +350,31 @@ fn update_residual_i64<P: modular::PrimeSpec>(
     None
 }
 
-fn subtract_row_i64<P: modular::PrimeSpec>(
-    r_i: &mut num_bigint::BigInt,
+fn subtract_row_i64_limbs<P: modular::PrimeSpec>(
+    r_i: &mut SignedLimbs,
     row: &[(u32, i64)],
     d: &[u64],
-    p_big: &num_bigint::BigInt,
 ) -> Option<()> {
     let mut small_sum = 0_i128;
     for &(col, coeff) in row {
         let d_j = *d.get(col as usize)?;
-        if d_j == 0 {
+        if d_j == 0 || coeff == 0 {
             continue;
         }
-        if let Some(prod) = i128::from(coeff).checked_mul(i128::from(d_j))
-            && let Some(sum) = small_sum.checked_add(prod)
-        {
-            small_sum = sum;
-        } else {
-            *r_i -= num_bigint::BigInt::from(coeff) * num_bigint::BigInt::from(d_j);
+        let prod_u = u128::from(coeff.unsigned_abs()) * u128::from(d_j);
+        if let Ok(prod_i) = i128::try_from(prod_u) {
+            let signed_prod = if coeff < 0 { -prod_i } else { prod_i };
+            if let Some(sum) = small_sum.checked_add(signed_prod) {
+                small_sum = sum;
+                continue;
+            }
         }
+        r_i.add_signed_u128(coeff >= 0, prod_u);
     }
     if small_sum != 0 {
-        *r_i -= num_bigint::BigInt::from(small_sum);
+        r_i.add_signed_u128(small_sum >= 0, small_sum.unsigned_abs());
     }
-    divide_exact_p::<P>(r_i, p_big)
+    r_i.div_exact_p::<P>()
 }
 
 pub(super) fn lift_big_rows<P: modular::PrimeSpec>(
@@ -278,7 +417,7 @@ pub(super) fn lift_big_rows<P: modular::PrimeSpec>(
             if small_sum != 0 {
                 *r_i -= num_bigint::BigInt::from(small_sum);
             }
-            divide_exact_p::<P>(r_i, spec.p_big)?;
+            divide_exact_p::<P>(r_i)?;
         }
         digits.push(d);
 
@@ -310,10 +449,7 @@ pub(super) fn lift_big_rows<P: modular::PrimeSpec>(
     None
 }
 
-fn divide_exact_p<P: modular::PrimeSpec>(
-    r_i: &mut num_bigint::BigInt,
-    p_big: &num_bigint::BigInt,
-) -> Option<()> {
+fn divide_exact_p<P: modular::PrimeSpec>(r_i: &mut num_bigint::BigInt) -> Option<()> {
     if let Some(val) = r_i.to_i128() {
         let (q, rem) = digits::div_rem_p::<P>(val.unsigned_abs());
         if rem != 0 {
@@ -321,13 +457,29 @@ fn divide_exact_p<P: modular::PrimeSpec>(
         }
         let q_i128 = i128::try_from(q).ok()?;
         *r_i = num_bigint::BigInt::from(if val < 0 { -q_i128 } else { q_i128 });
-    } else {
-        if !(&*r_i % p_big).is_zero() {
-            return None;
-        }
-        *r_i = &*r_i / p_big;
+        return Some(());
     }
-
+    let sign = r_i.sign();
+    let mut limbs: Vec<u64> = r_i.iter_u64_digits().collect();
+    let mut rem = 0_u128;
+    for limb in limbs.iter_mut().rev() {
+        let cur = (rem << 64) | u128::from(*limb);
+        let (q, r) = digits::div_rem_p::<P>(cur);
+        *limb = q as u64;
+        rem = u128::from(r);
+    }
+    if rem != 0 {
+        return None;
+    }
+    while limbs.last() == Some(&0) {
+        limbs.pop();
+    }
+    let mut words = Vec::with_capacity(limbs.len().saturating_mul(2));
+    for limb in limbs {
+        words.push(limb as u32);
+        words.push((limb >> 32) as u32);
+    }
+    *r_i = num_bigint::BigInt::from_slice(sign, &words);
     Some(())
 }
 
@@ -484,18 +636,90 @@ fn mod_p_i128<P: modular::PrimeSpec>(value: i128) -> u64 {
 
 pub(super) fn mod_p<P: modular::PrimeSpec>(
     value: &num_bigint::BigInt,
-    p_big: &num_bigint::BigInt,
+    _p_big: &num_bigint::BigInt,
 ) -> Option<u64> {
     if let Some(signed) = value.to_i128() {
         return Some(mod_p_i128::<P>(signed));
     }
-    let rem = value % p_big;
-    let signed = rem.to_i64()?;
-    let adjusted = if signed < 0 {
-        signed + i64::try_from(P::PRIME).ok()?
+    let base_mod = 8_u128 * P::COMPLEMENT;
+    let mut rem = 0_u64;
+    for limb in value.iter_u64_digits().rev() {
+        rem = modular::fold_u128::<P>(u128::from(rem) * base_mod + u128::from(limb));
+    }
+    if value.sign() == num_bigint::Sign::Minus && rem != 0 {
+        Some(P::PRIME - rem)
     } else {
-        signed
-    };
+        Some(rem)
+    }
+}
 
-    u64::try_from(adjusted).ok()
+#[cfg(test)]
+mod tests {
+    use super::modular;
+
+    fn signed_limbs_to_bigint(s: &super::SignedLimbs) -> num_bigint::BigInt {
+        let mut words = Vec::with_capacity(s.limbs.len().saturating_mul(2));
+        for &limb in &s.limbs {
+            words.push(limb as u32);
+            words.push((limb >> 32) as u32);
+        }
+        let sign = if s.limbs.is_empty() {
+            num_bigint::Sign::NoSign
+        } else if s.neg {
+            num_bigint::Sign::Minus
+        } else {
+            num_bigint::Sign::Plus
+        };
+        num_bigint::BigInt::from_slice(sign, &words)
+    }
+
+    #[test]
+    fn signed_limbs_handles_u128_carries_borrows_and_exact_division() {
+        let mut s = super::SignedLimbs::from_i128(0);
+        let mut expected = num_bigint::BigInt::from(0_i64);
+        let ops = [
+            (false, u128::from(u64::MAX)),
+            (false, u128::MAX),
+            (false, u128::MAX),
+            (true, u128::MAX),
+            (true, u128::MAX),
+            (true, u128::MAX),
+            (true, u128::from(u64::MAX) + 1),
+            (false, u128::from(i64::MIN.unsigned_abs())),
+        ];
+        let p1_big = num_bigint::BigInt::from(modular::PRIME);
+        let p2_big = num_bigint::BigInt::from(modular::SECONDARY_PRIME);
+        for (neg, mag) in ops {
+            s.add_signed_u128(neg, mag);
+            let delta = num_bigint::BigInt::from(mag);
+            expected += if neg { -delta } else { delta };
+            assert_eq!(signed_limbs_to_bigint(&s), expected);
+            assert_eq!(
+                Some(s.mod_p::<modular::PrimaryPrime>()),
+                super::mod_p::<modular::PrimaryPrime>(&expected, &p1_big)
+            );
+            assert_eq!(
+                Some(s.mod_p::<modular::SecondaryPrime>()),
+                super::mod_p::<modular::SecondaryPrime>(&expected, &p2_big)
+            );
+        }
+        for factor in [
+            num_bigint::BigInt::from(0_i64),
+            num_bigint::BigInt::from(1_i64),
+            -(&p1_big * 123_456_789_u64 + 7_u64),
+        ] {
+            let val = &factor * &p1_big;
+            let mut sl = super::SignedLimbs {
+                neg: val.sign() == num_bigint::Sign::Minus,
+                limbs: val.iter_u64_digits().collect(),
+            };
+            assert!(sl.div_exact_p::<modular::PrimaryPrime>().is_some());
+            assert_eq!(signed_limbs_to_bigint(&sl), factor);
+        }
+        let mut bad = super::SignedLimbs {
+            neg: true,
+            limbs: (p2_big * 5_u64 + 1_u64).iter_u64_digits().collect(),
+        };
+        assert!(bad.div_exact_p::<modular::SecondaryPrime>().is_none());
+    }
 }
