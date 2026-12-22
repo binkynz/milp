@@ -15,7 +15,47 @@ use num_traits::{One as _, Zero as _};
 pub(super) const HGCD_THRESHOLD: u64 = 65_536;
 
 /// Base-case bit length below which `hgcd` runs bounded `u128` Lehmer steps directly.
-pub(super) const HGCD_BASE_BITS: u64 = 2048;
+pub(super) const HGCD_BASE_BITS: u64 = 8192;
+
+/// Reusable scratch buffers shared across recursive Half-GCD calls and leaf base reductions.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HgcdScratch {
+    low_buf: Vec<u32>,
+    u_limbs: Vec<u64>,
+    v_limbs: Vec<u64>,
+    nu: Vec<u64>,
+    nv: Vec<u64>,
+    m: [Vec<u64>; 4],
+    nm: [Vec<u64>; 4],
+}
+
+impl HgcdScratch {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self {
+            low_buf: Vec::new(),
+            u_limbs: Vec::new(),
+            v_limbs: Vec::new(),
+            nu: Vec::new(),
+            nv: Vec::new(),
+            m: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            nm: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+}
+
+#[inline]
+fn mul_skip_01(lhs: &num_bigint::BigUint, rhs: &num_bigint::BigUint) -> num_bigint::BigUint {
+    if lhs.is_zero() || rhs.is_zero() {
+        num_bigint::BigUint::zero()
+    } else if lhs.is_one() {
+        rhs.clone()
+    } else if rhs.is_one() {
+        lhs.clone()
+    } else {
+        lhs * rhs
+    }
+}
 
 /// Non-negative unimodular `2x2` matrix mapping reduced `(u, v)` back to `(a, b)` via
 /// `a = m00 * u + m01 * v`, `b = m10 * u + m11 * v`.
@@ -54,31 +94,61 @@ impl HgcdMatrix {
         let old_m00 = mem::take(&mut self.m00);
         let old_m10 = mem::take(&mut self.m10);
         if q.is_one() {
-            self.m00 = &old_m00 + &self.m01;
-            self.m10 = &old_m10 + &self.m11;
+            self.m01 += &old_m00;
+            self.m11 += &old_m10;
+        } else if let Ok(q_u64) = u64::try_from(q) {
+            if !old_m00.is_zero() {
+                self.m01 += &old_m00 * q_u64;
+            }
+            if !old_m10.is_zero() {
+                self.m11 += &old_m10 * q_u64;
+            }
         } else {
-            self.m00 = &old_m00 * q + &self.m01;
-            self.m10 = &old_m10 * q + &self.m11;
+            if !old_m00.is_zero() {
+                self.m01 += &old_m00 * q;
+            }
+            if !old_m10.is_zero() {
+                self.m11 += &old_m10 * q;
+            }
         }
-        self.m01 = old_m00;
-        self.m11 = old_m10;
+        self.m00 = mem::replace(&mut self.m01, old_m00);
+        self.m10 = mem::replace(&mut self.m11, old_m10);
         self.even = !self.even;
     }
 
     /// Right-multiplies by `[[1, q1], [0, 1]]` (`det = +1`) for a `q - 1` step followed by swap.
     pub(super) fn step_q_minus_one_swap(&mut self, q1: &num_bigint::BigUint) {
-        let add0 = if q1.is_one() {
-            self.m00.clone()
+        if q1.is_zero() {
+            return;
+        }
+        if q1.is_one() {
+            self.m01 += &self.m00;
+            self.m11 += &self.m10;
+        } else if let Ok(q1_u64) = u64::try_from(q1) {
+            if !self.m00.is_zero() {
+                let mut add0 = self.m00.clone();
+                add0 *= q1_u64;
+                self.m01 += add0;
+            }
+            if !self.m10.is_zero() {
+                let mut add1 = self.m10.clone();
+                add1 *= q1_u64;
+                self.m11 += add1;
+            }
         } else {
-            &self.m00 * q1
-        };
-        let add1 = if q1.is_one() {
-            self.m10.clone()
-        } else {
-            &self.m10 * q1
-        };
-        self.m01 += add0;
-        self.m11 += add1;
+            if !self.m00.is_zero() {
+                self.m01 += &self.m00 * q1;
+            }
+            if !self.m10.is_zero() {
+                self.m11 += &self.m10 * q1;
+            }
+        }
+    }
+
+    pub(super) fn swap_cols(&mut self) {
+        mem::swap(&mut self.m00, &mut self.m01);
+        mem::swap(&mut self.m10, &mut self.m11);
+        self.even = !self.even;
     }
 
     pub(super) fn mul(&self, rhs: &Self) -> Self {
@@ -89,10 +159,10 @@ impl HgcdMatrix {
             return self.clone();
         }
         Self {
-            m00: &self.m00 * &rhs.m00 + &self.m01 * &rhs.m10,
-            m01: &self.m00 * &rhs.m01 + &self.m01 * &rhs.m11,
-            m10: &self.m10 * &rhs.m00 + &self.m11 * &rhs.m10,
-            m11: &self.m10 * &rhs.m01 + &self.m11 * &rhs.m11,
+            m00: mul_skip_01(&self.m00, &rhs.m00) + mul_skip_01(&self.m01, &rhs.m10),
+            m01: mul_skip_01(&self.m00, &rhs.m01) + mul_skip_01(&self.m01, &rhs.m11),
+            m10: mul_skip_01(&self.m10, &rhs.m00) + mul_skip_01(&self.m11, &rhs.m10),
+            m11: mul_skip_01(&self.m10, &rhs.m01) + mul_skip_01(&self.m11, &rhs.m11),
             even: self.even == rhs.even,
         }
     }
@@ -164,9 +234,7 @@ pub(super) fn div_rem_small(
         debug_assert!(r < *v);
         return (num_bigint::BigUint::from(q), r);
     }
-    let q = u / v;
-    let r = u - &q * v;
-    (q, r)
+    num_traits::Euclid::div_rem_euclid(u, v)
 }
 
 fn low_bits(x: &num_bigint::BigUint, p: u64, buf: &mut Vec<u32>) -> num_bigint::BigUint {
@@ -193,98 +261,108 @@ fn low_bits(x: &num_bigint::BigUint, p: u64, buf: &mut Vec<u32>) -> num_bigint::
 }
 
 /// Computes `(u, v) = M^{-1}(a, b)` using already-reduced upper halves `(c, d) = M^{-1}(a >> p, b >> p)`
-/// and the low `p` bits of `(a, b)`, returning `None` if any subtraction would underflow or `u < v`.
+/// and the low `p` bits of `(a, b)`, returning `Some((max(u, v), min(u, v), u < v))` when neither
+/// component underflows.
 pub(super) fn adjust_inv(
     m: &HgcdMatrix,
     a: &num_bigint::BigUint,
     b: &num_bigint::BigUint,
-    c: &num_bigint::BigUint,
-    d: &num_bigint::BigUint,
+    mut c: num_bigint::BigUint,
+    mut d: num_bigint::BigUint,
     p: u64,
     low_buf: &mut Vec<u32>,
-) -> Option<(num_bigint::BigUint, num_bigint::BigUint)> {
+) -> Option<(num_bigint::BigUint, num_bigint::BigUint, bool)> {
     let a0 = low_bits(a, p, low_buf);
     let b0 = low_bits(b, p, low_buf);
-    let c_hi = c << p;
-    let d_hi = d << p;
+    c <<= p;
+    d <<= p;
     let (u, v) = if m.even {
-        let u = checked_sub_biguint(c_hi + &m.m11 * &a0, &(&m.m01 * &b0))?;
-        let v = checked_sub_biguint(d_hi + &m.m00 * &b0, &(&m.m10 * &a0))?;
+        c += mul_skip_01(&m.m11, &a0);
+        let u = checked_sub_biguint(c, &mul_skip_01(&m.m01, &b0))?;
+        d += mul_skip_01(&m.m00, &b0);
+        let v = checked_sub_biguint(d, &mul_skip_01(&m.m10, &a0))?;
         (u, v)
     } else {
-        let u = checked_sub_biguint(c_hi + &m.m01 * &b0, &(&m.m11 * &a0))?;
-        let v = checked_sub_biguint(d_hi + &m.m10 * &a0, &(&m.m00 * &b0))?;
+        c += mul_skip_01(&m.m01, &b0);
+        let u = checked_sub_biguint(c, &mul_skip_01(&m.m11, &a0))?;
+        d += mul_skip_01(&m.m10, &a0);
+        let v = checked_sub_biguint(d, &mul_skip_01(&m.m00, &b0))?;
         (u, v)
     };
-    (u >= v).then_some((u, v))
+    if u >= v {
+        Some((u, v, false))
+    } else {
+        Some((v, u, true))
+    }
 }
 
 pub(super) fn hgcd_base(
     a: &num_bigint::BigUint,
     b: &num_bigint::BigUint,
     stop_bits: u64,
+    hs: &mut HgcdScratch,
 ) -> (num_bigint::BigUint, num_bigint::BigUint, HgcdMatrix) {
-    let mut u_limbs = Vec::new();
-    let mut v_limbs = Vec::new();
-    super::load_shifted_limbs(a, 0, &mut u_limbs);
-    super::load_shifted_limbs(b, 0, &mut v_limbs);
-    let mut nu = Vec::new();
-    let mut nv = Vec::new();
+    let u_limbs = &mut hs.u_limbs;
+    let v_limbs = &mut hs.v_limbs;
+    super::load_shifted_limbs(a, 0, u_limbs);
+    super::load_shifted_limbs(b, 0, v_limbs);
+    let nu = &mut hs.nu;
+    let nv = &mut hs.nv;
 
-    let mut m00 = vec![1_u64];
-    let mut m01 = Vec::new();
-    let mut m10 = Vec::new();
-    let mut m11 = vec![1_u64];
-    let mut nm00 = Vec::new();
-    let mut nm01 = Vec::new();
-    let mut nm10 = Vec::new();
-    let mut nm11 = Vec::new();
+    let [m00, m01, m10, m11] = &mut hs.m;
+    let [nm00, nm01, nm10, nm11] = &mut hs.nm;
+    m00.clear();
+    m00.push(1_u64);
+    m01.clear();
+    m10.clear();
+    m11.clear();
+    m11.push(1_u64);
     let mut even = true;
 
-    while super::limbs_bit_len(&v_limbs) > stop_bits {
-        let u_bits = super::limbs_bit_len(&u_limbs);
-        let v_bits = super::limbs_bit_len(&v_limbs);
+    while super::limbs_bit_len(v_limbs) > stop_bits {
+        let u_bits = super::limbs_bit_len(u_limbs);
+        let v_bits = super::limbs_bit_len(v_limbs);
         if u_bits <= 128 {
             break;
         }
         if u_bits.saturating_sub(v_bits) <= 64
             && let Some(lm) =
-                super::lehmer_cofactors_limbs_bounded(&u_limbs, &v_limbs, u_bits, stop_bits)
+                super::lehmer_cofactors_limbs_bounded(u_limbs, v_limbs, u_bits, stop_bits)
         {
             if lm.even {
-                super::fused_sub_mul_limbs(&u_limbs, lm.a, &v_limbs, lm.b, &mut nu);
-                super::fused_sub_mul_limbs(&v_limbs, lm.d, &u_limbs, lm.c, &mut nv);
+                super::fused_sub_mul_limbs(u_limbs, lm.a, v_limbs, lm.b, nu);
+                super::fused_sub_mul_limbs(v_limbs, lm.d, u_limbs, lm.c, nv);
             } else {
-                super::fused_sub_mul_limbs(&v_limbs, lm.b, &u_limbs, lm.a, &mut nu);
-                super::fused_sub_mul_limbs(&u_limbs, lm.c, &v_limbs, lm.d, &mut nv);
+                super::fused_sub_mul_limbs(v_limbs, lm.b, u_limbs, lm.a, nu);
+                super::fused_sub_mul_limbs(u_limbs, lm.c, v_limbs, lm.d, nv);
             }
-            if super::cmp_limbs(&nu, &nv) == Ordering::Less {
+            if super::cmp_limbs(nu, nv) == Ordering::Less {
                 break;
             }
             // Right-multiply M by [[lm.d, lm.b], [lm.c, lm.a]].
-            super::fused_add_mul_limbs(&m00, lm.d, &m01, lm.c, &mut nm00);
-            super::fused_add_mul_limbs(&m00, lm.b, &m01, lm.a, &mut nm01);
-            super::fused_add_mul_limbs(&m10, lm.d, &m11, lm.c, &mut nm10);
-            super::fused_add_mul_limbs(&m10, lm.b, &m11, lm.a, &mut nm11);
-            mem::swap(&mut u_limbs, &mut nu);
-            mem::swap(&mut v_limbs, &mut nv);
-            mem::swap(&mut m00, &mut nm00);
-            mem::swap(&mut m01, &mut nm01);
-            mem::swap(&mut m10, &mut nm10);
-            mem::swap(&mut m11, &mut nm11);
+            super::fused_add_mul_limbs(m00, lm.d, m01, lm.c, nm00);
+            super::fused_add_mul_limbs(m00, lm.b, m01, lm.a, nm01);
+            super::fused_add_mul_limbs(m10, lm.d, m11, lm.c, nm10);
+            super::fused_add_mul_limbs(m10, lm.b, m11, lm.a, nm11);
+            mem::swap(u_limbs, nu);
+            mem::swap(v_limbs, nv);
+            mem::swap(m00, nm00);
+            mem::swap(m01, nm01);
+            mem::swap(m10, nm10);
+            mem::swap(m11, nm11);
             even = even == lm.even;
         } else {
             break;
         }
     }
 
-    let mut u = super::limbs_to_biguint(&u_limbs);
-    let mut v = super::limbs_to_biguint(&v_limbs);
+    let mut u = super::limbs_to_biguint(u_limbs);
+    let mut v = super::limbs_to_biguint(v_limbs);
     let mut m = HgcdMatrix {
-        m00: super::limbs_to_biguint(&m00),
-        m01: super::limbs_to_biguint(&m01),
-        m10: super::limbs_to_biguint(&m10),
-        m11: super::limbs_to_biguint(&m11),
+        m00: super::limbs_to_biguint(m00),
+        m01: super::limbs_to_biguint(m01),
+        m10: super::limbs_to_biguint(m10),
+        m11: super::limbs_to_biguint(m11),
         even,
     };
 
@@ -297,7 +375,9 @@ pub(super) fn hgcd_base(
         } else if !q.is_one() {
             let q1 = q - 1_u64;
             m.step_q_minus_one_swap(&q1);
-            u = &v + r;
+            let mut sum = r;
+            sum += &v;
+            u = sum;
             break;
         } else {
             break;
@@ -311,12 +391,12 @@ pub(super) fn hgcd_inner(
     a: &num_bigint::BigUint,
     b: &num_bigint::BigUint,
     mode: MatrixMode,
-    low_buf: &mut Vec<u32>,
+    hs: &mut HgcdScratch,
 ) -> Option<(num_bigint::BigUint, num_bigint::BigUint, Option<HgcdMatrix>)> {
     let n = a.bits();
     let p = n.div_ceil(2);
     if n <= HGCD_BASE_BITS {
-        let (u, v, m) = hgcd_base(a, b, p);
+        let (u, v, m) = hgcd_base(a, b, p, hs);
         let progressed = !m.is_identity();
         return progressed.then_some((u, v, (mode == MatrixMode::Need).then_some(m)));
     }
@@ -326,11 +406,16 @@ pub(super) fn hgcd_inner(
 
     let a1 = a >> p;
     let b1 = b >> p;
-    let (mut u, mut v, mut m) = match hgcd_inner(&a1, &b1, MatrixMode::Need, low_buf) {
-        Some((c, d, Some(mat))) => {
-            let (u, v) = adjust_inv(&mat, a, b, &c, &d, p, low_buf)?;
-            (u, v, mat)
-        }
+    let (mut u, mut v, mut m) = match hgcd_inner(&a1, &b1, MatrixMode::Need, hs) {
+        Some((c, d, Some(mut mat))) => match adjust_inv(&mat, a, b, c, d, p, &mut hs.low_buf) {
+            Some((u, v, swapped)) => {
+                if swapped {
+                    mat.swap_cols();
+                }
+                (u, v, mat)
+            }
+            None => (a.clone(), b.clone(), HgcdMatrix::identity()),
+        },
         _ => (a.clone(), b.clone(), HgcdMatrix::identity()),
     };
 
@@ -349,7 +434,9 @@ pub(super) fn hgcd_inner(
                 let q1 = q - 1_u64;
                 m.step_q_minus_one_swap(&q1);
             }
-            u = &v + r;
+            let mut sum = r;
+            sum += &v;
+            u = sum;
             return Some((u, v, (mode == MatrixMode::Need).then_some(m)));
         } else {
             return progressed.then_some((u, v, (mode == MatrixMode::Need).then_some(m)));
@@ -373,13 +460,19 @@ pub(super) fn hgcd_inner(
 
     let u2 = &u >> s2;
     let v2 = &v >> s2;
-    let Some((c2, d2, Some(m2))) = hgcd_inner(&u2, &v2, MatrixMode::Need, low_buf) else {
+    let Some((c2, d2, Some(mut m2))) = hgcd_inner(&u2, &v2, MatrixMode::Need, hs) else {
         return progressed.then_some((u, v, (mode == MatrixMode::Need).then_some(m)));
     };
-    let Some((u_fin, v_fin)) = adjust_inv(&m2, &u, &v, &c2, &d2, s2, low_buf) else {
+    let Some((u_fin, v_fin, swapped2)) = adjust_inv(&m2, &u, &v, c2, d2, s2, &mut hs.low_buf)
+    else {
         return progressed.then_some((u, v, (mode == MatrixMode::Need).then_some(m)));
     };
-    let mat_out = (mode == MatrixMode::Need).then(|| m.mul(&m2));
+    let mat_out = (mode == MatrixMode::Need).then(|| {
+        if swapped2 {
+            m2.swap_cols();
+        }
+        m.mul(&m2)
+    });
     Some((u_fin, v_fin, mat_out))
 }
 
@@ -389,7 +482,6 @@ pub(super) fn gcd_odd_biguint_hgcd(
     shift: u64,
     scratch: &mut super::GcdScratch,
 ) -> num_bigint::BigUint {
-    let mut low_buf = Vec::new();
     while !b.is_zero() {
         if a < b {
             mem::swap(&mut a, &mut b);
@@ -405,7 +497,8 @@ pub(super) fn gcd_odd_biguint_hgcd(
             return super::gcd_odd_limbs_with_scratch(shift, scratch);
         }
         if a_bits.saturating_sub(b_bits) <= a_bits / 4 {
-            if let Some((mut u, v, _)) = hgcd_inner(&a, &b, MatrixMode::Discard, &mut low_buf) {
+            if let Some((mut u, v, _)) = hgcd_inner(&a, &b, MatrixMode::Discard, &mut scratch.hgcd)
+            {
                 if v.is_zero() {
                     let tz = u.trailing_zeros().unwrap_or(0);
                     if tz > 0 {
