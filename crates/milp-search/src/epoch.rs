@@ -8,6 +8,7 @@ use milp_model::policy;
 
 use crate as search;
 use crate::branch::{store, trail};
+use crate::commit::open_work;
 
 /// Marks the opposite binary decision delta on any direct open sibling in `local_queue` once
 /// `closed` finishes as an explored leaf with no children and a proven dual closure.
@@ -269,8 +270,7 @@ pub(crate) struct EpochPlanTelemetry<'a> {
 pub(crate) struct EpochPlanInput<'a> {
     pub(crate) epoch_index: u64,
     pub(crate) num_workers: usize,
-    pub(crate) frontier: &'a mut store::FrontierQueue,
-    pub(crate) paused_tasks: &'a mut Vec<PausedNodeRecord>,
+    pub(crate) open: &'a mut open_work::OpenWork,
     pub(crate) bounds: EpochPlanBounds<'a>,
     pub(crate) telemetry: EpochPlanTelemetry<'a>,
     pub(crate) mip_policy: &'a policy::MipPolicy,
@@ -334,7 +334,7 @@ pub(crate) fn plan_epoch_with_tracker(
     tree_family_tracker: &milp_cuts::control::tree_policy::TreeFamilyTracker,
 ) -> EpochPlan {
     input
-        .frontier
+        .open
         .set_incumbent_present(if input.bounds.best_incumbent.is_some() {
             policy::Switch::On
         } else {
@@ -408,17 +408,7 @@ pub(crate) fn plan_epoch_with_tracker(
         let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
 
         // 1. Resume worker-owned paused LP/branching task deterministically if present.
-        if let Some(pos) = input
-            .paused_tasks
-            .iter()
-            .position(|p| p.task.worker_id == wid)
-            .or(if input.paused_tasks.is_empty() {
-                None
-            } else {
-                Some(0)
-            })
-        {
-            let paused = input.paused_tasks.remove(pos);
+        if let Some(paused) = input.open.take_paused_for(wid) {
             let apply_cuts = cuts_enabled_in_tree
                 && is_tree_node_eligible(&input, &paused.node, tree_family_tracker);
             assignments.push(WorkerEpochAssignment {
@@ -466,10 +456,10 @@ pub(crate) fn plan_epoch_with_tracker(
         }
 
         // 3. Pop next frontier node deterministically for NodeBatch / shallow strong-branch probe.
-        if let Some(node) = input.frontier.pop_next() {
+        if let Some(node) = input.open.pop_queued() {
             let apply_cuts =
                 cuts_enabled_in_tree && is_tree_node_eligible(&input, &node, tree_family_tracker);
-            let task_kind = if workers > 1 && input.frontier.is_empty() && node.tree.depth < 2 {
+            let task_kind = if workers > 1 && input.open.queued_len() == 0 && node.tree.depth < 2 {
                 search::EpochTaskKind::StrongBranchProbe
             } else {
                 search::EpochTaskKind::NodeBatch
@@ -627,6 +617,7 @@ mod tests {
 
     use crate as search;
     use crate::branch::store;
+    use crate::commit::open_work;
 
     fn tree_cuts_budget_allows(
         search_metrics: &metrics::Metrics,
@@ -733,15 +724,14 @@ mod tests {
         costs: super::TreeRuleCosts,
         mip_policy: &policy::MipPolicy,
     ) -> Option<(heur::RuleFamily, u64)> {
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let sched = refreshed_scheduler(m, base_sched, None, None, 0, 1, mip_policy);
         let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1008,9 +998,9 @@ mod tests {
     #[test]
     fn plan_epoch_gates_tree_heuristics_by_lp_interval_and_decouples_submip() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let mut sched = scheduler::HeurScheduler::default();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1020,8 +1010,7 @@ mod tests {
         let plan_zero = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1046,7 +1035,7 @@ mod tests {
         );
 
         // Saturate TreeHeuristics while leaving SubMip below cap and advancing NodeLp past Rins gate.
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         m.record_phase(metrics::Phase::NodeLp, wu(16_384));
         m.record_phase(metrics::Phase::TreeHeuristics, wu(100_000));
         let inc = crate::test_support::incumbent(
@@ -1063,8 +1052,7 @@ mod tests {
         let plan_lns = plan_epoch(super::EpochPlanInput {
             epoch_index: 2,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: Some(&inc),
                 best_dual_bound: Some(&lb),
@@ -1106,13 +1094,12 @@ mod tests {
                 wu(16_384),
             );
         }
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
         let s2 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 1, &mip_policy);
         let plan_cooled = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: Some(&inc),
                 best_dual_bound: Some(&lb),
@@ -1140,8 +1127,8 @@ mod tests {
     #[test]
     fn select_due_tree_slot_clamps_lns_cap_to_remaining_max_lns_heur() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
         let sched = tree_scheduler();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1150,7 +1137,7 @@ mod tests {
         m.record_phase(metrics::Phase::NodeLp, wu(32_768));
         m.record_phase(metrics::Phase::TreeHeuristics, wu(100_000));
         m.record_phase(metrics::Phase::SubMip, wu(18_000));
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 10), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 10), 0));
 
         let s1 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
         let expected_rem_lns = s1.lns_pool_credit_sub_ticks();
@@ -1158,8 +1145,7 @@ mod tests {
         let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1184,13 +1170,12 @@ mod tests {
             metrics::Phase::SubMip,
             expected_rem_lns.saturating_sub(wu(16_384)),
         );
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 11), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 11), 0));
         let s2 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
         let plan_capped = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1218,8 +1203,8 @@ mod tests {
     #[test]
     fn wide_gap_incumbent_ring_includes_rens_and_exploratory_dives() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
         let mut sched = scheduler::HeurScheduler::default();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1254,13 +1239,12 @@ mod tests {
             Vec::new(),
         );
         let lb = number::Rational::from(100_i128);
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 20), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 20), 0));
         let s1 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 1, &mip_policy);
         let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: Some(&inc),
                 best_dual_bound: Some(&lb),
@@ -1306,8 +1290,8 @@ mod tests {
     #[test]
     fn deferred_root_fires_once_after_node_lp_ratio_without_incumbent() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
         let mut sched = scheduler::HeurScheduler::default();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1315,13 +1299,12 @@ mod tests {
         m.record_phase(metrics::Phase::RootLp, wu(4_000_000));
         m.record_phase(metrics::Phase::NodeLp, wu(500_000));
 
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let s0 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
         let plan_before = plan_epoch(super::EpochPlanInput {
             epoch_index: 2,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1343,13 +1326,12 @@ mod tests {
 
         // Advancing NodeLp to RootLp / 4 (1_000_000 WU) activates DeferredRoot cleanly.
         m.record_phase(metrics::Phase::NodeLp, wu(500_000));
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         let s1 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
         let plan_fire = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1370,13 +1352,12 @@ mod tests {
         assert_eq!(assign.tree_heur_cap_sub_ticks, Some(expected_lp_ref / 2));
 
         sched.mark_deferred_root_fired();
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
         let s2 = refreshed_scheduler(&m, &sched, None, None, 0, 1, &mip_policy);
         let plan_after = plan_epoch(super::EpochPlanInput {
             epoch_index: 4,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1400,9 +1381,9 @@ mod tests {
     #[test]
     fn tree_lns_readiness_anchors_to_node_plus_half_root_lp() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let base_sched = scheduler::HeurScheduler::default();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1422,8 +1403,7 @@ mod tests {
         let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: Some(&inc),
                 best_dual_bound: Some(&lb),
@@ -1450,9 +1430,9 @@ mod tests {
     #[test]
     fn tree_rens_paces_by_fresh_snapshot_and_exponential_ledger_cooldown() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let mut sched = tree_scheduler();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1484,8 +1464,7 @@ mod tests {
         let plan_stale = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 2,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1518,14 +1497,13 @@ mod tests {
         }
         // Even after 3 prior calls, once fresh snapshot + cooldown allow, Rens remains eligible
         // (no hard count wall), and recording a tree LP checkpoint enforces exponential backoff.
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 20), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 20), 0));
         let s_allowed = refreshed_scheduler(&m, &sched, None, None, 0, 2, &mip_policy);
         let plan_allowed = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 2,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1554,14 +1532,13 @@ mod tests {
             wu(1),
             wu(1_400_000),
         );
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 30), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 30), 0));
         let s_cooled = refreshed_scheduler(&m, &sched, None, None, 0, 2, &mip_policy);
         let plan_cooled = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 2,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1586,11 +1563,11 @@ mod tests {
     #[test]
     fn multi_worker_decouples_standard_on_worker0_and_lns_on_trailing_worker() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
         for seq in 1..=4 {
-            frontier.push(store::StoredNode::root(space_node::NodeId::new(0, seq), 0));
+            open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, seq), 0));
         }
-        let mut paused = Vec::new();
         let base_sched = tree_scheduler();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1608,8 +1585,7 @@ mod tests {
         let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 4,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1640,15 +1616,15 @@ mod tests {
         }
 
         // When only 1 frontier node exists and LNS is due, Worker 0 must not steal LNS.
-        let mut single_frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+        let mut single_open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
         let mut deep_node = store::StoredNode::root(space_node::NodeId::new(0, 10), 0);
         deep_node.tree.depth = 3;
-        single_frontier.push(deep_node);
+        single_open.push_spawned(deep_node);
         let plan_one = plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 4,
-            frontier: &mut single_frontier,
-            paused_tasks: &mut paused,
+            open: &mut single_open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1684,9 +1660,9 @@ mod tests {
     #[test]
     fn strong_branch_probe_on_shallow_single_node_retains_worker0_standard_slot() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let base_sched = tree_scheduler();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1701,8 +1677,7 @@ mod tests {
         let plan = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 4,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -1784,14 +1759,14 @@ mod tests {
                     .min()
                     .unwrap_or(0);
                 assert_eq!(need, wu(call_wu));
-                let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-                frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-                let mut paused = Vec::new();
+                let mut open = open_work::OpenWork::new(store::FrontierQueue::new(
+                    mip_policy.branch.node_selection,
+                ));
+                open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
                 let input = super::EpochPlanInput {
                     epoch_index: 2,
                     num_workers: 1,
-                    frontier: &mut frontier,
-                    paused_tasks: &mut paused,
+                    open: &mut open,
                     bounds: super::EpochPlanBounds {
                         best_incumbent: Some(&inc),
                         best_dual_bound: Some(&lb),
@@ -1837,9 +1812,9 @@ mod tests {
     #[test]
     fn tree_lns_nominal_gap_respects_min_floor_before_and_after_first_miss() {
         let mip_policy = policy::MipPolicy::default();
-        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-        let mut paused = Vec::new();
+        let mut open =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
         let mut sched = tree_scheduler();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1885,8 +1860,7 @@ mod tests {
         let plan_initial = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 2,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: Some(&inc),
                 best_dual_bound: Some(&lb),
@@ -1925,13 +1899,12 @@ mod tests {
         }
         m.record_phase(metrics::Phase::NodeLp, wu(100_000));
 
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         let s1 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 2, &mip_policy);
         let plan_after_miss = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 2,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: Some(&inc),
                 best_dual_bound: Some(&lb),
@@ -1967,13 +1940,12 @@ mod tests {
         // Once LP scales and cooldown elapses, Rins is eligible again.
         m.record_phase(metrics::Phase::RootLp, wu(336_000));
         m.record_phase(metrics::Phase::NodeLp, wu(236_000));
-        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
+        open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
         let s2 = refreshed_scheduler(&m, &sched, Some(&inc), Some(&lb), 1, 2, &mip_policy);
         let plan_high_lp = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 2,
-            frontier: &mut frontier,
-            paused_tasks: &mut paused,
+            open: &mut open,
             bounds: super::EpochPlanBounds {
                 best_incumbent: Some(&inc),
                 best_dual_bound: Some(&lb),
@@ -2030,18 +2002,16 @@ mod tests {
             0,
         );
 
-        let mut f1 = store::FrontierQueue::new(mip_policy.branch.node_selection);
-        f1.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-        let mut f2 = f1.clone();
-        let mut p1 = Vec::new();
-        let mut p2 = Vec::new();
+        let mut open1 =
+            open_work::OpenWork::new(store::FrontierQueue::new(mip_policy.branch.node_selection));
+        open1.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
+        let mut open2 = open1.clone();
 
         let s1 = refreshed_scheduler(&m, &base_sched, None, None, 0, 1, &mip_policy);
         let plan1 = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
-            frontier: &mut f1,
-            paused_tasks: &mut p1,
+            open: &mut open1,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -2069,8 +2039,7 @@ mod tests {
         let plan2 = plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
-            frontier: &mut f2,
-            paused_tasks: &mut p2,
+            open: &mut open2,
             bounds: super::EpochPlanBounds {
                 best_incumbent: None,
                 best_dual_bound: None,
@@ -2122,17 +2091,17 @@ mod tests {
             mip_policy.cuts = cuts;
             let sched =
                 refreshed_scheduler(&m, &base_sched, Some(&inc), Some(&lb), 1, 1, &mip_policy);
-            let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+            let mut open = open_work::OpenWork::new(store::FrontierQueue::new(
+                mip_policy.branch.node_selection,
+            ));
             let mut node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
             node.tree.depth = depth;
             node.bound.lower = Some(lb.clone());
-            frontier.push(node);
-            let mut paused = Vec::new();
+            open.push_spawned(node);
             let plan = plan_epoch(super::EpochPlanInput {
                 epoch_index: 2,
                 num_workers: 1,
-                frontier: &mut frontier,
-                paused_tasks: &mut paused,
+                open: &mut open,
                 bounds: super::EpochPlanBounds {
                     best_incumbent: Some(&inc),
                     best_dual_bound: Some(&lb),
@@ -2206,14 +2175,14 @@ mod tests {
                 2,
                 &mip_policy,
             );
-            let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-            frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
-            let mut paused = Vec::new();
+            let mut open = open_work::OpenWork::new(store::FrontierQueue::new(
+                mip_policy.branch.node_selection,
+            ));
+            open.push_spawned(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
             let plan = plan_epoch(super::EpochPlanInput {
                 epoch_index: 2,
                 num_workers: 2,
-                frontier: &mut frontier,
-                paused_tasks: &mut paused,
+                open: &mut open,
                 bounds: super::EpochPlanBounds {
                     best_incumbent: Some(&inc),
                     best_dual_bound: Some(&lb),

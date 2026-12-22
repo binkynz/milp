@@ -304,7 +304,10 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
         // orbitope lex order). Both worker slots must fathom by symmetry with 0 LP solves.
         let x00 = mat.first().and_then(|r| r.first()).copied().expect("x00");
         let x01 = mat.first().and_then(|r| r.get(1)).copied().expect("x01");
-        coord.tree.frontier = store::FrontierQueue::new(mip.branch.node_selection);
+        coord
+            .tree
+            .open
+            .restart_with(store::FrontierQueue::new(mip.branch.node_selection));
         for seq in 10_u64..12_u64 {
             let nid = space::node::NodeId::new(1, seq);
             let mut node = store::StoredNode::root(nid, 1);
@@ -325,9 +328,8 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
                 )
                 .with_depth(2),
             ];
-            coord.tree.frontier.push(node);
+            coord.tree.open.push_spawned(node);
         }
-        let mut paused = Vec::new();
         let sched = heur::scheduler::HeurScheduler::default();
         let reg = milp_model::kernel::regime::SearchRegime::from_bounds_and_metrics(
             None,
@@ -342,8 +344,7 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
             epoch::EpochPlanInput {
                 epoch_index: 1,
                 num_workers: runner.num_workers(),
-                frontier: &mut coord.tree.frontier,
-                paused_tasks: &mut paused,
+                open: &mut coord.tree.open,
                 bounds: epoch::EpochPlanBounds {
                     best_incumbent: None,
                     best_dual_bound: coord.primal_dual.best_dual_bound.as_ref(),

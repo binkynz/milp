@@ -88,7 +88,7 @@ pub(super) fn run_tree_search_loop(
         if exit.is_some() {
             break;
         }
-        if tree.coord.tree.frontier.is_empty() && tree.coord.tree.paused_tasks.is_empty() {
+        if tree.coord.tree.open.is_empty_ignoring_proof() {
             break;
         }
         if let (Some(lb), Some(inc)) = (
@@ -124,7 +124,7 @@ pub(super) fn run_tree_search_loop(
             }
             continue;
         }
-        let est_mem = (tree.coord.tree.frontier.len() as u64).saturating_mul(2_048);
+        let est_mem = (tree.coord.tree.open.queued_len() as u64).saturating_mul(2_048);
         if est_mem >= mip_policy.search.epoch.tree_memory_limit.get() {
             exit = Some(restart::finalize::TreeExit::Stopped(
                 clock::StopReason::MemoryLimit,
@@ -165,8 +165,8 @@ pub(super) fn run_tree_search_loop(
             break;
         }
 
-        let paused_progress_before = steps::snapshot_paused_progress(&tree.coord.tree.paused_tasks);
-        let frontier_len_before_epoch = tree.coord.tree.frontier.len();
+        let paused_progress_before = steps::snapshot_paused_progress(tree.coord.tree.open.paused());
+        let frontier_len_before_epoch = tree.coord.tree.open.queued_len();
         let nodes_before_epoch = global_metrics.nodes_processed();
         let pivots_before_epoch = global_metrics.simplex_pivots();
         let inc_rev_before_epoch = tree.coord.primal_dual.incumbent_rev;
@@ -182,11 +182,11 @@ pub(super) fn run_tree_search_loop(
             tree.coord.primal_dual.incumbent_kernel_pool.len(),
             tree.barrier_runner.num_workers(),
         );
-        tree.coord.tree.frontier.sync_regime(barrier_regime);
+        tree.coord.tree.open.sync_regime(barrier_regime);
         tree.barrier_runner.sync_regime(barrier_regime);
         tree.coord
             .tree
-            .frontier
+            .open
             .sync_selection_context(store::SelectionContext {
                 incumbent_obj: tree
                     .coord
@@ -209,8 +209,7 @@ pub(super) fn run_tree_search_loop(
             epoch::EpochPlanInput {
                 epoch_index: tree.coord.epoch_index,
                 num_workers: tree.barrier_runner.num_workers(),
-                frontier: &mut tree.coord.tree.frontier,
-                paused_tasks: &mut tree.coord.tree.paused_tasks,
+                open: &mut tree.coord.tree.open,
                 bounds: epoch::EpochPlanBounds {
                     best_incumbent: tree.coord.primal_dual.incumbent.as_ref(),
                     best_dual_bound: tree.coord.primal_dual.best_dual_bound.as_ref(),
@@ -329,11 +328,11 @@ pub(super) fn run_tree_search_loop(
             restart::EpochProgress::from_summary(&summary),
             ref_work_sub,
         );
-        tree.coord.tree.frontier.sync_regime(post_commit_regime);
+        tree.coord.tree.open.sync_regime(post_commit_regime);
         tree.barrier_runner.sync_regime(post_commit_regime);
         tree.coord
             .tree
-            .frontier
+            .open
             .sync_selection_context(store::SelectionContext {
                 incumbent_obj: tree
                     .coord
@@ -382,7 +381,7 @@ pub(super) fn run_tree_search_loop(
             u64::try_from(paused_progress_before.as_ref().map_or(0, Vec::len)).unwrap_or(u64::MAX);
         if let Some(ref prev_paused) = paused_progress_before
             && matches!(restart_decision, restart::RestartDecision::None)
-            && tree.coord.tree.frontier.len() == frontier_len_before_epoch
+            && tree.coord.tree.open.queued_len() == frontier_len_before_epoch
             && !summary.incumbent_improved
             && !summary.dual_bound_improved
             && global_metrics.simplex_pivots() == pivots_before_epoch
@@ -391,7 +390,7 @@ pub(super) fn run_tree_search_loop(
             && tree.coord.primal_dual.incumbent_rev == inc_rev_before_epoch
             && tree.coord.fixings.rev == fix_rev_before_epoch
             && tree.coord.tables.cuts.rev == pool_rev_before_epoch
-            && steps::paused_progress_unchanged(&tree.coord.tree.paused_tasks, prev_paused)
+            && steps::paused_progress_unchanged(tree.coord.tree.open.paused(), prev_paused)
         {
             exit = Some(restart::finalize::TreeExit::Stopped(
                 clock::StopReason::WorkLimit,

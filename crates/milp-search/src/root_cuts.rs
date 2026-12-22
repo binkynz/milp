@@ -14,6 +14,7 @@ use crate::branch::{reduced_costs, state, store, trail};
 
 mod aging;
 pub(crate) mod io;
+mod ledger;
 pub(crate) mod phase;
 mod prepare;
 pub(crate) mod purge;
@@ -55,7 +56,7 @@ pub(crate) struct ResumableRootCutLoopState {
     pub(crate) counters: phase::RootCutCounters,
     pub(crate) sync_phase: phase::RootCutSyncPhase,
     pub(crate) best_reduced_costs: Option<verify::RawReducedCostBundle>,
-    pub(crate) ledger: phase::AppliedCutLedger,
+    pub(crate) ledger: ledger::RootCutLedger,
 }
 
 /// Frontier handoff payload returned inside [`RootCutLoopOutcome::ReadyForBranch`].
@@ -198,7 +199,7 @@ pub(crate) fn run_root_cut_loop(
                 },
                 sync_phase,
                 best_reduced_costs: None,
-                ledger: phase::AppliedCutLedger::default(),
+                ledger: ledger::RootCutLedger::default(),
             })
         }
     };
@@ -397,16 +398,15 @@ pub(crate) fn run_root_cut_loop(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use milp_core::problem::{builder, constraint, objective};
-    use milp_core::{clock, domain, row_origin};
+    use milp_core::{clock, domain};
     use milp_cuts::pool;
     use milp_model::kernel::{cut, cut_proof};
-    use milp_model::lp_bridge::{basis, session};
+    use milp_model::lp_bridge::session;
     use milp_model::policy;
 
     use super::aging;
+    use super::ledger;
     use super::phase;
     use super::purge;
 
@@ -438,316 +438,6 @@ mod tests {
             }
             assert_eq!(aging::measured_root_lp_sub_ticks(None, &clk), on_clock);
         }
-    }
-
-    #[test]
-    fn lp_deactivation_parks_cuts_in_pool_and_never_evicts_applied_rows() {
-        let mut mb = builder::Builder::new();
-        let x0 = mb.add_binary().expect("x0");
-        let x1 = mb.add_binary().expect("x1");
-        mb.add_linear_domain(
-            vec![(x0, 1), (x1, 1)],
-            domain::Range::AtLeast(1),
-            constraint::Origin::Model(constraint::Tag::new(0)),
-        )
-        .expect("row");
-        mb.add_level(
-            objective::Sense::Minimize,
-            vec![(x0, 1), (x1, 1)],
-            0_i64,
-            objective::HoldRule::exact(),
-        )
-        .expect("obj");
-        let prob = mb.build().expect("prob");
-        let mip = policy::MipPolicy::default();
-        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
-        let mut cut_pool = pool::CutPool::with_capacity(16);
-
-        let c_interior = sample_cut(prob.validity(), vec![(x0, 1)], 1);
-        let c_tail = sample_cut(prob.validity(), vec![(x1, 1)], 1);
-        let ref_interior = cut_pool.insert(c_interior.clone()).expect("ins1").row_ref;
-        let ref_tail = cut_pool.insert(c_tail.clone()).expect("ins2").row_ref;
-
-        let mark0 = lp.dynamic_cut_mark();
-        let id0 = lp
-            .append_integer_row(
-                c_interior.terms(),
-                domain::Range::AtMost(c_interior.upper()),
-            )
-            .expect("app0");
-        let mark1 = lp.dynamic_cut_mark();
-        let id1 = lp
-            .append_integer_row(c_tail.terms(), domain::Range::AtMost(c_tail.upper()))
-            .expect("app1");
-
-        let mut applied_dyn_rows: BTreeMap<basis::DynamicRowId, row_origin::RowRef> =
-            BTreeMap::from([(id0, ref_interior), (id1, ref_tail)]);
-        let mut applied_order = vec![(mark0, id0, ref_interior), (mark1, id1, ref_tail)];
-        // Interior cut is stale (>= 4), active cut blocks tail? No, mark tail stale at 4 and
-        // keep interior at 0 first, then verify tail is deactivated at lp_age=4 yet parked in pool.
-        let mut slack_streaks: BTreeMap<row_origin::RowRef, u32> =
-            BTreeMap::from([(ref_interior, 0), (ref_tail, 4)]);
-
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let (deactivated, _) = aging::deactivate_stale_cuts_and_age_pool(
-            &mip,
-            &mut lp,
-            &mut cut_pool,
-            &mut applied_dyn_rows,
-            &mut applied_order,
-            &mut slack_streaks,
-            &mut clk,
-        )
-        .expect("deactivate");
-        assert!(clk.spent_sub_ticks() > 0);
-        assert_eq!(deactivated, 1);
-        assert!(
-            cut_pool.entry(ref_tail).is_some(),
-            "deactivated cut must stay parked in pool"
-        );
-        assert!(cut_pool.entry(ref_interior).is_some());
-
-        // Interior stale cut (`streak = 10`) is deactivated while live `ref_tail` (`streak = 0`)
-        // remains active in `applied_dyn_rows`, parked cleanly in `cut_pool`, and is never evicted.
-        let id2 = lp
-            .append_integer_row(c_tail.terms(), domain::Range::AtMost(c_tail.upper()))
-            .expect("app2");
-        applied_dyn_rows.insert(id2, ref_tail);
-        applied_order.push((lp.dynamic_cut_mark(), id2, ref_tail));
-        slack_streaks.insert(ref_interior, 10);
-        slack_streaks.insert(ref_tail, 0);
-
-        let (deact_int, _) = aging::deactivate_stale_cuts_and_age_pool(
-            &mip,
-            &mut lp,
-            &mut cut_pool,
-            &mut applied_dyn_rows,
-            &mut applied_order,
-            &mut slack_streaks,
-            &mut clk,
-        )
-        .expect("interior deactivate");
-        assert_eq!(deact_int, 1);
-        assert!(applied_dyn_rows.values().any(|&r| r == ref_tail));
-        assert!(
-            cut_pool.entry(ref_interior).is_some(),
-            "deactivated interior cut stays parked in pool"
-        );
-
-        for _ in 0..10 {
-            let _ = aging::deactivate_stale_cuts_and_age_pool(
-                &mip,
-                &mut lp,
-                &mut cut_pool,
-                &mut applied_dyn_rows,
-                &mut applied_order,
-                &mut slack_streaks,
-                &mut clk,
-            )
-            .expect("age");
-            assert!(
-                cut_pool.entry(ref_tail).is_some(),
-                "CutPool entry in applied_dyn_rows must never be evicted"
-            );
-        }
-    }
-
-    #[test]
-    fn deactivate_stale_root_cuts_preserves_live_pool_entries_and_separates_ages() {
-        use std::sync::Arc;
-
-        use milp_core::space::{node, validity};
-        use milp_model::kernel::model;
-        use milp_model::lp_bridge::direct;
-
-        let mut mb = builder::Builder::new();
-        let x0 = mb.add_binary().unwrap();
-        let x1 = mb.add_binary().unwrap();
-        let tag = constraint::Tag::new(0);
-        mb.add_linear_domain(
-            vec![(x0, 1), (x1, 1)],
-            domain::Range::AtLeast(1),
-            constraint::Origin::Model(tag),
-        )
-        .unwrap();
-        mb.add_level(
-            objective::Sense::Minimize,
-            vec![(x0, 1), (x1, 1)],
-            0_i64,
-            objective::HoldRule::exact(),
-        )
-        .unwrap();
-        let prob = mb.build().unwrap();
-        let km = model::Model::from_problem(&prob).unwrap();
-        let lowered = Arc::new(direct::lower_kernel_model(&km).unwrap());
-        let mip_policy = policy::MipPolicy::default();
-        let mut lp = session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
-
-        let make_cut = |col: milp_core::problem::column::Id, upper: i64| {
-            let proof = cut_proof::CutProof::combined(
-                validity::Validity::below(node::NodeId::new(0, 0)),
-                cut_proof::CombinedProof::new(
-                    vec![(
-                        cut_proof::RowPremise::problem(
-                            constraint::Id::new(0),
-                            domain::Side::Upper,
-                            1,
-                            1,
-                        ),
-                        1,
-                    )],
-                    Vec::new(),
-                    1,
-                    cut_proof::RoundMode::Exact,
-                ),
-            );
-            cut::Cut::new(cut::SeparatorSlot::Mir, vec![(col, 1)], upper, proof).expect("cut")
-        };
-
-        let mut cut_pool = pool::CutPool::with_capacity(16);
-        let c0 = make_cut(x0, 1);
-        let c1 = make_cut(x1, 1);
-        let r0 = cut_pool.insert(c0.clone()).expect("s0").row_ref;
-        let r1 = cut_pool.insert(c1.clone()).expect("s1").row_ref;
-
-        let m0 = lp.dynamic_cut_mark();
-        let d0 = lp
-            .append_integer_row(c0.terms(), domain::Range::AtMost(c0.upper()))
-            .expect("d0");
-        lp.set_dynamic_cut_ref(d0, r0);
-        let m1 = lp.dynamic_cut_mark();
-        let d1 = lp
-            .append_integer_row(c1.terms(), domain::Range::AtMost(c1.upper()))
-            .expect("d1");
-        lp.set_dynamic_cut_ref(d1, r1);
-
-        let mut applied_dyn_rows: BTreeMap<basis::DynamicRowId, row_origin::RowRef> =
-            BTreeMap::new();
-        applied_dyn_rows.insert(d0, r0);
-        applied_dyn_rows.insert(d1, r1);
-        let mut applied_order = vec![(m0, d0, r0), (m1, d1, r1)];
-        let mut slack_streaks = BTreeMap::new();
-        slack_streaks.insert(r0, 3);
-        slack_streaks.insert(r1, 0);
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-
-        for _ in 0..10 {
-            let (deact, _) = aging::deactivate_stale_cuts_and_age_pool(
-                &mip_policy,
-                &mut lp,
-                &mut cut_pool,
-                &mut applied_dyn_rows,
-                &mut applied_order,
-                &mut slack_streaks,
-                &mut clk,
-            )
-            .expect("age ok");
-            assert_eq!(deact, 0);
-            assert!(cut_pool.entry(r0).is_some());
-            assert!(cut_pool.entry(r1).is_some());
-        }
-
-        slack_streaks.insert(r1, 3);
-        let (deact_3, _) = aging::deactivate_stale_cuts_and_age_pool(
-            &mip_policy,
-            &mut lp,
-            &mut cut_pool,
-            &mut applied_dyn_rows,
-            &mut applied_order,
-            &mut slack_streaks,
-            &mut clk,
-        )
-        .expect("streak 3 ok");
-        assert_eq!(deact_3, 0, "lp_age = 4 must retain streak-3 cut in LP");
-
-        slack_streaks.insert(r1, 4);
-        let (deact_4, _) = aging::deactivate_stale_cuts_and_age_pool(
-            &mip_policy,
-            &mut lp,
-            &mut cut_pool,
-            &mut applied_dyn_rows,
-            &mut applied_order,
-            &mut slack_streaks,
-            &mut clk,
-        )
-        .expect("streak 4 ok");
-        assert_eq!(deact_4, 1);
-        assert_eq!(applied_dyn_rows.len(), 1);
-        assert!(cut_pool.entry(r1).is_some());
-
-        slack_streaks.insert(r0, 4);
-        let (deact_r0, _) = aging::deactivate_stale_cuts_and_age_pool(
-            &mip_policy,
-            &mut lp,
-            &mut cut_pool,
-            &mut applied_dyn_rows,
-            &mut applied_order,
-            &mut slack_streaks,
-            &mut clk,
-        )
-        .expect("r0 streak 4 ok");
-        assert_eq!(deact_r0, 1);
-        assert!(applied_dyn_rows.is_empty());
-        assert!(cut_pool.entry(r1).is_some());
-    }
-
-    #[test]
-    fn resync_applied_order_retains_surviving_ids_on_length_mismatch() {
-        let mut mb = builder::Builder::new();
-        let x0 = mb.add_binary().expect("x0");
-        let x1 = mb.add_binary().expect("x1");
-        mb.add_linear_domain(
-            vec![(x0, 1), (x1, 1)],
-            domain::Range::AtLeast(1),
-            constraint::Origin::Model(constraint::Tag::new(0)),
-        )
-        .expect("row");
-        mb.add_level(
-            objective::Sense::Minimize,
-            vec![(x0, 1), (x1, 2)],
-            0_i64,
-            objective::HoldRule::exact(),
-        )
-        .expect("obj");
-        let prob = mb.build().expect("prob");
-        let mip = policy::MipPolicy::default();
-        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
-        let mut cut_pool = pool::CutPool::with_capacity(16);
-
-        let c_global = sample_cut(prob.validity(), vec![(x0, 1)], 1);
-        let c_local = sample_cut(prob.validity(), vec![(x1, 1)], 1);
-        let r_local = cut_pool.insert(c_local.clone()).expect("ins").row_ref;
-
-        let _global_id = lp
-            .append_global_integer_row(c_global.terms(), domain::Range::AtMost(c_global.upper()))
-            .expect("global");
-        let mark_local = lp.dynamic_cut_mark();
-        let local_id = lp
-            .append_integer_row(c_local.terms(), domain::Range::AtMost(c_local.upper()))
-            .expect("local");
-
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let _ = lp
-            .solve(
-                session::LpRequest::from_policy(&mip.lp_bridge),
-                None,
-                &mut clk,
-            )
-            .expect("solve");
-
-        // live_ids has length 2 (global + local), whereas applied_order has length 1 (local only).
-        let mut applied_dyn_rows = BTreeMap::from([(local_id, r_local)]);
-        let mut applied_order = vec![(mark_local, local_id, r_local)];
-
-        aging::resync_applied_order_after_compaction(
-            &lp,
-            &cut_pool,
-            &mut applied_dyn_rows,
-            &mut applied_order,
-            &mut clk,
-        );
-        assert_eq!(applied_order.len(), 1);
-        assert_eq!(applied_dyn_rows.get(&local_id), Some(&r_local));
     }
 
     #[test]
@@ -883,17 +573,16 @@ mod tests {
         // tight active cut `-x0 <= -1` (i.e. `x0 >= 1`, binding at optimal point [1.0, 0.0]).
         let basic_cut = sample_cut(prob.validity(), vec![(x0, 1), (x1, 1)], 2);
         let tight_cut = sample_cut(prob.validity(), vec![(x0, -1)], -1);
-        let r_basic = cut_pool.insert(basic_cut.clone()).expect("ins_b").row_ref;
-        let r_tight = cut_pool.insert(tight_cut.clone()).expect("ins_t").row_ref;
+        let s_basic = cut_pool.insert(basic_cut.clone()).expect("ins_b");
+        let s_tight = cut_pool.insert(tight_cut.clone()).expect("ins_t");
+        let (r_basic, r_tight) = (s_basic.row_ref, s_tight.row_ref);
         cut_pool.mark_active(r_basic);
         cut_pool.mark_active(r_tight);
 
-        let m_basic = lp.dynamic_cut_mark();
         let d_basic = lp
             .append_integer_row(basic_cut.terms(), domain::Range::AtMost(basic_cut.upper()))
             .expect("d_basic");
         lp.set_dynamic_cut_ref(d_basic, r_basic);
-        let m_tight = lp.dynamic_cut_mark();
         let d_tight = lp
             .append_integer_row(tight_cut.terms(), domain::Range::AtMost(tight_cut.upper()))
             .expect("d_tight");
@@ -914,6 +603,9 @@ mod tests {
             panic!("expected optimal");
         };
 
+        let mut applied = ledger::RootCutLedger::default();
+        applied.track(&cut_pool, d_basic, s_basic);
+        applied.track(&cut_pool, d_tight, s_tight);
         let mut root_state = super::ResumableRootCutLoopState {
             root_node: store::StoredNode::root(milp_core::space::node::NodeId::new(0, 0), 0),
             last_primals: Some(primal),
@@ -933,11 +625,7 @@ mod tests {
             },
             sync_phase: super::phase::RootCutSyncPhase::Steady,
             best_reduced_costs: None,
-            ledger: super::phase::AppliedCutLedger {
-                applied_dyn_rows: BTreeMap::from([(d_basic, r_basic), (d_tight, r_tight)]),
-                applied_order: vec![(m_basic, d_basic, r_basic), (m_tight, d_tight, r_tight)],
-                slack_streaks: BTreeMap::from([(r_basic, 1), (r_tight, 0)]),
-            },
+            ledger: applied,
         };
 
         let lp_solves_before = delta.lp_solves;
@@ -1276,75 +964,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resync_applied_order_does_not_bind_dropped_cut_to_renumbered_row() {
-        let mut mb = builder::Builder::new();
-        let x0 = mb.add_binary().expect("x0");
-        let x1 = mb.add_binary().expect("x1");
-        let x2 = mb.add_binary().expect("x2");
-        mb.add_linear_domain(
-            vec![(x0, 1), (x1, 1), (x2, 1)],
-            domain::Range::AtLeast(1),
-            constraint::Origin::Model(constraint::Tag::new(0)),
-        )
-        .expect("row");
-        mb.add_level(
-            objective::Sense::Minimize,
-            vec![(x0, 1), (x1, 2), (x2, 3)],
-            0_i64,
-            objective::HoldRule::exact(),
-        )
-        .expect("obj");
-        let prob = mb.build().expect("prob");
-        let mip = policy::MipPolicy::default();
-        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
-        let mut cut_pool = pool::CutPool::with_capacity(16);
-
-        let c_global = sample_cut(prob.validity(), vec![(x0, 1)], 1);
-        let c1 = sample_cut(prob.validity(), vec![(x1, 1)], 1);
-        let c2 = sample_cut(prob.validity(), vec![(x2, 1)], 1);
-        let r1 = cut_pool.insert(c1.clone()).expect("ins1").row_ref;
-        let r2 = cut_pool.insert(c2.clone()).expect("ins2").row_ref;
-
-        // Untracked global row ensures live_ids.len() != applied_order.len().
-        let _global_id = lp
-            .append_global_integer_row(c_global.terms(), domain::Range::AtMost(c_global.upper()))
-            .expect("global");
-        let d1 = lp
-            .append_integer_row(c1.terms(), domain::Range::AtMost(c1.upper()))
-            .expect("d1");
-        let d2 = lp
-            .append_integer_row(c2.terms(), domain::Range::AtMost(c2.upper()))
-            .expect("d2");
-        lp.deactivate_dynamic_cuts(&[d1]).expect("deactivate");
-
-        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let _ = lp
-            .solve(
-                session::LpRequest::from_policy(&mip.lp_bridge),
-                None,
-                &mut clk,
-            )
-            .expect("solve");
-
-        // Simulate stale pre-compaction IDs: `r1` was dropped while `d2` now holds `c2`/`r2`.
-        let mut applied_dyn_rows = BTreeMap::from([(d2, r1), (d1, r2)]);
-        let mut applied_order = vec![(0, d2, r1), (1, d1, r2)];
-        aging::resync_applied_order_after_compaction(
-            &lp,
-            &cut_pool,
-            &mut applied_dyn_rows,
-            &mut applied_order,
-            &mut clk,
-        );
-
-        assert_eq!(applied_order.len(), 1);
-        assert_eq!(applied_order.first().map(|&(_, _, r)| r), Some(r2));
-        assert_eq!(applied_order.first().map(|&(_, id, _)| id), Some(d2));
-        assert_eq!(applied_dyn_rows.get(&d2), Some(&r2));
-        assert!(applied_dyn_rows.values().all(|&r| r != r1));
-    }
-
     struct FracLazyRow {
         x0: milp_core::problem::column::Id,
         x1: milp_core::problem::column::Id,
@@ -1473,7 +1092,7 @@ mod tests {
             },
             sync_phase: phase::RootCutSyncPhase::Steady,
             best_reduced_costs: None,
-            ledger: phase::AppliedCutLedger::default(),
+            ledger: ledger::RootCutLedger::default(),
         };
         let lctx = super::CutLoopCtx {
             ctx: &ctx,

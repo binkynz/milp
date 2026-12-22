@@ -8,6 +8,7 @@ use milp_model::lp_bridge::{basis, session};
 
 use super::learning;
 use super::step;
+use crate as search;
 use crate::branch::{self, eval, probe, select, spawn, store, trail};
 
 pub(super) fn fill_optimal_candidates(
@@ -410,30 +411,19 @@ fn handle_optimal_node_with_cands(
         select::LpSelectContext::new(objective_approx, lp_cutoff, spec.ctx.objective.offset)
             .with_objective(spec.ctx.objective)
             .with_resolve_pass(resolve_pass);
-    let sel_res = if let Some(rem) = sel_stop {
-        let mut stop_guard = worker.runtime.clock.push_stop_frame_sub_ticks(rem);
-        worker
-            .policies
-            .branch_selector
-            .select_with_lp_with_learning(
-                sel_input,
-                sel_ctx,
-                &mut select_rt,
-                tables.cancel,
-                stop_guard.clock_mut(),
-            )
-    } else {
-        worker
-            .policies
-            .branch_selector
-            .select_with_lp_with_learning(
-                sel_input,
-                sel_ctx,
-                &mut select_rt,
-                tables.cancel,
-                &mut worker.runtime.clock,
-            )
-    };
+    let sel_res =
+        search::with_optional_stop_frame(&mut worker.runtime.clock, sel_stop, |active_clk| {
+            worker
+                .policies
+                .branch_selector
+                .select_with_lp_with_learning(
+                    sel_input,
+                    sel_ctx,
+                    &mut select_rt,
+                    tables.cancel,
+                    active_clk,
+                )
+        });
     let mut proof_bounds = select_rt.proof_bounds;
     if cert_pol.emit_vipr_certificate {
         proof_bounds = select::StrongBranchProofBounds::default();

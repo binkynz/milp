@@ -589,7 +589,7 @@ pub(super) fn map_pseudocosts_to_reduced(
         return Some(pending);
     }
     let fates = ps.column_fates()?;
-    records::remap_pending_pseudocosts(pending, |orig_col| {
+    pending.remap_columns(|orig_col| {
         let &postsolve::Fate::Kept(red_col) = fates.get(orig_col.slot())? else {
             return None;
         };

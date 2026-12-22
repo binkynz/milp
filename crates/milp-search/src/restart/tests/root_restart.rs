@@ -52,13 +52,13 @@ fn root_restart_resolves_the_fixed_root_and_carries_kept_pseudocosts_across_ladd
             .map(|i| i.point.objective.clone());
         assert!(inc.is_some() && inc <= old_inc);
         // The re-solved root either closes the level or opens the restarted generation.
-        if fx.coord.tree.frontier.is_empty() {
+        if fx.coord.tree.open.is_empty_ignoring_proof() {
             assert!(
                 fx.coord.primal_dual.best_dual_bound.is_some()
                     && fx.coord.primal_dual.best_dual_bound >= inc
             );
         }
-        while let Some(node) = fx.coord.tree.frontier.pop_next() {
+        while let Some(node) = fx.coord.tree.open.pop_queued() {
             assert_eq!(node.tree.generation, 1);
         }
         for (i, &c) in fx.cols.iter().enumerate() {
@@ -104,7 +104,7 @@ fn root_restart_on_contradictory_fixings_settles_the_incumbent_across_ladder() {
             outcome,
             super::super::root_restart::RootRestartOutcome::Closed
         ));
-        assert!(fx.coord.tree.frontier.is_empty());
+        assert!(fx.coord.tree.open.is_empty_ignoring_proof());
         assert_eq!(fx.coord.primal_dual.best_dual_bound, inc);
 
         fx.coord.primal_dual.incumbent = None;
@@ -336,7 +336,7 @@ fn run_restarted_root_propagates_unbounded_with_ray() {
         super::super::root_restart::RootRestartOutcome::Unbounded { ray: Some(_) }
     ));
     assert!(coord.primal_dual.best_dual_bound.is_none());
-    assert!(coord.tree.frontier.is_empty());
+    assert!(coord.tree.open.is_empty_ignoring_proof());
 }
 
 #[test]
@@ -459,7 +459,7 @@ fn run_restarted_root_infeasible_with_incumbent_rebuilds_worker_slots() {
         coord.primal_dual.best_dual_bound,
         Some(number::Rational::from(2_i64))
     );
-    assert!(coord.tree.frontier.is_empty());
+    assert!(coord.tree.open.is_empty_ignoring_proof());
     // Verify worker slot was rebuilt to the 2-column restarted problem, not the stale 3-col one.
     let slot_cols = runner.worker_slot_num_cols(0);
     assert_eq!(slot_cols, Some(2));

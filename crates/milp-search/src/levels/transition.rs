@@ -170,9 +170,7 @@ pub(super) fn advance_blocks_to_next_level(
                         if ps.is_identity() {
                             Some(pending)
                         } else {
-                            coordinator::records::remap_pending_pseudocosts(pending, |col| {
-                                ps.unmerged_original_column(col)
-                            })
+                            pending.remap_columns(|col| ps.unmerged_original_column(col))
                         }
                     });
             block.working.carried_fixings =

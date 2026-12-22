@@ -1,13 +1,10 @@
 //! Cut separation, pool application, fractional lazy callbacks, and root fixing promotion.
 
-use std::collections::BTreeSet;
-
-use milp_core::{clock, problem, row_origin, space};
+use milp_core::{clock, problem, space};
 use milp_cuts::control::{self as scheduler, round};
-use milp_cuts::{env as separate, pool, settings};
+use milp_cuts::{env as separate, settings};
 use milp_model::ablation;
 use milp_model::kernel::{metrics, trail as kernel_trail};
-use milp_model::lp_bridge::basis;
 
 use super::purge;
 use crate::branch::{candidate_lazy, reduced_costs};
@@ -64,12 +61,7 @@ pub(super) fn separate_and_apply_round(
     let relax_state = separate::RelaxationState::new(&col_sides, &row_sides, lp_primals);
     let scope = separate::SeparationScope::root(lctx.ctx.objective.base_validity, active_level);
 
-    let active_pair_entries: Vec<(basis::DynamicRowId, pool::PoolEntry)> = state
-        .ledger
-        .applied_dyn_rows
-        .iter()
-        .filter_map(|(&dyn_id, &rref)| muts.cut_pool.entry(rref).cloned().map(|e| (dyn_id, e)))
-        .collect();
+    let active_pair_entries = state.ledger.live_entries(muts.cut_pool);
     let active_snaps = cut_apply::active_snapshots_from_pairs(&active_pair_entries);
     let mapping = cut_apply::tableau_mapping_from_pairs(&active_pair_entries);
 
@@ -79,45 +71,30 @@ pub(super) fn separate_and_apply_round(
             .with_certified(lctx.mip_policy.cert.mode)
             .with_ablation(Some(params.ablation))
             .with_lp_footprint(lctx.initial_nnz, dyn_nnz_now);
-    let round_out =
-        if let Some(rem) = search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock) {
-            if rem == 0 {
-                let best_dual_bound = state.root_node.bound.lower.clone();
-                return Ok(SepRoundOutcome::EarlyReturn(
-                    super::RootCutLoopOutcome::Stopped {
-                        reason: clock::StopReason::WorkLimit,
-                        best_dual_bound,
-                        state: None,
-                    },
-                ));
-            }
-            let mut rem_frame = muts.det_clock.push_stop_frame_sub_ticks(rem);
-            let out = params.round_driver.run_with_controller(
-                cut_input,
-                &active_snaps,
-                Some(round::TableauInput {
-                    session: muts.lp,
-                    mapping: &mapping,
-                }),
-                muts.cut_pool,
-                &mut state.controller,
-                rem_frame.clock_mut(),
-            );
-            let _ = rem_frame.finish();
-            out
-        } else {
-            params.round_driver.run_with_controller(
-                cut_input,
-                &active_snaps,
-                Some(round::TableauInput {
-                    session: muts.lp,
-                    mapping: &mapping,
-                }),
-                muts.cut_pool,
-                &mut state.controller,
-                muts.det_clock,
-            )
-        };
+    let round_rem = search::remaining_work_sub_ticks(lctx.mip_policy, muts.global_clock);
+    if round_rem == Some(0) {
+        let best_dual_bound = state.root_node.bound.lower.clone();
+        return Ok(SepRoundOutcome::EarlyReturn(
+            super::RootCutLoopOutcome::Stopped {
+                reason: clock::StopReason::WorkLimit,
+                best_dual_bound,
+                state: None,
+            },
+        ));
+    }
+    let round_out = search::with_optional_stop_frame(muts.det_clock, round_rem, |active_clk| {
+        params.round_driver.run_with_controller(
+            cut_input,
+            &active_snaps,
+            Some(round::TableauInput {
+                session: muts.lp,
+                mapping: &mapping,
+            }),
+            muts.cut_pool,
+            &mut state.controller,
+            active_clk,
+        )
+    });
     muts.delta
         .record_phase_elapsed(metrics::Phase::RootCuts, t_cut, muts.det_clock);
     if let clock::CheckOutcome::Stop(reason) = purge::flush_clock_and_check(
@@ -136,13 +113,8 @@ pub(super) fn separate_and_apply_round(
         ));
     }
 
-    let mut active_rrefs: BTreeSet<row_origin::RowRef> =
-        state.ledger.applied_dyn_rows.values().copied().collect();
-    for &rref in &active_rrefs {
-        if state.ledger.slack_streaks.get(&rref).copied().unwrap_or(0) == 0 {
-            muts.cut_pool.mark_active(rref);
-        }
-    }
+    let mut active_rrefs = state.ledger.live_refs(muts.cut_pool);
+    state.ledger.refresh_tight(muts.cut_pool);
 
     let mut added_this_round = 0_usize;
     let mut nnz_this_round = 0_usize;
@@ -156,17 +128,10 @@ pub(super) fn separate_and_apply_round(
         |rref| active_rrefs.insert(rref),
     );
     if !batch.is_empty() {
-        let base_mark = muts.lp.dynamic_cut_mark();
         let applied = cut_apply::append_and_bind(muts.lp, muts.cut_pool, batch)?;
         for item in applied {
-            let cut_mark = base_mark.saturating_add(item.mark_offset);
-            if let Some(rref) = item.row_ref {
-                state.ledger.applied_dyn_rows.insert(item.row_id, rref);
-                state
-                    .ledger
-                    .applied_order
-                    .push((cut_mark, item.row_id, rref));
-                state.ledger.slack_streaks.insert(rref, 0);
+            if let Some(stamped) = item.stamped {
+                state.ledger.track(muts.cut_pool, item.row_id, stamped);
             }
             added_this_round = added_this_round.saturating_add(1);
             nnz_this_round = nnz_this_round.saturating_add(item.cut.terms().len());

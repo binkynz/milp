@@ -79,8 +79,7 @@ fn clean_frontier_conflict_closes_optimal_with_incumbent_and_infeasible_without(
         coord_opt.primal_dual.best_dual_bound,
         Some(number::Rational::from(1_i64))
     );
-    assert!(coord_opt.tree.frontier.is_empty());
-    assert!(coord_opt.tree.paused_tasks.is_empty());
+    assert!(coord_opt.tree.open.is_exhausted());
 
     // Without an incumbent, conflicting fixings report infeasible.
     let mut coord_inf = commit::CoordinatorState::new(commit::CoordinatorInit {
@@ -245,7 +244,10 @@ fn exhausted_tree_with_unproved_leaf_closure_never_reports_infeasible() {
         held_limits: Vec::new(),
         root_primals: None,
     });
-    coord.tree.leaf_closure_proof = branch::eval::LeafClosureProof::Unproved;
+    coord
+        .tree
+        .open
+        .record_leaf_closure(branch::eval::LeafClosureProof::Unproved);
 
     let res = super::super::finalize::finalize_tree_search(
         super::super::finalize::TreeFinalizeInput {
@@ -349,7 +351,10 @@ fn clean_frontier_closed_guards_unproved_leaf_and_dual_monotonicity() {
         held_limits: Vec::new(),
         root_primals: None,
     });
-    coord_unproved.tree.leaf_closure_proof = branch::eval::LeafClosureProof::Unproved;
+    coord_unproved
+        .tree
+        .open
+        .record_leaf_closure(branch::eval::LeafClosureProof::Unproved);
     let mut m = metrics::Metrics::new();
     assert_eq!(
         super::super::root_restart::apply_clean_frontier_restart(
@@ -362,7 +367,7 @@ fn clean_frontier_closed_guards_unproved_leaf_and_dual_monotonicity() {
         super::super::root_restart::CleanFrontierOutcome::Closed
     );
     assert_eq!(coord_unproved.primal_dual.best_dual_bound, None);
-    assert!(coord_unproved.tree.frontier.is_empty());
+    assert!(coord_unproved.tree.open.is_empty_ignoring_proof());
 
     let finalized = super::super::finalize::finalize_tree_search(
         super::super::finalize::TreeFinalizeInput {

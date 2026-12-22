@@ -6,7 +6,6 @@ use std::sync::Arc;
 use milp_cert as cert;
 use milp_core::clock;
 use milp_core::problem;
-use milp_exact::number;
 use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{estimate, metrics};
 use milp_model::policy;
@@ -94,10 +93,7 @@ pub(crate) fn commit_barrier_epoch(
             .tree
             .tree_estimate
             .merge_barrier_delta(res.tree.tree_delta);
-        coord.tree.leaf_closure_proof = coord
-            .tree
-            .leaf_closure_proof
-            .combine(res.leaf_closure_proof);
+        coord.tree.open.record_leaf_closure(res.leaf_closure_proof);
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
         let rens_ran = res.primal.heur_delta.events.iter().any(|ev| {
@@ -155,10 +151,7 @@ pub(crate) fn commit_barrier_epoch(
                     });
                 coord.primal_dual.incumbent_rev = coord.primal_dual.incumbent_rev.saturating_add(1);
                 search::adopt_incumbent(&mut coord.primal_dual.incumbent, cand);
-                coord
-                    .tree
-                    .frontier
-                    .set_incumbent_present(policy::Switch::On);
+                coord.tree.open.set_incumbent_present(policy::Switch::On);
             }
         }
 
@@ -166,11 +159,11 @@ pub(crate) fn commit_barrier_epoch(
             if child.id.sequence() == 0 && child.id.epoch() == 0 {
                 child.id = coord.tree.node_allocator.next_id();
             }
-            coord.tree.frontier.push(child);
+            coord.tree.open.push_spawned(child);
         }
 
         if let Some(paused) = res.tree.paused_task {
-            coord.tree.paused_tasks.push(paused);
+            coord.tree.open.push_paused(paused);
         }
 
         if !res.epoch_delta.learned_clauses.is_empty() {
@@ -333,33 +326,12 @@ pub(crate) fn commit_barrier_epoch(
     let strict_eq_cutoff = ctx.objective.position == milp_core::problem::objective::Position::Last
         && ctx.problems.problem.tie().entries().is_empty();
     if let Some(ref inc) = coord.primal_dual.incumbent {
-        let open_before = coord.tree.frontier.open_weight();
         let pruned = coord
             .tree
-            .frontier
+            .open
             .prune_dominated(&inc.point.objective, strict_eq_cutoff);
-        let mut pruned_weight = open_before.saturating_sub(coord.tree.frontier.open_weight());
-        let mut pruned_count = pruned;
-        let mut kept_paused = Vec::with_capacity(coord.tree.paused_tasks.len());
-        for p in coord.tree.paused_tasks.drain(..) {
-            let dominated = p.node.bound.lower.as_ref().is_some_and(|lb| {
-                if strict_eq_cutoff {
-                    *lb >= inc.point.objective
-                } else {
-                    *lb > inc.point.objective
-                }
-            });
-            if dominated {
-                pruned_weight =
-                    pruned_weight.saturating_add(estimate::node_weight(p.node.tree.depth));
-                pruned_count = pruned_count.saturating_add(1);
-            } else {
-                kept_paused.push(p);
-            }
-        }
-        coord.tree.paused_tasks = kept_paused;
         let mut fathomed = estimate::TreeDelta::default();
-        fathomed.record_pruned(pruned_weight, pruned_count);
+        fathomed.record_pruned(pruned.weight, pruned.count);
         coord.tree.tree_estimate.merge_barrier_delta(fathomed);
     }
     let frontier = coord.open_frontier();
@@ -369,14 +341,8 @@ pub(crate) fn commit_barrier_epoch(
         .end_barrier(targets.global_clock.cumulative_sub_ticks(), &frontier);
     targets.global_metrics.record_tree_progress(progress);
 
-    let mut candidate_lb = if coord.has_unproved_leaf_closure() {
-        None
-    } else {
-        min_open_dual_bound(coord)
-    };
-    if coord.tree.frontier.is_empty()
-        && coord.tree.paused_tasks.is_empty()
-        && !coord.has_unproved_leaf_closure()
+    let mut candidate_lb = coord.tree.open.min_dual_bound();
+    if coord.tree.open.is_exhausted()
         && let Some(ref inc) = coord.primal_dual.incumbent
     {
         candidate_lb = Some(inc.point.objective.clone());
@@ -422,28 +388,6 @@ pub(crate) fn commit_barrier_epoch(
         #[cfg(feature = "vipr")]
         vipr_budget_capped,
     })
-}
-
-/// Computes the exact minimum lower bound across all open nodes (`frontier` and `paused_tasks`).
-/// Returns `None` if no open nodes exist or if any open node lacks a verified lower bound.
-/// Returns the exact minimum lower bound across `frontier ∪ paused_tasks`, or `None` when
-/// no open nodes remain or any open node lacks a dual bound.
-///
-/// Excludes closed `Unproved` leaves; callers must check `coord.has_unproved_leaf_closure()`
-/// before raising the global dual bound.
-fn min_open_dual_bound(coord: &super::CoordinatorState) -> Option<number::Rational> {
-    let mut min_lb = if coord.tree.frontier.is_empty() {
-        None
-    } else {
-        Some(coord.tree.frontier.min_dual_bound()?)
-    };
-    for paused in &coord.tree.paused_tasks {
-        let lb = paused.node.bound.lower.as_ref()?;
-        if min_lb.as_ref().is_none_or(|cur| lb < cur) {
-            min_lb = Some(lb.clone());
-        }
-    }
-    min_lb
 }
 
 #[cfg(test)]
@@ -702,8 +646,8 @@ mod tests {
             for (i, lb) in paused_lbs.iter().enumerate() {
                 coord
                     .tree
-                    .paused_tasks
-                    .push(make_paused(u64::try_from(100 + i).expect("id"), *lb));
+                    .open
+                    .push_paused(make_paused(u64::try_from(100 + i).expect("id"), *lb));
             }
             let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
             let mut metrics = metrics::Metrics::new();

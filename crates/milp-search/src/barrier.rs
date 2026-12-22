@@ -99,9 +99,7 @@ impl BarrierRunner {
 
     fn install_worker0_lp(&self, lp: Box<session::LpSession>, cuts: Vec<pool::WorkerCutRecord>) {
         if let Some(slot_arc) = self.slots.first() {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             slot.state.relaxation.lp = *lp;
             slot.state.on_lp_rebuilt();
             slot.worker_cuts = cuts;
@@ -117,9 +115,7 @@ impl BarrierRunner {
 
     fn install_root_completion(&self, account: verify::CompletionAccount) {
         if let Some(slot_arc) = self.slots.first() {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             slot.heur_suite.adopt_completion_account(account);
         }
     }
@@ -199,9 +195,7 @@ impl BarrierRunner {
     /// worker LP sessions, warm bases, learned clauses, cuts, and heuristic state.
     pub(crate) fn clean_frontier_epoch_sync(&self, epoch_gen: u32) {
         for slot_arc in &self.slots {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             slot.state.runtime.node_allocator.reset_epoch(epoch_gen, 1);
         }
     }
@@ -214,9 +208,7 @@ impl BarrierRunner {
     /// Notifies every worker heuristic scheduler that the global dual bound improved strictly.
     pub(crate) fn notify_dual_bound_improved(&self, submip: &policy::SubMipPolicy) {
         for slot_arc in &self.slots {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             slot.heur_suite.scheduler.notify_dual_bound_improved(submip);
         }
     }
@@ -224,9 +216,7 @@ impl BarrierRunner {
     /// Resets root cutting-plane scheduler tail-off flags on entry to branch-and-cut.
     pub(crate) fn reset_root_cut_flags(&self, strategy: policy::CutStrategy) {
         for slot_arc in &self.slots {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             slot.state.policies.cut_scheduler =
                 milp_cuts::control::CutSchedulerState::new(strategy);
         }
@@ -235,9 +225,7 @@ impl BarrierRunner {
     /// Synchronizes a newly detected [`sym_prop::SymmetryPropagator`] into every worker slot.
     pub(crate) fn sync_symmetry(&self, sym: Option<&Arc<sym_prop::SymmetryPropagator>>) {
         for slot_arc in &self.slots {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             slot.state.sync_symmetry(sym);
         }
     }
@@ -247,9 +235,7 @@ impl BarrierRunner {
     /// only when another worker contributed or a slot has not synced yet.
     pub(crate) fn sync_steering(&self, steering: &mut pseudocost::SteeringTable) {
         if let Some(sole_arc) = self.slots.first().filter(|_| self.slots.len() == 1) {
-            let mut slot = sole_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(sole_arc);
             let delta = slot.state.take_steering_delta();
             let changed = !delta.is_empty();
             if changed {
@@ -271,9 +257,7 @@ impl BarrierRunner {
 
         let mut any_changed = false;
         for slot_arc in &self.slots {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             let delta = slot.state.take_steering_delta();
             if !delta.is_empty() {
                 steering.merge_delta(&delta);
@@ -288,9 +272,7 @@ impl BarrierRunner {
             self.steering_rev.load(Ordering::Relaxed)
         };
         for slot_arc in &self.slots {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             if slot.cursors.steering_rev != target_rev {
                 slot.state.sync_steering(steering);
                 slot.cursors.steering_rev = target_rev;
@@ -304,9 +286,7 @@ impl BarrierRunner {
     pub(crate) fn tree_family_tracker(&self) -> milp_cuts::control::tree_policy::TreeFamilyTracker {
         let mut merged = milp_cuts::control::tree_policy::TreeFamilyTracker::new();
         for slot_arc in &self.slots {
-            let slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = search::lock_unpoisoned(slot_arc);
             merged.merge_from(slot.state.tree_family_tracker());
         }
         merged
@@ -315,9 +295,7 @@ impl BarrierRunner {
     /// Synchronizes coordinator [`regime::SearchRegime`] snapshot across every worker slot.
     pub(crate) fn sync_regime(&self, search_regime: regime::SearchRegime) {
         for slot_arc in &self.slots {
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             slot.state.sync_regime(search_regime);
         }
     }
@@ -360,9 +338,7 @@ impl BarrierRunner {
             self.slots.first().filter(|_| self.slots.len() == 1)
         {
             let (sole_id, synced_pool_rev, synced_cuts_rev, synced_clauses_rev, synced_ps_rev) = {
-                let slot = sole_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let slot = search::lock_unpoisoned(sole_arc);
                 (
                     slot.worker_id,
                     slot.cursors.local_pool_rev,
@@ -476,9 +452,7 @@ impl BarrierRunner {
                     detail: "missing worker slot".to_owned(),
                 });
             };
-            let mut slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = search::lock_unpoisoned(slot_arc);
             let res =
                 node_tasks::execute::execute_worker_assignment(&mut slot, assign, view, cancel)?;
 
@@ -502,9 +476,7 @@ impl BarrierRunner {
                         detail: "missing worker slot in barrier".to_owned(),
                     });
                 };
-                let mut slot = slot_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = search::lock_unpoisoned(slot_arc);
                 let res = node_tasks::execute::execute_worker_assignment(
                     &mut slot,
                     &assign,
@@ -585,9 +557,7 @@ mod tests {
         )
         .unwrap();
         for slot_arc in &runner.slots {
-            let slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = crate::lock_unpoisoned(slot_arc);
             assert!(slot.state.relaxation.sym_prop.is_none());
         }
 
@@ -606,9 +576,7 @@ mod tests {
         runner.sync_symmetry(Some(&sym_arc));
 
         for slot_arc in &runner.slots {
-            let slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = crate::lock_unpoisoned(slot_arc);
             assert!(slot.state.relaxation.sym_prop.is_some());
         }
     }
@@ -679,12 +647,7 @@ mod tests {
             vec![pool::WorkerCutRecord::active(sref)],
         );
 
-        let mut slot0 = runner
-            .slots
-            .first()
-            .unwrap()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot0 = crate::lock_unpoisoned(runner.slots.first().unwrap());
         assert!(slot0.state.relaxation.lp.tableau(&prob).is_some());
         assert_eq!(slot0.worker_cuts, vec![pool::WorkerCutRecord::active(sref)]);
         assert_eq!(slot0.state.relaxation.lp.dynamic_cut_count(), 1);
@@ -693,9 +656,7 @@ mod tests {
     impl barrier::BarrierRunner {
         pub(crate) fn worker_slot_num_cols(&self, idx: usize) -> Option<usize> {
             let slot_arc = self.slots.get(idx)?;
-            let slot = slot_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = crate::lock_unpoisoned(slot_arc);
             Some(slot.lowered.col_map.len())
         }
     }
@@ -750,9 +711,7 @@ mod tests {
             .unwrap()
             .with_root_completion(account);
             for (idx, slot_arc) in runner.slots.iter().enumerate() {
-                let slot = slot_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let slot = crate::lock_unpoisoned(slot_arc);
                 let grant = slot.heur_suite.completion_attempt_cap_sub(km, &none);
                 let want = if idx == 0 { measured } else { seed };
                 assert_eq!(grant, want, "workers={workers} slot={idx}");

@@ -209,14 +209,9 @@ pub(super) fn resolve_after_cuts_step(
                 }
             }
             state.last_primals = Some(primal.clone());
-            aging::update_cut_slack_streaks(
-                muts.lp,
-                muts.cut_pool,
-                &primal,
-                &state.ledger.applied_order,
-                &mut state.ledger.slack_streaks,
-                muts.det_clock,
-            );
+            state
+                .ledger
+                .update_slack_streaks(muts.lp, muts.cut_pool, &primal, muts.det_clock);
 
             let has_frac = if muts.lp.has_settled_basis()
                 && muts.lp.basic_row_count() < prob.columns().len()
@@ -347,25 +342,23 @@ pub(super) fn resolve_after_cuts_step(
                     .defer_purge_to_next_round
                     .is_on()
                 {
-                    let (deactivated_in_lp, compacted) = aging::deactivate_stale_cuts_and_age_pool(
+                    let deactivation = aging::deactivate_stale_cuts_and_age_pool(
                         lctx.mip_policy,
                         muts.lp,
                         muts.cut_pool,
-                        &mut state.ledger.applied_dyn_rows,
-                        &mut state.ledger.applied_order,
-                        &mut state.ledger.slack_streaks,
+                        &mut state.ledger,
+                        None,
                         muts.det_clock,
                     )?;
-                    if compacted {
+                    if deactivation.compacted {
                         aging::reapply_trail_fixings_to_lp(prob, muts.root_trail, muts.lp)?;
-                        aging::resync_ledger(
+                        state.ledger.resync_after_compaction(
                             muts.lp,
                             muts.cut_pool,
-                            &mut state.ledger,
                             muts.det_clock,
                         );
                     }
-                    if deactivated_in_lp > 0 {
+                    if deactivation.dropped > 0 {
                         state.last_primals = None;
                         match purge::resolve_after_purge(
                             purge::PurgeResolveEnv {

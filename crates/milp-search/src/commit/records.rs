@@ -8,9 +8,9 @@ use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{conflict, estimate, metrics};
 
-use super::cache;
-use crate::branch::{self, eval, pseudocost, reduced_costs, store};
-use crate::{self as search, epoch, node_tasks};
+use super::{cache, open_work};
+use crate::branch::{self, pseudocost, reduced_costs, store};
+use crate::{self as search, node_tasks};
 
 /// Shared `Arc<T>` table paired with its monotonic revision and last writing worker sequence.
 pub(crate) struct VersionedTable<T> {
@@ -46,13 +46,11 @@ pub(crate) struct GlobalFixingsState {
     pub(crate) orig_fixings: Vec<reduced_costs::GlobalFixing>,
 }
 
-/// Open frontier, node allocator, paused tasks, size estimator, and leaf-closure proof flag.
+/// Open work, node allocator, and size estimator of the search tree.
 pub(crate) struct SearchTreeState {
-    pub(crate) frontier: store::FrontierQueue,
+    pub(crate) open: open_work::OpenWork,
     pub(crate) node_allocator: store::NodeAllocator,
-    pub(crate) paused_tasks: Vec<epoch::PausedNodeRecord>,
     pub(crate) tree_estimate: estimate::TreeEstimator,
-    pub(crate) leaf_closure_proof: eval::LeafClosureProof,
 }
 
 /// Incumbent record/pool, global dual bound, held levels, solution counter, and candidate ray.

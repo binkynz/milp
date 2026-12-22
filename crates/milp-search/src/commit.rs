@@ -12,12 +12,13 @@ use milp_model::policy;
 
 mod cache;
 pub(crate) mod epoch;
+pub(crate) mod open_work;
 pub(crate) mod polish;
 pub(crate) mod records;
 pub(crate) mod verify;
 
 use crate as search;
-use crate::branch::{self, eval, pseudocost, reduced_costs, state, store};
+use crate::branch::{self, pseudocost, reduced_costs, state, store};
 
 /// Mutable coordinator-owned shared search state conserved across barrier commits.
 pub(crate) struct CoordinatorState {
@@ -57,11 +58,9 @@ impl CoordinatorState {
                 orig_fixings: Vec::new(),
             },
             tree: records::SearchTreeState {
-                frontier: init.frontier,
+                open: open_work::OpenWork::new(init.frontier),
                 node_allocator: allocator,
-                paused_tasks: Vec::new(),
                 tree_estimate: estimate::TreeEstimator::default(),
-                leaf_closure_proof: eval::LeafClosureProof::Proven,
             },
             primal_dual: records::PrimalDualState {
                 incumbent: init.incumbent,
@@ -86,10 +85,7 @@ impl CoordinatorState {
     /// Returns `true` if any closed integral leaf lacked a confirmed dual bound.
     #[must_use]
     pub(crate) const fn has_unproved_leaf_closure(&self) -> bool {
-        matches!(
-            self.tree.leaf_closure_proof,
-            eval::LeafClosureProof::Unproved
-        )
+        self.tree.open.has_unproved_leaf()
     }
 
     /// Returns the cached active global fixings slice for `active_level`, recomputing only
@@ -98,11 +94,7 @@ impl CoordinatorState {
         &self,
         active_level: problem::objective::LevelId,
     ) -> Arc<Vec<reduced_costs::GlobalFixing>> {
-        let mut guard = self
-            .fixings
-            .active_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = search::lock_unpoisoned(&self.fixings.active_cache);
         if let Some(cached) = guard.as_ref()
             && cached.level == active_level
             && cached.rev == self.fixings.rev
@@ -124,23 +116,12 @@ impl CoordinatorState {
 
     /// Tree still open, frontier nodes plus paused worker tasks, as the estimator sees it.
     pub(crate) fn open_frontier(&self) -> estimate::FrontierView {
-        let mut frontier = estimate::FrontierView {
-            weight: self.tree.frontier.open_weight(),
-            bounds: self.tree.frontier.open_bounds(),
-            incumbent: self
-                .primal_dual
+        self.tree.open.frontier_view(
+            self.primal_dual
                 .incumbent
                 .as_ref()
                 .map(|inc| inc.point.objective.to_f64_lossy()),
-        };
-        for p in &self.tree.paused_tasks {
-            frontier.insert(
-                p.node.tree.depth,
-                estimate::bound_value(p.node.bound.lower.as_ref()),
-            );
-        }
-
-        frontier
+        )
     }
 
     /// Closes the tree at a proof (optimality or infeasibility) at `cumulative_sub_ticks`: the
@@ -762,7 +743,7 @@ mod tests {
                 // Half have lower bound >= incumbent (dominated), half < incumbent (open).
                 let lb = if i % 2 == 0 { 12_i64 } else { 4_i64 };
                 node.bound.lower = Some(number::Rational::from(lb));
-                coord.tree.paused_tasks.push(epoch::PausedNodeRecord {
+                coord.tree.open.push_paused(epoch::PausedNodeRecord {
                     task: store::PausedTask::new(
                         clock::WorkerId::new(0),
                         node.id,
@@ -817,7 +798,7 @@ mod tests {
             .expect("commit");
 
             assert!(
-                coord.tree.paused_tasks.iter().all(|p| {
+                coord.tree.open.paused().iter().all(|p| {
                     p.node
                         .bound
                         .lower
@@ -826,7 +807,7 @@ mod tests {
                 }),
                 "paused_count={paused_count}"
             );
-            assert_eq!(coord.tree.paused_tasks.len(), paused_count / 2);
+            assert_eq!(coord.tree.open.paused().len(), paused_count / 2);
         }
     }
 }

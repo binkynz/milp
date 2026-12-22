@@ -33,28 +33,7 @@ pub(super) fn remap_restarted_frontier(
             .or_insert_with(|| node_allocator.next_id())
     };
     while let Some(node) = frontier.pop_next() {
-        let mut tree = node.tree;
-        let fresh_id = remap_id(node.id);
-        let mut rebuilt_lineage = space::node::Lineage::default();
-        for old_lin_id in tree.lineage.ids() {
-            let mapped_id = remap_id(old_lin_id);
-            rebuilt_lineage = if rebuilt_lineage.is_empty() {
-                space::node::Lineage::root(mapped_id)
-            } else {
-                rebuilt_lineage.child(mapped_id)
-            };
-        }
-        if rebuilt_lineage.is_empty() {
-            rebuilt_lineage = space::node::Lineage::root(fresh_id);
-        }
-        tree.generation = generation;
-        tree.parent = tree.parent.map(&mut remap_id);
-        tree.lineage = rebuilt_lineage;
-        let mut fresh = store::StoredNode::new(fresh_id, tree, node.bound, node.payload.deltas);
-        fresh.payload.basis = node.payload.basis;
-        fresh.payload.branch_lp_value = node.payload.branch_lp_value;
-        fresh.payload.completion_basis = node.payload.completion_basis;
-        restarted_frontier.push(fresh);
+        restarted_frontier.push(node.remap_node_ids(generation, &mut remap_id));
     }
 
     restarted_frontier
@@ -475,7 +454,7 @@ pub(super) fn restart_allowed(
 ) -> bool {
     mip_policy.execution.restart_rule != policy::RestartRule::Off
         && !cert_policy::CertificationPolicy::from_policy(mip_policy.cert).emit_vipr_certificate
-        && !coord.tree.frontier.is_empty()
+        && coord.tree.open.queued_len() > 0
         && restarts_done < mip_policy.search.epoch.restart.max_restarts.get()
 }
 
@@ -522,7 +501,7 @@ pub(super) fn fixing_restart_decision(
         super::RestartDecision::RestartRoot
     } else if valid_fixings > 0
         && (high_fixings
-            || super::execute::eq_row_ratio_pm(prob)
+            || search::eq_row_ratio_pm(prob)
                 >= mip_policy.search.epoch.restart.eq_ratio_per_mille.get())
     {
         super::RestartDecision::CleanFrontier

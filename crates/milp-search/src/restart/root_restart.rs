@@ -14,7 +14,7 @@ use milp_presolve::postsolve;
 use super::execute;
 use super::finalize;
 use crate as search;
-use crate::branch::{pseudocost, reduced_costs, state, store, trail};
+use crate::branch::{reduced_costs, state, store, trail};
 use crate::{barrier, commit, coordinator, root};
 
 /// Outcome of [`apply_clean_frontier_restart`].
@@ -160,13 +160,9 @@ pub(crate) fn apply_root_restart(
     let col_map = |old_col| restarted_column(ctx_arc, &new_ctx, old_col);
     coord.tables.pseudocosts.table = Arc::new(coord.tables.pseudocosts.table.remapped(col_map));
     coord.tables.pseudocosts.rev = coord.tables.pseudocosts.rev.saturating_add(1);
-    coord.tables.pending_pseudocosts = match coordinator::records::remap_pending_pseudocosts(
-        std::mem::take(&mut coord.tables.pending_pseudocosts),
-        col_map,
-    ) {
-        Some(mapped) => mapped,
-        None => pseudocost::PendingPseudocostUpdates::new(),
-    };
+    coord.tables.pending_pseudocosts = std::mem::take(&mut coord.tables.pending_pseudocosts)
+        .remap_columns(col_map)
+        .unwrap_or_default();
     *ctx_arc = new_ctx;
 
     coord.fixings.table = reduced_costs::GlobalFixingTable::new();
@@ -179,7 +175,7 @@ pub(crate) fn apply_root_restart(
     );
     coord.tables.clauses.rev = coord.tables.clauses.rev.saturating_add(1);
     coord.tables.clauses.last_writer = None;
-    coord.tree.paused_tasks.clear();
+    coord.tree.open.clear_paused();
     coord.snapshots.last_primals = None;
     coord.snapshots.last_frac_snapshot = None;
     coord.snapshots.last_frac_snapshot_rev = 0;
@@ -319,7 +315,10 @@ pub(crate) fn run_restarted_root(
             dual_bound,
             root_reduced_costs,
         } => {
-            coord.tree.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+            coord
+                .tree
+                .open
+                .restart_with(store::FrontierQueue::new(mip_policy.branch.node_selection));
             barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
             barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
             (
@@ -333,8 +332,10 @@ pub(crate) fn run_restarted_root(
             )
         }
         root::RootStageOutcome::Unbounded { ray, incumbent } => {
-            coord.tree.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-            coord.tree.paused_tasks.clear();
+            coord
+                .tree
+                .open
+                .restart_with(store::FrontierQueue::new(mip_policy.branch.node_selection));
             coord.primal_dual.candidate_ray =
                 ray.or_else(|| coord.primal_dual.candidate_ray.take());
             coord.primal_dual.best_dual_bound = None;
@@ -374,12 +375,13 @@ pub(crate) fn run_restarted_root(
         }
         root::RootStageOutcome::ReadyForTree(ready) => {
             let ready = *ready;
-            coord.tree.frontier = finalize::remap_restarted_frontier(
+            let frontier = finalize::remap_restarted_frontier(
                 ready.frontier,
                 &mut coord.tree.node_allocator,
                 coord.restart.generation,
                 mip_policy.branch.node_selection,
             );
+            coord.tree.open.restart_with(frontier);
             barrier_runner.reseed_from_root(
                 ctx_arc,
                 barrier::RootSeed {
@@ -424,7 +426,7 @@ pub(crate) fn run_restarted_root(
     coord.primal_dual.incumbent = merged;
     coord
         .tree
-        .frontier
+        .open
         .sync_selection_context(store::SelectionContext {
             incumbent_obj: coord
                 .primal_dual
@@ -474,8 +476,10 @@ fn close_under_cutoff(
     {
         coord.primal_dual.best_dual_bound = Some(inc.point.objective.clone());
     }
-    coord.tree.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-    coord.tree.paused_tasks.clear();
+    coord
+        .tree
+        .open
+        .restart_with(store::FrontierQueue::new(mip_policy.branch.node_selection));
     RootRestartOutcome::Closed
 }
 
@@ -495,7 +499,7 @@ fn reset_bare_root(
         (b, cur) => b.or(cur),
     };
     frontier.push(r_node);
-    coord.tree.frontier = frontier;
+    coord.tree.open.restart_with(frontier);
 }
 
 /// Maps a column of the pre-restart reduced space onto the restarted one when both keep it as
@@ -588,8 +592,7 @@ pub(crate) fn apply_clean_frontier_restart(
     r_node.payload.basis = root_basis.cloned();
     restarted_frontier.push(r_node);
 
-    coord.tree.frontier = restarted_frontier;
-    coord.tree.paused_tasks.clear();
+    coord.tree.open.restart_with(restarted_frontier);
     coord.snapshots.last_frac_snapshot = None;
     coord.snapshots.last_rens_frac_snapshot_rev = coord.snapshots.last_frac_snapshot_rev;
 

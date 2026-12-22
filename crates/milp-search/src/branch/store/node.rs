@@ -166,6 +166,80 @@ impl StoredNode {
         self
     }
 
+    /// Rewrites every node identifier through `remap_id` (own id, then lineage from the root down,
+    /// then parent) and stamps `generation`, preserving everything else.
+    ///
+    /// Queue-internal ordering keys reset; [`super::FrontierQueue::push`] recomputes them.
+    #[must_use]
+    pub(crate) fn remap_node_ids(
+        self,
+        generation: u64,
+        mut remap_id: impl FnMut(space_node::NodeId) -> space_node::NodeId,
+    ) -> Self {
+        // Exhaustive on purpose: a new field must state whether it holds node identifiers.
+        let Self {
+            id,
+            tree:
+                NodeTreeMeta {
+                    depth,
+                    generation: _,
+                    lineage,
+                    parent,
+                    last_branch_col,
+                },
+            bound:
+                NodeBoundMeta {
+                    lower,
+                    estimate,
+                    parent_lp_obj,
+                },
+            payload:
+                NodePayload {
+                    deltas,
+                    basis,
+                    branch_lp_value,
+                    completion_basis,
+                },
+            proj_bits: _,
+            dfs_seq: _,
+        } = self;
+        let id = remap_id(id);
+        let lineage = lineage
+            .ids()
+            .map(&mut remap_id)
+            .fold(None, |chain: Option<space_node::Lineage>, mapped| {
+                Some(chain.map_or_else(
+                    || space_node::Lineage::root(mapped),
+                    |above| above.child(mapped),
+                ))
+            })
+            .unwrap_or_else(|| space_node::Lineage::root(id));
+
+        Self {
+            id,
+            tree: NodeTreeMeta {
+                depth,
+                generation,
+                lineage,
+                parent: parent.map(remap_id),
+                last_branch_col,
+            },
+            bound: NodeBoundMeta {
+                lower,
+                estimate,
+                parent_lp_obj,
+            },
+            payload: NodePayload {
+                deltas,
+                basis,
+                branch_lp_value,
+                completion_basis,
+            },
+            proj_bits: 0,
+            dfs_seq: 0,
+        }
+    }
+
     /// Creates a re-enqueue child node inheriting parent basis and newly appended lazy cuts.
     #[must_use]
     pub fn lazy_child(
@@ -240,5 +314,76 @@ impl PausedTask {
             generation,
             kind,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::column;
+    use milp_core::space::node as space_node;
+    use milp_exact::number;
+
+    #[test]
+    fn remap_rewrites_every_id_and_keeps_all_other_fields() {
+        for depth in [0_u32, 1, 8] {
+            let id_at = |seq: u32| space_node::NodeId::new(0, u64::from(seq));
+            let lineage = (1..=depth).fold(space_node::Lineage::root(id_at(0)), |chain, seq| {
+                chain.child(id_at(seq))
+            });
+            let mut node = super::StoredNode::new(
+                id_at(depth),
+                super::NodeTreeMeta {
+                    depth,
+                    generation: 3,
+                    lineage,
+                    parent: depth.checked_sub(1).map(id_at),
+                    last_branch_col: Some(column::Id::new(5)),
+                },
+                super::NodeBoundMeta {
+                    lower: Some(number::Rational::from(7_i64)),
+                    estimate: number::Rational::from(9_i64),
+                    parent_lp_obj: Some(6.5),
+                },
+                Vec::new(),
+            )
+            .with_branch_lp_value(Some(0.5));
+            node.proj_bits = 11;
+            node.dfs_seq = 12;
+
+            let mut seen = Vec::new();
+            let shift = |id: space_node::NodeId| space_node::NodeId::new(4, id.sequence() + 100);
+            let out = node.clone().remap_node_ids(8, |id| {
+                seen.push(id);
+                shift(id)
+            });
+
+            assert_eq!(out.id, shift(node.id));
+            assert_eq!(out.tree.parent, node.tree.parent.map(shift));
+            assert_eq!(
+                out.tree.lineage.ids().collect::<Vec<_>>(),
+                node.tree.lineage.ids().map(shift).collect::<Vec<_>>()
+            );
+            assert_eq!(out.tree.generation, 8);
+            assert_eq!((out.proj_bits, out.dfs_seq), (0, 0));
+            assert_eq!(out.tree.depth, node.tree.depth);
+            assert_eq!(out.tree.last_branch_col, node.tree.last_branch_col);
+            assert_eq!(out.bound, node.bound);
+            assert_eq!(out.payload, node.payload);
+
+            // Fresh ids are allocated in call order: own id, lineage from the root, parent.
+            let mut order = vec![node.id];
+            order.extend(node.tree.lineage.ids());
+            order.extend(node.tree.parent);
+            assert_eq!(seen, order);
+        }
+    }
+
+    #[test]
+    fn remap_roots_an_empty_lineage_at_the_fresh_id() {
+        let mut node = super::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+        node.tree.lineage = space_node::Lineage::default();
+        let fresh = space_node::NodeId::new(2, 9);
+        let out = node.remap_node_ids(1, |_| fresh);
+        assert_eq!(out.tree.lineage, space_node::Lineage::root(fresh));
     }
 }

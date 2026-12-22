@@ -129,6 +129,61 @@ impl PendingPseudocostUpdates {
         self.cooldown_steps = self.cooldown_steps.saturating_add(other.cooldown_steps);
     }
 
+    /// Rewrites every column through `remap`, dropping entries it maps to `None`. Returns `None`
+    /// when nothing remains to apply.
+    #[must_use]
+    pub(crate) fn remap_columns(
+        self,
+        mut remap: impl FnMut(column::Id) -> Option<column::Id>,
+    ) -> Option<Self> {
+        // Exhaustive on purpose: a new buffer must state whether it holds columns.
+        let Self {
+            observations,
+            conflict_bumps,
+            inference_bumps,
+            sb_rounds,
+            cooldown_steps,
+        } = self;
+        let observations: Vec<_> = observations
+            .into_iter()
+            .filter_map(|obs| {
+                let PseudocostObservation {
+                    col,
+                    dir,
+                    unit_gain_ppm,
+                    probe_work_sub_ticks,
+                } = obs;
+                Some(PseudocostObservation {
+                    col: remap(col)?,
+                    dir,
+                    unit_gain_ppm,
+                    probe_work_sub_ticks,
+                })
+            })
+            .collect();
+        let conflict_bumps: Vec<_> = conflict_bumps
+            .into_iter()
+            .filter_map(|(col, bump)| Some((remap(col)?, bump)))
+            .collect();
+        let inference_bumps: Vec<_> = inference_bumps
+            .into_iter()
+            .filter_map(|(col, bump)| Some((remap(col)?, bump)))
+            .collect();
+        let drained = observations.is_empty()
+            && conflict_bumps.is_empty()
+            && inference_bumps.is_empty()
+            && sb_rounds.is_empty()
+            && cooldown_steps == 0;
+
+        (!drained).then_some(Self {
+            observations,
+            conflict_bumps,
+            inference_bumps,
+            sb_rounds,
+            cooldown_steps,
+        })
+    }
+
     /// Applies and drains all buffered updates into `table` in canonical column/event order.
     pub fn flush_into(
         &mut self,
@@ -193,6 +248,40 @@ mod tests {
     use milp_model::policy;
 
     use crate::branch::{self, pseudocost};
+
+    #[test]
+    fn remap_columns_moves_kept_entries_and_reports_an_emptied_buffer() {
+        let obs = |slot: u32| pseudocost::PseudocostObservation {
+            col: column::Id::new(slot),
+            dir: branch::BranchDirection::Up,
+            unit_gain_ppm: 7,
+            probe_work_sub_ticks: 3,
+        };
+        let id = column::Id::new;
+        let mut pending = pseudocost::PendingPseudocostUpdates::new();
+        pending.observations = vec![obs(2), obs(1), obs(4)];
+        pending.conflict_bumps = vec![(id(1), 0.5), (id(0), 1.5)];
+        pending.inference_bumps = vec![(id(6), 9), (id(3), 8)];
+        pending.sb_rounds = vec![branch::SbRoundOutcome::ZeroGain];
+        pending.cooldown_steps = 2;
+
+        // Even columns move to half their slot; odd ones are dropped.
+        let halve = |col: column::Id| col.get().is_multiple_of(2).then(|| id(col.get() / 2));
+        let out = pending.clone().remap_columns(halve).expect("kept entries");
+        assert_eq!(out.observations, vec![obs(1), obs(2)]);
+        assert_eq!(out.conflict_bumps, vec![(id(0), 1.5)]);
+        assert_eq!(out.inference_bumps, vec![(id(3), 9)]);
+        assert_eq!(out.sb_rounds, pending.sb_rounds);
+        assert_eq!(out.cooldown_steps, 2);
+
+        // Column-free state alone keeps the buffer alive.
+        let rest = pending.clone().remap_columns(|_| None).expect("rounds");
+        assert_eq!(rest.cooldown_steps, 2);
+        pending.sb_rounds.clear();
+        assert!(pending.clone().remap_columns(|_| None).is_some());
+        pending.cooldown_steps = 0;
+        assert_eq!(pending.remap_columns(|_| None), None);
+    }
 
     fn entry_from_means(
         down_mean_ppm: u64,

@@ -139,7 +139,7 @@ pub(super) fn select_surviving_tables(
     keep_reduced: bool,
     clone_state: crate::holds::LexWorkingClone,
     fixings_table: &branch::reduced_costs::GlobalFixingTable,
-    active_level: milp_core::problem::objective::LevelId,
+    active_level: problem::objective::LevelId,
 ) -> SurvivingTables {
     if keep_reduced {
         SurvivingTables {
@@ -161,32 +161,23 @@ pub(super) fn select_surviving_tables(
 }
 
 pub(crate) fn run_bounded_symmetry(
-    problem: &milp_core::problem::Problem,
+    problem: &problem::Problem,
     mip_policy: &milp_model::policy::MipPolicy,
     remaining_cap: Option<u64>,
     cancel: Option<&clock::CancelToken>,
     clk: &mut clock::DetClock,
 ) -> Result<milp_sym::SymmetryDetection, crate::SearchError> {
-    if let Some(cap) = remaining_cap {
-        let mut frame = clk.push_stop_frame_sub_ticks(cap.max(1));
-        let det = milp_sym::detect_symmetries(
+    let det = search::with_optional_stop_frame(clk, remaining_cap, |active_clk| {
+        milp_sym::detect_symmetries(
             problem,
             mip_policy.symmetry,
             milp_sym::DetectionContext::default(),
             cancel,
-            frame.clock_mut(),
-        )?;
-        let _ = frame.finish();
-        Ok(det)
-    } else {
-        Ok(milp_sym::detect_symmetries(
-            problem,
-            mip_policy.symmetry,
-            milp_sym::DetectionContext::default(),
-            cancel,
-            clk,
-        )?)
-    }
+            active_clk,
+        )
+    })?;
+
+    Ok(det)
 }
 
 pub(crate) fn is_column_identity(ps: &postsolve::Postsolve) -> bool {
@@ -205,45 +196,4 @@ pub(crate) fn is_column_identity(ps: &postsolve::Postsolve) -> bool {
         .iter()
         .enumerate()
         .all(|(idx, fate)| matches!(fate, postsolve::Fate::Kept(red) if red.slot() == idx))
-}
-
-pub(crate) fn remap_pending_pseudocosts(
-    pending: branch::pseudocost::PendingPseudocostUpdates,
-    mut remap: impl FnMut(problem::column::Id) -> Option<problem::column::Id>,
-) -> Option<branch::pseudocost::PendingPseudocostUpdates> {
-    let observations = pending
-        .observations
-        .into_iter()
-        .filter_map(|mut obs| {
-            obs.col = remap(obs.col)?;
-            Some(obs)
-        })
-        .collect::<Vec<_>>();
-    let conflict_bumps = pending
-        .conflict_bumps
-        .into_iter()
-        .filter_map(|(col, v)| Some((remap(col)?, v)))
-        .collect::<Vec<_>>();
-    let inference_bumps = pending
-        .inference_bumps
-        .into_iter()
-        .filter_map(|(col, v)| Some((remap(col)?, v)))
-        .collect::<Vec<_>>();
-
-    if observations.is_empty()
-        && conflict_bumps.is_empty()
-        && inference_bumps.is_empty()
-        && pending.sb_rounds.is_empty()
-        && pending.cooldown_steps == 0
-    {
-        return None;
-    }
-
-    Some(branch::pseudocost::PendingPseudocostUpdates {
-        observations,
-        conflict_bumps,
-        inference_bumps,
-        sb_rounds: pending.sb_rounds,
-        cooldown_steps: pending.cooldown_steps,
-    })
 }

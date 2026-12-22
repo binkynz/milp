@@ -425,9 +425,19 @@ pub(crate) fn with_optional_stop_frame_expired<T>(
     stop_sub_ticks: Option<u64>,
     op: impl FnOnce(&mut clock::DetClock) -> T,
 ) -> (T, bool) {
+    with_exact_stop_frame(clk, stop_sub_ticks.map(|limit| limit.max(1)), op)
+}
+
+/// Like [`with_optional_stop_frame_expired`], but a zero `stop_sub_ticks` is honored as an
+/// already expired frame instead of being floored to one sub-tick.
+pub(crate) fn with_exact_stop_frame<T>(
+    clk: &mut clock::DetClock,
+    stop_sub_ticks: Option<u64>,
+    op: impl FnOnce(&mut clock::DetClock) -> T,
+) -> (T, bool) {
     match stop_sub_ticks {
         Some(limit) => {
-            let mut frame = clk.push_stop_frame_sub_ticks(limit.max(1));
+            let mut frame = clk.push_stop_frame_sub_ticks(limit);
             let res = op(frame.clock_mut());
             let expired = frame.is_expired();
             let _ = frame.finish();
@@ -435,6 +445,28 @@ pub(crate) fn with_optional_stop_frame_expired<T>(
         }
         None => (op(clk), false),
     }
+}
+
+/// Locks `mutex`, recovering the guarded value if a panicking holder poisoned it.
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Returns the per-mille share of equality rows among all constraints of `problem`.
+pub(crate) fn eq_row_ratio_pm(problem: &problem::Problem) -> u32 {
+    let total = problem.constraints().len().max(1);
+    let eq = problem
+        .constraints()
+        .linear()
+        .filter(|(_, lin)| {
+            let (lo, hi) = lin.bounds();
+            lo.is_some() && lo == hi
+        })
+        .count();
+
+    u32::try_from(eq.saturating_mul(1_000) / total).unwrap_or(1_000)
 }
 
 /// Evaluates stop conditions on `global_clock` against both `execution.work_limit` and

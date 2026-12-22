@@ -13,8 +13,8 @@ use milp_model::lp_bridge::{basis, session};
 
 /// Single queued cut candidate prepared for batched insertion into an LP session.
 pub(crate) struct QueuedCut {
-    /// Pool row reference when tracked in [`pool::CutPool`].
-    pub(crate) row_ref: Option<row_origin::RowRef>,
+    /// Generation-stamped pool reference when tracked in [`pool::CutPool`].
+    pub(crate) stamped: Option<pool::StampedRowRef>,
     /// Owned cut inequality pending insertion.
     pub(crate) cut: cut::Cut,
     /// `true` for newly separated cuts; `false` for re-activated pool hits.
@@ -23,12 +23,10 @@ pub(crate) struct QueuedCut {
 
 /// Outcome of committing one queued cut batch into an [`session::LpSession`].
 pub(crate) struct AppliedCut {
-    /// Zero-based index among rows actually appended during this batch.
-    pub(crate) mark_offset: usize,
     /// Dynamic row handle assigned by the LP session.
     pub(crate) row_id: basis::DynamicRowId,
-    /// Pool row reference bound to `row_id`, if present.
-    pub(crate) row_ref: Option<row_origin::RowRef>,
+    /// Generation-stamped pool reference bound to `row_id`, if present.
+    pub(crate) stamped: Option<pool::StampedRowRef>,
     /// Underlying cut inequality that entered the LP.
     pub(crate) cut: cut::Cut,
     /// `true` when the cut originated from `accepted` rather than `pool_hits`.
@@ -162,16 +160,16 @@ pub(crate) fn collect_bounded_batch(
         }
         nnz_added = nnz_added.saturating_add(nnz);
         batch.push(QueuedCut {
-            row_ref: Some(hit.row_ref),
+            stamped: Some(*hit),
             cut: hit_cut,
             is_new: false,
         });
     }
 
     for (idx, cut_obj) in accepted.iter().enumerate() {
-        let row_ref = pool_refs.get(idx).map(|s| s.row_ref).or_else(|| {
+        let stamped = pool_refs.get(idx).copied().or_else(|| {
             if insert_missing {
-                cut_pool.insert(cut_obj.clone()).map(|s| s.row_ref)
+                cut_pool.insert(cut_obj.clone())
             } else {
                 None
             }
@@ -180,14 +178,14 @@ pub(crate) fn collect_bounded_batch(
         if nnz_added.saturating_add(nnz) > nnz_cap {
             continue;
         }
-        if let Some(rref) = row_ref
-            && !accept_ref(rref)
+        if let Some(stamped) = stamped
+            && !accept_ref(stamped.row_ref)
         {
             continue;
         }
         nnz_added = nnz_added.saturating_add(nnz);
         batch.push(QueuedCut {
-            row_ref,
+            stamped,
             cut: cut_obj.clone(),
             is_new: true,
         });
@@ -217,21 +215,17 @@ pub(crate) fn append_and_bind(
         Err(err) => return Err(err),
     };
     let mut applied = Vec::with_capacity(appended.len());
-    let mut mark_offset = 0_usize;
     for (maybe_id, item) in appended.into_iter().zip(batch) {
         let Some(row_id) = maybe_id else {
             continue;
         };
-        let cur_offset = mark_offset;
-        mark_offset = mark_offset.saturating_add(1);
-        if let Some(rref) = item.row_ref {
-            lp.set_dynamic_cut_ref(row_id, rref);
-            cut_pool.mark_active(rref);
+        if let Some(stamped) = item.stamped {
+            lp.set_dynamic_cut_ref(row_id, stamped.row_ref);
+            cut_pool.mark_active(stamped.row_ref);
         }
         applied.push(AppliedCut {
-            mark_offset: cur_offset,
             row_id,
-            row_ref: item.row_ref,
+            stamped: item.stamped,
             cut: item.cut,
             is_new: item.is_new,
         });

@@ -8,6 +8,7 @@ use milp_model::kernel::{conflict, metrics, model, structure, trail as kernel_tr
 use milp_model::lp_bridge::{basis, session};
 
 use super::sync;
+use crate as search;
 use crate::branch::{self, eval, explain, pseudocost, select, spawn, store, trail};
 
 pub(super) const INFER_DYNAMIC_CAP_PPM: u64 = 500_000;
@@ -39,12 +40,9 @@ pub(super) fn propagate_node_with_stop(
         &mut worker.pending,
         clauses,
     );
-    if let Some(rem) = prop_stop {
-        let mut stop_guard = worker.runtime.clock.push_stop_frame_sub_ticks(rem);
-        explain::tighten_and_propagate_node(&mut prop_st, stop_guard.clock_mut())
-    } else {
-        explain::tighten_and_propagate_node(&mut prop_st, &mut worker.runtime.clock)
-    }
+    search::with_optional_stop_frame(&mut worker.runtime.clock, prop_stop, |active_clk| {
+        explain::tighten_and_propagate_node(&mut prop_st, active_clk)
+    })
 }
 
 pub(super) fn solve_relax_with_stop(
@@ -65,26 +63,16 @@ pub(super) fn solve_relax_with_stop(
         &mut worker.policies.cut_scheduler,
         &mut worker.scratch.cut_round,
     );
-    if let Some(rem) = lp_stop {
-        let mut stop_guard = worker.runtime.clock.push_stop_frame_sub_ticks(rem);
+    search::with_optional_stop_frame(&mut worker.runtime.clock, lp_stop, |active_clk| {
         eval::solve_relaxation_with_tree_cuts_and_basis(
             relax_req,
             &worker.relaxation.trail,
             &mut worker.relaxation.lp,
             relax_targets,
             cut_state,
-            stop_guard.clock_mut(),
+            active_clk,
         )
-    } else {
-        eval::solve_relaxation_with_tree_cuts_and_basis(
-            relax_req,
-            &worker.relaxation.trail,
-            &mut worker.relaxation.lp,
-            relax_targets,
-            cut_state,
-            &mut worker.runtime.clock,
-        )
-    }
+    })
 }
 
 pub(super) fn is_node_bound_dominated(

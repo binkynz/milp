@@ -68,22 +68,14 @@ pub(super) fn run_opening_pass1(
     }));
     let warm_req =
         root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), warm_cap);
-    let warm_out = if let Some(rem) = global_rem {
-        let mut stop_guard = targets.det_clock.push_stop_frame_sub_ticks(rem.max(1));
+    let warm_out = search::with_optional_stop_frame(targets.det_clock, global_rem, |active_clk| {
         targets.primary_lp.presolve_warm_start(
             warm_req,
             ctx.objective.active_slot,
             cancel,
-            stop_guard.clock_mut(),
-        )?
-    } else {
-        targets.primary_lp.presolve_warm_start(
-            warm_req,
-            ctx.objective.active_slot,
-            cancel,
-            targets.det_clock,
-        )?
-    };
+            active_clk,
+        )
+    })?;
     targets.delta.simplex_pivots = targets
         .delta
         .simplex_pivots
@@ -191,16 +183,10 @@ pub(super) fn run_opening_pass1(
         let polish_req =
             root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), polish_cap);
         let t_polish = targets.det_clock.spent_sub_ticks();
-        let out = if let Some(rem) = global_rem.map(|g| g.saturating_sub(warm_spent).max(1)) {
-            let mut stop_guard = targets.det_clock.push_stop_frame_sub_ticks(rem);
-            targets
-                .primary_lp
-                .solve(polish_req, cancel, stop_guard.clock_mut())?
-        } else {
-            targets
-                .primary_lp
-                .solve(polish_req, cancel, targets.det_clock)?
-        };
+        let polish_rem = global_rem.map(|g| g.saturating_sub(warm_spent));
+        let out = search::with_optional_stop_frame(targets.det_clock, polish_rem, |active_clk| {
+            targets.primary_lp.solve(polish_req, cancel, active_clk)
+        })?;
         targets.delta.lp_solves = targets.delta.lp_solves.saturating_add(1);
         targets.delta.simplex_pivots = targets
             .delta

@@ -206,11 +206,11 @@ pub(crate) fn run_node_cut_round_with_controller(
             let applied = cut_apply::append_and_bind(lp, cut_pool, batch)
                 .map_err(branch::BranchError::Session)?;
             for item in applied {
-                let Some(rref) = item.row_ref else {
+                let Some(stamped) = item.stamped else {
                     continue;
                 };
                 let cut_ref = &item.cut;
-                out.applied_cut_refs.push(rref);
+                out.applied_cut_refs.push(stamped.row_ref);
                 round_applied_any = true;
                 stats.applied_total = stats.applied_total.saturating_add(1);
                 stats.nnz_applied = stats.nnz_applied.saturating_add(cut_ref.support());

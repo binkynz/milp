@@ -1,8 +1,6 @@
 //! End-of-root cut purge, re-solve transitions, and monotone root dual-bound polishing.
 
-use std::collections::BTreeMap;
-
-use milp_core::{clock, row_origin};
+use milp_core::clock;
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::metrics;
@@ -31,63 +29,32 @@ pub(super) fn purge_basic_and_slack_root_cuts_at_exit(
         Option<&clock::CancelToken>,
     ),
 ) -> Result<ExitPurgeOutcome, search::SearchError> {
-    if state.ledger.applied_order.is_empty() {
+    if state.ledger.is_empty() {
         return Ok(ExitPurgeOutcome::Continue);
     }
     let (det_clock, global_clock, delta, cancel) = clock_ctx;
     let lp_age = env.mip_policy.cuts.tail_off.stagnation_rounds.get().max(4);
-    let dyn_statuses: BTreeMap<basis::DynamicRowId, basis::BasisStatus> =
-        lp.dynamic_row_statuses().into_iter().collect();
-    det_clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(
-            state
-                .ledger
-                .applied_order
-                .len()
-                .saturating_add(dyn_statuses.len()),
-        )
-        .unwrap_or(u64::MAX),
-    );
-
-    let mut purge_ids: Vec<(basis::DynamicRowId, row_origin::RowRef)> = Vec::new();
-    let mut kept_order = Vec::with_capacity(state.ledger.applied_order.len());
+    let statuses = state.ledger.basis_statuses(lp, det_clock);
     let mut all_basic_only = true;
-    for &(mark, dyn_id, rref) in &state.ledger.applied_order {
-        let status = dyn_statuses.get(&dyn_id).copied();
-        let is_basic = status == Some(basis::BasisStatus::Basic);
-        let is_stale = cut_pool.entry(rref).is_none()
-            || state.ledger.slack_streaks.get(&rref).copied().unwrap_or(0) >= lp_age;
-        if is_basic || is_stale {
-            if !is_basic {
-                all_basic_only = false;
-            }
-            purge_ids.push((dyn_id, rref));
-        } else {
-            kept_order.push((mark, dyn_id, rref));
-        }
-    }
-
-    if purge_ids.is_empty() {
+    let purged = state
+        .ledger
+        .deactivate_and_sync(lp, cut_pool, |row, pool| {
+            let is_basic = statuses.get(&row.row_id).copied() == Some(basis::BasisStatus::Basic);
+            let drop = is_basic || row.is_stale(pool, lp_age);
+            all_basic_only &= is_basic || !drop;
+            drop
+        })?;
+    if purged.dropped == 0 {
         return Ok(ExitPurgeOutcome::Continue);
     }
-
-    let ids_only: Vec<basis::DynamicRowId> = purge_ids.iter().map(|&(id, _)| id).collect();
-    let mark_before = lp.dynamic_cut_mark();
-    lp.deactivate_dynamic_cuts(&ids_only)?;
-    let compacted = lp.dynamic_cut_mark() < mark_before;
-    state.ledger.applied_order = kept_order;
-    for (dyn_id, rref) in purge_ids {
-        state.ledger.applied_dyn_rows.remove(&dyn_id);
-        state.ledger.slack_streaks.remove(&rref);
-        cut_pool.mark_dormant(rref);
-    }
-    if compacted {
+    if purged.compacted {
         aging::reapply_trail_fixings_to_lp(&env.ctx.problems.problem, root_trail, lp)?;
-        aging::resync_ledger(lp, cut_pool, &mut state.ledger, det_clock);
+        state
+            .ledger
+            .resync_after_compaction(lp, cut_pool, det_clock);
     }
 
-    if !all_basic_only || compacted || state.last_primals.is_none() {
+    if !all_basic_only || purged.compacted || state.last_primals.is_none() {
         state.last_primals = None;
         match resolve_after_purge(
             env,
@@ -411,7 +378,7 @@ mod tests {
     use milp_model::lp_bridge::session;
     use milp_model::policy;
 
-    use super::super::{phase, prepare, resolve_step};
+    use super::super::{ledger, phase, prepare, resolve_step};
     use crate::branch::{reduced_costs, state, store, trail};
 
     fn sample_cut_loop_fixture(
@@ -482,7 +449,7 @@ mod tests {
             },
             sync_phase: phase::RootCutSyncPhase::Steady,
             best_reduced_costs: None,
-            ledger: phase::AppliedCutLedger::default(),
+            ledger: ledger::RootCutLedger::default(),
         };
         (
             ctx,

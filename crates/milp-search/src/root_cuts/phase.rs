@@ -1,10 +1,4 @@
-//! Explicit synchronization phase, counters, and applied-cut ledger backing
-//! [`super::ResumableRootCutLoopState`].
-
-use std::collections::BTreeMap;
-
-use milp_core::row_origin;
-use milp_model::lp_bridge::basis;
+//! Explicit synchronization phase and counters backing [`super::ResumableRootCutLoopState`].
 
 /// Explicit state machine replacing independent synchronization booleans and deferred-purge work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,14 +35,6 @@ pub(crate) struct RootCutCounters {
     pub(crate) rounds_done: u32,
     pub(crate) applied_refs_total: usize,
     pub(crate) lazy_rounds_done: u32,
-}
-
-/// Ledger tracking dynamic LP rows, insertion order, and consecutive slack streaks.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct AppliedCutLedger {
-    pub(crate) applied_dyn_rows: BTreeMap<basis::DynamicRowId, row_origin::RowRef>,
-    pub(crate) applied_order: Vec<(usize, basis::DynamicRowId, row_origin::RowRef)>,
-    pub(crate) slack_streaks: BTreeMap<row_origin::RowRef, u32>,
 }
 
 /// Tightens separation efficacy and orthogonality thresholds once the cut pool grows oversized.

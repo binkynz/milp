@@ -24,20 +24,9 @@ pub(crate) fn run_bounded_presolve(
 ) -> Result<(presolve_record::Outcome, u64), search::SearchError> {
     let (global_clock, pre_clk) = clocks;
     let t_pre = pre_clk.spent_sub_ticks();
-    let out = if let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock) {
-        let mut frame = pre_clk.push_stop_frame_sub_ticks(rem);
-        let res = presolve::Presolve::run_with_ablation(
-            problem,
-            presolve_pol,
-            acceptance,
-            None,
-            cancel,
-            ablation,
-            frame.clock_mut(),
-        )?;
-        let _ = frame.finish();
-        res
-    } else {
+    let rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+    // A restart may start with no budget left; presolve must then see an expired frame.
+    let (res, _) = search::with_exact_stop_frame(pre_clk, rem, |active_clk| {
         presolve::Presolve::run_with_ablation(
             problem,
             presolve_pol,
@@ -45,9 +34,10 @@ pub(crate) fn run_bounded_presolve(
             None,
             cancel,
             ablation,
-            pre_clk,
-        )?
-    };
+            active_clk,
+        )
+    });
+    let out = res?;
     let spent = pre_clk.spent_sub_ticks().saturating_sub(t_pre);
     let delta = pre_clk.take_delta();
     global_clock.merge_deltas([delta]);
@@ -275,15 +265,4 @@ fn tighten_original_with_fixings(
     };
 
     TightenOutcome::Tightened(Box::new(rebuilt))
-}
-
-pub(super) fn eq_row_ratio_pm(problem: &problem::Problem) -> u32 {
-    let total = problem.constraints().len().max(1);
-    let eq = problem
-        .constraints()
-        .linear()
-        .filter(|(_, lin)| lin.bounds().0.is_some() && lin.bounds().0 == lin.bounds().1)
-        .count();
-
-    u32::try_from(eq.saturating_mul(1_000) / total).unwrap_or(1_000)
 }

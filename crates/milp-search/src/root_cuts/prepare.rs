@@ -51,23 +51,19 @@ pub(super) fn deferred_purge_step(
     } else {
         None
     };
-    let (deactivated_in_lp, compacted) = aging::deactivate_stale_cuts_and_age_pool_with_age(
+    let deactivation = aging::deactivate_stale_cuts_and_age_pool(
         lctx.mip_policy,
         muts.lp,
         muts.cut_pool,
-        (
-            &mut state.ledger.applied_dyn_rows,
-            &mut state.ledger.applied_order,
-            &mut state.ledger.slack_streaks,
-        ),
+        &mut state.ledger,
         lp_age_override,
         muts.det_clock,
     )?;
-    if compacted {
+    if deactivation.compacted {
         aging::reapply_trail_fixings_to_lp(prob, muts.root_trail, muts.lp)?;
         state.sync_phase = phase::RootCutSyncPhase::PendingResyncAfterCompaction;
     }
-    if deactivated_in_lp > 0 {
+    if deactivation.dropped > 0 {
         state.last_primals = None;
         let prev_resync = matches!(
             state.sync_phase,
@@ -108,7 +104,9 @@ pub(super) fn deferred_purge_step(
                     state.last_primals = primals;
                 }
                 if prev_resync {
-                    aging::resync_ledger(muts.lp, muts.cut_pool, &mut state.ledger, muts.det_clock);
+                    state
+                        .ledger
+                        .resync_after_compaction(muts.lp, muts.cut_pool, muts.det_clock);
                 }
                 state.sync_phase = if new_work > 0 {
                     phase::RootCutSyncPhase::PendingPurge { lp_work: new_work }
@@ -256,7 +254,9 @@ pub(super) fn ensure_lp_primals_step(
                 phase::RootCutSyncPhase::PendingResyncAfterCompaction
             ) {
                 state.sync_phase = phase::RootCutSyncPhase::Steady;
-                aging::resync_ledger(muts.lp, muts.cut_pool, &mut state.ledger, muts.det_clock);
+                state
+                    .ledger
+                    .resync_after_compaction(muts.lp, muts.cut_pool, muts.det_clock);
             }
             if let clock::CheckOutcome::Stop(reason) = check {
                 let best_dual_bound = state.root_node.bound.lower.clone();
