@@ -1,0 +1,212 @@
+//! Linear programs with known optima for the interior-point tests.
+
+use rand::{Rng as _, SeedableRng as _};
+
+use milp_core::clock;
+
+use crate::model::{self, builder, column, objective, row, term};
+
+/// Lower and upper side of a column or row; `None` is open.
+pub(super) type Sides = (Option<i64>, Option<i64>);
+
+// Finite stand-in for an open column side; the barrier must never lean on it.
+const STAND_IN: i64 = 1_000_000;
+
+/// A model, its objective, and the optimal value where one is known.
+pub(super) struct Program {
+    pub(super) model: model::Model,
+    pub(super) objective: objective::Id,
+    pub(super) optimum: i64,
+}
+
+pub(super) fn clock() -> clock::DetClock {
+    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
+}
+
+/// The values `order` names, in its order.
+pub(super) fn picked(values: &[f64], order: &[u32]) -> Vec<f64> {
+    order
+        .iter()
+        .map(|&at| *values.get(at as usize).unwrap())
+        .collect()
+}
+
+/// Builds `min cᵀx` over column boxes and row ranges given as sparse lines.
+pub(super) fn program(
+    columns: &[Sides],
+    rows: &[(Vec<(usize, i64)>, Sides)],
+    cost: &[i64],
+    optimum: i64,
+) -> Program {
+    let mut builder = builder::Builder::new();
+    let role = |side: Option<i64>| match side {
+        Some(_) => column::SideRole::Owned,
+        None => column::SideRole::Steering,
+    };
+    let ids: Vec<column::Id> = columns
+        .iter()
+        .map(|&(lower, upper)| {
+            let bounds =
+                column::Bounds::new(lower.unwrap_or(-STAND_IN), upper.unwrap_or(STAND_IN)).unwrap();
+            builder
+                .steered(bounds, column::Steering::of(role(lower), role(upper)))
+                .unwrap()
+        })
+        .collect();
+    let terms = |line: &[(usize, i64)]| {
+        term::Terms::from_values(
+            line.iter()
+                .map(|&(column, value)| (*ids.get(column).unwrap(), value)),
+        )
+        .unwrap()
+    };
+    for (line, sides) in rows {
+        let range = match *sides {
+            (Some(lower), Some(upper)) if lower == upper => row::Range::Equal(lower),
+            (Some(lower), Some(upper)) => row::Range::between(lower, upper).unwrap(),
+            (Some(lower), None) => row::Range::AtLeast(lower),
+            (None, Some(upper)) => row::Range::AtMost(upper),
+            (None, None) => panic!("a row needs a side"),
+        };
+        builder.row(terms(line), range).unwrap();
+    }
+    let cost: Vec<(usize, i64)> = cost
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|c| c.1 != 0)
+        .collect();
+    let (builder, objective) = builder.objective(terms(&cost)).unwrap();
+
+    Program {
+        model: builder.build(),
+        objective,
+        optimum,
+    }
+}
+
+/// Random sparse program built around a complementary primal-dual pair, so its optimum is exact.
+///
+/// Columns cycle through nonnegative, upper-only, boxed, free and fixed ones, and rows through
+/// equalities, both one-sided kinds and two-sided ranges.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Planted {
+    pub(super) rows: usize,
+    pub(super) columns: usize,
+    /// Extra columns with an entry in every row.
+    pub(super) dense: usize,
+    pub(super) seed: u64,
+}
+
+impl Planted {
+    pub(super) fn program(self) -> Program {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(self.seed);
+        let mut lines: Vec<Vec<(usize, i64)>> = vec![Vec::new(); self.rows];
+        let mut sides = Vec::new();
+        let mut value = Vec::new();
+        let mut cost = Vec::new();
+
+        for column in 0..self.columns + self.dense {
+            let covered: Vec<usize> = if column < self.columns {
+                let mut covered: Vec<usize> = vec![column % self.rows];
+                covered.extend((0..2).map(|_| rng.gen_range(0..self.rows)));
+                covered.sort_unstable();
+                covered.dedup();
+                covered
+            } else {
+                (0..self.rows).collect()
+            };
+            for row in covered {
+                let size = rng.gen_range(1..=5);
+                lines
+                    .get_mut(row)
+                    .unwrap()
+                    .push((column, if rng.gen_bool(0.5) { size } else { -size }));
+            }
+            let at = rng.gen_range(-20..=20);
+            let lean = rng.gen_range(1..=9);
+            let tight = rng.gen_bool(0.5);
+            let (side, reduced) = match (column % 5, tight) {
+                (0, true) => ((Some(at), None), lean),
+                (0, false) => ((Some(at - lean), None), 0),
+                (1, true) => ((None, Some(at)), -lean),
+                (1, false) => ((None, Some(at + lean)), 0),
+                (2, true) => ((Some(at), Some(at + 7)), lean),
+                (2, false) => ((Some(at - 3), Some(at)), -lean),
+                (3, _) => ((None, None), 0),
+                _ => ((Some(at), Some(at)), lean - 5),
+            };
+            sides.push(side);
+            value.push(at);
+            cost.push(reduced);
+        }
+
+        let mut rows = Vec::new();
+        for (row, line) in lines.into_iter().enumerate() {
+            let activity: i64 = line
+                .iter()
+                .map(|&(column, entry)| entry * value.get(column).unwrap())
+                .sum();
+            let lean = rng.gen_range(1..=9);
+            let (side, dual) = match (row % 4, rng.gen_bool(0.7)) {
+                (0, _) => ((Some(activity), Some(activity)), lean - 5),
+                (1, true) => ((Some(activity), None), lean),
+                (1, false) => ((Some(activity - lean), None), 0),
+                (2, true) => ((None, Some(activity)), -lean),
+                (2, false) => ((None, Some(activity + lean)), 0),
+                (_, true) => ((Some(activity), Some(activity + 11)), lean),
+                (_, false) => ((Some(activity - 11), Some(activity)), -lean),
+            };
+            for &(column, entry) in &line {
+                *cost.get_mut(column).unwrap() += dual * entry;
+            }
+            rows.push((line, side));
+        }
+        let optimum = cost.iter().zip(&value).map(|(cost, at)| cost * at).sum();
+
+        program(&sides, &rows, &cost, optimum)
+    }
+}
+
+/// Balanced transportation program whose unit costs all tie, so every vertex is degenerate.
+pub(super) fn transport(plants: usize, markets: usize, demand: i64) -> Program {
+    let supply = |plant: usize| {
+        (0..markets)
+            .map(|market| (plant * markets + market, 1))
+            .collect::<Vec<(usize, i64)>>()
+    };
+    let mut rows: Vec<(Vec<(usize, i64)>, Sides)> = (0..plants)
+        .map(|plant| (supply(plant), (None, Some(markets as i64))))
+        .collect();
+    rows.extend((0..markets).map(|market| {
+        let line = (0..plants)
+            .map(|plant| (plant * markets + market, 1))
+            .collect();
+        (line, (Some(demand), Some(demand)))
+    }));
+    let count = plants * markets;
+
+    program(
+        &vec![(Some(0), None); count],
+        &rows,
+        &vec![3; count],
+        3 * demand * markets as i64,
+    )
+}
+
+/// A chain of balance rows; `closed` bounds the flow it carries, otherwise the cost falls forever.
+pub(super) fn chain(length: usize, closed: bool) -> Program {
+    let mut columns: Vec<Sides> = vec![(Some(0), None); length];
+    let mut optimum = 0;
+    if closed {
+        *columns.last_mut().unwrap() = (Some(0), Some(5));
+        optimum = -5;
+    }
+    let rows: Vec<(Vec<(usize, i64)>, Sides)> = (1..length)
+        .map(|at| (vec![(at - 1, 1), (at, -1)], (Some(0), Some(0))))
+        .collect();
+    let mut cost = vec![0; length];
+    *cost.first_mut().unwrap() = -1;
+
+    program(&columns, &rows, &cost, optimum)
+}

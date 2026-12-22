@@ -1,0 +1,259 @@
+//! Homogeneous self-dual predictor-corrector over a [`form::Form`].
+//!
+//! The embedding adds the scalars `tau` and `kappa` to the primal and dual, so one trajectory
+//! from a fixed interior start ends in an optimal pair (`tau > 0`) or in a ray proving that one
+//! side has no feasible point (`kappa > 0`), with no phase one and no artificial bounds.
+//!
+//! # References
+//!
+//! - Sanjay Mehrotra (1992). On the implementation of a primal-dual interior point method. SIAM Journal on Optimization 2(4):575-601.
+//! - Yinyu Ye, Michael J. Todd, Shinji Mizuno (1994). An O(√nL)-iteration homogeneous and self-dual linear programming algorithm. Mathematics of Operations Research 19(1):53-67.
+//! - Xiaojie Xu, Pi-Fang Hung, Yinyu Ye (1996). A simplified homogeneous and self-dual linear programming algorithm and its implementation. Annals of Operations Research 62(1):151-171.
+
+mod direction;
+mod point;
+mod products;
+
+use milp_core::clock;
+
+use super::{form, kernel, kkt, numeric, problem};
+use crate::session;
+
+// Fraction of the way to the boundary a step may go.
+const BOUNDARY: f64 = 0.995;
+// Largest share of the current complementarity a corrector re-centres on.
+const MAX_CENTRING: f64 = 0.3;
+// Steps this short mean the factor no longer describes the system.
+const SHORT_STEP: f64 = 1e-3;
+// Below this the point is too close to the boundary, and re-centring goes further than aiming.
+const CRAMPED_STEP: f64 = 0.1;
+const SETTLED_STEP: f64 = 0.9;
+const AHEAD: f64 = 1e-6;
+// Centrality corrections aim to lengthen a step by this much and must win a share of it.
+const STEP_GAIN: f64 = 0.3;
+const LEAST_GAIN: f64 = 0.1;
+const MIN_CORRECTIONS: u64 = 1;
+const MAX_CORRECTIONS: u64 = 4;
+const MAX_LIFTS: u32 = 3;
+const LIFT: f64 = 100.0;
+const SHIFTS: kkt::Shifts = kkt::Shifts {
+    primal: 1e-12,
+    dual: 1e-12,
+};
+
+/// Why the trajectory ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum End {
+    Optimal,
+    Infeasible,
+    Unbounded,
+    IterationLimit,
+    WorkLimit,
+    Cancelled,
+    Numerical,
+}
+
+/// The pair a trajectory ended on, and how many steps it took.
+#[derive(Clone, Debug)]
+pub(super) struct Finish {
+    pub(super) end: End,
+    pub(super) pair: form::Pair,
+    pub(super) iterations: u32,
+}
+
+/// Stopping rules of a trajectory.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits<'a> {
+    pub(super) iterations: u32,
+    pub(super) tolerance: f64,
+    pub(super) cancel: Option<&'a clock::CancelToken>,
+}
+
+// The best pair met so far, by its worst relative residual.
+struct Best {
+    pair: form::Pair,
+    score: f64,
+}
+
+/// Runs the trajectory to one of its [`End`]s.
+pub(super) fn run(
+    problem: &problem::Problem,
+    form: &form::Form,
+    solver: &mut kkt::Solver,
+    limits: Limits<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<Finish, session::InvariantError> {
+    let mut point = point::Point::start(form);
+    let start = point.residual(form)?.largest().max(1.0);
+    let mut shifts = SHIFTS;
+    let mut lifts = 0;
+    let mut best = Best {
+        pair: form.recover(point.primal(), &point.y, point.tau)?,
+        score: f64::INFINITY,
+    };
+
+    for iteration in 0..=limits.iterations {
+        let finish = |end, pair| Finish {
+            end,
+            pair,
+            iterations: iteration,
+        };
+        let residual = point.residual(form)?;
+        if let Some((end, pair)) = judge(problem, form, &point, limits.tolerance, &mut best)? {
+            return Ok(finish(end, pair));
+        }
+        clock.record(
+            clock::CounterFamily::Factorisation,
+            kernel::ops(8 * form.by_column.nonzeros()),
+        );
+        if iteration == limits.iterations {
+            return Ok(finish(End::IterationLimit, best.pair));
+        }
+        if clock.is_frame_expired() {
+            return Ok(finish(End::WorkLimit, best.pair));
+        }
+        if clock::CancelToken::any_cancelled(limits.cancel) {
+            return Ok(finish(End::Cancelled, best.pair));
+        }
+
+        // A factor that fails or barely moves the point is retried with heavier shifts.
+        loop {
+            let step = advance(form, solver, &point, (&residual, start), shifts, clock)?;
+            match step {
+                Step::Expired => return Ok(finish(End::WorkLimit, best.pair)),
+                Step::Moved { next, length } if length > SHORT_STEP || lifts == MAX_LIFTS => {
+                    if length <= SHORT_STEP * SHORT_STEP {
+                        return Ok(finish(End::Numerical, best.pair));
+                    }
+                    point = next;
+                    if length > SETTLED_STEP && lifts > 0 {
+                        lifts -= 1;
+                        shifts.primal /= LIFT;
+                        shifts.dual /= LIFT;
+                    }
+                    break;
+                }
+                Step::Failed if lifts == MAX_LIFTS => {
+                    return Ok(finish(End::Numerical, best.pair));
+                }
+                Step::Failed | Step::Moved { .. } => {
+                    lifts += 1;
+                    shifts.primal *= LIFT;
+                    shifts.dual *= LIFT;
+                }
+            }
+        }
+    }
+    Err(session::InvariantError { at: "barrier::hsd" })
+}
+
+// Tests the current point against the problem itself, in both roles the embedding allows.
+fn judge(
+    problem: &problem::Problem,
+    form: &form::Form,
+    point: &point::Point,
+    tolerance: f64,
+    best: &mut Best,
+) -> Result<Option<(End, form::Pair)>, session::InvariantError> {
+    let mut pair = form.recover(point.primal(), &point.y, point.tau)?;
+    if !pair.x.iter().all(|v| v.is_finite()) || !pair.y.iter().all(|v| v.is_finite()) {
+        return Ok(Some((End::Numerical, pair)));
+    }
+    for (entry, side) in pair.x.iter_mut().zip(&problem.columns) {
+        *entry = entry.max(side.lower).min(side.upper);
+    }
+    let quality = problem.assess(&pair.x, &pair.y)?;
+    let score = kernel::max_norm(kernel::max_norm(quality.primal, quality.dual), quality.gap);
+    if !score.is_finite() {
+        return Ok(Some((End::Numerical, pair)));
+    }
+    if score <= tolerance {
+        return Ok(Some((End::Optimal, pair)));
+    }
+    if score < best.score {
+        *best = Best { pair, score };
+    }
+
+    if point.kappa > point.tau {
+        let ray = form.recover_ray(point.primal(), &point.y)?;
+        let proves = |violation: Option<f64>| violation.is_some_and(|worst| worst <= tolerance);
+        if proves(problem.infeasibility(&ray.y)?) {
+            return Ok(Some((End::Infeasible, ray)));
+        }
+        if proves(problem.unboundedness(&ray.x)?) {
+            return Ok(Some((End::Unbounded, ray)));
+        }
+    }
+    Ok(None)
+}
+
+enum Step {
+    Moved { next: point::Point, length: f64 },
+    Failed,
+    Expired,
+}
+
+// One predictor and one corrector on a single factorization.
+fn advance(
+    form: &form::Form,
+    solver: &mut kkt::Solver,
+    point: &point::Point,
+    (residual, start): (&point::Residual, f64),
+    shifts: kkt::Shifts,
+    clock: &mut clock::DetClock,
+) -> Result<Step, session::InvariantError> {
+    if !residual.product.is_finite() || residual.product < 0.0 {
+        return Ok(Step::Failed);
+    }
+    match solver.refactor(form, &point.diagonal(), shifts, clock)? {
+        numeric::Ended::Factored => {}
+        numeric::Ended::Overflow => return Ok(Step::Failed),
+        numeric::Ended::Expired => return Ok(Step::Expired),
+    }
+    let newton = direction::Newton::new(form, solver, point, clock)?;
+    let predictor = products::Products::towards(point, 0.0, None);
+    let affine = newton.solve(residual, 1.0, &predictor, clock)?;
+    let reach = point.reach(&affine).min(1.0);
+    let short = 1.0 - reach;
+    let centring = short * short * short.min(MAX_CENTRING);
+    // Pairs far ahead of the linear residuals leave no room to remove those, so they wait.
+    let ahead = residual.product < AHEAD * residual.largest() / start;
+    let aim = if ahead { 1.0 } else { centring } * residual.product;
+    let corrector = products::Products::towards(point, aim, Some(&affine));
+    let mut combined = newton.solve(residual, 1.0 - centring, &corrector, clock)?;
+    let mut length = (BOUNDARY * point.reach(&combined)).min(1.0);
+
+    // Extra solves with the same factor pay for themselves while they lengthen the step.
+    let rounds = solver.operations() / solver.solve_operations(form).max(1);
+    for _ in 0..rounds.clamp(MIN_CORRECTIONS, MAX_CORRECTIONS) {
+        if length >= SETTLED_STEP {
+            break;
+        }
+        let hoped = (length + STEP_GAIN).min(1.0);
+        let outlying = products::Products::centred(point, &combined, hoped, aim);
+        let correction = newton.solve(residual, 0.0, &outlying, clock)?;
+        let corrected = combined.moved(&correction, 1.0);
+        let longer = (BOUNDARY * point.reach(&corrected)).min(1.0);
+        if longer.is_nan() || longer < length + LEAST_GAIN * STEP_GAIN {
+            break;
+        }
+        (combined, length) = (corrected, longer);
+    }
+    if length < CRAMPED_STEP {
+        let halfway = products::Products::towards(point, 0.5 * residual.product, None);
+        let safer = newton.solve(residual, 0.5, &halfway, clock)?;
+        let longer = (BOUNDARY * point.reach(&safer)).min(1.0);
+        if 0.5 * longer > length {
+            (combined, length) = (safer, longer);
+        }
+    }
+    let next = point.moved(&combined, length);
+
+    Ok(
+        if length.is_finite() && next.is_strictly_valid(&form.domains) {
+            Step::Moved { next, length }
+        } else {
+            Step::Failed
+        },
+    )
+}

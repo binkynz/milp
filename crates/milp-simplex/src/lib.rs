@@ -36,6 +36,7 @@
 //! | [`solve`] | [`solve::Request`], [`solve::Budget`], [`solve::Outcome`], [`solve::solution`], and [`solve::tableau`] |
 //! | [`bound`] | [`bound::Safe`], [`bound::correction`], [`bound::listing`], [`bound::deferred`], and mutation enums |
 //! | [`presolve`] | Exact `i128` LP presolve reductions and primal postsolve reconstruction |
+//! | [`barrier`] | [`barrier::solve`], an interior-point solver of the relaxation with [`barrier::BarrierPolicy`] and [`barrier::BarrierReport`] |
 //! | [`counter`] | Deterministic [`counter::Counters`] and non-steering [`counter::diagnostics::Diagnostics`] |
 //!
 //! # Quick Start
@@ -89,6 +90,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod barrier;
 pub mod bound;
 pub mod cert;
 pub mod counter;
