@@ -82,6 +82,34 @@ pub(crate) struct PumpSuiteOpts<'a> {
     pub(crate) active_slot: usize,
 }
 
+/// Search sub-ticks left before the completion reserve of `mixed_split`; `None` when unsplit.
+fn search_remaining(
+    mixed_split: Option<(u64, u64)>,
+    frame_start: u64,
+    clock: &clock::DetClock,
+) -> Option<u64> {
+    mixed_split.map(|(search_cap, _)| {
+        search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
+    })
+}
+
+/// Solves the original relaxation without spending into the completion reserve.
+fn solve_original_in_search_frame(
+    lp_engine: &mut pump_lp::ProjectionLp,
+    pivots_cap: u32,
+    search_rem: Option<u64>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<Vec<f64>>, heur::HeurError> {
+    if search_rem == Some(0) {
+        return Ok(None);
+    }
+    let mut frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
+    let solved = lp_engine.solve_original(pivots_cap, cancel, frame.clock_mut());
+    let _ = frame.finish();
+    solved
+}
+
 pub(crate) fn run_feasibility_pump_with_live_lp(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
@@ -237,9 +265,14 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     // it primal infeasible: restore primal feasibility before the distance objective replaces it.
     if tightened
         && relaxation.is_some()
-        && lp_engine
-            .solve_original(pivots_cap, cancel, clock)?
-            .is_none()
+        && solve_original_in_search_frame(
+            &mut lp_engine,
+            pivots_cap,
+            search_remaining(mixed_split, frame_start, clock),
+            cancel,
+            clock,
+        )?
+        .is_none()
     {
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
@@ -255,16 +288,9 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         );
         seeded
     } else {
-        let search_rem = mixed_split.map(|(search_cap, _)| {
-            search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
-        });
-        if search_rem == Some(0) {
-            return Ok(verify::completion_stage::RuleOutcome::None);
-        }
-        let mut init_frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
-        let solved = lp_engine.solve_original(pivots_cap, cancel, init_frame.clock_mut())?;
-        let _ = init_frame.finish();
-        match solved {
+        let search_rem = search_remaining(mixed_split, frame_start, clock);
+        match solve_original_in_search_frame(&mut lp_engine, pivots_cap, search_rem, cancel, clock)?
+        {
             Some(v) => v,
             None => return Ok(verify::completion_stage::RuleOutcome::None),
         }
@@ -459,9 +485,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         let frame_rem = cfg
             .frame_budget_sub_ticks
             .map(|total| total.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start)));
-        let search_rem = mixed_split.map(|(search_cap, _)| {
-            search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
-        });
+        let search_rem = search_remaining(mixed_split, frame_start, clock);
         if frame_rem == Some(0) || search_rem == Some(0) {
             break;
         }
@@ -1237,5 +1261,93 @@ mod tests {
                 "n={n}: empty local domain"
             );
         }
+    }
+
+    #[test]
+    fn pump_propagates_the_first_rounding_before_any_projection() {
+        for pairs in [2_usize, 8, 32] {
+            // Every x + y == 1 pair sits at (0.5, 0.5), which plain rounding sends to (1, 1).
+            let mut b = problem::builder::Builder::new();
+            for tag in 0..pairs {
+                let x = b.add_binary().expect("x");
+                let y = b.add_binary().expect("y");
+                b.add_linear(
+                    [(x, 1_i64), (y, 1_i64)],
+                    problem::scalar::LinearRange::eq(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                        u32::try_from(tag).expect("tag"),
+                    )),
+                )
+                .expect("pair");
+            }
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let rel = milp_core::space::Relaxed::new(vec![0.5; 2 * pairs]);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let found = run_feasibility_pump(
+                &km,
+                None,
+                super::PumpRequest {
+                    relaxation: Some(&rel),
+                    heur_policy: &policy::HeurPolicy::default(),
+                    lp_policy: &policy::LpBridgePolicy::default(),
+                    warm_basis: None,
+                    lowered: None,
+                    cfg: super::PumpConfig::default(),
+                },
+                None,
+                &mut clk,
+            )
+            .expect("pump ok");
+            assert!(found.is_some(), "pairs={pairs}");
+            assert_eq!(
+                clk.family_count(clock::CounterFamily::Engine),
+                0,
+                "pairs={pairs}: the first rounding must not need a projection LP"
+            );
+        }
+    }
+
+    #[test]
+    fn original_solve_stays_inside_the_search_share() {
+        let n = 200_usize;
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        for (tag, window) in cols.windows(3).enumerate() {
+            b.add_linear(
+                window.iter().map(|&c| (c, 2_i64)),
+                problem::scalar::LinearRange::ge(3_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(tag).expect("tag"),
+                )),
+            )
+            .expect("cover");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            cols.iter().map(|&c| (c, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let spent = |rem: Option<u64>| {
+            let mut lp = crate::pump_lp::ProjectionLp::new(&km, policy::LpBridgePolicy::default())
+                .expect("lp");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let solved =
+                super::solve_original_in_search_frame(&mut lp, 10_000, rem, None, &mut clk)
+                    .expect("solve");
+            (solved.is_some(), clk.spent_sub_ticks())
+        };
+        let (solved, full) = spent(None);
+        assert!(solved);
+        assert!(spent(Some(full / 8)).1 < full / 2);
+        assert_eq!(spent(Some(0)), (false, 0));
+
+        let clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        assert_eq!(super::search_remaining(Some((70, 30)), 0, &clk), Some(70));
+        assert_eq!(super::search_remaining(None, 0, &clk), None);
     }
 }

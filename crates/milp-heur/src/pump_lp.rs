@@ -164,6 +164,16 @@ impl ProjectionLp {
         }
     }
 
+    /// Starts the next projection with the dual simplex; the first optimal one restores primal.
+    ///
+    /// A fresh distance objective leaves the loaded basis far from dual feasible, which on boxed
+    /// columns the dual simplex repairs by bound flips instead of primal pivots.
+    pub(crate) fn start_dual(&mut self) -> Result<(), session::SessionError> {
+        self.simplex
+            .set_method(simplex_policy::Method::Dual)
+            .map_err(|err| direct::DirectError::from(solve::Error::Invariant(err)).into())
+    }
+
     /// Captures a reversible simplex trail mark covering the base and active interior sessions.
     pub fn mark(&self) -> ProjectionMark {
         ProjectionMark {
@@ -1478,6 +1488,79 @@ mod tests {
                 shortfall(false) > 0.5,
                 "n={n}: the stale basis is infeasible"
             );
+        }
+    }
+
+    #[test]
+    fn dual_start_reaches_the_same_projection_distance() {
+        for n in [4_usize, 16, 64] {
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            for (tag, window) in cols.windows(3).enumerate() {
+                b.add_linear(
+                    window.iter().map(|&c| (c, 2_i64)),
+                    problem::scalar::LinearRange::ge(3_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                        u32::try_from(tag).expect("tag"),
+                    )),
+                )
+                .expect("cover");
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                cols.iter().map(|&c| (c, 1_i64)),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let mask = vec![true; n];
+            let coeffs = vec![1.0; n];
+            let distances = |dual: bool| -> Vec<f64> {
+                let mut lp = super::ProjectionLp::new(&km, policy::LpBridgePolicy::default())
+                    .expect("lp init");
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+                let mut cur = lp
+                    .solve_original(4_096, None, &mut clk)
+                    .expect("orig")
+                    .expect("opt");
+                if dual {
+                    lp.start_dual().expect("dual");
+                }
+                // The second target projects from the basis the first one left behind.
+                [4_usize, 5]
+                    .into_iter()
+                    .map(|period| {
+                        let target: Vec<i64> = (0..n).map(|i| i64::from(i % period == 0)).collect();
+                        cur = lp
+                            .solve_projection(
+                                super::ProjectionObjective {
+                                    km: &km,
+                                    target: &target,
+                                    prev_lp: &cur,
+                                    active_mask: &mask,
+                                    locks: None,
+                                    alpha_ppm: 0,
+                                    obj_coeffs: &coeffs,
+                                    obj_norm: 1.0,
+                                },
+                                4_096,
+                                None,
+                                &mut clk,
+                            )
+                            .expect("proj")
+                            .expect("proj opt");
+                        cur.iter()
+                            .zip(&target)
+                            .map(|(&v, &t)| (v - t as f64).abs())
+                            .sum()
+                    })
+                    .collect()
+            };
+            for (d, p) in distances(true).iter().zip(distances(false)) {
+                assert!((d - p).abs() <= 1e-6, "n={n}: dual {d} vs primal {p}");
+            }
         }
     }
 }

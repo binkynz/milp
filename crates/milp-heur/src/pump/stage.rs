@@ -113,7 +113,8 @@ pub(super) fn run_pump_stage(
             clock.worker(),
         );
 
-        for round in 0..budget.rounds_limit {
+        state.lp_engine.start_dual()?;
+        for _ in 0..budget.rounds_limit {
             let search_rem = budget.mixed_split.map(|(search_cap, _)| {
                 search_cap
                     .saturating_sub(clock.spent_sub_ticks().saturating_sub(budget.frame_start))
@@ -137,7 +138,7 @@ pub(super) fn run_pump_stage(
             let (mut target, max_frac_err) =
                 round::build_rounded_target(&target_ctx, &mut rng, clock);
 
-            if round > 0 && max_frac_err > 1e-6 {
+            if max_frac_err > 1e-6 {
                 let mut rp_ctx = round::PropagatedRoundCtx {
                     km,
                     st: ctx.st,
