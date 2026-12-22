@@ -36,7 +36,10 @@ never internal refactors, threshold tuning, or private module reorganizations.
   `LpSession::set_execution`, `LpSession::race_report`, and `ExactLpSession::set_execution` with
   results independent of execution mode. Concurrent solves sharing one `ThreadPool` no longer
   collide on `DuplicateSolve`. Replaced `milp_cuts::pool::StampedRowRef` with
-  `milp_core::row_origin::StampedPoolRef` and added `ActiveDynamicCutRow::row_ref`.
+  `milp_core::row_origin::StampedPoolRef` and added `ActiveDynamicCutRow::row_ref`. Added
+  `LpSolver::set_execution` and `LpOptions::with_duals`; pure-LP `Model` solves now honor
+  `Options::execution` and skip unused dual reduction, and exact LP solves defer safe-bound
+  evaluation until basis verification fails.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
