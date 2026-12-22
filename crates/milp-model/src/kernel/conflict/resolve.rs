@@ -1,6 +1,4 @@
-//! 1-UIP conflict resolution with `BTreeSet` deduplication and incremental depth merging.
-
-use std::collections::BTreeSet;
+//! 1-UIP conflict resolution with direct sorted merging and incremental depth merging.
 
 use milp_core::domain;
 use milp_core::problem::column;
@@ -68,18 +66,22 @@ impl super::ConflictStore {
         fill_falsified_depths(&resolvent, trail, &mut depths);
         *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
         let mut current_level_count = count_at_depth(&depths, current_depth);
-        let mut seen_resolvents: BTreeSet<trail::Literal> = BTreeSet::new();
         let mut resolved_clauses: Vec<trail::ClauseId> = Vec::new();
         let mut combined: Vec<trail::Literal> = Vec::new();
         let mut next_resolvent: Vec<trail::Literal> = Vec::new();
+        let (Some(first_lit), Some(last_lit)) = (resolvent.first(), resolvent.last()) else {
+            return None;
+        };
+        let mut min_col = first_lit.column;
+        let mut max_col = last_lit.column;
+        let cols = km.columns();
         for entry in trail.entries().iter().rev() {
             if entry.depth < current_depth || current_level_count <= 1 {
                 break;
             }
             *work_ops = work_ops.saturating_add(1);
 
-            let derived_lit = trail::Literal::new(entry.column, entry.side, entry.applied);
-            if derived_lit.negated_integer(km.columns()).is_none() {
+            if entry.column < min_col || entry.column > max_col {
                 continue;
             }
             let target_side = entry.side.other();
@@ -111,7 +113,10 @@ impl super::ConflictStore {
             if !falsified_at_entry {
                 continue;
             }
-            if !seen_resolvents.insert(matched_lit) {
+            // Trail steps tighten each `(column, side)` strictly monotonically, so `matched_lit`
+            // satisfies `falsified_at_entry` at most once during the reverse trail walk.
+            let derived_lit = trail::Literal::new(entry.column, entry.side, entry.applied);
+            if derived_lit.negated_integer(cols).is_none() {
                 continue;
             }
 
@@ -136,19 +141,15 @@ impl super::ConflictStore {
                 continue;
             };
 
-            combined.clear();
-            for &lit in &resolvent {
-                if lit != matched_lit {
-                    combined.push(lit);
-                }
-            }
-            for &lit in premise.as_slice() {
-                if lit != derived_lit {
-                    combined.push(lit);
-                }
-            }
-            *work_ops = work_ops.saturating_add(len_u64(combined.len()));
-            trail::normalize_disjunction_into(&combined, &mut next_resolvent);
+            let input_count = merge_resolvent_into(
+                &resolvent,
+                matched_lit,
+                premise.as_slice(),
+                derived_lit,
+                &mut next_resolvent,
+                &mut combined,
+            );
+            *work_ops = work_ops.saturating_add(len_u64(input_count));
             if !next_resolvent.is_empty() && next_resolvent.len() <= self.max_width {
                 if let Some(cid) = used_clause_id {
                     resolved_clauses.push(cid);
@@ -165,6 +166,10 @@ impl super::ConflictStore {
                 std::mem::swap(&mut resolvent, &mut next_resolvent);
                 std::mem::swap(&mut depths, &mut next_depths);
                 current_level_count = new_cur_count;
+                if let (Some(first_lit), Some(last_lit)) = (resolvent.first(), resolvent.last()) {
+                    min_col = first_lit.column;
+                    max_col = last_lit.column;
+                }
             }
         }
 
@@ -227,6 +232,94 @@ fn fill_falsified_depths(resolvent: &[trail::Literal], trail: &trail::Trail, out
     out.extend(resolvent.iter().map(|&l| literal_falsified_depth(l, trail)));
 }
 
+fn merge_resolvent_into(
+    resolvent: &[trail::Literal],
+    matched_lit: trail::Literal,
+    premise: &[trail::Literal],
+    derived_lit: trail::Literal,
+    out: &mut Vec<trail::Literal>,
+    combined: &mut Vec<trail::Literal>,
+) -> usize {
+    let premise_sorted = premise
+        .windows(2)
+        .all(|w| matches!(w, [a, b] if (a.column, a.side) <= (b.column, b.side)));
+    if premise_sorted {
+        out.clear();
+        out.reserve(resolvent.len().saturating_add(premise.len()));
+        let mut r_iter = resolvent.iter().copied();
+        let mut p_iter = premise.iter().copied();
+        let mut next_r = r_iter.find(|&l| l != matched_lit);
+        let mut next_p = p_iter.find(|&l| l != derived_lit);
+        let mut input_count = 0_usize;
+        let mut push_weakened = |lit: trail::Literal| {
+            if let Some(last) = out.last_mut()
+                && last.column == lit.column
+                && last.side == lit.side
+            {
+                match last.side {
+                    domain::Side::Lower => last.value = last.value.min(lit.value),
+                    domain::Side::Upper => last.value = last.value.max(lit.value),
+                }
+            } else {
+                out.push(lit);
+            }
+        };
+        loop {
+            match (next_r, next_p) {
+                (Some(a), Some(b)) => {
+                    if (a.column, a.side) <= (b.column, b.side) {
+                        push_weakened(a);
+                        next_r = r_iter.find(|&l| l != matched_lit);
+                    } else {
+                        push_weakened(b);
+                        next_p = p_iter.find(|&l| l != derived_lit);
+                    }
+                    input_count = input_count.saturating_add(1);
+                }
+                (Some(a), None) => {
+                    push_weakened(a);
+                    input_count = input_count.saturating_add(1);
+                    for rest in r_iter.by_ref() {
+                        if rest != matched_lit {
+                            push_weakened(rest);
+                            input_count = input_count.saturating_add(1);
+                        }
+                    }
+                    break;
+                }
+                (None, Some(b)) => {
+                    push_weakened(b);
+                    input_count = input_count.saturating_add(1);
+                    for rest in p_iter.by_ref() {
+                        if rest != derived_lit {
+                            push_weakened(rest);
+                            input_count = input_count.saturating_add(1);
+                        }
+                    }
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        return input_count;
+    }
+
+    combined.clear();
+    combined.reserve(resolvent.len().saturating_add(premise.len()));
+    for &lit in resolvent {
+        if lit != matched_lit {
+            combined.push(lit);
+        }
+    }
+    for &lit in premise {
+        if lit != derived_lit {
+            combined.push(lit);
+        }
+    }
+    trail::normalize_disjunction_into(combined, out);
+    combined.len()
+}
+
 /// Reuses cached falsification depths for literals unchanged between `prev` and `next`
 /// (both strictly sorted by `(column, side)`), querying `trail` only for newly introduced
 /// or threshold-weakened literals. Returns the updated count of literals falsified at
@@ -241,20 +334,20 @@ fn merge_falsified_depths(
 ) -> usize {
     out.clear();
     out.reserve(next.len());
-    let mut old_idx = 0_usize;
+    let mut old_iter = prev.iter().copied().zip(prev_depths.iter().copied());
+    let mut next_old = old_iter.next();
     let mut cur_count = 0_usize;
     for &lit in next {
         let key = (lit.column, lit.side);
-        while let Some(&old_lit) = prev.get(old_idx)
+        while let Some((old_lit, _)) = next_old
             && (old_lit.column, old_lit.side) < key
         {
-            old_idx = old_idx.saturating_add(1);
+            next_old = old_iter.next();
         }
-        let depth = if let (Some(&old_lit), Some(&old_depth)) =
-            (prev.get(old_idx), prev_depths.get(old_idx))
+        let depth = if let Some((old_lit, old_depth)) = next_old
             && old_lit == lit
         {
-            old_idx = old_idx.saturating_add(1);
+            next_old = old_iter.next();
             old_depth
         } else {
             literal_falsified_depth(lit, trail)

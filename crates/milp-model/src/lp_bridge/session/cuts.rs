@@ -297,15 +297,36 @@ impl session::LpSession {
             return Ok(());
         }
 
-        let requested: BTreeSet<simplex_model::row::Id> =
-            ids.iter().map(|&id| id.into_simplex()).collect();
-        let to_deactivate: Vec<simplex_model::row::Id> = self
-            .cuts
-            .cuts
-            .iter()
-            .filter(|entry| entry.active && requested.contains(&entry.row))
-            .map(|entry| entry.row)
-            .collect();
+        let to_deactivate: Vec<simplex_model::row::Id> =
+            if ids.len().saturating_mul(4) < self.cuts.cuts.len() {
+                let mut active_indices: Vec<usize> = ids
+                    .iter()
+                    .filter_map(|&id| {
+                        let rid = id.into_simplex();
+                        let &idx = self.cuts.index.get(&rid)?;
+                        self.cuts
+                            .cuts
+                            .get(idx)
+                            .filter(|entry| entry.active)
+                            .map(|_| idx)
+                    })
+                    .collect();
+                active_indices.sort_unstable();
+                active_indices.dedup();
+                active_indices
+                    .into_iter()
+                    .filter_map(|idx| self.cuts.cuts.get(idx).map(|entry| entry.row))
+                    .collect()
+            } else {
+                let requested: BTreeSet<simplex_model::row::Id> =
+                    ids.iter().map(|&id| id.into_simplex()).collect();
+                self.cuts
+                    .cuts
+                    .iter()
+                    .filter(|entry| entry.active && requested.contains(&entry.row))
+                    .map(|entry| entry.row)
+                    .collect()
+            };
         self.deactivate_and_maybe_compact(&to_deactivate, 0)
     }
 
@@ -346,13 +367,12 @@ impl session::LpSession {
         if !to_deactivate.is_empty() {
             match self.simplex.deactivate(to_deactivate) {
                 Ok(_) => {
-                    let dropped: BTreeSet<simplex_model::row::Id> =
-                        to_deactivate.iter().copied().collect();
-                    if let Some(slice) = self.cuts.cuts.get_mut(start_idx..) {
-                        for entry in slice {
-                            if dropped.contains(&entry.row) {
-                                entry.active = false;
-                            }
+                    for &rid in to_deactivate {
+                        if let Some(&idx) = self.cuts.index.get(&rid)
+                            && idx >= start_idx
+                            && let Some(entry) = self.cuts.cuts.get_mut(idx)
+                        {
+                            entry.active = false;
                         }
                     }
                     self.diag.reduced_costs = None;
@@ -408,15 +428,26 @@ impl session::LpSession {
                 .activate(active_obj)
                 .map_err(|_| session::SessionError::CutRejected)?;
 
-            let mut kept_cuts = Vec::new();
+            let mut mapped_rows = Vec::new();
             for (idx, entry) in self.cuts.cuts.iter().enumerate() {
                 if is_kept(idx, entry) {
                     let new_row = renumbering
                         .get(entry.row)
                         .ok_or(session::SessionError::CutRejected)?;
-                    let mut cloned = entry.clone();
-                    cloned.row = new_row;
-                    kept_cuts.push(cloned);
+                    mapped_rows.push((idx, new_row));
+                }
+            }
+
+            let mut kept_cuts = Vec::with_capacity(mapped_rows.len());
+            let mut map_iter = mapped_rows.into_iter();
+            let mut next_map = map_iter.next();
+            for (idx, mut entry) in self.cuts.cuts.drain(..).enumerate() {
+                if let Some((keep_idx, new_row)) = next_map
+                    && idx == keep_idx
+                {
+                    entry.row = new_row;
+                    kept_cuts.push(entry);
+                    next_map = map_iter.next();
                 }
             }
 

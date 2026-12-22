@@ -840,3 +840,99 @@ fn append_integer_rows_filters_multiple_unreachable_rows_in_one_refactor() {
     assert_eq!(lp.dynamic_cut_count(), 2);
     assert_eq!(lp.counters().rebuilds.routine.cut, refactors_before + 1);
 }
+
+#[test]
+fn deactivate_dynamic_cuts_sparse_fast_path_handles_edge_ids_and_preserves_order() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let x1 = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtLeast(1),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 1), (x1, 2)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let lp_pol = policy::LpBridgePolicy::default();
+
+    let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+    let mut other_lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+    let total_cuts = 24_usize;
+    let mut ids = Vec::with_capacity(total_cuts);
+    let mut refs = Vec::with_capacity(total_cuts);
+    for i in 0..total_cuts {
+        let id = lp
+            .append_integer_row(
+                &[(x0, 1), (x1, 1)],
+                domain::Range::AtLeast(i64::try_from(i % 2).unwrap()),
+            )
+            .unwrap();
+        let rref = row_origin::RowRef::Pool(row_origin::PoolRef::new(u32::try_from(i).unwrap()));
+        lp.set_dynamic_cut_ref(id, rref);
+        ids.push(id);
+        refs.push(rref);
+    }
+
+    let mut unknown_id = None;
+    for _ in 0..(total_cuts + 2) {
+        unknown_id = Some(
+            other_lp
+                .append_integer_row(&[(x0, 1), (x1, 1)], domain::Range::AtLeast(0))
+                .unwrap(),
+        );
+    }
+    let unknown = unknown_id.unwrap();
+
+    // Pre-deactivate cut 5 using the sparse path (1 * 4 < 24).
+    let id2 = *ids.get(2).unwrap();
+    let id5 = *ids.get(5).unwrap();
+    let id9 = *ids.get(9).unwrap();
+    lp.deactivate_dynamic_cuts(&[id5]).unwrap();
+    assert_eq!(lp.dynamic_cut_count(), total_cuts - 1);
+
+    // Exercise the sparse fast path (5 * 4 < 24) with out-of-order, duplicate,
+    // already-inactive, and unknown row IDs.
+    lp.deactivate_dynamic_cuts(&[id9, id2, id5, id9, unknown])
+        .unwrap();
+    assert_eq!(lp.dynamic_cut_count(), total_cuts - 3);
+
+    let expected_refs: Vec<Option<row_origin::RowRef>> = refs
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| {
+            if matches!(i, 2 | 5 | 9) {
+                None
+            } else {
+                Some(r)
+            }
+        })
+        .collect();
+    assert_eq!(lp.active_dynamic_cut_refs(), expected_refs);
+
+    let expected_ids: Vec<basis::DynamicRowId> = ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &id)| (!matches!(i, 2 | 5 | 9)).then_some(id))
+        .collect();
+    let actual_ids: Vec<basis::DynamicRowId> = lp
+        .active_dynamic_cut_rows()
+        .into_iter()
+        .map(|row| row.row_id)
+        .collect();
+    assert_eq!(actual_ids, expected_ids);
+    assert_eq!(
+        lp.dynamic_cut_footprint(),
+        (total_cuts - 3, (total_cuts - 3) * 2, total_cuts)
+    );
+}

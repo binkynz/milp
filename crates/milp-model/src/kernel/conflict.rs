@@ -1758,4 +1758,116 @@ mod tests {
             assert_eq!(tr.box_of(other).unwrap().fixed_value(), Some(1));
         }
     }
+
+    #[test]
+    fn resolve_1uip_handles_unsorted_premise_and_duplicate_threshold_weakening() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 10).unwrap();
+        let x1 = mb.add_integer(0, 10).unwrap();
+        let x2 = mb.add_integer(0, 10).unwrap();
+        let x3 = mb.add_integer(0, 10).unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km = model::Model::from_problem(&mb.build().unwrap()).unwrap();
+        let store = conflict::ConflictStore::with_limits(64, 16);
+        let mut tr = trail::Trail::from_model(&km);
+
+        // Level 1: x0 >= 6 and x1 <= 3. Level 2: x2 >= 5 (decision) => x3 >= 5 (propagated).
+        let _ = tr.push_decision(trail::Literal::lower(x0, 6)).unwrap();
+        let _ = tr
+            .propagate(trail::Literal::upper(x1, 3), trail::TrailReason::Decision)
+            .unwrap();
+        let _ = tr.push_decision(trail::Literal::lower(x2, 5)).unwrap();
+        let _ = tr
+            .propagate(
+                trail::Literal::lower(x3, 5),
+                trail::TrailReason::Implication { trigger: x2 },
+            )
+            .unwrap();
+
+        let conflict_lits = vec![
+            trail::Literal::upper(x0, 3),
+            trail::Literal::lower(x1, 6),
+            trail::Literal::upper(x2, 4),
+            trail::Literal::upper(x3, 4),
+        ];
+
+        // Sorted premise containing duplicate `(column, side)` entries on both `Upper` (`x0`)
+        // and `Lower` (`x1`) to exercise in-place weakening (`max` on Upper, `min` on Lower).
+        let sorted_premise = vec![
+            trail::Literal::upper(x0, 2),
+            trail::Literal::upper(x0, 4),
+            trail::Literal::lower(x1, 5),
+            trail::Literal::lower(x1, 4),
+            trail::Literal::upper(x2, 4),
+            trail::Literal::lower(x3, 5),
+        ];
+        let mut unsorted_premise = sorted_premise.clone();
+        unsorted_premise.reverse();
+
+        let mut work_sorted = 0_u64;
+        let learned_sorted = store
+            .resolve_1uip(
+                &conflict_lits,
+                &km,
+                &tr,
+                |col, _side, _applied, _reason| (col == x3).then(|| sorted_premise.clone()),
+                &mut work_sorted,
+            )
+            .unwrap();
+
+        let mut work_unsorted = 0_u64;
+        let learned_unsorted = store
+            .resolve_1uip(
+                &conflict_lits,
+                &km,
+                &tr,
+                |col, _side, _applied, _reason| (col == x3).then(|| unsorted_premise.clone()),
+                &mut work_unsorted,
+            )
+            .unwrap();
+
+        let mut expected_combined = vec![
+            trail::Literal::upper(x0, 3),
+            trail::Literal::lower(x1, 6),
+            trail::Literal::upper(x2, 4),
+        ];
+        expected_combined.extend(
+            sorted_premise
+                .iter()
+                .copied()
+                .filter(|&l| l != trail::Literal::lower(x3, 5)),
+        );
+        let mut expected_literals = trail::normalize_disjunction(&expected_combined);
+        let asserting_pos = expected_literals
+            .iter()
+            .position(|&l| l.column == x2)
+            .unwrap();
+        expected_literals.swap(0, asserting_pos);
+
+        // `work_ops` = conflict_lits(4) + init_norm(4) + visited(1) + combined(8) + next_norm(3).
+        let expected_work = 4_u64 + 4 + 1 + 8 + 3;
+        assert_eq!(learned_sorted, learned_unsorted);
+        assert_eq!(work_sorted, expected_work);
+        assert_eq!(work_unsorted, expected_work);
+        assert_eq!(learned_sorted.literals, expected_literals);
+        assert_eq!(learned_sorted.asserting, trail::Literal::upper(x2, 4));
+        assert_eq!(learned_sorted.backtrack_level, 1);
+        assert_eq!(learned_sorted.lbd, 2);
+        assert!(
+            learned_sorted
+                .literals
+                .contains(&trail::Literal::upper(x0, 4))
+        );
+        assert!(
+            learned_sorted
+                .literals
+                .contains(&trail::Literal::lower(x1, 4))
+        );
+    }
 }
