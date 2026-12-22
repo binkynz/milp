@@ -15,7 +15,9 @@ fn first_index_cursor_matches_linear_find_across_ladder() {
         let mut queries: Vec<u32> = (0..4 * k).collect();
         queries.extend(keys.iter().copied());
         queries.sort_unstable();
-        let mut cursor = budget::FirstIndexCursor::new(keys.iter().copied());
+        let mut order = Vec::new();
+        budget::FirstIndexCursor::fill_order(keys.iter().copied(), &mut order);
+        let mut cursor = budget::FirstIndexCursor::from_sorted(&order);
         for q in queries {
             let naive = keys.iter().position(|&key| key == q);
             assert_eq!(cursor.seek(q), naive, "k={k} q={q}");

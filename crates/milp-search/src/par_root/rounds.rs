@@ -6,11 +6,13 @@ use std::sync::Arc;
 use milp_core::{clock, exec};
 use milp_heur as heur;
 use milp_model::kernel::metrics;
-use milp_model::lp_bridge::{basis, completion_working, session, verify};
+use milp_model::lp_bridge::{basis, session, verify};
 use milp_model::policy;
 
 use super::steering;
 use crate::{self as search, commit, node_tasks, root_tasks, worker_budget};
+
+mod settle;
 
 pub(super) fn run_parallel_rounds(
     req_in: &super::ParRootRequest<'_>,
@@ -155,9 +157,7 @@ pub(super) fn run_parallel_rounds(
         }
 
         let any_worker_hit_stop = worker_outputs.iter().any(|w| w.stopped_by_stop_frame);
-        let clock_deltas: Vec<clock::ClockDelta> =
-            worker_outputs.iter().map(|w| w.clock_delta).collect();
-        global_clock.merge_deltas(clock_deltas);
+        global_clock.merge_deltas(worker_outputs.iter().map(|w| w.clock_delta));
         let batch_within_stop = !any_worker_hit_stop;
 
         let mut aux_settlement: Option<(
@@ -306,9 +306,11 @@ pub(super) fn run_parallel_rounds(
                         let is_terminal = steering::is_outcome_settled(&out);
                         if is_terminal || !round_cut_loop_settled {
                             if wout.lp.primals.is_some() {
-                                steering_primals = wout.lp.primals.clone();
                                 if matches!(out, session::LpOutcome::Optimal { .. }) {
+                                    steering_primals = wout.lp.primals.clone();
                                     settled_primals = wout.lp.primals;
+                                } else {
+                                    steering_primals = wout.lp.primals;
                                 }
                             }
                             if wout.lp.basis.is_some() {
@@ -371,184 +373,32 @@ pub(super) fn run_parallel_rounds(
         if !primary_settled
             && let Some((settlement, aux_rc)) = aux_settlement
             && mip_policy.lp_bridge.aux_settle_adopt_settled.is_on()
-        {
-            if let clock::CheckOutcome::Stop(reason) =
-                search::check_budget(mip_policy, global_clock, cancel)
-            {
-                return Ok(super::ParRootOutcome::Stopped {
-                    reason,
-                    best_dual_bound: best_safe_bound,
-                    incumbent: best_incumbent,
-                    candidate_ray,
-                });
-            }
-            let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-            let settle_cap = settle_cap_from_policy(mip_policy.search.budgets.root_stage_cap);
-            let decision = search::with_optional_stop_frame(det_clock, global_rem, |active_clk| {
-                completion_working::settle_primary_or_adopt_aux(
+            && let Some(outcome) = settle::try_settle_or_adopt_aux(
+                req_in,
+                settle::AuxAdoptTargets {
                     primary_lp,
-                    policy::PositiveCount::const_new(64),
-                    settle_cap,
-                    Some(settlement),
-                    mip_policy.lp_bridge.aux_settle_adopt_settled,
-                    cancel,
-                    active_clk,
-                )
-            })?;
-            delta.lp_solves = delta.lp_solves.saturating_add(1);
-            delta.simplex_pivots = delta
-                .simplex_pivots
-                .saturating_add(primary_lp.last_solve_pivots());
-            let extra_delta = det_clock.take_delta();
-            let extra_sub = extra_delta.sub_ticks();
-            if extra_sub > 0 {
-                delta.add_phase_sub_ticks(metrics::Phase::RootLp, extra_sub);
-                delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(extra_sub);
-                global_clock.merge_deltas([extra_delta]);
-            }
-
-            match decision {
-                completion_working::SettleDecision::AdoptedAux(adopted) => {
-                    if aux_rc.is_some() {
-                        best_reduced_costs = aux_rc;
-                    }
-                    let bas = adopted.basis;
-                    let _ = crate::load_basis_or_cold(primary_lp, &bas)?;
-                    best_basis = Some(bas);
-                    cut_loop_lp = None;
-                    cut_loop_advanced = false;
-                    match adopted.outcome {
-                        basis::SettledOutcome::Infeasible { .. } => {
-                            return Ok(super::ParRootOutcome::Infeasible);
-                        }
-                        basis::SettledOutcome::Cutoff { bound } => {
-                            let r = ctx.objective.bound_from_safe(bound.value());
-                            if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
-                                best_safe_bound = Some(r);
-                                if matches!(
-                                    search::check_budget(mip_policy, global_clock, cancel),
-                                    clock::CheckOutcome::Continue
-                                ) {
-                                    search::report_dual_bound(
-                                        observer,
-                                        ctx.objective.active_level,
-                                        best_safe_bound.as_ref(),
-                                        best_incumbent.as_ref().map(|i| &i.point.objective),
-                                        global_clock.cumulative_sub_ticks(),
-                                    );
-                                }
-                            }
-                            last_lp_outcome =
-                                Some(session::LpOutcome::Cutoff { safe_bound: bound });
-                        }
-                        basis::SettledOutcome::Optimal {
-                            safe_bound,
-                            objective_approx,
-                            primal_values,
-                        } => {
-                            if let Some(sb) = safe_bound {
-                                let r = ctx.objective.bound_from_safe(sb.value());
-                                if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
-                                    best_safe_bound = Some(r);
-                                    if matches!(
-                                        search::check_budget(mip_policy, global_clock, cancel),
-                                        clock::CheckOutcome::Continue
-                                    ) {
-                                        search::report_dual_bound(
-                                            observer,
-                                            ctx.objective.active_level,
-                                            best_safe_bound.as_ref(),
-                                            best_incumbent.as_ref().map(|i| &i.point.objective),
-                                            global_clock.cumulative_sub_ticks(),
-                                        );
-                                    }
-                                }
-                            }
-                            let mut dense_p = vec![0.0_f64; prob.columns().len()];
-                            for (slot_u32, val) in primal_values {
-                                if let Some(d) = dense_p.get_mut(slot_u32 as usize) {
-                                    *d = val;
-                                }
-                            }
-                            settled_primals = Some(dense_p.clone());
-                            steering_primals = Some(dense_p.clone());
-                            last_lp_outcome = Some(session::LpOutcome::Optimal {
-                                objective_approx,
-                                safe_bound,
-                                primal_dual_verified: safe_bound.is_some(),
-                                primal: dense_p,
-                            });
-                        }
-                    }
-                }
-                completion_working::SettleDecision::PrimaryOptimal {
-                    objective_approx,
-                    safe_bound,
-                    basis,
-                } => {
-                    if let Some(sb) = safe_bound {
-                        let r = ctx.objective.bound_from_safe(sb.value());
-                        if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
-                            best_safe_bound = Some(r);
-                            if matches!(
-                                search::check_budget(mip_policy, global_clock, cancel),
-                                clock::CheckOutcome::Continue
-                            ) {
-                                search::report_dual_bound(
-                                    observer,
-                                    ctx.objective.active_level,
-                                    best_safe_bound.as_ref(),
-                                    best_incumbent.as_ref().map(|i| &i.point.objective),
-                                    global_clock.cumulative_sub_ticks(),
-                                );
-                            }
-                        }
-                    }
-                    if let Some(rc) = primary_lp.take_reduced_costs() {
-                        best_reduced_costs = Some(rc);
-                    }
-                    if let Some(primal) = primary_lp.primal_iterate() {
-                        settled_primals = Some(primal.clone());
-                        steering_primals = Some(primal.clone());
-                        last_lp_outcome = Some(session::LpOutcome::Optimal {
-                            objective_approx,
-                            safe_bound,
-                            primal_dual_verified: safe_bound.is_some(),
-                            primal,
-                        });
-                    }
-                    best_basis = Some(basis);
-                    cut_loop_lp = None;
-                    cut_loop_advanced = false;
-                }
-                completion_working::SettleDecision::PrimaryInfeasible { verified } => {
-                    if let Some(outcome) = settle_primary_infeasible_outcome(verified) {
-                        return Ok(outcome);
-                    }
-                }
-                completion_working::SettleDecision::PrimaryCutoff { safe_bound } => {
-                    let r = ctx.objective.bound_from_safe(safe_bound.value());
-                    if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
-                        best_safe_bound = Some(r);
-                        if matches!(
-                            search::check_budget(mip_policy, global_clock, cancel),
-                            clock::CheckOutcome::Continue
-                        ) {
-                            search::report_dual_bound(
-                                observer,
-                                ctx.objective.active_level,
-                                best_safe_bound.as_ref(),
-                                best_incumbent.as_ref().map(|i| &i.point.objective),
-                                global_clock.cumulative_sub_ticks(),
-                            );
-                        }
-                    }
-                    last_lp_outcome = Some(session::LpOutcome::Cutoff { safe_bound });
-                    cut_loop_lp = None;
-                    cut_loop_advanced = false;
-                }
-                completion_working::SettleDecision::Unsolved(_) => {}
-            }
+                    global_clock,
+                    det_clock,
+                    delta,
+                    observer,
+                },
+                settle::AuxAdoptState {
+                    best_incumbent: &best_incumbent,
+                    best_safe_bound: &mut best_safe_bound,
+                    best_basis: &mut best_basis,
+                    settled_primals: &mut settled_primals,
+                    steering_primals: &mut steering_primals,
+                    last_lp_outcome: &mut last_lp_outcome,
+                    best_reduced_costs: &mut best_reduced_costs,
+                    cut_loop_lp: &mut cut_loop_lp,
+                    cut_loop_advanced: &mut cut_loop_advanced,
+                    candidate_ray: &candidate_ray,
+                },
+                settlement,
+                aux_rc,
+            )?
+        {
+            return Ok(outcome);
         }
 
         if last_lp_outcome
@@ -616,35 +466,15 @@ pub(super) fn run_parallel_rounds(
     )))
 }
 
-fn settle_primary_infeasible_outcome(verified: bool) -> Option<super::ParRootOutcome> {
-    verified.then_some(super::ParRootOutcome::Infeasible)
-}
-
-/// Planning budget for `settle_primary_or_adopt_aux`, derived purely from policy so outer
-/// global work limits never enter the simplex planning frame (only the stop frame).
-pub(super) fn settle_cap_from_policy(
-    root_stage_cap: Option<policy::DetBudget>,
-) -> policy::DetBudget {
-    root_stage_cap
-        .map(|c| {
-            if c.sub_ticks() == 0 {
-                policy::DetBudget::from_sub_ticks(1)
-            } else {
-                c
-            }
-        })
-        .unwrap_or_else(|| policy::DetBudget::from_sub_ticks(u64::MAX / 4))
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn primary_infeasible_requires_verified_farkas() {
         assert!(matches!(
-            super::settle_primary_infeasible_outcome(true),
+            super::settle::settle_primary_infeasible_outcome(true),
             Some(super::super::ParRootOutcome::Infeasible)
         ));
-        assert!(super::settle_primary_infeasible_outcome(false).is_none());
+        assert!(super::settle::settle_primary_infeasible_outcome(false).is_none());
     }
 
     #[test]
@@ -755,10 +585,13 @@ mod tests {
         use crate::branch::state;
 
         // `settle_cap_from_policy` depends only on `root_stage_cap`, never on global remaining.
-        let unlim_cap = super::settle_cap_from_policy(None);
+        let unlim_cap = super::settle::settle_cap_from_policy(None);
         assert_eq!(unlim_cap, policy::DetBudget::from_sub_ticks(u64::MAX / 4));
         let stage_cap = policy::DetBudget::from_ticks(512);
-        assert_eq!(super::settle_cap_from_policy(Some(stage_cap)), stage_cap);
+        assert_eq!(
+            super::settle::settle_cap_from_policy(Some(stage_cap)),
+            stage_cap
+        );
 
         let mut mb = builder::Builder::new();
         let x = mb
@@ -790,7 +623,8 @@ mod tests {
             let mut lp = session::LpSession::from_lowered(Arc::clone(&lowered), pol.lp_bridge);
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
-            let settle_cap = super::settle_cap_from_policy(pol.search.budgets.root_stage_cap);
+            let settle_cap =
+                super::settle::settle_cap_from_policy(pol.search.budgets.root_stage_cap);
             let dec = search::with_optional_stop_frame(&mut clk, global_rem, |active_clk| {
                 completion_working::settle_primary_or_adopt_aux(
                     &mut lp,

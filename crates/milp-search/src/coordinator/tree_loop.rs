@@ -1,22 +1,20 @@
 //! Main epoch-based tree search loop, restart dispatch, and level completion handling.
 
-use std::sync::Arc;
-
 use milp_core::{clock, problem, space};
-use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur as heur;
-use milp_model::kernel::{cert_policy, conflict, metrics};
+use milp_model::kernel::{cert_policy, metrics};
 use milp_model::policy;
 
 use super::metrics_merge;
-use super::records;
 use super::root_helpers;
 use super::slice_policy;
 use crate::branch::store;
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
 use crate::{self as search, barrier, commit, epoch, restart};
+
+mod steps;
 
 pub(super) struct TreeResumeEnv<'a> {
     #[cfg(feature = "vipr")]
@@ -154,88 +152,20 @@ pub(super) fn run_tree_search_loop(
             break;
         }
 
-        let should_run_sym = if cert_pol.permits_symmetry(mip_policy.symmetry.enabled) {
-            match mip_policy.symmetry.trigger {
-                policy::SymmetryTrigger::Root => false,
-                policy::SymmetryTrigger::FirstBranch => !tree.symmetry.first_branch_done,
-                policy::SymmetryTrigger::Periodic => {
-                    !tree.symmetry.first_branch_done
-                        || combined_metrics.nodes_processed() >= tree.symmetry.next_periodic_nodes
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-        if should_run_sym {
-            tree.symmetry.first_branch_done = true;
-            if mip_policy.symmetry.trigger == policy::SymmetryTrigger::Periodic {
-                tree.symmetry.next_periodic_nodes = combined_metrics
-                    .nodes_processed()
-                    .saturating_add(u64::from(mip_policy.symmetry.detection_nodes.get()));
-            }
-            let mut sym_clk =
-                clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-            let rem_sym = search::remaining_work_sub_ticks(mip_policy, &global_clock);
-            let sym_det = records::run_bounded_symmetry(
-                &tree.ctx_arc.problems.problem,
-                mip_policy,
-                rem_sym,
-                cancel,
-                &mut sym_clk,
-            )?;
-            if !sym_det.propagator.is_empty() {
-                let mut cloned_ctx = (*tree.ctx_arc).clone();
-                cloned_ctx.symmetry = Some(Arc::new(sym_det.propagator));
-                tree.ctx_arc = Arc::new(cloned_ctx);
-                tree.barrier_runner
-                    .sync_symmetry(tree.ctx_arc.symmetry.as_ref());
-                if tree.symmetry.lex_cuts == super::StaticLexEmission::Pending {
-                    root_helpers::emit_static_lex_cuts_into_coord(
-                        &mut tree.coord,
-                        &tree.ctx_arc,
-                        mip_policy,
-                        &mut sym_clk,
-                    );
-                    tree.symmetry.lex_cuts = super::StaticLexEmission::Emitted;
-                }
-            }
-            let sd = sym_clk.take_delta();
-            global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
-            combined_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
-            global_clock.merge_deltas([sd]);
-            if let clock::CheckOutcome::Stop(reason) =
-                search::check_budget(mip_policy, &global_clock, cancel)
-            {
-                exit = Some(restart::finalize::TreeExit::Stopped(reason));
-                break;
-            }
+        if let Some(reason) = steps::maybe_run_tree_symmetry(
+            &mut tree,
+            cert_pol,
+            mip_policy,
+            cancel,
+            &mut global_clock,
+            &mut global_metrics,
+            &mut combined_metrics,
+        )? {
+            exit = Some(restart::finalize::TreeExit::Stopped(reason));
+            break;
         }
 
-        let paused_progress_before = (!tree.coord.tree.paused_tasks.is_empty()).then(|| {
-            tree.coord
-                .tree
-                .paused_tasks
-                .iter()
-                .map(|p| {
-                    (
-                        p.node.id,
-                        p.node.payload.deltas.len(),
-                        p.node.bound.lower.clone(),
-                        p.node
-                            .payload
-                            .basis
-                            .as_ref()
-                            .map(|b| Arc::clone(&b.snapshot)),
-                        p.node
-                            .payload
-                            .completion_basis
-                            .as_ref()
-                            .map(|b| Arc::clone(&b.snapshot)),
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
+        let paused_progress_before = steps::snapshot_paused_progress(&tree.coord.tree.paused_tasks);
         let frontier_len_before_epoch = tree.coord.tree.frontier.len();
         let nodes_before_epoch = global_metrics.nodes_processed();
         let pivots_before_epoch = global_metrics.simplex_pivots();
@@ -429,69 +359,28 @@ pub(super) fn run_tree_search_loop(
             tree.root.initial_root_dual.as_ref(),
             Some(&tree.restart.monitor),
         );
-        match restart_decision {
-            restart::RestartDecision::None => {}
-            restart::RestartDecision::CleanFrontier => {
-                match restart::root_restart::apply_clean_frontier_restart(
-                    &mut tree.coord,
-                    &tree.ctx_arc,
-                    tree.root.basis.as_ref(),
-                    mip_policy,
-                    &mut global_metrics,
-                ) {
-                    restart::root_restart::CleanFrontierOutcome::Skipped => {}
-                    restart::root_restart::CleanFrontierOutcome::Applied => {
-                        tree.restart.restarts_done = tree.restart.restarts_done.saturating_add(1);
-                        tree.coord.restart.nodes_processed_at_restart = tree
-                            .prior
-                            .metrics
-                            .nodes_processed()
-                            .saturating_add(global_metrics.nodes_processed());
-                        tree.coord.restart.node_lp_at_restart = tree
-                            .prior
-                            .metrics
-                            .phase_sub_ticks(metrics::Phase::NodeLp)
-                            .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
-                        tree.restart.monitor.on_restart(
-                            tree.coord.restart.node_lp_at_restart,
-                            tree.coord.primal_dual.best_dual_bound.as_ref(),
-                            tree.coord.primal_dual.incumbent.as_ref(),
-                        );
-                        let epoch_gen =
-                            u32::try_from(tree.coord.restart.generation).unwrap_or(u32::MAX);
-                        tree.barrier_runner.clean_frontier_epoch_sync(epoch_gen);
-                    }
-                    restart::root_restart::CleanFrontierOutcome::Closed => {
-                        break;
-                    }
-                    restart::root_restart::CleanFrontierOutcome::Infeasible => {
-                        exit = Some(restart::finalize::TreeExit::Infeasible);
-                        break;
-                    }
-                }
-            }
-            restart::RestartDecision::RestartRoot => {
-                exit = root_helpers::run_root_restart(
-                    &mut tree,
-                    None,
-                    &env,
-                    super::SearchAccounting {
-                        global_clock: &mut global_clock,
-                        global_metrics: &mut global_metrics,
-                        heur_scheduler: &mut heur_scheduler,
-                        heur_delta: &mut heur_delta,
-                        observer,
-                    },
-                )?
-                .into_exit();
-                if exit.is_some() {
-                    break;
-                }
+        match steps::handle_restart_decision(
+            restart_decision,
+            &mut tree,
+            &env,
+            super::SearchAccounting {
+                global_clock: &mut global_clock,
+                global_metrics: &mut global_metrics,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
+                observer,
+            },
+        )? {
+            steps::RestartLoopAction::Continue => {}
+            steps::RestartLoopAction::Break => break,
+            steps::RestartLoopAction::Exit(step_exit) => {
+                exit = Some(step_exit);
+                break;
             }
         }
         let prev_paused_count =
             u64::try_from(paused_progress_before.as_ref().map_or(0, Vec::len)).unwrap_or(u64::MAX);
-        if let Some(prev_paused) = paused_progress_before
+        if let Some(ref prev_paused) = paused_progress_before
             && matches!(restart_decision, restart::RestartDecision::None)
             && tree.coord.tree.frontier.len() == frontier_len_before_epoch
             && !summary.incumbent_improved
@@ -502,106 +391,27 @@ pub(super) fn run_tree_search_loop(
             && tree.coord.primal_dual.incumbent_rev == inc_rev_before_epoch
             && tree.coord.fixings.rev == fix_rev_before_epoch
             && tree.coord.tables.cuts.rev == pool_rev_before_epoch
+            && steps::paused_progress_unchanged(&tree.coord.tree.paused_tasks, prev_paused)
         {
-            let after_paused: Vec<_> = tree
-                .coord
-                .tree
-                .paused_tasks
-                .iter()
-                .map(|p| {
-                    (
-                        p.node.id,
-                        p.node.payload.deltas.len(),
-                        p.node.bound.lower.clone(),
-                        p.node
-                            .payload
-                            .basis
-                            .as_ref()
-                            .map(|b| Arc::clone(&b.snapshot)),
-                        p.node
-                            .payload
-                            .completion_basis
-                            .as_ref()
-                            .map(|b| Arc::clone(&b.snapshot)),
-                    )
-                })
-                .collect();
-            if after_paused == prev_paused {
-                exit = Some(restart::finalize::TreeExit::Stopped(
-                    clock::StopReason::WorkLimit,
-                ));
-                break;
-            }
+            exit = Some(restart::finalize::TreeExit::Stopped(
+                clock::StopReason::WorkLimit,
+            ));
+            break;
         }
     }
 
     if let Some(restart::finalize::TreeExit::Stopped(reason)) = exit
         && env.mode == super::SolvePhaseMode::TreeQuantum
     {
-        let status =
-            commit::strict_anytime_stop_status(tree.coord.primal_dual.incumbent.as_ref(), reason);
-        let inc_obj = tree
-            .coord
-            .primal_dual
-            .incumbent
-            .as_ref()
-            .map(|i| i.point.objective.clone());
-        let inc_clone = tree.coord.primal_dual.incumbent.clone();
-        let best_dual_bound = tree.coord.primal_dual.best_dual_bound.clone();
-        let final_basis = tree.root.basis.clone();
-        let root_postsolve = Some(Arc::clone(&tree.root.initial_postsolve));
-        let nodes_explored = global_metrics.nodes_processed();
-        metrics_merge::merge_into_metrics(&mut tree.prior.metrics, &global_metrics);
-        tree.prior.heur = heur_scheduler.clone();
-
-        return Ok(super::ControlledSliceResult {
-            result: super::SingleLevelResult {
-                outcome: search::LevelOutcome {
-                    level: active_level,
-                    status,
-                    best_dual_bound,
-                    best_incumbent: inc_obj,
-                    hold_state: search::HoldState::None,
-                    nodes_explored,
-                    work_spent_sub_ticks: global_clock.level_sub_ticks(),
-                    incumbent_trail: search::IncumbentTrail::default(),
-                },
-                incumbent: inc_clone,
-                ray: None,
-                optimality: None,
-                carryover: records::LevelCarryover {
-                    final_basis,
-                    surviving_cuts: pool::CutPool::with_capacity(0),
-                    surviving_clauses: conflict::ConflictStore::with_limits(1, 1),
-                    surviving_fixings: Vec::new(),
-                    surviving_pseudocosts: None,
-                    root_postsolve,
-                    root_reduced_costs: None,
-                    cached_reduced: None,
-                },
-                heur_delta,
-                telemetry: records::LevelTelemetry {
-                    metrics: global_metrics,
-                    cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
-                    cumulative_stats: global_clock.cumulative_stats(),
-                },
-                cert: records::LevelCertResult {
-                    #[cfg(feature = "vipr")]
-                    vipr_status: vipr_bridge::stopped_vipr_status(
-                        tree.prior.vipr_recorder.as_ref(),
-                    ),
-                    #[cfg(not(feature = "vipr"))]
-                    vipr_status: if cert_pol.emit_vipr_certificate {
-                        crate::ViprStatus::NotProven
-                    } else {
-                        crate::ViprStatus::NotRequested
-                    },
-                    #[cfg(feature = "vipr")]
-                    vipr_proof: None,
-                },
-            },
-            resumable: Some(super::ResumableBlockState::TreeSearch(Box::new(tree))),
-        });
+        return Ok(steps::build_quantum_stop_result(
+            tree,
+            active_level,
+            reason,
+            cert_pol,
+            global_clock,
+            global_metrics,
+            (heur_scheduler, heur_delta),
+        ));
     }
 
     #[cfg(feature = "vipr")]

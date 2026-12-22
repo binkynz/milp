@@ -67,11 +67,23 @@ impl CandidateReliability {
     }
 }
 
-struct RankedCandidate<'a> {
-    cand: &'a branch::BranchCandidate,
+#[derive(Clone, Copy, Debug)]
+struct RankedEntry {
+    cand_idx: usize,
+    col: column::Id,
     score: f64,
     origin: branch::BranchScoreOrigin,
     reliability: CandidateReliability,
+}
+
+/// Reusable per-selector scratch buffers eliminating per-node heap allocations.
+#[derive(Clone, Debug, Default)]
+struct SelectScratch {
+    eligible: Vec<usize>,
+    ranked: Vec<RankedEntry>,
+    probed: Vec<probe_eval::EvaluatedProbe>,
+    probe_order: Vec<(column::Id, usize)>,
+    eval_buf: Vec<scoring::EvalCandidateEntry>,
 }
 
 /// Whether exact incumbent ties may prune strong-branching arms or nodes.
@@ -203,6 +215,7 @@ pub struct ReliabilitySelector {
     zero_gain_streak: u32,
     active_workers: usize,
     total_integer_cols: Option<usize>,
+    scratch: SelectScratch,
 }
 
 impl ReliabilitySelector {
@@ -221,6 +234,7 @@ impl ReliabilitySelector {
             zero_gain_streak: 0,
             active_workers: 1,
             total_integer_cols: None,
+            scratch: SelectScratch::default(),
         }
     }
 

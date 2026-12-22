@@ -1,18 +1,19 @@
 //! Integral relaxation node verification, fast-path exactness certification,
 //! cutoff closure checking, and fallback integer branching.
 
-use milp_core::problem::{self, column, objective};
+use milp_core::problem::column;
 use milp_core::space::{self, lazy};
-use milp_core::{clock, domain, row_origin};
+use milp_core::{clock, row_origin};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::{cut, model};
-use milp_model::lp_bridge::{basis, completion, completion_working, session};
+use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
 use crate::branch::{self, candidate, candidate_lazy, eval, spawn, state, store, trail};
 
 mod fallback;
+mod lp_candidate;
 
 pub use self::fallback::fallback_branch_rejected_integral;
 
@@ -154,7 +155,7 @@ pub(crate) struct IntegralScratch {
 ///
 /// When the model has continuous columns the candidate comes from the node LP itself: the node
 /// basis is optimal for the continuous subproblem with the integer columns at their vertex
-/// values, so its exact vertex is reconstructed and verified ([`completion_working::certify_lp_vertex`])
+/// values, so its exact vertex is reconstructed and verified ([`milp_model::lp_bridge::completion_working::certify_lp_vertex`])
 /// without building or solving another LP. Only when that exact certification fails (the
 /// floating-point vertex was a hair off integral, or did not verify) are the integer columns
 /// fixed on the working LP and the LP re-solved warm from the node basis; an interrupted
@@ -211,7 +212,8 @@ pub(crate) fn evaluate_integral_node_with_scratch(
                 req.incumbent_bound,
             ))
     {
-        let closure_proof = confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+        let closure_proof =
+            lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
         return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
     }
 
@@ -248,32 +250,45 @@ pub(crate) fn evaluate_integral_node_with_scratch(
     let km = &req.ctx.problems.kernel_model;
 
     let point = if km.num_continuous_cols() > 0 {
-        if let Some(partial_lb) = partial_integer_objective_lower_bound(
+        if let Some(partial_lb) = lp_candidate::partial_integer_objective_lower_bound(
             km,
             req.ctx.objective.active_slot,
             &scratch.int_vals,
             trail,
             clock,
-        ) && is_exact_obj_dominated(prob, &req, &partial_lb)
+        ) && lp_candidate::is_exact_obj_dominated(prob, &req, &partial_lb)
         {
             if all_int_fixed {
                 let closure_proof =
-                    confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+                    lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
                 return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
             }
             return Ok(IntegralNodeDisposition::Rejected);
         }
-        match node_lp_candidate(&req, &scratch.int_vals, &mut scratch.fixed, lp, clock)? {
-            NodeLpCandidate::Exact(values) => candidate::CandidatePoint::ReducedRational(values),
-            NodeLpCandidate::CutoffDominated => {
+        match lp_candidate::node_lp_candidate(
+            &req,
+            &scratch.int_vals,
+            &mut scratch.fixed,
+            lp,
+            clock,
+        )? {
+            lp_candidate::NodeLpCandidate::Exact(values) => {
+                candidate::CandidatePoint::ReducedRational(values)
+            }
+            lp_candidate::NodeLpCandidate::CutoffDominated => {
                 if all_int_fixed {
-                    let closure_proof =
-                        confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+                    let closure_proof = lp_candidate::confirm_leaf_closure(
+                        &req,
+                        req.incumbent_bound,
+                        trail,
+                        lp,
+                        clock,
+                    );
                     return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
                 }
                 return Ok(IntegralNodeDisposition::Rejected);
             }
-            NodeLpCandidate::Settled(disposition) => return Ok(*disposition),
+            lp_candidate::NodeLpCandidate::Settled(disposition) => return Ok(*disposition),
         }
     } else {
         scratch.vals_i128.clear();
@@ -302,11 +317,11 @@ pub(crate) fn evaluate_integral_node_with_scratch(
             && let Some(level_spec) = km.levels().get(req.ctx.objective.active_slot)
             && let Some(dot) = model::Model::evaluate_terms_exact(terms, &scratch.vals_i128)
             && let Some(obj_exact) = dot.checked_add(level_spec.offset)
-            && is_exact_obj_dominated(prob, &req, &number::Rational::from(obj_exact))
+            && lp_candidate::is_exact_obj_dominated(prob, &req, &number::Rational::from(obj_exact))
         {
             if all_int_fixed {
                 let closure_proof =
-                    confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+                    lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
                 return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
             }
             return Ok(IntegralNodeDisposition::Rejected);
@@ -333,8 +348,13 @@ pub(crate) fn evaluate_integral_node_with_scratch(
     );
 
     if let Some(inc) = eval_res.incumbent {
-        let closure_proof =
-            confirm_leaf_closure(&req, Some(&inc.candidate.active_value), trail, lp, clock);
+        let closure_proof = lp_candidate::confirm_leaf_closure(
+            &req,
+            Some(&inc.candidate.active_value),
+            trail,
+            lp,
+            clock,
+        );
         let parent_basis = lp.capture_basis(basis::CaptureWeights::Include);
         let tie_children = spawn::tie_branch_children(
             spawn::TieBranchRequest {
@@ -402,7 +422,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
         Some(candidate::RejectionReason::Cutoff) => {
             if all_int_fixed {
                 let closure_proof =
-                    confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
+                    lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
                 Ok(IntegralNodeDisposition::CutoffRejected { closure_proof })
             } else {
                 Ok(IntegralNodeDisposition::Rejected)
@@ -414,235 +434,6 @@ pub(crate) fn evaluate_integral_node_with_scratch(
         }),
         _ => Ok(IntegralNodeDisposition::Rejected),
     }
-}
-
-/// Confirms whether a closing integral leaf has a proven dual bound dominating `target_bound`
-/// (typically the leaf incumbent objective or cutoff bound) or a fixed-singleton column box.
-fn confirm_leaf_closure(
-    req: &IntegralNodeRequest<'_>,
-    target_bound: Option<&number::Rational>,
-    trail: &trail::BranchTrail,
-    lp: &mut session::LpSession,
-    clock: &mut clock::DetClock,
-) -> LeafClosureProof {
-    let prob = &req.ctx.problems.problem;
-    // Downstream lex levels optimize in subsequent passes after installing the hold
-    // constraint, so `lb >= target_bound` proves active-level optimality on `Position::Earlier`
-    // as long as no in-pass tie order (`prob.tie()`) or multi-level `incumbent_rank` is active.
-    let ties_prune = prob.tie().entries().is_empty() && req.incumbent_rank.is_none();
-    let dominates_target = |lb: &number::Rational| {
-        target_bound.is_none_or(|t| if ties_prune { lb >= t } else { lb > t })
-    };
-    if req.own_lower_proven == LeafClosureProof::Proven
-        && req.node_lower.is_some_and(dominates_target)
-    {
-        return LeafClosureProof::Proven;
-    }
-    let num_cols = prob.columns().len();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(num_cols.max(1)).unwrap_or(u64::MAX),
-    );
-    let fixed_singleton = prob.columns().iter().all(|(col_id, _)| {
-        trail.box_of(col_id).is_some_and(|cbox| {
-            matches!(
-                (cbox.lower, cbox.upper),
-                (domain::Endpoint::Finite(lo), domain::Endpoint::Finite(hi)) if lo == hi
-            )
-        })
-    });
-    if fixed_singleton {
-        return LeafClosureProof::Proven;
-    }
-    if let Some(raw) = lp.exact_dual_polish(
-        &req.ctx.problems.kernel_model,
-        lp.policy().node_work_cap,
-        clock,
-        req.cancel,
-    ) {
-        let polished = req.ctx.objective.snap_rational_to_lattice(&raw);
-        if dominates_target(&polished) {
-            return LeafClosureProof::Proven;
-        }
-    }
-
-    LeafClosureProof::Unproved
-}
-
-#[must_use]
-fn is_exact_obj_dominated(
-    prob: &problem::Problem,
-    req: &IntegralNodeRequest<'_>,
-    bound: &number::Rational,
-) -> bool {
-    let Some(inc) = req.incumbent_bound else {
-        return false;
-    };
-    if bound > inc {
-        return true;
-    }
-
-    bound == inc
-        && req.ctx.objective.active_slot == 0
-        && req.incumbent_rank.is_none()
-        && prob.tie().entries().is_empty()
-        && req.ctx.objective.position == objective::Position::Last
-}
-
-fn partial_integer_objective_lower_bound(
-    km: &model::Model,
-    obj_slot: usize,
-    int_vals: &[i64],
-    trail: &trail::BranchTrail,
-    clock: &mut clock::DetClock,
-) -> Option<number::Rational> {
-    let terms = km.level_terms(obj_slot);
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
-    );
-    let level_spec = km.levels().get(obj_slot)?;
-    let mut sum = level_spec.offset;
-    for term in terms {
-        let col_spec = km.columns().get(term.column.slot())?;
-        let contrib = if col_spec.integrality == column::Integrality::Integer {
-            let v = *int_vals.get(term.column.slot())?;
-            i128::from(term.coeff).checked_mul(i128::from(v))?
-        } else if term.coeff == 0 {
-            0
-        } else {
-            let (lo_ep, hi_ep) = match trail.box_of(term.column) {
-                Some(cbox) => (cbox.lower, cbox.upper),
-                None => (col_spec.lower, col_spec.upper),
-            };
-            let ep = if term.coeff > 0 { lo_ep } else { hi_ep };
-            match ep {
-                domain::Endpoint::Finite(bound) => {
-                    i128::from(term.coeff).checked_mul(i128::from(bound))?
-                }
-                domain::Endpoint::Free => return None,
-            }
-        };
-        sum = sum.checked_add(contrib)?;
-    }
-
-    Some(number::Rational::from(sum))
-}
-
-enum NodeLpCandidate {
-    /// Exact completed point in reduced column order.
-    Exact(Vec<number::Rational>),
-    /// Safe LP or exact bounds proved the fixed-integer subproblem cannot beat the incumbent.
-    CutoffDominated,
-    /// The node is settled without a candidate (rejected or paused).
-    Settled(Box<IntegralNodeDisposition>),
-}
-
-/// Builds the exact candidate of an LP-integral node with continuous columns from the node LP:
-/// first by certifying the node basis vertex, then (only if that fails) by a warm, charged,
-/// resumable fixed-integer re-solve on the working LP, and last by the reduced exact completion
-/// when the working LP's vertex cannot satisfy rows it does not model (indicator payloads).
-fn node_lp_candidate(
-    req: &IntegralNodeRequest<'_>,
-    int_vals: &[i64],
-    fixed: &mut Vec<(column::Id, i64)>,
-    lp: &mut session::LpSession,
-    clock: &mut clock::DetClock,
-) -> Result<NodeLpCandidate, branch::BranchError> {
-    let prob = &req.ctx.problems.problem;
-    let km = &req.ctx.problems.kernel_model;
-    if let completion::CompletionStatus::OptimalExact { values } =
-        completion_working::certify_lp_vertex(lp, km, req.cancel, clock)
-    {
-        return Ok(NodeLpCandidate::Exact(values));
-    }
-
-    fixed.clear();
-    fixed.extend(
-        prob.columns()
-            .iter()
-            .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
-            .filter_map(|(id, _)| int_vals.get(id.slot()).map(|&v| (id, v))),
-    );
-    let node_work = lp.policy().node_work_cap;
-    let completion_cutoff = req.incumbent_bound.map(|inc| {
-        let ties_prune = prob.tie().entries().is_empty()
-            && req.ctx.objective.active_slot == 0
-            && req.ctx.objective.position == objective::Position::Last
-            && req.incumbent_rank.is_none();
-        let lp_cutoff = if ties_prune {
-            req.ctx.objective.safe_lp_cutoff(prob, inc)
-        } else {
-            req.ctx.objective.safe_lp_cutoff_without_ties(inc)
-        };
-        milp_model::lp_bridge::completion_working::CompletionCutoff {
-            lp_cutoff,
-            canonical_bound: inc,
-            offset: req.ctx.objective.offset,
-            ties_prune,
-        }
-    });
-    let done = milp_model::lp_bridge::completion_working::complete_on_working_lp_with_cutoff(
-        lp,
-        km,
-        fixed,
-        milp_model::lp_bridge::completion_working::WorkingCompletionOptions {
-            work: node_work,
-            warm: req.node.payload.completion_basis.as_ref(),
-            cutoff: completion_cutoff.as_ref(),
-        },
-        req.cancel,
-        clock,
-    )
-    .map_err(branch::BranchError::Session)?;
-    if done.cutoff_dominated {
-        return Ok(NodeLpCandidate::CutoffDominated);
-    }
-
-    Ok(match done.status {
-        completion::CompletionStatus::OptimalExact { values } => NodeLpCandidate::Exact(values),
-        completion::CompletionStatus::Undecided
-            if clock::CancelToken::any_cancelled(req.cancel) =>
-        {
-            NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Paused {
-                cancelled: true,
-                resume_basis: None,
-            }))
-        }
-        completion::CompletionStatus::Undecided if done.resume_basis.is_some() => {
-            NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Paused {
-                cancelled: false,
-                resume_basis: done.resume_basis,
-            }))
-        }
-        completion::CompletionStatus::Infeasible => {
-            NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Rejected))
-        }
-        completion::CompletionStatus::Undecided => {
-            // The working LP relaxes indicator payloads, so its vertex can solve the fixed LP yet
-            // fail exact verification. The reduced completion activates those payload rows,
-            // charged and capped by the policy node budget. Only a proven infeasible assignment
-            // rejects the point; an undecided verdict proves nothing about this subtree, so the
-            // node pauses without a resume basis and the worker splits it by fallback branching
-            // where it can, instead of closing a subtree that may hold the optimum.
-            let comp_req = completion::CompletionRequest::new(km, fixed, &req.lp_policy)
-                .with_objective(req.ctx.objective.active_slot);
-            match completion::solve_exact_completion(&comp_req, req.cancel, clock) {
-                completion::CompletionStatus::OptimalExact { values } => {
-                    NodeLpCandidate::Exact(values)
-                }
-                completion::CompletionStatus::Infeasible => {
-                    NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Rejected))
-                }
-                completion::CompletionStatus::Undecided => {
-                    NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Paused {
-                        cancelled: clock::CancelToken::any_cancelled(req.cancel),
-                        resume_basis: None,
-                    }))
-                }
-            }
-        }
-    })
 }
 
 #[cfg(test)]

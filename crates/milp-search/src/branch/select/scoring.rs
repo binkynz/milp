@@ -205,8 +205,17 @@ pub(super) fn lookup_first_probe(
         .and_then(|&(k, idx)| (k == col).then_some(idx))
 }
 
-pub(super) fn compute_max_lock_over_open(
-    ranked_all: &[super::RankedCandidate<'_>],
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EvalCandidateEntry {
+    cand_idx: usize,
+    raw_score: f64,
+    origin: branch::BranchScoreOrigin,
+    probe_idx: Option<usize>,
+}
+
+fn compute_max_lock_over_open_entries(
+    ranked_all: &[super::RankedEntry],
+    candidates: &[branch::BranchCandidate],
     trail: &trail::BranchTrail,
     env: &probe_eval::CandidateSelectionEnv<'_>,
 ) -> u64 {
@@ -215,21 +224,24 @@ pub(super) fn compute_max_lock_over_open(
         && !matches!(env.scoring.mode, policy::HybridBranchMode::Pseudocost)
     {
         for r in ranked_all {
-            let lock_raw = lock_impact_raw(r.cand.col, Some(lt));
-            if lock_raw > max_lock && trail.bounds(r.cand.col).is_some_and(|b| !b.is_fixed()) {
-                max_lock = lock_raw;
+            if let Some(c) = candidates.get(r.cand_idx) {
+                let lock_raw = lock_impact_raw(c.col, Some(lt));
+                if lock_raw > max_lock && trail.bounds(c.col).is_some_and(|b| !b.is_fixed()) {
+                    max_lock = lock_raw;
+                }
             }
         }
     }
     max_lock
 }
 
-pub(super) fn select_from_ranked_unprobed<'a>(
-    ranked_all: &[super::RankedCandidate<'a>],
+fn select_from_ranked_entries_unprobed<'a>(
+    ranked_all: &[super::RankedEntry],
+    candidates: &'a [branch::BranchCandidate],
     trail: &trail::BranchTrail,
     env: &probe_eval::CandidateSelectionEnv<'_>,
 ) -> Option<probe_eval::SelectedCandidate<'a>> {
-    let max_lock = compute_max_lock_over_open(ranked_all, trail, env);
+    let max_lock = compute_max_lock_over_open_entries(ranked_all, candidates, trail, env);
     let mut band_threshold: Option<f64> = None;
     let mut best: Option<probe_eval::SelectedCandidate<'a>> = None;
 
@@ -239,7 +251,10 @@ pub(super) fn select_from_ranked_unprobed<'a>(
         {
             break;
         }
-        if !trail.bounds(r.cand.col).is_some_and(|b| !b.is_fixed()) {
+        let Some(c) = candidates.get(r.cand_idx) else {
+            continue;
+        };
+        if !trail.bounds(c.col).is_some_and(|b| !b.is_fixed()) {
             continue;
         }
         let thresh = *band_threshold
@@ -247,10 +262,10 @@ pub(super) fn select_from_ranked_unprobed<'a>(
         if r.score.total_cmp(&thresh) == std::cmp::Ordering::Less {
             break;
         }
-        let st_col = env.steering.column(r.cand.col);
-        let tie_score = compute_near_best_tie_score(r.cand, st_col, env, max_lock);
+        let st_col = env.steering.column(c.col);
+        let tie_score = compute_near_best_tie_score(c, st_col, env, max_lock);
         let cand = probe_eval::SelectedCandidate {
-            cand: r.cand,
+            cand: c,
             raw_score: r.score,
             tie_score,
             origin: r.origin,
@@ -267,59 +282,29 @@ pub(super) fn select_from_ranked_unprobed<'a>(
     best
 }
 
-pub(super) fn select_from_ranked_with_cached_probes<'a>(
-    ranked_all: &[super::RankedCandidate<'a>],
-    probed_scores: &[probe_eval::EvaluatedProbe],
-    trail: &trail::BranchTrail,
+fn pick_best_in_band<'a>(
+    eval_buf: &[EvalCandidateEntry],
+    candidates: &'a [branch::BranchCandidate],
+    thresh: f64,
+    max_lock: u64,
     env: &probe_eval::CandidateSelectionEnv<'_>,
 ) -> Option<probe_eval::SelectedCandidate<'a>> {
-    let mut probe_order: Vec<(column::Id, usize)> = probed_scores
-        .iter()
-        .enumerate()
-        .map(|(idx, ep)| (ep.col, idx))
-        .collect();
-    probe_order.sort_by_key(|&(col, _)| col);
-
-    let max_lock = compute_max_lock_over_open(ranked_all, trail, env);
-    let mut best_raw: Option<f64> = None;
-    for r in ranked_all {
-        let probe_idx = lookup_first_probe(&probe_order, r.cand.col);
-        let raw_score = probe_idx
-            .and_then(|i| probed_scores.get(i))
-            .map_or(r.score, |ep| ep.conditioned_score);
-        if best_raw.is_none_or(|cur| raw_score.total_cmp(&cur) == std::cmp::Ordering::Greater)
-            && trail.bounds(r.cand.col).is_some_and(|b| !b.is_fixed())
-        {
-            best_raw = Some(raw_score);
-        }
-    }
-    let thresh = near_best_band_threshold(best_raw?, env.scoring.mode);
-
     let mut best: Option<probe_eval::SelectedCandidate<'a>> = None;
-    for r in ranked_all {
-        let probe_idx = lookup_first_probe(&probe_order, r.cand.col);
-        let (raw_score, origin) = if let Some(ep) = probe_idx.and_then(|i| probed_scores.get(i)) {
-            (
-                ep.conditioned_score,
-                branch::BranchScoreOrigin::StrongBranchProbe,
-            )
-        } else {
-            (r.score, r.origin)
+    for entry in eval_buf {
+        if entry.raw_score.total_cmp(&thresh) == std::cmp::Ordering::Less {
+            continue;
+        }
+        let Some(c) = candidates.get(entry.cand_idx) else {
+            continue;
         };
-        if raw_score.total_cmp(&thresh) == std::cmp::Ordering::Less {
-            continue;
-        }
-        if !trail.bounds(r.cand.col).is_some_and(|b| !b.is_fixed()) {
-            continue;
-        }
-        let st_col = env.steering.column(r.cand.col);
-        let tie_score = compute_near_best_tie_score(r.cand, st_col, env, max_lock);
+        let st_col = env.steering.column(c.col);
+        let tie_score = compute_near_best_tie_score(c, st_col, env, max_lock);
         let cand = probe_eval::SelectedCandidate {
-            cand: r.cand,
-            raw_score,
+            cand: c,
+            raw_score: entry.raw_score,
             tie_score,
-            origin,
-            probe_idx,
+            origin: entry.origin,
+            probe_idx: entry.probe_idx,
         };
         if best
             .as_ref()
@@ -328,46 +313,165 @@ pub(super) fn select_from_ranked_with_cached_probes<'a>(
             best = Some(cand);
         }
     }
-
     best
 }
 
-/// Selects the near-best open candidate directly from `ranked_all` when no live SB probes mutated
-/// `table` or `steering`, avoiding `open_eligible`/`evaluated` allocations and duplicate scoring.
-pub(super) fn select_near_best_from_ranked<'a>(
-    ranked_all: &[super::RankedCandidate<'a>],
+fn select_from_ranked_entries_with_cached_probes<'a>(
+    ranked_all: &[super::RankedEntry],
+    candidates: &'a [branch::BranchCandidate],
     probed_scores: &[probe_eval::EvaluatedProbe],
+    trail: &trail::BranchTrail,
+    env: &probe_eval::CandidateSelectionEnv<'_>,
+    probe_order: &mut Vec<(column::Id, usize)>,
+    eval_buf: &mut Vec<EvalCandidateEntry>,
+) -> Option<probe_eval::SelectedCandidate<'a>> {
+    budget::FirstIndexCursor::fill_order(probed_scores.iter().map(|ep| ep.col), probe_order);
+    let max_lock = compute_max_lock_over_open_entries(ranked_all, candidates, trail, env);
+    eval_buf.clear();
+    let mut best_raw: Option<f64> = None;
+    for r in ranked_all {
+        let Some(c) = candidates.get(r.cand_idx) else {
+            continue;
+        };
+        if !trail.bounds(c.col).is_some_and(|b| !b.is_fixed()) {
+            continue;
+        }
+        let probe_idx = lookup_first_probe(probe_order, c.col);
+        let (raw_score, origin) = if let Some(ep) = probe_idx.and_then(|i| probed_scores.get(i)) {
+            (
+                ep.conditioned_score,
+                branch::BranchScoreOrigin::StrongBranchProbe,
+            )
+        } else {
+            (r.score, r.origin)
+        };
+        if best_raw.is_none_or(|cur| raw_score.total_cmp(&cur) == std::cmp::Ordering::Greater) {
+            best_raw = Some(raw_score);
+        }
+        eval_buf.push(EvalCandidateEntry {
+            cand_idx: r.cand_idx,
+            raw_score,
+            origin,
+            probe_idx,
+        });
+    }
+    let thresh = near_best_band_threshold(best_raw?, env.scoring.mode);
+    pick_best_in_band(eval_buf, candidates, thresh, max_lock, env)
+}
+
+pub(super) fn select_near_best_from_unsorted_entries<'a>(
+    ranked_all: &[super::RankedEntry],
+    candidates: &'a [branch::BranchCandidate],
     trail: &trail::BranchTrail,
     env: probe_eval::CandidateSelectionEnv<'_>,
 ) -> Option<probe_eval::SelectedCandidate<'a>> {
     if ranked_all.is_empty() {
         return None;
     }
+    let compute_lock = env.lock_table.is_some()
+        && !matches!(env.scoring.mode, policy::HybridBranchMode::Pseudocost);
+    let mut max_lock = 0_u64;
+    let mut best_raw: Option<f64> = None;
+    for r in ranked_all {
+        if !trail.bounds(r.col).is_some_and(|b| !b.is_fixed()) {
+            continue;
+        }
+        if compute_lock {
+            max_lock = max_lock.max(lock_impact_raw(r.col, env.lock_table));
+        }
+        if best_raw.is_none_or(|cur| r.score.total_cmp(&cur) == std::cmp::Ordering::Greater) {
+            best_raw = Some(r.score);
+        }
+    }
+    let thresh = near_best_band_threshold(best_raw?, env.scoring.mode);
+    let mut best: Option<probe_eval::SelectedCandidate<'a>> = None;
+    for r in ranked_all {
+        if r.score.total_cmp(&thresh) == std::cmp::Ordering::Less {
+            continue;
+        }
+        if !trail.bounds(r.col).is_some_and(|b| !b.is_fixed()) {
+            continue;
+        }
+        let Some(c) = candidates.get(r.cand_idx) else {
+            continue;
+        };
+        let st_col = env.steering.column(r.col);
+        let tie_score = compute_near_best_tie_score(c, st_col, &env, max_lock);
+        let cand = probe_eval::SelectedCandidate {
+            cand: c,
+            raw_score: r.score,
+            tie_score,
+            origin: r.origin,
+            probe_idx: None,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|cur| is_preferred_candidate(&cand, cur))
+        {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+pub(super) fn select_near_best_from_ranked_entries<'a>(
+    ranked_all: &[super::RankedEntry],
+    candidates: &'a [branch::BranchCandidate],
+    probed_scores: &[probe_eval::EvaluatedProbe],
+    trail: &trail::BranchTrail,
+    env: probe_eval::CandidateSelectionEnv<'_>,
+    probe_order: &mut Vec<(column::Id, usize)>,
+    eval_buf: &mut Vec<EvalCandidateEntry>,
+) -> Option<probe_eval::SelectedCandidate<'a>> {
+    if ranked_all.is_empty() {
+        return None;
+    }
     if probed_scores.is_empty() {
-        select_from_ranked_unprobed(ranked_all, trail, &env)
+        select_from_ranked_entries_unprobed(ranked_all, candidates, trail, &env)
     } else {
-        select_from_ranked_with_cached_probes(ranked_all, probed_scores, trail, &env)
+        select_from_ranked_entries_with_cached_probes(
+            ranked_all,
+            candidates,
+            probed_scores,
+            trail,
+            &env,
+            probe_order,
+            eval_buf,
+        )
     }
 }
 
-pub(super) fn select_near_best_candidate<'a>(
-    candidates: &[&'a branch::BranchCandidate],
+pub(super) fn select_near_best_eligible_with_scratch<'a>(
+    eligible_indices: &[usize],
+    candidates: &'a [branch::BranchCandidate],
     probed_scores: &[probe_eval::EvaluatedProbe],
+    trail: &trail::BranchTrail,
     env: probe_eval::CandidateSelectionEnv<'_>,
+    probe_order: &mut Vec<(column::Id, usize)>,
+    eval_buf: &mut Vec<EvalCandidateEntry>,
 ) -> Option<probe_eval::SelectedCandidate<'a>> {
-    if candidates.is_empty() {
+    if eligible_indices.is_empty() {
         return None;
     }
     let global_priors = pseudocost::scoring::resolved_global_priors(env.table, Some(env.steering));
-    let mut probe_cursor = budget::FirstIndexCursor::new(probed_scores.iter().map(|ep| ep.col));
+    budget::FirstIndexCursor::fill_order(probed_scores.iter().map(|ep| ep.col), probe_order);
+    let mut probe_cursor = budget::FirstIndexCursor::from_sorted(probe_order);
+    let compute_lock = env.lock_table.is_some()
+        && !matches!(env.scoring.mode, policy::HybridBranchMode::Pseudocost);
     let mut max_lock = 0_u64;
-    for &c in candidates {
-        max_lock = max_lock.max(lock_impact_raw(c.col, env.lock_table));
-    }
 
-    let mut evaluated: Vec<probe_eval::SelectedCandidate<'a>> =
-        Vec::with_capacity(candidates.len());
-    for &c in candidates {
+    eval_buf.clear();
+    let mut best_raw: Option<f64> = None;
+    for &cand_idx in eligible_indices {
+        let Some(c) = candidates.get(cand_idx) else {
+            continue;
+        };
+        if !trail.bounds(c.col).is_some_and(|b| !b.is_fixed()) {
+            continue;
+        }
+        if compute_lock {
+            max_lock = max_lock.max(lock_impact_raw(c.col, env.lock_table));
+        }
         let probe_idx = probe_cursor.seek(c.col);
         let st_col = env.steering.column(c.col);
         let (raw_score, origin) = if let Some(ep) = probe_idx.and_then(|i| probed_scores.get(i)) {
@@ -390,33 +494,18 @@ pub(super) fn select_near_best_candidate<'a>(
                 },
             )
         };
-
-        let tie_score = compute_near_best_tie_score(c, st_col, &env, max_lock);
-        evaluated.push(probe_eval::SelectedCandidate {
-            cand: c,
+        if best_raw.is_none_or(|cur| raw_score.total_cmp(&cur) == std::cmp::Ordering::Greater) {
+            best_raw = Some(raw_score);
+        }
+        eval_buf.push(EvalCandidateEntry {
+            cand_idx,
             raw_score,
-            tie_score,
             origin,
             probe_idx,
         });
     }
-
-    let best_raw = evaluated
-        .iter()
-        .map(|s| s.raw_score)
-        .max_by(f64::total_cmp)?;
-
-    let band_threshold = near_best_band_threshold(best_raw, env.scoring.mode);
-
-    evaluated
-        .into_iter()
-        .filter(|s| s.raw_score.total_cmp(&band_threshold) != std::cmp::Ordering::Less)
-        .max_by(|a, b| {
-            a.tie_score
-                .total_cmp(&b.tie_score)
-                .then_with(|| a.raw_score.total_cmp(&b.raw_score))
-                .then_with(|| b.cand.col.cmp(&a.cand.col))
-        })
+    let band_threshold = near_best_band_threshold(best_raw?, env.scoring.mode);
+    pick_best_in_band(eval_buf, candidates, band_threshold, max_lock, &env)
 }
 
 pub(super) fn compute_near_best_tie_score(

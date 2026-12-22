@@ -47,7 +47,7 @@ fn near_best_tie_break_pre_incumbent_conditioning_and_mode_purity_hold() {
             .record_observation(col, branch::BranchDirection::Up, mean, 0);
     }
     let cand_refs: Vec<&branch::BranchCandidate> = candidates.iter().collect();
-    let lock_win = scoring::select_near_best_candidate(
+    let lock_win = super::select_near_best_candidate(
         &cand_refs,
         &[],
         probe_eval::CandidateSelectionEnv {
@@ -189,7 +189,7 @@ fn near_best_tie_break_pre_incumbent_conditioning_and_mode_purity_hold() {
         (sym_sel.table(), sym_sel.steering()),
         ctx_absent,
     );
-    let winner = scoring::select_near_best_candidate(
+    let winner = super::select_near_best_candidate(
         &[&c_probed, &c_unprobed],
         &[probed_eval],
         probe_eval::CandidateSelectionEnv {
@@ -736,7 +736,7 @@ fn select_near_best_from_ranked_matches_full_candidate_selection_across_modes() 
                         sel.table(),
                         Some(sel.steering()),
                     );
-                    let mut ranked_all: Vec<select::RankedCandidate<'_>> = candidates
+                    let mut ranked_all: Vec<super::RankedCandidate<'_>> = candidates
                         .iter()
                         .map(|c| {
                             let entry = sel.table().entry(c.col);
@@ -754,7 +754,7 @@ fn select_near_best_from_ranked_matches_full_candidate_selection_across_modes() 
                                     pseudo_cap,
                                 },
                             );
-                            select::RankedCandidate {
+                            super::RankedCandidate {
                                 cand: c,
                                 score,
                                 origin,
@@ -792,10 +792,10 @@ fn select_near_best_from_ranked_matches_full_candidate_selection_across_modes() 
                         lock_table: Some(&extracted_struct.locks),
                     };
                     let fast_empty =
-                        scoring::select_near_best_from_ranked(&ranked_all, &[], &trail, env_a)
+                        super::select_near_best_from_ranked(&ranked_all, &[], &trail, env_a)
                             .unwrap();
                     let ref_empty =
-                        scoring::select_near_best_candidate(&open_eligible, &[], env_b).unwrap();
+                        super::select_near_best_candidate(&open_eligible, &[], env_b).unwrap();
                     assert_eq!(fast_empty.cand.col, ref_empty.cand.col);
                     assert_eq!(
                         fast_empty.raw_score.to_bits(),
@@ -852,7 +852,7 @@ fn select_near_best_from_ranked_matches_full_candidate_selection_across_modes() 
                         pseudo_cap,
                         lock_table: Some(&extracted_struct.locks),
                     };
-                    let fast_cached = scoring::select_near_best_from_ranked(
+                    let fast_cached = super::select_near_best_from_ranked(
                         &ranked_all,
                         &cached_probes,
                         &trail,
@@ -860,7 +860,7 @@ fn select_near_best_from_ranked_matches_full_candidate_selection_across_modes() 
                     )
                     .unwrap();
                     let ref_cached =
-                        scoring::select_near_best_candidate(&open_eligible, &cached_probes, env_cb)
+                        super::select_near_best_candidate(&open_eligible, &cached_probes, env_cb)
                             .unwrap();
                     assert_eq!(fast_cached.cand.col, ref_cached.cand.col);
                     assert_eq!(
@@ -877,4 +877,394 @@ fn select_near_best_from_ranked_matches_full_candidate_selection_across_modes() 
             }
         }
     }
+}
+
+#[test]
+fn select_near_best_unsorted_and_eligible_scratch_match_reference_bit_exact() {
+    let mut mb = milp_core::problem::builder::Builder::new();
+    let mut cols = Vec::new();
+    for _ in 0..8_usize {
+        cols.push(
+            mb.add_column(milp_core::problem::column::Column::binary().unwrap())
+                .unwrap(),
+        );
+    }
+    mb.add_linear_domain(
+        cols.iter()
+            .enumerate()
+            .map(|(i, &c)| (c, (i as i64) + 1))
+            .collect(),
+        milp_core::domain::Range::AtLeast(1),
+        milp_core::problem::constraint::Origin::Model(milp_core::problem::constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        milp_core::problem::objective::Sense::Minimize,
+        cols.iter().map(|&c| (c, 1_i64)),
+        0_i64,
+        milp_core::problem::objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = std::sync::Arc::new(mb.build().unwrap());
+    let bundle =
+        crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).unwrap();
+    let extracted_struct = bundle.structure.as_ref();
+    let mut trail = crate::branch::trail::BranchTrail::from_model(&bundle.kernel_model);
+    // Fix col[0] (top score candidate) and col[5] to exercise mixed open+fixed filtering.
+    trail
+        .tighten(
+            *cols.first().unwrap(),
+            milp_core::domain::Side::Upper,
+            0,
+            milp_model::kernel::trail::TrailReason::Decision,
+            crate::branch::trail::BoxOrigin::Exact,
+            false,
+        )
+        .unwrap();
+    trail
+        .tighten(
+            *cols.get(5).unwrap(),
+            milp_core::domain::Side::Lower,
+            1,
+            milp_model::kernel::trail::TrailReason::Decision,
+            crate::branch::trail::BoxOrigin::Exact,
+            false,
+        )
+        .unwrap();
+
+    let mut sel = select::ReliabilitySelector::new(11);
+    for (i, &col) in cols.iter().enumerate() {
+        let base_ppm = if i == 0 {
+            999_000_u64
+        } else if i == 2 || i == 4 {
+            500_000_u64
+        } else {
+            495_000_u64.saturating_sub((i as u64) * 5_000)
+        };
+        for _ in 0..4 {
+            sel.table_mut()
+                .record_observation(col, branch::BranchDirection::Down, base_ppm, 5);
+            sel.table_mut()
+                .record_observation(col, branch::BranchDirection::Up, base_ppm, 5);
+        }
+        sel.record_inference_bump(col, (i as f64) + 1.0);
+    }
+    let candidates: Vec<branch::BranchCandidate> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, &col)| {
+            super::make_test_cand(col, 0.5, ((i * 17) % 100) as u64, (i as u64) * 100_000)
+        })
+        .collect();
+    let open_eligible: Vec<&branch::BranchCandidate> = candidates
+        .iter()
+        .filter(|c| trail.bounds(c.col).is_some_and(|b| !b.is_fixed()))
+        .collect();
+    let opt_arm = |obj: f64| strong_cache::CachedArmOutcome::Optimal {
+        objective_approx: obj,
+        safe_bound: None,
+        gain: (obj - 1.0).max(0.0),
+    };
+    let mut probe_order = Vec::new();
+    let mut eval_buf = Vec::new();
+
+    for mode in [
+        policy::HybridBranchMode::Pseudocost,
+        policy::HybridBranchMode::ReliabilityConflictInference,
+    ] {
+        for inc_presence in [
+            select::IncumbentPresence::Absent,
+            select::IncumbentPresence::Present,
+        ] {
+            let mut pol = policy::BranchPolicy::default();
+            pol.scoring.mode = mode;
+            let pseudo_cap =
+                matches!(inc_presence, select::IncumbentPresence::Absent).then_some(50.0);
+            let global_priors =
+                pseudocost::scoring::resolved_global_priors(sel.table(), Some(sel.steering()));
+            let mut entries: Vec<select::RankedEntry> = candidates
+                .iter()
+                .enumerate()
+                .map(|(cand_idx, c)| {
+                    let (score, origin) = scoring::score_unprobed_conditioned(
+                        c,
+                        sel.table().entry(c.col),
+                        sel.steering().column(c.col),
+                        probe_eval::UnprobedScoreEnv {
+                            global_priors,
+                            steering: sel.steering(),
+                            scoring: &pol.scoring,
+                            inc_presence,
+                            primal_urgency: 0.7,
+                            pseudo_cap,
+                        },
+                    );
+                    select::RankedEntry {
+                        cand_idx,
+                        col: c.col,
+                        score,
+                        origin,
+                        reliability: select::CandidateReliability::Reliable,
+                    }
+                })
+                .collect();
+            let mut sorted_entries = entries.clone();
+            sorted_entries
+                .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.col.cmp(&b.col)));
+            entries.reverse();
+
+            let mk_env = || probe_eval::CandidateSelectionEnv {
+                table: sel.table(),
+                steering: sel.steering(),
+                scoring: &pol.scoring,
+                inc_presence,
+                primal_urgency: 0.7,
+                pseudo_cap,
+                lock_table: Some(&extracted_struct.locks),
+            };
+            let unsorted_pick = scoring::select_near_best_from_unsorted_entries(
+                &entries,
+                &candidates,
+                &trail,
+                mk_env(),
+            )
+            .unwrap();
+            let sorted_pick = scoring::select_near_best_from_ranked_entries(
+                &sorted_entries,
+                &candidates,
+                &[],
+                &trail,
+                mk_env(),
+                &mut probe_order,
+                &mut eval_buf,
+            )
+            .unwrap();
+            assert_eq!(unsorted_pick.cand.col, sorted_pick.cand.col);
+            assert_eq!(
+                unsorted_pick.raw_score.to_bits(),
+                sorted_pick.raw_score.to_bits()
+            );
+            assert_eq!(
+                unsorted_pick.tie_score.to_bits(),
+                sorted_pick.tie_score.to_bits()
+            );
+            assert_eq!(unsorted_pick.origin, sorted_pick.origin);
+            assert_eq!(unsorted_pick.probe_idx, sorted_pick.probe_idx);
+
+            // Duplicate probe keys (first inserted wins) and fixed highest-probed col[0].
+            let eval_ctx = probe_eval::ProbeEvalContext {
+                parent_obj: 1.0,
+                pseudo_cap,
+                inc_presence,
+                primal_urgency: 0.7,
+                scoring: &pol.scoring,
+            };
+            let cached_probes = vec![
+                probe_eval::evaluate_probe_arms(
+                    candidates.first().unwrap(),
+                    (0, 1),
+                    (&opt_arm(99.0), &opt_arm(99.0)),
+                    (None, None),
+                    (sel.table(), sel.steering()),
+                    eval_ctx,
+                ),
+                probe_eval::evaluate_probe_arms(
+                    candidates.get(3).unwrap(),
+                    (0, 1),
+                    (&opt_arm(20.0), &opt_arm(20.0)),
+                    (None, None),
+                    (sel.table(), sel.steering()),
+                    eval_ctx,
+                ),
+                probe_eval::evaluate_probe_arms(
+                    candidates.get(3).unwrap(),
+                    (0, 1),
+                    (&opt_arm(0.5), &opt_arm(0.5)),
+                    (None, None),
+                    (sel.table(), sel.steering()),
+                    eval_ctx,
+                ),
+            ];
+            let mut rev_eligible: Vec<usize> = (0..candidates.len()).rev().collect();
+            rev_eligible.sort_by_key(|&i| candidates.get(i).unwrap().col);
+            let fast_elig = scoring::select_near_best_eligible_with_scratch(
+                &rev_eligible,
+                &candidates,
+                &cached_probes,
+                &trail,
+                mk_env(),
+                &mut probe_order,
+                &mut eval_buf,
+            )
+            .unwrap();
+            let ref_elig =
+                super::select_near_best_candidate(&open_eligible, &cached_probes, mk_env())
+                    .unwrap();
+            assert_eq!(fast_elig.cand.col, ref_elig.cand.col);
+            assert_eq!(fast_elig.cand.col, *cols.get(3).unwrap());
+            assert_eq!(fast_elig.raw_score.to_bits(), ref_elig.raw_score.to_bits());
+            assert_eq!(fast_elig.tie_score.to_bits(), ref_elig.tie_score.to_bits());
+            assert_eq!(fast_elig.origin, ref_elig.origin);
+            assert_eq!(fast_elig.probe_idx, ref_elig.probe_idx);
+            assert_eq!(fast_elig.probe_idx, Some(1));
+        }
+    }
+}
+
+#[test]
+fn fill_eligible_indices_handles_order_priorities_duplicates_and_reuse() {
+    let mut pol = policy::BranchPolicy::default();
+    let metrics = milp_model::kernel::metrics::Metrics::new();
+    let mut out = vec![99_usize, 100_usize];
+    let mk_cand = |col_raw: u32, prio: u32| branch::BranchCandidate {
+        col: milp_core::problem::column::Id::new(col_raw),
+        lp_value: 0.5,
+        current_bounds: domain::Bounds::new(0, 1).unwrap(),
+        conflict_score_ppm: 0,
+        inference_gain_ppm: 0,
+        priority_class: milp_core::problem::metadata::PriorityClass::new(prio),
+    };
+
+    // Already sorted with honor_priority_orders = On (shared priority).
+    let sorted = vec![mk_cand(1, 2), mk_cand(3, 2), mk_cand(5, 2)];
+    probe_eval::fill_eligible_indices(
+        &branch::BranchInput {
+            node_id: milp_core::space::node::NodeId::new(0, 1),
+            depth: 0,
+            policy: &pol,
+            candidates: &sorted,
+            metrics: &metrics,
+        },
+        &mut out,
+    );
+    assert_eq!(out, vec![0, 1, 2]);
+
+    // Unsorted with mixed priorities and duplicate column IDs (reusing `out`).
+    let mixed = vec![
+        mk_cand(7, 3),
+        mk_cand(4, 1),
+        mk_cand(2, 1),
+        mk_cand(4, 1),
+        mk_cand(1, 2),
+    ];
+    probe_eval::fill_eligible_indices(
+        &branch::BranchInput {
+            node_id: milp_core::space::node::NodeId::new(0, 2),
+            depth: 0,
+            policy: &pol,
+            candidates: &mixed,
+            metrics: &metrics,
+        },
+        &mut out,
+    );
+    assert_eq!(out, vec![2, 1, 3]);
+
+    // honor_priority_orders = Off keeps all candidates, sorted stably by col.
+    pol.scoring.honor_priority_orders = policy::Switch::Off;
+    probe_eval::fill_eligible_indices(
+        &branch::BranchInput {
+            node_id: milp_core::space::node::NodeId::new(0, 3),
+            depth: 0,
+            policy: &pol,
+            candidates: &mixed,
+            metrics: &metrics,
+        },
+        &mut out,
+    );
+    assert_eq!(out, vec![4, 2, 1, 3, 0]);
+}
+
+#[test]
+fn select_with_lp_expired_enclosing_frame_stops_and_evicts_when_all_reliable() {
+    let mut mb = milp_core::problem::builder::Builder::new();
+    let x = mb
+        .add_column(milp_core::problem::column::Column::binary().unwrap())
+        .unwrap();
+    let y = mb
+        .add_column(milp_core::problem::column::Column::binary().unwrap())
+        .unwrap();
+    mb.add_linear_domain(
+        vec![(x, 1), (y, 1)],
+        milp_core::domain::Range::AtLeast(1),
+        milp_core::problem::constraint::Origin::Model(milp_core::problem::constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        milp_core::problem::objective::Sense::Minimize,
+        vec![(x, 1), (y, 2)],
+        0_i64,
+        milp_core::problem::objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = std::sync::Arc::new(mb.build().unwrap());
+    let bundle = crate::branch::state::ProblemBundle::unreduced(prob).unwrap();
+    let lowered = std::sync::Arc::new(
+        milp_model::lp_bridge::direct::lower_kernel_model(&bundle.kernel_model).unwrap(),
+    );
+    let mip = policy::MipPolicy::default();
+    let mut lp = milp_model::lp_bridge::session::LpSession::from_lowered(lowered, mip.lp_bridge);
+    let mut trail = crate::branch::trail::BranchTrail::from_model(&bundle.kernel_model);
+    let mut sel = select::ReliabilitySelector::new(3);
+    sel.set_total_integer_cols(2);
+    for col in [x, y] {
+        for _ in 0..8 {
+            sel.table_mut()
+                .record_observation(col, branch::BranchDirection::Down, 500_000, 10);
+            sel.table_mut()
+                .record_observation(col, branch::BranchDirection::Up, 500_000, 10);
+        }
+    }
+    let node_id = milp_core::space::node::NodeId::new(0, 1);
+    let node_key = strong_cache::NodeKey::new(0, node_id);
+    let stamp = strong_cache::LpChangeStamp::new(0, trail.kernel().len(), Some(10), 0);
+    sel.probe_cache.insert(
+        node_key,
+        x,
+        strong_cache::CachedProbeEntry {
+            floor_val: 0,
+            ceil_val: 1,
+            parent_obj: 1.0,
+            probe_stamp: stamp,
+            last_access_seq: 0,
+            down: strong_cache::CachedArmOutcome::Fathomed { safe_bound: None },
+            up: strong_cache::CachedArmOutcome::Fathomed { safe_bound: None },
+            down_gain: 0.0,
+            up_gain: 0.0,
+        },
+    );
+    let cands = vec![
+        super::make_test_cand(x, 0.5, 0, 0),
+        super::make_test_cand(y, 0.5, 0, 0),
+    ];
+    let metrics = milp_model::kernel::metrics::Metrics::new();
+    let input = branch::BranchInput {
+        node_id,
+        depth: 1,
+        policy: &mip.branch,
+        candidates: &cands,
+        metrics: &metrics,
+    };
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+    let mut outer = clk.push_stop_frame_sub_ticks(1);
+    let res = sel.select_with_lp(
+        input,
+        select::LpSelectContext::new(1.0, Some(10), 0),
+        &mut lp,
+        &mut trail,
+        None,
+        outer.clock_mut(),
+    );
+    assert!(matches!(
+        res,
+        Err(branch::BranchError::Stopped {
+            reason: clock::StopReason::WorkLimit
+        })
+    ));
+    assert!(
+        sel.probe_cache
+            .lookup(strong_cache::CacheLookupRequest::new(
+                node_key, x, 0, 1, 1.0, stamp
+            ))
+            .is_none()
+    );
 }

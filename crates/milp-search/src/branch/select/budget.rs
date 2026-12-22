@@ -19,15 +19,21 @@ pub(super) struct SbBudget {
 ///
 /// Positions are stably sorted by key, so among equal keys the earliest inserted position is
 /// returned, which is exactly the element a front-to-back `find` would yield.
-pub(super) struct FirstIndexCursor<K> {
-    order: Vec<(K, usize)>,
+pub(super) struct FirstIndexCursor<'a, K> {
+    order: &'a [(K, usize)],
     pos: usize,
 }
 
-impl<K: Ord + Copy> FirstIndexCursor<K> {
-    pub(super) fn new(keys: impl Iterator<Item = K>) -> Self {
-        let mut order: Vec<(K, usize)> = keys.enumerate().map(|(idx, key)| (key, idx)).collect();
-        order.sort_by_key(|&(key, _)| key);
+impl<'a, K: Ord + Copy> FirstIndexCursor<'a, K> {
+    pub(super) fn fill_order(keys: impl Iterator<Item = K>, order: &mut Vec<(K, usize)>) {
+        order.clear();
+        order.extend(keys.enumerate().map(|(idx, key)| (key, idx)));
+        if order.len() > 1 {
+            order.sort_by_key(|&(key, _)| key);
+        }
+    }
+
+    pub(super) const fn from_sorted(order: &'a [(K, usize)]) -> Self {
         Self { order, pos: 0 }
     }
 

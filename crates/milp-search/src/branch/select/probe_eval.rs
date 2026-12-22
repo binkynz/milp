@@ -9,6 +9,7 @@ use milp_model::policy;
 use super::scoring;
 use crate::branch::{self, pseudocost, strong_cache};
 
+#[derive(Clone, Debug)]
 pub(super) struct EvaluatedProbe {
     pub(super) col: column::Id,
     pub(super) floor_val: i64,
@@ -158,27 +159,47 @@ pub(super) struct SelectedCandidate<'a> {
     pub(super) probe_idx: Option<usize>,
 }
 
-pub(super) fn collect_eligible_candidates<'a>(
-    input: &'a branch::BranchInput<'a>,
-) -> Vec<&'a branch::BranchCandidate> {
-    let mut eligible: Vec<&branch::BranchCandidate> =
-        if input.policy.scoring.honor_priority_orders.is_on() {
-            let top_priority = input
-                .candidates
-                .iter()
-                .map(|c| c.priority_class)
-                .min()
-                .unwrap_or_else(|| metadata::PriorityClass::new(0));
+pub(super) fn fill_eligible_indices(input: &branch::BranchInput<'_>, out: &mut Vec<usize>) {
+    out.clear();
+    let mut prev_col: Option<column::Id> = None;
+    let mut already_sorted = true;
+    if input.policy.scoring.honor_priority_orders.is_on() {
+        let top_priority = input
+            .candidates
+            .iter()
+            .map(|c| c.priority_class)
+            .min()
+            .unwrap_or_else(|| metadata::PriorityClass::new(0));
+        for (idx, c) in input.candidates.iter().enumerate() {
+            if c.priority_class == top_priority {
+                if let Some(prev) = prev_col
+                    && c.col < prev
+                {
+                    already_sorted = false;
+                }
+                prev_col = Some(c.col);
+                out.push(idx);
+            }
+        }
+    } else {
+        for (idx, c) in input.candidates.iter().enumerate() {
+            if let Some(prev) = prev_col
+                && c.col < prev
+            {
+                already_sorted = false;
+            }
+            prev_col = Some(c.col);
+            out.push(idx);
+        }
+    }
+    if !already_sorted {
+        out.sort_by_key(|&idx| {
             input
                 .candidates
-                .iter()
-                .filter(|c| c.priority_class == top_priority)
-                .collect()
-        } else {
-            input.candidates.iter().collect()
-        };
-    eligible.sort_by_key(|c| c.col);
-    eligible
+                .get(idx)
+                .map_or_else(|| column::Id::new(u32::MAX), |c| c.col)
+        });
+    }
 }
 
 pub(super) fn build_branch_step(
@@ -219,7 +240,7 @@ pub(super) fn build_branch_step(
 }
 
 pub(super) fn compute_top_unreliable_frac_ppm(
-    ranked_all: &[super::RankedCandidate<'_>],
+    ranked_all: &[super::RankedEntry],
     window: usize,
 ) -> u64 {
     let slice_len = window.min(ranked_all.len());
