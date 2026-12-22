@@ -9,9 +9,6 @@ use super::{form, graph, hsd, kernel, kkt, problem};
 use crate::model::{self, objective};
 use crate::{barrier, session};
 
-// Unrefined solves a typical step makes.
-const SOLVES: u64 = 8;
-
 /// A model posed for the normal equations.
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
@@ -19,6 +16,7 @@ pub(crate) struct Plan {
     form: form::Form,
     pose: barrier::Pose,
     kept: Vec<bool>,
+    draft: kkt::Draft,
     policy: barrier::BarrierPolicy,
 }
 
@@ -48,6 +46,7 @@ impl Plan {
             form,
             pose,
             kept,
+            draft: kkt::Draft::default(),
             policy: *policy,
         })
     }
@@ -65,21 +64,30 @@ impl Plan {
         }
     }
 
-    /// Orders and counts the normal equations, or gives the plan back if the clock frame expires
-    /// first.
+    /// Orders and counts the normal equations. Gives the plan back to go on from later if the
+    /// clock frame expires, or as soon as one step is known to take more than `most` sub-ticks.
     pub(crate) fn analyse(
-        self,
+        mut self,
+        most: u64,
         clock: &mut clock::DetClock,
     ) -> Result<Analysis, session::InvariantError> {
-        Ok(match kkt::Analysis::new(&self.form, &self.kept, clock)? {
-            Some(analysis) => Analysis::Counted(Analysed {
-                problem: self.problem,
-                form: self.form,
-                analysis,
-                policy: self.policy,
-            }),
-            None => Analysis::Expired(self),
-        })
+        let rate = clock
+            .weights()
+            .charge_for(clock::CounterFamily::Factorisation, 1);
+        let most = most / rate.max(1);
+
+        Ok(
+            match self.draft.advance(&self.form, &self.kept, most, clock)? {
+                kkt::Drafted::Counted(analysis) => Analysis::Counted(Analysed {
+                    problem: self.problem,
+                    form: self.form,
+                    analysis: *analysis,
+                    policy: self.policy,
+                }),
+                kkt::Drafted::Expired => Analysis::Expired(self),
+                kkt::Drafted::Heavy => Analysis::Heavy(self),
+            },
+        )
     }
 }
 
@@ -87,6 +95,7 @@ impl Plan {
 pub(crate) enum Analysis {
     Counted(Analysed),
     Expired(Plan),
+    Heavy(Plan),
 }
 
 /// A [`Plan`] whose factor has been counted but not allocated.
@@ -106,7 +115,7 @@ impl Analysed {
 
     /// Estimated sub-ticks of one step.
     pub(crate) fn step_sub_ticks(&self, weights: clock::FamilyWeights) -> u64 {
-        let count = self.analysis.step(&self.form, SOLVES);
+        let count = self.analysis.step(&self.form);
 
         weights.charge_for(clock::CounterFamily::Factorisation, count)
     }

@@ -367,7 +367,8 @@ mod tests {
         let mut clock = fixture::clock();
         let policy = barrier::BarrierPolicy::default();
         let plan = stepper::Plan::pose(&model, program.objective, &policy, &mut clock).unwrap();
-        let stepper::Analysis::Counted(analysed) = plan.analyse(&mut clock).unwrap() else {
+        let stepper::Analysis::Counted(analysed) = plan.analyse(u64::MAX, &mut clock).unwrap()
+        else {
             panic!("no frame is active");
         };
         let step = analysed.step_sub_ticks(clock.weights());

@@ -49,13 +49,15 @@ pub(super) fn narrow(value: usize, site: &'static str) -> Result<u32, session::I
 /// whichever kind dominates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
-    /// Dense columns, four at a time.
+    /// A row of a pass over dense columns.
     Factor,
     /// Substitution through the factor.
     Solve,
     /// A pass over the sparse matrix.
     Pass,
-    /// Index chasing before the first factorization.
+    /// Reading along the lists of a graph.
+    Walk,
+    /// Index chasing and allocation before the first factorization.
     Setup,
 }
 
@@ -63,9 +65,10 @@ impl Step {
     /// Charged operations for `count` steps, rounded up.
     pub(super) fn price(self, count: u64) -> u64 {
         let eighths = match self {
-            Step::Factor => 4,
-            Step::Solve => 5,
+            Step::Factor => 5,
+            Step::Solve => 3,
             Step::Pass => 8,
+            Step::Walk => 6,
             Step::Setup => 30,
         };
         count.saturating_mul(eighths).div_ceil(8)
@@ -109,6 +112,7 @@ mod tests {
             kernel::Step::Factor,
             kernel::Step::Solve,
             kernel::Step::Pass,
+            kernel::Step::Walk,
             kernel::Step::Setup,
         ] {
             assert_eq!(step.price(0), 0);
@@ -118,7 +122,7 @@ mod tests {
             }
             assert!(step.price(u64::MAX) >= u64::MAX / 8);
         }
-        assert_eq!(kernel::Step::Factor.price(80), 40);
+        assert_eq!(kernel::Step::Factor.price(80), 50);
         assert_eq!(kernel::Step::Setup.price(80), 300);
     }
 

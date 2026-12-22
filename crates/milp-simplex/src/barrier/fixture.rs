@@ -4,7 +4,7 @@ use rand::{Rng as _, SeedableRng as _};
 
 use milp_core::clock;
 
-use super::{form, graph, kkt, symbolic};
+use super::{form, graph, kkt, order, symbolic};
 use crate::model::{self, builder, column, objective, row, term};
 
 /// Lower and upper side of a column or row; `None` is open.
@@ -24,6 +24,15 @@ pub(crate) fn clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
 }
 
+/// Orders `graph` to the end.
+pub(super) fn order(graph: &graph::Graph, clock: &mut clock::DetClock) -> Vec<u32> {
+    let mut ordering = order::Ordering::new(graph, clock).unwrap();
+    let progress = ordering.advance(|_| false, clock).unwrap();
+    assert_eq!(progress, order::Progress::Done);
+
+    ordering.order().unwrap()
+}
+
 /// Analyses `graph` under `order` to the end.
 pub(super) fn symbolic(
     graph: &graph::Graph,
@@ -37,9 +46,13 @@ pub(super) fn symbolic(
 
 /// Analyses and allocates the normal equations of `form` over the `kept` columns.
 pub(super) fn solver(form: &form::Form, kept: &[bool], clock: &mut clock::DetClock) -> kkt::Solver {
-    let analysis = kkt::Analysis::new(form, kept, clock).unwrap();
+    let mut draft = kkt::Draft::default();
+    let kkt::Drafted::Counted(analysis) = draft.advance(form, kept, u64::MAX, clock).unwrap()
+    else {
+        panic!("nothing stops the analysis");
+    };
 
-    analysis.unwrap().solver(form, clock).unwrap().unwrap()
+    analysis.solver(form, clock).unwrap().unwrap()
 }
 
 /// The values `order` names, in its order.

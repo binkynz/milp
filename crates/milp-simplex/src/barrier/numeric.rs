@@ -1,7 +1,8 @@
 //! Left-looking sparse `L D Lᵀ` of the weighted normal equations with pivot regularization.
 //!
 //! Columns are gathered a panel at a time into a dense block over the panel's rows. Every earlier
-//! panel reaching into it is subtracted four columns to a pass, then the block is eliminated.
+//! panel reaching into it is subtracted several columns to a pass, then the block is eliminated.
+//! Substitution goes panel by panel too, over the entries it touches gathered side by side.
 //!
 //! A pivot that cancels to rounding level marks a dependent row: it is replaced by a huge value,
 //! which sets that row's multiplier step to zero instead of amplifying noise.
@@ -13,7 +14,7 @@
 
 use milp_core::clock;
 
-use super::{kernel, symbolic, weighted};
+use super::{dense, kernel, symbolic, weighted};
 use crate::session;
 
 const SITE: &str = "barrier::numeric";
@@ -49,6 +50,8 @@ struct Block {
     local: Vec<u32>,
     // Block rows of the panel being subtracted.
     target: Vec<u32>,
+    // One target column's products, before they are spread over the block.
+    product: Vec<f64>,
 }
 
 /// How a numeric factorization ended.
@@ -100,6 +103,7 @@ impl Factor {
     ) -> Result<Ended, session::InvariantError> {
         self.dependent = 0;
         self.head.fill(NONE);
+        let mut own = Vec::with_capacity(symbolic::PANEL_WIDTH);
         for (panel, bounds) in symbolic.panels().windows(2).enumerate() {
             let &[begin, end] = bounds else {
                 return Err(session::InvariantError { at: SITE });
@@ -111,9 +115,10 @@ impl Factor {
                 *kernel::at_mut(entries, column - begin, SITE)? +=
                     kernel::at(shifts, column, SITE)?;
             }
-            let own = (0..end - begin)
-                .map(|at| self.block.diagonal(at))
-                .collect::<Result<Vec<f64>, _>>()?;
+            own.clear();
+            for at in 0..end - begin {
+                own.push(self.block.diagonal(at)?);
+            }
 
             count += self.subtract_earlier(symbolic, panel, end)?;
             let finite = self.eliminate(symbolic, &own, &mut count)?;
@@ -172,7 +177,7 @@ impl Factor {
             ..
         } = self;
         let reach = block.target.len();
-        let tail = |column: usize| -> Result<(&[f64], f64), session::InvariantError> {
+        let tail = |column: usize| -> Result<dense::Weighted<'_>, session::InvariantError> {
             let (_, end) = symbolic.bounds(column)?;
             let begin = end
                 .checked_sub(reach)
@@ -183,26 +188,21 @@ impl Factor {
                 kernel::at(pivot, column, SITE)?,
             ))
         };
-
-        // Work is charged per pass over the rows, not per column in it.
-        let passes = kernel::ops(columns.len().div_ceil(4));
-        let mut column = columns.start;
-        while column < columns.end {
-            let taken = (columns.end - column).min(4);
-            let first = tail(column)?;
-            // Missing columns of a last short group reuse the first one with weight zero.
-            let or_none = |offset: usize| {
-                if offset < taken {
-                    tail(column + offset)
-                } else {
-                    Ok((first.0, 0.0))
-                }
-            };
-            block.subtract([first, or_none(1)?, or_none(2)?, or_none(3)?], inside)?;
-            column += taken;
+        let count = columns.len();
+        if count == 1 {
+            block.subtract(&[tail(columns.start)?], inside)?;
+        } else {
+            let mut sources: [dense::Weighted<'_>; symbolic::PANEL_WIDTH] =
+                [(&[], 0.0); symbolic::PANEL_WIDTH];
+            for (source, column) in sources.iter_mut().zip(columns) {
+                *source = tail(column)?;
+            }
+            block.subtract(kernel::span(&sources, 0, count, SITE)?, inside)?;
         }
-        let area = kernel::ops(reach) * kernel::ops(inside);
-        Ok(passes * (area - kernel::ops(inside) * kernel::ops(inside.saturating_sub(1)) / 2))
+
+        let (rows, targets) = (kernel::ops(reach), kernel::ops(inside));
+        let above = targets * targets.saturating_sub(1) / 2;
+        Ok(dense::steps(count, targets, rows * targets - above))
     }
 
     // Eliminates the open block and stores its columns; `false` if a pivot is not finite.
@@ -213,6 +213,9 @@ impl Factor {
         count: &mut u64,
     ) -> Result<bool, session::InvariantError> {
         for (at, &own) in own.iter().enumerate() {
+            let finished = self.block.begin..self.block.begin + at;
+            let pivots = kernel::span(&self.pivot, finished.start, finished.end, SITE)?;
+            *count += self.block.reduce(at, pivots)?;
             let mut pivot = self.block.diagonal(at)?;
             if !pivot.is_finite() {
                 return Ok(false);
@@ -223,7 +226,7 @@ impl Factor {
             }
             let column = self.block.begin + at;
             *kernel::at_mut(&mut self.pivot, column, SITE)? = pivot;
-            *count += self.block.eliminate(at, pivot)?;
+            *count += self.block.divide(at, pivot)?;
 
             let (begin, end) = symbolic.bounds(column)?;
             let stored = self
@@ -266,18 +269,53 @@ impl Factor {
         symbolic: &symbolic::Symbolic,
         x: &mut [f64],
     ) -> Result<(), session::InvariantError> {
-        for column in 0..symbolic.dimension() {
-            let own = kernel::at(x, column, SITE)?;
-            if own == 0.0 {
+        let mut local = Vec::new();
+        for bounds in symbolic.panels().windows(2) {
+            let (begin, end, below) = shape(symbolic, bounds)?;
+            let own = kernel::span(x, begin, end, SITE)?;
+            if own.iter().all(|&entry| entry == 0.0) {
                 continue;
             }
-            let (begin, end) = symbolic.bounds(column)?;
-            let rows = kernel::span(symbolic.index(), begin, end, SITE)?;
-            for (&row, value) in rows
-                .iter()
-                .zip(kernel::span(&self.value, begin, end, SITE)?)
-            {
-                *kernel::at_mut(x, row as usize, SITE)? -= own * value;
+            if let &[entry] = own {
+                for (&row, value) in below.iter().zip(self.column(symbolic, begin)?) {
+                    *kernel::at_mut(x, row as usize, SITE)? -= entry * value;
+                }
+                continue;
+            }
+            // The panel's own entries, then what its columns add to the rows below. Each stored
+            // column covers the end of this.
+            local.clear();
+            local.extend_from_slice(own);
+            local.resize(end - begin + below.len(), 0.0);
+            for first in (begin..end).step_by(dense::WIDTH) {
+                let last = (first + dense::WIDTH).min(end);
+                let mut sources: [dense::Weighted<'_>; dense::WIDTH] = [(&[], 0.0); dense::WIDTH];
+                for (source, column) in sources.iter_mut().zip(first..last) {
+                    let inside = last - 1 - column;
+                    let values = self.column(symbolic, column)?;
+                    let entry = kernel::at(&local, column - begin, SITE)?;
+                    let group = local
+                        .get_mut(column + 1 - begin..last - begin)
+                        .ok_or(session::InvariantError { at: SITE })?;
+                    for (other, value) in group.iter_mut().zip(values) {
+                        *other -= entry * value;
+                    }
+                    *source = (kernel::span(values, inside, values.len(), SITE)?, entry);
+                }
+                let rest = local
+                    .get_mut(last - begin..)
+                    .ok_or(session::InvariantError { at: SITE })?;
+                let sources = kernel::span(&sources, 0, last - first, SITE)?;
+                dense::subtract(rest, sources, 0, false)?;
+            }
+            let (own, added) = local
+                .split_at_checked(end - begin)
+                .ok_or(session::InvariantError { at: SITE })?;
+            x.get_mut(begin..end)
+                .ok_or(session::InvariantError { at: SITE })?
+                .copy_from_slice(own);
+            for (&row, added) in below.iter().zip(added) {
+                *kernel::at_mut(x, row as usize, SITE)? += added;
             }
         }
         Ok(())
@@ -289,20 +327,64 @@ impl Factor {
         symbolic: &symbolic::Symbolic,
         x: &mut [f64],
     ) -> Result<(), session::InvariantError> {
-        for column in (0..symbolic.dimension()).rev() {
-            let (begin, end) = symbolic.bounds(column)?;
-            let rows = kernel::span(symbolic.index(), begin, end, SITE)?;
-            let mut own = kernel::at(x, column, SITE)? / kernel::at(&self.pivot, column, SITE)?;
-            for (&row, value) in rows
-                .iter()
-                .zip(kernel::span(&self.value, begin, end, SITE)?)
-            {
-                own -= value * kernel::at(x, row as usize, SITE)?;
+        let mut local = Vec::new();
+        for bounds in symbolic.panels().windows(2).rev() {
+            let (begin, end, below) = shape(symbolic, bounds)?;
+            if end - begin == 1 {
+                let mut own = kernel::at(x, begin, SITE)? / kernel::at(&self.pivot, begin, SITE)?;
+                for (&row, value) in below.iter().zip(self.column(symbolic, begin)?) {
+                    own -= value * kernel::at(x, row as usize, SITE)?;
+                }
+                *kernel::at_mut(x, begin, SITE)? = own;
+                continue;
             }
-            *kernel::at_mut(x, column, SITE)? = own;
+            local.clear();
+            local.extend_from_slice(kernel::span(x, begin, end, SITE)?);
+            for &row in below {
+                local.push(kernel::at(x, row as usize, SITE)?);
+            }
+            for column in (begin..end).rev() {
+                let (head, after) = local
+                    .split_at_mut_checked(column + 1 - begin)
+                    .ok_or(session::InvariantError { at: SITE })?;
+                let known = dense::dot(self.column(symbolic, column)?, after);
+                let pivot = kernel::at(&self.pivot, column, SITE)?;
+                let own = kernel::at_mut(head, column - begin, SITE)?;
+                *own = *own / pivot - known;
+            }
+            x.get_mut(begin..end)
+                .ok_or(session::InvariantError { at: SITE })?
+                .copy_from_slice(kernel::span(&local, 0, end - begin, SITE)?);
         }
         Ok(())
     }
+
+    fn column(
+        &self,
+        symbolic: &symbolic::Symbolic,
+        column: usize,
+    ) -> Result<&[f64], session::InvariantError> {
+        let (begin, end) = symbolic.bounds(column)?;
+
+        kernel::span(&self.value, begin, end, SITE)
+    }
+}
+
+// First column of a panel, the column after its last, and its rows below them.
+fn shape<'a>(
+    symbolic: &'a symbolic::Symbolic,
+    bounds: &[usize],
+) -> Result<(usize, usize, &'a [u32]), session::InvariantError> {
+    let &[begin, end] = bounds else {
+        return Err(session::InvariantError { at: SITE });
+    };
+    let (first, last) = symbolic.bounds(end - 1)?;
+
+    Ok((
+        begin,
+        end,
+        kernel::span(symbolic.index(), first, last, SITE)?,
+    ))
 }
 
 impl Block {
@@ -363,88 +445,89 @@ impl Block {
         Ok(())
     }
 
-    // Subtracts four weighted columns over the aimed rows from the first `inside` of them.
+    // Subtracts the weighted `sources` over the aimed rows from the first `inside` of them.
     fn subtract(
         &mut self,
-        sources: [(&[f64], f64); 4],
+        sources: &[dense::Weighted<'_>],
         inside: usize,
     ) -> Result<(), session::InvariantError> {
-        let [(a, by_a), (b, by_b), (c, by_c), (d, by_d)] = sources;
         for at in 0..inside {
             let target = kernel::span(&self.target, at, self.target.len(), SITE)?;
-            let (a, b) = (rest(a, at)?, rest(b, at)?);
-            let (c, d) = (rest(c, at)?, rest(d, at)?);
-            let lead = |values: &[f64], by: f64| Ok(kernel::at(values, 0, SITE)? * by);
-            let (by_a, by_b) = (lead(a, by_a)?, lead(b, by_b)?);
-            let (by_c, by_d) = (lead(c, by_c)?, lead(d, by_d)?);
             let first = kernel::at(target, 0, SITE)? as usize;
-            let last = kernel::at(target, target.len() - 1, SITE)? as usize;
-
             let column = self
                 .entries
                 .get_mut(first * self.height..(first + 1) * self.height)
                 .ok_or(session::InvariantError { at: SITE })?;
-            let sources = a.iter().zip(b).zip(c.iter().zip(d));
+            if let &[(values, pivot)] = sources {
+                let values = kernel::span(values, at, values.len(), SITE)?;
+                let scale = kernel::at(values, 0, SITE)? * pivot;
+                for (&row, value) in target.iter().zip(values) {
+                    *kernel::at_mut(column, row as usize, SITE)? -= scale * value;
+                }
+                continue;
+            }
+            let last = kernel::at(target, target.len() - 1, SITE)? as usize;
             if last - first + 1 == target.len() {
                 let run = column
                     .get_mut(first..=last)
                     .ok_or(session::InvariantError { at: SITE })?;
-                for (entry, ((a, b), (c, d))) in run.iter_mut().zip(sources) {
-                    *entry -= (by_a * a + by_b * b) + (by_c * c + by_d * d);
-                }
+                dense::subtract(run, sources, at, true)?;
             } else {
-                for (&row, ((a, b), (c, d))) in target.iter().zip(sources) {
-                    *kernel::at_mut(column, row as usize, SITE)? -=
-                        (by_a * a + by_b * b) + (by_c * c + by_d * d);
+                self.product.clear();
+                self.product.resize(target.len(), 0.0);
+                dense::subtract(&mut self.product, sources, at, true)?;
+                for (&row, value) in target.iter().zip(&self.product) {
+                    *kernel::at_mut(column, row as usize, SITE)? += value;
                 }
             }
         }
         Ok(())
     }
 
-    // Divides column `at` by its pivot and removes it from the block columns after it.
-    fn eliminate(&mut self, at: usize, pivot: f64) -> Result<u64, session::InvariantError> {
+    // Removes the block columns before `at`, whose pivots are given, from column `at`.
+    fn reduce(&mut self, at: usize, pivots: &[f64]) -> Result<u64, session::InvariantError> {
         let (done, rest) = self
             .entries
-            .split_at_mut_checked((at + 1) * self.height)
+            .split_at_mut_checked(at * self.height)
             .ok_or(session::InvariantError { at: SITE })?;
-        let own = done
-            .get_mut(at * self.height + at + 1..)
+        let own = rest
+            .get_mut(at..self.height)
+            .ok_or(session::InvariantError { at: SITE })?;
+        let groups = done.chunks(dense::WIDTH * self.height);
+        for (columns, pivots) in groups.zip(pivots.chunks(dense::WIDTH)) {
+            let mut sources: [dense::Weighted<'_>; dense::WIDTH] = [(&[], 0.0); dense::WIDTH];
+            let finished = columns.chunks_exact(self.height).zip(pivots);
+            for (source, (column, &pivot)) in sources.iter_mut().zip(finished) {
+                *source = (column, pivot);
+            }
+            let sources = kernel::span(&sources, 0, pivots.len(), SITE)?;
+            dense::subtract(own, sources, at, true)?;
+        }
+
+        Ok(dense::steps(at, 1, kernel::ops(own.len())))
+    }
+
+    // Divides what column `at` holds below its diagonal by its pivot.
+    fn divide(&mut self, at: usize, pivot: f64) -> Result<u64, session::InvariantError> {
+        let own = self
+            .entries
+            .get_mut(at * self.height + at + 1..(at + 1) * self.height)
             .ok_or(session::InvariantError { at: SITE })?;
         for entry in own.iter_mut() {
             *entry /= pivot;
         }
-        let mut count = kernel::ops(own.len());
-        for (after, column) in (0_usize..).zip(rest.chunks_exact_mut(self.height)) {
-            let tail = own
-                .get(after..)
-                .ok_or(session::InvariantError { at: SITE })?;
-            let scale = kernel::at(tail, 0, SITE)? * pivot;
-            let entries = column
-                .get_mut(at + 1 + after..)
-                .ok_or(session::InvariantError { at: SITE })?;
-            for (entry, value) in entries.iter_mut().zip(tail) {
-                *entry -= scale * value;
-            }
-            count += kernel::ops(tail.len());
-        }
-        Ok(count)
+        Ok(kernel::ops(own.len()))
     }
-}
-
-fn rest(values: &[f64], from: usize) -> Result<&[f64], session::InvariantError> {
-    values
-        .get(from..)
-        .ok_or(session::InvariantError { at: SITE })
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
     use rand::{Rng as _, SeedableRng as _};
 
     use milp_core::index::Key as _;
 
-    use crate::barrier::{fixture, graph, numeric, order, problem, symbolic, weighted};
+    use crate::barrier::{fixture, graph, numeric, problem, symbolic, weighted};
     use crate::{slot, sparse};
 
     struct System {
@@ -464,7 +547,7 @@ mod tests {
             let graph = graph::Graph::normal(&by_row, &by_column, &kept, &mut clock)
                 .unwrap()
                 .unwrap();
-            let order = order::minimum_degree(&graph, &mut clock).unwrap().unwrap();
+            let order = fixture::order(&graph, &mut clock);
             let symbolic = fixture::symbolic(&graph, &order, &mut clock);
 
             System {
@@ -602,5 +685,55 @@ mod tests {
             frame.clock_mut(),
         );
         assert_eq!(ended, Ok(numeric::Ended::Expired));
+    }
+
+    // Solves with the matrix whose columns are `matrix` by dense elimination without pivoting.
+    fn dense_solve(mut matrix: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Vec<f64> {
+        for at in 0..rhs.len() {
+            let own = matrix.get(at).unwrap().clone();
+            let (pivot, entry) = (*own.get(at).unwrap(), *rhs.get(at).unwrap());
+            // The matrix is symmetric, so its column holds the multipliers of the row as well.
+            for (row, value) in own.iter().enumerate().skip(at + 1) {
+                *rhs.get_mut(row).unwrap() -= value / pivot * entry;
+                let line = matrix.get_mut(row).unwrap();
+                for (into, from) in line.iter_mut().zip(&own).skip(at) {
+                    *into -= value / pivot * from;
+                }
+            }
+        }
+        for at in (0..rhs.len()).rev() {
+            let line = matrix.get(at).unwrap().iter().zip(&rhs).skip(at + 1);
+            let known: f64 = line.map(|(a, b)| a * b).sum();
+            let own = rhs.get_mut(at).unwrap();
+            *own = (*own - known) / matrix.get(at).unwrap().get(at).unwrap();
+        }
+        rhs
+    }
+
+    proptest! {
+        #![proptest_config(milp_testkit::proptest_config(64))]
+
+        #[test]
+        fn a_solve_agrees_with_dense_elimination(
+            rows in 1_u32..90,
+            per_column in 1_u32..8,
+            seed in any::<u64>(),
+        ) {
+            const SHIFT: f64 = 0.5;
+            let mut system = random(rows, per_column, seed);
+            prop_assert_eq!(system.refactor(SHIFT), numeric::Ended::Factored);
+            let unit = |at: u32| -> Vec<f64> {
+                (0..rows).map(|row| f64::from(u8::from(row == at))).collect()
+            };
+            let matrix = (0..rows)
+                .map(|at| system.product(&unit(at), SHIFT))
+                .collect();
+            let rhs: Vec<f64> = (0..rows).map(|row| f64::from(row % 7) - 3.0).collect();
+            let expected = dense_solve(matrix, rhs.clone());
+
+            for (own, other) in system.solve(&rhs).iter().zip(&expected) {
+                prop_assert!((own - other).abs() < 1e-9 * (1.0 + other.abs()), "{own} {other}");
+            }
+        }
     }
 }

@@ -9,6 +9,7 @@
 
 pub(crate) mod arm;
 mod basis_recovery;
+mod dense;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod form;
@@ -196,12 +197,12 @@ pub fn solve(
 ) -> Result<BarrierReport, Error> {
     let plan = stepper::Plan::pose(model, objective, policy, clock)?;
     let mut stats = plan.stats();
-    let stepper = match plan.analyse(clock)? {
+    let stepper = match plan.analyse(u64::MAX, clock)? {
         stepper::Analysis::Counted(analysed) => match analysed.stepper(clock)? {
             stepper::Allocation::Ready(stepper) => Some(stepper),
             stepper::Allocation::Expired(_) => None,
         },
-        stepper::Analysis::Expired(_) => None,
+        stepper::Analysis::Expired(_) | stepper::Analysis::Heavy(_) => None,
     };
     let Some(mut stepper) = stepper else {
         return Ok(BarrierReport {

@@ -1,15 +1,23 @@
-//! Deterministic approximate minimum degree ordering on a quotient graph.
+//! Deterministic approximate minimum fill ordering on a quotient graph.
 //!
-//! Pivots are picked by `(approximate external degree, vertex)`, so equal degrees always resolve
-//! to the lowest vertex. Indistinguishable vertices merge into one supervariable, vertices left
-//! with no external neighbour are eliminated with the pivot, and an element whose vertices all lie
-//! in the new one is absorbed into it.
+//! A vertex stands for all the indistinguishable ones merged into it. The next pivot is the one
+//! expected to fill least, `(d(d - 1) - c(c - 1)) / 2` entries for an approximate external degree
+//! `d` of which `c` form a clique already, over the square root of the vertices it stands for:
+//! wide blocks are eliminated in fewer passes. Equal scores resolve to the lowest vertex.
+//! Vertices left with no external neighbour are eliminated with the pivot, and an element whose
+//! vertices all lie in the new one is absorbed into it.
+//!
+//! The ordering can stop between pivots and go on later. What it has eliminated, and the clique
+//! the last pivot left behind, bound the work of the factor from below all along, so a caller can
+//! give up on heavy fill long before it is all there.
 //!
 //! # References
 //!
 //! - Patrick R. Amestoy, Timothy A. Davis, Iain S. Duff (1996). An approximate minimum degree ordering algorithm. SIAM Journal on Matrix Analysis and Applications 17(4):886-905.
+//! - Edward Rothberg, Stanley C. Eisenstat (1998). Node selection strategies for bottom-up sparse matrix ordering. SIAM Journal on Matrix Analysis and Applications 19(3):682-695.
 
-use std::collections::BTreeSet;
+use std::cmp;
+use std::collections::BinaryHeap;
 
 use milp_core::clock;
 
@@ -17,31 +25,103 @@ use super::{graph, kernel};
 use crate::session;
 
 const SITE: &str = "barrier::order";
+// Queue entries per vertex kept before outdated ones are cleared out.
+const SLACK: usize = 4;
 
-/// Computes an elimination order of `graph` (position to vertex), or `None` once the clock frame
-/// expires.
-pub(super) fn minimum_degree(
-    graph: &graph::Graph,
-    clock: &mut clock::DetClock,
-) -> Result<Option<Vec<u32>>, session::InvariantError> {
-    let mut quotient = Quotient::new(graph)?;
-    let mut pivots = Vec::new();
-    let mut remaining = graph.vertices();
+/// An elimination order in the making.
+#[derive(Clone, Debug)]
+pub(super) struct Ordering {
+    quotient: Quotient,
+    pivots: Vec<u32>,
+    remaining: u32,
+    // Multiply-adds of the columns eliminated so far, and the most any point of the ordering has
+    // shown the whole factor to need.
+    eliminated: u64,
+    least: u64,
+}
 
-    kernel::Step::Setup.charge(clock, kernel::ops(2 * graph.edges()) + u64::from(remaining));
-    while let Some((_, pivot)) = quotient.queue.pop_first() {
-        pivots.push(pivot);
-        quotient.work = 0;
-        remaining -= quotient.eliminate(pivot, remaining)?;
-        kernel::Step::Setup.charge(clock, quotient.work);
-        if clock.is_frame_expired() {
-            return Ok(None);
+/// How [`Ordering::advance`] went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Progress {
+    Done,
+    /// The clock frame expired.
+    Expired,
+    /// The factor is known to need more than the caller will pay.
+    Heavy,
+}
+
+impl Ordering {
+    pub(super) fn new(
+        graph: &graph::Graph,
+        clock: &mut clock::DetClock,
+    ) -> Result<Ordering, session::InvariantError> {
+        let remaining = graph.vertices();
+        kernel::Step::Walk.charge(clock, kernel::ops(2 * graph.edges()));
+        kernel::Step::Setup.charge(clock, u64::from(remaining));
+
+        Ok(Ordering {
+            quotient: Quotient::new(graph)?,
+            pivots: Vec::new(),
+            remaining,
+            eliminated: 0,
+            least: 0,
+        })
+    }
+
+    /// Eliminates vertices until none is left, the clock frame expires, or `heavy` holds for a
+    /// number of multiply-adds the factor needs at least.
+    pub(super) fn advance(
+        &mut self,
+        heavy: impl Fn(u64) -> bool,
+        clock: &mut clock::DetClock,
+    ) -> Result<Progress, session::InvariantError> {
+        loop {
+            if heavy(self.least) {
+                return Ok(Progress::Heavy);
+            }
+            let Some(pivot) = self.quotient.next_pivot()? else {
+                return Ok(Progress::Done);
+            };
+            self.pivots.push(pivot);
+            self.quotient.work = Work::default();
+            let (gone, below) = self.quotient.eliminate(pivot, self.remaining)?;
+            self.remaining -= gone;
+            let clique = triangle(u64::from(below));
+            self.eliminated = self
+                .eliminated
+                .saturating_add(triangle(u64::from(below) + u64::from(gone)) - clique);
+            self.least = self.least.max(self.eliminated.saturating_add(clique));
+            self.quotient.work.charge(clock);
+            if clock.is_frame_expired() {
+                return Ok(Progress::Expired);
+            }
         }
     }
-    quotient.expand(&pivots).map(Some)
+
+    /// Position to vertex, once every vertex is eliminated.
+    pub(super) fn order(&self) -> Result<Vec<u32>, session::InvariantError> {
+        self.quotient.expand(&self.pivots)
+    }
+}
+
+// Multiply-adds of eliminating a clique of `count` vertices; saturates at counts whose cube does.
+fn triangle(count: u64) -> u64 {
+    let pairs = count.saturating_mul(count.saturating_sub(1));
+
+    pairs.saturating_mul(2 * count + 8) / 12 + count
+}
+
+// Orders pivots of external degree `degree`, `clique` of it already joined, that stand for `size`
+// vertices. Bits of nonnegative floats sort like the floats.
+fn score(degree: u32, clique: u32, size: u32) -> u64 {
+    let pairs = |count: u32| u64::from(count) * u64::from(count.saturating_sub(1)) / 2;
+    let fill = pairs(degree).saturating_sub(pairs(clique)) as f64;
+
+    (fill / f64::from(size.max(1)).sqrt()).to_bits()
 }
 
 /// Quotient graph: each live vertex sees plain neighbours and elements (eliminated pivots).
+#[derive(Clone, Debug)]
 struct Quotient {
     vertices: Vec<Vec<u32>>,
     elements: Vec<Vec<u32>>,
@@ -52,12 +132,20 @@ struct Quotient {
     size: Vec<u32>,
     degree: Vec<u32>,
     merged: Vec<Vec<u32>>,
-    queue: BTreeSet<(u32, u32)>,
+    queue: Queue,
     marks: Marks,
-    work: u64,
+    work: Work,
+}
+
+/// Live vertices by score. An entry is outdated once its vertex has another score or is gone.
+#[derive(Clone, Debug)]
+struct Queue {
+    entries: BinaryHeap<cmp::Reverse<(u64, u32)>>,
+    score: Vec<u64>,
 }
 
 /// Stamped scratch: a slot counts as marked only while it holds the current stamp.
+#[derive(Clone, Debug)]
 struct Marks {
     vertex: Vec<u64>,
     element: Vec<u64>,
@@ -66,17 +154,35 @@ struct Marks {
     stamp: u64,
 }
 
+/// What one elimination did: list entries read, and vertices taken up.
+#[derive(Clone, Copy, Debug, Default)]
+struct Work {
+    read: u64,
+    taken: u64,
+}
+
+impl Work {
+    // Taking up a vertex rebuilds its lists and queues it anew; a pivot costs as much as a few.
+    fn charge(self, clock: &mut clock::DetClock) {
+        const VERTEX: u64 = 28;
+        const PIVOT: u64 = 4;
+
+        kernel::Step::Walk.charge(clock, self.read);
+        kernel::Step::Setup.charge(clock, VERTEX * (self.taken + PIVOT));
+    }
+}
+
 impl Quotient {
     fn new(graph: &graph::Graph) -> Result<Quotient, session::InvariantError> {
         let count = graph.vertices() as usize;
         let mut vertices = Vec::with_capacity(count);
         let mut degree = Vec::with_capacity(count);
-        let mut queue = BTreeSet::new();
+        let mut score = Vec::with_capacity(count);
         for vertex in 0..graph.vertices() {
             let line = graph.neighbours(vertex)?.to_vec();
             let length = kernel::narrow(line.len(), SITE)?;
             degree.push(length);
-            queue.insert((length, vertex));
+            score.push(self::score(length, 0, 1));
             vertices.push(line);
         }
 
@@ -88,19 +194,40 @@ impl Quotient {
             size: vec![1; count],
             degree,
             merged: vec![Vec::new(); count],
-            queue,
+            queue: Queue {
+                entries: score.iter().copied().zip(0..).map(cmp::Reverse).collect(),
+                score,
+            },
             marks: Marks {
                 vertex: vec![0; count],
                 element: vec![0; count],
                 outside: vec![0; count],
                 stamp: 0,
             },
-            work: 0,
+            work: Work::default(),
         })
     }
 
-    // Eliminates `pivot`, already off the queue, and returns how many original vertices went.
-    fn eliminate(&mut self, pivot: u32, remaining: u32) -> Result<u32, session::InvariantError> {
+    // Takes the live vertex of the lowest score off the queue.
+    fn next_pivot(&mut self) -> Result<Option<u32>, session::InvariantError> {
+        while let Some(cmp::Reverse((score, vertex))) = self.queue.entries.pop() {
+            let slot = vertex as usize;
+            if kernel::at(&self.size, slot, SITE)? > 0
+                && kernel::at(&self.queue.score, slot, SITE)? == score
+            {
+                return Ok(Some(vertex));
+            }
+        }
+        Ok(None)
+    }
+
+    // Eliminates `pivot`, already off the queue. Returns how many original vertices went and how
+    // many the clique they leave behind has.
+    fn eliminate(
+        &mut self,
+        pivot: u32,
+        remaining: u32,
+    ) -> Result<(u32, u32), session::InvariantError> {
         let mut members = self.form_element(pivot)?;
         self.measure_overlaps(&members)?;
 
@@ -128,11 +255,25 @@ impl Quotient {
                 .saturating_add(weight.saturating_sub(own))
                 .min(remaining.saturating_sub(gone).saturating_sub(own));
             *kernel::at_mut(&mut self.degree, slot, SITE)? = degree;
-            self.queue.insert((degree, vertex));
+            let score = score(degree, weight.saturating_sub(own), own);
+            *kernel::at_mut(&mut self.queue.score, slot, SITE)? = score;
+            self.queue.entries.push(cmp::Reverse((score, vertex)));
         }
         *kernel::at_mut(&mut self.weight, pivot as usize, SITE)? = weight;
         *kernel::at_mut(&mut self.members, pivot as usize, SITE)? = members;
-        Ok(gone)
+        self.clear_queue();
+        Ok((gone, weight))
+    }
+
+    fn clear_queue(&mut self) {
+        let Quotient { queue, size, .. } = self;
+        if queue.entries.len() > SLACK * size.len() {
+            queue.entries.retain(|&cmp::Reverse((score, vertex))| {
+                let slot = vertex as usize;
+                size.get(slot).is_some_and(|&size| size > 0)
+                    && queue.score.get(slot) == Some(&score)
+            });
+        }
     }
 
     // Gathers the live neighbours of `pivot` through vertices and elements, absorbing the
@@ -161,7 +302,7 @@ impl Quotient {
         from: &[u32],
         members: &mut Vec<u32>,
     ) -> Result<(), session::InvariantError> {
-        self.work += kernel::ops(from.len());
+        self.work.read += kernel::ops(from.len());
         for &vertex in from {
             let mark = kernel::at_mut(&mut self.marks.vertex, vertex as usize, SITE)?;
             if *mark == self.marks.stamp || kernel::at(&self.size, vertex as usize, SITE)? == 0 {
@@ -175,17 +316,16 @@ impl Quotient {
 
     // For every element touching the new one, the size of its part outside the new one.
     fn measure_overlaps(&mut self, members: &[u32]) -> Result<(), session::InvariantError> {
+        self.work.taken += kernel::ops(members.len());
         for &vertex in members {
             let slot = vertex as usize;
             let size = kernel::at(&self.size, slot, SITE)?;
-            let degree = kernel::at(&self.degree, slot, SITE)?;
-            self.queue.remove(&(degree, vertex));
             for &element in self
                 .elements
                 .get(slot)
                 .ok_or(session::InvariantError { at: SITE })?
             {
-                self.work += 1;
+                self.work.read += 1;
                 let mark = kernel::at_mut(&mut self.marks.element, element as usize, SITE)?;
                 let outside = kernel::at_mut(&mut self.marks.outside, element as usize, SITE)?;
                 if *mark != self.marks.stamp {
@@ -206,7 +346,7 @@ impl Quotient {
         let mut key = u64::from(pivot);
 
         let mut elements = std::mem::take(kernel::at_mut(&mut self.elements, slot, SITE)?);
-        self.work += kernel::ops(elements.len());
+        self.work.read += kernel::ops(elements.len());
         let mut live = 0;
         for index in 0..elements.len() {
             let element = kernel::at(&elements, index, SITE)?;
@@ -230,7 +370,7 @@ impl Quotient {
         *kernel::at_mut(&mut self.elements, slot, SITE)? = elements;
 
         let mut vertices = std::mem::take(kernel::at_mut(&mut self.vertices, slot, SITE)?);
-        self.work += kernel::ops(vertices.len());
+        self.work.read += kernel::ops(vertices.len());
         let mut live = 0;
         for index in 0..vertices.len() {
             let other = kernel::at(&vertices, index, SITE)?;
@@ -307,7 +447,7 @@ impl Quotient {
         if head_vertices.len() != vertices.len() || head_elements.len() != elements.len() {
             return Ok(false);
         }
-        self.work += kernel::ops(vertices.len() + elements.len());
+        self.work.read += kernel::ops(vertices.len() + elements.len());
 
         let stamp = self.marks.stamp;
         let marked = |marks: &[u64], slot: &u32| marks.get(*slot as usize) == Some(&stamp);
@@ -411,7 +551,7 @@ mod tests {
     #[test]
     fn a_star_eliminates_its_leaves_before_its_hub() {
         let star = graph(6, &[(0, 1), (0, 2), (0, 3), (0, 4), (0, 5)]);
-        let order = order::minimum_degree(&star, &mut clock()).unwrap().unwrap();
+        let order = fixture::order(&star, &mut clock());
 
         assert_eq!(factor_entries(&star, &order), 5);
         assert_eq!(order.first(), Some(&1));
@@ -421,7 +561,7 @@ mod tests {
     fn a_grid_fills_far_less_than_in_natural_order_at_every_scale() {
         for side in [8_u32, 16, 32] {
             let grid = grid(side);
-            let order = order::minimum_degree(&grid, &mut clock()).unwrap().unwrap();
+            let order = fixture::order(&grid, &mut clock());
             let natural: Vec<u32> = (0..side * side).collect();
             let (ordered, natural) = (
                 factor_entries(&grid, &order),
@@ -433,29 +573,63 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_frame_stops_the_ordering() {
-        let grid = grid(8);
-        let mut clock = clock();
-        let mut frame = clock.push_frame_sub_ticks(1);
+    fn scores_rank_by_new_fill_and_favour_wide_blocks() {
+        assert_eq!(order::score(5, 5, 1), 0);
+        assert!(order::score(6, 5, 1) < order::score(4, 0, 1));
+        assert!(order::score(6, 0, 4) < order::score(6, 0, 1));
+        assert_eq!(order::score(1, 0, 1), order::score(0, 0, 9));
+    }
 
-        assert_eq!(order::minimum_degree(&grid, frame.clock_mut()), Ok(None));
+    #[test]
+    fn an_ordering_stops_as_soon_as_its_fill_is_too_heavy() {
+        let grid = grid(24);
+        let whole = {
+            let mut clock = clock();
+            fixture::order(&grid, &mut clock);
+            clock.spent_sub_ticks()
+        };
+        let mut clock = clock();
+        let mut ordering = order::Ordering::new(&grid, &mut clock).unwrap();
+
+        let progress = ordering.advance(|least| least > 4_000, &mut clock);
+        assert_eq!(progress, Ok(order::Progress::Heavy));
+        assert!(clock.spent_sub_ticks() < whole);
+        assert!(ordering.order().is_err(), "vertices are left");
+
+        let progress = ordering.advance(|_| false, &mut clock);
+        assert_eq!(progress, Ok(order::Progress::Done));
+        assert_eq!(clock.spent_sub_ticks(), whole);
     }
 
     proptest! {
         #![proptest_config(milp_testkit::proptest_config(128))]
 
+        // Frames of any size only cut the ordering into pieces, and the bound it gives on the way
+        // never exceeds what the factor takes.
         #[test]
-        fn any_graph_orders_to_the_same_permutation_each_time(
+        fn any_graph_orders_to_the_same_permutation_however_often_it_stops(
             edges in prop::collection::vec((0_u32..40, 0_u32..40), 0..160),
+            budget in 1_u64..2_000,
         ) {
             let graph = graph(40, &edges);
-            let first = order::minimum_degree(&graph, &mut clock()).unwrap().unwrap();
-            let second = order::minimum_degree(&graph, &mut clock()).unwrap().unwrap();
-            let mut sorted = first.clone();
+            let order = fixture::order(&graph, &mut clock());
+            let mut sorted = order.clone();
             sorted.sort_unstable();
-
-            prop_assert_eq!(first, second);
             prop_assert_eq!(sorted, (0..40).collect::<Vec<u32>>());
+
+            let operations = fixture::symbolic(&graph, &order, &mut clock()).operations();
+            let mut clock = clock();
+            let mut pieces = order::Ordering::new(&graph, &mut clock).unwrap();
+            loop {
+                let mut frame = clock.push_frame_sub_ticks(budget);
+                let progress = pieces.advance(|least| least > operations, frame.clock_mut());
+                match progress.unwrap() {
+                    order::Progress::Done => break,
+                    order::Progress::Expired => {}
+                    order::Progress::Heavy => prop_assert!(false, "more than {operations}"),
+                }
+            }
+            prop_assert_eq!(pieces.order().unwrap(), order);
         }
     }
 }

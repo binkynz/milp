@@ -59,7 +59,8 @@ impl Graph {
                 }
             }
             start.push(adjacent.len());
-            kernel::Step::Setup.charge(clock, work);
+            // Every entry is read and marked.
+            kernel::Step::Walk.charge(clock, 2 * work);
             if clock.is_frame_expired() {
                 return Ok(None);
             }

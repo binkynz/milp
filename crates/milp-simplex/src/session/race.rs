@@ -43,7 +43,7 @@ pub enum Arm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
     /// Multiply-adds of one factorization of the normal equations, or `None` if counting them
-    /// took more than its share.
+    /// took more than its share or stopped at more than the simplex work could justify.
     pub factor_operations: Option<u64>,
     /// Sub-ticks the simplex arm had worked, the solo part included.
     pub simplex_sub_ticks: u64,
@@ -373,8 +373,9 @@ impl Race {
     }
 
     // Prices a barrier solve within what the analysis may still take, or lets the simplex double
-    // its work first. The caller's stop leaves `until` as it is, but what an analysis it cut
-    // short took still counts toward the share.
+    // its work first and goes on from there. The analysis also waits as soon as the barrier could
+    // not start before the simplex has doubled its work. The caller's stop leaves `until` as it
+    // is, but what an analysis it cut short took still counts toward the share.
     fn price(
         &mut self,
         session: &session::Session,
@@ -384,13 +385,8 @@ impl Race {
     ) -> Result<Stage, solve::Error> {
         let share = (self.budget.analysis_share * self.report.simplex_sub_ticks as f64) as u64;
         let allowance = share.saturating_sub(self.analysis);
-        let again = |spent: u64| {
-            if spent < allowance {
-                until
-            } else {
-                until.saturating_mul(2).max(1)
-            }
-        };
+        let doubled = until.saturating_mul(2).max(1);
+        let again = |spent: u64| if spent < allowance { until } else { doubled };
         if allowance == 0 || frame.is_expired() {
             return Ok(Stage::Solo {
                 until: again(0),
@@ -407,7 +403,8 @@ impl Race {
                     .map_err(broken)?
             }
         };
-        let analysis = plan.analyse(clock)?;
+        let most = doubled / u64::from(self.budget.steps.max(1));
+        let analysis = plan.analyse(most, clock)?;
         let weights = clock.weights();
         let spent = inner.finish();
         self.analysis = self.analysis.saturating_add(spent);
@@ -426,6 +423,10 @@ impl Race {
             }
             stepper::Analysis::Expired(plan) => Stage::Solo {
                 until: again(spent),
+                plan: Some(Box::new(plan)),
+            },
+            stepper::Analysis::Heavy(plan) => Stage::Solo {
+                until: doubled,
                 plan: Some(Box::new(plan)),
             },
         })

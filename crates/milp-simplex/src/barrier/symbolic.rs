@@ -1,23 +1,29 @@
 //! Symbolic `L D Lᵀ` analysis: elimination tree, postorder, column pattern of `L`, and panels.
 //!
+//! A panel is a run of columns stored with one set of rows below it. A child joins its parent's
+//! panel, at the price of some explicit zeros, whenever that lowers the counted steps.
+//!
 //! Computed once per solve; every numeric factorization reuses the pattern. [`Profile`] prices the
 //! factorization first, so a caller can turn it down before anything of its size is allocated.
 //!
 //! # References
 //!
 //! - Joseph W. H. Liu (1990). The role of elimination trees in sparse factorization. SIAM Journal on Matrix Analysis and Applications 11(1):134-172.
+//! - Cleve Ashcraft, Roger Grimes (1989). The influence of relaxed supernode partitions on the multifrontal method. ACM Transactions on Mathematical Software 15(4):291-309.
 //! - Timothy A. Davis (2006). Direct Methods for Sparse Linear Systems. SIAM, Philadelphia.
 
 use milp_core::clock;
 
-use super::{graph, kernel};
+use super::{dense, graph, kernel};
 use crate::session;
 
 const SITE: &str = "barrier::symbolic";
 const ROOT: u32 = u32::MAX;
-const PANEL_WIDTH: usize = 64;
+/// Most columns a panel may have.
+pub(super) const PANEL_WIDTH: usize = 64;
 
-/// Pattern of the strictly lower triangle of `L` by columns, under a postordered permutation.
+/// Stored pattern of the strictly lower triangle of `L` by columns, under a postordered
+/// permutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Symbolic {
     // Position to vertex, and back.
@@ -42,6 +48,9 @@ pub(super) struct Profile {
     parent: Vec<u32>,
     counts: Vec<usize>,
     operations: u64,
+    steps: u64,
+    panels: Vec<usize>,
+    owner: Vec<u32>,
 }
 
 impl Profile {
@@ -60,28 +69,47 @@ impl Profile {
             .collect::<Result<Vec<u32>, _>>()?;
         let position = inverse(&order)?;
         let parent = tree(graph, &order, &position)?;
-        kernel::Step::Setup.charge(clock, kernel::ops(8 * graph.edges() + 8 * order.len()));
+        kernel::Step::Walk.charge(clock, kernel::ops(8 * graph.edges() + 8 * order.len()));
 
         let mut counts = vec![0_usize; order.len()];
         let counted = walk(graph, (&order, &position), &parent, clock, |column, _| {
             *kernel::at_mut(&mut counts, column as usize, SITE)? += 1;
             Ok(())
         })?;
+        if !counted {
+            return Ok(None);
+        }
+        let shapes = panels(&parent, &counts)?;
+        let mut panels = Vec::with_capacity(shapes.len() + 1);
+        let mut owner = Vec::with_capacity(counts.len());
+        let mut steps = 0_u64;
+        for shape in &shapes {
+            steps = steps.saturating_add(shape.steps);
+            owner.resize(shape.end, kernel::narrow(panels.len(), SITE)?);
+            panels.push(shape.begin);
+            for column in shape.begin..shape.end {
+                *kernel::at_mut(&mut counts, column, SITE)? = shape.end - 1 - column + shape.below;
+            }
+        }
+        panels.push(counts.len());
         let operations = counts.iter().fold(0_u64, |total, &count| {
             let count = kernel::ops(count);
             total.saturating_add(count.saturating_mul(count + 3) / 2 + 1)
         });
 
-        Ok(counted.then_some(Profile {
+        Ok(Some(Profile {
             order,
             position,
             parent,
             counts,
             operations,
+            steps,
+            panels,
+            owner,
         }))
     }
 
-    /// Entries of `L` below its diagonal.
+    /// Stored entries of `L` below its diagonal.
     pub(super) fn entries(&self) -> usize {
         self.counts.iter().sum()
     }
@@ -89,6 +117,16 @@ impl Profile {
     /// Multiply-add estimate of one numeric factorization.
     pub(super) fn operations(&self) -> u64 {
         self.operations
+    }
+
+    /// Counted steps of one numeric factorization, but for those over the matrix itself.
+    pub(super) fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Runs of columns that are eliminated together.
+    pub(super) fn panels(&self) -> usize {
+        self.panels.len().saturating_sub(1)
     }
 
     /// Stores the pattern of `graph`, or returns `None` once the clock frame expires.
@@ -105,20 +143,37 @@ impl Profile {
             start.push(total);
         }
 
-        let mut next = start.clone();
-        let mut index = vec![0_u32; total];
+        // The last column of a panel has all of the rows below it, and no others.
+        let mut below = vec![Vec::new(); self.panels()];
         let vertices = (self.order.as_slice(), self.position.as_slice());
         let filled = walk(graph, vertices, &self.parent, clock, |column, row| {
-            let slot = kernel::at_mut(&mut next, column as usize, SITE)?;
-            *kernel::at_mut(&mut index, *slot, SITE)? = row;
-            *slot += 1;
+            let owner = kernel::at(&self.owner, column as usize, SITE)? as usize;
+            if kernel::at(&self.panels, owner + 1, SITE)? == column as usize + 1 {
+                kernel::at_mut(&mut below, owner, SITE)?.push(row);
+            }
             Ok(())
         })?;
-        let (panels, owner) = panels(&self.parent, &self.counts)?;
+        if !filled {
+            return Ok(None);
+        }
+        let mut index = Vec::with_capacity(total);
+        for (bounds, below) in self.panels.windows(2).zip(&below) {
+            let &[begin, end] = bounds else {
+                return Err(session::InvariantError { at: SITE });
+            };
+            let end = kernel::narrow(end, SITE)?;
+            for column in kernel::narrow(begin, SITE)?..end {
+                index.extend(column + 1..end);
+                index.extend_from_slice(below);
+            }
+        }
+        if index.len() != total {
+            return Err(session::InvariantError { at: SITE });
+        }
 
-        Ok(filled.then_some(Symbolic {
-            panels,
-            owner,
+        Ok(Some(Symbolic {
+            panels: self.panels.clone(),
+            owner: self.owner.clone(),
             order: self.order.clone(),
             position: self.position.clone(),
             start,
@@ -180,27 +235,60 @@ fn inverse(order: &[u32]) -> Result<Vec<u32>, session::InvariantError> {
     Ok(position)
 }
 
-// A column joins the panel of the one before it when that one is its child and has only one more
-// row, which is this column. Long runs are cut so that a panel stays in cache.
-fn panels(
-    parent: &[u32],
-    counts: &[usize],
-) -> Result<(Vec<usize>, Vec<u32>), session::InvariantError> {
-    let mut starts = Vec::new();
-    let mut owner = Vec::with_capacity(parent.len());
-    let mut width = 0;
-    let mut before = None;
-    for (at, (&above, &count)) in (0_u32..).zip(parent.iter().zip(counts)) {
-        if before != Some((at, count + 1)) || width == PANEL_WIDTH {
-            starts.push(at as usize);
-            width = 0;
+// Columns `begin..end` with `below` further rows, and what eliminating them counts.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    begin: usize,
+    end: usize,
+    below: usize,
+    steps: u64,
+}
+
+impl Shape {
+    fn new(begin: usize, end: usize, below: usize) -> Shape {
+        Shape {
+            begin,
+            end,
+            below,
+            steps: dense::elimination_steps(end - begin, below),
         }
-        width += 1;
-        owner.push(kernel::narrow(starts.len() - 1, SITE)?);
-        before = Some((above, count));
     }
-    starts.push(parent.len());
-    Ok((starts, owner))
+}
+
+// A column first joins the panel before it when that ends in its child and has only one more row,
+// which is this column. Then a finished panel takes in the one before it, if that ends in a child
+// of its first column, as long as this lowers the steps. No panel outgrows the cache.
+fn panels(parent: &[u32], counts: &[usize]) -> Result<Vec<Shape>, session::InvariantError> {
+    let child = |last: usize, of: usize| -> Result<bool, session::InvariantError> {
+        Ok(kernel::at(parent, last, SITE)? as usize == of)
+    };
+    let mut shapes: Vec<Shape> = Vec::new();
+    let mut begin = 0;
+    for end in 1..=parent.len() {
+        let below = kernel::at(counts, end - 1, SITE)?;
+        if end < parent.len()
+            && end - begin < PANEL_WIDTH
+            && child(end - 1, end)?
+            && below == kernel::at(counts, end, SITE)? + 1
+        {
+            continue;
+        }
+        let mut shape = Shape::new(begin, end, below);
+        while let Some(before) = shapes.last()
+            && end - before.begin <= PANEL_WIDTH
+            && child(before.end - 1, shape.begin)?
+        {
+            let joined = Shape::new(before.begin, end, below);
+            if joined.steps >= before.steps.saturating_add(shape.steps) {
+                break;
+            }
+            shape = joined;
+            shapes.pop();
+        }
+        shapes.push(shape);
+        begin = end;
+    }
+    Ok(shapes)
 }
 
 // Parent of each position in the elimination tree, with path-compressed ancestor links.
@@ -287,7 +375,7 @@ fn walk(
                 at = kernel::at(parent, at as usize, SITE)?;
             }
         }
-        kernel::Step::Setup.charge(clock, work);
+        kernel::Step::Walk.charge(clock, work);
         if clock.is_frame_expired() {
             return Ok(false);
         }
@@ -303,7 +391,7 @@ mod tests {
 
     use milp_core::index::Key as _;
 
-    use crate::barrier::{fixture, graph, kernel, symbolic};
+    use crate::barrier::{dense, fixture, graph, kernel, symbolic};
     use crate::{slot, sparse};
 
     fn graph(rows: u32, cliques: &[Vec<u32>]) -> graph::Graph {
@@ -401,14 +489,25 @@ mod tests {
         #![proptest_config(milp_testkit::proptest_config(128))]
 
         #[test]
-        fn the_pattern_is_what_elimination_fills(
+        fn the_pattern_holds_all_that_elimination_fills_in_panels_that_pay(
             cliques in prop::collection::vec(prop::collection::vec(0_u32..30, 1..5), 0..40),
             order in Just((0_u32..30).collect::<Vec<u32>>()).prop_shuffle(),
         ) {
             let graph = graph(30, &cliques);
-            let symbolic = fixture::symbolic(&graph, &order, &mut fixture::clock());
-            for (at, rows) in eliminated(&graph, &symbolic).iter().enumerate() {
-                prop_assert_eq!(column(&symbolic, at), rows.as_slice());
+            let mut clock = fixture::clock();
+            let profile = symbolic::Profile::count(&graph, &order, &mut clock).unwrap().unwrap();
+            let symbolic = profile.fill(&graph, &mut clock).unwrap().unwrap();
+            prop_assert_eq!(symbolic.entries(), profile.entries());
+
+            let eliminated = eliminated(&graph, &symbolic);
+            for (at, rows) in eliminated.iter().enumerate() {
+                let stored = column(&symbolic, at);
+                prop_assert!(stored.is_sorted_by(|a, b| a < b));
+                prop_assert!(rows.iter().all(|row| stored.binary_search(row).is_ok()));
+                // The last column of a panel has no zeros.
+                if symbolic.panels().contains(&(at + 1)) {
+                    prop_assert_eq!(stored, rows.as_slice());
+                }
             }
 
             // Within a panel each column has the next one's rows and that column itself.
@@ -417,6 +516,21 @@ mod tests {
                 prop_assert_eq!(*next as usize, at);
                 prop_assert_eq!(rest, column(&symbolic, at));
             }
+
+            // Zeros are only stored where they save steps over single columns, and a pass takes
+            // up at most its width in columns.
+            let single: u64 = eliminated
+                .iter()
+                .map(|rows| dense::elimination_steps(1, rows.len()))
+                .sum();
+            prop_assert!(profile.steps() <= single);
+            let needed: usize = eliminated
+                .iter()
+                .map(|rows| rows.len() * (rows.len() + 3) / 2 + 1)
+                .sum();
+            prop_assert!(
+                dense::least_price(needed as u64) <= kernel::Step::Factor.price(profile.steps())
+            );
         }
     }
 }

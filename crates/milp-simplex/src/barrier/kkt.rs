@@ -10,7 +10,7 @@
 
 use milp_core::clock;
 
-use super::{form, graph, kernel, numeric, order, problem, schur, symbolic, weighted};
+use super::{dense, form, graph, kernel, numeric, order, problem, schur, symbolic, weighted};
 use crate::session;
 
 const SITE: &str = "barrier::kkt";
@@ -19,6 +19,10 @@ const MAX_REFINEMENTS: u32 = 3;
 const MAX_CONJUGATE_STEPS: u32 = 20;
 const CONJUGATE_GOAL: f64 = 1e-6;
 const REFINED: f64 = 1e-9;
+// What a typical interior-point step takes, refinement included: sweeps, and conjugate-gradient
+// steps over all of them.
+const SWEEPS: u64 = 8;
+const CONJUGATE_STEPS: u64 = 16;
 
 /// Factorization state for the normal equations of one [`form::Form`].
 #[derive(Clone, Debug)]
@@ -56,50 +60,92 @@ pub(super) struct Analysis {
     kept: Vec<bool>,
 }
 
-impl Analysis {
-    /// Orders the normal equations over the `kept` columns, or returns `None` once the clock
-    /// frame expires.
-    pub(super) fn new(
+/// Normal equations on their way to an [`Analysis`]. What a stage has done stands when it stops,
+/// but for the shorter ones before and after the ordering.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Draft {
+    graph: Option<graph::Graph>,
+    ordering: Option<order::Ordering>,
+}
+
+/// How [`Draft::advance`] went.
+#[derive(Debug)]
+pub(super) enum Drafted {
+    Counted(Box<Analysis>),
+    /// The clock frame expired.
+    Expired,
+    /// One factorization takes more than the caller allows.
+    Heavy,
+}
+
+impl Draft {
+    /// Orders and counts the normal equations over the `kept` columns, unless one factorization
+    /// turns out to take more than `most` charged operations first.
+    pub(super) fn advance(
+        &mut self,
         form: &form::Form,
         kept: &[bool],
+        most: u64,
         clock: &mut clock::DetClock,
-    ) -> Result<Option<Analysis>, session::InvariantError> {
-        let Some(graph) = graph::Graph::normal(&form.by_row, &form.by_column, kept, clock)? else {
-            return Ok(None);
+    ) -> Result<Drafted, session::InvariantError> {
+        let graph = match self.graph.take() {
+            Some(graph) => graph,
+            None => match graph::Graph::normal(&form.by_row, &form.by_column, kept, clock)? {
+                Some(graph) => graph,
+                None => return Ok(Drafted::Expired),
+            },
         };
-        let Some(order) = order::minimum_degree(&graph, clock)? else {
-            return Ok(None);
+        let mut ordering = match self.ordering.take() {
+            Some(ordering) => ordering,
+            None => order::Ordering::new(&graph, clock)?,
         };
-        let profile = symbolic::Profile::count(&graph, &order, clock)?;
-
-        Ok(profile.map(|profile| Analysis {
-            graph,
-            profile,
-            kept: kept.to_vec(),
-        }))
+        let progress = ordering.advance(|least| dense::least_price(least) > most, clock)?;
+        let ended = match progress {
+            order::Progress::Expired => Drafted::Expired,
+            order::Progress::Heavy => Drafted::Heavy,
+            order::Progress::Done => {
+                match symbolic::Profile::count(&graph, &ordering.order()?, clock)? {
+                    Some(profile) => {
+                        return Ok(Drafted::Counted(Box::new(Analysis {
+                            graph,
+                            profile,
+                            kept: kept.to_vec(),
+                        })));
+                    }
+                    None => Drafted::Expired,
+                }
+            }
+        };
+        self.graph = Some(graph);
+        self.ordering = Some(ordering);
+        Ok(ended)
     }
+}
 
+impl Analysis {
     /// Multiply-adds of one numeric factorization of the sparse part.
     pub(super) fn operations(&self) -> u64 {
         self.profile.operations()
     }
 
-    /// Charged operations of one factorization, dense border included, and `solves` unrefined
-    /// solves.
-    pub(super) fn step(&self, form: &form::Form, solves: u64) -> u64 {
-        let width = kernel::ops(self.kept.iter().filter(|&&kept| !kept).count());
-        let (entries, dimension) = (self.profile.entries(), form.equations());
-        let substitutions = width.saturating_mul(kernel::ops(entries + dimension));
-        let products = (width.saturating_mul(width + 1) / 2)
-            .saturating_mul(kernel::ops(dimension).saturating_add(width));
-        let each = solve_operations(form, entries, width as usize);
+    /// Charged operations a typical interior-point step is expected to take.
+    pub(super) fn step(&self, form: &form::Form) -> u64 {
+        let width = self.kept.iter().filter(|&&kept| !kept).count();
+        let dimension = form.equations();
+        let products: u64 = (1..=width)
+            .map(|count| schur::products(count, dimension))
+            .sum();
+        let through = substitution(self.profile.entries(), self.profile.panels());
+        let border = kernel::ops(2 * width * dimension);
+        let solves = (kernel::ops(width) * through / 2)
+            .saturating_add(CONJUGATE_STEPS.saturating_mul(through + border));
+        let passes =
+            kernel::ops(form.by_column.nonzeros()).saturating_mul(4 * SWEEPS + 2 * CONJUGATE_STEPS);
 
         kernel::Step::Factor
-            .price((self.operations() / 4).saturating_add(products))
-            .saturating_add(
-                kernel::Step::Solve
-                    .price(substitutions.saturating_add(solves.saturating_mul(each))),
-            )
+            .price(self.profile.steps().saturating_add(products))
+            .saturating_add(kernel::Step::Solve.price(solves))
+            .saturating_add(kernel::Step::Pass.price(passes))
     }
 
     /// Stores the factor's pattern, or returns `None` once the clock frame expires.
@@ -122,6 +168,14 @@ impl Analysis {
             symbolic,
         }))
     }
+}
+
+// Steps of going forward and backward through a factor. Beginning a panel takes as long as a run
+// of its entries.
+fn substitution(entries: usize, panels: usize) -> u64 {
+    const START: usize = 16;
+
+    kernel::ops(2 * (entries + START * panels))
 }
 
 fn solve_operations(form: &form::Form, entries: usize, border: usize) -> u64 {
@@ -316,7 +370,10 @@ impl Solver {
         let border = 2 * self.border.width() * inner.len();
         kernel::Step::Solve.charge(
             clock,
-            kernel::ops(2 * self.symbolic.entries() + inner.len() + border),
+            substitution(
+                self.symbolic.entries(),
+                self.symbolic.panels().len().saturating_sub(1),
+            ) + kernel::ops(inner.len() + border),
         );
         self.symbolic
             .position()

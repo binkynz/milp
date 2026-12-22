@@ -7,7 +7,7 @@
 use milp_core::clock;
 use milp_core::index::Key as _;
 
-use super::{kernel, numeric, symbolic};
+use super::{dense, kernel, numeric, symbolic};
 use crate::{session, slot, sparse};
 
 const SITE: &str = "barrier::schur";
@@ -98,19 +98,11 @@ impl Border {
                 .reduced
                 .get(row)
                 .ok_or(session::InvariantError { at: SITE })?;
+            let scaled = divided(own, factor.pivots());
             for other in self.reduced.iter().take(row + 1) {
-                let entry: f64 = own
-                    .iter()
-                    .zip(other)
-                    .zip(factor.pivots())
-                    .map(|((a, b), pivot)| a * b / pivot)
-                    .sum();
-                line.push(entry);
+                line.push(dense::dot(&scaled, other));
             }
-            kernel::Step::Factor.charge(
-                clock,
-                kernel::ops((row + 1) * (symbolic.dimension() + row + 1)),
-            );
+            kernel::Step::Factor.charge(clock, products(row + 1, symbolic.dimension()));
             let column = kernel::at(&self.columns, row, SITE)?;
             *kernel::at_mut(&mut line, row, SITE)? +=
                 1.0 / kernel::at(weights, column as usize, SITE)?;
@@ -155,14 +147,9 @@ impl Border {
         x: &mut [f64],
     ) -> Result<(), session::InvariantError> {
         let mut inner: Vec<f64> = Vec::with_capacity(self.width());
+        let scaled = divided(x, factor.pivots());
         for (reduced, lower) in self.reduced.iter().zip(&self.lower) {
-            let gathered: f64 = reduced
-                .iter()
-                .zip(x.iter())
-                .zip(factor.pivots())
-                .map(|((a, b), pivot)| a * b / pivot)
-                .sum();
-            inner.push(gathered - kernel::dot(lower, &inner));
+            inner.push(dense::dot(reduced, &scaled) - kernel::dot(lower, &inner));
         }
         for (entry, pivot) in inner.iter_mut().zip(&self.pivot) {
             *entry /= pivot;
@@ -173,20 +160,30 @@ impl Border {
                 *entry -= own * value;
             }
         }
-        for (reduced, own) in self.reduced.iter().zip(&inner) {
-            for (entry, value) in x.iter_mut().zip(reduced) {
-                *entry -= own * value;
-            }
-        }
-        Ok(())
+        let sources: Vec<dense::Weighted<'_>> =
+            self.reduced.iter().map(Vec::as_slice).zip(inner).collect();
+        dense::subtract(x, &sources, 0, false)
     }
+}
+
+/// Steps of `count` inner products over `dimension` rows and of eliminating as many columns.
+pub(super) fn products(count: usize, dimension: usize) -> u64 {
+    kernel::ops(count) * kernel::ops(dimension.div_ceil(dense::WIDTH) + count)
+}
+
+fn divided(values: &[f64], pivots: &[f64]) -> Vec<f64> {
+    values
+        .iter()
+        .zip(pivots)
+        .map(|(value, pivot)| value / pivot)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use milp_core::index::Key as _;
 
-    use crate::barrier::{fixture, graph, numeric, order, problem, schur, weighted};
+    use crate::barrier::{fixture, graph, numeric, problem, schur, weighted};
     use crate::{slot, sparse};
 
     // A band of short columns with `dense` full ones, all but the short ones separated.
@@ -220,7 +217,7 @@ mod tests {
             let graph = graph::Graph::normal(&by_row, &by_column, &kept, &mut clock)
                 .unwrap()
                 .unwrap();
-            let order = order::minimum_degree(&graph, &mut clock).unwrap().unwrap();
+            let order = fixture::order(&graph, &mut clock);
             let symbolic = fixture::symbolic(&graph, &order, &mut clock);
             let matrix = weighted::Weighted::new(&by_column, &kept, &symbolic).unwrap();
             let mut factor = numeric::Factor::new(&symbolic);

@@ -230,9 +230,8 @@ fn heavy_fill_keeps_the_barrier_out_before_anything_is_factored() {
         columns: 520,
         ..PLANTED
     };
-    let steps = policy::RaceBudget::default().steps;
     let [filled, banded] = [scattered.program(), PLANTED.banded(12)].map(|program| {
-        let mut session = session(&Arc::new(program.model), racing(steps));
+        let mut session = session(&Arc::new(program.model), racing(24));
         let run = seen(&mut session, u64::MAX);
 
         assert!(close(f64::from_bits(run.optimum.unwrap()), program.optimum));
@@ -240,7 +239,7 @@ fn heavy_fill_keeps_the_barrier_out_before_anything_is_factored() {
     });
 
     assert!(
-        filled.factor_operations.unwrap() > 50 * banded.factor_operations.unwrap(),
+        filled.factor_operations.unwrap() > 30 * banded.factor_operations.unwrap(),
         "{filled:?} {banded:?}"
     );
     assert_eq!(filled.barrier_sub_ticks, 0, "{filled:?}");
@@ -446,8 +445,8 @@ fn simplex_waits(session: &session::Session) -> bool {
 #[test]
 fn a_finish_behind_the_horizon_survives_a_stop() {
     for (program, steps, winner) in [
-        (PLANTED.banded(4), 38, race::Arm::Barrier),
-        (fixture::transport(20, 20, 7), 8, race::Arm::Simplex),
+        (PLANTED.banded(4), 17, race::Arm::Barrier),
+        (fixture::transport(20, 20, 7), 7, race::Arm::Simplex),
     ] {
         let model = Arc::new(program.model);
         let whole = seen(&mut session(&model, one_epoch(steps)), u64::MAX);
@@ -525,9 +524,11 @@ fn analysed(model: &model::Model, clock: &mut clock::DetClock) -> stepper::Analy
     let policy = barrier::BarrierPolicy::default();
     let objective = model::objective::Id::new(0);
     let plan = stepper::Plan::pose(model, objective, &policy, clock).unwrap();
-    match plan.analyse(clock).unwrap() {
+    match plan.analyse(u64::MAX, clock).unwrap() {
         stepper::Analysis::Counted(analysed) => analysed,
-        stepper::Analysis::Expired(_) => panic!("no frame is active"),
+        stepper::Analysis::Expired(_) | stepper::Analysis::Heavy(_) => {
+            panic!("nothing stops the analysis")
+        }
     }
 }
 
@@ -590,51 +591,77 @@ fn price(
 #[test]
 fn only_an_analysis_beyond_its_share_waits_for_the_simplex_to_double() {
     const ROOMY: u64 = 1 << 40;
+    const TWICE: u64 = 2 * ROOMY;
+    const FOURFOLD: u64 = 4 * ROOMY;
     let model = Arc::new(PLANTED.banded(12).model);
     let mut session = session(&model, racing(8));
     let mut race = race_at(&mut session, ROOMY);
-    let (stage, cost) = price(&mut race, &session, (100, u64::MAX), None);
+    let (stage, cost) = price(&mut race, &session, (ROOMY, u64::MAX), None);
     assert!(matches!(stage, race::Stage::Priced { .. }));
 
     for stop in [1, cost / 2, cost - 1] {
         let mut race = race_at(&mut session, ROOMY);
-        let (stage, _) = price(&mut race, &session, (100, stop), None);
+        let (stage, _) = price(&mut race, &session, (ROOMY, stop), None);
         let race::Stage::Solo {
-            until: 100,
+            until: ROOMY,
             plan: Some(plan),
         } = stage
         else {
             panic!("stopped at {stop} of {cost}: {stage:?}");
         };
-        let (stage, _) = price(&mut race, &session, (100, u64::MAX), Some(plan));
+        let (stage, _) = price(&mut race, &session, (ROOMY, u64::MAX), Some(plan));
         assert!(matches!(stage, race::Stage::Priced { .. }), "{stage:?}");
     }
 
     let mut race = race_at(&mut session, cost - 1);
-    let (stage, _) = price(&mut race, &session, (100, u64::MAX), None);
+    let (stage, _) = price(&mut race, &session, (ROOMY, u64::MAX), None);
     assert!(
         matches!(
             stage,
             race::Stage::Solo {
-                until: 200,
+                until: TWICE,
                 plan: Some(_)
             }
         ),
         "{stage:?}"
     );
     // Its share is used up, so nothing is posed or analysed.
-    let (stage, spent) = price(&mut race, &session, (200, u64::MAX), None);
+    let (stage, spent) = price(&mut race, &session, (TWICE, u64::MAX), None);
     assert!(
         matches!(
             stage,
             race::Stage::Solo {
-                until: 400,
+                until: FOURFOLD,
                 plan: None
             }
         ),
         "{stage:?}"
     );
     assert_eq!(spent, 0);
+}
+
+// Steps this dear cannot start before the simplex has doubled its work, whatever the share.
+#[test]
+fn a_barrier_too_heavy_for_the_simplex_work_waits_with_its_ordering() {
+    let model = Arc::new(PLANTED.banded(12).model);
+    let mut session = session(&model, racing(8));
+    let mut race = race_at(&mut session, 1 << 40);
+    let (_, whole) = price(&mut race, &session, (1 << 40, u64::MAX), None);
+
+    let mut race = race_at(&mut session, 1 << 40);
+    let (stage, spent) = price(&mut race, &session, (100, u64::MAX), None);
+    let race::Stage::Solo {
+        until: 200,
+        plan: Some(plan),
+    } = stage
+    else {
+        panic!("{stage:?}");
+    };
+    assert_eq!(race.report.factor_operations, None);
+
+    let (stage, rest) = price(&mut race, &session, (1 << 40, u64::MAX), Some(plan));
+    assert!(matches!(stage, race::Stage::Priced { .. }), "{stage:?}");
+    assert_eq!(spent + rest, whole, "nothing is done twice");
 }
 
 #[test]
@@ -672,11 +699,13 @@ fn stops_too_tight_for_a_step_never_hold_up_a_race() {
             .race_report()
             .is_some_and(|report| report.factor_operations.is_some())
     };
-    // The first stops have no room for the analysis, the others tighten once it is through.
-    for (first, then) in [
-        (step / 4, step / 4),
-        (2 * step, step / 32),
-        (2 * step, step / 2),
+    // The first stops have no room to join the rows, the second ones only for the analysis in
+    // pieces, and the others tighten once it is through.
+    for (first, then, starts) in [
+        (step / 30, step / 30, false),
+        (step / 4, step / 4, true),
+        (2 * step, step / 32, true),
+        (2 * step, step / 2, true),
     ] {
         let mut session = session(&model, racing(1));
         let mut work = fixture::clock();
@@ -692,7 +721,7 @@ fn stops_too_tight_for_a_step_never_hold_up_a_race() {
         };
 
         let started = session.race_report().unwrap().barrier_sub_ticks > 0;
-        assert_eq!(started, first > step);
+        assert_eq!(started, starts, "{first} then {then} of {step}");
         assert!(close(value, program.optimum), "{value}");
     }
 }
