@@ -28,6 +28,82 @@ fn insert_row_inc(row_inc: &mut [Vec<usize>], slot: u32, r_idx: usize) {
     }
 }
 
+fn push_admitted_term(out: &mut Vec<(u32, i64)>, slot: u32, val: i128) -> bool {
+    if val == 0 {
+        return true;
+    }
+    let Ok(c64) = i64::try_from(val) else {
+        return false;
+    };
+    if !domain::Coefficient::admits(i128::from(c64)) {
+        return false;
+    }
+    out.push((slot, c64));
+    true
+}
+
+fn merge_affine_terms(
+    terms: &[(u32, i64)],
+    target_col: u32,
+    rep_col: u32,
+    rep_add: Option<i128>,
+) -> Option<Vec<(u32, i64)>> {
+    let strictly_sorted = terms.windows(2).all(|w| match (w.first(), w.get(1)) {
+        (Some(&(a, _)), Some(&(b, _))) => a < b,
+        _ => true,
+    });
+    if !strictly_sorted {
+        let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
+        for &(s, c) in terms {
+            if s != target_col {
+                acc.insert(s, i128::from(c));
+            }
+        }
+        if let Some(add) = rep_add {
+            let entry = acc.entry(rep_col).or_insert(0);
+            *entry = entry.checked_add(add)?;
+        }
+        let mut new_terms = Vec::with_capacity(acc.len());
+        for (s, val) in acc {
+            if !push_admitted_term(&mut new_terms, s, val) {
+                return None;
+            }
+        }
+        return Some(new_terms);
+    }
+
+    let mut new_terms =
+        Vec::with_capacity(terms.len().saturating_add(usize::from(rep_add.is_some())));
+    let mut rep_pending = rep_add;
+    for &(s, c) in terms {
+        if s == target_col {
+            continue;
+        }
+        let mut val = i128::from(c);
+        if let Some(add) = rep_pending {
+            if rep_col < s {
+                if !push_admitted_term(&mut new_terms, rep_col, add) {
+                    return None;
+                }
+                rep_pending = None;
+            } else if rep_col == s {
+                val = val.checked_add(add)?;
+                rep_pending = None;
+            }
+        }
+        if !push_admitted_term(&mut new_terms, s, val) {
+            return None;
+        }
+    }
+    if let Some(add) = rep_pending
+        && !push_admitted_term(&mut new_terms, rep_col, add)
+    {
+        return None;
+    }
+
+    Some(new_terms)
+}
+
 impl working::Working {
     /// Appends a synthesized or promoted linear row and registers all column and row maps.
     pub fn push_linear_row(&mut self, row: working::WorkingRow) -> usize {
@@ -115,13 +191,17 @@ impl working::Working {
 
     /// Removes `col_slot` from all linear rows on its incidence list while keeping `live_nnz` exact.
     pub fn remove_column_from_rows(&mut self, col_slot: u32) {
-        let inc = self
-            .inc
-            .row_inc
-            .get(col_slot as usize)
-            .cloned()
-            .unwrap_or_default();
-        for r_idx in inc {
+        let inc_len = self.inc.row_inc.get(col_slot as usize).map_or(0, Vec::len);
+        for pos in 0..inc_len {
+            let Some(r_idx) = self
+                .inc
+                .row_inc
+                .get(col_slot as usize)
+                .and_then(|v| v.get(pos))
+                .copied()
+            else {
+                continue;
+            };
             if let Some(row_mut) = self.form.rows.get_mut(r_idx) {
                 let old_len = row_mut.terms.len();
                 row_mut.terms.retain(|&(s, _)| s != col_slot);
@@ -153,9 +233,11 @@ impl working::Working {
         let Ok(t_idx) = usize::try_from(target_col) else {
             return false;
         };
-        let inc_rows = self.inc.row_inc.get(t_idx).cloned().unwrap_or_default();
+        let Some(inc_rows) = self.inc.row_inc.get(t_idx) else {
+            return true;
+        };
         let mut pending_rewrites = Vec::new();
-        for r_idx in inc_rows {
+        for &r_idx in inc_rows {
             let Some(row) = self.form.rows.get(r_idx) else {
                 continue;
             };
@@ -175,35 +257,18 @@ impl working::Working {
                 return false;
             }
             let a_piv_i = i128::from(a_piv);
-            let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
-            for &(s, c) in &row.terms {
-                if s != target_col {
-                    acc.insert(s, i128::from(c));
-                }
-            }
-            if delta != 0 {
-                let Some(rep_add) = i128::from(delta).checked_mul(a_piv_i) else {
+            let rep_add = if delta != 0 {
+                let Some(v) = i128::from(delta).checked_mul(a_piv_i) else {
                     return false;
                 };
-                let entry = acc.entry(rep_col).or_insert(0);
-                let Some(next_rep_coeff) = entry.checked_add(rep_add) else {
-                    return false;
-                };
-                *entry = next_rep_coeff;
-            }
-            let mut new_terms = Vec::with_capacity(acc.len());
-            for (s, val) in acc {
-                if val == 0 {
-                    continue;
-                }
-                let Ok(c64) = i64::try_from(val) else {
-                    return false;
-                };
-                if !domain::Coefficient::admits(i128::from(c64)) {
-                    return false;
-                }
-                new_terms.push((s, c64));
-            }
+                Some(v)
+            } else {
+                None
+            };
+            let Some(new_terms) = merge_affine_terms(&row.terms, target_col, rep_col, rep_add)
+            else {
+                return false;
+            };
             let Some(shift) = i128::from(at_zero).checked_mul(a_piv_i) else {
                 return false;
             };

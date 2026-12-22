@@ -1,6 +1,6 @@
 //! Probe outcome harvesting, fixing application, implication recording, and aggregation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use milp_core::{clock, domain, problem, space};
 use milp_model::kernel;
@@ -159,18 +159,67 @@ pub(super) fn record_feasible_probe(
     true
 }
 
+/// Reusable stamp-indexed scratch table matching `c0` branch bounds in `O(1)`.
+#[derive(Default)]
+pub(super) struct CommonScratch {
+    stamp: Vec<u32>,
+    vals: Vec<(i64, i64)>,
+    cur: u32,
+}
+
+impl CommonScratch {
+    fn prepare(&mut self, num_cols: usize) -> u32 {
+        if self.stamp.len() < num_cols {
+            self.stamp.resize(num_cols, 0);
+            self.vals.resize(num_cols, (0, 0));
+        }
+        if self.cur >= u32::MAX - 2 {
+            self.stamp.fill(0);
+            self.cur = 0;
+        }
+        self.cur = self.cur.saturating_add(1);
+        self.cur
+    }
+
+    fn insert(&mut self, col: u32, bounds: (i64, i64), stamp: u32) {
+        let idx = col as usize;
+        if let (Some(st), Some(v)) = (self.stamp.get_mut(idx), self.vals.get_mut(idx)) {
+            *st = stamp;
+            *v = bounds;
+        }
+    }
+
+    fn get(&self, col: u32, stamp: u32) -> Option<(i64, i64)> {
+        let idx = col as usize;
+        if self.stamp.get(idx).copied() == Some(stamp) {
+            self.vals.get(idx).copied()
+        } else {
+            None
+        }
+    }
+}
+
+/// Reusable per-slice state for equivalence deduplication and branch-bound matching.
+#[derive(Default)]
+pub(super) struct HarvestState {
+    emitted_equiv_pairs: BTreeSet<(u32, u32)>,
+    common_scratch: CommonScratch,
+}
+
 pub(super) fn harvest_common_and_equiv(
     ws: &mut working::Working,
     probe_col: u32,
     c0: &[disjunctive::BranchChange],
     c1: &[disjunctive::BranchChange],
     acceptance: space::Acceptance,
-    emitted_equiv_pairs: &mut BTreeSet<(u32, u32)>,
+    state: &mut HarvestState,
     clock: &mut clock::DetClock,
 ) -> Result<HarvestOutcome, record::Contradiction> {
-    let mut map0: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+    let emitted_equiv_pairs = &mut state.emitted_equiv_pairs;
+    let scratch = &mut state.common_scratch;
+    let stamp = scratch.prepare(ws.cols.boxes.len());
     for ch in c0 {
-        map0.insert(ch.col, (ch.lower, ch.upper));
+        scratch.insert(ch.col, (ch.lower, ch.upper), stamp);
     }
 
     let mut reductions = 0_u64;
@@ -180,7 +229,7 @@ pub(super) fn harvest_common_and_equiv(
         if ch1.col == probe_col {
             continue;
         }
-        let Some(&(lo0, hi0)) = map0.get(&ch1.col) else {
+        let Some((lo0, hi0)) = scratch.get(ch1.col, stamp) else {
             continue;
         };
         // Common tightening valid in BOTH feasible branches: [min(lo0, lo1), max(hi0, hi1)].

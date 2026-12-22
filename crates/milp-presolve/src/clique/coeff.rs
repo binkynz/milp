@@ -8,6 +8,14 @@ use milp_model::kernel;
 use super::tighten;
 use crate::{math, record, working};
 
+/// Reusable scratch buffers for per-row clique group partitioning.
+#[derive(Default)]
+pub(super) struct CliqueScratch {
+    hits: Vec<(usize, usize, kernel::structure::BinaryPolarity)>,
+    runs: Vec<(usize, usize)>,
+    term_assigned: Vec<bool>,
+}
+
 pub(super) fn tighten_row_coefficients(
     ws: &mut working::Working,
     r_idx: usize,
@@ -16,25 +24,25 @@ pub(super) fn tighten_row_coefficients(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let Some(row) = ws.form.rows.get(r_idx).cloned() else {
+    let Some(row_ref) = ws.form.rows.get(r_idx) else {
         return false;
     };
-    if !row.live
-        || !matches!(row.guard, working::Guard::Open)
-        || row.shadow_of_indicator.is_some()
-        || row.terms.len() < 2
-        || row.lower.is_none() == row.upper.is_none()
+    if !row_ref.live
+        || !matches!(row_ref.guard, working::Guard::Open)
+        || row_ref.shadow_of_indicator.is_some()
+        || row_ref.terms.len() < 2
+        || row_ref.lower.is_none() == row_ref.upper.is_none()
     {
         return false;
     }
     clock.record(
         clock::CounterFamily::Detection,
-        u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(u64::MAX),
+        u64::try_from(row_ref.terms.len().div_ceil(8)).unwrap_or(u64::MAX),
     );
     let Some(mut groups) = assign_row_clique_groups(
         ws,
-        row.orig_id,
-        &row.terms,
+        row_ref.orig_id,
+        &row_ref.terms,
         col_cliques,
         cliques,
         cancel,
@@ -45,7 +53,7 @@ pub(super) fn tighten_row_coefficients(
     if groups.is_empty() {
         return false;
     }
-    let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];
+    let mut term_group: Vec<Option<usize>> = vec![None; row_ref.terms.len()];
     for (g_idx, grp) in groups.iter().enumerate() {
         for &(t_idx, _, _, _) in &grp.terms {
             if let Some(slot) = term_group.get_mut(t_idx) {
@@ -54,17 +62,20 @@ pub(super) fn tighten_row_coefficients(
         }
     }
     let Some((mut clique_least, open_least, mut clique_most, open_most)) =
-        compute_clique_row_span(ws, &row.terms, &term_group, &groups)
+        compute_clique_row_span(ws, &row_ref.terms, &term_group, &groups)
     else {
         return false;
     };
 
-    let upper_side = match (row.lower, row.upper) {
+    let upper_side = match (row_ref.lower, row_ref.upper) {
         (None, Some(_)) if open_most == 0 => true,
         (Some(_), None) if open_least == 0 => false,
         _ => return false,
     };
 
+    let Some(row) = ws.form.rows.get(r_idx).cloned() else {
+        return false;
+    };
     let mut terms = row.terms;
     let mut cur_lo = row.lower;
     let mut cur_hi = row.upper;
@@ -177,16 +188,19 @@ pub(super) fn tighten_row_coefficients(
         if !step_applied {
             break;
         }
-        if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
-            row_mut.terms = terms.clone();
-            row_mut.lower = cur_lo;
-            row_mut.upper = cur_hi;
-        }
-        ws.mark_row_dirty(r_idx);
         any_changed = true;
         if !state_ok {
             break;
         }
+    }
+
+    if any_changed {
+        if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
+            row_mut.terms = terms;
+            row_mut.lower = cur_lo;
+            row_mut.upper = cur_hi;
+        }
+        ws.mark_row_dirty(r_idx);
     }
 
     any_changed
@@ -326,7 +340,35 @@ pub(super) fn assign_row_clique_groups(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<tighten::CliqueRowGroup>> {
-    let mut hits: Vec<(usize, usize, kernel::structure::BinaryPolarity)> = Vec::new();
+    let mut scratch = CliqueScratch::default();
+    assign_row_clique_groups_with_scratch(
+        ws,
+        row_orig_id,
+        terms,
+        col_cliques,
+        cliques,
+        &mut scratch,
+        cancel,
+        clock,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal row partitioner threads reusable scratch without extra allocation"
+)]
+pub(super) fn assign_row_clique_groups_with_scratch(
+    ws: &working::Working,
+    row_orig_id: Option<problem::constraint::Id>,
+    terms: &[(u32, i64)],
+    col_cliques: &[Vec<(usize, kernel::structure::BinaryPolarity)>],
+    cliques: &kernel::structure::CliqueTable,
+    scratch: &mut CliqueScratch,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<Vec<tighten::CliqueRowGroup>> {
+    let hits = &mut scratch.hits;
+    hits.clear();
     for (t_idx, &(slot, a)) in terms.iter().enumerate() {
         if a == 0 || !ws.is_binary(slot) {
             continue;
@@ -371,7 +413,8 @@ pub(super) fn assign_row_clique_groups(
     hits.sort_by_key(|&(c_idx, t_idx, _)| (c_idx, t_idx));
 
     // One `(start, end)` run per clique hit at least twice by this row.
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let runs = &mut scratch.runs;
+    runs.clear();
     let mut start = 0_usize;
     while let Some(&(c_idx, _, _)) = hits.get(start) {
         let len = hits
@@ -395,9 +438,11 @@ pub(super) fn assign_row_clique_groups(
         (Reverse(run_end.saturating_sub(run_start)), run_start)
     });
 
-    let mut term_assigned = vec![false; terms.len()];
+    let term_assigned = &mut scratch.term_assigned;
+    term_assigned.resize(terms.len(), false);
+    term_assigned.fill(false);
     let mut groups: Vec<tighten::CliqueRowGroup> = Vec::new();
-    for (run_start, run_end) in runs {
+    for &(run_start, run_end) in runs.iter() {
         let Some(run) = hits.get(run_start..run_end) else {
             continue;
         };
@@ -510,21 +555,23 @@ pub(crate) fn drop_redundant_row_side(
     r_idx: usize,
     clock: &mut clock::DetClock,
 ) -> bool {
-    let Some(row) = ws.form.rows.get(r_idx).cloned() else {
+    let Some(row_ref) = ws.form.rows.get(r_idx) else {
         return false;
     };
-    if !row.live
-        || !matches!(row.guard, working::Guard::Open)
-        || row.shadow_of_indicator.is_some()
-        || row.lower.is_none()
-        || row.upper.is_none()
+    if !row_ref.live
+        || !matches!(row_ref.guard, working::Guard::Open)
+        || row_ref.shadow_of_indicator.is_some()
+        || row_ref.lower.is_none()
+        || row_ref.upper.is_none()
     {
         return false;
     }
-    let (Some(lo), Some(hi)) = (row.lower, row.upper) else {
+    let (Some(lo), Some(hi)) = (row_ref.lower, row_ref.upper) else {
         return false;
     };
-    if let Some(span) = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens) {
+    let row_orig_id = row_ref.orig_id;
+    let terms_len = row_ref.terms.len();
+    if let Some(span) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens) {
         let upper_red = span.open_most == 0 && span.most <= hi;
         let lower_red = span.open_least == 0 && span.least >= lo;
         if upper_red != lower_red
@@ -539,7 +586,7 @@ pub(crate) fn drop_redundant_row_side(
             return true;
         }
     }
-    if row.orig_id.is_none() || row.terms.len() < 2 || ws.cliques.backing_rows.contains(&r_idx) {
+    if row_orig_id.is_none() || terms_len < 2 || ws.cliques.backing_rows.contains(&r_idx) {
         return false;
     }
     let extracted = super::extract_dedup_cliques(ws, false, None, clock);
@@ -551,10 +598,13 @@ pub(crate) fn drop_redundant_row_side(
     else {
         return false;
     };
+    let Some(row_terms_ref) = ws.form.rows.get(r_idx).map(|r| &r.terms) else {
+        return false;
+    };
     let Some(groups) = assign_row_clique_groups(
         ws,
-        row.orig_id,
-        &row.terms,
+        row_orig_id,
+        row_terms_ref,
         &col_cliques,
         &extracted.cliques,
         None,
@@ -565,11 +615,11 @@ pub(crate) fn drop_redundant_row_side(
     if groups.is_empty() {
         return false;
     }
-    let Some(backing) = tighten::clique_backing_rows(ws, &extracted.cliques, &groups, row.orig_id)
+    let Some(backing) = tighten::clique_backing_rows(ws, &extracted.cliques, &groups, row_orig_id)
     else {
         return false;
     };
-    let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];
+    let mut term_group: Vec<Option<usize>> = vec![None; row_terms_ref.len()];
     for (g_idx, grp) in groups.iter().enumerate() {
         for &(t_idx, _, _, _) in &grp.terms {
             if let Some(slot) = term_group.get_mut(t_idx) {
@@ -578,7 +628,7 @@ pub(crate) fn drop_redundant_row_side(
         }
     }
     let Some((clique_least, open_least, clique_most, open_most)) =
-        compute_clique_row_span(ws, &row.terms, &term_group, &groups)
+        compute_clique_row_span(ws, row_terms_ref, &term_group, &groups)
     else {
         return false;
     };

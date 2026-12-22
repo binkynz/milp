@@ -110,27 +110,29 @@ pub(super) fn tighten_with_cliques(
     };
 
     let mut progress = false;
+    let mut scratch = coeff::CliqueScratch::default();
     for r_idx in 0..ws.form.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
-        let Some(row) = ws.form.rows.get(r_idx).cloned() else {
+        let Some(row_ref) = ws.form.rows.get(r_idx) else {
             continue;
         };
-        if !row.live || row.terms.len() < 2 {
+        if !row_ref.live || row_ref.terms.len() < 2 {
             continue;
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(1),
+            u64::try_from(row_ref.terms.len().div_ceil(8)).unwrap_or(1),
         );
 
-        let Some(groups) = coeff::assign_row_clique_groups(
+        let Some(groups) = coeff::assign_row_clique_groups_with_scratch(
             ws,
-            row.orig_id,
-            &row.terms,
+            row_ref.orig_id,
+            &row_ref.terms,
             &col_cliques,
             cliques,
+            &mut scratch,
             cancel,
             clock,
         ) else {
@@ -139,6 +141,9 @@ pub(super) fn tighten_with_cliques(
         if groups.is_empty() {
             continue;
         }
+        let Some(row) = ws.form.rows.get(r_idx).cloned() else {
+            continue;
+        };
 
         let Some((row_progress, (clique_least, open_least, clique_most, open_most))) =
             tighten_row_by_groups(ws, r_idx, &row, &groups)?
@@ -250,8 +255,8 @@ pub(super) fn tighten_with_gub_links(
         else {
             continue;
         };
-        let (Some(row), Some(rec)) = (
-            ws.form.rows.get(r_idx).filter(|r| r.live).cloned(),
+        let (Some(row_ref), Some(rec)) = (
+            ws.form.rows.get(r_idx).filter(|r| r.live),
             cliques.records().get(link.clique_index),
         ) else {
             continue;
@@ -259,7 +264,8 @@ pub(super) fn tighten_with_gub_links(
         clock.record(
             clock::CounterFamily::Detection,
             u64::try_from(
-                row.terms
+                row_ref
+                    .terms
                     .len()
                     .saturating_mul(cover::ceil_log2(rec.members.len()))
                     .div_ceil(8)
@@ -270,7 +276,7 @@ pub(super) fn tighten_with_gub_links(
         // `members` is sorted by literal, hence by column.
         let mut selected: Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)> = Vec::new();
         let mut const_offset = 0_i128;
-        for (t_idx, &(slot, a)) in row.terms.iter().enumerate() {
+        for (t_idx, &(slot, a)) in row_ref.terms.iter().enumerate() {
             if a == 0 || !ws.is_binary(slot) {
                 continue;
             }
@@ -297,6 +303,9 @@ pub(super) fn tighten_with_gub_links(
         }
         let Some(group) = finish_clique_group(link.clique_index, rec, selected, const_offset)
         else {
+            continue;
+        };
+        let Some(row) = ws.form.rows.get(r_idx).cloned() else {
             continue;
         };
         if let Some((row_progress, _)) = tighten_row_by_groups(ws, r_idx, &row, &[group])? {

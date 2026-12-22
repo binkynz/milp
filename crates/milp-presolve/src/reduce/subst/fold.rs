@@ -115,16 +115,19 @@ pub(crate) fn fold_continuous_inequalities(
             all_nonneg,
             all_nonpos,
         };
-        let pairs = match *incidents.as_slice() {
-            [a] => [(a, None), (a, None)],
-            [a, b] => [(a, Some(b)), (b, Some(a))],
-            _ => continue,
-        };
-        let try_count = if incidents.len() == 1 { 1 } else { 2 };
-        for &(def_inc, other_inc) in pairs.iter().take(try_count) {
-            if try_fold_continuous_slack(ws, cand, def_inc, other_inc, clock)? {
-                progress = true;
-                break;
+        match incidents {
+            FoldIncidents::One(a) => {
+                if try_fold_continuous_slack(ws, cand, a, None, clock)? {
+                    progress = true;
+                }
+            }
+            FoldIncidents::Two(a, b) => {
+                for (def_inc, other_inc) in [(a, Some(b)), (b, Some(a))] {
+                    if try_fold_continuous_slack(ws, cand, def_inc, other_inc, clock)? {
+                        progress = true;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -132,18 +135,24 @@ pub(crate) fn fold_continuous_inequalities(
     Ok(progress)
 }
 
+enum FoldIncidents {
+    One(RowIncident),
+    Two(RowIncident, RowIncident),
+}
+
 fn collect_open_fold_incidents(
     ws: &working::Working,
     col_idx: usize,
     col_slot: u32,
     clock: &mut clock::DetClock,
-) -> Option<Vec<RowIncident>> {
+) -> Option<FoldIncidents> {
     let inc = ws.inc.row_inc.get(col_idx)?;
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(inc.len().max(1)).unwrap_or(u64::MAX),
     );
-    let mut live = Vec::with_capacity(MAX_FOLD_DEGREE);
+    let mut first: Option<RowIncident> = None;
+    let mut second: Option<RowIncident> = None;
     for &r_idx in inc {
         let row = ws.form.rows.get(r_idx)?;
         if !row.live {
@@ -153,19 +162,29 @@ fn collect_open_fold_incidents(
         if coeff == 0 {
             continue;
         }
-        if row.guard != working::Guard::Open
-            || row.shadow_of_indicator.is_some()
-            || live.iter().any(|prev: &RowIncident| prev.row_idx == r_idx)
-            || live.len() >= MAX_FOLD_DEGREE
-        {
+        if row.guard != working::Guard::Open || row.shadow_of_indicator.is_some() {
             return None;
         }
-        live.push(RowIncident {
+        let inc_entry = RowIncident {
             row_idx: r_idx,
             coeff,
-        });
+        };
+        match (first, second) {
+            (None, _) => first = Some(inc_entry),
+            (Some(a), None) => {
+                if a.row_idx == r_idx {
+                    return None;
+                }
+                second = Some(inc_entry);
+            }
+            (Some(_), Some(_)) => return None,
+        }
     }
-    if live.is_empty() { None } else { Some(live) }
+    match (first, second) {
+        (Some(a), None) => Some(FoldIncidents::One(a)),
+        (Some(a), Some(b)) => Some(FoldIncidents::Two(a, b)),
+        _ => None,
+    }
 }
 
 fn try_fold_continuous_slack(
@@ -175,7 +194,7 @@ fn try_fold_continuous_slack(
     other_inc: Option<RowIncident>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    let Some(def_row) = ws.form.rows.get(def_inc.row_idx).cloned() else {
+    let Some(def_row) = ws.form.rows.get(def_inc.row_idx) else {
         return Ok(false);
     };
     if def_row.terms.len() < 2 {
@@ -228,11 +247,12 @@ fn try_fold_continuous_slack(
     if !witness::is_implied_free_with_witness(ws, &formula, cand.bounds, cand.open, other_row) {
         return Ok(false);
     }
+    let def_orig_id = def_row.orig_id;
 
     super::apply_formula_substitution(
         ws,
         def_inc.row_idx,
-        def_row.orig_id,
+        def_orig_id,
         formula,
         super::SubstitutionRecordKind::SlackFold,
         clock,

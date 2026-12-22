@@ -16,8 +16,6 @@
 
 mod harvest;
 
-use std::collections::BTreeSet;
-
 use milp_core::{clock, problem, space};
 use milp_model::kernel;
 use milp_model::policy;
@@ -150,7 +148,7 @@ struct ProbeLoopState {
     cond_cover_fruitless_streak: u32,
     progress: bool,
     cost: cover::ProbeCost,
-    emitted_equiv_pairs: BTreeSet<(u32, u32)>,
+    harvest: harvest::HarvestState,
 }
 
 impl ProbeLoopState {
@@ -161,7 +159,7 @@ impl ProbeLoopState {
             cond_cover_fruitless_streak: 0,
             progress: false,
             cost: cover::ProbeCost::default(),
-            emitted_equiv_pairs: BTreeSet::new(),
+            harvest: harvest::HarvestState::default(),
         }
     }
 }
@@ -298,7 +296,7 @@ fn probe_candidate_slice(
                     &c0,
                     &c1,
                     opts.acceptance,
-                    &mut state.emitted_equiv_pairs,
+                    &mut state.harvest,
                     clock,
                 )?;
                 if harvest_out.reductions > 0 {

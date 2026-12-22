@@ -54,26 +54,55 @@ pub(super) fn substitution_preserves_sparsity(
 /// Pivot selection reads the workspace immutably, so cached column degrees remain valid until
 /// a substitution rewrites rows (`invalidate`).
 pub(crate) struct LiveDegreeMemo {
-    degrees: BTreeMap<usize, usize>,
+    stamp: Vec<u32>,
+    degrees: Vec<usize>,
+    cur: u32,
 }
 
 impl LiveDegreeMemo {
     pub(crate) fn new() -> Self {
         Self {
-            degrees: BTreeMap::new(),
+            stamp: Vec::new(),
+            degrees: Vec::new(),
+            cur: 1,
         }
     }
 
     pub(crate) fn invalidate(&mut self) {
-        self.degrees.clear();
+        if self.cur >= u32::MAX - 2 {
+            self.stamp.fill(0);
+            self.cur = 0;
+        }
+        self.cur = self.cur.saturating_add(1);
+    }
+
+    pub(crate) fn invalidate_formula(&mut self, formula: &working::Formula) {
+        if let Some(st) = self.stamp.get_mut(formula.column as usize) {
+            *st = 0;
+        }
+        for &(slot, _) in &formula.terms {
+            if let Some(st) = self.stamp.get_mut(slot as usize) {
+                *st = 0;
+            }
+        }
     }
 
     pub(crate) fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
-        if let Some(&deg) = self.degrees.get(&idx) {
+        if self.stamp.get(idx).copied() == Some(self.cur)
+            && let Some(&deg) = self.degrees.get(idx)
+        {
             return deg;
         }
         let deg = live_degree(ws, idx, slot);
-        self.degrees.insert(idx, deg);
+        if idx >= self.stamp.len() {
+            let new_len = ws.cols.boxes.len().max(idx.saturating_add(1));
+            self.stamp.resize(new_len, 0);
+            self.degrees.resize(new_len, 0);
+        }
+        if let (Some(st), Some(d)) = (self.stamp.get_mut(idx), self.degrees.get_mut(idx)) {
+            *st = self.cur;
+            *d = deg;
+        }
         deg
     }
 }
@@ -297,6 +326,115 @@ pub(super) fn apply_formula_substitution(
     )
 }
 
+fn is_strictly_sorted_terms(terms: &[(u32, i64)]) -> bool {
+    terms.windows(2).all(|w| match (w.first(), w.get(1)) {
+        (Some(&(a, _)), Some(&(b, _))) => a < b,
+        _ => true,
+    })
+}
+
+fn push_scaled_term(out: &mut Vec<(u32, i64)>, slot: u32, val: i128) -> bool {
+    if val == 0 {
+        return true;
+    }
+    let Ok(c64) = i64::try_from(val) else {
+        return false;
+    };
+    if !domain::Coefficient::admits(i128::from(c64)) {
+        return false;
+    }
+    out.push((slot, c64));
+    true
+}
+
+fn merge_substituted_terms(
+    row_terms: &[(u32, i64)],
+    pivot: u32,
+    scale_row: i128,
+    formula_terms: &[(u32, i64)],
+    scale_form: i128,
+) -> Option<Vec<(u32, i64)>> {
+    if !is_strictly_sorted_terms(row_terms) || !is_strictly_sorted_terms(formula_terms) {
+        let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
+        for &(s, c) in row_terms {
+            if s == pivot {
+                continue;
+            }
+            acc.insert(s, i128::from(c).checked_mul(scale_row)?);
+        }
+        for &(fs, fc) in formula_terms {
+            let add = i128::from(fc).checked_mul(scale_form)?;
+            let entry = acc.entry(fs).or_insert(0);
+            *entry = (*entry).checked_add(add)?;
+        }
+        let mut new_terms = Vec::with_capacity(acc.len());
+        for (s, val) in acc {
+            if !push_scaled_term(&mut new_terms, s, val) {
+                return None;
+            }
+        }
+        return Some(new_terms);
+    }
+
+    let mut new_terms = Vec::with_capacity(row_terms.len().saturating_add(formula_terms.len()));
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    while i < row_terms.len() || j < formula_terms.len() {
+        while let Some(&(rs, _)) = row_terms.get(i) {
+            if rs == pivot {
+                i = i.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        match (row_terms.get(i), formula_terms.get(j)) {
+            (Some(&(rs, rc)), Some(&(fs, fc))) => match rs.cmp(&fs) {
+                std::cmp::Ordering::Less => {
+                    let v = i128::from(rc).checked_mul(scale_row)?;
+                    if !push_scaled_term(&mut new_terms, rs, v) {
+                        return None;
+                    }
+                    i = i.saturating_add(1);
+                }
+                std::cmp::Ordering::Greater => {
+                    let add = i128::from(fc).checked_mul(scale_form)?;
+                    if !push_scaled_term(&mut new_terms, fs, add) {
+                        return None;
+                    }
+                    j = j.saturating_add(1);
+                }
+                std::cmp::Ordering::Equal => {
+                    let v = i128::from(rc).checked_mul(scale_row)?;
+                    let add = i128::from(fc).checked_mul(scale_form)?;
+                    let sum = v.checked_add(add)?;
+                    if !push_scaled_term(&mut new_terms, rs, sum) {
+                        return None;
+                    }
+                    i = i.saturating_add(1);
+                    j = j.saturating_add(1);
+                }
+            },
+            (Some(&(rs, rc)), None) => {
+                let v = i128::from(rc).checked_mul(scale_row)?;
+                if !push_scaled_term(&mut new_terms, rs, v) {
+                    return None;
+                }
+                i = i.saturating_add(1);
+            }
+            (None, Some(&(fs, fc))) => {
+                let add = i128::from(fc).checked_mul(scale_form)?;
+                if !push_scaled_term(&mut new_terms, fs, add) {
+                    return None;
+                }
+                j = j.saturating_add(1);
+            }
+            (None, None) => break,
+        }
+    }
+
+    Some(new_terms)
+}
+
 pub(crate) fn apply_formula_substitution_tracking(
     ws: &mut working::Working,
     pivot_row_idx: usize,
@@ -309,14 +447,13 @@ pub(crate) fn apply_formula_substitution_tracking(
     let pivot = formula.column;
     let denom_i = i128::from(formula.denom);
 
-    let inc_rows = ws
+    let inc_rows: &[usize] = ws
         .inc
         .row_inc
         .get(pivot as usize)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(&[], Vec::as_slice);
     let mut pending_rewrites = Vec::new();
-    for &r_idx in &inc_rows {
+    for &r_idx in inc_rows {
         if r_idx == pivot_row_idx {
             continue;
         }
@@ -357,39 +494,11 @@ pub(crate) fn apply_formula_substitution_tracking(
             .unwrap_or(1);
             (denom_i / g, a_piv_i / g)
         };
-        let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
-        for &(s, c) in &row.terms {
-            if s == pivot {
-                continue;
-            }
-            let Some(v) = i128::from(c).checked_mul(scale_row) else {
-                return Ok(false);
-            };
-            acc.insert(s, v);
-        }
-        for &(fs, fc) in &formula.terms {
-            let Some(add) = i128::from(fc).checked_mul(scale_form) else {
-                return Ok(false);
-            };
-            let entry = acc.entry(fs).or_insert(0);
-            let Some(sum) = (*entry).checked_add(add) else {
-                return Ok(false);
-            };
-            *entry = sum;
-        }
-        let mut new_terms = Vec::with_capacity(acc.len());
-        for (s, val) in acc {
-            if val == 0 {
-                continue;
-            }
-            let Ok(c64) = i64::try_from(val) else {
-                return Ok(false);
-            };
-            if !domain::Coefficient::admits(i128::from(c64)) {
-                return Ok(false);
-            }
-            new_terms.push((s, c64));
-        }
+        let Some(new_terms) =
+            merge_substituted_terms(&row.terms, pivot, scale_row, &formula.terms, scale_form)
+        else {
+            return Ok(false);
+        };
         let Some(shift) = formula.rhs.checked_mul(scale_form) else {
             return Ok(false);
         };

@@ -48,35 +48,39 @@ impl working::Working {
             )
             .unwrap_or(1),
         );
-        let mut down = vec![0_u32; n];
-        let mut up = vec![0_u32; n];
+        self.cols
+            .locks
+            .resize(n, kernel::structure::LockCounts::default());
+        self.cols
+            .locks
+            .fill(kernel::structure::LockCounts::default());
+        let locks = &mut self.cols.locks;
 
         for row in &self.form.rows {
             if !row.live {
                 continue;
             }
+            let has_upper = row.upper.is_some();
+            let has_lower = row.lower.is_some();
+            if !has_upper && !has_lower {
+                continue;
+            }
             for &(slot, a) in &row.terms {
-                let idx = slot as usize;
-                if row.upper.is_some() {
+                let Some(lock) = locks.get_mut(slot as usize) else {
+                    continue;
+                };
+                if has_upper {
                     if a > 0 {
-                        if let Some(u) = up.get_mut(idx) {
-                            *u = u.saturating_add(1);
-                        }
-                    } else if a < 0
-                        && let Some(d) = down.get_mut(idx)
-                    {
-                        *d = d.saturating_add(1);
+                        lock.up = lock.up.saturating_add(1);
+                    } else if a < 0 {
+                        lock.down = lock.down.saturating_add(1);
                     }
                 }
-                if row.lower.is_some() {
+                if has_lower {
                     if a > 0 {
-                        if let Some(d) = down.get_mut(idx) {
-                            *d = d.saturating_add(1);
-                        }
-                    } else if a < 0
-                        && let Some(u) = up.get_mut(idx)
-                    {
-                        *u = u.saturating_add(1);
+                        lock.down = lock.down.saturating_add(1);
+                    } else if a < 0 {
+                        lock.up = lock.up.saturating_add(1);
                     }
                 }
             }
@@ -88,81 +92,71 @@ impl working::Working {
                 continue;
             }
             let lit = ind.literal as usize;
+            let has_upper = ind.upper.is_some();
+            let has_lower = ind.lower.is_some();
             if ind.mode.includes_if() {
-                match ind.active_on {
-                    problem::constraint::ActiveOn::One => {
-                        if let Some(u) = up.get_mut(lit) {
-                            *u = u.saturating_add(1);
+                if let Some(lock) = locks.get_mut(lit) {
+                    match ind.active_on {
+                        problem::constraint::ActiveOn::One => {
+                            lock.up = lock.up.saturating_add(1);
                         }
-                    }
-                    problem::constraint::ActiveOn::Zero => {
-                        if let Some(d) = down.get_mut(lit) {
-                            *d = d.saturating_add(1);
+                        problem::constraint::ActiveOn::Zero => {
+                            lock.down = lock.down.saturating_add(1);
                         }
                     }
                 }
-                for &(slot, a) in &ind.terms {
-                    let idx = slot as usize;
-                    if ind.upper.is_some() {
-                        if a > 0 {
-                            if let Some(u) = up.get_mut(idx) {
-                                *u = u.saturating_add(1);
+                if has_upper || has_lower {
+                    for &(slot, a) in &ind.terms {
+                        let Some(lock) = locks.get_mut(slot as usize) else {
+                            continue;
+                        };
+                        if has_upper {
+                            if a > 0 {
+                                lock.up = lock.up.saturating_add(1);
+                            } else if a < 0 {
+                                lock.down = lock.down.saturating_add(1);
                             }
-                        } else if a < 0
-                            && let Some(d) = down.get_mut(idx)
-                        {
-                            *d = d.saturating_add(1);
                         }
-                    }
-                    if ind.lower.is_some() {
-                        if a > 0 {
-                            if let Some(d) = down.get_mut(idx) {
-                                *d = d.saturating_add(1);
+                        if has_lower {
+                            if a > 0 {
+                                lock.down = lock.down.saturating_add(1);
+                            } else if a < 0 {
+                                lock.up = lock.up.saturating_add(1);
                             }
-                        } else if a < 0
-                            && let Some(u) = up.get_mut(idx)
-                        {
-                            *u = u.saturating_add(1);
                         }
                     }
                 }
             }
             if ind.mode.includes_only_if() {
                 // Converse: violating active_on forbids payload -> reverses literal & payload locks!
-                match ind.active_on {
-                    problem::constraint::ActiveOn::One => {
-                        if let Some(d) = down.get_mut(lit) {
-                            *d = d.saturating_add(1);
+                if let Some(lock) = locks.get_mut(lit) {
+                    match ind.active_on {
+                        problem::constraint::ActiveOn::One => {
+                            lock.down = lock.down.saturating_add(1);
                         }
-                    }
-                    problem::constraint::ActiveOn::Zero => {
-                        if let Some(u) = up.get_mut(lit) {
-                            *u = u.saturating_add(1);
+                        problem::constraint::ActiveOn::Zero => {
+                            lock.up = lock.up.saturating_add(1);
                         }
                     }
                 }
-                for &(slot, a) in &ind.terms {
-                    let idx = slot as usize;
-                    if ind.upper.is_some() {
-                        if a > 0 {
-                            if let Some(d) = down.get_mut(idx) {
-                                *d = d.saturating_add(1);
+                if has_upper || has_lower {
+                    for &(slot, a) in &ind.terms {
+                        let Some(lock) = locks.get_mut(slot as usize) else {
+                            continue;
+                        };
+                        if has_upper {
+                            if a > 0 {
+                                lock.down = lock.down.saturating_add(1);
+                            } else if a < 0 {
+                                lock.up = lock.up.saturating_add(1);
                             }
-                        } else if a < 0
-                            && let Some(u) = up.get_mut(idx)
-                        {
-                            *u = u.saturating_add(1);
                         }
-                    }
-                    if ind.lower.is_some() {
-                        if a > 0 {
-                            if let Some(u) = up.get_mut(idx) {
-                                *u = u.saturating_add(1);
+                        if has_lower {
+                            if a > 0 {
+                                lock.up = lock.up.saturating_add(1);
+                            } else if a < 0 {
+                                lock.down = lock.down.saturating_add(1);
                             }
-                        } else if a < 0
-                            && let Some(d) = down.get_mut(idx)
-                        {
-                            *d = d.saturating_add(1);
                         }
                     }
                 }
@@ -173,25 +167,26 @@ impl working::Working {
             if !card.live {
                 continue;
             }
-            for &slot in &card.columns {
-                let idx = slot as usize;
-                match card.sense {
-                    problem::constraint::CardinalitySense::AtMost => {
-                        if let Some(u) = up.get_mut(idx) {
-                            *u = u.saturating_add(1);
+            match card.sense {
+                problem::constraint::CardinalitySense::AtMost => {
+                    for &slot in &card.columns {
+                        if let Some(lock) = locks.get_mut(slot as usize) {
+                            lock.up = lock.up.saturating_add(1);
                         }
                     }
-                    problem::constraint::CardinalitySense::AtLeast => {
-                        if let Some(d) = down.get_mut(idx) {
-                            *d = d.saturating_add(1);
+                }
+                problem::constraint::CardinalitySense::AtLeast => {
+                    for &slot in &card.columns {
+                        if let Some(lock) = locks.get_mut(slot as usize) {
+                            lock.down = lock.down.saturating_add(1);
                         }
                     }
-                    problem::constraint::CardinalitySense::Equal => {
-                        if let Some(u) = up.get_mut(idx) {
-                            *u = u.saturating_add(1);
-                        }
-                        if let Some(d) = down.get_mut(idx) {
-                            *d = d.saturating_add(1);
+                }
+                problem::constraint::CardinalitySense::Equal => {
+                    for &slot in &card.columns {
+                        if let Some(lock) = locks.get_mut(slot as usize) {
+                            lock.up = lock.up.saturating_add(1);
+                            lock.down = lock.down.saturating_add(1);
                         }
                     }
                 }
@@ -203,20 +198,11 @@ impl working::Working {
                 let (l_down, l_up) = fam
                     .locks(col)
                     .map_or((1_u32, 1_u32), |l| (l.down(), l.up()));
-                let idx = col.slot();
-                if let Some(d) = down.get_mut(idx) {
-                    *d = d.saturating_add(l_down);
-                }
-                if let Some(u) = up.get_mut(idx) {
-                    *u = u.saturating_add(l_up);
+                if let Some(lock) = locks.get_mut(col.slot()) {
+                    lock.down = lock.down.saturating_add(l_down);
+                    lock.up = lock.up.saturating_add(l_up);
                 }
             }
         }
-
-        self.cols.locks = down
-            .into_iter()
-            .zip(up)
-            .map(|(d, u)| kernel::structure::LockCounts { down: d, up: u })
-            .collect();
     }
 }

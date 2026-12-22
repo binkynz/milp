@@ -38,27 +38,27 @@ pub fn tighten_coefficients(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        let Some(row_snap) = ws.form.rows.get(r_idx).cloned() else {
+        let Some(row_ref) = ws.form.rows.get(r_idx) else {
             continue;
         };
-        if !row_snap.live
-            || row_snap.guard == working::Guard::Protected
-            || row_snap.shadow_of_indicator.is_some()
-            || row_snap.terms.len() < 2
+        if !row_ref.live
+            || row_ref.guard == working::Guard::Protected
+            || row_ref.shadow_of_indicator.is_some()
+            || row_ref.terms.len() < 2
+            || matches!((row_ref.lower, row_ref.upper), (Some(_), Some(_)))
         {
             continue;
         }
-        if matches!((row_snap.lower, row_snap.upper), (Some(_), Some(_))) {
-            continue;
-        }
-        let Some(mut span) = math::Span::over(&row_snap.terms, &ws.cols.boxes, &ws.cols.opens)
+        let Some(mut span) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens)
         else {
             continue;
         };
 
-        let mut terms = row_snap.terms;
-        let mut lo = row_snap.lower;
-        let mut hi = row_snap.upper;
+        let orig_id = row_ref.orig_id;
+        let mut lo = row_ref.lower;
+        let mut hi = row_ref.upper;
+        let terms_len = row_ref.terms.len();
+        let mut owned_terms: Option<Vec<(u32, i64)>> = None;
         let mut changed = false;
 
         loop {
@@ -67,12 +67,17 @@ pub fn tighten_coefficients(
             }
             clock.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(terms.len()).unwrap_or(u64::MAX),
+                u64::try_from(terms_len).unwrap_or(u64::MAX),
             );
             let mut sweep_changed = false;
 
-            for pos in 0..terms.len() {
-                let Some(&(slot, coeff)) = terms.get(pos) else {
+            for pos in 0..terms_len {
+                let term_opt = match (&owned_terms, ws.form.rows.get(r_idx)) {
+                    (Some(t), _) => t.get(pos).copied(),
+                    (None, Some(r)) => r.terms.get(pos).copied(),
+                    (None, None) => None,
+                };
+                let Some((slot, coeff)) = term_opt else {
                     continue;
                 };
                 if !math::RowMath::is_unit_span_integer(
@@ -89,7 +94,17 @@ pub fn tighten_coefficients(
                 if let Some(step) =
                     math::RowMath::try_step_unit_span_tighten((lo, hi), span, bounds.lower(), coeff)
                 {
-                    if let Some(e) = terms.get_mut(pos) {
+                    let terms_mut = match owned_terms {
+                        Some(ref mut t) => t,
+                        None => {
+                            let Some(cloned) = ws.form.rows.get(r_idx).map(|r| r.terms.clone())
+                            else {
+                                break;
+                            };
+                            owned_terms.insert(cloned)
+                        }
+                    };
+                    if let Some(e) = terms_mut.get_mut(pos) {
                         e.1 = step.new_coeff;
                     }
                     lo = step.next_lower;
@@ -102,19 +117,19 @@ pub fn tighten_coefficients(
                         .unwrap_or_default();
                     if !span.adjust_term_coeff(coeff, step.new_coeff, bounds, open)
                         && let Some(next_span) =
-                            math::Span::over(&terms, &ws.cols.boxes, &ws.cols.opens)
+                            math::Span::over(terms_mut, &ws.cols.boxes, &ws.cols.opens)
                     {
                         span = next_span;
                     }
                     debug_assert_eq!(
-                        math::Span::over(&terms, &ws.cols.boxes, &ws.cols.opens),
+                        math::Span::over(terms_mut, &ws.cols.boxes, &ws.cols.opens),
                         Some(span)
                     );
                     sweep_changed = true;
                     changed = true;
                     ws.log.counts.coeffs_tightened =
                         ws.log.counts.coeffs_tightened.saturating_add(1);
-                    if let Some(id) = row_snap.orig_id {
+                    if let Some(id) = orig_id {
                         ws.log.records.push(record::Record::CoefficientTightened {
                             row: id,
                             column: problem::column::Id::new(slot),
@@ -129,7 +144,7 @@ pub fn tighten_coefficients(
             }
         }
 
-        if changed {
+        if changed && let Some(terms) = owned_terms {
             if let Some(row_mut) = ws.form.rows.get_mut(r_idx) {
                 row_mut.terms = terms;
                 row_mut.lower = lo;

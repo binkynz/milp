@@ -29,6 +29,7 @@ struct DomPacing<'a> {
     row_span_cache: &'a mut BTreeMap<usize, Option<math::Span>>,
     row_stamp: &'a mut Vec<u32>,
     cur_stamp: &'a mut u32,
+    lock_terms: &'a mut Vec<(u32, i64)>,
     dom_base_wu: u64,
     dom_yield_credit: u64,
     last_yield_wu: u64,
@@ -137,12 +138,14 @@ pub(crate) fn fix_dominated_cols_with_policy(
 
     let mut row_stamp = vec![0_u32; ws.form.rows.len()];
     let mut cur_stamp = 0_u32;
+    let mut lock_terms = Vec::new();
     let mut row_span_cache: BTreeMap<usize, Option<math::Span>> = BTreeMap::new();
     let mut pacing = DomPacing {
         eligible: &mut eligible,
         row_span_cache: &mut row_span_cache,
         row_stamp: &mut row_stamp,
         cur_stamp: &mut cur_stamp,
+        lock_terms: &mut lock_terms,
         dom_base_wu,
         dom_yield_credit: 0,
         last_yield_wu: 0,
@@ -252,7 +255,9 @@ fn try_dominate_direction(
     let Some(row_ref) = ws.form.rows.get(lock_r) else {
         return Ok(DomStep::NoFix);
     };
-    let lock_terms = row_ref.terms.clone();
+    let mut lock_terms = std::mem::take(pacing.lock_terms);
+    lock_terms.clear();
+    lock_terms.extend_from_slice(&row_ref.terms);
     let r_lo = row_ref.lower;
     let r_hi = row_ref.upper;
     let r_guard = shift::row_guard(row_ref);
@@ -262,13 +267,15 @@ fn try_dominate_direction(
     );
     let obj_cost = ws.form.objectives.len().max(1);
     let mut cand_work = 0_usize;
+    let mut outcome = DomStep::NoFix;
 
     for (term_idx, &(col_j, a_j)) in lock_terms.iter().enumerate() {
         cand_work = cand_work.saturating_add(1);
         if term_idx.is_multiple_of(8) || cand_work >= 16 {
             flush_dom_cand_work(&mut cand_work, clock);
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-                return Ok(DomStep::Stop);
+                outcome = DomStep::Stop;
+                break;
             }
             let spent_wu = clock::DetClock::sub_ticks_to_work_units(
                 clock.spent_sub_ticks().saturating_sub(pacing.start_sub),
@@ -280,7 +287,8 @@ fn try_dominate_direction(
                 pacing.last_yield_wu,
                 pacing.probing_roi,
             ) {
-                return Ok(DomStep::Stop);
+                outcome = DomStep::Stop;
+                break;
             }
         }
         if col_j == col_i || a_j == 0 {
@@ -319,19 +327,26 @@ fn try_dominate_direction(
             cancel,
             clock,
         ) {
-            None => return Ok(DomStep::Stop),
+            None => {
+                outcome = DomStep::Stop;
+                break;
+            }
             Some(false) => continue,
             Some(true) => {}
         }
         let mut stamp_pair = (&mut *pacing.row_stamp, &mut *pacing.cur_stamp);
         match shift::shift_dominates(ws, col_i, col_j, shift, &mut stamp_pair, cancel, clock) {
-            None => return Ok(DomStep::Stop),
+            None => {
+                outcome = DomStep::Stop;
+                break;
+            }
             Some(false) => continue,
             Some(true) => {}
         }
 
         match ws.fix_column(col_i, target, record::Fixing::Dual, None) {
             working::BoundUpdate::Infeasible => {
+                *pacing.lock_terms = lock_terms;
                 return Err(ws.log.contradiction.clone().unwrap_or(
                     record::Contradiction::Column {
                         column: problem::column::Id::new(col_i),
@@ -353,14 +368,21 @@ fn try_dominate_direction(
                 pacing.last_yield_wu = clock::DetClock::sub_ticks_to_work_units(
                     clock.spent_sub_ticks().saturating_sub(pacing.start_sub),
                 );
-                return Ok(DomStep::Fixed);
+                outcome = DomStep::Fixed;
+                break;
             }
-            working::BoundUpdate::Unchanged => return Ok(DomStep::NoFix),
+            working::BoundUpdate::Unchanged => {
+                outcome = DomStep::NoFix;
+                break;
+            }
         }
     }
-    flush_dom_cand_work(&mut cand_work, clock);
+    if !matches!(outcome, DomStep::Fixed | DomStep::Stop) {
+        flush_dom_cand_work(&mut cand_work, clock);
+    }
+    *pacing.lock_terms = lock_terms;
 
-    Ok(DomStep::NoFix)
+    Ok(outcome)
 }
 
 fn invalidate_incident_row_spans(
