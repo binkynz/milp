@@ -1,11 +1,13 @@
 //! Fraction-free Gaussian elimination with Sylvester back-substitution and Hadamard's determinant bound, beside our own prime-modulus contradiction screen.
 //!
-//! In checked integers (384 bits, then 3,584 for the correction's wide pass), the right-hand sides over their common denominator, the smallest nonzero entry as pivot, eliminating only rows below the pivot and recovering unknowns by exact integer back-substitution; a dependent row with a nonzero right-hand side, an overflow or a system past 2^23 entry updates gives no solution. Hadamard's bound and the prime-residue rank screen (see [`crate::bound::screen`]) refuse infeasible wide-pass kernels before elimination.
+//! In checked integers (`i128` while every step fits, then 384 bits, or 3,584 for the correction's wide pass), the right-hand sides over their common denominator, the smallest nonzero entry as pivot, eliminating only rows below the pivot and recovering unknowns by exact integer back-substitution; a dependent row with a nonzero right-hand side, an overflow or a system past 2^23 entry updates gives no solution. Hadamard's bound and the prime-residue rank screen (see [`crate::bound::screen`]) refuse infeasible wide-pass kernels before elimination.
 //!
 //! # References
 //!
 //! - Erwin H. Bareiss (1968). Sylvester's identity and multistep integer-preserving Gaussian elimination. Mathematics of Computation 22(103):565-578.
 //! - Jacques Hadamard (1893). Résolution d'une question relative aux déterminants. Bulletin des Sciences Mathématiques 17:240-246.
+
+mod compact;
 
 use milp_exact::integer;
 
@@ -52,146 +54,353 @@ pub(crate) fn solve<I: integer::Integer>(
     }
     *allowance -= work;
 
-    // The right-hand sides over their least common denominator, so only that column grows
-    // with it and the coefficients' minors stay those of the system.
-    let mut common = I::ONE;
-    for (_, rhs) in rows {
-        effort.fraction::<I>(1);
-        let shared = common.gcd(&rhs.denominator())?;
-        common = common.checked_mul(&integer::Division::exact(&rhs.denominator(), &shared)?)?;
-    }
-    let words = width.div_ceil(64);
-    let mut matrix = vec![I::ZERO; rows.len().checked_mul(width)?];
-    let mut nz_bits = vec![0_u64; rows.len().checked_mul(words)?];
-    let entries = effort::Effort::count(matrix.len());
-    effort.integer::<I>(entries);
-    for ((terms, rhs), (line, bits)) in rows
-        .iter()
-        .zip(matrix.chunks_mut(width).zip(nz_bits.chunks_mut(words)))
-    {
-        for &(column, value) in terms {
-            if value == 0 {
-                continue;
-            }
-            let col = usize::try_from(column).ok()?;
-            *line.get_mut(col)? = I::from_i128(i128::from(value));
-            *bits.get_mut(col / 64)? |= 1_u64 << (col % 64);
-        }
-        let rhs_val = rhs
-            .numerator()
-            .checked_mul(&integer::Division::exact(&common, &rhs.denominator())?)?;
-        *line.last_mut()? = rhs_val;
-        if rhs_val != I::ZERO {
-            *bits.get_mut(columns / 64)? |= 1_u64 << (columns % 64);
-        }
-    }
+    let mut system = System::assemble(rows, width, effort)?;
     if I::CORRECTION_ONLY {
+        system.screen(effort)?;
+    }
+    system.eliminate(effort)?;
+    system.substitute(effort)
+}
+
+// The extents of a kernel's matrix: its rows, their entries with the right-hand side last, and
+// the words of each row's bitmap of nonzeros.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    rows: usize,
+    width: usize,
+    words: usize,
+}
+
+// How far an elimination has come, whatever integer it runs in: the next step, the columns
+// pivoted on, each pivot's row and column in order, and the matrix's nonzeros, an unset bit
+// always a zero.
+#[derive(Clone, Debug)]
+struct Progress {
+    step: usize,
+    used: Vec<bool>,
+    pivots: Vec<(usize, usize)>,
+    nz_bits: Vec<u64>,
+}
+
+// The matrix in i128 while every step fits, then in the caller's integer, beside the last pivot.
+#[derive(Clone, Debug)]
+enum Cells<I> {
+    Compact(compact::Cells),
+    Full { matrix: Vec<I>, previous: I },
+}
+
+// One kernel with its right-hand sides over `common`. The counts and the solution are the same
+// whichever integer its steps ran in.
+#[derive(Clone, Debug)]
+struct System<I> {
+    shape: Shape,
+    common: I,
+    cells: Cells<I>,
+    progress: Progress,
+}
+
+impl<I: integer::Integer> System<I> {
+    fn assemble(
+        rows: &[Equation<I>],
+        width: usize,
+        effort: &mut effort::Effort,
+    ) -> Option<System<I>> {
+        // The right-hand sides over their least common denominator, so only that column grows
+        // with it and the coefficients' minors stay those of the system.
+        let mut common = I::ONE;
+        for (_, rhs) in rows {
+            effort.fraction::<I>(1);
+            let shared = common.gcd(&rhs.denominator())?;
+            common = common.checked_mul(&integer::Division::exact(&rhs.denominator(), &shared)?)?;
+        }
+        let shape = Shape {
+            rows: rows.len(),
+            width,
+            words: width.div_ceil(64),
+        };
+        effort.integer::<I>(effort::Effort::count(shape.rows.checked_mul(width)?));
+        let scaled = rows
+            .iter()
+            .map(|(_, rhs)| {
+                rhs.numerator()
+                    .checked_mul(&integer::Division::exact(&common, &rhs.denominator())?)
+            })
+            .collect::<Option<Vec<I>>>()?;
+
+        let narrow: Option<Vec<i128>> = scaled.iter().map(I::to_i128).collect();
+        let (cells, nz_bits) = if let Some(narrow) = narrow {
+            let (matrix, nz_bits) = System::place(rows, &narrow, shape, (0, i128::from))?;
+            (Cells::Compact(compact::Cells::new(matrix, width)), nz_bits)
+        } else {
+            let lift = |value| I::from_i128(i128::from(value));
+            let (matrix, nz_bits) = System::place(rows, &scaled, shape, (I::ZERO, lift))?;
+            let previous = I::ONE;
+            (Cells::Full { matrix, previous }, nz_bits)
+        };
+        Some(System {
+            shape,
+            common,
+            cells,
+            progress: Progress {
+                step: 0,
+                used: vec![false; width.checked_sub(1)?],
+                pivots: Vec::new(),
+                nz_bits,
+            },
+        })
+    }
+
+    // The rows' coefficients and scaled right-hand sides as a dense matrix, with its nonzeros.
+    fn place<T: Copy + PartialEq>(
+        rows: &[Equation<I>],
+        scaled: &[T],
+        shape: Shape,
+        (zero, lift): (T, impl Fn(i64) -> T),
+    ) -> Option<(Vec<T>, Vec<u64>)> {
+        let mut matrix = vec![zero; shape.rows.checked_mul(shape.width)?];
+        let mut nz_bits = vec![0_u64; shape.rows.checked_mul(shape.words)?];
+        let last = shape.width.checked_sub(1)?;
+        for (((terms, _), &rhs), (line, bits)) in rows.iter().zip(scaled).zip(
+            matrix
+                .chunks_mut(shape.width)
+                .zip(nz_bits.chunks_mut(shape.words)),
+        ) {
+            for &(column, value) in terms {
+                if value == 0 {
+                    continue;
+                }
+                let col = usize::try_from(column).ok()?;
+                *line.get_mut(col)? = lift(value);
+                *bits.get_mut(col / 64)? |= 1_u64 << (col % 64);
+            }
+            *line.get_mut(last)? = rhs;
+            if rhs != zero {
+                *bits.get_mut(last / 64)? |= 1_u64 << (last % 64);
+            }
+        }
+        Some((matrix, nz_bits))
+    }
+
+    // None, with its cause refused, where Hadamard's bound leaves the range or the residues
+    // contradict each other.
+    fn screen(&self, effort: &mut effort::Effort) -> Option<()> {
+        let extents = (self.shape.rows, self.shape.width, self.shape.words);
+        let nz_bits = &self.progress.nz_bits;
         // Hadamard's bound squares every entry, by row and by column.
+        let entries = effort::Effort::count(self.shape.rows.checked_mul(self.shape.width)?);
         effort.integer::<I>(entries.saturating_mul(2));
-        if !screen::Hadamard::admits_indexed(&matrix, &nz_bits, (rows.len(), width, words)) {
+        let admitted = match &self.cells {
+            Cells::Compact(cells) => {
+                screen::Hadamard::admits_lengths::<I>(
+                    cells.longest(),
+                    self.shape.rows,
+                    self.shape.width,
+                ) || screen::Hadamard::admits_indexed(
+                    (cells.matrix(), |&entry| I::from_i128(entry)),
+                    nz_bits,
+                    extents,
+                )
+            }
+            Cells::Full { matrix, .. } => {
+                screen::Hadamard::admits_indexed((matrix, |&entry: &I| entry), nz_bits, extents)
+            }
+        };
+        if !admitted {
             effort.refuse(effort::Refusal::Hadamard);
             return None;
         }
-        if screen::Residue::contradicts_indexed(
-            &matrix,
-            &nz_bits,
-            (rows.len(), width, words),
-            effort,
-        ) {
+        let contradicts = match &self.cells {
+            Cells::Compact(cells) => screen::Residue::contradicts_indexed(
+                (cells.matrix(), |&entry| I::from_i128(entry)),
+                nz_bits,
+                extents,
+                effort,
+            ),
+            Cells::Full { matrix, .. } => screen::Residue::contradicts_indexed(
+                (matrix, |&entry: &I| entry),
+                nz_bits,
+                extents,
+                effort,
+            ),
+        };
+        if contradicts {
             effort.refuse(effort::Refusal::Contradiction);
             return None;
         }
+        Some(())
     }
 
-    let mut previous = I::ONE;
-    let mut pivots = Vec::new();
-    let mut used = vec![false; columns];
-    let mut dead = vec![false; rows.len()];
-    let mut pivot_row = vec![I::ZERO; width];
-    let mut piv_bits = vec![0_u64; words];
-    for step in 0..rows.len() {
-        // The pivot row's copy and the search for its pivot.
-        effort.integer::<I>(effort::Effort::count(width));
-        let step_bits = nz_bits.chunks(words).nth(step)?;
-        piv_bits.copy_from_slice(step_bits);
-        let step_line = matrix.chunks(width).nth(step)?;
-        let mut chosen: Option<usize> = None;
-        for (word_idx, &word) in piv_bits.iter().enumerate() {
-            let mut mask = word;
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let col = word_idx * 64 + bit;
-                let val = *step_line.get(col)?;
-                *pivot_row.get_mut(col)? = val;
-                if col < columns
-                    && !*used.get(col)?
-                    && val != I::ZERO
-                    && chosen.is_none_or(|best| {
-                        let best_val = pivot_row.get(best).copied().unwrap_or(I::ZERO);
-                        val.cmp_magnitude(&best_val) == std::cmp::Ordering::Less
-                    })
-                {
-                    chosen = Some(col);
-                }
+    // Every step, in i128 as far as they fit and in I from there.
+    fn eliminate(&mut self, effort: &mut effort::Effort) -> Option<()> {
+        if let Cells::Compact(cells) = &mut self.cells {
+            match cells.eliminate::<I>(self.shape, &mut self.progress, effort)? {
+                compact::End::Finished => return Some(()),
+                compact::End::Outgrown => self.widen(),
             }
         }
-        let Some(column) = chosen else {
-            // The row is a combination of the rows before it: consistent only with nothing left.
-            if *step_line.last()? != I::ZERO {
-                effort.refuse(effort::Refusal::Contradiction);
-                return None;
-            }
-            *dead.get_mut(step)? = true;
-            continue;
-        };
+        self.eliminate_full(effort)
+    }
 
-        let pivot = *pivot_row.get(column)?;
-        let skip_prev = previous == I::ONE;
-        let skip_same = (I::CORRECTION_ONLY || pivot == I::ONE) && pivot == previous;
-        let divisor = integer::Divisor::new(&previous)?;
-        let col_word = column / 64;
-        let col_mask = 1_u64 << (column % 64);
-        for ((line, line_bits), &gone) in matrix
-            .chunks_mut(width)
-            .zip(nz_bits.chunks_mut(words))
-            .zip(dead.iter())
-            .skip(step + 1)
-        {
-            if gone {
-                continue;
-            }
-            let has_factor = (*line_bits.get(col_word)? & col_mask) != 0;
-            let factor = if has_factor {
-                *line.get(column)?
-            } else {
-                I::ZERO
+    // The matrix and the last pivot in I, where they were in i128.
+    fn widen(&mut self) {
+        if let Cells::Compact(cells) = &self.cells {
+            self.cells = Cells::Full {
+                matrix: cells.matrix().iter().map(|&v| I::from_i128(v)).collect(),
+                previous: I::from_i128(cells.previous()),
             };
-            if factor == I::ZERO && pivot == previous {
-                continue;
+        }
+    }
+
+    // The steps left, in I.
+    fn eliminate_full(&mut self, effort: &mut effort::Effort) -> Option<()> {
+        let Shape { rows, width, words } = self.shape;
+        let columns = width.checked_sub(1)?;
+        let Cells::Full { matrix, previous } = &mut self.cells else {
+            return None;
+        };
+        let Progress {
+            step: next_step,
+            used,
+            pivots,
+            nz_bits,
+        } = &mut self.progress;
+        let mut pivot_row = vec![I::ZERO; width];
+        let mut piv_bits = vec![0_u64; words];
+        for step in *next_step..rows {
+            // The pivot row's copy and the search for its pivot.
+            effort.integer::<I>(effort::Effort::count(width));
+            let step_bits = nz_bits.chunks(words).nth(step)?;
+            piv_bits.copy_from_slice(step_bits);
+            let step_line = matrix.chunks(width).nth(step)?;
+            let mut chosen: Option<usize> = None;
+            for (word_idx, &word) in piv_bits.iter().enumerate() {
+                let mut mask = word;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let col = word_idx * 64 + bit;
+                    let val = *step_line.get(col)?;
+                    *pivot_row.get_mut(col)? = val;
+                    if col < columns
+                        && !*used.get(col)?
+                        && val != I::ZERO
+                        && chosen.is_none_or(|best| {
+                            let best_val = pivot_row.get(best).copied().unwrap_or(I::ZERO);
+                            val.cmp_magnitude(&best_val) == std::cmp::Ordering::Less
+                        })
+                    {
+                        chosen = Some(col);
+                    }
+                }
             }
-            effort.kernel::<I>(effort::Effort::count(width));
-            if factor == I::ZERO {
-                for (word_idx, word) in line_bits.iter_mut().enumerate() {
-                    let mut mask = *word;
+            let Some(column) = chosen else {
+                // The row is a combination of the rows before it: consistent only with nothing left.
+                if *step_line.last()? != I::ZERO {
+                    effort.refuse(effort::Refusal::Contradiction);
+                    return None;
+                }
+                *next_step = step + 1;
+                continue;
+            };
+
+            let pivot = *pivot_row.get(column)?;
+            let skip_prev = *previous == I::ONE;
+            let skip_same = (I::CORRECTION_ONLY || pivot == I::ONE) && pivot == *previous;
+            let divisor = integer::Divisor::new(previous)?;
+            let col_word = column / 64;
+            let col_mask = 1_u64 << (column % 64);
+            for (line, line_bits) in matrix
+                .chunks_mut(width)
+                .zip(nz_bits.chunks_mut(words))
+                .skip(step + 1)
+            {
+                let has_factor = (*line_bits.get(col_word)? & col_mask) != 0;
+                let factor = if has_factor {
+                    *line.get(column)?
+                } else {
+                    I::ZERO
+                };
+                if factor == I::ZERO && pivot == *previous {
+                    continue;
+                }
+                effort.kernel::<I>(effort::Effort::count(width));
+                if factor == I::ZERO {
+                    for (word_idx, word) in line_bits.iter_mut().enumerate() {
+                        let mut mask = *word;
+                        if mask == 0 {
+                            continue;
+                        }
+                        let mut updated_word = mask;
+                        while mask != 0 {
+                            let bit = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let col = word_idx * 64 + bit;
+                            let entry = line.get_mut(col)?;
+                            if *entry == I::ZERO {
+                                updated_word &= !(1_u64 << bit);
+                                continue;
+                            }
+                            if I::CORRECTION_ONLY && *entry == *previous {
+                                *entry = pivot;
+                                continue;
+                            }
+                            let product = pivot.checked_mul(entry)?;
+                            let next = if skip_prev {
+                                product
+                            } else {
+                                divisor.exact_bareiss(&product)?
+                            };
+                            *entry = next;
+                            if next == I::ZERO {
+                                updated_word &= !(1_u64 << bit);
+                            }
+                        }
+                        *word = updated_word;
+                    }
+                    continue;
+                }
+                for (word_idx, (word, &p_word)) in line_bits.iter_mut().zip(&piv_bits).enumerate() {
+                    let mut mask = if skip_same { p_word } else { *word | p_word };
                     if mask == 0 {
                         continue;
                     }
-                    let mut updated_word = mask;
+                    let mut updated_word = *word;
                     while mask != 0 {
                         let bit = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
+                        let bit_flag = 1_u64 << bit;
                         let col = word_idx * 64 + bit;
                         let entry = line.get_mut(col)?;
-                        if *entry == I::ZERO {
-                            updated_word &= !(1_u64 << bit);
+                        let has_above = (p_word & bit_flag) != 0;
+                        if !has_above {
+                            if *entry == I::ZERO {
+                                updated_word &= !bit_flag;
+                                continue;
+                            }
+                            if I::CORRECTION_ONLY && *entry == *previous {
+                                *entry = pivot;
+                                continue;
+                            }
+                            let product = pivot.checked_mul(entry)?;
+                            let next = if skip_prev {
+                                product
+                            } else {
+                                divisor.exact_bareiss(&product)?
+                            };
+                            *entry = next;
+                            if next == I::ZERO {
+                                updated_word &= !bit_flag;
+                            }
                             continue;
                         }
-                        if I::CORRECTION_ONLY && *entry == previous {
-                            *entry = pivot;
-                            continue;
-                        }
-                        let product = pivot.checked_mul(entry)?;
+                        let above = pivot_row.get(col)?;
+                        let product = if *entry == I::ZERO {
+                            factor.checked_mul(above)?.checked_neg()?
+                        } else {
+                            pivot
+                                .checked_mul(entry)?
+                                .checked_sub(&factor.checked_mul(above)?)?
+                        };
                         let next = if skip_prev {
                             product
                         } else {
@@ -199,120 +408,83 @@ pub(crate) fn solve<I: integer::Integer>(
                         };
                         *entry = next;
                         if next == I::ZERO {
-                            updated_word &= !(1_u64 << bit);
+                            updated_word &= !bit_flag;
+                        } else {
+                            updated_word |= bit_flag;
                         }
                     }
                     *word = updated_word;
                 }
-                continue;
             }
-            for (word_idx, (word, &p_word)) in line_bits.iter_mut().zip(&piv_bits).enumerate() {
-                let mut mask = if skip_same { p_word } else { *word | p_word };
-                if mask == 0 {
-                    continue;
-                }
-                let mut updated_word = *word;
+            for (word_idx, &word) in piv_bits.iter().enumerate() {
+                let mut mask = word;
                 while mask != 0 {
                     let bit = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let bit_flag = 1_u64 << bit;
                     let col = word_idx * 64 + bit;
-                    let entry = line.get_mut(col)?;
-                    let has_above = (p_word & bit_flag) != 0;
-                    if !has_above {
-                        if *entry == I::ZERO {
-                            updated_word &= !bit_flag;
-                            continue;
-                        }
-                        if I::CORRECTION_ONLY && *entry == previous {
-                            *entry = pivot;
-                            continue;
-                        }
-                        let product = pivot.checked_mul(entry)?;
-                        let next = if skip_prev {
-                            product
-                        } else {
-                            divisor.exact_bareiss(&product)?
-                        };
-                        *entry = next;
-                        if next == I::ZERO {
-                            updated_word &= !bit_flag;
-                        }
-                        continue;
-                    }
-                    let above = pivot_row.get(col)?;
-                    let product = if *entry == I::ZERO {
-                        factor.checked_mul(above)?.checked_neg()?
-                    } else {
-                        pivot
-                            .checked_mul(entry)?
-                            .checked_sub(&factor.checked_mul(above)?)?
-                    };
-                    let next = if skip_prev {
-                        product
-                    } else {
-                        divisor.exact_bareiss(&product)?
-                    };
-                    *entry = next;
-                    if next == I::ZERO {
-                        updated_word &= !bit_flag;
-                    } else {
-                        updated_word |= bit_flag;
-                    }
+                    *pivot_row.get_mut(col)? = I::ZERO;
                 }
-                *word = updated_word;
             }
+            *previous = pivot;
+            *used.get_mut(column)? = true;
+            pivots.push((step, column));
+            *next_step = step + 1;
         }
-        for (word_idx, &word) in piv_bits.iter().enumerate() {
-            let mut mask = word;
-            while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let col = word_idx * 64 + bit;
-                *pivot_row.get_mut(col)? = I::ZERO;
-            }
-        }
-        previous = pivot;
-        *used.get_mut(column)? = true;
-        pivots.push((step, column, pivot));
+        Some(())
     }
 
     // Forward Bareiss leaves an upper-triangular system on the pivot columns with final
     // determinant `previous`; back-substitution recovers `x_i = previous · common · δ_{col_i}`
     // exactly by Sylvester's identity without updating already-pivoted rows across non-pivot
     // columns.
-    let denominator = previous.checked_mul(&common)?;
-    let mut scaled_x = vec![I::ZERO; pivots.len()];
-    for idx in (0..pivots.len()).rev() {
-        let &(step, _, piv) = pivots.get(idx)?;
-        let line = matrix.chunks(width).nth(step)?;
-        let rhs = *line.last()?;
-        let x_val = if idx + 1 == pivots.len() {
-            rhs
-        } else {
-            let mut acc = previous.checked_mul(&rhs)?;
-            for (&(_, col_j, _), &x_j) in
-                pivots.get(idx + 1..)?.iter().zip(scaled_x.get(idx + 1..)?)
-            {
-                if x_j == I::ZERO {
-                    continue;
-                }
-                let coeff = *line.get(col_j)?;
-                if coeff == I::ZERO {
-                    continue;
-                }
-                acc = acc.checked_sub(&coeff.checked_mul(&x_j)?)?;
-            }
-            integer::Division::exact(&acc, &piv)?
+    fn substitute(&self, effort: &mut effort::Effort) -> Option<Vec<integer::Fraction<I>>> {
+        let pivots = &self.progress.pivots;
+        let columns = self.shape.width.checked_sub(1)?;
+        let previous = match &self.cells {
+            Cells::Compact(cells) => I::from_i128(cells.previous()),
+            Cells::Full { previous, .. } => *previous,
         };
-        *scaled_x.get_mut(idx)? = x_val;
+        let denominator = previous.checked_mul(&self.common)?;
+        let mut scaled_x = vec![I::ZERO; pivots.len()];
+        for idx in (0..pivots.len()).rev() {
+            let &(step, column) = pivots.get(idx)?;
+            let rhs = self.entry(step, columns)?;
+            let x_val = if idx + 1 == pivots.len() {
+                rhs
+            } else {
+                let mut acc = previous.checked_mul(&rhs)?;
+                for (&(_, col_j), &x_j) in
+                    pivots.get(idx + 1..)?.iter().zip(scaled_x.get(idx + 1..)?)
+                {
+                    if x_j == I::ZERO {
+                        continue;
+                    }
+                    let coeff = self.entry(step, col_j)?;
+                    if coeff == I::ZERO {
+                        continue;
+                    }
+                    acc = acc.checked_sub(&coeff.checked_mul(&x_j)?)?;
+                }
+                // A pivot's row is unchanged since its step.
+                integer::Division::exact(&acc, &self.entry(step, column)?)?
+            };
+            *scaled_x.get_mut(idx)? = x_val;
+        }
+        let mut solution = vec![integer::Fraction::ZERO; columns];
+        for (&(_, column), x_val) in pivots.iter().zip(scaled_x) {
+            effort.fraction::<I>(1);
+            *solution.get_mut(column)? = integer::Fraction::new(x_val, denominator)?;
+        }
+        Some(solution)
     }
-    let mut solution = vec![integer::Fraction::ZERO; columns];
-    for (&(_, column, _), x_val) in pivots.iter().zip(scaled_x) {
-        effort.fraction::<I>(1);
-        *solution.get_mut(column)? = integer::Fraction::new(x_val, denominator)?;
+
+    fn entry(&self, row: usize, column: usize) -> Option<I> {
+        let slot = row.checked_mul(self.shape.width)?.checked_add(column)?;
+        match &self.cells {
+            Cells::Compact(cells) => cells.matrix().get(slot).map(|&entry| I::from_i128(entry)),
+            Cells::Full { matrix, .. } => matrix.get(slot).copied(),
+        }
     }
-    Some(solution)
 }
 
 #[cfg(test)]
@@ -436,6 +608,151 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    // A solution or none, the effort it took, and the first step taken in I, if one was.
+    type Run<I> = (
+        Option<Vec<integer::Fraction<I>>>,
+        effort::Effort,
+        Option<usize>,
+    );
+
+    // `solve` past its caps, the matrix in I from the start where `full`.
+    fn run<I: integer::Integer>(rows: &[super::Equation<I>], columns: u32, full: bool) -> Run<I> {
+        let mut eff = effort::Effort::default();
+        let mut widened = None;
+        let solution = (|| {
+            let mut system = kernel::System::assemble(rows, columns as usize + 1, &mut eff)?;
+            if full {
+                system.widen();
+            }
+            if I::CORRECTION_ONLY {
+                system.screen(&mut eff)?;
+            }
+            if let kernel::Cells::Compact(cells) = &mut system.cells {
+                if cells.eliminate::<I>(system.shape, &mut system.progress, &mut eff)?
+                    == kernel::compact::End::Finished
+                {
+                    return system.substitute(&mut eff);
+                }
+                system.widen();
+            }
+            widened = Some(system.progress.step);
+            system.eliminate_full(&mut eff)?;
+            system.substitute(&mut eff)
+        })();
+        (solution, eff, widened)
+    }
+
+    // The same rows with right-hand sides numerator / denominator in I.
+    fn over<I: integer::Integer>(rows: &[RawRow]) -> Vec<super::Equation<I>> {
+        rows.iter()
+            .map(|(terms, (numerator, denominator))| {
+                let rhs =
+                    integer::Fraction::new(I::from_i128(*numerator), I::from_i128(*denominator));
+                (terms.clone(), rhs.unwrap())
+            })
+            .collect()
+    }
+
+    type RawRow = (Vec<(u32, i64)>, (i128, i128));
+
+    // Both tiers and `solve` itself give one result at one count, at both widths, and the wide one
+    // agrees with the 384-bit one wherever that one finds a solution. Returns each width's first
+    // step past i128.
+    fn agree(rows: &[RawRow], columns: u32) -> [Option<usize>; 2] {
+        fn tiers<I: integer::Integer>(
+            rows: &[super::Equation<I>],
+            columns: u32,
+        ) -> (Option<Vec<integer::Fraction<I>>>, Option<usize>) {
+            let (compact, compact_effort, widened) = run(rows, columns, false);
+            let (full, full_effort, _) = run(rows, columns, true);
+            assert_eq!(compact, full);
+            assert_eq!(compact_effort, full_effort);
+            let mut eff = effort::Effort::default();
+            let solved = kernel::solve(rows, columns, (&mut { kernel::LARGEST }, &mut eff));
+            assert_eq!(solved, full);
+            assert_eq!(eff, full_effort);
+            (full, widened)
+        }
+        let (narrow, narrow_step) = tiers(&over::<wide::Wide>(rows), columns);
+        let (wide, wide_step) = tiers(&over::<vast::Vast>(rows), columns);
+        if let Some(narrow) = narrow {
+            let narrow: Vec<VastFraction> = narrow.into_iter().map(widen_fraction).collect();
+            assert_eq!(Some(narrow), wide);
+        }
+        [narrow_step, wide_step]
+    }
+
+    #[test]
+    fn a_kernel_outgrowing_i128_midway_goes_on_in_the_wider_integer() {
+        // Entries of 35 bits: the first steps fit i128, the later minors do not.
+        let rows: Vec<RawRow> = dense::<wide::Wide>(6)
+            .into_iter()
+            .zip(1..)
+            .map(|((terms, _), rhs)| (terms, (rhs, 1)))
+            .collect();
+        for step in agree(&rows, 6) {
+            assert!(step.is_some_and(|step| (1..5).contains(&step)), "{step:?}");
+        }
+        assert!(run(&over::<wide::Wide>(&rows), 6, false).0.is_some());
+        // Two rows of them never leave it.
+        let pair: Vec<RawRow> = rows
+            .into_iter()
+            .take(2)
+            .map(|(terms, rhs)| (terms.into_iter().take(2).collect(), rhs))
+            .collect();
+        assert_eq!(agree(&pair, 2), [None, None]);
+    }
+
+    #[test]
+    fn right_hand_sides_at_the_ends_of_i128_solve_the_same_in_every_tier() {
+        for rhs in [
+            i128::MAX,
+            -i128::MAX,
+            i128::MIN,
+            1 << 125,
+            -(1 << 124),
+            1 << 61,
+        ] {
+            // One row never takes a product; two take the right-hand side past i128 at once.
+            assert_eq!(agree(&[(vec![(0, 3)], (rhs, 1))], 1), [None, None]);
+            let rows = [
+                (vec![(0, 2), (1, 1)], (rhs, 1)),
+                (vec![(0, 5), (1, i64::MAX)], (1, 1)),
+                (vec![(0, i64::MIN), (1, -7)], (rhs, 3)),
+            ];
+            agree(&rows, 2);
+            agree(rows.get(..2).unwrap(), 2);
+            // The common denominator takes the first right-hand side out of i128 before any step.
+            agree(
+                &[
+                    (vec![(0, 1), (1, 1)], (rhs, 1)),
+                    (vec![(0, 1), (1, 2)], (1, 1 << 90)),
+                ],
+                2,
+            );
+        }
+    }
+
+    #[test]
+    fn dependent_rows_and_contradictions_end_the_same_in_every_tier() {
+        let big = 1_i64 << 61;
+        for last in [(0, 1), (1, 1), (i128::MAX, 1)] {
+            let rows = [
+                (vec![(0, big), (1, big - 1), (2, 3)], (0, 1)),
+                (vec![(0, 1), (1, 1), (2, 1)], (0, 1)),
+                (vec![(0, big), (1, big - 1), (2, 3)], last),
+                (vec![(0, 2), (1, 2), (2, 2)], (0, 1)),
+            ];
+            agree(&rows, 3);
+            agree(rows.get(1..).unwrap(), 3);
+            let consistent = run(&over::<wide::Wide>(&rows), 3, false);
+            assert_eq!(consistent.0.is_some(), last.0 == 0);
+        }
+        // A row with no coefficient at all.
+        agree(&[(vec![], (0, 1)), (vec![(1, 4)], (3, 7))], 2);
+        agree(&[(vec![(0, 0)], (5, 1)), (vec![(1, 4)], (3, 7))], 2);
     }
 
     fn power(bits: u32) -> wide::Wide {
@@ -817,6 +1134,57 @@ mod tests {
             let rows = u64::try_from(matrix.len().div_ceil(width)).unwrap();
             prop_assert!(u64::from(bound.bits()) >= floor);
             prop_assert!(u64::from(bound.bits()) <= floor + rows);
+        }
+
+        // Coefficients and right-hand sides of every size, dependent rows among them, take each
+        // route from one that never leaves i128 to one that never fits it.
+        #[test]
+        fn every_tier_gives_one_solution_at_one_count(
+            rows in prop::collection::vec(
+                (
+                    prop::collection::vec((any::<i64>(), 0_u32..64, any::<bool>()), 6),
+                    (any::<i128>(), 0_u32..128, 1_i128..=9),
+                ),
+                1..7,
+            ),
+            repeated in any::<bool>(),
+        ) {
+            let mut rows: Vec<RawRow> = rows
+                .into_iter()
+                .map(|(values, (rhs, shift, denominator))| {
+                    let terms = (0_u32..)
+                        .zip(values)
+                        .filter(|(_, (_, _, kept))| *kept)
+                        .map(|(column, (value, shift, _))| (column, value >> shift))
+                        .collect();
+                    (terms, (rhs.checked_shr(shift).unwrap_or(0), denominator))
+                })
+                .collect();
+            if repeated {
+                rows.push(rows.first().unwrap().clone());
+            }
+            agree(&rows, 6);
+        }
+
+        // The bound read from the lengths alone admits only what the one read from the entries does.
+        #[test]
+        fn lengths_admit_only_what_the_entries_do(
+            entries in prop::collection::vec(any::<i64>(), 1..80),
+            shift in 0_u32..64,
+            width in 1_usize..9,
+        ) {
+            let entries: Vec<i64> = entries.iter().map(|entry| entry >> shift).collect();
+            let length = entries.iter().map(|e| 64 - e.unsigned_abs().leading_zeros()).max().unwrap();
+            let matrix: Vec<wide::Wide> = entries
+                .iter()
+                .map(|&entry| wide::Wide::from_i128(i128::from(entry)))
+                .collect();
+            let rows = entries.len().div_ceil(width);
+            if screen::Hadamard::admits_lengths::<wide::Wide>(length, rows, width) {
+                let mut whole = matrix;
+                whole.resize(rows * width, wide::Wide::ZERO);
+                prop_assert!(screen::Hadamard::admits(&whole, width));
+            }
         }
 
         // A system built with a known solution never contradicts.

@@ -462,7 +462,8 @@ impl Projection {
                 (reduced, &mut *effort),
                 (model_pass, budget),
             )?
-            .solve_with_budget((&mut allowance, &mut *effort), (model_pass, budget))?;
+            .solve_with_budget((&mut allowance, &mut *effort), (model_pass, budget))
+            .ok()?;
             deltas
         };
         if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {

@@ -154,6 +154,19 @@ impl Effort {
         self.refusal = Some(refusal);
     }
 
+    // What `step` gave, or the refusal it made itself: none where an exact value left the integer's
+    // range, which names no cause. An earlier refusal stands where the step made none.
+    pub(crate) fn caused<T>(
+        &mut self,
+        step: impl FnOnce(&mut Effort) -> Option<T>,
+    ) -> Result<T, Option<Refusal>> {
+        let earlier = self.refusal.take();
+        let result = step(self);
+        let cause = self.refusal;
+        self.refusal = cause.or(earlier);
+        result.ok_or(cause)
+    }
+
     // No exit read yet, for a pass whose own refusal must not inherit an earlier pass's.
     pub(crate) fn unrefused(&mut self) {
         self.refusal = None;
@@ -241,6 +254,20 @@ impl Effort {
 }
 
 impl Refusal {
+    // Whether a run whose values all fit its integer meets this same exit in any wider one: the
+    // work caps count entries, not bits, and a contradiction or a sign is exact. Hadamard's bound
+    // and the range itself depend on the width.
+    pub(crate) fn at_any_width(self) -> bool {
+        matches!(
+            self,
+            Refusal::Size
+                | Refusal::Allowance
+                | Refusal::Contradiction
+                | Refusal::Rounds
+                | Refusal::Steering
+        )
+    }
+
     // Whether a caller's request may shift the reading instead: the correction asked for
     // equalities a sign-feasible dual point need not meet, or its kernel alone was out of reach,
     // by its size or by the work its rounds still allowed. The shift reads the reading's own

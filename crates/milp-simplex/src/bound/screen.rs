@@ -22,8 +22,25 @@ impl Hadamard {
         exponent: 0,
     };
 
-    pub(super) fn admits_indexed<I: integer::Integer>(
-        matrix: &[I],
+    // Whether entries of at most `length` bits leave every row's product inside the range
+    // `admits_indexed` allows, its rounding included, with no entry read.
+    pub(super) fn admits_lengths<I: integer::Integer>(
+        length: u32,
+        row_count: usize,
+        width: usize,
+    ) -> bool {
+        // A row's squared norm is at most width · 2^(2 · length), and each factor's rounding
+        // adds less than a bit.
+        let row = u64::from(length)
+            .saturating_mul(2)
+            .saturating_add(u64::from(usize::BITS - width.leading_zeros()))
+            .saturating_add(1);
+        effort::Effort::count(row_count).saturating_mul(row) <= u64::from(I::BITS.saturating_sub(3))
+    }
+
+    // `lift` reads a matrix entry as I.
+    pub(super) fn admits_indexed<T, I: integer::Integer>(
+        (matrix, lift): (&[T], impl Fn(&T) -> I),
         nz_bits: &[u64],
         (row_count, width, words): (usize, usize, usize),
     ) -> bool {
@@ -41,10 +58,10 @@ impl Hadamard {
                     let bit = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     let col = word_idx * 64 + bit;
-                    let Some(entry) = line.get(col) else {
+                    let Some(entry) = line.get(col).map(&lift) else {
                         return false;
                     };
-                    let Some(sq) = entry.checked_mul(entry) else {
+                    let Some(sq) = entry.checked_mul(&entry) else {
                         return false;
                     };
                     if rows_ok && let Some(slot) = row_sums.get_mut(r) {
@@ -135,8 +152,9 @@ pub(super) struct Residue;
 impl Residue {
     pub(super) const PRIME: u64 = integer::MERSENNE_61;
 
-    pub(super) fn contradicts_indexed<I: integer::Integer>(
-        matrix: &[I],
+    // `lift` reads a matrix entry as I.
+    pub(super) fn contradicts_indexed<T, I: integer::Integer>(
+        (matrix, lift): (&[T], impl Fn(&T) -> I),
         nz_bits: &[u64],
         (row_count, width, words): (usize, usize, usize),
         effort: &mut effort::Effort,
@@ -158,7 +176,7 @@ impl Residue {
                     mask &= mask - 1;
                     let col = word_idx * 64 + bit;
                     if let (Some(entry), Some(slot)) = (line.get(col), out.get_mut(col)) {
-                        *slot = entry.residue(Residue::PRIME);
+                        *slot = lift(entry).residue(Residue::PRIME);
                     }
                 }
             }
@@ -266,7 +284,11 @@ mod tests {
             let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
                 return false;
             };
-            super::Hadamard::admits_indexed(matrix, &nz_bits, (row_count, width, words))
+            super::Hadamard::admits_indexed(
+                (matrix, |&entry: &I| entry),
+                &nz_bits,
+                (row_count, width, words),
+            )
         }
 
         pub(crate) fn square<'a, I: integer::Integer + 'a>(
@@ -289,7 +311,12 @@ mod tests {
             let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
                 return false;
             };
-            super::Residue::contradicts_indexed(matrix, &nz_bits, (row_count, width, words), effort)
+            super::Residue::contradicts_indexed(
+                (matrix, |&entry: &I| entry),
+                &nz_bits,
+                (row_count, width, words),
+                effort,
+            )
         }
     }
 }

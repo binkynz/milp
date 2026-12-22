@@ -223,6 +223,42 @@ fn root_bound_with_clock_does_not_poison_cached_interior_on_transient_budget_exp
     }
 }
 
+// Two free columns of one pattern but two costs ask for multipliers that cannot be: the 384-bit
+// run finds that with every value in range, so the wide pass, which would find it again, never
+// starts, and the reading is refused for the contradiction.
+#[test]
+fn a_contradiction_within_the_range_runs_no_wide_pass() {
+    let mut b = builder::Builder::new();
+    let free = column::Bounds::new(-(1 << 20), 1 << 20).unwrap();
+    let first = b.steered(free, column::Steering::BOTH).unwrap();
+    let second = b.steered(free, column::Steering::BOTH).unwrap();
+    let slack = b.column(column::Bounds::new(0, 100).unwrap()).unwrap();
+    for coefficient in [3, 2] {
+        let terms = [(first, coefficient), (second, coefficient), (slack, 1)];
+        b.row(
+            term::Terms::from_values(terms).unwrap(),
+            row::Range::Equal(1),
+        )
+        .unwrap();
+    }
+    let costs = [(first, 1), (second, 2), (slack, 1)];
+    let (b, _) = b
+        .objective(term::Terms::from_values(costs).unwrap())
+        .unwrap();
+    let mut sess = session::Session::new(Arc::new(b.build()), policy::SimplexPolicy::default());
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1)))
+        .with_bound(policy::BoundEvaluationPolicy::Direct);
+    assert!(matches!(
+        sess.solve_with_clock(req, None, &mut clk).unwrap(),
+        solve::Outcome::Unsolved(_)
+    ));
+
+    assert_eq!(sess.bound_with_clock(&mut clk).unwrap(), None);
+    assert!(clk.family_count(clock::CounterFamily::Correction384) > 0);
+    assert_eq!(clk.family_count(clock::CounterFamily::CorrectionWide), 0);
+}
+
 pub(super) fn vast_from_limbs(limbs: [u64; 6]) -> vast::Vast {
     let mut acc = vast::Vast::ZERO;
     for &limb in limbs.iter().rev() {

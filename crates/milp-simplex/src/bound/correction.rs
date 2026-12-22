@@ -81,9 +81,9 @@ impl Corrector {
     // them instead.
     const KERNEL_WORK: u64 = 2 * kernel::LARGEST;
 
-    // Runs the 384-bit correction first, and where that run is refused for anything but a steering
-    // side picked again after torn solves that all stayed in range, runs the wide pass in the
-    // correction-only 3,584-bit integer.
+    // Runs the 384-bit correction first, and where a value left that run's range, or its bound does
+    // not fit one, runs the wide pass in the correction-only 3,584-bit integer. A run refused with
+    // every value in range keeps its refusal: the wide pass would take the same rounds to it.
     pub(crate) fn bound(
         evaluation: &evaluation::Evaluation,
         model: &model::Model,
@@ -103,7 +103,7 @@ impl Corrector {
             Attempt::Held(corrected) => corrected
                 .bound(model, boxes, common, effort)
                 .map(|(value, correction)| (value, Some(correction), None)),
-            Attempt::Steering => return None,
+            Attempt::Settled => return None,
             Attempt::Refused => None,
         };
         if held.is_some() {
@@ -179,9 +179,11 @@ impl Corrector {
 
         let mut allowance = Corrector::KERNEL_WORK;
         // Whether a round's torn solve left the range: a wider integer may keep it, so a
-        // steering side picked again after it is a refusal for the range, not the same at any
-        // width.
+        // refusal after it is one for the range, not the same at any width.
         let mut unread = false;
+        // Whether a torn solve was refused for a cause any width meets; a steering side picked
+        // again after it leaves that cause standing.
+        let mut refused = false;
         for _ in 0..Corrector::ROUNDS {
             if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
                 effort.refuse(effort::Refusal::Allowance);
@@ -197,14 +199,22 @@ impl Corrector {
                 allowance.min(b.kernel_allowance::<I>(model_pass, effort))
             });
             let mut round_cap = round_start_cap;
-            let (deltas, torn) = peeling::Peeling::<I>::new_with_budget(
+            let peeling = peeling::Peeling::<I>::new_with_budget(
                 model,
                 &listed,
                 &barred,
                 (reduced, &mut *effort),
                 (model_pass, budget),
-            )?
-            .solve_with_budget((&mut round_cap, &mut *effort), (model_pass, budget))?;
+            )?;
+            let (deltas, torn) = match peeling
+                .solve_with_budget((&mut round_cap, &mut *effort), (model_pass, budget))
+            {
+                Ok(solved) => solved,
+                Err(unsolved) => {
+                    unread |= unsolved == peeling::Unsolved::Range;
+                    return Some(Attempt::ended(unread));
+                }
+            };
             allowance = allowance.saturating_sub(round_start_cap.saturating_sub(round_cap));
             if budget.is_some()
                 && (effort.refusal() == Some(effort::Refusal::Allowance)
@@ -214,6 +224,7 @@ impl Corrector {
                 return None;
             }
             unread |= torn == peeling::Torn::Unread;
+            refused |= torn == peeling::Torn::Refused;
             let candidate = Corrected::new(model, scaled, reduced, &deltas, effort)?;
             if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
                 effort.refuse(effort::Refusal::Allowance);
@@ -229,11 +240,10 @@ impl Corrector {
                 let listed = equations.get_mut(usize::try_from(column).ok()?)?;
                 // A column of the system still picks a steering side: the solve did not hold.
                 if *listed {
-                    if unread {
-                        return Some(Attempt::Refused);
+                    if !unread && !refused {
+                        effort.refuse(effort::Refusal::Steering);
                     }
-                    effort.refuse(effort::Refusal::Steering);
-                    return Some(Attempt::Steering);
+                    return Some(Attempt::ended(unread));
                 }
                 *listed = true;
                 changed = true;
@@ -243,7 +253,7 @@ impl Corrector {
             }
         }
         effort.refuse(effort::Refusal::Rounds);
-        None
+        Some(Attempt::ended(unread))
     }
 }
 
@@ -436,15 +446,25 @@ impl<I: integer::Integer> Corrected<I> {
 }
 
 // What a run of the correction's rounds gave: corrected multipliers and reduced costs on which
-// no steering side is picked, a column of the system that still picks one after rounds whose
-// torn solves all ran within the range (the same at any width), or a refusal for the integer's
-// range (a steering side picked again after a torn solve that left it among them), a
-// contradiction, the size or work caps, or the rounds.
+// no steering side is picked, a refusal every round before which ran within the range and whose
+// cause is the same at any width (a column of the system that still picks a steering side, a
+// contradiction, the size or work caps, or the rounds), or one a wider integer may not meet.
 #[derive(Clone, Debug)]
 enum Attempt<I> {
     Held(Corrected<I>),
-    Steering,
+    Settled,
     Refused,
+}
+
+impl<I> Attempt<I> {
+    // A run that gave no correction, from whether a value left its range on the way.
+    fn ended(unread: bool) -> Attempt<I> {
+        if unread {
+            Attempt::Refused
+        } else {
+            Attempt::Settled
+        }
+    }
 }
 
 // The correction-only wide pass. Its bound rests on rows and column boxes as the 384-bit one
@@ -492,8 +512,7 @@ impl Widening {
             budget,
         ) {
             Attempt::Held(corrected) => corrected,
-            Attempt::Steering => return None,
-            Attempt::Refused => return Widening::refused(effort),
+            Attempt::Settled | Attempt::Refused => return Widening::refused(effort),
         };
         let Some(total) = corrected.total(model, boxes, effort) else {
             effort.refuse(effort::Refusal::Width);
