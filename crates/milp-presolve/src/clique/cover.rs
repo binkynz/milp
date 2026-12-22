@@ -1,6 +1,6 @@
 //! Covering-clique search, operation metering, and threshold star-family records.
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_model::kernel;
 
 use super::cover_index;
@@ -271,10 +271,7 @@ impl OpMeter {
     pub(super) fn flush(&mut self, clock: &mut clock::DetClock) {
         let units = self.0 / 8;
         if units > 0 {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(units).unwrap_or(u64::MAX),
-            );
+            clock.record(clock::CounterFamily::Detection, util::sat_u64(units));
             self.0 %= 8;
         }
     }
@@ -291,7 +288,7 @@ impl OpMeter {
 pub(super) fn record_ops(clock: &mut clock::DetClock, ops: usize) {
     clock.record(
         clock::CounterFamily::Detection,
-        u64::try_from(ops.div_ceil(8)).unwrap_or(u64::MAX).max(1),
+        util::sat_u64(ops.div_ceil(8)).max(1),
     );
 }
 

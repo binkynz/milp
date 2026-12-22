@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, domain, problem, space, util};
 
 use crate::{record, working};
 
@@ -86,7 +86,7 @@ pub(crate) fn merge_parallel_cols(
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(row_profile.len()).unwrap_or(u64::MAX),
+            util::sat_u64(row_profile.len()),
         );
         let obj_profile: Vec<i128> = ws
             .form

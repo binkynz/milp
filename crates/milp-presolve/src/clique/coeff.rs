@@ -3,7 +3,7 @@
 mod assign;
 mod verify;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_model::kernel;
 
 use super::tighten;
@@ -71,7 +71,7 @@ pub(super) fn tighten_row_coefficients_reusing_groups(
     }
     clock.record(
         clock::CounterFamily::Detection,
-        u64::try_from(row_ref.terms.len().div_ceil(8)).unwrap_or(u64::MAX),
+        util::sat_u64(row_ref.terms.len().div_ceil(8)),
     );
     if !scratch.replay_assign_clock(cancel, clock) || groups.is_empty() {
         return false;
@@ -122,7 +122,7 @@ fn tighten_row_coefficients_from_state(
         if any_changed {
             clock.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms_len.div_ceil(8)).unwrap_or(u64::MAX),
+                util::sat_u64(terms_len.div_ceil(8)),
             );
         }
         let mut step_applied = false;

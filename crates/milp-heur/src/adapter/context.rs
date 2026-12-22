@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::clock;
+use milp_core::{clock, util};
 use milp_model::kernel::{metrics, model, pseudocost, regime, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
@@ -205,7 +205,7 @@ pub(crate) fn pre_lp_fixing_submip_cap_sub(
     if submip_policy.enabled.is_off() {
         return 0;
     }
-    let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
+    let nnz_u64 = util::sat_u64(km.total_nnz().max(1));
     let raw = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(8).max(8_192));
 
     raw.min(submip_policy.submip_work_cap.sub_ticks().max(1))

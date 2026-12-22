@@ -46,10 +46,7 @@ pub(super) fn build_rounded_target(
     let mut max_frac_err = 0.0_f64;
 
     // Dense target fill plus one rounding step per column.
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.saturating_mul(2).max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(ncols.saturating_mul(2).max(1));
     for (c, spec) in km.columns().iter().enumerate() {
         if spec.integrality != problem::column::Integrality::Integer {
             continue;

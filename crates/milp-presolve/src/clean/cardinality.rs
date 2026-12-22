@@ -30,10 +30,7 @@ pub fn reduce_cardinalities(
         let orig_id = card.orig_id;
         let cols_snapshot = card.columns.clone();
 
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(cols_snapshot.len().max(1)).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(cols_snapshot.len().max(1));
 
         let mut free_cols = Vec::with_capacity(cols_snapshot.len());
         let mut fixed_ones = 0_u32;

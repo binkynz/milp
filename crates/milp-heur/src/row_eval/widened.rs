@@ -1,13 +1,13 @@
 //! Continuous-interval widening and checked term evaluation helpers.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_model::kernel::model;
 
 /// Scan ops for evaluating one row of `len` terms: the integrality/widening pass and the
 /// exact activity pass at the base-row `len / 4` term rate, plus one op for the per-row
 /// range build and violated-list bookkeeping.
 pub(super) fn row_eval_ops(len: usize) -> u64 {
-    u64::try_from(len.div_ceil(4).saturating_add(1)).unwrap_or(u64::MAX)
+    util::sat_u64(len.div_ceil(4).saturating_add(1))
 }
 
 /// Counts violated linear, indicator, and cardinality constraints using

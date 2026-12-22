@@ -90,10 +90,7 @@ fn process_dirty_rows(
         if !row_ref.live {
             continue;
         }
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row_ref.terms.len().max(1)).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(row_ref.terms.len().max(1));
 
         match ws.fold_linear_row_in_place(r_idx) {
             Some(working::BoundUpdate::Updated) => progress = true,
@@ -508,10 +505,7 @@ fn infer_implied_integers(
         if lo != hi || row.terms.is_empty() {
             continue;
         }
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(row.terms.len());
 
         let Some(target) = implied_integer_candidate(ws, row) else {
             continue;

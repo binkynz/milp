@@ -1,6 +1,6 @@
 //! Propagation-guided rounding and interval-sweep tail completion for dives.
 
-use milp_core::{clock, invariant, problem};
+use milp_core::{clock, invariant, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
@@ -146,14 +146,14 @@ fn tail_propagated_round(
     // One op per column inspected plus one per candidate pushed.
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(ncols.saturating_add(order.len()).max(1)).unwrap_or(u64::MAX),
+        util::sat_u64(ncols.saturating_add(order.len()).max(1)),
     );
     if order.is_empty() {
         return Ok(());
     }
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     // Comparison sort: `len * ceil(log2 len)` comparisons.
-    let order_len = u64::try_from(order.len()).unwrap_or(u64::MAX);
+    let order_len = util::sat_u64(order.len());
     frame.record(
         clock::CounterFamily::Scan,
         order_len.saturating_mul(u64::from(usize::BITS - order.len().leading_zeros())),

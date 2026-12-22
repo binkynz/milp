@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, invariant};
+use milp_core::{clock, invariant, util};
 use milp_model::kernel::{model, propagation, trail};
 
 use crate::verify;
@@ -160,7 +160,7 @@ pub(crate) fn trail_from_model_and_boxes(
 pub fn trail_setup_ops(km: &model::Model, local_boxes: Option<&[trail::ColBox]>) -> u64 {
     let ncols = km.num_cols();
     let probed_sides = local_boxes.map_or(0, |boxes| boxes.len().min(ncols).saturating_mul(2));
-    u64::try_from(ncols.saturating_add(probed_sides)).unwrap_or(u64::MAX)
+    util::sat_u64(ncols.saturating_add(probed_sides))
 }
 
 /// Elements copied by a [`trail::Trail`] clone: the dense per-column box and metadata
@@ -172,7 +172,7 @@ pub(crate) fn trail_clone_ops(t: &trail::Trail) -> u64 {
         .len()
         .saturating_mul(2)
         .saturating_add(t.entries().len());
-    u64::try_from(elems).unwrap_or(u64::MAX)
+    util::sat_u64(elems)
 }
 
 /// Returns the shared kernel model when the caller supplied one, otherwise deep-clones `km`
@@ -267,7 +267,7 @@ pub(crate) fn model_clone_ops(km: &model::Model) -> u64 {
         .saturating_add(km.num_indicators())
         .saturating_add(km.num_cardinalities())
         .saturating_add(km.total_nnz());
-    u64::try_from(elems).unwrap_or(u64::MAX)
+    util::sat_u64(elems)
 }
 
 /// Elements touched by [`verify::objective_coeffs_f64_at`] / [`verify::objective_coeffs_i64_at`]:

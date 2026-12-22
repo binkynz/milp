@@ -1,7 +1,7 @@
 //! Iterative clause DFS search and incremental partial-assignment snapshot for
 //! [`super::run_rapid_clique_in_suite`].
 
-use milp_core::{clock, invariant, problem};
+use milp_core::{clock, invariant, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 
 use super::tracker;
@@ -72,7 +72,7 @@ impl PartialSnapshot {
     /// Number of box slots written by [`Self::capture`]: every column box plus
     /// one touched-slot record per trail entry.
     fn capture_ops(&self) -> u64 {
-        u64::try_from(self.boxes.len().saturating_add(self.touched.len())).unwrap_or(u64::MAX)
+        util::sat_u64(self.boxes.len().saturating_add(self.touched.len()))
     }
 
     /// Records that the trail was rolled back to `len` entries since the last sync.
@@ -106,7 +106,7 @@ impl PartialSnapshot {
         }
         self.fixed = cur.entries().len();
         self.shared_prefix = self.fixed;
-        u64::try_from(rewritten).unwrap_or(u64::MAX)
+        util::sat_u64(rewritten)
     }
 }
 

@@ -89,10 +89,7 @@ pub(super) fn run_pump_stage(
             }
         })
         .collect();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(active_mask.len().max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(active_mask.len().max(1));
 
     let stage_mark = state.lp_engine.mark();
     let result: Result<Option<heur::PrimalCandidate>, heur::HeurError> = (|| {

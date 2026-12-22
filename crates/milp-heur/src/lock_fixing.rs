@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
@@ -395,11 +395,11 @@ fn run_lock_fixing_observed(
         obs.on_order_start(ranked.len(), backtrack_budget_sub_ticks);
         // Per-order setup: the dense position map (`ncols` fill plus one store per
         // ranked column), the trail copy, and the guard reset.
-        let ncols_ops = u64::try_from(ncols).unwrap_or(u64::MAX);
+        let ncols_ops = util::sat_u64(ncols);
         clock.record(
             clock::CounterFamily::Scan,
             ncols_ops
-                .saturating_add(u64::try_from(ranked.len()).unwrap_or(u64::MAX))
+                .saturating_add(util::sat_u64(ranked.len()))
                 .saturating_add(verify::completion_stage::setup::trail_clone_ops(
                     &base_trail,
                 ))

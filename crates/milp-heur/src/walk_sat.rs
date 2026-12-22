@@ -658,8 +658,5 @@ pub(super) fn walk_completion_reserve_sub(
 
 /// Charges one dense pass over `len` entries directly on `clock` (see [`scoring::charge_dense_scan`]).
 pub(super) fn charge_clock_dense_scan(clock: &mut clock::DetClock, len: usize) {
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(len.div_ceil(8).max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(len.div_ceil(8).max(1));
 }

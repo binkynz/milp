@@ -12,7 +12,7 @@
 
 mod slice;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 
 use super::{trivial, working};
 
@@ -202,7 +202,7 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                     if let Some(row) = ws.form.rows.get(r_idx) {
                         clock.record(
                             clock::CounterFamily::Detection,
-                            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
+                            util::sat_u64(row.terms.len()),
                         );
                         for &(s, _) in &row.terms {
                             enqueue_col(ws, s as usize, &mut vis_col, &mut queue);
@@ -214,7 +214,7 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                     if let Some(ind) = ws.form.indicators.get(i_idx) {
                         clock.record(
                             clock::CounterFamily::Detection,
-                            u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
+                            util::sat_u64(ind.terms.len().saturating_add(1)),
                         );
                         enqueue_col(ws, ind.literal as usize, &mut vis_col, &mut queue);
                         for &(s, _) in &ind.terms {
@@ -227,7 +227,7 @@ pub fn decompose(ws: &working::Working, clock: &mut clock::DetClock) -> Decompos
                     if let Some(card) = ws.form.cardinalities.get(k_idx) {
                         clock.record(
                             clock::CounterFamily::Detection,
-                            u64::try_from(card.columns.len()).unwrap_or(u64::MAX),
+                            util::sat_u64(card.columns.len()),
                         );
                         for &s in &card.columns {
                             enqueue_col(ws, s as usize, &mut vis_col, &mut queue);

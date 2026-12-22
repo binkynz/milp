@@ -28,46 +28,57 @@ impl integer::Integer for super::Wide {
     const CORRECTION_ONLY: bool = false;
     type Key = [u64; 6];
 
+    #[inline]
     fn from_i128(value: i128) -> super::Wide {
         super::Wide::from_i128(value)
     }
 
+    #[inline]
     fn from_wide(value: super::Wide) -> super::Wide {
         value
     }
 
+    #[inline]
     fn narrow(&self) -> Option<super::Wide> {
         Some(*self)
     }
 
+    #[inline]
     fn to_i128(&self) -> Option<i128> {
         (*self).to_i128()
     }
 
+    #[inline]
     fn is_negative(&self) -> bool {
         (*self).is_negative()
     }
 
+    #[inline]
     fn signum(&self) -> Ordering {
         (*self).signum()
     }
 
+    #[inline]
     fn checked_add(&self, other: &super::Wide) -> Option<super::Wide> {
         (*self).checked_add(*other)
     }
 
+    #[inline]
     fn checked_sub(&self, other: &super::Wide) -> Option<super::Wide> {
         (*self).checked_sub(*other)
     }
 
+    #[inline]
     fn checked_neg(&self) -> Option<super::Wide> {
         (*self).checked_neg()
     }
 
+    #[inline]
     fn checked_mul(&self, other: &super::Wide) -> Option<super::Wide> {
         (*self).checked_mul(*other)
     }
 
+    #[inline]
     fn checked_mul_i128(&self, factor: i128) -> Option<super::Wide> {
         (*self).checked_mul_i128(factor)
     }
@@ -104,14 +115,17 @@ impl integer::Integer for super::Wide {
         raised.floor_shr(super::Wide::BITS - bits)
     }
 
+    #[inline]
     fn trailing_zeros(&self) -> u32 {
         (*self).trailing_zeros()
     }
 
+    #[inline]
     fn bit_length(&self) -> u32 {
         super::Wide::BITS - limb::Limbs::leading_zeros(self.magnitude())
     }
 
+    #[inline]
     fn floor_shr(&self, bits: u32) -> super::Wide {
         (*self).floor_shr(bits)
     }
@@ -157,6 +171,38 @@ impl integer::Integer for super::Wide {
         }
         if divisor == 1 {
             return Some(*self);
+        }
+        if let Some(val) = self.to_i128() {
+            let neg = val < 0;
+            let mag = val.unsigned_abs();
+            let d = u128::from(divisor);
+            if mag <= u128::from(u64::MAX) {
+                let lo = mag as u64;
+                let q = lo.wrapping_mul(inv);
+                if (u128::from(q) * d) >> 64 != 0 {
+                    return None;
+                }
+                let q_i = i128::from(q);
+                return Some(super::Wide::from_i128(if neg { -q_i } else { q_i }));
+            }
+            let lo = mag as u64;
+            let hi = (mag >> 64) as u64;
+            let q0 = lo.wrapping_mul(inv);
+            let b0 = ((u128::from(q0) * d) >> 64) as u64;
+            let (diff1, b1) = hi.overflowing_sub(b0);
+            let q1 = diff1.wrapping_mul(inv);
+            let b_top = ((u128::from(q1) * d) >> 64) as u64 + u64::from(b1);
+            if b_top != 0 {
+                return None;
+            }
+            let q_mag = u128::from(q0) | (u128::from(q1) << 64);
+            let signed = if neg {
+                let pos = i128::try_from(q_mag).ok()?;
+                -pos
+            } else {
+                i128::try_from(q_mag).ok()?
+            };
+            return Some(super::Wide::from_i128(signed));
         }
         let neg = self.is_negative();
         let mag = self.magnitude();

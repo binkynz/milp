@@ -194,10 +194,7 @@ pub(super) fn run_dive_with_session(
             .collect();
         let obj = branch::obj_dot(&obj_coeffs, &primal);
         // One relaxation lookup per column plus one objective product per column.
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ncols.saturating_mul(2)).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(ncols.saturating_mul(2));
         (primal, obj)
     } else {
         match lp.solve(req_template, cancel, clock)? {
@@ -225,10 +222,7 @@ pub(super) fn run_dive_with_session(
     };
 
     let initial_primal = cur_primal.clone();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(initial_primal.len()).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(initial_primal.len());
     let (mut up_pseudocosts, mut down_pseudocosts) =
         dive_hints::seed_dive_pseudocosts(km, hints.pseudocosts, clock);
     let has_seeded_pseudocosts = hints.pseudocosts.is_some();

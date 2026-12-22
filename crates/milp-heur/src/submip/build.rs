@@ -2,7 +2,7 @@
 
 mod indicator;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_exact::number;
 use milp_model::kernel::model;
 
@@ -201,7 +201,7 @@ pub(super) fn build_sub_model(
         .saturating_add(spec.fixed_integers.len());
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(dense_setup_ops.max(1)).unwrap_or(u64::MAX),
+        util::sat_u64(dense_setup_ops.max(1)),
     );
 
     for &(col, side, val) in &spec.tightened_bounds {
@@ -315,10 +315,7 @@ pub(super) fn build_sub_model(
     if new_to_old.is_empty() {
         return Ok(None);
     }
-    frame.record(
-        clock::CounterFamily::Setup,
-        u64::try_from(new_to_old.len()).unwrap_or(u64::MAX),
-    );
+    frame.record(clock::CounterFamily::Setup, util::sat_u64(new_to_old.len()));
 
     let mut tag_counter: u32 = 0;
     let mut emitted_terms = 0_usize;
@@ -340,7 +337,7 @@ pub(super) fn build_sub_model(
         let raw_terms = km.linear_terms(r);
         frame.record(
             clock::CounterFamily::Scan,
-            u64::try_from(raw_terms.len().max(1)).unwrap_or(u64::MAX),
+            util::sat_u64(raw_terms.len().max(1)),
         );
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             raw_terms.iter().map(|t| (t.column.slot(), t.coeff)),
@@ -367,7 +364,7 @@ pub(super) fn build_sub_model(
         }
         frame.record(
             clock::CounterFamily::Scan,
-            u64::try_from(extra.terms.len().max(1)).unwrap_or(u64::MAX),
+            util::sat_u64(extra.terms.len().max(1)),
         );
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             extra.terms.iter().map(|&(c, w)| (c.slot(), w)),
@@ -404,7 +401,7 @@ pub(super) fn build_sub_model(
         let members = km.cardinality_columns(card_slot);
         frame.record(
             clock::CounterFamily::Scan,
-            u64::try_from(members.len().max(1)).unwrap_or(u64::MAX),
+            util::sat_u64(members.len().max(1)),
         );
         let mut fixed_ones: u32 = 0;
         let mut open_cols = Vec::new();

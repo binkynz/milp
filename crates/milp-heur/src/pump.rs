@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, domain, problem, space, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
@@ -227,10 +227,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 }
             }
         }
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ncols).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(ncols);
     }
     let proj_pivots = u32::try_from(nrows.saturating_mul(2).max(ncols / 8))
         .unwrap_or(u32::MAX)
@@ -282,10 +279,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             .iter()
             .map(|spec| rel.value(spec.id).unwrap_or(0.0))
             .collect();
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(seeded.len().max(1)).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(seeded.len().max(1));
         seeded
     } else {
         let search_rem = search_remaining(mixed_split, frame_start, clock);
@@ -322,7 +316,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         clock::CounterFamily::Scan,
         verify::objective_coeffs_ops(km, opts.active_slot)
             .saturating_mul(2)
-            .saturating_add(u64::try_from(ncols.saturating_mul(3)).unwrap_or(u64::MAX)),
+            .saturating_add(util::sat_u64(ncols.saturating_mul(3))),
     );
 
     let rounds_limit = heur_policy.dive_and_pump.feasibility_pump_rounds.get();
@@ -439,10 +433,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         .max(1);
 
     let seed_lp = initial_lp.clone();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(seed_lp.len().max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(seed_lp.len().max(1));
     let mut cur_lp = initial_lp;
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();

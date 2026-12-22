@@ -64,10 +64,7 @@ pub fn tighten_coefficients(
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 break;
             }
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(terms_len).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(terms_len);
             let mut sweep_changed = false;
 
             for pos in 0..terms_len {

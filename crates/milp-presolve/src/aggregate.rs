@@ -99,10 +99,7 @@ pub fn substitute_equalities_with_policy(
             continue;
         };
         let orig_id = row_ref.orig_id;
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row_ref.terms.len()).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(row_ref.terms.len());
 
         let Some(choice) = pivot::select_pivot_candidate_with_policy(
             ws,

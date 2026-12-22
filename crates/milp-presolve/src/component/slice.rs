@@ -98,10 +98,7 @@ pub(super) fn analyze_row(
     if !row.live {
         return AnalyzeOutcome::Ok;
     }
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(row.terms.len());
     let fold = match fold_fixed_terms(&row.terms, row.lower, row.upper, boxes, opens) {
         FoldTerms::Ok(f) => f,
         FoldTerms::Overflow => return AnalyzeOutcome::Overflow,

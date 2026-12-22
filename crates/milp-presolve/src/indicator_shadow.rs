@@ -14,7 +14,7 @@ pub(super) mod pairing;
 
 use std::collections::BTreeMap;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 
 use super::{indicator, math, record, working};
 
@@ -43,7 +43,7 @@ pub(super) fn synchronize_big_m_shadows(
         };
         clock.record(
             clock::CounterFamily::Setup,
-            u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
+            util::sat_u64(ind.terms.len().saturating_add(1)),
         );
 
         if let Some(spec) = build_big_m_shadow(&ind, span, max_m) {

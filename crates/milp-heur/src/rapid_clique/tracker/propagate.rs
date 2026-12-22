@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use milp_core::{clock, domain, invariant};
+use milp_core::{clock, domain, invariant, util};
 use milp_model::kernel::{model, trail};
 
 use crate::verify;
@@ -28,10 +28,7 @@ pub(super) fn assign_and_propagate(
             // Charge the cascade as it grows so a long chain of forced literals observes
             // the frame deadline instead of paying for the whole chain after the fact.
             if ops >= super::CASCADE_CHARGE_CHUNK {
-                frame.record(
-                    clock::CounterFamily::Polish,
-                    u64::try_from(ops.div_ceil(8)).unwrap_or(u64::MAX),
-                );
+                frame.record(clock::CounterFamily::Polish, util::sat_u64(ops.div_ceil(8)));
                 ops = 0;
             }
             if frame.is_expired() {

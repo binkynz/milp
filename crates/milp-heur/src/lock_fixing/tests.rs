@@ -56,7 +56,7 @@ fn run_lock_fixing_in_frame(
     }
     Ok(LockFixingOutcome::Unsolved)
 }
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_model::kernel::{model, trail};
 use milp_model::policy;
 
@@ -1364,7 +1364,7 @@ fn order_loop_flushes_pending_rollback_work_on_budget_expired_and_unwind_exits()
         prop_budget_sub_ticks: 1_000_000,
         backtrack_budget_sub_ticks: 1_000_000,
         initial_prop_ok: true,
-        ncols_ops: u64::try_from(km2.num_cols()).unwrap_or(u64::MAX),
+        ncols_ops: util::sat_u64(km2.num_cols()),
     };
     let mut state2 = super::order_loop::OrderLoopState {
         ranked: &mut ranked2,

@@ -1,6 +1,6 @@
 //! Indicator payload normalization and dual-lock/span simplification passes.
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, space, util};
 
 use super::super::{math, record, working};
 use super::retire;
@@ -23,10 +23,7 @@ pub(super) fn normalize_indicator_payloads(
             continue;
         }
         let orig_id = ind_snap.orig_id;
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ind_snap.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(ind_snap.terms.len().saturating_add(1));
 
         if let Some(span) = math::Span::over(&ind_snap.terms, &ws.cols.boxes, &ws.cols.opens)
             && (span.always_satisfied(ind_snap.lower, ind_snap.upper)
@@ -181,7 +178,7 @@ pub(super) fn simplify_spans_and_dual_locks(
         if let Some(lit_val) = ws.fixed_value(ind.literal) {
             clock.record(
                 clock::CounterFamily::Propagation,
-                u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
+                util::sat_u64(ind.terms.len().saturating_add(1)),
             );
             progress |=
                 super::apply_fixed_trigger_indicator(ws, i_idx, lit_val, working::RecordLog::Emit)?;
@@ -190,10 +187,7 @@ pub(super) fn simplify_spans_and_dual_locks(
         let Some(span) = math::Span::over(&ind.terms, &ws.cols.boxes, &ws.cols.opens) else {
             continue;
         };
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ind.terms.len().max(1)).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(ind.terms.len().max(1));
 
         if span.always_satisfied(ind.lower, ind.upper) {
             if ind.mode.includes_only_if() {

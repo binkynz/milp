@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 use milp_model::kernel::{model, structure};
 
 use super::rows;
@@ -102,7 +102,7 @@ pub(super) fn build_guard_graph_and_prios(
             .saturating_add(km.literal_indicator_slots(spec.id).len().saturating_mul(2))
             .saturating_add(km.col_cardinality_slots(spec.id).len().saturating_mul(4));
         if let Some(p) = base_prio.get_mut(c) {
-            *p = u64::try_from(deg).unwrap_or(u64::MAX);
+            *p = util::sat_u64(deg);
         }
     }
 

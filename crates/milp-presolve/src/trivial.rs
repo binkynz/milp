@@ -10,7 +10,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, space, util};
 
 use super::{component, record, working};
 
@@ -246,10 +246,7 @@ fn solve_tiny_integer_component(
         ranges.push((slot, b.lower(), b.upper()));
     }
 
-    clock.record(
-        clock::CounterFamily::Polish,
-        u64::try_from(domain_sizes).unwrap_or(u64::MAX),
-    );
+    clock.record(clock::CounterFamily::Polish, util::sat_u64(domain_sizes));
 
     let mut current = vec![0_i64; ranges.len()];
     let mut best_rank: Option<Vec<i128>> = None;

@@ -16,7 +16,7 @@
 mod propagate;
 pub(crate) mod stamp;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 
 use super::{disjunctive_eval, math, working};
 
@@ -76,7 +76,7 @@ impl SparseBranchEngine {
         let num_cols = ws.cols.boxes.len();
         let num_rows = ws.form.rows.len();
         let mut base_row_spans = Vec::with_capacity(num_rows);
-        let mut scan_ops = u64::try_from(num_cols).unwrap_or(u64::MAX);
+        let mut scan_ops = util::sat_u64(num_cols);
         for row in &ws.form.rows {
             if row.live {
                 scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
@@ -285,8 +285,7 @@ impl SparseBranchEngine {
                             new_box.as_tuple(),
                         ) == disjunctive_eval::DeltaOutcome::Overflow
                     {
-                        scan_ops = scan_ops
-                            .saturating_add(u64::try_from(row.terms.len()).unwrap_or(u64::MAX));
+                        scan_ops = scan_ops.saturating_add(util::sat_u64(row.terms.len()));
                         *slot_span = math::Span::over(&row.terms, &ws.cols.boxes, &ws.cols.opens);
                         if let Some(st) = self.refresh.refresh_row_stamp.get_mut(r_idx) {
                             *st = cur_refresh;

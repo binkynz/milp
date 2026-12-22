@@ -1,6 +1,6 @@
 //! Stage execution loop coordinating rule budgeting, dispatch, completion, and deltas.
 
-use milp_core::clock;
+use milp_core::{clock, util};
 use milp_model::kernel::{metrics, regime, structure, trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
@@ -26,10 +26,7 @@ impl super::HeurSuite {
                 self.lp_ctx.root_point = Some(root_pt.to_vec());
                 touched = touched.saturating_add(root_pt.len());
             }
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(touched.max(1)).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(touched.max(1));
         } else if req.stage == heur::ExecutionStage::Root
             && self.lp_ctx.root_point.is_none()
             && let Some(rel) = req.relaxation
@@ -40,10 +37,7 @@ impl super::HeurSuite {
                 .iter()
                 .map(|spec| rel.value(spec.id).unwrap_or(0.0))
                 .collect();
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(cached.len().max(1)).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(cached.len().max(1));
             self.lp_ctx.root_point = Some(cached);
         }
         self.last_stage_work = super::StageWorkSummary::default();
@@ -173,11 +167,11 @@ impl super::HeurSuite {
                 .saturating_sub(attempt_comp_cap)
             });
         let stage_comp_cap = attempt_comp_cap
-            .saturating_mul(u64::try_from(total_rules.max(1)).unwrap_or(u64::MAX))
+            .saturating_mul(util::sat_u64(total_rules.max(1)))
             .saturating_add(resume_extra);
 
         let nnz = req.model.total_nnz().max(1);
-        let nnz_u64 = u64::try_from(nnz).unwrap_or(u64::MAX);
+        let nnz_u64 = util::sat_u64(nnz);
         for (idx, rule) in rules.into_iter().enumerate() {
             if clock.is_frame_expired() || clock::CancelToken::any_cancelled(req.cancel) {
                 break;

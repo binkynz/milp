@@ -287,7 +287,7 @@ mod tail;
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, domain, problem};
+    use milp_core::{clock, domain, problem, util};
     use milp_exact::number;
     use milp_model::kernel::{model, pseudocost, structure, trail};
     use milp_model::policy;
@@ -823,7 +823,7 @@ mod tests {
         );
         assert_eq!(
             clk.family_count(clock::CounterFamily::Scan) - before_scan,
-            u64::try_from(n.saturating_add(choices.len())).unwrap_or(u64::MAX)
+            util::sat_u64(n.saturating_add(choices.len()))
         );
     }
 
@@ -879,8 +879,8 @@ mod tests {
             let first = branch::collect_branch_candidates(&inp, &mut open, &mut clk);
             assert_eq!(first.len(), n - fixed);
             assert_eq!(open.len(), n - fixed);
-            let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
-            let open_u64 = u64::try_from(n - fixed).unwrap_or(u64::MAX);
+            let n_u64 = util::sat_u64(n);
+            let open_u64 = util::sat_u64(n - fixed);
             assert_eq!(scan(&clk) - before, n_u64 + open_u64);
 
             // Later steps pay for the open columns only, never the full column count.

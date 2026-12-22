@@ -2,7 +2,7 @@
 
 use num_traits::Zero as _;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_model::kernel::model;
 use milp_model::lp_bridge::{completion, session};
 use milp_model::policy;
@@ -170,10 +170,7 @@ pub(crate) fn completion_overhead_sub_ticks(
         .num_cols()
         .saturating_add(ints)
         .saturating_add(ints.saturating_mul(2));
-    let scan_sub = weights.charge_for(
-        clock::CounterFamily::Scan,
-        u64::try_from(scans).unwrap_or(u64::MAX),
-    );
+    let scan_sub = weights.charge_for(clock::CounterFamily::Scan, util::sat_u64(scans));
     let lp_sub = match (live_lp, warm) {
         (Some(_), Some(verify::CompletionBasis::Cold(_))) | (None, _) => 0,
         (Some(lp), None) => lp
@@ -234,7 +231,7 @@ pub(crate) fn complete_pending_skeleton(
     // One op per column inspected plus one per fixing pushed.
     attempt.clock_mut().record(
         clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().saturating_add(fixed.len()).max(1)).unwrap_or(u64::MAX),
+        util::sat_u64(km.num_cols().saturating_add(fixed.len()).max(1)),
     );
     let mut resume_basis = None;
     let (working_warm, cold_warm) = match ctx.warm {

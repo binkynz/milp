@@ -9,7 +9,7 @@ mod mode_loop;
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, space, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
@@ -77,8 +77,7 @@ pub(crate) fn run_rounding_in_suite(
     // Dense objective vector plus one relaxation lookup per column.
     clock.record(
         clock::CounterFamily::Scan,
-        verify::objective_coeffs_ops(km, opts.active_slot)
-            .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX)),
+        verify::objective_coeffs_ops(km, opts.active_slot).saturating_add(util::sat_u64(ncols)),
     );
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
@@ -226,10 +225,10 @@ pub(crate) fn run_rounding_in_suite(
         .collect();
     order.sort_unstable();
     // One op per column filtered and keyed, plus `len * ceil(log2 len)` sort comparisons.
-    let order_len = u64::try_from(order.len()).unwrap_or(u64::MAX);
+    let order_len = util::sat_u64(order.len());
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(ncols).unwrap_or(u64::MAX).saturating_add(
+        util::sat_u64(ncols).saturating_add(
             order_len.saturating_mul(u64::from(usize::BITS - order.len().leading_zeros())),
         ),
     );
@@ -267,7 +266,7 @@ pub(crate) fn run_rounding_in_suite(
         clock.record(
             clock::CounterFamily::Scan,
             verify::completion_stage::setup::trail_clone_ops(&root_trail)
-                .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX)),
+                .saturating_add(util::sat_u64(ncols)),
         );
         let rem_prop_budget =
             total_prop_budget_sub_ticks.saturating_sub(total_prop_spent_sub_ticks);
@@ -395,7 +394,7 @@ fn finish_rounding_outcome(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, problem, space};
+    use milp_core::{clock, problem, space, util};
     use milp_exact::number;
     use milp_model::kernel::model;
     use milp_model::policy;
@@ -992,11 +991,11 @@ mod tests {
         let st = milp_model::kernel::structure::Structure::extract_from_model(&km, &mut setup_clk);
 
         // Compute exact non-sync scan ops through order sorting before entering the mode loop.
-        let ncols_u64 = u64::try_from(km.num_cols()).unwrap_or(u64::MAX);
+        let ncols_u64 = util::sat_u64(km.num_cols());
         let obj_ops = crate::verify::objective_coeffs_ops(&km, 0).saturating_add(ncols_u64);
         let prop_setup_ops = milp_model::kernel::propagation::Propagation::setup_ops_for(&km);
         let trail_setup_ops = crate::verify::trail_setup_ops(&km, None);
-        let order_len = u64::try_from(km.num_cols()).unwrap_or(u64::MAX);
+        let order_len = util::sat_u64(km.num_cols());
         let order_sort_ops = ncols_u64.saturating_add(
             order_len.saturating_mul(u64::from(usize::BITS - km.num_cols().leading_zeros())),
         );

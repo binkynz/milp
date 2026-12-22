@@ -132,11 +132,16 @@ impl Wide {
     }
 
     /// Narrows `self` to `i128`, or `None` if out of range.
+    #[inline]
     pub fn to_i128(self) -> Option<i128> {
         let low = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
         let value = low as i128;
-
-        (Wide::from_i128(value) == self).then_some(value)
+        let fill = (value >> 127) as u64;
+        let diff = (self.limbs[2] ^ fill)
+            | (self.limbs[3] ^ fill)
+            | (self.limbs[4] ^ fill)
+            | (self.limbs[5] ^ fill);
+        (diff == 0).then_some(value)
     }
 
     /// Splits `self = whole * 2^128 + fraction` with `0 <= fraction < 2^128`, returning `None` if
@@ -150,9 +155,26 @@ impl Wide {
         (self.limbs[4] == fill && self.limbs[5] == fill).then_some((whole, fraction))
     }
 
+    #[inline]
+    fn as_i64_fast(self) -> Option<i64> {
+        let v = self.limbs[0] as i64;
+        let fill = (v >> 63) as u64;
+        let diff = (self.limbs[1] ^ fill)
+            | (self.limbs[2] ^ fill)
+            | (self.limbs[3] ^ fill)
+            | (self.limbs[4] ^ fill)
+            | (self.limbs[5] ^ fill);
+        (diff == 0).then_some(v)
+    }
+
     /// Checked addition, returning `None` on signed 384-bit overflow.
     #[inline]
     pub fn checked_add(self, other: Wide) -> Option<Wide> {
+        if let (Some(a), Some(b)) = (self.to_i128(), other.to_i128())
+            && let Some(sum) = a.checked_add(b)
+        {
+            return Some(Wide::from_i128(sum));
+        }
         let mut limbs = [0; 6];
         let mut carry = false;
         for ((out, a), b) in limbs.iter_mut().zip(self.limbs).zip(other.limbs) {
@@ -170,6 +192,11 @@ impl Wide {
     /// Checked negation, returning `None` for `-2^383`.
     #[inline]
     pub fn checked_neg(self) -> Option<Wide> {
+        if let Some(a) = self.to_i128()
+            && let Some(neg) = a.checked_neg()
+        {
+            return Some(Wide::from_i128(neg));
+        }
         Wide {
             limbs: self.limbs.map(|limb| !limb),
         }
@@ -179,6 +206,11 @@ impl Wide {
     /// Checked subtraction, returning `None` on signed 384-bit overflow.
     #[inline]
     pub fn checked_sub(self, other: Wide) -> Option<Wide> {
+        if let (Some(a), Some(b)) = (self.to_i128(), other.to_i128())
+            && let Some(diff) = a.checked_sub(b)
+        {
+            return Some(Wide::from_i128(diff));
+        }
         let mut limbs = [0; 6];
         let mut borrow = false;
         for ((out, a), b) in limbs.iter_mut().zip(self.limbs).zip(other.limbs) {
@@ -311,6 +343,9 @@ impl Wide {
     /// Checked multiplication `self * other`, returning `None` on overflow.
     #[inline]
     pub fn checked_mul(self, other: Wide) -> Option<Wide> {
+        if let (Some(a), Some(b)) = (self.as_i64_fast(), other.as_i64_fast()) {
+            return Some(Wide::from_i128(i128::from(a) * i128::from(b)));
+        }
         let negative = self.is_negative() != other.is_negative();
         let low = limb::Limbs::product_checked(self.magnitude(), other.magnitude())?;
         Wide::signed(low, negative)
@@ -331,10 +366,14 @@ impl Wide {
     }
 
     /// Number of trailing zero bits (`384` for zero).
+    #[inline]
     pub fn trailing_zeros(self) -> u32 {
-        let mut zeros = 0;
-        for limb in self.limbs {
-            if limb != 0 {
+        if self.limbs[0] != 0 {
+            return self.limbs[0].trailing_zeros();
+        }
+        let mut zeros = 64;
+        for limb in self.limbs.iter().skip(1) {
+            if *limb != 0 {
                 return zeros + limb.trailing_zeros();
             }
             zeros += 64;
@@ -383,7 +422,16 @@ impl Wide {
     }
 
     /// Arithmetic right shift computing `floor(self / 2^bits)`.
+    #[inline]
     pub fn floor_shr(self, bits: u32) -> Wide {
+        if bits == 0 {
+            return self;
+        }
+        if bits < 128
+            && let Some(v) = self.to_i128()
+        {
+            return Wide::from_i128(v >> bits);
+        }
         let fill = if self.is_negative() { u64::MAX } else { 0 };
 
         Wide {

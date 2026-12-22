@@ -1,6 +1,6 @@
 //! Indicator constraint projection for auxiliary sub-MIP construction.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_model::kernel::model;
 
 use crate::verify;
@@ -88,7 +88,7 @@ pub(super) fn project_indicator(
     let payload = km.indicator_terms(ind_slot);
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(payload.len().saturating_add(1)).unwrap_or(u64::MAX),
+        util::sat_u64(payload.len().saturating_add(1)),
     );
     let Some((mapped, shifted)) = super::shift_linear_terms_and_range(
         payload.iter().map(|t| (t.column.slot(), t.coeff)),

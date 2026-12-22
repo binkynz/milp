@@ -329,7 +329,7 @@ pub(crate) fn run_interval_sweep_in_suite(
     clock.record(
         clock::CounterFamily::Scan,
         verify::objective_coeffs_ops(km, opts.active_slot)
-            .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX))
+            .saturating_add(util::sat_u64(ncols))
             .div_ceil(8)
             .max(1),
     );

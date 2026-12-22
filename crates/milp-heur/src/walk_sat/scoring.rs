@@ -2,7 +2,7 @@
 
 mod jump;
 
-use milp_core::clock;
+use milp_core::{clock, util};
 use milp_model::kernel::{model, trail};
 
 use super::rows;
@@ -431,7 +431,7 @@ pub(super) fn evaluate_i64_obj(obj_coeffs: &[i64], vals: &[i64]) -> i128 {
 pub(super) fn charge_dense_scan(frame: &mut clock::ClockFrame<'_>, len: usize) {
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(len.div_ceil(8).max(1)).unwrap_or(u64::MAX),
+        util::sat_u64(len.div_ceil(8).max(1)),
     );
 }
 
@@ -441,10 +441,7 @@ pub(super) fn charge_dense_scan(frame: &mut clock::ClockFrame<'_>, len: usize) {
 pub(super) fn charge_scan_backlog(frame: &mut clock::ClockFrame<'_>, backlog: &mut usize) -> bool {
     let whole = *backlog / 8;
     if whole > 0 {
-        frame.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(whole).unwrap_or(u64::MAX),
-        );
+        frame.record(clock::CounterFamily::Scan, util::sat_u64(whole));
         *backlog %= 8;
     }
     frame.is_expired()
@@ -463,5 +460,5 @@ pub(super) fn column_touches(km: &model::Model, col: usize) -> u64 {
         .saturating_add(km.col_indicator_payload_entries(spec.id).len())
         .saturating_add(km.col_cardinality_slots(spec.id).len())
         .max(1);
-    u64::try_from(touches).unwrap_or(u64::MAX)
+    util::sat_u64(touches)
 }

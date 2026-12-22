@@ -1,6 +1,6 @@
 //! Box-corner seed evaluation for lock-based fixing heuristics.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_model::kernel::{model, structure, trail};
 
 use crate::{row_eval, verify};
@@ -21,7 +21,7 @@ pub(super) fn evaluate_five_box_corners(
     // The objective-guided seed corner touches one entry per column.
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(corner_obj_min.len().max(1)).unwrap_or(u64::MAX),
+        util::sat_u64(corner_obj_min.len().max(1)),
     );
 
     let mut col_ops = 0_usize;
@@ -33,7 +33,7 @@ pub(super) fn evaluate_five_box_corners(
         if col_ops >= 64 {
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(col_ops.saturating_mul(4)).unwrap_or(u64::MAX),
+                util::sat_u64(col_ops.saturating_mul(4)),
             );
             col_ops = 0;
         }
@@ -68,7 +68,7 @@ pub(super) fn evaluate_five_box_corners(
     if col_ops > 0 {
         frame.record(
             clock::CounterFamily::Scan,
-            u64::try_from(col_ops.saturating_mul(4)).unwrap_or(u64::MAX),
+            util::sat_u64(col_ops.saturating_mul(4)),
         );
     }
 
@@ -90,7 +90,7 @@ pub(super) fn evaluate_five_box_corners(
     if compared > 0 {
         frame.record(
             clock::CounterFamily::Scan,
-            u64::try_from(compared.saturating_mul(ncols)).unwrap_or(u64::MAX),
+            util::sat_u64(compared.saturating_mul(ncols)),
         );
     }
     if unique.len() <= 1 || frame.is_expired() {
@@ -208,7 +208,7 @@ pub(super) fn evaluate_five_box_corners(
         if scanned_ops >= 256 {
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(scanned_ops.max(1)).unwrap_or(u64::MAX),
+                util::sat_u64(scanned_ops.max(1)),
             );
             scanned_ops = 0;
         }
@@ -223,7 +223,7 @@ pub(super) fn evaluate_five_box_corners(
         if scanned_ops >= 256 {
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(scanned_ops.max(1)).unwrap_or(u64::MAX),
+                util::sat_u64(scanned_ops.max(1)),
             );
             scanned_ops = 0;
         }
@@ -256,7 +256,7 @@ pub(super) fn evaluate_five_box_corners(
 
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(scanned_ops.max(1)).unwrap_or(u64::MAX),
+        util::sat_u64(scanned_ops.max(1)),
     );
 
     let mut best_idx = 0_usize;

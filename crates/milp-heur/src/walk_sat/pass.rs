@@ -397,10 +397,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
         || (ready_continuous && verify::pure_integer_rows_satisfied(km, &fallback, clock))
     {
         let already_tried = if in_loop_completion.is_some() {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(ncols.div_ceil(8).max(1));
             memo.tried_int_hashes
                 .contains(&verify::check::hash_int_columns(km, &fallback))
         } else {

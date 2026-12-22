@@ -1,6 +1,6 @@
 //! Trial bound-propagation committers, fixing-ratio gates, and neighborhood cut rows.
 
-use milp_core::{clock, domain, invariant, problem, space};
+use milp_core::{clock, domain, invariant, problem, space, util};
 use milp_exact::number;
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
@@ -80,7 +80,7 @@ impl UnfixedIntTracker {
 }
 
 pub(super) fn prop_budget_sub_ticks(km: &model::Model, heur_policy: &policy::HeurPolicy) -> u64 {
-    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
+    let nnz = util::sat_u64(km.total_nnz().max(1));
     let scaled_sub = clock::DetClock::work_units_to_sub_ticks((nnz / 2).max(1_024));
     let cap_eighth = heur_policy.submip.submip_work_cap.sub_ticks() / 8;
 
@@ -242,10 +242,8 @@ pub(super) fn meets_fixing_ratio(
     if total_ints == 0 {
         return false;
     }
-    let ratio_ppm = u128::from(u64::try_from(fixed_count).unwrap_or(0)).saturating_mul(1_000)
-        / u128::from(u64::try_from(total_ints).unwrap_or(1));
-
-    ratio_ppm >= u128::from(min_ratio_per_mille.get()) && fixed_count < total_ints
+    util::ratio_per_mille(fixed_count, total_ints) >= min_ratio_per_mille.get()
+        && fixed_count < total_ints
 }
 
 pub(super) fn build_binary_hamming_row(

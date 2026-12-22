@@ -2,7 +2,7 @@
 
 mod group;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, space, util};
 use milp_model::kernel;
 
 use super::coeff;
@@ -94,7 +94,7 @@ pub(super) fn index_clique_columns(
 ) -> Option<(ColumnCliqueIndex, ColumnIndexCoverage)> {
     clock.record(
         clock::CounterFamily::Detection,
-        u64::try_from(num_cols.div_ceil(8)).unwrap_or(u64::MAX),
+        util::sat_u64(num_cols.div_ceil(8)),
     );
     let mut col_cliques: ColumnCliqueIndex = vec![Vec::new(); num_cols];
     let mut coverage = ColumnIndexCoverage::Empty;
@@ -104,7 +104,7 @@ pub(super) fn index_clique_columns(
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(rec.members.len().div_ceil(8)).unwrap_or(u64::MAX),
+            util::sat_u64(rec.members.len().div_ceil(8)),
         );
         for m in &rec.members {
             if let Some(entries) = col_cliques.get_mut(m.column.slot()) {

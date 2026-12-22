@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, space};
+use milp_core::{clock, space, util};
 use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
 
@@ -104,7 +104,7 @@ pub(crate) fn run_set_cover_in_suite(
     clock.record(
         clock::CounterFamily::Scan,
         verify::objective_coeffs_ops(km, opts.active_slot)
-            .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX))
+            .saturating_add(util::sat_u64(ncols))
             .div_ceil(8)
             .max(1),
     );

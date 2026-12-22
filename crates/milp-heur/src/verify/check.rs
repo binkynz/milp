@@ -145,10 +145,7 @@ pub(crate) fn verify_full_i64_point_at(
     {
         return Ok(None);
     }
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(vals.len().div_ceil(8).max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(vals.len().div_ceil(8).max(1));
     let rationals: Vec<number::Rational> =
         vals.iter().copied().map(number::Rational::from).collect();
 

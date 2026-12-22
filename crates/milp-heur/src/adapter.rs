@@ -17,7 +17,7 @@ mod dispatch;
 
 use std::sync::Arc;
 
-use milp_core::clock;
+use milp_core::{clock, util};
 use milp_model::kernel::{regime, structure};
 use milp_model::policy;
 
@@ -86,10 +86,7 @@ impl RuleAdapter {
         // Preserve identical Scan charges for every rule while converting the
         // incumbent to `f64` only for diving rules that consume it.
         let inc_f64: Option<Vec<f64>> = input.incumbent.and_then(|vals| {
-            frame.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(vals.len().max(1)).unwrap_or(u64::MAX),
-            );
+            frame.record(clock::CounterFamily::Scan, util::sat_u64(vals.len().max(1)));
             matches!(self.rule, heur::RuleFamily::Dive(_)).then(|| {
                 vals.iter()
                     .map(|r| verify::rational_to_f64(r).unwrap_or(0.0))

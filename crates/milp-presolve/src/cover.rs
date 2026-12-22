@@ -13,7 +13,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 
 use super::math;
 
@@ -111,6 +111,6 @@ impl ProbeCost {
         let Some(remaining) = clock.frame_budget_remaining_sub_ticks() else {
             return true;
         };
-        avg.saturating_mul(u64::try_from(count).unwrap_or(u64::MAX)) <= remaining
+        avg.saturating_mul(util::sat_u64(count)) <= remaining
     }
 }

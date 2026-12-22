@@ -1,6 +1,6 @@
 //! Plateau escape strategies: implied-guard pairs, broken-row moves, and pool sampling.
 
-use milp_core::clock;
+use milp_core::{clock, util};
 
 use super::guard;
 use super::rows;
@@ -518,7 +518,7 @@ impl<'a> super::WalkSatState<'a> {
         if pool.len() <= super::JUMP_SAMPLE_SIZE {
             pool.iter().copied().for_each(&mut consider);
         } else {
-            let len = u64::try_from(pool.len()).unwrap_or(u64::MAX);
+            let len = util::sat_u64(pool.len());
             for _ in 0..super::JUMP_SAMPLE_SIZE {
                 let pick = usize::try_from(rng.next_bounded(len)).unwrap_or(0);
                 if let Some(&c) = pool.get(pick) {

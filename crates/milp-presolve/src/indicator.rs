@@ -21,7 +21,7 @@
 pub(super) mod retire;
 mod simplify;
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, space, util};
 use milp_model::policy;
 
 use super::{indicator_shadow, math, record, working};
@@ -115,7 +115,7 @@ fn resolve_fixed_triggers(
         };
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
+            util::sat_u64(ind.terms.len().saturating_add(1)),
         );
         progress |= apply_fixed_trigger_indicator(ws, i_idx, lit_val, working::RecordLog::Emit)?;
     }

@@ -13,10 +13,7 @@ pub(super) fn seed_dive_pseudocosts(
     let mut up_pc = vec![1.0_f64; ncols];
     let mut down_pc = vec![1.0_f64; ncols];
     // Two dense `ncols` prior fills.
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.saturating_mul(2).max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(ncols.saturating_mul(2).max(1));
 
     let Some(pc_table) = table else {
         return (up_pc, down_pc);

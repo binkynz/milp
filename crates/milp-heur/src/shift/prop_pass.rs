@@ -1,6 +1,6 @@
 //! Depth-bounded discrepancy propagation-fixing pass for shift-and-propagate.
 
-use milp_core::{clock, invariant, problem};
+use milp_core::{clock, invariant, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 
 use crate::verify;
@@ -214,10 +214,7 @@ fn fixing_order_into(
         .num_cols()
         .saturating_add(ordered.len().saturating_mul(sort_log).div_ceil(8))
         .max(1);
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ops).unwrap_or(u64::MAX),
-    );
+    frame.record(clock::CounterFamily::Scan, util::sat_u64(ops));
     let confidence = ctx.confidence_order;
     ordered.sort_unstable_by(|a, b| {
         let by_frac = if confidence {
@@ -417,7 +414,7 @@ fn run_fixing_descent(
             walk.scratch.deepest_vals.clone_from(walk.work_vals);
             walk.frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(walk.scratch.deepest_vals.len().max(1)).unwrap_or(u64::MAX),
+                util::sat_u64(walk.scratch.deepest_vals.len().max(1)),
             );
         }
         let mut resumed = false;

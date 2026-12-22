@@ -189,10 +189,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         } else {
             let eval_boxes = if solved {
                 let boxes = cur_trail.boxes().to_vec();
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(boxes.len()).unwrap_or(u64::MAX),
-                );
+                clock.record_scan(boxes.len());
                 boxes
             } else if let Some(snap) = best_partial {
                 snap.boxes
@@ -368,7 +365,7 @@ mod tests {
                 assert_eq!(snap.boxes.as_slice(), cur.boxes());
             }
             // One fresh entry per decision: refresh work equals the descent depth.
-            assert_eq!(descent_ops, u64::try_from(cols.len()).unwrap_or(u64::MAX));
+            assert_eq!(descent_ops, milp_core::util::sat_u64(cols.len()));
         }
     }
 

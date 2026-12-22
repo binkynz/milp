@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 
 use super::super::{record, working};
 use super::implications;
@@ -75,7 +75,7 @@ pub(crate) fn pair_complementary_branches(
         }
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(one_count.saturating_add(zero_count)).unwrap_or(u64::MAX),
+            util::sat_u64(one_count.saturating_add(zero_count)),
         );
 
         let mut one_bounds = implications::collect_singleton_implications(ws, &bucket.ones);

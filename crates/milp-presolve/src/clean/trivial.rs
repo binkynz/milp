@@ -15,20 +15,14 @@ pub(super) fn eliminate_trivial_columns(
     }
     let mut progress = false;
     let n = ws.cols.boxes.len();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(n.div_ceil(8).max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(n.div_ceil(8).max(1));
     let mut col_touched = vec![false; n];
     for (r_idx, row) in ws.form.rows.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(false);
         }
         if row.live {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(row.terms.len().div_ceil(8).max(1));
             for &(s, a) in &row.terms {
                 if a != 0
                     && let Some(f) = col_touched.get_mut(s as usize)
@@ -69,10 +63,7 @@ pub(super) fn eliminate_trivial_columns(
             return Ok(false);
         }
         if card.live {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(card.columns.len().div_ceil(8).max(1)).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(card.columns.len().div_ceil(8).max(1));
             for &s in &card.columns {
                 if let Some(f) = col_touched.get_mut(s as usize) {
                     *f = true;

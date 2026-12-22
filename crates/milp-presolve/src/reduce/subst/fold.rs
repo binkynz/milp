@@ -147,10 +147,7 @@ fn collect_open_fold_incidents(
     clock: &mut clock::DetClock,
 ) -> Option<FoldIncidents> {
     let inc = ws.inc.row_inc.get(col_idx)?;
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(inc.len().max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(inc.len().max(1));
     let mut first: Option<RowIncident> = None;
     let mut second: Option<RowIncident> = None;
     for &r_idx in inc {

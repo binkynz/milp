@@ -361,10 +361,7 @@ pub(crate) fn run_dep_graph_in_suite(
             cur_trail.rollback_to(root_mark);
             prop.rollback_to(root_prop_mark);
             prop.record_pending_work(clock);
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(undone.max(1)).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(undone.max(1));
         }
 
         if clock.is_frame_expired() {

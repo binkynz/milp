@@ -494,3 +494,80 @@ fn from_split_round_trips_and_matches_wide_sum() {
         }
     }
 }
+
+#[test]
+fn narrow_fast_paths_agree_at_signed_boundaries() {
+    use crate::integer::{self, Integer as _};
+
+    let vals = [
+        0_i128,
+        1,
+        -1,
+        i128::from(i64::MIN),
+        i128::from(i64::MAX),
+        i128::from(u64::MAX),
+        -i128::from(u64::MAX),
+        i128::MIN,
+        i128::MAX,
+    ];
+    for &a in &vals {
+        let wa = wide::Wide::from_i128(a);
+        assert_eq!(
+            wa.checked_neg(),
+            a.checked_neg()
+                .map(wide::Wide::from_i128)
+                .or_else(|| { wide::Wide::ZERO.checked_sub(wa) })
+        );
+        for bits in [0_u32, 1, 63, 64, 65, 127, 128] {
+            let expected = if bits == 0 {
+                a
+            } else if bits < 128 {
+                a >> bits
+            } else if a < 0 {
+                -1
+            } else {
+                0
+            };
+            assert_eq!(wa.floor_shr(bits), wide::Wide::from_i128(expected));
+        }
+        for &d in &[1_i128, -1, 2, -2, 6, -6, 3, -3, 17, -17, 1_000_003] {
+            let wd = wide::Wide::from_i128(d);
+            let div = integer::Divisor::new(&wd).unwrap();
+            let ab = num_bigint::BigInt::from(a);
+            let db = num_bigint::BigInt::from(d);
+            let exact = ((&ab % &db) == num_bigint::BigInt::from(0_i32)).then(|| {
+                let q = &ab / &db;
+                i128::try_from(&q).map_or_else(
+                    |_| wide::Wide::from_i128(i128::MIN).checked_neg().unwrap(),
+                    wide::Wide::from_i128,
+                )
+            });
+            assert_eq!(div.exact(&wa), exact, "{a}/{d}");
+            assert_eq!(div.exact_bareiss(&wa), exact, "bareiss {a}/{d}");
+        }
+        for &b in &vals {
+            let wb = wide::Wide::from_i128(b);
+            let got = wa.checked_mul(wb).unwrap();
+            let expected = num_bigint::BigInt::from(a) * num_bigint::BigInt::from(b);
+            assert_eq!(got.to_i128(), i128::try_from(&expected).ok(), "{a}*{b}");
+            if let Some(s) = a.checked_add(b) {
+                assert_eq!(wa.checked_add(wb), Some(wide::Wide::from_i128(s)));
+            }
+            if let Some(diff) = a.checked_sub(b) {
+                assert_eq!(wa.checked_sub(wb), Some(wide::Wide::from_i128(diff)));
+            }
+        }
+    }
+    assert_eq!(
+        wide::Wide::from_i128(i128::MIN).exact_div_odd_u64(3, integer::inv_mod_2_64(3)),
+        None
+    );
+    assert_eq!(
+        wide::Wide::from_i128((1_i128 << 65) - 3).exact_div_odd_u64(3, integer::inv_mod_2_64(3)),
+        None
+    );
+    assert_eq!(
+        wide::Wide::from_i128(i128::MIN).exact_div_odd_u64(1, 1),
+        Some(wide::Wide::from_i128(i128::MIN))
+    );
+}

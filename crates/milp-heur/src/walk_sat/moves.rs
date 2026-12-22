@@ -3,7 +3,7 @@
 mod cutoff_delta;
 mod delta;
 
-use milp_core::clock;
+use milp_core::{clock, util};
 
 use super::rows;
 use super::scoring;
@@ -357,7 +357,7 @@ impl<'a> super::WalkSatState<'a> {
         let cover = &mut self.scratch.hub_cover;
         let reverse = self.prob.guard.reverse.as_slice();
         let is_hub = self.prob.guard.is_hub.as_slice();
-        let mut ops = u64::try_from(cover.touched.len()).unwrap_or(u64::MAX);
+        let mut ops = util::sat_u64(cover.touched.len());
         for &p in &cover.touched {
             if let (Some(w), Some(l)) = (cover.weight.get_mut(p), cover.last_row.get_mut(p)) {
                 *w = 0;

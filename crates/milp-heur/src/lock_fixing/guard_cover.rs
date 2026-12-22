@@ -1,6 +1,6 @@
 //! Guard-to-hub clique coverage tracker for lock-based fixing heuristics.
 
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 use milp_model::kernel::{model, structure, trail};
 
 use crate::verify;
@@ -318,7 +318,7 @@ impl GuardCoverTracker {
             }
         }
 
-        u64::try_from(touched).unwrap_or(u64::MAX)
+        util::sat_u64(touched)
     }
 
     pub(super) fn on_rollback(&mut self, new_len: usize) {

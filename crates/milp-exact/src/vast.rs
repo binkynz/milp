@@ -193,6 +193,7 @@ impl Vast {
         })
     }
 
+    #[inline]
     pub(super) fn add_signed(&self, other: &Vast, other_neg: bool) -> Option<Vast> {
         if self.len == 0 {
             return Vast::from_mag(
@@ -235,6 +236,37 @@ impl Vast {
                 } else {
                     Sign::from_negative(other_neg)
                 },
+            });
+        }
+        if self.len <= 2 && other.len <= 2 {
+            let a = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
+            let b = u128::from(other.limbs[0]) | (u128::from(other.limbs[1]) << 64);
+            let (mag, neg, carry) = if self_neg == other_neg {
+                let (sum, ov) = a.overflowing_add(b);
+                (sum, self_neg, ov)
+            } else if a >= b {
+                (a - b, self_neg, false)
+            } else {
+                (b - a, other_neg, false)
+            };
+            if mag == 0 && !carry {
+                return Some(Vast::ZERO);
+            }
+            let mut limbs = [0_u64; LIMBS];
+            limbs[0] = mag as u64;
+            limbs[1] = (mag >> 64) as u64;
+            let len = if carry {
+                limbs[2] = 1;
+                3
+            } else if limbs[1] != 0 {
+                2
+            } else {
+                1
+            };
+            return Some(Vast {
+                limbs,
+                len,
+                sign: Sign::from_negative(neg),
             });
         }
         if self_neg == other_neg {

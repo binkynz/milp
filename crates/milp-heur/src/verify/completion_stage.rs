@@ -4,7 +4,7 @@ pub(crate) mod setup;
 pub(crate) mod skeleton;
 mod working;
 
-use milp_core::clock;
+use milp_core::{clock, util};
 use milp_model::kernel::model;
 use milp_model::policy;
 
@@ -18,7 +18,7 @@ pub(super) fn completion_budgets(
     work_cap_override_sub: Option<u64>,
 ) -> (clock::QuantizedCap, u32) {
     let default_work_cap = || {
-        let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
+        let nnz = util::sat_u64(km.total_nnz().max(1));
         let work_wu = nnz.saturating_mul(64).max(16_384);
         clock::QuantizedCap::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(work_wu))
     };

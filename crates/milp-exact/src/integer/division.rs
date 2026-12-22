@@ -160,7 +160,11 @@ impl<I: super::Integer> super::Divisor<I> {
     }
 
     /// Returns `numerator / divisor` when exact, verified by full multiplication.
+    #[inline]
     pub fn exact(&self, numerator: &I) -> Option<I> {
+        if let Some(fast) = self.fast_exact(numerator) {
+            return fast;
+        }
         let (shifted, quotient) = self.quotient_candidate(numerator)?;
         let Some(quotient) = quotient else {
             return Some(shifted);
@@ -171,7 +175,11 @@ impl<I: super::Integer> super::Divisor<I> {
     /// Exact division specialized for Bareiss steps where Sylvester's identity guarantees
     /// divisibility: verifies in `O(L)` modulo `2^61 - 1` and falls back to full multiplication on
     /// mismatch.
+    #[inline]
     pub fn exact_bareiss(&self, numerator: &I) -> Option<I> {
+        if let Some(fast) = self.fast_exact(numerator) {
+            return fast;
+        }
         let (shifted, quotient) = self.quotient_candidate(numerator)?;
         let Some(quotient) = quotient else {
             return Some(shifted);
@@ -185,10 +193,40 @@ impl<I: super::Integer> super::Divisor<I> {
     }
 
     #[inline]
-    fn quotient_candidate(&self, numerator: &I) -> Option<(I, Option<I>)> {
+    fn fast_exact(&self, numerator: &I) -> Option<Option<I>> {
         if *numerator == I::ZERO {
-            return Some((I::ZERO, None));
+            return Some(Some(I::ZERO));
         }
+        if let Some((d, inv, neg)) = self.odd_u64 {
+            let q = if self.twos == 0 {
+                match numerator.exact_div_odd_u64(d, inv) {
+                    Some(q) => q,
+                    None => return Some(None),
+                }
+            } else {
+                if numerator.trailing_zeros() < self.twos {
+                    return Some(None);
+                }
+                match numerator.floor_shr(self.twos).exact_div_odd_u64(d, inv) {
+                    Some(q) => q,
+                    None => return Some(None),
+                }
+            };
+            return Some(if neg { q.checked_neg() } else { Some(q) });
+        }
+        if self.twos == 0 {
+            if self.odd == I::ONE {
+                return Some(Some(*numerator));
+            }
+            if self.odd == I::from_i128(-1) {
+                return Some(numerator.checked_neg());
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn quotient_candidate(&self, numerator: &I) -> Option<(I, Option<I>)> {
         let shifted = if self.twos == 0 {
             *numerator
         } else {
@@ -197,11 +235,6 @@ impl<I: super::Integer> super::Divisor<I> {
             }
             numerator.floor_shr(self.twos)
         };
-        if let Some((d, inv, neg)) = self.odd_u64 {
-            let q = shifted.exact_div_odd_u64(d, inv)?;
-            let signed = if neg { q.checked_neg()? } else { q };
-            return Some((signed, None));
-        }
         if self.odd == I::ONE {
             return Some((shifted, None));
         }

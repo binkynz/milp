@@ -254,10 +254,7 @@ pub(super) fn open_integer_columns(
     cur_trail: &trail::Trail,
     clock: &mut clock::DetClock,
 ) -> Vec<usize> {
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(km.num_cols().max(1));
     km.columns()
         .iter()
         .enumerate()
@@ -416,10 +413,7 @@ pub(super) fn collect_branch_candidates(
     }
     // One op per open column inspected (box and fractionality test) plus one per fractional
     // candidate scored and pushed.
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(inspected.saturating_add(choices.len()).max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(inspected.saturating_add(choices.len()).max(1));
 
     choices
 }

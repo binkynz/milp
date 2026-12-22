@@ -1,6 +1,6 @@
 //! Two-opt escapes, objective polishing, and out-of-range integer perturbation.
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_model::kernel::model;
 
 use super::scoring;
@@ -156,7 +156,7 @@ impl<'a> super::WalkSatState<'a> {
         let nnz_wu = u64::try_from(km.total_nnz().max(1))
             .unwrap_or(u64::MAX)
             .saturating_mul(2);
-        let col_wu = u64::try_from(km.num_cols().max(1)).unwrap_or(u64::MAX) / 4;
+        let col_wu = util::sat_u64(km.num_cols().max(1)) / 4;
         let scaled = clock::DetClock::work_units_to_sub_ticks(nnz_wu.max(col_wu).max(2_048));
         let cap_sub = frame
             .budget_remaining_sub_ticks()

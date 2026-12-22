@@ -1,4 +1,4 @@
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_model::kernel::{model, structure};
 use milp_model::policy;
 
@@ -1582,7 +1582,7 @@ fn idle_rule_counts_sweeps_of_movable_columns_or_rows_across_ladder() {
                     super::JUMP_BREAKOUT_PATIENCE,
                 );
                 let horizon = u64::try_from(super::JUMP_BREAKOUT_PATIENCE * 2).unwrap_or(0);
-                let sweep = u64::try_from(movable.min(rows)).unwrap_or(u64::MAX);
+                let sweep = util::sat_u64(movable.min(rows));
                 let steps = sweep * sweeps + horizon;
                 assert_eq!(rule.idle_steps, steps, "movable={movable} rows={rows}");
                 // Step clause: idle exactly after `sweeps` sweeps without progress.

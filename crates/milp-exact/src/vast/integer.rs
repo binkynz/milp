@@ -138,6 +138,36 @@ impl integer::Integer for super::Vast {
                 sign: super::Sign::from_negative(negative),
             });
         }
+        if used_first == 1 && used_second == 2 {
+            let a = u128::from(self.limbs[0]);
+            let p0 = a * u128::from(other.limbs[0]);
+            let p1 = a * u128::from(other.limbs[1]) + (p0 >> 64);
+            let mut limbs = [0_u64; super::LIMBS];
+            limbs[0] = p0 as u64;
+            limbs[1] = p1 as u64;
+            limbs[2] = (p1 >> 64) as u64;
+            let len = if limbs[2] != 0 { 3 } else { 2 };
+            return Some(super::Vast {
+                limbs,
+                len,
+                sign: super::Sign::from_negative(negative),
+            });
+        }
+        if used_first == 2 && used_second == 1 {
+            let b = u128::from(other.limbs[0]);
+            let p0 = u128::from(self.limbs[0]) * b;
+            let p1 = u128::from(self.limbs[1]) * b + (p0 >> 64);
+            let mut limbs = [0_u64; super::LIMBS];
+            limbs[0] = p0 as u64;
+            limbs[1] = p1 as u64;
+            limbs[2] = (p1 >> 64) as u64;
+            let len = if limbs[2] != 0 { 3 } else { 2 };
+            return Some(super::Vast {
+                limbs,
+                len,
+                sign: super::Sign::from_negative(negative),
+            });
+        }
         if used_first + used_second - 2 >= super::LIMBS {
             return None;
         }
@@ -321,8 +351,14 @@ impl integer::Integer for super::Vast {
 
     #[inline]
     fn trailing_zeros(&self) -> u32 {
-        let mut zeros = 0;
-        for &limb in self.limbs.iter().take(usize::from(self.len)) {
+        if self.len == 0 {
+            return super::Vast::BITS;
+        }
+        if self.limbs[0] != 0 {
+            return self.limbs[0].trailing_zeros();
+        }
+        let mut zeros = 64;
+        for &limb in self.limbs.iter().take(usize::from(self.len)).skip(1) {
             if limb != 0 {
                 return zeros + limb.trailing_zeros();
             }
@@ -337,6 +373,7 @@ impl integer::Integer for super::Vast {
     }
 
     // Arithmetic shift, so the result is the floor of self / 2^bits.
+    #[inline]
     fn floor_shr(&self, bits: u32) -> super::Vast {
         if bits == 0 || self.len == 0 {
             return *self;
@@ -346,6 +383,43 @@ impl integer::Integer for super::Vast {
                 super::Vast::from_i128(-1)
             } else {
                 super::Vast::ZERO
+            };
+        }
+        if self.len == 1 {
+            let mag = self.limbs[0];
+            let (q, dropped) = if bits < 64 {
+                (mag >> bits, (mag & ((1_u64 << bits) - 1)) != 0)
+            } else {
+                (0, true)
+            };
+            let rounded = q + u64::from(self.sign.is_negative() && dropped);
+            if rounded == 0 {
+                return super::Vast::ZERO;
+            }
+            let mut limbs = [0_u64; super::LIMBS];
+            limbs[0] = rounded;
+            return super::Vast {
+                limbs,
+                len: 1,
+                sign: self.sign,
+            };
+        }
+        if self.len == 2 && bits < 128 {
+            let mag = u128::from(self.limbs[0]) | (u128::from(self.limbs[1]) << 64);
+            let q = mag >> bits;
+            let dropped = (mag & ((1_u128 << bits) - 1)) != 0;
+            let rounded = q + u128::from(self.sign.is_negative() && dropped);
+            if rounded == 0 {
+                return super::Vast::ZERO;
+            }
+            let mut limbs = [0_u64; super::LIMBS];
+            limbs[0] = rounded as u64;
+            limbs[1] = (rounded >> 64) as u64;
+            let len = if limbs[1] != 0 { 2 } else { 1 };
+            return super::Vast {
+                limbs,
+                len,
+                sign: self.sign,
             };
         }
         let (mut shifted, mut len, dropped) =
@@ -475,6 +549,40 @@ impl integer::Integer for super::Vast {
         }
         if divisor == 1 {
             return Some(*self);
+        }
+        if self.len == 1 {
+            let lo = self.limbs[0];
+            let q = lo.wrapping_mul(inv);
+            if (u128::from(q) * u128::from(divisor)) >> 64 != 0 {
+                return None;
+            }
+            let mut limbs = [0_u64; super::LIMBS];
+            limbs[0] = q;
+            return Some(super::Vast {
+                limbs,
+                len: 1,
+                sign: self.sign,
+            });
+        }
+        if self.len == 2 {
+            let d = u128::from(divisor);
+            let q0 = self.limbs[0].wrapping_mul(inv);
+            let b0 = ((u128::from(q0) * d) >> 64) as u64;
+            let (diff1, b1) = self.limbs[1].overflowing_sub(b0);
+            let q1 = diff1.wrapping_mul(inv);
+            let b_top = ((u128::from(q1) * d) >> 64) as u64 + u64::from(b1);
+            if b_top != 0 {
+                return None;
+            }
+            let mut limbs = [0_u64; super::LIMBS];
+            limbs[0] = q0;
+            limbs[1] = q1;
+            let len = if q1 != 0 { 2 } else { 1 };
+            return Some(super::Vast {
+                limbs,
+                len,
+                sign: self.sign,
+            });
         }
         let (out, q_len) =
             limb::Limbs::exact_div_odd_u64(&self.limbs, usize::from(self.len), divisor, inv)?;

@@ -341,7 +341,7 @@ pub fn rational_to_f64(value: &number::Rational) -> Option<f64> {
 #[cfg(test)]
 mod tests {
 
-    use milp_core::{clock, problem};
+    use milp_core::{clock, problem, util};
     use milp_exact::number;
     use milp_model::kernel::model;
     use milp_model::policy;
@@ -381,7 +381,7 @@ mod tests {
         for n in [64_usize, 1_024, 16_384] {
             let km = knapsack_rows_model(n);
             let cap = super::completion_stage::setup::initial_propagation_cap_sub_ticks(&clk, &km);
-            let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
+            let nnz = util::sat_u64(km.total_nnz());
             let rows_cols = u64::try_from(km.columns().len().saturating_mul(2)).unwrap_or(0);
             let sweep = clk.weights().charge_for(
                 clock::CounterFamily::Propagation,

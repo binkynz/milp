@@ -1,6 +1,6 @@
 //! Row tracking, jump-score pool, guard edge metadata, and stamp-set structures.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_model::kernel::{model, trail};
 
 use super::scoring;
@@ -36,8 +36,8 @@ impl IdleRule {
         idle_sweeps: u64,
         breakout_patience: usize,
     ) -> Self {
-        let sweep_steps = u64::try_from(movable_count.min(row_count).max(1)).unwrap_or(u64::MAX);
-        let escape_horizon = u64::try_from(breakout_patience.saturating_mul(2)).unwrap_or(u64::MAX);
+        let sweep_steps = util::sat_u64(movable_count.min(row_count).max(1));
+        let escape_horizon = util::sat_u64(breakout_patience.saturating_mul(2));
         let idle_steps = sweep_steps
             .saturating_mul(idle_sweeps.max(1))
             .saturating_add(escape_horizon);

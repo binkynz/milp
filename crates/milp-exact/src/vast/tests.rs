@@ -391,3 +391,68 @@ fn wrapping_mul_low_agrees_with_big_integers() {
         );
     }
 }
+
+#[test]
+fn one_and_two_limb_fast_paths_agree_with_big_integers() {
+    let vals = [
+        0_i128,
+        1,
+        -1,
+        i128::from(u64::MAX),
+        -i128::from(u64::MAX),
+        (1_i128 << 64) + 17,
+        -((1_i128 << 64) + 17),
+        i128::MAX,
+        i128::MIN,
+    ];
+    for &a in &vals {
+        let va = vast_mod::Vast::from_i128(a);
+        assert_eq!(
+            va.trailing_zeros(),
+            if a == 0 { 3584 } else { a.trailing_zeros() }
+        );
+        for bits in [0_u32, 1, 63, 64, 65, 127, 128] {
+            let expected = if bits == 0 {
+                a
+            } else if bits < 128 {
+                a >> bits
+            } else if a < 0 {
+                -1
+            } else {
+                0
+            };
+            assert_eq!(
+                va.floor_shr(bits),
+                vast_mod::Vast::from_i128(expected),
+                "{a} >> {bits}"
+            );
+        }
+        for &b in &vals {
+            let vb = vast_mod::Vast::from_i128(b);
+            assert_eq!(
+                big(va.checked_add(&vb).unwrap()),
+                num_bigint::BigInt::from(a) + num_bigint::BigInt::from(b),
+                "{a}+{b}"
+            );
+            assert_eq!(
+                big(va.checked_sub(&vb).unwrap()),
+                num_bigint::BigInt::from(a) - num_bigint::BigInt::from(b),
+                "{a}-{b}"
+            );
+            assert_eq!(
+                big(va.checked_mul(&vb).unwrap()),
+                num_bigint::BigInt::from(a) * num_bigint::BigInt::from(b),
+                "{a}*{b}"
+            );
+        }
+        for &d in &[1_i128, -1, 2, -2, 6, -6, 3, -3, 17, -17, 1_000_003] {
+            let vd = vast_mod::Vast::from_i128(d);
+            let div = integer::Divisor::new(&vd).unwrap();
+            let ab = num_bigint::BigInt::from(a);
+            let db = num_bigint::BigInt::from(d);
+            let exact = ((&ab % &db) == num_bigint::BigInt::from(0_i32)).then(|| &ab / &db);
+            assert_eq!(div.exact(&va).map(big), exact, "{a}/{d}");
+            assert_eq!(div.exact_bareiss(&va).map(big), exact, "bareiss {a}/{d}");
+        }
+    }
+}

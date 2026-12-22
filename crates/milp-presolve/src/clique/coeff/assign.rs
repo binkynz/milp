@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_model::kernel;
 
 use super::super::tighten;
@@ -78,7 +78,7 @@ pub(super) fn assign_row_clique_groups_into(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return false;
         }
-        let cost = u64::try_from(entries.len().div_ceil(8)).unwrap_or(u64::MAX);
+        let cost = util::sat_u64(entries.len().div_ceil(8));
         scratch.per_term_charges.push(cost);
         clock.record(clock::CounterFamily::Detection, cost);
         if let Some(id) = row_orig_id {

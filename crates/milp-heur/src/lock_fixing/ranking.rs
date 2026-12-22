@@ -1,6 +1,6 @@
 //! Column ordering metrics and partial-assignment repair helpers for lock fixing.
 
-use milp_core::{clock, domain, invariant, problem};
+use milp_core::{clock, domain, invariant, problem, util};
 use milp_model::kernel::{model, propagation, structure, trail};
 
 use crate::verify;
@@ -23,7 +23,7 @@ pub(super) fn compute_order_metrics(
     clock.record(
         clock::CounterFamily::Scan,
         verify::objective_coeffs_ops(km, active_slot)
-            .saturating_add(u64::try_from(ncols.saturating_mul(7)).unwrap_or(u64::MAX)),
+            .saturating_add(util::sat_u64(ncols.saturating_mul(7))),
     );
 
     let mut has_nonzero_int_cost = false;
@@ -34,10 +34,7 @@ pub(super) fn compute_order_metrics(
         }
         col_ops = col_ops.saturating_add(1);
         if col_ops >= 64 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(col_ops).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(col_ops);
             col_ops = 0;
         }
         if spec.integrality == problem::column::Integrality::Integer
@@ -52,14 +49,11 @@ pub(super) fn compute_order_metrics(
             .saturating_add(km.col_indicator_payload_entries(spec.id).len())
             .saturating_add(km.col_cardinality_slots(spec.id).len());
         if let Some(slot) = unweighted_deg.get_mut(c) {
-            *slot = u64::try_from(deg).unwrap_or(u64::MAX);
+            *slot = util::sat_u64(deg);
         }
     }
     if col_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(col_ops).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(col_ops);
     }
 
     let mut two_var_rows: Vec<(usize, usize)> = Vec::new();
@@ -187,7 +181,7 @@ pub(super) fn compute_order_metrics(
             );
             row_ops = 0;
         }
-        let card_couple = u64::try_from(cols_slice.len().saturating_mul(4)).unwrap_or(u64::MAX);
+        let card_couple = util::sat_u64(cols_slice.len().saturating_mul(4));
         for &col in cols_slice {
             let slot_idx = col.slot();
             if let Some(cell) = row_deg.get_mut(slot_idx) {
@@ -225,7 +219,7 @@ pub(super) fn compute_order_metrics(
             );
             row_ops = 0;
         }
-        let ind_couple = u64::try_from(terms.len().saturating_mul(2).max(2)).unwrap_or(u64::MAX);
+        let ind_couple = util::sat_u64(terms.len().saturating_mul(2).max(2));
         if let Some(cell) = row_deg.get_mut(ind.literal.slot()) {
             *cell = cell.saturating_add(2);
         }
@@ -292,10 +286,7 @@ pub(super) fn rank_free_integers_into(
         }
         ops = ops.saturating_add(1);
         if ops >= 64 {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(ops).unwrap_or(u64::MAX),
-            );
+            clock.record_scan(ops);
             ops = 0;
         }
         if spec.integrality != problem::column::Integrality::Integer {
@@ -345,15 +336,12 @@ pub(super) fn rank_free_integers_into(
         });
     }
     if ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ops).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(ops);
     }
 
     rank_keys.sort_unstable();
     // Comparison sort (`len * ceil(log2 len)` key compares) plus the slot projection.
-    let ranked_len = u64::try_from(rank_keys.len()).unwrap_or(u64::MAX);
+    let ranked_len = util::sat_u64(rank_keys.len());
     clock.record(
         clock::CounterFamily::Scan,
         ranked_len
@@ -553,7 +541,7 @@ pub(super) fn projected_overrun(spent: u64, fixed: usize, free: usize, budget: u
 }
 
 pub(super) fn usize_ops(count: usize) -> u64 {
-    u64::try_from(count).unwrap_or(u64::MAX)
+    util::sat_u64(count)
 }
 
 pub(super) fn usize_u128(count: usize) -> u128 {

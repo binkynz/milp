@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_exact::integer;
 
 use crate::{math, record, replay, working};
@@ -34,7 +34,7 @@ pub(crate) fn merge_parallel_rows(
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
+            util::sat_u64(row.terms.len()),
         );
         if let Some((sig, entry)) = normalized_row_signature(&row.terms, r_idx) {
             buckets.entry(sig).or_default().push(entry);
