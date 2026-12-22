@@ -310,13 +310,16 @@ fn verify_replay_with_config_inner(
                 ops::replay_bound_substituted(&mut ws, *column, *row, clock, idx)?;
             }
             record::Record::RowRemoved { row } => {
-                if let Some(&r_idx) = ws
+                let Some(&r_idx) = ws
                     .form
                     .orig_row_map
                     .get(row.slot())
                     .and_then(|o| o.as_ref())
-                {
-                    ws.retire_row(r_idx);
+                else {
+                    return Err(ReplayError::InvalidRecord { index: idx });
+                };
+                if !ws.retire_row(r_idx) {
+                    return Err(ReplayError::InvalidRecord { index: idx });
                 }
             }
             record::Record::RowMerged { into, absorbed } => {
@@ -2018,5 +2021,73 @@ mod tests {
             .expect("expired outer frame must not turn valid Substituted into InvalidRecord");
         assert_eq!(rep.records_checked, 1);
         assert!(frame.clock_mut().spent_sub_ticks() > 0);
+    }
+
+    #[test]
+    fn row_removed_rejects_unmapped_or_non_linear_row() {
+        let mut b = problem::builder::Builder::new();
+        let lit = b.add_binary().expect("lit");
+        let x = b.add_integer(0, 5).expect("x");
+        let y = b.add_integer(0, 5).expect("y");
+        let ind = b
+            .add_indicator(
+                lit,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                vec![(x, 1)],
+                problem::scalar::LinearRange::le(3),
+                origin(98),
+            )
+            .expect("ind");
+        let card = b
+            .add_cardinality(
+                vec![lit],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                origin(99),
+            )
+            .expect("card");
+        let r0 = b
+            .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(8), origin(100))
+            .expect("r0");
+        let r1 = b
+            .add_linear_domain(vec![(x, 1), (y, 1)], domain::Range::AtMost(6), origin(101))
+            .expect("r1");
+        b.objective(vec![(lit, 1), (x, 1), (y, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        for bad_row in [ind, card, problem::constraint::Id::new(99)] {
+            let recs = [record::Record::RowRemoved { row: bad_row }];
+            let mut clk = test_clock();
+            assert!(matches!(
+                super::verify_replay(&prob, &recs, None, &mut clk),
+                Err(super::ReplayError::InvalidRecord { index: 0 })
+            ));
+        }
+
+        // Duplicate RowRemoved on the same linear row must be rejected.
+        let dup_recs = [
+            record::Record::RowRemoved { row: r0 },
+            record::Record::RowRemoved { row: r0 },
+        ];
+        let mut clk_dup = test_clock();
+        assert!(matches!(
+            super::verify_replay(&prob, &dup_recs, None, &mut clk_dup),
+            Err(super::ReplayError::InvalidRecord { index: 1 })
+        ));
+
+        // Post-merge RowRemoved on an already-absorbed linear row must be rejected.
+        let post_merge_recs = [
+            record::Record::RowMerged {
+                into: r0,
+                absorbed: r1,
+            },
+            record::Record::RowRemoved { row: r1 },
+        ];
+        let mut clk_merge = test_clock();
+        assert!(matches!(
+            super::verify_replay(&prob, &post_merge_recs, None, &mut clk_merge),
+            Err(super::ReplayError::InvalidRecord { index: 1 })
+        ));
     }
 }

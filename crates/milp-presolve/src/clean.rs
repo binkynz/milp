@@ -59,7 +59,7 @@ pub fn run(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(false);
         }
-        any_change |= trivial::eliminate_trivial_columns(ws, acceptance, cancel, clock);
+        any_change |= trivial::eliminate_trivial_columns(ws, acceptance, cancel, clock)?;
 
         if !any_change && ws.dirty.dirty_rows.is_empty() {
             break;

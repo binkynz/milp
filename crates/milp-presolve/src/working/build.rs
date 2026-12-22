@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, invariant, problem, space};
 use milp_model::kernel;
 
 use super::super::{math, record};
@@ -163,13 +163,19 @@ impl super::Working {
                 }
                 problem::constraint::ConstraintKind::Cardinality(card) => {
                     terms_seen = terms_seen.saturating_add(card.columns().len());
-                    let mut cols: Vec<u32> = card
-                        .columns()
-                        .iter()
-                        .filter_map(|c| u32::try_from(c.slot()).ok())
-                        .collect();
+                    let mut cols = Vec::with_capacity(card.columns().len());
+                    for c in card.columns() {
+                        cols.push(
+                            u32::try_from(c.slot())
+                                .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+                        );
+                    }
                     cols.sort_unstable();
-                    cols.dedup();
+                    if cols.windows(2).any(|pair| matches!(pair, [a, b] if a == b)) {
+                        return Err(record::PresolveError::Invariant(invariant::Error::new(
+                            &"working::build::duplicate_cardinality_column",
+                        )));
+                    }
                     let k_idx = cardinalities.len();
                     for &slot in &cols {
                         if let Some(list) = card_inc.get_mut(slot as usize) {
@@ -186,7 +192,11 @@ impl super::Working {
                         orig_id: Some(cid),
                     });
                 }
-                _ => {}
+                _ => {
+                    return Err(record::PresolveError::Invariant(invariant::Error::new(
+                        &"working::build::unsupported_constraint_kind",
+                    )));
+                }
             }
         }
 
@@ -289,5 +299,49 @@ impl super::Working {
         };
         ws.recompute_locks(problem, clock);
         Ok(ws)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+
+    use super::super::super::{record, working};
+
+    #[test]
+    fn from_problem_rejects_duplicate_cardinality_columns() {
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let col = problem::column::Column::new(
+            domain::Bounds::new(0, 1).expect("binary bounds"),
+            problem::column::Integrality::Integer,
+        );
+        let c0 = problem::column::Id::new(0);
+        let con = problem::constraint::Constraint::cardinality(
+            problem::constraint::CardinalityConstraint::new(
+                vec![c0, c0],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+            ),
+            tag,
+        );
+        let prob = problem::Problem::new(
+            problem::column::Columns::new(vec![col]),
+            problem::constraint::Constraints::new(vec![con]),
+            problem::objective::Objectives::new(
+                vec![problem::objective::Objective::new(vec![(c0, 1)])],
+                Vec::new(),
+            ),
+            problem::metadata::TieOrder::new(Vec::new()),
+            problem::metadata::PriorityOrder::new(vec![None], None),
+            problem::metadata::Annotations::new(Vec::new()),
+        );
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let err = working::Working::from_problem(&prob, None, &mut clk)
+            .err()
+            .expect("expected invariant error");
+        assert!(
+            matches!(&err, record::PresolveError::Invariant(inner) if inner.at() == "working::build::duplicate_cardinality_column"),
+            "unexpected error: {err:?}"
+        );
     }
 }

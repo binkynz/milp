@@ -126,9 +126,9 @@ pub fn emit_reduced(
                 &"emit::referenced_eliminated_col",
             )));
         }
-        let is_fixed_open = ws
-            .fixed_value(u32::try_from(slot).unwrap_or(u32::MAX))
-            .is_some()
+        let slot_u32 =
+            u32::try_from(slot).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+        let is_fixed_open = ws.fixed_value(slot_u32).is_some()
             && !is_referenced
             && ws.cols.col_guards.get(slot).copied() == Some(working::Guard::Open)
             && !ws.cols.level_cols.get(slot).copied().unwrap_or(false);
@@ -212,14 +212,18 @@ pub fn emit_reduced(
             }
             continue;
         }
-        let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
-        let val = ws.fixed_value(slot_u32).unwrap_or(0);
-        let fixings = &ws.xform.col_fixings;
-        let fixing = fixings
-            .get(slot)
-            .copied()
-            .flatten()
-            .unwrap_or(record::Fixing::Dual);
+        let slot_u32 =
+            u32::try_from(slot).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+        let val = ws
+            .fixed_value(slot_u32)
+            .ok_or(record::PresolveError::Invariant(invariant::Error::new(
+                &"emit::unfixed_eliminated_col",
+            )))?;
+        let fixing = ws.xform.col_fixings.get(slot).copied().flatten().ok_or(
+            record::PresolveError::Invariant(invariant::Error::new(
+                &"emit::missing_eliminated_col_fixing",
+            )),
+        )?;
         if let Some(f) = col_fates.get_mut(slot) {
             *f = postsolve::Fate::Fixed { value: val, fixing };
         }
@@ -885,6 +889,48 @@ mod tests {
         assert_eq!(
             row_fates.get(r2.slot()).copied(),
             Some(crate::postsolve::RowFate::Joined { into: red_r0 })
+        );
+    }
+
+    #[test]
+    fn emit_rejects_unfixed_or_unrecorded_eliminated_column() {
+        // 1. Unreferenced, un-substituted, un-merged, non-fixed column marked eliminated.
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0, 5).expect("x");
+        b.objective(vec![(x, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        if let Some(flag) = ws.cols.eliminated.get_mut(x.slot()) {
+            *flag = true;
+        }
+        let err = emit::emit_reduced(&ws, &prob, None, &mut clk)
+            .err()
+            .expect("expected invariant error");
+        assert!(
+            matches!(&err, record::PresolveError::Invariant(inner) if inner.at() == "emit::unfixed_eliminated_col"),
+            "unexpected error: {err:?}"
+        );
+
+        // 2. Fixed eliminated column missing a recorded fixing justification.
+        let mut b2 = problem::builder::Builder::new();
+        let y = b2.add_integer(2, 2).expect("y");
+        b2.objective(vec![(y, 1)]).expect("obj2");
+        let prob2 = b2.build().expect("prob2");
+        let mut ws2 = working::Working::from_problem(&prob2, None, &mut clk).expect("ws2");
+        if let Some(flag) = ws2.cols.eliminated.get_mut(y.slot()) {
+            *flag = true;
+        }
+        if let Some(fixing) = ws2.xform.col_fixings.get_mut(y.slot()) {
+            *fixing = None;
+        }
+        let err2 = emit::emit_reduced(&ws2, &prob2, None, &mut clk)
+            .err()
+            .expect("expected invariant error");
+        assert!(
+            matches!(&err2, record::PresolveError::Invariant(inner) if inner.at() == "emit::missing_eliminated_col_fixing"),
+            "unexpected error: {err2:?}"
         );
     }
 }

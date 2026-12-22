@@ -639,20 +639,6 @@ impl Postsolve {
     }
 }
 
-/// Infallible [`space::Uncrush`] adapter.
-///
-/// Prefer [`Postsolve::try_uncrush`] whenever errors can propagate; this trait
-/// method has no `Result` return and can only return a zero-filled vector of
-/// length [`Self::original_width`] if reconstruction fails.
-impl space::Uncrush for Postsolve {
-    fn uncrush(&self, point: &space::Point) -> space::Point {
-        self.try_uncrush(point).unwrap_or_else(|_| {
-            let width = self.original_width().unwrap_or(point.values().len());
-            space::Point::new(vec![0; width])
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use milp_core::{problem, space};
@@ -816,6 +802,46 @@ mod tests {
         assert_eq!(
             post.crush_rank(&zero_rank, &[o2]),
             Err(super::PostsolveError::RankAdjustmentFailed { level: 0 })
+        );
+    }
+
+    #[test]
+    fn try_uncrush_reports_width_mismatch_and_non_integral_substitution() {
+        let c0 = problem::column::Id::new(0);
+        let formula = working::Formula {
+            column: 1,
+            denom: 2,
+            rhs: 1,
+            terms: vec![(0, 1)],
+        };
+        let map = super::PostsolveMap {
+            orig_cols: 2,
+            reduced_cols: 1,
+            col_fates: vec![super::Fate::Kept(c0), super::Fate::Substituted(0)],
+            row_fates: Vec::new(),
+            reduced_to_orig: vec![c0],
+            substitutions: vec![formula.clone()],
+            transforms: vec![working::Transform::Substitute(formula)],
+            obj_offsets: Vec::new(),
+            runs: Vec::new(),
+        };
+        let post = super::Postsolve::from_map(map, Vec::new());
+
+        assert_eq!(
+            post.try_uncrush(&space::Point::new(vec![])),
+            Err(super::PostsolveError::ReducedWidthMismatch {
+                got: 0,
+                expected: 1,
+            })
+        );
+        // (1 + 2) % 2 != 0 must fail loudly rather than returning a zero vector.
+        assert_eq!(
+            post.try_uncrush(&space::Point::new(vec![2])),
+            Err(super::PostsolveError::SubstitutionFailed { column: 1 })
+        );
+        assert_eq!(
+            post.try_uncrush(&space::Point::new(vec![3])),
+            Ok(space::Point::new(vec![3, 2]))
         );
     }
 }
