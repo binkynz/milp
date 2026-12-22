@@ -766,3 +766,328 @@ fn unit_scale_fast_path_handles_exponents_maximize_and_overflow_coupled_scaling(
         -5
     );
 }
+
+fn ref_scale_columns(model: &raw::RawModel) -> scale::exact::ColumnScalingState {
+    use num_traits::One as _;
+
+    let entries = model
+        .columns
+        .iter()
+        .map(|col| {
+            let lo_rat = col.bounds.lower().map(number::Rational::from_decimal);
+            let hi_rat = col.bounds.upper().map(number::Rational::from_decimal);
+            let (col_scale, lower, upper) = match col.kind {
+                raw::RawVarKind::Integer => (
+                    num_bigint::BigInt::one(),
+                    lo_rat.as_ref().map(number::Rational::ceil_bigint),
+                    hi_rat.as_ref().map(number::Rational::floor_bigint),
+                ),
+                raw::RawVarKind::Continuous => {
+                    let mut lcm = num_bigint::BigInt::one();
+                    for side in [&lo_rat, &hi_rat].into_iter().flatten() {
+                        let big = side.to_big_rational();
+                        if !big.denom().is_one() {
+                            lcm = milp_exact::integer::lcm_bigint(&lcm, big.denom());
+                        }
+                    }
+                    let scale_rat = num_rational::BigRational::from_integer(lcm.clone());
+                    let lo = lo_rat.map(|r| (r.into_big_rational() * &scale_rat).to_integer());
+                    let hi = hi_rat.map(|r| (r.into_big_rational() * &scale_rat).to_integer());
+                    (lcm, lo, hi)
+                }
+            };
+            scale::exact::ColumnScalingEntry {
+                scale: col_scale,
+                lower,
+                upper,
+                kind: col.kind,
+                name: col.name.clone(),
+            }
+        })
+        .collect();
+    scale::exact::ColumnScalingState { entries }
+}
+
+fn ref_build_matrix(
+    model: &raw::RawModel,
+    cols: &scale::exact::ColumnScalingState,
+) -> scale::exact::MatrixScalingState {
+    use num_traits::{One as _, Zero as _};
+
+    let scale_terms =
+        |terms: &[(usize, decimal::Decimal)], negate: bool, lcm: &mut num_bigint::BigInt| {
+            terms
+                .iter()
+                .filter(|(_, d)| !d.is_zero())
+                .map(|(c, d)| {
+                    let mut r = number::Rational::from_decimal(d).into_big_rational()
+                        / &cols.entries.get(*c).unwrap().scale;
+                    if negate {
+                        r = -r;
+                    }
+                    if !r.denom().is_one() {
+                        *lcm = milp_exact::integer::lcm_bigint(lcm, r.denom());
+                    }
+                    (*c, r)
+                })
+                .collect::<Vec<_>>()
+        };
+
+    let rows = model
+        .rows
+        .iter()
+        .map(|row| {
+            let mut lcm = num_bigint::BigInt::one();
+            let rat_terms = scale_terms(&row.terms, false, &mut lcm);
+            let lo_rat = row
+                .lower
+                .as_ref()
+                .map(|d| number::Rational::from_decimal(d).into_big_rational());
+            let hi_rat = row
+                .upper
+                .as_ref()
+                .map(|d| number::Rational::from_decimal(d).into_big_rational());
+            for side in [&lo_rat, &hi_rat].into_iter().flatten() {
+                if !side.denom().is_one() {
+                    lcm = milp_exact::integer::lcm_bigint(&lcm, side.denom());
+                }
+            }
+            let is_unit = lcm.is_one();
+            let lcm_rat = (!is_unit).then(|| num_rational::BigRational::from_integer(lcm));
+            let val = |r: num_rational::BigRational| match &lcm_rat {
+                None => r.into_raw().0,
+                Some(s) => (r * s).to_integer(),
+            };
+            let terms = rat_terms
+                .into_iter()
+                .filter_map(|(c, r)| {
+                    let v = val(r);
+                    (!v.is_zero()).then_some((c, v))
+                })
+                .collect();
+            let shape = match (lo_rat.map(val), hi_rat.map(val)) {
+                (Some(l), Some(h)) if l == h => scale::exact::RowShape::Equal(l),
+                (Some(l), Some(h)) => scale::exact::RowShape::Between { lower: l, upper: h },
+                (Some(l), None) => scale::exact::RowShape::AtLeast(l),
+                (None, Some(h)) => scale::exact::RowShape::AtMost(h),
+                (None, None) => panic!("infinite row"),
+            };
+            scale::exact::RowScalingEntry {
+                terms,
+                shape,
+                gcd: if is_unit {
+                    scale::exact::GcdPolicy::OnOverflow
+                } else {
+                    scale::exact::GcdPolicy::Always
+                },
+            }
+        })
+        .collect();
+
+    let objs = model
+        .objectives
+        .iter()
+        .map(|obj| {
+            let mut lcm = num_bigint::BigInt::one();
+            let is_max = obj.sense == raw::RawSense::Maximize;
+            let rat_terms = scale_terms(&obj.terms, is_max, &mut lcm);
+            let is_unit = lcm.is_one();
+            let lcm_rat = (!is_unit).then(|| num_rational::BigRational::from_integer(lcm.clone()));
+            let terms = rat_terms
+                .into_iter()
+                .filter_map(|(c, r)| {
+                    let v = match &lcm_rat {
+                        None => r.into_raw().0,
+                        Some(s) => (r * s).to_integer(),
+                    };
+                    (!v.is_zero()).then_some((c, v))
+                })
+                .collect();
+            scale::exact::ObjectiveScalingEntry {
+                terms,
+                mul: lcm,
+                div: num_bigint::BigInt::one(),
+                gcd: if is_unit {
+                    scale::exact::GcdPolicy::OnOverflow
+                } else {
+                    scale::exact::GcdPolicy::Always
+                },
+            }
+        })
+        .collect();
+
+    scale::exact::MatrixScalingState {
+        rows,
+        objs,
+        col_rows: Vec::new(),
+        col_objs: Vec::new(),
+    }
+}
+
+fn assert_row_shape_eq(a: &scale::exact::RowShape, b: &scale::exact::RowShape) {
+    match (a, b) {
+        (scale::exact::RowShape::Equal(x), scale::exact::RowShape::Equal(y))
+        | (scale::exact::RowShape::AtLeast(x), scale::exact::RowShape::AtLeast(y))
+        | (scale::exact::RowShape::AtMost(x), scale::exact::RowShape::AtMost(y)) => {
+            assert_eq!(x, y)
+        }
+        (
+            scale::exact::RowShape::Between {
+                lower: l1,
+                upper: h1,
+            },
+            scale::exact::RowShape::Between {
+                lower: l2,
+                upper: h2,
+            },
+        ) => {
+            assert_eq!(l1, l2);
+            assert_eq!(h1, h2);
+        }
+        _ => panic!("row shape mismatch"),
+    }
+}
+
+#[test]
+fn fast_exact_scaling_matches_big_rational_reference_across_scales_and_boundaries() {
+    let strict = scale::CompatPolicy {
+        zero_lower_neg_upper: scale::ZeroLowerNegUpper::Strict,
+    };
+    let i128_min_str = i128::MIN.to_string();
+    let i128_max_str = i128::MAX.to_string();
+    let cols = vec![
+        // Identity scale (1).
+        raw::RawColumn::new("id", raw::RawVarKind::Continuous, raw::RawBounds::free()),
+        // Power-of-2 column scale (4) via 0.25.
+        raw::RawColumn::new(
+            "pow2",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("-0.25")), Some(dec("1.5"))),
+        ),
+        // Non-power-of-2 / 4-decimal scale (10000) via 0.0001 and 0.1234.
+        raw::RawColumn::new(
+            "dec4",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("0.0001")), Some(dec("0.1234"))),
+        ),
+        // Large scale forcing u128/i128 LCM overflow fallback.
+        raw::RawColumn::new(
+            "huge_scale",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("1e-25")), Some(dec("1e-20"))),
+        ),
+        // Negative/positive i128 boundary integer column.
+        raw::RawColumn::new(
+            "i128_bound",
+            raw::RawVarKind::Integer,
+            raw::RawBounds::new(Some(dec(&i128_min_str)), Some(dec(&i128_max_str))),
+        ),
+        // Coprime cancellation: col scale = 8 (from 0.125), coeff = 0.25 => 1/32, coeff = 8 => 1.
+        raw::RawColumn::new(
+            "cancel",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("0.125")), Some(dec("2"))),
+        ),
+        // Scale > u128::MAX via 1e-40.
+        raw::RawColumn::new(
+            "over_u128",
+            raw::RawVarKind::Continuous,
+            raw::RawBounds::new(Some(dec("0")), Some(dec("1e-40"))),
+        ),
+    ];
+
+    let rows = vec![
+        raw::RawRow::equal(
+            "identity_and_dec4",
+            vec![
+                (0, dec("0")),
+                (0, dec("1.2345")),
+                (1, dec("-0.5")),
+                (2, dec("2.5")),
+                (5, dec("8")),
+            ],
+            dec("3.75"),
+        ),
+        // Exact cancellation yielding unit LCM and GcdPolicy::OnOverflow.
+        raw::RawRow::at_most(
+            "exact_cancel_unit",
+            vec![(1, dec("4")), (5, dec("-8")), (2, dec("10000"))],
+            dec("7"),
+        ),
+        // Negative/positive i128 boundary terms with Maximize/Minimize parity.
+        raw::RawRow::between(
+            "i128_edges",
+            vec![(0, dec(&i128_min_str)), (4, dec(&i128_max_str))],
+            dec("-10.5"),
+            dec("10.25"),
+        )
+        .unwrap(),
+        // Forces BigInt fallback via > u128::MAX column scale and huge negative exponent.
+        raw::RawRow::at_least(
+            "big_fallback",
+            vec![(3, dec("-1.5")), (6, dec("3e-5")), (1, dec("0.0002"))],
+            dec("-0.125"),
+        ),
+    ];
+
+    let objs = vec![
+        raw::RawObjective::minimize(
+            "min_mixed",
+            vec![
+                (0, dec("0.2")),
+                (1, dec("-0.5")),
+                (2, dec("1.25")),
+                (5, dec("8")),
+            ],
+        ),
+        raw::RawObjective::maximize(
+            "max_cancel",
+            vec![(1, dec("4")), (5, dec("-16")), (0, dec("-3"))],
+        ),
+        raw::RawObjective::maximize(
+            "max_i128_min",
+            vec![(0, dec(&i128_min_str)), (3, dec("0.5")), (6, dec("7"))],
+        ),
+    ];
+
+    let model = raw::RawModel::new("exact_ref_eq", cols, rows, objs).unwrap();
+    let got_cols = scale::exact::scale_columns(&model, strict, None).unwrap();
+    let ref_cols = ref_scale_columns(&model);
+    assert_eq!(got_cols.entries.len(), ref_cols.entries.len());
+    for (g, r) in got_cols.entries.iter().zip(&ref_cols.entries) {
+        assert_eq!(g.scale, r.scale, "col scale {}", g.name);
+        assert_eq!(g.lower, r.lower, "col lower {}", g.name);
+        assert_eq!(g.upper, r.upper, "col upper {}", g.name);
+    }
+
+    let got_mat = scale::exact::build_integer_matrix(&model, &got_cols, None).unwrap();
+    let ref_mat = ref_build_matrix(&model, &ref_cols);
+    assert_eq!(got_mat.rows.len(), ref_mat.rows.len());
+    for (i, (g, r)) in got_mat.rows.iter().zip(&ref_mat.rows).enumerate() {
+        assert_eq!(g.terms, r.terms, "row {i} terms");
+        assert_row_shape_eq(&g.shape, &r.shape);
+        assert_eq!(g.gcd, r.gcd, "row {i} gcd policy");
+    }
+    assert_eq!(got_mat.objs.len(), ref_mat.objs.len());
+    for (i, (g, r)) in got_mat.objs.iter().zip(&ref_mat.objs).enumerate() {
+        assert_eq!(g.terms, r.terms, "obj {i} terms");
+        assert_eq!(g.mul, r.mul, "obj {i} mul");
+        assert_eq!(g.div, r.div, "obj {i} div");
+        assert_eq!(g.gcd, r.gcd, "obj {i} gcd policy");
+    }
+
+    // Verify exact column-out-of-range error still triggers cleanly through the fallback path.
+    let bad_row = raw::RawRow::equal("bad", vec![(99, dec("1.5"))], dec("2"));
+    let bad_model = raw::RawModel {
+        name: "bad_col".to_owned(),
+        columns: model.columns.clone(),
+        rows: vec![bad_row],
+        objectives: Vec::new(),
+    };
+    assert!(matches!(
+        scale::exact::build_integer_matrix(&bad_model, &got_cols, None),
+        Err(scale::ScaleError::InvalidModel(
+            raw::RawError::ColumnOutOfRange { column: 99, .. }
+        ))
+    ));
+}

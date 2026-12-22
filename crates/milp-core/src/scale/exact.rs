@@ -1,6 +1,7 @@
 //! Exact rational column-bound scaling, integer matrix construction, and row/objective GCD
 //! reduction.
 
+mod ratio;
 pub(super) mod snap;
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -76,6 +77,78 @@ pub(super) fn big_within_i64(value: &num_bigint::BigInt, limit: i64) -> Option<i
         .filter(|v| v.unsigned_abs() <= limit.unsigned_abs())
 }
 
+fn opt_small_ratio(dec: Option<&decimal::Decimal>) -> Option<Option<(i128, u128)>> {
+    match dec {
+        Some(v) => ratio::decimal_to_small_ratio(v).map(Some),
+        None => Some(None),
+    }
+}
+
+fn opt_scale_i128(side: Option<(i128, u128)>, lcm: u128) -> Option<Option<num_bigint::BigInt>> {
+    match side {
+        Some((n, d)) => ratio::scale_i128_by_lcm(n, d, lcm)
+            .map(num_bigint::BigInt::from)
+            .map(Some),
+        None => Some(None),
+    }
+}
+
+fn try_scale_continuous_small(
+    lo_dec: Option<&decimal::Decimal>,
+    hi_dec: Option<&decimal::Decimal>,
+) -> Option<(
+    num_bigint::BigInt,
+    Option<num_bigint::BigInt>,
+    Option<num_bigint::BigInt>,
+)> {
+    let lo_pair = opt_small_ratio(lo_dec)?;
+    let hi_pair = opt_small_ratio(hi_dec)?;
+    let lo_d = lo_pair.map_or(1_u128, |(_, d)| d);
+    let hi_d = hi_pair.map_or(1_u128, |(_, d)| d);
+    let lcm = ratio::lcm_u128(lo_d, hi_d)?;
+    if lcm == 1 {
+        return Some((
+            num_bigint::BigInt::one(),
+            lo_pair.map(|(n, _)| num_bigint::BigInt::from(n)),
+            hi_pair.map(|(n, _)| num_bigint::BigInt::from(n)),
+        ));
+    }
+    Some((
+        num_bigint::BigInt::from(lcm),
+        opt_scale_i128(lo_pair, lcm)?,
+        opt_scale_i128(hi_pair, lcm)?,
+    ))
+}
+
+fn scale_continuous_big(
+    lo_dec: Option<&decimal::Decimal>,
+    hi_dec: Option<&decimal::Decimal>,
+) -> (
+    num_bigint::BigInt,
+    Option<num_bigint::BigInt>,
+    Option<num_bigint::BigInt>,
+) {
+    let lo_raw = lo_dec.map(|d| {
+        number::Rational::from_decimal(d)
+            .into_big_rational()
+            .into_raw()
+    });
+    let hi_raw = hi_dec.map(|d| {
+        number::Rational::from_decimal(d)
+            .into_big_rational()
+            .into_raw()
+    });
+    let mut lcm = num_bigint::BigInt::one();
+    for (_, d) in [&lo_raw, &hi_raw].into_iter().flatten() {
+        if !d.is_one() {
+            lcm = integer::lcm_bigint(&lcm, d);
+        }
+    }
+    let lo = lo_raw.map(|(n, d)| ratio::scale_big_by_lcm(n, &d, &lcm));
+    let hi = hi_raw.map(|(n, d)| ratio::scale_big_by_lcm(n, &d, &lcm));
+    (lcm, lo, hi)
+}
+
 pub(super) fn scale_columns(
     model: &raw::RawModel,
     compat: scale::CompatPolicy,
@@ -89,37 +162,23 @@ pub(super) fn scale_columns(
             check_abort(abort)?;
         }
 
-        let mut lo_dec = col.bounds.lower().cloned();
-        let hi_dec = col.bounds.upper().cloned();
+        let mut lo_dec = col.bounds.lower();
+        let hi_dec = col.bounds.upper();
         if compat.zero_lower_neg_upper == scale::ZeroLowerNegUpper::FreeLower
-            && lo_dec.as_ref().is_some_and(decimal::Decimal::is_zero)
-            && hi_dec.as_ref().is_some_and(decimal::Decimal::is_negative)
+            && lo_dec.is_some_and(decimal::Decimal::is_zero)
+            && hi_dec.is_some_and(decimal::Decimal::is_negative)
         {
             lo_dec = None;
         }
 
-        let lo_rat = lo_dec.as_ref().map(number::Rational::from_decimal);
-        let hi_rat = hi_dec.as_ref().map(number::Rational::from_decimal);
-
         let (col_scale, scaled_lo, scaled_hi) = match col.kind {
             raw::RawVarKind::Integer => {
-                let lo = lo_rat.as_ref().map(number::Rational::ceil_bigint);
-                let hi = hi_rat.as_ref().map(number::Rational::floor_bigint);
+                let lo = lo_dec.map(|d| number::Rational::from_decimal(d).ceil_bigint());
+                let hi = hi_dec.map(|d| number::Rational::from_decimal(d).floor_bigint());
                 (num_bigint::BigInt::one(), lo, hi)
             }
-            raw::RawVarKind::Continuous => {
-                let mut col_denom_lcm = num_bigint::BigInt::one();
-                for side in [&lo_rat, &hi_rat].into_iter().flatten() {
-                    let big = side.to_big_rational();
-                    if !big.denom().is_one() {
-                        col_denom_lcm = integer::lcm_bigint(&col_denom_lcm, big.denom());
-                    }
-                }
-                let scale_rat = num_rational::BigRational::from_integer(col_denom_lcm.clone());
-                let lo = lo_rat.map(|r| (r.into_big_rational() * &scale_rat).to_integer());
-                let hi = hi_rat.map(|r| (r.into_big_rational() * &scale_rat).to_integer());
-                (col_denom_lcm, lo, hi)
-            }
+            raw::RawVarKind::Continuous => try_scale_continuous_small(lo_dec, hi_dec)
+                .unwrap_or_else(|| scale_continuous_big(lo_dec, hi_dec)),
         };
 
         if let (Some(lo), Some(hi)) = (&scaled_lo, &scaled_hi)
@@ -216,15 +275,136 @@ fn try_build_unit_obj(
     })
 }
 
-fn scale_rat_terms(
+struct SmallTerm {
+    col: usize,
+    numer: i128,
+    denom: u128,
+}
+
+struct BigTerm {
+    col: usize,
+    numer: num_bigint::BigInt,
+    denom: num_bigint::BigInt,
+}
+
+fn fill_small_terms(
+    terms: &[(usize, decimal::Decimal)],
+    cols: &ColumnScalingState,
+    negate: bool,
+    scratch: &mut Vec<SmallTerm>,
+) -> Option<u128> {
+    scratch.clear();
+    let mut lcm = 1_u128;
+    for (c, dec) in terms {
+        if dec.is_zero() {
+            continue;
+        }
+        let col_entry = cols.entries.get(*c)?;
+        let (n, d) = ratio::decimal_to_small_ratio(dec)?;
+        let (rn, rd) = if col_entry.scale.is_one() {
+            let rn = if negate { n.checked_neg()? } else { n };
+            (rn, d)
+        } else {
+            let s = col_entry.scale.to_u128().filter(|&v| v > 0)?;
+            let n_abs = n.unsigned_abs();
+            // gcd(n_abs, d) == 1 by construction, so gcd(n_abs, d * s) == gcd(n_abs, s).
+            let g = if n_abs == 1 {
+                1
+            } else {
+                ratio::gcd_fast(n_abs, s)
+            };
+            let (rn_abs, rs) = if g == 1 {
+                (n_abs, s)
+            } else {
+                (n_abs / g, s / g)
+            };
+            let rd = if d == 1 { rs } else { d.checked_mul(rs)? };
+            let rn = ratio::signed_u128_to_i128(rn_abs, (n < 0) ^ negate)?;
+            (rn, rd)
+        };
+        if rd != 1 {
+            lcm = ratio::lcm_u128(lcm, rd)?;
+        }
+        scratch.push(SmallTerm {
+            col: *c,
+            numer: rn,
+            denom: rd,
+        });
+    }
+    Some(lcm)
+}
+
+fn finalize_small_terms(
+    scratch: &[SmallTerm],
+    lcm: u128,
+) -> Option<Vec<(usize, num_bigint::BigInt)>> {
+    let mut out = Vec::with_capacity(scratch.len());
+    for term in scratch {
+        let val = ratio::scale_i128_by_lcm(term.numer, term.denom, lcm)?;
+        if val != 0 {
+            out.push((term.col, num_bigint::BigInt::from(val)));
+        }
+    }
+    Some(out)
+}
+
+fn try_build_small_row(
+    row: &raw::RawRow,
+    cols: &ColumnScalingState,
+    scratch: &mut Vec<SmallTerm>,
+) -> Option<RowScalingEntry> {
+    let mut lcm = fill_small_terms(&row.terms, cols, false, scratch)?;
+    let lo_pair = opt_small_ratio(row.lower.as_ref())?;
+    let hi_pair = opt_small_ratio(row.upper.as_ref())?;
+    for &(_, d) in [&lo_pair, &hi_pair].into_iter().flatten() {
+        if d != 1 {
+            lcm = ratio::lcm_u128(lcm, d)?;
+        }
+    }
+    let lo_int = opt_scale_i128(lo_pair, lcm)?;
+    let hi_int = opt_scale_i128(hi_pair, lcm)?;
+    let shape = shape_from_ints(lo_int, hi_int)?;
+    let terms = finalize_small_terms(scratch, lcm)?;
+    Some(RowScalingEntry {
+        terms,
+        shape,
+        gcd: if lcm == 1 {
+            GcdPolicy::OnOverflow
+        } else {
+            GcdPolicy::Always
+        },
+    })
+}
+
+fn try_build_small_obj(
+    obj: &raw::RawObjective,
+    cols: &ColumnScalingState,
+    scratch: &mut Vec<SmallTerm>,
+) -> Option<ObjectiveScalingEntry> {
+    let is_max = obj.sense == raw::RawSense::Maximize;
+    let lcm = fill_small_terms(&obj.terms, cols, is_max, scratch)?;
+    let terms = finalize_small_terms(scratch, lcm)?;
+    Some(ObjectiveScalingEntry {
+        terms,
+        mul: num_bigint::BigInt::from(lcm),
+        div: num_bigint::BigInt::one(),
+        gcd: if lcm == 1 {
+            GcdPolicy::OnOverflow
+        } else {
+            GcdPolicy::Always
+        },
+    })
+}
+
+fn scale_big_terms(
     context: &str,
     terms: &[(usize, decimal::Decimal)],
     cols: &ColumnScalingState,
     negate: bool,
     lcm: &mut num_bigint::BigInt,
-) -> Result<Vec<(usize, num_rational::BigRational)>, scale::ScaleError> {
+) -> Result<Vec<BigTerm>, scale::ScaleError> {
     let num_cols = cols.entries.len();
-    let mut rat_terms = Vec::with_capacity(terms.len());
+    let mut big_terms = Vec::with_capacity(terms.len());
     for (c, dec) in terms {
         if dec.is_zero() {
             continue;
@@ -238,37 +418,43 @@ fn scale_rat_terms(
                 },
             ));
         };
-        let mut rat = number::Rational::from_decimal(dec).into_big_rational() / &col_entry.scale;
+        let (mut numer, mut denom) = number::Rational::from_decimal(dec)
+            .into_big_rational()
+            .into_raw();
+        if !col_entry.scale.is_one() {
+            // gcd(|numer|, denom) == 1 by construction, so gcd(|numer|, denom * scale) == gcd(|numer|, scale).
+            let g = integer::gcd_bigint(&numer, &col_entry.scale);
+            if g.is_one() {
+                denom *= &col_entry.scale;
+            } else {
+                numer /= &g;
+                denom *= &col_entry.scale / &g;
+            }
+        }
         if negate {
-            rat = -rat;
+            numer = -numer;
         }
-        if !rat.denom().is_one() {
-            *lcm = integer::lcm_bigint(lcm, rat.denom());
+        if !denom.is_one() {
+            *lcm = integer::lcm_bigint(lcm, &denom);
         }
-        rat_terms.push((*c, rat));
+        big_terms.push(BigTerm {
+            col: *c,
+            numer,
+            denom,
+        });
     }
-    Ok(rat_terms)
+    Ok(big_terms)
 }
 
-fn scale_rat_val(
-    rat: num_rational::BigRational,
-    lcm_rat: Option<&num_rational::BigRational>,
-) -> num_bigint::BigInt {
-    match lcm_rat {
-        None => rat.into_raw().0,
-        Some(scale) => (rat * scale).to_integer(),
-    }
-}
-
-fn finalize_int_terms(
-    rat_terms: Vec<(usize, num_rational::BigRational)>,
-    lcm_rat: Option<&num_rational::BigRational>,
+fn finalize_big_terms(
+    big_terms: Vec<BigTerm>,
+    lcm: &num_bigint::BigInt,
 ) -> Vec<(usize, num_bigint::BigInt)> {
-    rat_terms
+    big_terms
         .into_iter()
-        .filter_map(|(c, rat)| {
-            let val = scale_rat_val(rat, lcm_rat);
-            (!val.is_zero()).then_some((c, val))
+        .filter_map(|term| {
+            let val = ratio::scale_big_by_lcm(term.numer, &term.denom, lcm);
+            (!val.is_zero()).then_some((term.col, val))
         })
         .collect()
 }
@@ -279,6 +465,7 @@ pub(super) fn build_integer_matrix(
     abort: Option<&AtomicBool>,
 ) -> Result<MatrixScalingState, scale::ScaleError> {
     let mut rows = Vec::with_capacity(model.rows.len());
+    let mut scratch = Vec::new();
     for (r_idx, row) in model.rows.iter().enumerate() {
         if r_idx & 0x7F == 0 {
             check_abort(abort)?;
@@ -287,26 +474,31 @@ pub(super) fn build_integer_matrix(
             rows.push(entry);
             continue;
         }
+        if let Some(entry) = try_build_small_row(row, cols, &mut scratch) {
+            rows.push(entry);
+            continue;
+        }
         let mut lcm = num_bigint::BigInt::one();
-        let rat_terms = scale_rat_terms(&row.name, &row.terms, cols, false, &mut lcm)?;
-        let lo_rat = row
-            .lower
-            .as_ref()
-            .map(|d| number::Rational::from_decimal(d).into_big_rational());
-        let hi_rat = row
-            .upper
-            .as_ref()
-            .map(|d| number::Rational::from_decimal(d).into_big_rational());
-        for side in [&lo_rat, &hi_rat].into_iter().flatten() {
-            if !side.denom().is_one() {
-                lcm = integer::lcm_bigint(&lcm, side.denom());
+        let big_terms = scale_big_terms(&row.name, &row.terms, cols, false, &mut lcm)?;
+        let lo_raw = row.lower.as_ref().map(|d| {
+            number::Rational::from_decimal(d)
+                .into_big_rational()
+                .into_raw()
+        });
+        let hi_raw = row.upper.as_ref().map(|d| {
+            number::Rational::from_decimal(d)
+                .into_big_rational()
+                .into_raw()
+        });
+        for (_, d) in [&lo_raw, &hi_raw].into_iter().flatten() {
+            if !d.is_one() {
+                lcm = integer::lcm_bigint(&lcm, d);
             }
         }
         let is_unit = lcm.is_one();
-        let lcm_rat = (!is_unit).then(|| num_rational::BigRational::from_integer(lcm));
-        let terms = finalize_int_terms(rat_terms, lcm_rat.as_ref());
-        let lo_int = lo_rat.map(|r| scale_rat_val(r, lcm_rat.as_ref()));
-        let hi_int = hi_rat.map(|r| scale_rat_val(r, lcm_rat.as_ref()));
+        let terms = finalize_big_terms(big_terms, &lcm);
+        let lo_int = lo_raw.map(|(n, d)| ratio::scale_big_by_lcm(n, &d, &lcm));
+        let hi_int = hi_raw.map(|(n, d)| ratio::scale_big_by_lcm(n, &d, &lcm));
         let shape = shape_from_ints(lo_int, hi_int).ok_or_else(|| {
             scale::ScaleError::InvalidModel(raw::RawError::InfiniteRow {
                 row: row.name.clone(),
@@ -330,12 +522,15 @@ pub(super) fn build_integer_matrix(
             objs.push(entry);
             continue;
         }
+        if let Some(entry) = try_build_small_obj(obj, cols, &mut scratch) {
+            objs.push(entry);
+            continue;
+        }
         let mut lcm = num_bigint::BigInt::one();
         let is_max = obj.sense == raw::RawSense::Maximize;
-        let rat_terms = scale_rat_terms(&obj.name, &obj.terms, cols, is_max, &mut lcm)?;
+        let big_terms = scale_big_terms(&obj.name, &obj.terms, cols, is_max, &mut lcm)?;
         let is_unit = lcm.is_one();
-        let lcm_rat = (!is_unit).then(|| num_rational::BigRational::from_integer(lcm.clone()));
-        let terms = finalize_int_terms(rat_terms, lcm_rat.as_ref());
+        let terms = finalize_big_terms(big_terms, &lcm);
         objs.push(ObjectiveScalingEntry {
             terms,
             mul: lcm,

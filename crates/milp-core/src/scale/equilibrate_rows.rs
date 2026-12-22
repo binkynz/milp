@@ -1,7 +1,7 @@
 //! Spec finalization, free-side steering checks, large-RHS constant splitting, and slack/surplus
 //! row normalization.
 
-use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::number;
 
@@ -58,7 +58,8 @@ pub(super) fn finalize_spec(
         });
     }
 
-    let mut scaled_row_terms: Vec<Vec<(usize, i64)>> = Vec::with_capacity(matrix.rows.len());
+    let mut scaled_row_terms: Vec<Vec<(usize, domain::Coefficient)>> =
+        Vec::with_capacity(matrix.rows.len());
     for (r_idx, row) in matrix.rows.iter().enumerate() {
         let row_name = model.rows.get(r_idx).map_or("", |r| r.name.as_str());
         let mut converted = Vec::with_capacity(row.terms.len());
@@ -73,7 +74,7 @@ pub(super) fn finalize_spec(
                     value: v.to_string(),
                 }
             })?;
-            converted.push((*c, val));
+            converted.push((*c, domain::Coefficient::new(val)?));
         }
         scaled_row_terms.push(converted);
     }
@@ -124,15 +125,9 @@ pub(super) fn finalize_spec(
             shape_to_range(row_name, shape)?
         };
 
-        let checked_terms = terms
-            .into_iter()
-            .filter(|(_, v)| *v != 0)
-            .map(|(c, v)| Ok((c, domain::Coefficient::new(v)?)))
-            .collect::<Result<Vec<_>, scale::ScaleError>>()?;
-
         rows.push(scale::ScaledRow {
             name: row_name.to_owned(),
-            terms: checked_terms,
+            terms,
             range,
         });
     }
@@ -141,7 +136,13 @@ pub(super) fn finalize_spec(
         .entries
         .into_iter()
         .map(|entry| {
-            number::Rational::from_big(num_rational::BigRational::from_integer(entry.scale))
+            if entry.scale.is_one() {
+                number::Rational::one()
+            } else if let Some(s) = entry.scale.to_i128() {
+                number::Rational::from(s)
+            } else {
+                number::Rational::from_big(num_rational::BigRational::from_integer(entry.scale))
+            }
         })
         .collect();
     let obj_rescales = matrix
@@ -149,8 +150,11 @@ pub(super) fn finalize_spec(
         .into_iter()
         .zip(&model.objectives)
         .map(|(obj, raw_obj)| {
-            let sigma =
-                number::Rational::from_big(num_rational::BigRational::new(obj.mul, obj.div));
+            let sigma = if obj.mul.is_one() && obj.div.is_one() {
+                number::Rational::one()
+            } else {
+                number::Rational::from_big(num_rational::BigRational::new(obj.mul, obj.div))
+            };
             let constant = number::Rational::from_decimal(&raw_obj.constant);
             scale::ObjectiveRescale::new(raw_obj.sense, sigma, constant)
         })
@@ -205,13 +209,14 @@ struct RowActivity {
 
 fn compute_row_activity(
     columns: &[scale::ScaledColumn],
-    terms: &[(usize, i64)],
+    terms: &[(usize, domain::Coefficient)],
 ) -> Option<RowActivity> {
     let mut lower = 0_i128;
     let mut upper = 0_i128;
     let mut lower_free = false;
     let mut upper_free = false;
-    for &(col, value) in terms {
+    for &(col, coeff) in terms {
+        let value = coeff.get();
         let column = columns.get(col)?;
         let at_lo = i128::from(value).checked_mul(i128::from(column.bounds.lower()))?;
         let at_hi = i128::from(value).checked_mul(i128::from(column.bounds.upper()))?;
@@ -363,10 +368,10 @@ fn split_side(row_name: &str, side: &num_bigint::BigInt) -> Result<(i64, i64), s
     Ok((q_i64, rem_i64))
 }
 
-fn row_slack_scale(terms: &[(usize, i64)]) -> i64 {
+fn row_slack_scale(terms: &[(usize, domain::Coefficient)]) -> i64 {
     let mut min_mag: Option<u32> = None;
-    for &(_, value) in terms {
-        let abs = value.unsigned_abs();
+    for &(_, coeff) in terms {
+        let abs = coeff.get().unsigned_abs();
         if abs == 0 {
             continue;
         }
@@ -382,7 +387,7 @@ fn normalize_row(
     r_idx: usize,
     row_name: &str,
     shape: exact::RowShape,
-    terms: &mut Vec<(usize, i64)>,
+    terms: &mut Vec<(usize, domain::Coefficient)>,
     columns: &mut Vec<scale::ScaledColumn>,
     const_col: &mut Option<usize>,
 ) -> Result<domain::Range, scale::ScaleError> {
@@ -395,7 +400,7 @@ fn normalize_row(
             let (q, rem) = split_side(row_name, &side)?;
             if q != 0 {
                 let u_col = ensure_const_col(columns, const_col)?;
-                terms.push((u_col, -q));
+                terms.push((u_col, domain::Coefficient::new(-q)?));
             }
             Ok(domain::Range::Equal(rem))
         }
@@ -436,7 +441,7 @@ fn normalize_row(
             })?;
             if q_i64 != 0 {
                 let u_col = ensure_const_col(columns, const_col)?;
-                terms.push((u_col, -q_i64));
+                terms.push((u_col, domain::Coefficient::new(-q_i64)?));
             }
 
             Ok(domain::Range::between(lo_i64, hi_i64)?)
@@ -447,7 +452,7 @@ fn normalize_row(
                 let (q, rem) = split_side(row_name, &hi)?;
                 if q != 0 {
                     let u_col = ensure_const_col(columns, const_col)?;
-                    terms.push((u_col, -q));
+                    terms.push((u_col, domain::Coefficient::new(-q)?));
                 }
                 rem
             } else {
@@ -466,7 +471,7 @@ fn normalize_row(
                 r_idx,
                 scale::ColumnRole::Slack { row: r_idx },
             )?;
-            terms.push((s_col, slack_coeff));
+            terms.push((s_col, domain::Coefficient::new(slack_coeff)?));
 
             Ok(domain::Range::Equal(rem))
         }
@@ -476,7 +481,7 @@ fn normalize_row(
                 let (q, rem) = split_side(row_name, &lo)?;
                 if q != 0 {
                     let u_col = ensure_const_col(columns, const_col)?;
-                    terms.push((u_col, -q));
+                    terms.push((u_col, domain::Coefficient::new(-q)?));
                 }
                 rem
             } else {
@@ -495,7 +500,7 @@ fn normalize_row(
                 r_idx,
                 scale::ColumnRole::Surplus { row: r_idx },
             )?;
-            terms.push((s_col, -slack_coeff));
+            terms.push((s_col, domain::Coefficient::new(-slack_coeff)?));
 
             Ok(domain::Range::Equal(rem))
         }
