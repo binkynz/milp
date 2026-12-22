@@ -17,7 +17,7 @@ mod opening;
 mod rounds;
 mod steering;
 
-/// Bundled inputs calling [`run_par_root_with_pre_lp_seed`].
+/// Bundled inputs calling [`run_opening_stage`] and [`run_rounds_stage`].
 pub(crate) struct ParRootRequest<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
     pub(crate) mip_policy: &'a policy::MipPolicy,
@@ -28,7 +28,7 @@ pub(crate) struct ParRootRequest<'a> {
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
-/// Mutable targets updated during [`run_par_root_with_pre_lp_seed`].
+/// Mutable targets updated during [`run_opening_stage`] and [`run_rounds_stage`].
 pub(crate) struct ParRootTargets<'a> {
     pub(crate) primary_lp: &'a mut session::LpSession,
     pub(crate) cut_pool: &'a mut pool::CutPool,
@@ -85,12 +85,41 @@ struct ParRootState {
     candidate_ray: Option<proof::Ray>,
 }
 
-/// Runs the opening LP and parallel root portfolio carrying an optional pre-LP integer seed.
-pub(crate) fn run_par_root_with_pre_lp_seed(
-    req_in: ParRootRequest<'_>,
-    mut targets: ParRootTargets<'_>,
-    pre_lp_seed: Option<&[i64]>,
-) -> Result<ParRootOutcome, search::SearchError> {
+/// Opaque opening-LP state carried into pass-2 steering and parallel root rounds.
+pub(crate) struct OpeningStage {
+    state: ParRootState,
+    needs_pass2: bool,
+}
+
+impl OpeningStage {
+    pub(crate) fn dual_bound(&self) -> Option<&number::Rational> {
+        self.state.best_safe_bound.as_ref()
+    }
+
+    pub(crate) fn has_incumbent(&self) -> bool {
+        self.state.best_incumbent.is_some()
+    }
+
+    pub(crate) fn candidate_ray(&self) -> Option<&proof::Ray> {
+        self.state.candidate_ray.as_ref()
+    }
+
+    pub(crate) fn adopt_incumbent(&mut self, inc: search::IncumbentRecord) {
+        self.state.best_incumbent = Some(inc);
+    }
+}
+
+/// Result of the sequential opening LP stage before pass-2 steering and parallel root rounds.
+pub(crate) enum OpeningStageOutcome {
+    Done(ParRootOutcome),
+    Ready(Box<OpeningStage>),
+}
+
+/// Runs the sequential opening LP pass before pass-2 steering and parallel root rounds.
+pub(crate) fn run_opening_stage(
+    req_in: &ParRootRequest<'_>,
+    targets: &mut ParRootTargets<'_>,
+) -> Result<OpeningStageOutcome, search::SearchError> {
     let effective_workers = req_in.execution.workers().get() as usize;
     let initial = ParRootState {
         best_incumbent: req_in.carried_incumbent.clone(),
@@ -102,18 +131,33 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
         best_reduced_costs: None,
         candidate_ray: None,
     };
+    match opening::run_opening_pass1_only(req_in, targets, initial, effective_workers)? {
+        opening::OpeningOutcome::Done(out) => Ok(OpeningStageOutcome::Done(out)),
+        opening::OpeningOutcome::Continue(acc, needs_pass2) => {
+            Ok(OpeningStageOutcome::Ready(Box::new(OpeningStage {
+                state: *acc,
+                needs_pass2,
+            })))
+        }
+    }
+}
 
-    let acc = match opening::run_opening_lp(
-        &req_in,
-        &mut targets,
-        pre_lp_seed,
-        initial,
-        effective_workers,
-    )? {
-        opening::OpeningOutcome::Done(out) => return Ok(out),
-        opening::OpeningOutcome::Continue(acc) => *acc,
+/// Runs pass-2 steering (when requested) and parallel root rounds after [`run_opening_stage`].
+pub(crate) fn run_rounds_stage(
+    req_in: &ParRootRequest<'_>,
+    targets: &mut ParRootTargets<'_>,
+    opening: OpeningStage,
+    pre_lp_seed: Option<&[i64]>,
+) -> Result<ParRootOutcome, search::SearchError> {
+    let effective_workers = req_in.execution.workers().get() as usize;
+    let acc = if opening.needs_pass2 {
+        match opening::run_opening_pass2(req_in, targets, pre_lp_seed, opening.state)? {
+            opening::OpeningOutcome::Done(out) => return Ok(out),
+            opening::OpeningOutcome::Continue(acc, _) => *acc,
+        }
+    } else {
+        opening.state
     };
-
     if let clock::CheckOutcome::Stop(reason) =
         search::check_budget(req_in.mip_policy, targets.global_clock, req_in.cancel)
     {
@@ -141,7 +185,7 @@ pub(crate) fn run_par_root_with_pre_lp_seed(
         )));
     }
 
-    rounds::run_parallel_rounds(&req_in, &mut targets, acc, effective_workers)
+    rounds::run_parallel_rounds(req_in, targets, acc, effective_workers)
 }
 
 #[cfg(test)]
@@ -162,9 +206,14 @@ mod tests {
 
     fn run_par_root(
         req_in: super::ParRootRequest<'_>,
-        targets: super::ParRootTargets<'_>,
+        mut targets: super::ParRootTargets<'_>,
     ) -> Result<super::ParRootOutcome, search::SearchError> {
-        super::run_par_root_with_pre_lp_seed(req_in, targets, None)
+        match super::run_opening_stage(&req_in, &mut targets)? {
+            super::OpeningStageOutcome::Done(out) => Ok(out),
+            super::OpeningStageOutcome::Ready(opening) => {
+                super::run_rounds_stage(&req_in, &mut targets, *opening, None)
+            }
+        }
     }
 
     #[test]

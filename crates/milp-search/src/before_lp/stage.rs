@@ -29,7 +29,7 @@ pub(super) struct StageRunRequest<'a> {
     pub(super) ctx: &'a Arc<state::LevelContext>,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) execution: &'a exec::Execution,
-    pub(super) plan: &'a super::PreLpPlan,
+    pub(super) race_workers: usize,
     pub(super) stage_plan: super::PreLpStagePlan,
     pub(super) later_reserved_sub_ticks: u64,
     pub(super) seed: Option<Arc<[i64]>>,
@@ -129,7 +129,7 @@ pub(super) fn run_stage(
         clip_to_budget(job_spec.frame_sub_ticks, share)
     };
 
-    if req.plan.race_workers <= 1 || jobs.len() <= 1 {
+    if req.race_workers <= 1 || jobs.len() <= 1 {
         for (job_index, &rule) in jobs.iter().enumerate() {
             if clock::CancelToken::any_cancelled(req.cancel) {
                 break;
@@ -190,7 +190,7 @@ pub(super) fn run_stage(
         return Ok(out);
     }
 
-    let workers = req.plan.race_workers.min(eligible_indices.len()).max(1);
+    let workers = req.race_workers.min(eligible_indices.len()).max(1);
     let wcount = exec::WorkerCount::new(u16::try_from(workers).unwrap_or(1))
         .map_err(|source| search::SearchError::Exec { source })?;
     let race_exec = match req.execution {

@@ -13,7 +13,7 @@ use super::heur_init;
 use super::heur_pass;
 use super::parallel;
 use crate::branch::{store, trail};
-use crate::{self as search, par_root, root_cuts};
+use crate::{self as search, before_lp, par_root, root_cuts};
 
 mod post_lp;
 
@@ -26,6 +26,7 @@ pub(super) struct ParRootEntry<'a> {
     pub(super) pre_lp_seed: Option<Vec<i64>>,
     pub(super) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
     pub(super) root_heur_spent: u64,
+    pub(super) deferred_walk: Option<before_lp::DeferredWalkPlan>,
 }
 
 pub(super) struct Stage3Entry {
@@ -68,6 +69,7 @@ pub(super) fn run_stage_par_root(
         pre_lp_seed,
         root_prop,
         mut root_heur_spent,
+        deferred_walk,
     } = entry;
 
     // Stage 2: Build Root LP session + run ParRoot portfolio.
@@ -98,17 +100,19 @@ pub(super) fn run_stage_par_root(
         let _ = crate::load_basis_or_cold(&mut primary_lp, bas)?;
     }
 
-    let par_out = par_root::run_par_root_with_pre_lp_seed(
-        par_root::ParRootRequest {
-            ctx,
-            mip_policy,
-            execution: rctx.execution,
-            carried_incumbent: rmut.best_incumbent.clone(),
-            exact_held: rctx.exact_held,
-            held_levels: rctx.held_levels,
-            cancel: rctx.cancel,
-        },
-        par_root::ParRootTargets {
+    let mut pre_lp_seed = pre_lp_seed;
+    let mut deferred_walk = deferred_walk;
+    let par_req = par_root::ParRootRequest {
+        ctx,
+        mip_policy,
+        execution: rctx.execution,
+        carried_incumbent: rmut.best_incumbent.clone(),
+        exact_held: rctx.exact_held,
+        held_levels: rctx.held_levels,
+        cancel: rctx.cancel,
+    };
+    let opening_out = {
+        let mut par_targets = par_root::ParRootTargets {
             primary_lp: &mut primary_lp,
             cut_pool: rmut.cut_pool,
             fixings: rmut.fixings,
@@ -118,9 +122,65 @@ pub(super) fn run_stage_par_root(
             heur_scheduler: rmut.heur_scheduler,
             heur_delta: rmut.heur_delta,
             observer: &mut *rmut.observer,
-        },
-        pre_lp_seed.as_deref(),
-    )?;
+        };
+        par_root::run_opening_stage(&par_req, &mut par_targets)?
+    };
+    let par_out = match opening_out {
+        par_root::OpeningStageOutcome::Done(out) => out,
+        par_root::OpeningStageOutcome::Ready(mut opening) => {
+            let clk_delta = rmut.main_clk.take_delta();
+            rmut.global_clock.merge_deltas([clk_delta]);
+            if opening.dual_bound().is_some()
+                && !opening.has_incumbent()
+                && rmut.best_incumbent.is_none()
+                && mip_policy.heur.enabled.is_on()
+                && let Some(deferred) = deferred_walk.take()
+                && deferred.remaining_slack_sub_ticks > 0
+                && !matches!(
+                    search::check_budget(mip_policy, rmut.global_clock, rctx.cancel),
+                    clock::CheckOutcome::Stop(_)
+                )
+            {
+                let walk_run = run_deferred_walk_stage(
+                    rctx,
+                    rmut,
+                    deferred,
+                    root_prop.as_ref(),
+                    pre_lp_seed.as_deref(),
+                    None,
+                )?;
+                if let Some(new_seed) = walk_run.seed {
+                    pre_lp_seed = Some(new_seed);
+                }
+                root_heur_spent = root_heur_spent.saturating_add(walk_run.spent);
+                if let Some(inc) = walk_run.incumbent {
+                    opening.adopt_incumbent(inc);
+                }
+                if let Some(ray) = opening.candidate_ray()
+                    && rmut.candidate_ray.is_none()
+                {
+                    *rmut.candidate_ray = Some(ray.clone());
+                }
+            }
+            let mut par_targets = par_root::ParRootTargets {
+                primary_lp: &mut primary_lp,
+                cut_pool: rmut.cut_pool,
+                fixings: rmut.fixings,
+                global_clock: rmut.global_clock,
+                det_clock: rmut.main_clk,
+                delta: &mut root_delta,
+                heur_scheduler: rmut.heur_scheduler,
+                heur_delta: rmut.heur_delta,
+                observer: &mut *rmut.observer,
+            };
+            par_root::run_rounds_stage(
+                &par_req,
+                &mut par_targets,
+                *opening,
+                pre_lp_seed.as_deref(),
+            )?
+        }
+    };
 
     let clk_delta = rmut.main_clk.take_delta();
     rmut.global_clock.merge_deltas([clk_delta]);
@@ -213,6 +273,7 @@ pub(super) fn run_stage_par_root(
                     root_basis: Some(partial_basis),
                     root_lb: merged_lb.clone(),
                     root_heur_spent,
+                    deferred_walk,
                 },
                 incumbent: merged_inc.clone(),
                 completion: std::mem::take(rmut.resumed_completion),
@@ -362,6 +423,73 @@ pub(super) fn run_stage_par_root(
     );
     suite_driver.set_pre_lp_seed(pre_lp_seed);
 
+    // Fallback when opening LP paused without a dual bound and parallel rounds later settled one:
+    // run deferred `WalkRepair` before pre-cut rounding and root cut loops consume the budget.
+    if mip_policy.heur.enabled.is_on()
+        && rmut.best_incumbent.is_none()
+        && let Some(deferred) = deferred_walk.take()
+        && deferred.remaining_slack_sub_ticks > 0
+        && !matches!(
+            search::check_budget(mip_policy, rmut.global_clock, rctx.cancel),
+            clock::CheckOutcome::Stop(_)
+        )
+    {
+        let seed_vec = suite_driver.take_pre_lp_seed();
+        let root_prop_opt = suite_driver.root_propagation();
+        let walk_run = run_deferred_walk_stage(
+            rctx,
+            rmut,
+            deferred,
+            root_prop_opt.as_ref(),
+            seed_vec.as_deref(),
+            None,
+        )?;
+        suite_driver.set_pre_lp_seed(walk_run.seed.or(seed_vec));
+        suite_driver.scheduler = rmut.heur_scheduler.clone();
+        root_heur_spent = root_heur_spent.saturating_add(walk_run.spent);
+        if let Some(inc) = walk_run.incumbent {
+            if let Some(crushed) = crate::commit::crush_incumbent_for_pool(ctx, &inc) {
+                suite_driver.pool.insert(km, crushed);
+            }
+            if let Some(ref inc_fin) = *rmut.best_incumbent
+                && let Some(ref ray) = *rmut.candidate_ray
+                && let Some(orig_ray) = heur_pass::try_certify_unbounded_at_incumbent(
+                    ctx,
+                    active_level,
+                    Some(ray),
+                    inc_fin,
+                    rctx.held_levels,
+                    (mip_policy, rctx.cancel),
+                    (rmut.main_clk, rmut.global_clock),
+                )?
+            {
+                return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
+                    super::RootStageOutcome::Unbounded {
+                        ray: Some(orig_ray),
+                        incumbent: Some(inc_fin.clone()),
+                    },
+                )));
+            }
+            if let (Some(lb), Some(inc_fin)) = (root_lb.as_ref(), rmut.best_incumbent.as_ref())
+                && *lb >= inc_fin.point.objective
+                && !rctx.has_frac_lazy
+            {
+                return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
+                    super::RootStageOutcome::Optimal {
+                        dual_bound: inc_fin.point.objective.clone(),
+                        incumbent: inc_fin.clone(),
+                        root_reduced_costs: heur_pass::build_safe_reduced_cost_table(
+                            ctx,
+                            root_rc_raw.as_ref(),
+                            rmut.fixings,
+                            &before_lp_fixings,
+                        ),
+                    },
+                )));
+            }
+        }
+    }
+
     // Fast LP-guided pre-cut check so tight-budget solves get an initial incumbent before
     // root cut loops consume the budget.
     if mip_policy.heur.enabled.is_on()
@@ -424,4 +552,67 @@ pub(super) fn run_stage_par_root(
         suite_driver,
         root_heur_spent,
     })))
+}
+
+struct DeferredWalkRun {
+    spent: u64,
+    seed: Option<Vec<i64>>,
+    incumbent: Option<search::IncumbentRecord>,
+}
+
+fn run_deferred_walk_stage(
+    rctx: &super::RootStageCtx<'_>,
+    rmut: &mut super::RootStageMut<'_>,
+    deferred: before_lp::DeferredWalkPlan,
+    root_prop: Option<&Arc<heur::RootPropagationSnapshot>>,
+    pre_lp_seed: Option<&[i64]>,
+    outer_cap_sub_ticks: Option<u64>,
+) -> Result<DeferredWalkRun, search::SearchError> {
+    let ctx = rctx.ctx;
+    let mip_policy = rctx.mip_policy;
+    let active_level = ctx.objective.active_level;
+    let walk_out = before_lp::BeforeLpGate::execute_deferred_walk(
+        before_lp::DeferredWalkExecRequest {
+            ctx,
+            mip_policy,
+            execution: rctx.execution,
+            deferred,
+            root_prop,
+            pre_lp_seed,
+            exact_held: rctx.exact_held,
+            ablation: rmut.heur_scheduler.ablation_overrides(),
+            outer_cap_sub_ticks,
+            cancel: rctx.cancel,
+        },
+        rmut.global_clock,
+    )?;
+    let walk_spent = parallel::delta_root_heur_spent(&walk_out.delta);
+    rmut.global_metrics.merge_delta(&walk_out.delta);
+    rmut.heur_scheduler.merge_delta(&walk_out.heur_delta);
+    rmut.heur_delta.merge(&walk_out.heur_delta);
+    let mut accepted = None;
+    if let Some(inc) = walk_out.best_candidate
+        && matches!(
+            search::check_budget(mip_policy, rmut.global_clock, rctx.cancel),
+            clock::CheckOutcome::Continue
+        )
+    {
+        budgets::record_verified_incumbent(rmut.verified_incumbents, inc.clone());
+        if budgets::is_better_incumbent(ctx, &inc, rmut.best_incumbent.as_ref()) {
+            rmut.observer
+                .on_event(&search::SearchEvent::IncumbentAccepted {
+                    level: active_level,
+                    objective: inc.point.objective.clone(),
+                    source: inc.point.source,
+                    cumulative_sub_ticks: rmut.global_clock.cumulative_sub_ticks(),
+                });
+            search::adopt_incumbent(rmut.best_incumbent, inc.clone());
+            accepted = Some(inc);
+        }
+    }
+    Ok(DeferredWalkRun {
+        spent: walk_spent,
+        seed: walk_out.pre_lp_seed,
+        incumbent: accepted,
+    })
 }

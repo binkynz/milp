@@ -30,6 +30,115 @@ fn dummy_incumbent(obj: i64, n_cols: usize) -> search::IncumbentRecord {
 }
 
 #[test]
+fn par_root_resume_executes_carried_deferred_walk_after_lp_settles() {
+    let mut mb = builder::Builder::new();
+    let origin =
+        milp_core::problem::constraint::Origin::Model(milp_core::problem::constraint::Tag::new(0));
+    let vars: Vec<_> = (0..18).map(|_| mb.add_binary().expect("bin")).collect();
+    for i in 0..18_usize {
+        let u = vars.get(i).copied().unwrap();
+        let v = vars.get((i + 1) % 18).copied().unwrap();
+        let w = vars.get((i + 2) % 18).copied().unwrap();
+        mb.add_linear_domain(
+            vec![(u, 1), (v, 1), (w, 1)],
+            domain::Range::AtLeast(1),
+            origin,
+        )
+        .expect("cover");
+    }
+    // LP-feasible, integer-infeasible parity constraint: 2(x0 + x1 + x2) == 3.
+    let x0 = vars.first().copied().unwrap();
+    let x1 = vars.get(1).copied().unwrap();
+    let x2 = vars.get(2).copied().unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 2), (x1, 2), (x2, 2)],
+        domain::Range::Equal(3),
+        origin,
+    )
+    .expect("parity");
+    mb.add_level(
+        objective::Sense::Minimize,
+        vars.iter().map(|&v| (v, 1_i64)),
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .expect("obj");
+    let prob = std::sync::Arc::new(mb.build().expect("prob"));
+    let bundle =
+        crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).expect("b");
+    let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let deferred_plan = crate::before_lp::DeferredWalkPlan {
+        stage_plan: crate::before_lp::PreLpStagePlan {
+            stage: crate::before_lp::PreLpStage::WalkRepair,
+            limit_sub_ticks: wu(16_384),
+        },
+        remaining_slack_sub_ticks: wu(16_384),
+    };
+    let mut mip_policy = policy::MipPolicy::default();
+    mip_policy.cuts.enabled = policy::Switch::Off;
+    mip_policy.search.before_lp_gate.enabled = policy::Switch::Off;
+    let mut cut_pool = milp_cuts::pool::CutPool::with_capacity(16);
+    let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
+    let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+    let mut global_metrics = milp_model::kernel::metrics::Metrics::new();
+    let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+    let mut heur_delta = heur::scheduler::SchedulerDelta::new();
+    let mut obs = NoopObserver;
+    let susp_in = Box::new(super::SuspendedRootStage {
+        point: super::types::RootResumePoint::ParRoot {
+            before_lp_fixings: Vec::new(),
+            lowered: None,
+            root_basis: None,
+            root_lb: None,
+            root_heur_spent: 0,
+            deferred_walk: Some(deferred_plan),
+        },
+        incumbent: None,
+        completion: milp_heur::verify::CompletionAccount::default(),
+        candidate_ray: None,
+    });
+    let _out = super::run_root_stage(
+        super::RootStageRequest {
+            ctx: &ctx,
+            mip_policy: &mip_policy,
+            execution: &exec::Execution::Inline,
+            carried_incumbent: None,
+            exact_held: &[],
+            held_levels: milp_core::proof::HeldLevels::AllEarlier,
+            cancel: None,
+            state: super::types::RootStageResume {
+                warm_basis: None,
+                resume: Some(susp_in),
+                prior_root_lp_sub_ticks: 0,
+                prior_lp_cost: milp_model::kernel::lp_cost::LpCostRecord::default(),
+            },
+            schedule: super::types::RootStageSchedule {
+                cut_schedule: super::RootCutSchedule::RunInStage3,
+                pre_lp_cap: None,
+            },
+        },
+        super::RootStageTargets {
+            cut_pool: &mut cut_pool,
+            fixings: &mut fixings,
+            global_clock: &mut global_clock,
+            global_metrics: &mut global_metrics,
+            heur_scheduler: &mut heur_scheduler,
+            heur_delta: &mut heur_delta,
+            observer: &mut obs,
+        },
+    )
+    .expect("resumed ParRoot with deferred_walk ok");
+    assert!(
+        heur_scheduler
+            .account(heur::RuleFamily::FeasibilityJump)
+            .calls
+            > 0,
+        "resuming RootResumePoint::ParRoot must run carried deferred_walk"
+    );
+}
+
+#[test]
 fn root_stage_cap_bounds_pre_cut_and_stage4_floors_continuously() {
     let one_tick = policy::DetBudget::from_ticks(1).sub_ticks();
     let four_ticks = policy::DetBudget::from_ticks(4).sub_ticks();

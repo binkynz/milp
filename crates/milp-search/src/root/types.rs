@@ -9,9 +9,8 @@ use milp_model::kernel::lp_cost;
 use milp_model::lp_bridge::{basis, direct, session, verify};
 use milp_model::policy;
 
-use crate as search;
 use crate::branch::{reduced_costs, store, trail};
-use crate::root_cuts;
+use crate::{self as search, before_lp, root_cuts};
 
 /// Lowered model, basis, primal point, and reduced costs prepared by Node 0.
 pub(crate) struct RootModelState {
@@ -71,6 +70,7 @@ pub(crate) enum RootResumePoint {
         root_basis: Option<basis::BasisState>,
         root_lb: Option<number::Rational>,
         root_heur_spent: u64,
+        deferred_walk: Option<before_lp::DeferredWalkPlan>,
     },
     /// Stopped during `RootCuts`: skip `BeforeLpGate`, `ParRoot`, and pre-cut check;
     /// warm-start `RootCuts` from saved LP and cut-loop controller state.

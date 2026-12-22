@@ -152,6 +152,37 @@ pub(crate) struct PreLpPlan {
     pub(crate) race_workers: usize,
 }
 
+/// Execution mode for [`BeforeLpGate`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BeforeLpMode {
+    /// Execute all four canonical stages including [`PreLpStage::WalkRepair`].
+    #[default]
+    Full,
+    /// Execute only early stages (`BoxRepair`, `FixPropagate`, `Constructive`) and
+    /// return any remaining model-local [`PreLpStage::WalkRepair`] budget in
+    /// [`BeforeLpOutcome::deferred_walk`] so the root LP can run first.
+    EarlyOnly,
+}
+
+/// Model-local budget for a deferred [`PreLpStage::WalkRepair`] pass after the root LP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeferredWalkPlan {
+    /// Stage plan for [`PreLpStage::WalkRepair`], bounded by the remaining outer cap.
+    pub(crate) stage_plan: PreLpStagePlan,
+    /// Unused outer pre-LP budget slack remaining after the early stages finished.
+    pub(crate) remaining_slack_sub_ticks: u64,
+}
+
+impl DeferredWalkPlan {
+    /// Effective budget cap for executing the deferred walk repair pass.
+    pub(crate) fn budget_sub_ticks(self) -> u64 {
+        self.stage_plan
+            .limit_sub_ticks
+            .min(self.remaining_slack_sub_ticks)
+            .max(1)
+    }
+}
+
 /// Decision returned by [`BeforeLpGate::decide`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GateDecision {
@@ -161,7 +192,7 @@ pub(crate) enum GateDecision {
     Run(PreLpPlan),
 }
 
-/// Output accumulated from [`BeforeLpGate::execute`].
+/// Output accumulated from [`BeforeLpGate::execute_mode`].
 pub(crate) struct BeforeLpOutcome {
     pub(crate) best_candidate: Option<search::IncumbentRecord>,
     pub(crate) heur_delta: scheduler::SchedulerDelta,
@@ -170,6 +201,7 @@ pub(crate) struct BeforeLpOutcome {
     pub(crate) proved_infeasible: bool,
     pub(crate) pre_lp_seed: Option<Vec<i64>>,
     pub(crate) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
+    pub(crate) deferred_walk: Option<DeferredWalkPlan>,
 }
 
 impl BeforeLpOutcome {
@@ -186,11 +218,12 @@ impl BeforeLpOutcome {
             proved_infeasible: false,
             pre_lp_seed: None,
             root_prop: None,
+            deferred_walk: None,
         }
     }
 }
 
-/// Bundled inputs executing [`BeforeLpGate::execute`] cleanly.
+/// Bundled inputs executing [`BeforeLpGate::execute_mode`] cleanly.
 pub(crate) struct BeforeLpExecRequest<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
     pub(crate) mip_policy: &'a policy::MipPolicy,
@@ -200,6 +233,20 @@ pub(crate) struct BeforeLpExecRequest<'a> {
     /// Per-component deterministic ablation overrides applied to pre-LP jobs.
     pub(crate) ablation: &'a ablation::AblationOverrides,
     /// Optional root stage cap bounding the whole pre-LP block (an outer limit frame).
+    pub(crate) outer_cap_sub_ticks: Option<u64>,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Bundled inputs for [`BeforeLpGate::execute_deferred_walk`].
+pub(crate) struct DeferredWalkExecRequest<'a> {
+    pub(crate) ctx: &'a Arc<state::LevelContext>,
+    pub(crate) mip_policy: &'a policy::MipPolicy,
+    pub(crate) execution: &'a exec::Execution,
+    pub(crate) deferred: DeferredWalkPlan,
+    pub(crate) root_prop: Option<&'a Arc<heur::RootPropagationSnapshot>>,
+    pub(crate) pre_lp_seed: Option<&'a [i64]>,
+    pub(crate) exact_held: &'a [number::Rational],
+    pub(crate) ablation: &'a ablation::AblationOverrides,
     pub(crate) outer_cap_sub_ticks: Option<u64>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
@@ -315,9 +362,12 @@ impl BeforeLpGate {
         })
     }
 
-    /// Executes propagation and the canonical stage sequence until the first incumbent.
-    pub(crate) fn execute(
+    /// Executes propagation and either the full pipeline or only the early stages,
+    /// returning any remaining model-local [`PreLpStage::WalkRepair`] budget in
+    /// [`BeforeLpOutcome::deferred_walk`] when `mode` is [`BeforeLpMode::EarlyOnly`].
+    pub(crate) fn execute_mode(
         req: BeforeLpExecRequest<'_>,
+        mode: BeforeLpMode,
         global_clock: &mut clock::GlobalClock,
     ) -> Result<BeforeLpOutcome, search::SearchError> {
         let mip_policy = req.mip_policy;
@@ -423,10 +473,15 @@ impl BeforeLpGate {
         let walk_floor_sub_ticks = plan
             .total_cap_sub_ticks
             .saturating_sub(early_stage_cap_sub_ticks(plan.total_cap_sub_ticks));
+        let mut stopped_by_limit = false;
         for (stage_idx, stage_plan) in plan.stages.into_iter().enumerate() {
+            if mode == BeforeLpMode::EarlyOnly && stage_plan.stage == PreLpStage::WalkRepair {
+                continue;
+            }
             if let clock::CheckOutcome::Stop(_) =
                 search::check_budget(mip_policy, global_clock, cancel)
             {
+                stopped_by_limit = true;
                 break;
             }
             if stage::outer_remaining(effective_outer_cap, pipeline_spent) == Some(0) {
@@ -449,7 +504,7 @@ impl BeforeLpGate {
                 ctx: req.ctx,
                 mip_policy,
                 execution: req.execution,
-                plan: &plan,
+                race_workers: plan.race_workers,
                 stage_plan,
                 later_reserved_sub_ticks,
                 seed: seed.clone(),
@@ -480,12 +535,96 @@ impl BeforeLpGate {
                     ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
                 });
             }
+            if let clock::CheckOutcome::Stop(_) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                stopped_by_limit = true;
+                break;
+            }
         }
+
+        let deferred_walk = if mode == BeforeLpMode::EarlyOnly && !stopped_by_limit {
+            let remaining_slack =
+                stage::outer_remaining(effective_outer_cap, pipeline_spent).unwrap_or(0);
+            if remaining_slack > 0 {
+                plan.stages
+                    .iter()
+                    .copied()
+                    .find(|s| s.stage == PreLpStage::WalkRepair)
+                    .map(|walk_plan| DeferredWalkPlan {
+                        stage_plan: walk_plan,
+                        remaining_slack_sub_ticks: remaining_slack,
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Ok(BeforeLpOutcome {
             pre_lp_seed: seed.map(|s| s.to_vec()),
             root_prop,
+            deferred_walk,
             ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
+        })
+    }
+
+    /// Executes a deferred [`PreLpStage::WalkRepair`] stage plan after the root LP has
+    /// run, using the exact same model-local budget, `pre_lp_seed`, and propagation
+    /// snapshot as [`BeforeLpMode::Full`] without peeking at remaining global work.
+    pub(crate) fn execute_deferred_walk(
+        req: DeferredWalkExecRequest<'_>,
+        global_clock: &mut clock::GlobalClock,
+    ) -> Result<BeforeLpOutcome, search::SearchError> {
+        let mip_policy = req.mip_policy;
+        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        heur_scheduler.set_ablation_overrides(req.ablation.clone());
+        let mut heur_delta = scheduler::SchedulerDelta::new();
+        let mut delta = metrics::MetricsDelta::new();
+        if mip_policy.heur.enabled.is_off()
+            || clock::CancelToken::any_cancelled(req.cancel)
+            || req.outer_cap_sub_ticks == Some(0)
+            || req.deferred.remaining_slack_sub_ticks == 0
+        {
+            return Ok(BeforeLpOutcome::empty(heur_delta, delta, Vec::new()));
+        }
+        let budget = req.deferred.budget_sub_ticks();
+        let effective_outer_cap = Some(req.outer_cap_sub_ticks.map_or(budget, |c| c.min(budget)));
+        let stage_plan = req.deferred.stage_plan;
+        let seed_arc = req.pre_lp_seed.map(Arc::from);
+        let mut heur_manager = heur::manager::HeurManager::from_heur_policy(&mip_policy.heur);
+        let mut gate_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        let mut pipeline_spent = 0_u64;
+        let stage_out = stage::run_stage(
+            stage::StageRunRequest {
+                ctx: req.ctx,
+                mip_policy,
+                execution: req.execution,
+                race_workers: 1,
+                stage_plan,
+                later_reserved_sub_ticks: 0,
+                seed: seed_arc,
+                root_prop: req.root_prop,
+                outer_cap_sub_ticks: effective_outer_cap,
+                exact_held: req.exact_held,
+                cancel: req.cancel,
+            },
+            global_clock,
+            (
+                &mut heur_scheduler,
+                &mut heur_manager,
+                &mut gate_clk,
+                &mut heur_delta,
+                &mut delta,
+                &mut pipeline_spent,
+            ),
+        )?;
+        Ok(BeforeLpOutcome {
+            best_candidate: stage_out.incumbent,
+            pre_lp_seed: stage_out.seed.map(|s| s.to_vec()),
+            ..BeforeLpOutcome::empty(heur_delta, delta, Vec::new())
         })
     }
 }
@@ -647,7 +786,7 @@ mod tests {
         }
         let mut g_clk = clock::GlobalClock::new(mip_policy.execution.family_weights());
         Some(
-            before_lp::BeforeLpGate::execute(
+            before_lp::BeforeLpGate::execute_mode(
                 before_lp::BeforeLpExecRequest {
                     ctx,
                     mip_policy,
@@ -658,6 +797,7 @@ mod tests {
                     outer_cap_sub_ticks,
                     cancel: None,
                 },
+                before_lp::BeforeLpMode::Full,
                 &mut g_clk,
             )
             .expect("gate ok"),
@@ -1536,7 +1676,7 @@ mod tests {
 
             let mut g_clk = clock::GlobalClock::new(pol.execution.family_weights());
             let exec = pool_execution(1);
-            let out = before_lp::BeforeLpGate::execute(
+            let out = before_lp::BeforeLpGate::execute_mode(
                 before_lp::BeforeLpExecRequest {
                     ctx: &ctx,
                     mip_policy: &pol,
@@ -1547,6 +1687,7 @@ mod tests {
                     outer_cap_sub_ticks: None,
                     cancel: None,
                 },
+                before_lp::BeforeLpMode::Full,
                 &mut g_clk,
             )
             .expect("gate executes");
@@ -1703,7 +1844,7 @@ mod tests {
                 usize::from(workers),
             );
             let mut g_clk = clock::GlobalClock::new(pol.execution.family_weights());
-            let out = before_lp::BeforeLpGate::execute(
+            let out = before_lp::BeforeLpGate::execute_mode(
                 before_lp::BeforeLpExecRequest {
                     ctx: &ctx,
                     mip_policy: &pol,
@@ -1714,6 +1855,7 @@ mod tests {
                     outer_cap_sub_ticks: None,
                     cancel: None,
                 },
+                before_lp::BeforeLpMode::Full,
                 &mut g_clk,
             )
             .expect("gate runs with disabled rules");
@@ -1749,7 +1891,7 @@ mod tests {
             .expect("walk plan");
         let run_walk = |ov: &ablation::AblationOverrides| {
             let mut g_clk = clock::GlobalClock::new(pol.execution.family_weights());
-            let out = before_lp::BeforeLpGate::execute(
+            let out = before_lp::BeforeLpGate::execute_mode(
                 before_lp::BeforeLpExecRequest {
                     ctx: &ctx,
                     mip_policy: &pol,
@@ -1763,6 +1905,7 @@ mod tests {
                     outer_cap_sub_ticks: None,
                     cancel: None,
                 },
+                before_lp::BeforeLpMode::Full,
                 &mut g_clk,
             )
             .expect("walk gate ok");
@@ -1787,6 +1930,246 @@ mod tests {
             scaled_spent,
             run_walk(&scaled),
             "effort scaling must be deterministic"
+        );
+    }
+
+    #[test]
+    fn early_only_skips_walk_repair_bounds_deferred_plan_and_is_prefix_deterministic() {
+        let mut mb = problem::builder::Builder::new();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let vars: Vec<_> = (0..24).map(|_| mb.add_binary().unwrap()).collect();
+        for r in 0..32_usize {
+            let a = (r * 3) % 24;
+            let b = (a + 1) % 24;
+            let c = (a + 2) % 24;
+            mb.add_linear_domain(
+                vec![
+                    (vars.get(a).copied().unwrap(), 1),
+                    (vars.get(b).copied().unwrap(), 1),
+                    (vars.get(c).copied().unwrap(), 1),
+                ],
+                domain::Range::AtLeast(1),
+                origin,
+            )
+            .unwrap();
+        }
+        // Contradiction undetected by root bounds propagation so all early stages run.
+        let x0 = vars.first().copied().unwrap();
+        let x1 = vars.get(1).copied().unwrap();
+        let x2 = vars.get(2).copied().unwrap();
+        mb.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(1), origin)
+            .unwrap();
+        mb.add_linear_domain(vec![(x1, 1), (x2, 1)], domain::Range::AtMost(1), origin)
+            .unwrap();
+        mb.add_linear_domain(vec![(x0, 1), (x2, 1)], domain::Range::AtMost(1), origin)
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            domain::Range::AtLeast(2),
+            origin,
+        )
+        .unwrap();
+        mb.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1)),
+            0,
+            problem::objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let mut base_pol = policy::MipPolicy::default();
+        base_pol.presolve.enabled = policy::Switch::Off;
+        base_pol.search.before_lp_gate.total_work_cap = policy::DetBudget::from_ticks(64);
+        let ctx = level_ctx(prob, &base_pol);
+        let km = &ctx.problems.kernel_model;
+
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut results = Vec::new();
+        let mut walk_results = Vec::new();
+        for budget in [
+            Some(policy::DetBudget::from_sub_ticks(wu(100_000))),
+            Some(policy::DetBudget::from_sub_ticks(wu(200_000))),
+            None,
+        ] {
+            let mut pol = base_pol;
+            pol.search.budgets.level_work_limit = budget;
+            let decision = before_lp::BeforeLpGate::decide(
+                &pol.search.before_lp_gate,
+                &pol.heur,
+                km,
+                false,
+                1,
+            );
+            let before_lp::GateDecision::Run(plan) = decision else {
+                panic!("expected pre-LP plan");
+            };
+            let mut g_clk = clock::GlobalClock::new(pol.execution.family_weights());
+            let out = before_lp::BeforeLpGate::execute_mode(
+                before_lp::BeforeLpExecRequest {
+                    ctx: &ctx,
+                    mip_policy: &pol,
+                    execution: &exec::Execution::Inline,
+                    decision,
+                    exact_held: &[],
+                    ablation: &milp_model::ablation::AblationOverrides::default(),
+                    outer_cap_sub_ticks: None,
+                    cancel: None,
+                },
+                before_lp::BeforeLpMode::EarlyOnly,
+                &mut g_clk,
+            )
+            .expect("early_only ok");
+            let sched = replay_delta(&out.heur_delta);
+            assert_eq!(
+                sched.account(milp_heur::RuleFamily::FeasibilityJump).calls,
+                0,
+                "EarlyOnly must defer WalkRepair (FeasibilityJump)"
+            );
+            assert!(out.best_candidate.is_none());
+            let deferred = out.deferred_walk.expect("deferred walk must be returned");
+            let spent = g_clk.cumulative_sub_ticks();
+            assert!(
+                spent.saturating_add(deferred.budget_sub_ticks())
+                    <= plan.total_cap_sub_ticks.saturating_add(wu(1)),
+                "early spend ({spent}) + deferred walk ({}) exceeded plan total_cap ({})",
+                deferred.budget_sub_ticks(),
+                plan.total_cap_sub_ticks
+            );
+            results.push((spent, deferred, out.pre_lp_seed.clone()));
+
+            // Verify deferred WalkRepair runs FeasibilityJump deterministically within the
+            // model-local plan budget without peeking at remaining global work.
+            let mut walk_clk = clock::GlobalClock::new(pol.execution.family_weights());
+            let walk_out = before_lp::BeforeLpGate::execute_deferred_walk(
+                before_lp::DeferredWalkExecRequest {
+                    ctx: &ctx,
+                    mip_policy: &pol,
+                    execution: &exec::Execution::Inline,
+                    deferred,
+                    root_prop: out.root_prop.as_ref(),
+                    pre_lp_seed: out.pre_lp_seed.as_deref(),
+                    exact_held: &[],
+                    ablation: &milp_model::ablation::AblationOverrides::default(),
+                    outer_cap_sub_ticks: None,
+                    cancel: None,
+                },
+                &mut walk_clk,
+            )
+            .expect("deferred walk ok");
+            let walk_sched = replay_delta(&walk_out.heur_delta);
+            assert!(
+                walk_sched
+                    .account(milp_heur::RuleFamily::FeasibilityJump)
+                    .calls
+                    > 0,
+                "deferred walk must invoke FeasibilityJump"
+            );
+            assert!(
+                walk_clk.cumulative_sub_ticks()
+                    <= deferred.budget_sub_ticks().saturating_add(wu(4_096)),
+                "deferred walk exceeded model-local budget"
+            );
+            assert!(walk_out.best_candidate.is_none());
+            walk_results.push((walk_clk.cumulative_sub_ticks(), walk_out.pre_lp_seed));
+        }
+        assert_eq!(results.first(), results.get(1));
+        assert_eq!(results.first(), results.get(2));
+        assert_eq!(walk_results.first(), walk_results.get(1));
+        assert_eq!(walk_results.first(), walk_results.get(2));
+
+        // Zero outer cap must skip deferred WalkRepair without issuing any FeasibilityJump call.
+        let zero_deferred = results.first().expect("result").1;
+        let mut zero_clk = clock::GlobalClock::new(base_pol.execution.family_weights());
+        let zero_out = before_lp::BeforeLpGate::execute_deferred_walk(
+            before_lp::DeferredWalkExecRequest {
+                ctx: &ctx,
+                mip_policy: &base_pol,
+                execution: &exec::Execution::Inline,
+                deferred: zero_deferred,
+                root_prop: None,
+                pre_lp_seed: None,
+                exact_held: &[],
+                ablation: &milp_model::ablation::AblationOverrides::default(),
+                outer_cap_sub_ticks: Some(0),
+                cancel: None,
+            },
+            &mut zero_clk,
+        )
+        .expect("zero-cap deferred walk ok");
+        assert_eq!(zero_clk.cumulative_sub_ticks(), 0);
+        assert!(zero_out.best_candidate.is_none());
+        assert_eq!(
+            replay_delta(&zero_out.heur_delta)
+                .account(milp_heur::RuleFamily::FeasibilityJump)
+                .calls,
+            0
+        );
+
+        // When EarlyOnly stops on a global work limit mid-stage, it must return deferred_walk=None
+        // so unspent early-stage budget is never leaked to WalkRepair across resume slices.
+        let mut tight_pol = base_pol;
+        tight_pol.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(wu(1)));
+        let tight_decision = before_lp::BeforeLpGate::decide(
+            &tight_pol.search.before_lp_gate,
+            &tight_pol.heur,
+            km,
+            false,
+            1,
+        );
+        let mut tight_clk = clock::GlobalClock::new(tight_pol.execution.family_weights());
+        let tight_out = before_lp::BeforeLpGate::execute_mode(
+            before_lp::BeforeLpExecRequest {
+                ctx: &ctx,
+                mip_policy: &tight_pol,
+                execution: &exec::Execution::Inline,
+                decision: tight_decision,
+                exact_held: &[],
+                ablation: &milp_model::ablation::AblationOverrides::default(),
+                outer_cap_sub_ticks: None,
+                cancel: None,
+            },
+            before_lp::BeforeLpMode::EarlyOnly,
+            &mut tight_clk,
+        )
+        .expect("tight early_only ok");
+        assert!(
+            tight_out.deferred_walk.is_none(),
+            "global limit stop during EarlyOnly must not emit deferred_walk"
+        );
+
+        // When an early stage finds an incumbent, `deferred_walk` must be None.
+        let easy_prob = build_cond_card_cover_level0_problem(60, 24, 2, 1);
+        let easy_ctx = level_ctx(easy_prob, &base_pol);
+        let easy_decision = before_lp::BeforeLpGate::decide(
+            &base_pol.search.before_lp_gate,
+            &base_pol.heur,
+            &easy_ctx.problems.kernel_model,
+            false,
+            1,
+        );
+        let mut g_clk = clock::GlobalClock::new(base_pol.execution.family_weights());
+        let easy_out = before_lp::BeforeLpGate::execute_mode(
+            before_lp::BeforeLpExecRequest {
+                ctx: &easy_ctx,
+                mip_policy: &base_pol,
+                execution: &exec::Execution::Inline,
+                decision: easy_decision,
+                exact_held: &[],
+                ablation: &milp_model::ablation::AblationOverrides::default(),
+                outer_cap_sub_ticks: None,
+                cancel: None,
+            },
+            before_lp::BeforeLpMode::EarlyOnly,
+            &mut g_clk,
+        )
+        .expect("easy early_only ok");
+        assert!(
+            easy_out.best_candidate.is_some(),
+            "expected EarlyOnly to find an incumbent on the easy cover model"
+        );
+        assert!(
+            easy_out.deferred_walk.is_none(),
+            "found early incumbent must suppress deferred walk"
         );
     }
 }

@@ -105,6 +105,8 @@ pub(super) fn run_parallel_stage4_workers(
 
     let ctx_arc = Arc::clone(par.ctx);
     let root_prop = suite_driver.root_propagation();
+    let pre_lp_seed_vec = suite_driver.take_pre_lp_seed();
+    let pre_lp_seed: Option<Arc<[i64]>> = pre_lp_seed_vec.as_deref().map(Arc::from);
     let lowered_arc = Arc::clone(par.relax.lowered);
     let warm_basis = par.relax.warm_basis.cloned();
     let final_primals = par.relax.final_primals.cloned();
@@ -160,6 +162,7 @@ pub(super) fn run_parallel_stage4_workers(
             worker_suite.scheduler = base_scheduler.clone();
             worker_suite.set_shared_model(Some(Arc::clone(&ctx_arc.problems.kernel_model)));
             worker_suite.set_root_propagation(root_prop.clone());
+            worker_suite.set_pre_lp_seed(pre_lp_seed.as_deref().map(<[i64]>::to_vec));
             worker_suite.set_lowered_model(Some(Arc::clone(&lowered_arc)));
             worker_suite.set_warm_basis(warm_basis.clone());
             worker_suite.set_root_point(final_primals.clone());
@@ -321,10 +324,20 @@ pub(super) fn run_parallel_stage4_workers(
     );
 
     let mut sorted = match raw_res {
-        Ok(list) => list.into_iter().collect::<Result<Vec<_>, _>>()?,
+        Ok(list) => match list.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(items) => items,
+            Err(err) => {
+                suite_driver.set_pre_lp_seed(pre_lp_seed_vec);
+                return Err(err);
+            }
+        },
         Err(exec::ExecError::Cancelled { .. }) => Vec::new(),
-        Err(source) => return Err(search::SearchError::Exec { source }),
+        Err(source) => {
+            suite_driver.set_pre_lp_seed(pre_lp_seed_vec);
+            return Err(search::SearchError::Exec { source });
+        }
     };
+    suite_driver.set_pre_lp_seed(pre_lp_seed_vec);
     sorted.sort_by_key(|w| w.worker);
 
     let hit_global_stop = sorted.iter().any(|w| w.stopped_by_stop_frame);

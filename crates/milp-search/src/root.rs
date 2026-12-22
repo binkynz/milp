@@ -367,6 +367,7 @@ pub(crate) fn run_root_stage(
                             root_basis,
                             root_lb,
                             root_heur_spent,
+                            deferred_walk,
                         }) => stage_par_root::ParRootEntry {
                             before_lp_fixings,
                             resumed_lowered: lowered,
@@ -376,6 +377,7 @@ pub(crate) fn run_root_stage(
                             pre_lp_seed: None,
                             root_prop: None,
                             root_heur_spent,
+                            deferred_walk,
                         },
                         _ => match stage_before_lp::run_stage_before_lp(&rctx, &mut rmut)? {
                             stage_before_lp::BeforeLpStageOutcome::Continue(blp) => {
@@ -388,6 +390,7 @@ pub(crate) fn run_root_stage(
                                     pre_lp_seed: blp.pre_lp_seed,
                                     root_prop: blp.root_prop,
                                     root_heur_spent: blp.root_heur_spent,
+                                    deferred_walk: blp.deferred_walk,
                                 }
                             }
                             stage_before_lp::BeforeLpStageOutcome::EarlyReturn(out) => {

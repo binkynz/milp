@@ -295,8 +295,8 @@ pub(super) fn run_opening_pass2(
         ));
     }
 
-    Ok(super::OpeningOutcome::Continue(Box::new(
-        super::super::ParRootState {
+    Ok(super::OpeningOutcome::Continue(
+        Box::new(super::super::ParRootState {
             best_incumbent,
             best_safe_bound,
             best_basis,
@@ -305,6 +305,7 @@ pub(super) fn run_opening_pass2(
             last_lp_outcome,
             best_reduced_costs,
             candidate_ray,
-        },
-    )))
+        }),
+        false,
+    ))
 }

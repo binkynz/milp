@@ -12,6 +12,7 @@ use crate::{self as search, before_lp};
 pub(super) struct BeforeLpReady {
     pub(super) before_lp_fixings: Vec<(problem::column::Id, domain::Side, i64)>,
     pub(super) root_heur_spent: u64,
+    pub(super) deferred_walk: Option<before_lp::DeferredWalkPlan>,
     pub(super) pre_lp_seed: Option<Vec<i64>>,
     pub(super) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
 }
@@ -30,11 +31,12 @@ pub(super) fn run_stage_before_lp(
 
     let mut blf: Vec<(problem::column::Id, domain::Side, i64)> = Vec::new();
     let mut blf_heur_spent = 0_u64;
+    let mut blf_deferred_walk: Option<before_lp::DeferredWalkPlan> = None;
     let mut blf_seed: Option<Vec<i64>> = None;
     let mut blf_root_prop: Option<Arc<heur::RootPropagationSnapshot>> = None;
 
-    // Stage 1: BeforeLpGate (implied-fixing propagation + staged
-    // no-incumbent primal pipeline, skipped when an incumbent exists).
+    // Stage 1: BeforeLpGate early stages (`BoxRepair`, `FixPropagate`, `Constructive`);
+    // `WalkRepair` is deferred until after `ParRoot` obtains a dual bound and LP relaxation.
     let gate_decision = before_lp::BeforeLpGate::decide(
         &rctx.mip_policy.search.before_lp_gate,
         &rctx.mip_policy.heur,
@@ -47,7 +49,7 @@ pub(super) fn run_stage_before_lp(
             stage: search::DriverStage::BeforeLpGate,
             level: active_level,
         });
-        let gate_out = before_lp::BeforeLpGate::execute(
+        let gate_out = before_lp::BeforeLpGate::execute_mode(
             before_lp::BeforeLpExecRequest {
                 ctx: rctx.ctx,
                 mip_policy: rctx.mip_policy,
@@ -58,6 +60,7 @@ pub(super) fn run_stage_before_lp(
                 outer_cap_sub_ticks: rctx.schedule.pre_lp_cap.map(|cap| cap.sub_ticks().max(1)),
                 cancel: rctx.cancel,
             },
+            before_lp::BeforeLpMode::EarlyOnly,
             rmut.global_clock,
         )?;
         blf_heur_spent =
@@ -66,6 +69,7 @@ pub(super) fn run_stage_before_lp(
         rmut.heur_scheduler.merge_delta(&gate_out.heur_delta);
         rmut.heur_delta.merge(&gate_out.heur_delta);
         blf = gate_out.implied_fixings;
+        blf_deferred_walk = gate_out.deferred_walk;
         blf_seed = gate_out.pre_lp_seed;
         blf_root_prop = gate_out.root_prop;
         if gate_out.proved_infeasible {
@@ -103,6 +107,7 @@ pub(super) fn run_stage_before_lp(
                 root_basis: None,
                 root_lb: None,
                 root_heur_spent: blf_heur_spent,
+                deferred_walk: blf_deferred_walk,
             },
             incumbent: rmut.best_incumbent.clone(),
             completion: std::mem::take(rmut.resumed_completion),
@@ -123,6 +128,7 @@ pub(super) fn run_stage_before_lp(
     Ok(BeforeLpStageOutcome::Continue(BeforeLpReady {
         before_lp_fixings: blf,
         root_heur_spent: blf_heur_spent,
+        deferred_walk: blf_deferred_walk,
         pre_lp_seed: blf_seed,
         root_prop: blf_root_prop,
     }))

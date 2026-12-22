@@ -15,13 +15,12 @@ mod tests;
 
 pub(super) enum OpeningOutcome {
     Done(super::ParRootOutcome),
-    Continue(Box<super::ParRootState>),
+    Continue(Box<super::ParRootState>, bool),
 }
 
-pub(super) fn run_opening_lp(
+pub(super) fn run_opening_pass1_only(
     req_in: &super::ParRootRequest<'_>,
     targets: &mut super::ParRootTargets<'_>,
-    pre_lp_seed: Option<&[i64]>,
     acc: super::ParRootState,
     effective_workers: usize,
 ) -> Result<OpeningOutcome, search::SearchError> {
@@ -34,18 +33,24 @@ pub(super) fn run_opening_lp(
             pass1::Pass1Outcome::Done(out) => return Ok(out),
             pass1::Pass1Outcome::Continue(state) => *state,
         };
-        if matches!(
+        let needs_pass2 = matches!(
             state.last_lp_outcome,
             Some(session::LpOutcome::Unsolved { .. })
         ) && (par_pol.enabled.is_off() || effective_workers == 1)
-            && state.best_incumbent.is_none()
-        {
-            return pass2::run_opening_pass2(req_in, targets, pre_lp_seed, state);
-        }
-        return Ok(OpeningOutcome::Continue(Box::new(state)));
+            && state.best_incumbent.is_none();
+        return Ok(OpeningOutcome::Continue(Box::new(state), needs_pass2));
     }
 
-    Ok(OpeningOutcome::Continue(Box::new(acc)))
+    Ok(OpeningOutcome::Continue(Box::new(acc), false))
+}
+
+pub(super) fn run_opening_pass2(
+    req_in: &super::ParRootRequest<'_>,
+    targets: &mut super::ParRootTargets<'_>,
+    pre_lp_seed: Option<&[i64]>,
+    acc: super::ParRootState,
+) -> Result<OpeningOutcome, search::SearchError> {
+    pass2::run_opening_pass2(req_in, targets, pre_lp_seed, acc)
 }
 
 fn report_dual_bound_if_allowed(
