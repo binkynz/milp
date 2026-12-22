@@ -195,6 +195,7 @@ impl super::CutLoopController {
         accepted: &[cut::Cut],
         work_by_family: &[Option<u64>; cut::SeparatorSlot::ALL.len()],
     ) {
+        self.scheduling.last_round_dense = is_dense_round(accepted);
         let mut acc_by_slot = [0_u64; cut::SeparatorSlot::ALL.len()];
         for c in accepted {
             let idx = c.slot().bit() as usize;
@@ -457,4 +458,20 @@ impl super::CutLoopController {
     fn funded(&self, slot: cut::SeparatorSlot, budget: u64, total_round_work: u64) -> u64 {
         budget.max(self.funding_floor(slot).min(total_round_work))
     }
+}
+
+/// Whether the accepted cuts average [`super::DENSE_CUT_LEN`] terms and nearly all are that long.
+fn is_dense_round(accepted: &[cut::Cut]) -> bool {
+    let nnz = accepted
+        .iter()
+        .map(|c| c.terms().len())
+        .fold(0_usize, usize::saturating_add);
+    let long = accepted
+        .iter()
+        .filter(|c| c.terms().len() >= super::DENSE_CUT_LEN)
+        .count();
+
+    !accepted.is_empty()
+        && nnz >= accepted.len().saturating_mul(super::DENSE_CUT_LEN)
+        && long.saturating_mul(100) >= accepted.len().saturating_mul(super::DENSE_ROUND_SHARE_PCT)
 }

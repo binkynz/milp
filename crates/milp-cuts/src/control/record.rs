@@ -100,6 +100,15 @@ impl super::CutLoopController {
             return super::CutLoopDecision::Stop(self.finish(super::StopReason::BudgetExhausted));
         }
 
+        // Every later re-solve pays for the nonzeros of long cuts, so a dense round that tails off
+        // gets no further stall allowance.
+        if self.shape.mode == super::ContextMode::Root
+            && tail_eval.tail_off
+            && self.scheduling.last_round_dense
+        {
+            return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
+        }
+
         let resolve_stall_cap = self
             .ledger
             .root_lp_work

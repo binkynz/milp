@@ -52,6 +52,10 @@ const AUXILIARY_FAMILY_SHARE: u64 = 1;
 const EXPLORATION_ROUNDS: u32 = 4;
 const EXPLORATION_FAMILY_DIVISOR_CAP: u64 = 5;
 const MAX_STARVED_GRACE_ROUNDS: u32 = 2;
+/// Cut length counted as long, and the mean length a dense round must reach.
+const DENSE_CUT_LEN: usize = 100;
+/// Share of long cuts that makes a round dense, in percent.
+const DENSE_ROUND_SHARE_PCT: usize = 90;
 const TINY_WORK_FLOOR: u64 = clock::DetClock::work_units_to_sub_ticks(64);
 const ROOT_BASE_FLOOR: u64 = clock::DetClock::work_units_to_sub_ticks(10_240);
 const GROWTH_LOW_MILLI: u64 = 1_250;
@@ -302,6 +306,7 @@ struct FamilyScheduling {
     funded_families: settings::FamilyMask,
     family_starved_grace: [u32; cut::SeparatorSlot::ALL.len()],
     last_round_ran: [bool; cut::SeparatorSlot::ALL.len()],
+    last_round_dense: bool,
     family_cut_cost: [u64; cut::SeparatorSlot::ALL.len()],
     family_order: Option<[cut::SeparatorSlot; cut::SeparatorSlot::ALL.len()]>,
 }
@@ -361,6 +366,7 @@ impl CutLoopController {
                 funded_families: settings::FamilyMask::new(0),
                 family_starved_grace: [0; cut::SeparatorSlot::ALL.len()],
                 last_round_ran: [false; cut::SeparatorSlot::ALL.len()],
+                last_round_dense: false,
                 family_cut_cost: [0; cut::SeparatorSlot::ALL.len()],
                 family_order: None,
             },
@@ -603,29 +609,97 @@ mod tests {
     use crate::{control as scheduler, settings};
 
     fn gomory_cuts(count: u64) -> Vec<cut::Cut> {
-        (0..count)
-            .map(|i| {
-                let proof = cut_proof::CutProof::combined(
-                    validity::Validity::below(node::NodeId::new(0, 0)),
-                    cut_proof::CombinedProof::new(
-                        vec![(
-                            cut_proof::RowPremise::problem(
-                                constraint::Id::new(0),
-                                domain::Side::Upper,
-                                1,
-                                1,
-                            ),
-                            1,
-                        )],
-                        Vec::new(),
+        (0..count).map(|i| gomory_cut(i, 1)).collect()
+    }
+
+    fn gomory_cut(first_col: u64, len: u64) -> cut::Cut {
+        let proof = cut_proof::CutProof::combined(
+            validity::Validity::below(node::NodeId::new(0, 0)),
+            cut_proof::CombinedProof::new(
+                vec![(
+                    cut_proof::RowPremise::problem(
+                        constraint::Id::new(0),
+                        domain::Side::Upper,
                         1,
-                        cut_proof::RoundMode::Exact,
+                        1,
                     ),
-                );
-                let col = column::Id::new(u32::try_from(i).expect("col"));
-                cut::Cut::new(cut::SeparatorSlot::Gomory, vec![(col, 1)], 0, proof).expect("cut")
-            })
-            .collect()
+                    1,
+                )],
+                Vec::new(),
+                1,
+                cut_proof::RoundMode::Exact,
+            ),
+        );
+        let terms = (first_col..first_col.saturating_add(len))
+            .map(|c| (column::Id::new(u32::try_from(c).expect("col")), 1))
+            .collect();
+        cut::Cut::new(cut::SeparatorSlot::Gomory, terms, 0, proof).expect("cut")
+    }
+
+    // One round applying cuts of the given lengths and moving the bound from 1_000 to `bound`.
+    fn round_with_lengths(
+        mode: scheduler::ContextMode,
+        lengths: &[u64],
+        bound: i64,
+    ) -> scheduler::CutLoopDecision {
+        let mut pol = policy::CutsPolicy::default();
+        pol.node_rounds = policy::BoundCount::const_new(4);
+        let mut ctrl = scheduler::CutLoopController::new(
+            pol,
+            mode,
+            1_000,
+            1_000,
+            clock::DetClock::work_units_to_sub_ticks(4_096),
+            Some(number::Rational::from(1_000_i64)),
+        );
+        let cuts: Vec<cut::Cut> = lengths.iter().map(|&len| gomory_cut(0, len)).collect();
+        let generated = slot_map(&[(cut::SeparatorSlot::Gomory, cuts.len())]);
+        let work = slot_map(&[(cut::SeparatorSlot::Gomory, 1)]);
+        ctrl.observe_round_families(&generated, &cuts, &work);
+        ctrl.record_round_with_roi_work(
+            cuts.len(),
+            1,
+            (1, 1),
+            Some(&number::Rational::from(bound)),
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn tailing_root_round_stops_only_when_its_cuts_are_dense() {
+        let root = scheduler::ContextMode::Root;
+        let stops = |mode, lengths: &[u64], bound| {
+            matches!(
+                round_with_lengths(mode, lengths, bound),
+                scheduler::CutLoopDecision::Stop(scheduler::BranchTransition {
+                    reason: scheduler::StopReason::TailOff,
+                    ..
+                })
+            )
+        };
+        for count in [1_usize, 10, 40] {
+            assert!(stops(root, &vec![100; count], 1_000), "{count}");
+            assert!(!stops(root, &vec![99; count], 1_000), "{count}");
+            // A dense round that still moves the bound keeps the loop running.
+            assert!(!stops(root, &vec![100; count], 1_100), "{count}");
+            assert!(
+                !stops(
+                    scheduler::ContextMode::TreeNode { depth: 1 },
+                    &vec![100; count],
+                    1_000
+                ),
+                "{count}"
+            );
+        }
+        // One very long cut lifts the mean, but not the share of long cuts.
+        let mut lengths = vec![1; 9];
+        lengths.push(5_000);
+        assert!(!stops(root, &lengths, 1_000));
+        let mut lengths = vec![200; 9];
+        lengths.push(1);
+        assert!(stops(root, &lengths, 1_000));
+        assert!(!stops(root, &[], 1_000));
     }
 
     fn slot_map<T: Copy>(
