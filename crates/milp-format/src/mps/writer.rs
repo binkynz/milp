@@ -1,5 +1,6 @@
 //! Canonical MPS text serializer matching the reader's grammar.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -31,10 +32,11 @@ pub(super) fn write(mps: &mps::Mps, path: &Path) -> Result<(), mps::Error> {
 }
 
 // The text of an MPS file, in the form the reader reads back to the same Mps.
-#[derive(Clone, Copy, Debug)]
 struct Formatter<'m> {
     mps: &'m mps::Mps,
     fixed_width: bool,
+    out: String,
+    scratch: String,
 }
 
 impl<'m> Formatter<'m> {
@@ -48,77 +50,101 @@ impl<'m> Formatter<'m> {
         let fixed_width = mps.rows().iter().any(|row| has_ws(&row.name))
             || mps.columns().iter().any(|column| has_ws(&column.name))
             || mps.sos().iter().any(|sos| has_ws(&sos.name));
-        Formatter { mps, fixed_width }
+        let col_entries: usize = mps.columns().iter().map(|c| c.entries.len()).sum();
+        let line_est = mps
+            .rows()
+            .len()
+            .saturating_add(col_entries)
+            .saturating_add(mps.rhs().len())
+            .saturating_add(mps.ranges().len())
+            .saturating_add(mps.bounds().len())
+            .saturating_add(mps.indicators().len())
+            .saturating_add(mps.sos().len())
+            .saturating_add(16);
+        Formatter {
+            mps,
+            fixed_width,
+            out: String::with_capacity(line_est.saturating_mul(28)),
+            scratch: String::new(),
+        }
     }
 
-    pub(super) fn text(&self) -> Result<String, mps::Error> {
-        let mut lines = vec![format!("NAME          {}", self.mps.name())];
+    pub(super) fn text(mut self) -> Result<String, mps::Error> {
+        self.out.push_str("NAME          ");
+        self.out.push_str(self.mps.name());
+        self.out.push('\n');
         if self.mps.sense() == mps::Sense::Maximise {
-            lines.push("OBJSENSE".to_owned());
-            lines.push("    MAX".to_owned());
+            self.out.push_str("OBJSENSE\n    MAX\n");
         }
         if let Some(objname) = self.mps.objname() {
-            lines.push("OBJNAME".to_owned());
-            lines.push(format!("    {objname}"));
+            self.out.push_str("OBJNAME\n    ");
+            self.out.push_str(objname);
+            self.out.push('\n');
         }
 
-        lines.push("ROWS".to_owned());
+        self.out.push_str("ROWS\n");
         for row in self.mps.rows() {
             self.check_name(&row.name)?;
-            lines.push(format!(" {}  {}", row.kind.token(), row.name));
+            self.out.push(' ');
+            self.out.push_str(row.kind.token());
+            self.out.push_str("  ");
+            self.out.push_str(&row.name);
+            self.out.push('\n');
         }
 
-        lines.push("COLUMNS".to_owned());
-        self.columns(&mut lines)?;
+        self.out.push_str("COLUMNS\n");
+        self.write_columns()?;
 
-        lines.push("RHS".to_owned());
+        self.out.push_str("RHS\n");
         for entry in self.mps.rhs() {
             let row_name = self.row(entry.row)?;
             self.check_name(row_name)?;
-            lines.push(format!(
-                "    RHS       {row_name:<8}  {}",
-                self.format_decimal(row_name, &entry.value)?
-            ));
+            self.out.push_str("    RHS       ");
+            push_padded(&mut self.out, row_name, Formatter::FIXED_NAME_WIDTH);
+            self.out.push_str("  ");
+            self.push_decimal(row_name, &entry.value)?;
+            self.out.push('\n');
         }
 
         if !self.mps.ranges().is_empty() {
-            lines.push("RANGES".to_owned());
+            self.out.push_str("RANGES\n");
             for entry in self.mps.ranges() {
                 let row_name = self.row(entry.row)?;
                 self.check_name(row_name)?;
-                lines.push(format!(
-                    "    RNG       {row_name:<8}  {}",
-                    self.format_decimal(row_name, &entry.value)?
-                ));
+                self.out.push_str("    RNG       ");
+                push_padded(&mut self.out, row_name, Formatter::FIXED_NAME_WIDTH);
+                self.out.push_str("  ");
+                self.push_decimal(row_name, &entry.value)?;
+                self.out.push('\n');
             }
         }
 
         if !self.mps.bounds().is_empty() {
-            lines.push("BOUNDS".to_owned());
+            self.out.push_str("BOUNDS\n");
             for bound in self.mps.bounds() {
-                lines.push(self.bound(bound)?);
+                self.push_bound(bound)?;
             }
         }
 
         if !self.mps.indicators().is_empty() {
-            lines.push("INDICATORS".to_owned());
+            self.out.push_str("INDICATORS\n");
             for indicator in self.mps.indicators() {
-                lines.push(self.indicator(indicator)?);
+                self.push_indicator(indicator)?;
             }
         }
 
         if !self.mps.sos().is_empty() {
-            lines.push("SOS".to_owned());
+            self.out.push_str("SOS\n");
             for sos in self.mps.sos() {
-                self.push_sos(sos, &mut lines)?;
+                self.push_sos(sos)?;
             }
         }
 
-        lines.push("ENDATA".to_owned());
-        Ok(lines.into_iter().map(|line| line + "\n").collect())
+        self.out.push_str("ENDATA\n");
+        Ok(self.out)
     }
 
-    fn columns(&self, lines: &mut Vec<String>) -> Result<(), mps::Error> {
+    fn write_columns(&mut self) -> Result<(), mps::Error> {
         let mut marker = core_raw::RawVarKind::Continuous;
 
         for column in self.mps.columns() {
@@ -127,7 +153,9 @@ impl<'m> Formatter<'m> {
                     core_raw::RawVarKind::Integer => "'INTORG'",
                     core_raw::RawVarKind::Continuous => "'INTEND'",
                 };
-                lines.push(format!("    MARKER    'MARKER'    {token}"));
+                self.out.push_str("    MARKER    'MARKER'    ");
+                self.out.push_str(token);
+                self.out.push('\n');
                 marker = column.kind;
             }
             // A column is declared only by its entry lines; the reader drops this zero again.
@@ -136,43 +164,56 @@ impl<'m> Formatter<'m> {
                     column: column.name.clone(),
                     reason: "it has no entries and the file has no row to declare it on",
                 })?;
-                lines.push(self.entry(&column.name, &row.name, &decimal::Decimal::integer(0))?);
+                self.push_entry(&column.name, &row.name, &decimal::Decimal::integer(0))?;
             }
             for entry in &column.entries {
-                lines.push(self.entry(&column.name, self.row(entry.row)?, &entry.value)?);
+                self.push_entry(&column.name, self.row(entry.row)?, &entry.value)?;
             }
         }
         if marker == core_raw::RawVarKind::Integer {
-            lines.push("    MARKER    'MARKER'    'INTEND'".to_owned());
+            self.out.push_str("    MARKER    'MARKER'    'INTEND'\n");
         }
 
         Ok(())
     }
 
-    fn format_decimal(&self, owner: &str, value: &decimal::Decimal) -> Result<String, mps::Error> {
-        let plain = value.to_string();
-        if !self.fixed_width || plain.len() <= Formatter::FIXED_VALUE_WIDTH {
-            return Ok(plain);
+    fn push_decimal(&mut self, owner: &str, value: &decimal::Decimal) -> Result<(), mps::Error> {
+        if !self.fixed_width {
+            let _ = write!(&mut self.out, "{value}");
+            return Ok(());
+        }
+        self.scratch.clear();
+        let _ = write!(&mut self.scratch, "{value}");
+        if self.scratch.len() <= Formatter::FIXED_VALUE_WIDTH {
+            self.out.push_str(&self.scratch);
+            return Ok(());
         }
         let exp = value.exponent();
         if exp != 0 {
             let sign = if value.is_negative() { "-" } else { "" };
-            let abs_digits = value.abs().mantissa().to_string();
-            let sci = format!("{sign}{abs_digits}e{exp}");
-            if sci.len() <= Formatter::FIXED_VALUE_WIDTH {
-                return Ok(sci);
+            let abs_val = value.abs();
+            self.scratch.clear();
+            let _ = write!(&mut self.scratch, "{sign}{}e{exp}", abs_val.mantissa());
+            if self.scratch.len() <= Formatter::FIXED_VALUE_WIDTH {
+                self.out.push_str(&self.scratch);
+                return Ok(());
             }
+            // Rebuild plain form for leading-zero stripping check below.
+            self.scratch.clear();
+            let _ = write!(&mut self.scratch, "{value}");
         }
-        if let Some(frac) = plain.strip_prefix("0.") {
-            let compact = format!(".{frac}");
-            if compact.len() <= Formatter::FIXED_VALUE_WIDTH {
-                return Ok(compact);
+        if let Some(frac) = self.scratch.strip_prefix("0.") {
+            if 1_usize.saturating_add(frac.len()) <= Formatter::FIXED_VALUE_WIDTH {
+                self.out.push('.');
+                self.out.push_str(frac);
+                return Ok(());
             }
-        } else if let Some(frac) = plain.strip_prefix("-0.") {
-            let compact = format!("-.{frac}");
-            if compact.len() <= Formatter::FIXED_VALUE_WIDTH {
-                return Ok(compact);
-            }
+        } else if let Some(frac) = self.scratch.strip_prefix("-0.")
+            && 2_usize.saturating_add(frac.len()) <= Formatter::FIXED_VALUE_WIDTH
+        {
+            self.out.push_str("-.");
+            self.out.push_str(frac);
+            return Ok(());
         }
         Err(mps::Error::Unwritable {
             column: owner.to_owned(),
@@ -212,40 +253,55 @@ impl<'m> Formatter<'m> {
         Ok(())
     }
 
-    fn entry(
-        &self,
+    fn push_entry(
+        &mut self,
         column: &str,
         row: &str,
         value: &decimal::Decimal,
-    ) -> Result<String, mps::Error> {
+    ) -> Result<(), mps::Error> {
         self.check_name(column)?;
         self.check_name(row)?;
-        let formatted = self.format_decimal(column, value)?;
         // A zero pair in front keeps an entry on a row named like the marker off the marker form;
         // the reader drops the zero.
-        Ok(if row == Formatter::MARKER {
-            format!(
-                "    {column:<8}  {row:<8}  {:<12}   {row:<8}  {formatted}",
-                0
-            )
-        } else {
-            format!("    {column:<8}  {row:<8}  {formatted}")
-        })
+        self.out.push_str("    ");
+        push_padded(&mut self.out, column, Formatter::FIXED_NAME_WIDTH);
+        self.out.push_str("  ");
+        push_padded(&mut self.out, row, Formatter::FIXED_NAME_WIDTH);
+        self.out.push_str("  ");
+        if row == Formatter::MARKER {
+            self.out.push_str("0              ");
+            push_padded(&mut self.out, row, Formatter::FIXED_NAME_WIDTH);
+            self.out.push_str("  ");
+        }
+        self.push_decimal(column, value)?;
+        self.out.push('\n');
+        Ok(())
     }
 
-    fn bound(&self, bound: &mps::Bound) -> Result<String, mps::Error> {
+    fn push_bound(&mut self, bound: &mps::Bound) -> Result<(), mps::Error> {
         let kind = bound.kind.token();
         let column = self.column_name(bound.column)?;
         self.check_name(column)?;
 
-        Ok(match (&bound.value, bound.kind) {
-            (Some(value), _) => format!(
-                " {kind} BND       {column:<8}  {}",
-                self.format_decimal(column, value)?
-            ),
+        match (&bound.value, bound.kind) {
+            (Some(value), _) => {
+                self.out.push(' ');
+                self.out.push_str(kind);
+                self.out.push_str(" BND       ");
+                push_padded(&mut self.out, column, Formatter::FIXED_NAME_WIDTH);
+                self.out.push_str("  ");
+                self.push_decimal(column, value)?;
+                self.out.push('\n');
+            }
             // Two fields after BV read as a column and its value when they can, so the
             // column stands alone.
-            (None, mps::Limit::Binary) => format!(" {kind} {column}"),
+            (None, mps::Limit::Binary) => {
+                self.out.push(' ');
+                self.out.push_str(kind);
+                self.out.push(' ');
+                self.out.push_str(column);
+                self.out.push('\n');
+            }
             // The reader reads the two fields of a valued bound as a column and its value.
             (None, limit) if limit.valued() => {
                 return Err(mps::Error::Unwritable {
@@ -253,54 +309,72 @@ impl<'m> Formatter<'m> {
                     reason: "an UP, LO, FX, UI or LI bound on it has no value",
                 });
             }
-            (None, _) => format!(" {kind} BND       {column}"),
-        })
+            (None, _) => {
+                self.out.push(' ');
+                self.out.push_str(kind);
+                self.out.push_str(" BND       ");
+                self.out.push_str(column);
+                self.out.push('\n');
+            }
+        }
+        Ok(())
     }
 
-    fn indicator(&self, indicator: &mps::Indicator) -> Result<String, mps::Error> {
+    fn push_indicator(&mut self, indicator: &mps::Indicator) -> Result<(), mps::Error> {
         let row = self.row(indicator.row)?;
         let column = self.column_name(indicator.column)?;
         self.check_name(row)?;
         self.check_name(column)?;
         let trigger = indicator.active_on.value();
 
-        Ok(format!(" IF {row:<8}  {column:<8}  {trigger}"))
+        self.out.push_str(" IF ");
+        push_padded(&mut self.out, row, Formatter::FIXED_NAME_WIDTH);
+        self.out.push_str("  ");
+        push_padded(&mut self.out, column, Formatter::FIXED_NAME_WIDTH);
+        self.out.push_str("  ");
+        let _ = writeln!(&mut self.out, "{trigger}");
+        Ok(())
     }
 
-    fn push_sos(&self, sos: &mps::Sos, lines: &mut Vec<String>) -> Result<(), mps::Error> {
+    fn push_sos(&mut self, sos: &mps::Sos) -> Result<(), mps::Error> {
         let kind = sos.kind.token();
         let owner = if sos.name.is_empty() { kind } else { &sos.name };
         if !sos.name.is_empty() {
             self.check_name(&sos.name)?;
         }
-        let header = match (sos.name.is_empty(), &sos.priority) {
-            (true, None) => format!(" {kind}"),
-            (true, Some(priority)) => format!(
-                " {kind} {:<8}            {}",
-                "",
-                self.format_decimal(owner, priority)?
-            ),
-            (false, None) => format!(" {kind} {}", sos.name),
-            (false, Some(priority)) => format!(
-                " {kind} {:<8}            {}",
-                sos.name,
-                self.format_decimal(owner, priority)?
-            ),
-        };
-        lines.push(header);
+        self.out.push(' ');
+        self.out.push_str(kind);
+        match (sos.name.is_empty(), &sos.priority) {
+            (true, None) => {}
+            (true, Some(priority)) => {
+                self.out.push_str("                     ");
+                self.push_decimal(owner, priority)?;
+            }
+            (false, None) => {
+                self.out.push(' ');
+                self.out.push_str(&sos.name);
+            }
+            (false, Some(priority)) => {
+                self.out.push(' ');
+                push_padded(&mut self.out, &sos.name, Formatter::FIXED_NAME_WIDTH);
+                self.out.push_str("            ");
+                self.push_decimal(owner, priority)?;
+            }
+        }
+        self.out.push('\n');
         for entry in &sos.entries {
             let column = self.column_name(entry.column)?;
             self.check_name(column)?;
-            let line = match &entry.weight {
+            self.out.push_str("    ");
+            match &entry.weight {
                 Some(weight) => {
-                    format!(
-                        "    {column:<8}            {}",
-                        self.format_decimal(column, weight)?
-                    )
+                    push_padded(&mut self.out, column, Formatter::FIXED_NAME_WIDTH);
+                    self.out.push_str("            ");
+                    self.push_decimal(column, weight)?;
                 }
-                None => format!("    {column}"),
-            };
-            lines.push(line);
+                None => self.out.push_str(column),
+            }
+            self.out.push('\n');
         }
 
         Ok(())
@@ -323,5 +397,144 @@ impl<'m> Formatter<'m> {
             .get(index)
             .map(|row| row.name.as_str())
             .ok_or(mps::Error::Dangling { what: "row", index })
+    }
+}
+
+fn push_padded(out: &mut String, text: &str, width: usize) {
+    out.push_str(text);
+    let len = if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    };
+    for _ in len..width {
+        out.push(' ');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::raw as core_raw;
+    use milp_exact::decimal;
+
+    use crate::mps;
+
+    #[test]
+    fn writer_preserves_exact_padding_for_marker_row_and_sos_variants() {
+        let one = decimal::Decimal::integer(1);
+        let two = decimal::Decimal::integer(2);
+        let ten = decimal::Decimal::integer(10);
+        let rows = vec![mps::Row {
+            name: "'MARKER'".to_owned(),
+            kind: mps::Kind::Less,
+        }];
+        let cols = vec![
+            mps::Column {
+                name: "X1".to_owned(),
+                kind: core_raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry {
+                    row: 0,
+                    value: one.clone(),
+                }],
+            },
+            mps::Column {
+                name: "X2".to_owned(),
+                kind: core_raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry {
+                    row: 0,
+                    value: two.clone(),
+                }],
+            },
+        ];
+        let sos = vec![
+            mps::Sos {
+                kind: mps::SosKind::S1,
+                name: String::new(),
+                priority: Some(ten.clone()),
+                entries: vec![mps::SosEntry {
+                    column: 0,
+                    weight: Some(one),
+                }],
+            },
+            mps::Sos {
+                kind: mps::SosKind::S2,
+                name: "SSET".to_owned(),
+                priority: Some(ten),
+                entries: vec![mps::SosEntry {
+                    column: 1,
+                    weight: None,
+                }],
+            },
+        ];
+        let sections = mps::Sections::new(rows, cols, Vec::new(), Vec::new(), Vec::new());
+        let model = mps::Mps::new("EDGE".to_owned(), mps::Sense::Minimise, sections).with_sos(sos);
+        let text = model.text();
+        assert!(text.is_ok());
+        let text = text.unwrap_or_default();
+        assert!(
+            text.contains("    X1        'MARKER'  0              'MARKER'  1\n"),
+            "marker-named row padding mismatch:\n{text}"
+        );
+        assert!(
+            text.contains(" S1                     10\n"),
+            "unnamed SOS with priority padding mismatch:\n{text}"
+        );
+        assert!(
+            text.contains(" S2 SSET                10\n"),
+            "named SOS with priority padding mismatch:\n{text}"
+        );
+        assert!(
+            text.contains("    X1                  1\n"),
+            "SOS entry with weight padding mismatch:\n{text}"
+        );
+        assert!(
+            text.contains("    X2\n"),
+            "SOS entry without weight mismatch:\n{text}"
+        );
+    }
+
+    #[test]
+    fn writer_fixed_width_push_decimal_falls_back_from_sci_to_leading_zero_strip() {
+        // 0.12345678901 (13 chars plain):
+        //   sci = "12345678901e-11" (15 chars, > 12 -> fails sci check)
+        //   strip "0." -> ".12345678901" (12 chars, fits!).
+        // -0.1234567891 (13 chars plain):
+        //   sci = "-1234567891e-10" (15 chars, > 12 -> fails sci check)
+        //   strip "-0." -> "-.1234567891" (12 chars, fits!).
+        let pos = "0.12345678901".parse::<decimal::Decimal>();
+        let neg = "-0.1234567891".parse::<decimal::Decimal>();
+        assert!(pos.is_ok() && neg.is_ok());
+        let (Ok(pos), Ok(neg)) = (pos, neg) else {
+            return;
+        };
+        let rows = vec![mps::Row {
+            name: "R 1".to_owned(),
+            kind: mps::Kind::Less,
+        }];
+        let cols = vec![
+            mps::Column {
+                name: "C 1".to_owned(),
+                kind: core_raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry { row: 0, value: pos }],
+            },
+            mps::Column {
+                name: "C 2".to_owned(),
+                kind: core_raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry { row: 0, value: neg }],
+            },
+        ];
+        let sections = mps::Sections::new(rows, cols, Vec::new(), Vec::new(), Vec::new());
+        let model = mps::Mps::new("SCI".to_owned(), mps::Sense::Minimise, sections);
+        let text = model.text();
+        assert!(text.is_ok());
+        let text = text.unwrap_or_default();
+        assert!(
+            text.contains("    C 1       R 1       .12345678901\n"),
+            "expected positive leading-zero strip fallback:\n{text}"
+        );
+        assert!(
+            text.contains("    C 2       R 1       -.1234567891\n"),
+            "expected negative leading-zero strip fallback:\n{text}"
+        );
     }
 }
