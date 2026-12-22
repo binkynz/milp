@@ -18,13 +18,19 @@ never internal refactors, threshold tuning, or private module reorganizations.
 - **Deterministic problem IR & exact checker (`milp-core`):** Immutable `Problem` IR supporting
   `Linear`, native `Indicator`, and native `Cardinality` constraints, `DetClock` deterministic work
   accounting, bounded parallel execution, and exact rational feasibility/objective verification.
+  Added `Execution::sub_executor`, `BudgetFrame`, `StopFrame`, `GlobalClock::absorb`,
+  `DetClock::record_scan`, `DetClock::with_optional_stop_frame`, `row_origin::StampedPoolRef`, and
+  shared `util` helpers. `ThreadPool::next_solve_id` now allocates above the `u32` range to avoid
+  colliding with caller-chosen IDs; cancelled or aborted pool epochs release tasks before returning;
+  and building models with rational coefficients no longer emits spurious internal error logs.
 - **Exact-certified simplex LP engine (`milp-simplex`):** Dual simplex, two-phase primal simplex,
   and in-place sifting solvers with steepest-edge/Devex pricing, bound-flipping ratio tests, and
   unforgeable primal/dual/Farkas/ray certificates. Cold automatic LP solves may race an
   interior-point barrier with crossover against the selected simplex engine deterministically
   (`SimplexPolicy::race` disables it; `Session::set_execution` configures thread execution).
   Added `Session::with_method` (RAII guard) and `Session::apply_config`; a failed
-  `Session::set_scaling` now preserves the previous scaling.
+  `Session::set_scaling` now preserves the previous scaling. Barrier solves use minimum-fill
+  ordering, 8-column dense kernels, and merged panels.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
