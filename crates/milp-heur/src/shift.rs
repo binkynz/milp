@@ -9,8 +9,8 @@
 
 mod local_step;
 mod prop_pass;
+mod start;
 
-use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use milp_core::{clock, problem, space};
@@ -206,7 +206,10 @@ pub(crate) fn run_shift_in_suite(
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut best_partial: Option<(usize, Vec<i64>)> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    let mut cand_buf: Vec<i64> = Vec::with_capacity(8);
+    let mut scratch = start::ShiftScratch::new(ncols, &base_trail);
+    let eval_boxes = base_trail.boxes();
+    let has_continuous = verify::has_continuous_columns(km);
+    let has_relaxation = relaxation.is_some();
     let starts = DEFAULT_MAX_STARTS;
 
     for start_idx in 0..starts {
@@ -224,90 +227,30 @@ pub(crate) fn run_shift_in_suite(
             (a, b) => a.or(b),
         };
         let slice = avail.map_or(u64::MAX / 4, |a| {
-            start_slice_sub_ticks(a, start_idx, starts, relaxation)
+            start::start_slice_sub_ticks(a, start_idx, starts, relaxation)
         });
         let mut frame = clock.push_frame_sub_ticks(slice);
         frame.record(
             clock::CounterFamily::Scan,
             u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
         );
-        let mut vals = vec![0_i64; ncols];
-
-        for (c, spec) in km.columns().iter().enumerate() {
-            if frame.is_expired() {
-                break;
-            }
-            let cbox = base_trail.box_of(spec.id).unwrap_or(trail::ColBox {
-                lower: spec.lower,
-                upper: spec.upper,
-                integrality: spec.integrality,
-            });
-            let obj_c = obj_coeffs.get(c).copied().unwrap_or(0);
-            let locks = st.locks.get(spec.id);
-            let init_v = match start_idx {
-                0 => {
-                    let rx = relaxed_vec.get(c).copied().unwrap_or(0.0);
-                    verify::round_f64_in_box(cbox.lower, cbox.upper, rx)
-                }
-                1 => verify::initial_integer_seed_in_box(&cbox, obj_c, locks),
-                2 => verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0),
-                3 => {
-                    if let Some(hi) = cbox.upper.finite() {
-                        hi
-                    } else {
-                        verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0)
-                    }
-                }
-                4 => {
-                    if let Some(lo) = cbox.lower.finite() {
-                        lo
-                    } else {
-                        verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0)
-                    }
-                }
-                5 => {
-                    if relaxation.is_some() {
-                        let rx = relaxed_vec.get(c).copied().unwrap_or(0.0);
-                        verify::round_f64_in_box(cbox.lower, cbox.upper, rx.floor())
-                    } else if locks.down <= locks.up {
-                        cbox.lower
-                            .finite()
-                            .unwrap_or_else(|| verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0))
-                    } else {
-                        cbox.upper
-                            .finite()
-                            .unwrap_or_else(|| verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0))
-                    }
-                }
-                6 => {
-                    if relaxation.is_some() {
-                        let rx = relaxed_vec.get(c).copied().unwrap_or(0.0);
-                        verify::round_f64_in_box(cbox.lower, cbox.upper, rx.ceil())
-                    } else if obj_c >= 0 {
-                        cbox.lower
-                            .finite()
-                            .unwrap_or_else(|| verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0))
-                    } else {
-                        cbox.upper
-                            .finite()
-                            .unwrap_or_else(|| verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0))
-                    }
-                }
-                _ => match (cbox.lower.finite(), cbox.upper.finite()) {
-                    (Some(lo), Some(hi)) => {
-                        lo.checked_add_unsigned(hi.abs_diff(lo) / 2).unwrap_or(lo)
-                    }
-                    _ => verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0),
-                },
-            };
-            if let Some(target_v) = vals.get_mut(c) {
-                *target_v = init_v;
-            }
-        }
+        start::seed_start_values(
+            &start::SeedCtx {
+                km,
+                st,
+                base_trail: &base_trail,
+                obj_coeffs: &obj_coeffs,
+                relaxed_vec: &relaxed_vec,
+                has_relaxation,
+                start_idx,
+            },
+            &mut scratch.vals,
+            &mut frame,
+        );
 
         // True shift-and-propagate: iterative variable fixing + domain
         // propagation with reversible trail backtracking bounded by `DetClock`.
-        let mut active_trail = base_trail.clone();
+        scratch.active_trail.rollback_to(scratch.active_base_mark);
         frame.record(
             clock::CounterFamily::Scan,
             verify::trail_setup_ops(km, opts.local_boxes),
@@ -321,21 +264,21 @@ pub(crate) fn run_shift_in_suite(
                 level_id,
                 obj_coeffs: &obj_coeffs,
                 relaxed: &relaxed_vec,
-                confidence_order: relaxation.is_some() && matches!(start_idx, 0 | 5),
+                confidence_order: has_relaxation && matches!(start_idx, 0 | 5),
             };
             let _ = prop_pass::run_prop_fixing_pass(
                 &mut prop_ctx,
-                &mut active_trail,
+                &mut scratch.active_trail,
                 &mut prop,
-                &mut vals,
+                &mut scratch.vals,
+                &mut scratch.prop_scratch,
                 cancel,
                 &mut frame,
             )?;
         }
-        let eval_boxes = base_trail.boxes();
 
         let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
+            row_eval::IncrementalRows::from_model_widened_continuous(km, &scratch.vals, &mut frame)
         else {
             let _ = frame.finish();
             // A start whose slice ran out leaves the rest of the rule frame to later starts.
@@ -348,7 +291,7 @@ pub(crate) fn run_shift_in_suite(
             if !clock::CancelToken::any_cancelled(cancel) {
                 let emitted = verify::completion_stage::skeleton::complete_current_or_partial_i64(
                     km,
-                    &vals,
+                    &scratch.vals,
                     best_partial.as_ref().map(|(_, p)| p.as_slice()),
                     lp_policy,
                     target,
@@ -360,133 +303,28 @@ pub(crate) fn run_shift_in_suite(
             break;
         };
 
-        let mut col_stamps = vec![0_u64; ncols];
-        let mut heap: BinaryHeap<local_step::ShiftQueueItem> = BinaryHeap::new();
-        let mut dirty = local_step::DirtyColTracker::new(ncols);
-        frame.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ncols.saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
-        );
-        let width_sync_stride = DEFAULT_WIDTH_SYNC_STRIDE;
-        let mut sync_cursor = local_step::WidthSyncCursor::new(width_sync_stride);
-
-        if !inc.is_all_satisfied() {
-            let step_view = local_step::IntegerStepView {
+        start::run_repair_loop(
+            &start::RepairCtx {
                 km,
-                inc: &inc,
+                base_trail: &base_trail,
+                eval_boxes,
                 obj_coeffs: &obj_coeffs,
-            };
-            for (c, cbox) in eval_boxes.iter().enumerate() {
-                if frame.is_expired() {
-                    break;
-                }
-                frame.record(clock::CounterFamily::Polish, 1);
-                let cur_v = vals.get(c).copied().unwrap_or(0);
-                if let Some((improv, neg_obj, next_v)) = local_step::best_integer_step_for_col(
-                    &step_view,
-                    c,
-                    cur_v,
-                    cbox,
-                    &mut cand_buf,
-                    &mut frame,
-                ) {
-                    heap.push(local_step::ShiftQueueItem {
-                        score_improvement: improv,
-                        neg_obj_gain: neg_obj,
-                        rev_col: ncols.saturating_sub(c),
-                        stamp: 0,
-                        col: c,
-                        next_val: next_v,
-                    });
-                }
-            }
-
-            let max_moves = ncols.saturating_mul(DEFAULT_REPAIR_PASSES).max(16);
-            let width_stride = DEFAULT_WIDTH_SYNC_STRIDE;
-            for move_idx in 0..max_moves {
-                if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                    break;
-                }
-                if move_idx % width_stride == 0 {
-                    let mut buf = local_step::SyncBuffers {
-                        vals: &mut vals,
-                        inc: &mut inc,
-                        col_stamps: &mut col_stamps,
-                        dirty: &mut dirty,
-                    };
-                    sync_cursor.sync_chunk(km, &base_trail, &mut buf, &mut frame);
-                }
-                let step_view = local_step::IntegerStepView {
-                    km,
-                    inc: &inc,
-                    obj_coeffs: &obj_coeffs,
-                };
-                for &dc in &dirty.cols {
-                    if frame.is_expired() {
-                        break;
-                    }
-                    let eval_work = km.columns().get(dc).map_or(1, |spec| {
-                        let deg = km
-                            .col_linear_entries(spec.id)
-                            .len()
-                            .saturating_add(km.literal_indicator_slots(spec.id).len())
-                            .saturating_add(km.col_indicator_payload_entries(spec.id).len())
-                            .saturating_add(km.col_cardinality_slots(spec.id).len());
-                        u64::try_from(deg.max(1)).unwrap_or(1)
-                    });
-                    frame.record(clock::CounterFamily::Polish, eval_work);
-                    if let (Some(&cur_v), Some(cbox), Some(&stamp)) =
-                        (vals.get(dc), eval_boxes.get(dc), col_stamps.get(dc))
-                        && let Some((improv, neg_obj, next_v)) =
-                            local_step::best_integer_step_for_col(
-                                &step_view,
-                                dc,
-                                cur_v,
-                                cbox,
-                                &mut cand_buf,
-                                &mut frame,
-                            )
-                    {
-                        heap.push(local_step::ShiftQueueItem {
-                            score_improvement: improv,
-                            neg_obj_gain: neg_obj,
-                            rev_col: ncols.saturating_sub(dc),
-                            stamp,
-                            col: dc,
-                            next_val: next_v,
-                        });
-                    }
-                }
-                dirty.clear_and_advance();
-
-                let Some(top) = heap.pop() else {
-                    break;
-                };
-                frame.record(clock::CounterFamily::Polish, 1);
-                if top.stamp != col_stamps.get(top.col).copied().unwrap_or(u64::MAX) {
-                    continue;
-                }
-                let cur_v = vals.get(top.col).copied().unwrap_or(0);
-                if top.next_val == cur_v {
-                    continue;
-                }
-                if let Some(slot_ref) = vals.get_mut(top.col) {
-                    *slot_ref = top.next_val;
-                }
-                inc.update_column(km, top.col, cur_v, top.next_val, &vals, &mut frame);
-                local_step::bump_neighbors(km, top.col, &mut col_stamps, &mut dirty, &mut frame);
-            }
-        }
+                repair_passes: DEFAULT_REPAIR_PASSES,
+                width_sync_stride: DEFAULT_WIDTH_SYNC_STRIDE,
+            },
+            &mut inc,
+            &mut scratch,
+            cancel,
+            &mut frame,
+        );
 
         let inc_viol = inc.total_violated();
-        if best_partial.as_ref().is_none_or(|(bv, _)| inc_viol < *bv) {
-            best_partial = Some((inc_viol, vals.clone()));
-        }
+        start::update_best_partial(&mut best_partial, inc_viol, &scratch.vals);
 
-        let int_viols = if verify::has_continuous_columns(km) {
+        let int_viols = if has_continuous {
             None
         } else {
-            verify::check::count_pure_int_violations_metered(km, &vals, frame.clock_mut())
+            verify::check::count_pure_int_violations_metered(km, &scratch.vals, frame.clock_mut())
         };
         let search_frame_expired = frame.is_expired();
         let _ = frame.finish();
@@ -497,7 +335,7 @@ pub(crate) fn run_shift_in_suite(
         if clock.is_frame_expired() {
             let emitted = verify::completion_stage::skeleton::complete_current_or_partial_i64(
                 km,
-                &vals,
+                &scratch.vals,
                 best_partial.as_ref().map(|(_, p)| p.as_slice()),
                 lp_policy,
                 target,
@@ -507,14 +345,17 @@ pub(crate) fn run_shift_in_suite(
             record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
             break;
         }
-        if !verify::has_continuous_columns(km)
-            && (search_frame_expired || int_viols.is_none_or(|v| v > 0))
-        {
+        if !has_continuous && (search_frame_expired || int_viols.is_none_or(|v| v > 0)) {
             continue;
         }
 
         match verify::completion_stage::skeleton::complete_or_defer_i64(
-            km, &vals, lp_policy, target, cancel, clock,
+            km,
+            &scratch.vals,
+            lp_policy,
+            target,
+            cancel,
+            clock,
         )? {
             verify::completion_stage::RuleOutcome::Candidate(cand) => {
                 let better = best
@@ -562,24 +403,6 @@ pub(crate) fn run_shift_in_suite(
     } else {
         Ok(verify::completion_stage::RuleOutcome::None)
     }
-}
-
-/// Slice of `avail` for start `start_idx`. With an LP point the first start follows it in
-/// confidence order and keeps the whole remainder: its discrepancy revisions are where the LP
-/// point pays off, while the uninformed seeds repeat the pre-LP run. Without one, every start
-/// takes an even share of what is left. Unused work flows forward either way.
-fn start_slice_sub_ticks(
-    avail: u64,
-    start_idx: usize,
-    starts: usize,
-    relaxation: Option<&space::Relaxed>,
-) -> u64 {
-    if start_idx == 0 && relaxation.is_some() {
-        return avail.max(1);
-    }
-    let starts_left = u64::try_from(starts.saturating_sub(start_idx).max(1)).unwrap_or(1);
-
-    (avail / starts_left).max(1)
 }
 
 fn record_shift_outcome(
@@ -883,16 +706,19 @@ mod tests {
         for avail in [1_u64, 1_000, 1_000_000, u64::MAX / 8] {
             for starts in [1_usize, 2, 8] {
                 assert_eq!(
-                    super::start_slice_sub_ticks(avail, 0, starts, Some(&relaxed)),
+                    super::start::start_slice_sub_ticks(avail, 0, starts, Some(&relaxed)),
                     avail
                 );
                 let even = (avail / u64::try_from(starts).unwrap_or(1)).max(1);
-                assert_eq!(super::start_slice_sub_ticks(avail, 0, starts, None), even);
+                assert_eq!(
+                    super::start::start_slice_sub_ticks(avail, 0, starts, None),
+                    even
+                );
                 if starts > 1 {
                     // Later starts split what the LP-confidence start left.
                     let left = u64::try_from(starts - 1).unwrap_or(1);
                     assert_eq!(
-                        super::start_slice_sub_ticks(avail, 1, starts, Some(&relaxed)),
+                        super::start::start_slice_sub_ticks(avail, 1, starts, Some(&relaxed)),
                         (avail / left).max(1)
                     );
                 }
@@ -917,5 +743,204 @@ mod tests {
         assert!(tracker.push(2));
         assert!(!tracker.push(1));
         assert_eq!(tracker.cols, vec![1, 2]);
+    }
+
+    #[test]
+    fn best_integer_step_skips_overflowed_and_inactive_rows_and_matches_reference() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0_i64, 100_i64).expect("x");
+        let y0 = b.add_integer(0_i64, 1_i64).expect("y0");
+        let y1 = b.add_integer(0_i64, 1_i64).expect("y1");
+        let z = b.add_continuous(0_i64, 10_i64).expect("z");
+
+        // Row 0: normal pure-linear row on `x` (`x >= 37`).
+        b.add_linear(
+            [(x, 1_i64)],
+            problem::scalar::LinearRange::ge(37_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("normal row");
+        // Row 1: overflowed linear row with a stale partial `acts[1] = -73` and range `0..=10`;
+        // without the overflow guard it emits spurious breakpoints `78` and `88`.
+        b.add_linear(
+            [(y0, 1_i64), (y1, 1_i64), (x, 1_i64)],
+            problem::scalar::LinearRange::between(0_i64, 10_i64).expect("ovf range"),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("overflow row");
+        // Row 2: mixed integer/continuous row (inactive under `PureIntegerRows`).
+        b.add_linear(
+            [(x, 1_i64), (z, 1_i64)],
+            problem::scalar::LinearRange::between(61_i64, 61_i64).expect("mixed range"),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("mixed row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let vals = vec![5_i64, 0, 0, 0];
+        let obj_coeffs = vec![1_i64, 0, 0, 0];
+        let cbox = milp_model::kernel::trail::ColBox {
+            lower: milp_core::domain::Endpoint::Finite(0),
+            upper: milp_core::domain::Endpoint::Finite(100),
+            integrality: problem::column::Integrality::Integer,
+        };
+
+        // Case 1: overflowed row 1 under `WidenedContinuous` with non-zero partial activity.
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000_000));
+        let mut inc =
+            crate::row_eval::IncrementalRows::from_model_widened_continuous(&km, &vals, &mut frame)
+                .expect("inc");
+        if let Some(flag) = inc.linear.overflowed.get_mut(1) {
+            *flag = true;
+        }
+        if let Some(slot) = inc.linear.acts.get_mut(1) {
+            *slot = -73;
+        }
+        assert!(inc.linear.overflowed.get(1).copied().unwrap_or(false));
+        assert!(inc.linear_activity(1).is_none());
+
+        let mut cands = Vec::new();
+        let mut row_cache = Vec::new();
+        let view = super::local_step::IntegerStepView {
+            km: &km,
+            inc: &inc,
+            obj_coeffs: &obj_coeffs,
+        };
+        let step = super::local_step::best_integer_step_for_col(
+            &view,
+            0,
+            5,
+            &cbox,
+            &mut cands,
+            &mut row_cache,
+            &mut frame,
+        );
+        // Only the 2 non-overflowed rows (row 0 and row 2) enter `row_cache`, and no
+        // spurious breakpoint from stale `acts[1] = -73` (`78` or `88`) leaks.
+        assert_eq!(row_cache.len(), 2);
+        assert!(!cands.contains(&78));
+        assert!(!cands.contains(&88));
+        assert!(step.is_some());
+        // Verify cached delta matches `delta_weighted_violation` across candidates and extremes.
+        for &cand in cands.iter().chain(&[0_i64, 37, 51, 61, 100]) {
+            let cached =
+                super::local_step::eval_cached_linear_delta(&row_cache, i128::from(cand) - 5);
+            let ref_delta = inc.delta_weighted_violation(&km, 0, 5, cand, &[]);
+            assert_eq!(cached, ref_delta, "delta mismatch for cand={cand}");
+        }
+
+        // Changing the stale activity on the overflowed row must leave candidates,
+        // Polish charges, and chosen step bit-identical.
+        let base_cands = cands.clone();
+        let base_step = step;
+        let pol_before = frame.clock_mut().stats().get(clock::CounterFamily::Polish);
+        let mut cands_again = Vec::new();
+        let mut row_cache_again = Vec::new();
+        if let Some(slot) = inc.linear.acts.get_mut(1) {
+            *slot = 59;
+        }
+        let view_again = super::local_step::IntegerStepView {
+            km: &km,
+            inc: &inc,
+            obj_coeffs: &obj_coeffs,
+        };
+        let step_again = super::local_step::best_integer_step_for_col(
+            &view_again,
+            0,
+            5,
+            &cbox,
+            &mut cands_again,
+            &mut row_cache_again,
+            &mut frame,
+        );
+        let pol_after_1 = frame.clock_mut().stats().get(clock::CounterFamily::Polish);
+        if let Some(slot) = inc.linear.acts.get_mut(1) {
+            *slot = -73;
+        }
+        let view_third = super::local_step::IntegerStepView {
+            km: &km,
+            inc: &inc,
+            obj_coeffs: &obj_coeffs,
+        };
+        let _ = super::local_step::best_integer_step_for_col(
+            &view_third,
+            0,
+            5,
+            &cbox,
+            &mut cands,
+            &mut row_cache,
+            &mut frame,
+        );
+        let pol_after_2 = frame.clock_mut().stats().get(clock::CounterFamily::Polish);
+        assert_eq!(cands_again, base_cands);
+        assert_eq!(row_cache_again.len(), 2);
+        assert_eq!(step_again, base_step);
+        assert_eq!(pol_after_1 - pol_before, pol_after_2 - pol_after_1);
+
+        // Case 2: `PureIntegerRows` marks row 2 inactive; its breakpoint (`61`) must not leak.
+        let inc_pure = crate::row_eval::IncrementalRows::from_model_with_mode(
+            &km,
+            &vals,
+            crate::row_eval::RowFilterMode::PureIntegerRows,
+            &mut frame,
+        )
+        .expect("inc pure");
+        assert!(!inc_pure.is_linear_active(2));
+        let mut cands_pure = Vec::new();
+        let mut row_cache_pure = Vec::new();
+        let view_pure = super::local_step::IntegerStepView {
+            km: &km,
+            inc: &inc_pure,
+            obj_coeffs: &obj_coeffs,
+        };
+        let _ = super::local_step::best_integer_step_for_col(
+            &view_pure,
+            0,
+            5,
+            &cbox,
+            &mut cands_pure,
+            &mut row_cache_pure,
+            &mut frame,
+        );
+        assert!(!cands_pure.contains(&61));
+        assert!(row_cache_pure.is_empty());
+
+        // Case 3: `i128` addition overflow inside `eval_cached_linear_delta` matches reference.
+        if let Some(slot) = inc.linear.overflowed.get_mut(0) {
+            *slot = false;
+        }
+        if let Some(slot) = inc.linear.acts.get_mut(0) {
+            *slot = i128::MAX - 2;
+        }
+        let mut ovf_cands = Vec::new();
+        let mut ovf_cache = Vec::new();
+        let view_ovf = super::local_step::IntegerStepView {
+            km: &km,
+            inc: &inc,
+            obj_coeffs: &obj_coeffs,
+        };
+        let _ = super::local_step::best_integer_step_for_col(
+            &view_ovf,
+            0,
+            5,
+            &cbox,
+            &mut ovf_cands,
+            &mut ovf_cache,
+            &mut frame,
+        );
+        assert_eq!(
+            super::local_step::eval_cached_linear_delta(&ovf_cache, 10),
+            inc.delta_weighted_violation(&km, 0, 5, 15, &[])
+        );
+        let _ = frame.finish();
     }
 }

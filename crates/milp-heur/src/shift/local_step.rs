@@ -149,6 +149,14 @@ pub(super) fn bump_neighbors(
     }
 }
 
+pub(super) struct CachedLinearRow {
+    cur_act: i128,
+    lo: i128,
+    hi: i128,
+    old_v: u128,
+    coeff: i64,
+}
+
 pub(super) struct IntegerStepView<'a> {
     pub(super) km: &'a model::Model,
     pub(super) inc: &'a row_eval::IncrementalRows,
@@ -161,6 +169,7 @@ pub(super) fn best_integer_step_for_col(
     cur_val: i64,
     cbox: &trail::ColBox,
     candidates: &mut Vec<i64>,
+    row_cache: &mut Vec<CachedLinearRow>,
     frame: &mut clock::ClockFrame<'_>,
 ) -> Option<(i128, i128, i64)> {
     let km = view.km;
@@ -190,26 +199,47 @@ pub(super) fn best_integer_step_for_col(
     }
 
     let entries = km.col_linear_entries(spec.id);
+    let pure_linear = inc.linear.active.is_empty()
+        && km.literal_indicator_slots(spec.id).is_empty()
+        && km.col_indicator_payload_entries(spec.id).is_empty()
+        && km.col_cardinality_slots(spec.id).is_empty();
+    if pure_linear {
+        row_cache.clear();
+    }
     frame.record(
         clock::CounterFamily::Scan,
         u64::try_from(entries.len().div_ceil(8).max(1)).unwrap_or(1),
     );
     let num_linear = km.num_linear();
+    let lin_acts = inc.linear.acts.as_slice();
+    let lin_ovf = inc.linear.overflowed.as_slice();
+    let lin_ranges = inc.linear.ranges.as_slice();
     for entry in entries {
         if frame.is_expired() {
             break;
         }
-        if entry.row_slot >= num_linear {
+        let r = entry.row_slot;
+        if r >= num_linear || !inc.is_linear_active(r) || lin_ovf.get(r).copied().unwrap_or(true) {
             continue;
         }
-        let Some(act) = inc.linear_activity(entry.row_slot) else {
+        let Some(&act) = lin_acts.get(r) else {
             continue;
         };
         let a = i128::from(entry.coeff);
         if a == 0 {
             continue;
         }
-        let (r_lo, r_hi) = inc.linear_range(entry.row_slot);
+        let range = lin_ranges.get(r).copied().unwrap_or((None, None));
+        if pure_linear {
+            row_cache.push(CachedLinearRow {
+                cur_act: act,
+                lo: range.0.unwrap_or(i128::MIN),
+                hi: range.1.unwrap_or(i128::MAX),
+                old_v: row_eval::range_exact_violation_i128(range, act),
+                coeff: entry.coeff,
+            });
+        }
+        let (r_lo, r_hi) = range;
         for rhs in [r_lo, r_hi].into_iter().flatten() {
             let Some(slack) = rhs.checked_sub(act) else {
                 continue;
@@ -239,19 +269,26 @@ pub(super) fn best_integer_step_for_col(
     }
 
     let mut best: Option<(i128, i128, i64)> = None;
+    let inc_total_viol = inc.total_violated();
+    let obj_c = i128::from(obj_coeffs.get(col).copied().unwrap_or(0));
+    let cur_i128 = i128::from(cur_val);
     let deg_work = u64::try_from(entries.len().div_ceil(4).max(1)).unwrap_or(1);
     for &cand in candidates.iter() {
         if frame.is_expired() {
             break;
         }
         frame.record(clock::CounterFamily::Polish, deg_work);
-        let delta_v = inc.delta_weighted_violation(km, col, cur_val, cand, &[]);
-        let obj_d = row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_val, cand);
+        let delta_v = if pure_linear {
+            eval_cached_linear_delta(row_cache, i128::from(cand) - cur_i128)
+        } else {
+            inc.delta_weighted_violation(km, col, cur_val, cand, &[])
+        };
+        let obj_d = obj_c.saturating_mul(i128::from(cand) - cur_i128);
         let improv = -delta_v;
         let better = if improv > 0 {
             true
         } else {
-            improv == 0 && inc.total_violated() == 0 && obj_d < 0
+            improv == 0 && inc_total_viol == 0 && obj_d < 0
         };
         if !better {
             continue;
@@ -264,6 +301,31 @@ pub(super) fn best_integer_step_for_col(
     }
 
     best
+}
+
+pub(super) fn eval_cached_linear_delta(row_cache: &[CachedLinearRow], delta: i128) -> i128 {
+    let mut net = 0_i128;
+    for row in row_cache {
+        // `i64` coeff times the difference of two `i64` values always fits in `i128`.
+        let d_act = i128::from(row.coeff).wrapping_mul(delta);
+        let new_v = match row.cur_act.checked_add(d_act) {
+            Some(new_act) if new_act < row.lo => row.lo.abs_diff(new_act),
+            Some(new_act) if new_act > row.hi => new_act.abs_diff(row.hi),
+            Some(_) => 0,
+            None => u128::MAX,
+        };
+        if new_v == row.old_v {
+            continue;
+        }
+        let signed_diff = if new_v >= row.old_v {
+            i128::try_from(new_v - row.old_v).unwrap_or(i128::MAX / 4)
+        } else {
+            -i128::try_from(row.old_v - new_v).unwrap_or(i128::MAX / 4)
+        };
+        net = net.saturating_add(signed_diff);
+    }
+
+    net
 }
 
 #[inline]

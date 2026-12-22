@@ -92,6 +92,7 @@ pub(super) fn compute_order_metrics(
             );
             row_ops = 0;
         }
+        let has_lo_pos = lo_r.is_some_and(|l| l > 0);
         for term in terms {
             let slot_idx = term.column.slot();
             if let Some(cell) = row_deg.get_mut(slot_idx) {
@@ -100,15 +101,19 @@ pub(super) fn compute_order_metrics(
             if let Some(scell) = slack_score.get_mut(slot_idx) {
                 *scell = scell.saturating_add(slack_wt);
             }
-            if dir != 0
-                && let Some(pcell) = pull.get_mut(slot_idx)
-            {
-                *pcell = pcell.saturating_add(dir.saturating_mul(i128::from(term.coeff)));
+        }
+        if dir != 0 {
+            for term in terms {
+                if let Some(pcell) = pull.get_mut(term.column.slot()) {
+                    *pcell = pcell.saturating_add(dir.saturating_mul(i128::from(term.coeff)));
+                }
             }
-            if lo_r.is_some_and(|l| l > 0)
-                && let Some(dcell) = direct_cover_wt.get_mut(slot_idx)
-            {
-                *dcell = dcell.saturating_add(slack_wt);
+        }
+        if has_lo_pos {
+            for term in terms {
+                if let Some(dcell) = direct_cover_wt.get_mut(term.column.slot()) {
+                    *dcell = dcell.saturating_add(slack_wt);
+                }
             }
         }
         if terms.len() == 2
