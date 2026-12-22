@@ -280,15 +280,14 @@ pub(super) fn build_child(
         (None, Some(a_lb)) => Some(a_lb.clone()),
     };
 
-    let estimate = if let Some(a_lb) = explicit_arm {
-        match &conservative_lower {
-            Some(lb) => a_lb.clone().max(lb.clone()),
-            None => a_lb.clone(),
-        }
+    let estimate = if explicit_arm.is_some() {
+        conservative_lower
+            .clone()
+            .unwrap_or_else(number::Rational::zero)
     } else if let Some(ps_est) = pseudocost_child_estimate(ctx, arm) {
         match &conservative_lower {
-            Some(lb) => ps_est.max(lb.clone()),
-            None => ps_est,
+            Some(lb) if *lb > ps_est => lb.clone(),
+            _ => ps_est,
         }
     } else {
         conservative_lower

@@ -194,6 +194,7 @@ pub(crate) struct WorkerSlot {
     pub(crate) local_pool: pool::CutPool,
     pub(crate) cursors: snapshot::WorkerSyncCursors,
     pub(crate) heur_runtime: snapshot::WorkerHeurRuntime,
+    cut_sync_scratch: cut_sync::CutSyncScratch,
 }
 
 impl WorkerSlot {
@@ -234,6 +235,7 @@ impl WorkerSlot {
             local_pool,
             cursors: snapshot::WorkerSyncCursors::default(),
             heur_runtime: snapshot::WorkerHeurRuntime::default(),
+            cut_sync_scratch: cut_sync::CutSyncScratch::default(),
         })
     }
 }

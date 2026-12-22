@@ -1,8 +1,6 @@
 //! 1-UIP conflict resolution over active [`trail::BranchTrail`] histories, dual-infeasibility
 //! nogood extraction, and epoch-barrier learned clause emission.
 
-use std::collections::BTreeSet;
-
 use milp_core::clock;
 use milp_core::problem::{self, column, objective};
 use milp_core::space::{node as space_node, validity};
@@ -150,9 +148,9 @@ impl ConflictAnalyzer {
                     targets.learned_clauses,
                     clock,
                 );
-                let mut cols: BTreeSet<column::Id> = analysis.support_columns.into_iter().collect();
-                cols.extend(sym.conflict_columns);
-                sym.conflict_columns = cols.into_iter().collect();
+                sym.conflict_columns.extend(analysis.support_columns);
+                sym.conflict_columns.sort_unstable();
+                sym.conflict_columns.dedup();
                 apply_learn_summary(targets.metrics, targets.pseudocosts, sym);
                 return;
             }
@@ -165,9 +163,9 @@ impl ConflictAnalyzer {
                     targets.learned_clauses,
                     clock,
                 );
-                let mut cols: BTreeSet<column::Id> = analysis.support_columns.into_iter().collect();
-                cols.extend(sym.conflict_columns);
-                sym.conflict_columns = cols.into_iter().collect();
+                sym.conflict_columns.extend(analysis.support_columns);
+                sym.conflict_columns.sort_unstable();
+                sym.conflict_columns.dedup();
                 apply_learn_summary(targets.metrics, targets.pseudocosts, sym);
                 return;
             }
@@ -232,14 +230,15 @@ impl ConflictAnalyzer {
             }
         };
 
-        let mut bumped_cols: BTreeSet<column::Id> = BTreeSet::new();
+        let mut conflict_columns: Vec<column::Id> = Vec::with_capacity(norm_lits.len());
         for &lit in &norm_lits {
-            bumped_cols.insert(lit.column);
+            conflict_columns.push(lit.column);
             if branch_trail.is_sym_tainted(lit.column, lit.side.other()) {
                 any_taint = true;
             }
         }
-        let conflict_columns: Vec<column::Id> = bumped_cols.into_iter().collect();
+        conflict_columns.sort_unstable();
+        conflict_columns.dedup();
 
         // Compose validity from resolved premise clauses and symmetry taint before storing/exporting.
         let mut clause_validity = ctx.base_validity;
@@ -391,12 +390,9 @@ impl ConflictAnalyzer {
             };
             clause_validity = j;
         }
-        let conflict_columns = norm
-            .iter()
-            .map(|l| l.column)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let mut conflict_columns: Vec<column::Id> = norm.iter().map(|l| l.column).collect();
+        conflict_columns.sort_unstable();
+        conflict_columns.dedup();
         let lbd = u16::try_from(norm.len().clamp(1, usize::from(u16::MAX))).unwrap_or(u16::MAX);
         let clause_id = store.insert_with_lbd(
             &norm,

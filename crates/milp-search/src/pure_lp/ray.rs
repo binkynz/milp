@@ -1,6 +1,5 @@
 //! Simplex recession-ray extraction and original-space ray verification for pure-LP solves.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::{clock, invariant, problem, proof};
@@ -72,12 +71,23 @@ pub(super) fn detect_unbounded_ray_with_confirmation(
     let vc = view.vertex_confirmation();
 
     // Invert lowered.col_map to translate simplex column IDs back to problem columns.
-    let mut s_to_p: BTreeMap<milp_simplex::model::column::Id, problem::column::Id> =
-        BTreeMap::new();
+    let mut s_to_p: Vec<(milp_simplex::model::column::Id, problem::column::Id)> =
+        Vec::with_capacity(lowered.col_map.len());
+    let mut sorted = true;
+    let mut prev: Option<milp_simplex::model::column::Id> = None;
     for (slot, &scol) in lowered.col_map.iter().enumerate() {
         if let Ok(idx) = u32::try_from(slot) {
-            s_to_p.insert(scol, problem::column::Id::new(idx));
+            if let Some(p) = prev
+                && scol < p
+            {
+                sorted = false;
+            }
+            prev = Some(scol);
+            s_to_p.push((scol, problem::column::Id::new(idx)));
         }
+    }
+    if !sorted {
+        s_to_p.sort_unstable_by_key(|&(scol, _)| scol);
     }
 
     let mut steered = false;
@@ -120,15 +130,16 @@ pub(super) fn detect_unbounded_ray_with_confirmation(
 
 fn map_and_check_ray(
     s_ray: &milp_simplex::cert::Ray,
-    s_to_p: &BTreeMap<milp_simplex::model::column::Id, problem::column::Id>,
+    s_to_p: &[(milp_simplex::model::column::Id, problem::column::Id)],
     problem: &problem::Problem,
     active_level: problem::objective::LevelId,
     held_levels: proof::HeldLevels<'_>,
 ) -> Option<proof::Ray> {
     let mut mapped: Vec<(problem::column::Id, i128)> = Vec::new();
     for &(rc_col, step) in s_ray.entries() {
-        if let Some(&pcol) = s_to_p.get(&rc_col)
-            && step != 0
+        if step != 0
+            && let Ok(pos) = s_to_p.binary_search_by_key(&rc_col, |&(k, _)| k)
+            && let Some(&(_, pcol)) = s_to_p.get(pos)
         {
             mapped.push((pcol, step));
         }

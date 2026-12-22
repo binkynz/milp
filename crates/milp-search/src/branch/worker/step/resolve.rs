@@ -124,7 +124,12 @@ pub(super) fn run_resolve_loop(
                 }
                 let mut own_lb =
                     safe_bound.map(|sb| spec.ctx.objective.bound_from_safe(sb.value()));
-                let mut node_lb = own_lb.clone().max(node.bound.lower.clone());
+                let mut node_lb = match (&own_lb, &node.bound.lower) {
+                    (Some(o), Some(n)) => Some(if o >= n { o.clone() } else { n.clone() }),
+                    (Some(o), None) => Some(o.clone()),
+                    (None, Some(n)) => Some(n.clone()),
+                    (None, None) => None,
+                };
                 let polish_out = eval::polish::polish_optimal_dual_bound(
                     &mut worker.relaxation.lp,
                     eval::polish::DualPolishRequest {
@@ -148,8 +153,10 @@ pub(super) fn run_resolve_loop(
                         .saturating_add(polish_out.spent_sub_ticks);
                 }
                 polish_out.apply_monotone(&mut node_lb);
-                if let Some(ref polished) = polish_out.polished_lb {
-                    own_lb = own_lb.max(Some(polished.clone()));
+                if let Some(ref polished) = polish_out.polished_lb
+                    && own_lb.as_ref().is_none_or(|cur| polished > cur)
+                {
+                    own_lb = Some(polished.clone());
                 }
                 if super::is_node_bound_dominated(spec, node_lb.as_ref()) {
                     break Ok(super::NodeStepKind::ClosedDominated);

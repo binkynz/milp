@@ -2,7 +2,6 @@
 //! per-node VIPR proof step recording (`record_node_step_vipr`).
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
@@ -19,6 +18,19 @@ use milp_model::policy;
 use crate::branch::state;
 use crate::branch::store;
 use crate::{self as search};
+
+type CutCandidateKey = (bool, bool, u64, Reverse<u32>, u32, pool::StampedRowRef);
+
+/// Reusable scratch buffers for [`sync_worker_pool_cuts_for_node`], eliminating per-sync
+/// `BTreeSet` and `Vec` heap allocations after warmup.
+#[derive(Default)]
+pub(super) struct CutSyncScratch {
+    desired_sorted: Vec<pool::StampedRowRef>,
+    active_flags: Vec<bool>,
+    chosen_flags: Vec<bool>,
+    desired: Vec<pool::StampedRowRef>,
+    candidates: Vec<CutCandidateKey>,
+}
 
 pub(super) fn sync_worker_pool_cuts_for_node(
     slot: &mut super::WorkerSlot,
@@ -69,17 +81,31 @@ pub(super) fn sync_worker_pool_cuts_for_node(
     let has_sticky = desired_all
         .iter()
         .any(|s| live_entry(s).is_some_and(pool::PoolEntry::is_sticky));
+
+    let scratch = &mut slot.cut_sync_scratch;
+    scratch.desired_sorted.clear();
+    scratch.desired_sorted.extend_from_slice(&desired_all);
+    scratch.desired_sorted.sort_unstable();
+    scratch.desired_sorted.dedup();
+    let sorted_len = scratch.desired_sorted.len();
+
     let unseen_sticky = if has_sticky {
-        let active_set: BTreeSet<_> = slot
-            .worker_cuts
+        scratch.active_flags.clear();
+        scratch.active_flags.resize(sorted_len, false);
+        for rec in &slot.worker_cuts {
+            if !rec.deactivated
+                && let Ok(pos) = scratch.desired_sorted.binary_search(&rec.stamped)
+                && let Some(flag) = scratch.active_flags.get_mut(pos)
+            {
+                *flag = true;
+            }
+        }
+        scratch
+            .desired_sorted
             .iter()
-            .filter(|rec| !rec.deactivated)
-            .map(|rec| rec.stamped)
-            .collect();
-        desired_all
-            .iter()
-            .filter(|s| {
-                !active_set.contains(s) && live_entry(s).is_some_and(pool::PoolEntry::is_sticky)
+            .zip(scratch.active_flags.iter())
+            .filter(|(s, is_active)| {
+                !**is_active && live_entry(s).is_some_and(pool::PoolEntry::is_sticky)
             })
             .count()
     } else {
@@ -100,57 +126,73 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         .max(active_dual_cuts)
         .max(basis_cuts.saturating_add(unseen_sticky))
         .min(policy_pool_cap);
-    let desired_set: BTreeSet<pool::StampedRowRef> = desired_all.iter().copied().collect();
-    let mut desired = Vec::with_capacity(desired_all.len().min(target_cut_cap));
-    let mut chosen_set = BTreeSet::new();
+    scratch.chosen_flags.clear();
+    scratch.chosen_flags.resize(sorted_len, false);
+    scratch.desired.clear();
+    scratch.desired.reserve(sorted_len.min(target_cut_cap));
     for rec in &slot.worker_cuts {
-        if desired.len() >= target_cut_cap {
+        if scratch.desired.len() >= target_cut_cap {
             break;
         }
-        if !rec.deactivated && desired_set.contains(&rec.stamped) && chosen_set.insert(rec.stamped)
+        if !rec.deactivated
+            && let Ok(pos) = scratch.desired_sorted.binary_search(&rec.stamped)
+            && let Some(chosen) = scratch.chosen_flags.get_mut(pos)
+            && !*chosen
         {
-            desired.push(rec.stamped);
+            *chosen = true;
+            scratch.desired.push(rec.stamped);
         }
     }
-    if desired.len() < target_cut_cap {
-        let mut candidates = desired_all
-            .into_iter()
-            .filter(|stamped| !chosen_set.contains(stamped))
-            .filter_map(|stamped| {
-                let entry = pool_ref.entry(stamped.row_ref)?;
-                (entry.generation() == stamped.generation).then_some((
+    if scratch.desired.len() < target_cut_cap {
+        scratch.candidates.clear();
+        for (&stamped, &is_chosen) in scratch
+            .desired_sorted
+            .iter()
+            .zip(scratch.chosen_flags.iter())
+        {
+            if is_chosen {
+                continue;
+            }
+            let Some(entry) = pool_ref.entry(stamped.row_ref) else {
+                continue;
+            };
+            if entry.generation() == stamped.generation {
+                scratch.candidates.push((
                     !entry.is_sticky(),
                     entry.activations() <= 1,
                     stamped.generation,
                     Reverse(entry.activations()),
                     entry.age(),
                     stamped,
-                ))
-            })
-            .collect::<Vec<_>>();
-        if !candidates.is_empty() {
-            let log_n = usize::try_from(candidates.len().ilog2())
+                ));
+            }
+        }
+        if !scratch.candidates.is_empty() {
+            let log_n = usize::try_from(scratch.candidates.len().ilog2())
                 .unwrap_or(0)
                 .saturating_add(1);
             slot.state.runtime.clock.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(candidates.len().saturating_mul(log_n)).unwrap_or(u64::MAX),
+                u64::try_from(scratch.candidates.len().saturating_mul(log_n)).unwrap_or(u64::MAX),
             );
-            candidates.sort_by_key(|item| (item.0, item.1, item.2, item.3, item.4, item.5));
+            scratch
+                .candidates
+                .sort_by_key(|item| (item.0, item.1, item.2, item.3, item.4, item.5));
         }
-        for (_, _, _, _, _, stamped) in candidates
-            .into_iter()
-            .take(target_cut_cap.saturating_sub(desired.len()))
-        {
-            desired.push(stamped);
+        let take_count = target_cut_cap.saturating_sub(scratch.desired.len());
+        for &(_, _, _, _, _, stamped) in scratch.candidates.iter().take(take_count) {
+            scratch.desired.push(stamped);
         }
     }
-    desired.sort_by_key(|stamped| (stamped.generation, stamped.row_ref));
+    scratch
+        .desired
+        .sort_by_key(|stamped| (stamped.generation, stamped.row_ref));
     slot.state.runtime.clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(slot.worker_cuts.len().saturating_add(desired.len())).unwrap_or(u64::MAX),
+        u64::try_from(slot.worker_cuts.len().saturating_add(scratch.desired.len()))
+            .unwrap_or(u64::MAX),
     );
-    let delta = pool_ref.sync_worker_delta(&mut slot.worker_cuts, &desired);
+    let delta = pool_ref.sync_worker_delta(&mut slot.worker_cuts, &scratch.desired);
 
     let needs_rebuild = delta.generation_mismatch_detected
         || slot.state.relaxation.lp.dynamic_cut_count() >= target_cut_cap.saturating_mul(2);
