@@ -30,7 +30,7 @@ impl super::Step {
         self.pivot_row_slot.reserve(row_cap);
         let mut pivot = None;
         let mut pivot_row_slot = None;
-        for (idx, &(col_pos, val, twin)) in row_line.iter().enumerate() {
+        for (idx, &(val, col_pos, twin)) in row_line.iter().enumerate() {
             if col_pos == position {
                 pivot = Some(val);
                 pivot_row_slot = Some(u32::try_from(idx).map_err(|_| missing)?);
@@ -126,7 +126,7 @@ impl super::Step {
             self.pivot_row_pos.reserve(row_cap);
             self.pivot_row_val.reserve(row_cap);
             self.pivot_row_slot.reserve(row_cap);
-            for &(col_pos, val, twin) in row_line {
+            for &(val, col_pos, twin) in row_line {
                 if col_pos != position {
                     self.pivot_row_pos.push(col_pos);
                     self.pivot_row_val.push(val);
@@ -194,7 +194,7 @@ impl super::Step {
     fn update(
         &mut self,
         matrix: &mut super::Submatrix,
-        maxima_cols: &mut [super::Maximum],
+        maxima_cols: &mut [f64],
         below: slot::Row,
         multiplier: f64,
         workspace: &mut super::Workspace,
@@ -214,7 +214,7 @@ impl super::Step {
         self.fills.clear();
         {
             let row_line = matrix.rows.line_mut(below).ok_or(missing)?;
-            for (slot, &(entry, _, _)) in (0_u32..).zip(row_line.iter()) {
+            for (slot, &(_, entry, _)) in (0_u32..).zip(row_line.iter()) {
                 if let Some(cell) = ws_entries.get_mut(entry.slot()) {
                     *cell = (ws_gen, slot);
                 }
@@ -233,7 +233,7 @@ impl super::Step {
 
                 match recalled {
                     Some(slot) => {
-                        let (_, entry, _) = row_line.get_mut(slot as usize).ok_or(missing)?;
+                        let (entry, _, _) = row_line.get_mut(slot as usize).ok_or(missing)?;
                         let old = *entry;
                         let new = old + change;
                         *entry = new;
@@ -384,7 +384,7 @@ mod tests {
 
         assert!(mat.linked(4));
         assert_eq!(mat.row_length(r1), Some(1));
-        let &(only_pos, only_val, _) = mat.row(r1).unwrap().first().unwrap();
+        let &(only_val, only_pos, _) = mat.row(r1).unwrap().first().unwrap();
         assert_eq!(only_pos, p3);
         assert_eq!(only_val, 5.0);
     }

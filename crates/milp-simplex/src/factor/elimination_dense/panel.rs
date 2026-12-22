@@ -124,14 +124,26 @@ impl super::DenseBump {
         }
 
         let l_row = self.l_row.get(..depth).ok_or(missing)?;
+        let mut l_nz = [(0_usize, 0.0_f64); super::PANEL_TILE];
+        let mut l_nz_len = 0_usize;
+        for (off, &l_val) in l_row.iter().enumerate() {
+            if l_val != 0.0 {
+                if let Some(slot) = l_nz.get_mut(l_nz_len) {
+                    *slot = (off, l_val);
+                }
+                l_nz_len += 1;
+            }
+        }
+        let l_nz = l_nz.get(..l_nz_len).ok_or(missing)?;
         for (&from, col) in done_tail.iter().zip(trail_cols.chunks_exact(k)) {
             let mut val = *col.get(best_r).ok_or(missing)?;
             if from < step {
                 let l_off = from.checked_sub(jb).ok_or(missing)?;
-                let l_slice = l_row.get(l_off..depth).ok_or(missing)?;
-                let u_slice = col.get(from..step).ok_or(missing)?;
-                for (&l_val, &u_qc) in l_slice.iter().zip(u_slice) {
-                    if l_val != 0.0 {
+                let u_slice = col.get(jb..step).ok_or(missing)?;
+                for &(off, l_val) in l_nz {
+                    if off >= l_off
+                        && let Some(&u_qc) = u_slice.get(off)
+                    {
                         val -= l_val * u_qc;
                     }
                 }
@@ -280,6 +292,9 @@ impl super::DenseBump {
                         .next()
                         .and_then(|c| c.get(rb..r_end))
                         .ok_or(missing)?;
+                    if u0 == 0.0 && u1 == 0.0 && u2 == 0.0 && u3 == 0.0 {
+                        continue;
+                    }
                     for (dst, (((&a0, &a1), &a2), &a3)) in dst_tile
                         .iter_mut()
                         .zip(l0.iter().zip(l1.iter()).zip(l2.iter()).zip(l3.iter()))
@@ -356,6 +371,9 @@ fn apply_full_tile_col(
 ) -> bool {
     let (u_chunks, _) = u_arr.as_chunks::<4>();
     for (&[u0, u1, u2, u3], &[a0_arr, a1_arr, a2_arr, a3_arr]) in u_chunks.iter().zip(l_groups) {
+        if u0 == 0.0 && u1 == 0.0 && u2 == 0.0 && u3 == 0.0 {
+            continue;
+        }
         for (dst, (((&a0, &a1), &a2), &a3)) in dst_arr.iter_mut().zip(
             a0_arr
                 .iter()

@@ -10,7 +10,6 @@ const MINIMUM_CAPACITY: u32 = 4;
 struct Span {
     start: u32,
     length: u32,
-    capacity: u32,
 }
 
 fn line_bounds<I: index::Key>(spans: &index::Vec<I, Span>, line: I) -> Option<(usize, usize)> {
@@ -28,6 +27,7 @@ fn next_capacity(old: u32) -> u32 {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Arena<I, E> {
     spans: index::Vec<I, Span>,
+    capacities: index::Vec<I, u32>,
     entries: Vec<E>,
     scratch: Vec<E>,
     reserved: usize,
@@ -37,6 +37,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
     pub(crate) fn new() -> Arena<I, E> {
         Arena {
             spans: index::Vec::new(),
+            capacities: index::Vec::new(),
             entries: Vec::new(),
             scratch: Vec::new(),
             reserved: 0,
@@ -45,6 +46,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
 
     pub(crate) fn reset(&mut self, lines: u32) {
         self.spans.fill(lines, Span::default());
+        self.capacities.fill(lines, 0);
         self.entries.clear();
         self.reserved = 0;
     }
@@ -78,8 +80,9 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
     pub(crate) fn push(&mut self, line: I, entry: E) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "arena::push" };
         let span = *self.spans.get(line).ok_or(missing)?;
+        let cap = *self.capacities.get(line).ok_or(missing)?;
 
-        if span.length == span.capacity {
+        if span.length == cap {
             self.relocate(line, entry)?;
         }
 
@@ -118,7 +121,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
         let missing = session::InvariantError {
             at: "arena::relocate",
         };
-        let old = self.spans.get(line).ok_or(missing)?.capacity;
+        let old = *self.capacities.get(line).ok_or(missing)?;
         let capacity = next_capacity(old);
 
         if self.entries.len() + capacity as usize > 2 * self.reserved + 1024 {
@@ -132,7 +135,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
 
         let span = self.spans.get_mut(line).ok_or(missing)?;
         span.start = u32::try_from(start).map_err(|_| missing)?;
-        span.capacity = capacity;
+        *self.capacities.get_mut(line).ok_or(missing)? = capacity;
         self.reserved = self
             .reserved
             .checked_add(capacity as usize)
@@ -148,7 +151,12 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
 
         self.scratch.clear();
         self.scratch.reserve(self.reserved);
-        for span in self.spans.values_mut() {
+        for (span, &cap) in self
+            .spans
+            .values_mut()
+            .iter_mut()
+            .zip(self.capacities.values())
+        {
             let begin = span.start as usize;
             let live = self
                 .entries
@@ -157,7 +165,7 @@ impl<I: index::Key, E: Copy> Arena<I, E> {
 
             span.start = u32::try_from(self.scratch.len()).map_err(|_| missing)?;
             self.scratch.extend_from_slice(live);
-            let spare = span.capacity.checked_sub(span.length).ok_or(missing)?;
+            let spare = cap.checked_sub(span.length).ok_or(missing)?;
             self.scratch
                 .resize(self.scratch.len() + spare as usize, filler);
         }
@@ -174,6 +182,7 @@ impl<I, E: Clone> Clone for Arena<I, E> {
     fn clone(&self) -> Arena<I, E> {
         Arena {
             spans: self.spans.clone(),
+            capacities: self.capacities.clone(),
             entries: self.entries.clone(),
             scratch: self.scratch.clone(),
             reserved: self.reserved,
@@ -182,6 +191,7 @@ impl<I, E: Clone> Clone for Arena<I, E> {
 
     fn clone_from(&mut self, source: &Arena<I, E>) {
         self.spans.clone_from(&source.spans);
+        self.capacities.clone_from(&source.capacities);
         self.entries.clone_from(&source.entries);
         self.scratch.clone_from(&source.scratch);
         self.reserved = source.reserved;
@@ -192,6 +202,7 @@ impl<I, E: Clone> Clone for Arena<I, E> {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Paired<I, K, V> {
     spans: index::Vec<I, Span>,
+    capacities: index::Vec<I, u32>,
     keys: Vec<K>,
     values: Vec<V>,
     twins: Vec<u32>,
@@ -232,6 +243,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
     pub(crate) fn new() -> Paired<I, K, V> {
         Paired {
             spans: index::Vec::new(),
+            capacities: index::Vec::new(),
             keys: Vec::new(),
             values: Vec::new(),
             twins: Vec::new(),
@@ -253,6 +265,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
 
     pub(crate) fn reset(&mut self, lines: u32) {
         self.spans.fill(lines, Span::default());
+        self.capacities.fill(lines, 0);
         self.keys.clear();
         self.values.clear();
         self.twins.clear();
@@ -325,8 +338,9 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "arena::push" };
         let span = *self.spans.get(line).ok_or(missing)?;
+        let cap = *self.capacities.get(line).ok_or(missing)?;
 
-        if span.length == span.capacity {
+        if span.length == cap {
             self.relocate(line, (key, value))?;
         }
 
@@ -381,7 +395,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         let missing = session::InvariantError {
             at: "arena::relocate",
         };
-        let old = self.spans.get(line).ok_or(missing)?.capacity;
+        let old = *self.capacities.get(line).ok_or(missing)?;
         let capacity = next_capacity(old);
 
         if self.keys.len() + capacity as usize > 2 * self.reserved + 1024 {
@@ -399,7 +413,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
 
         let span = self.spans.get_mut(line).ok_or(missing)?;
         span.start = u32::try_from(start).map_err(|_| missing)?;
-        span.capacity = capacity;
+        *self.capacities.get_mut(line).ok_or(missing)? = capacity;
         self.reserved = self
             .reserved
             .checked_add(capacity as usize)
@@ -419,7 +433,12 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         self.scratch_values.reserve(self.reserved);
         self.scratch_twins.clear();
         self.scratch_twins.reserve(self.reserved);
-        for span in self.spans.values_mut() {
+        for (span, &cap) in self
+            .spans
+            .values_mut()
+            .iter_mut()
+            .zip(self.capacities.values())
+        {
             let begin = span.start as usize;
             let end = begin + span.length as usize;
             let live_keys = self.keys.get(begin..end).ok_or(missing)?;
@@ -430,7 +449,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
             self.scratch_keys.extend_from_slice(live_keys);
             self.scratch_values.extend_from_slice(live_values);
             self.scratch_twins.extend_from_slice(live_twins);
-            let spare = span.capacity.checked_sub(span.length).ok_or(missing)?;
+            let spare = cap.checked_sub(span.length).ok_or(missing)?;
             let new_len = self.scratch_keys.len() + spare as usize;
             self.scratch_keys.resize(new_len, filler.0);
             self.scratch_values.resize(new_len, filler.1);
@@ -464,10 +483,11 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
         let mut new_reserved = 0_usize;
         for line in order {
             let span = self.spans.get_mut(line).ok_or(missing)?;
+            let cap_slot = self.capacities.get_mut(line).ok_or(missing)?;
             let length = span.length;
             if length == 0 {
                 span.start = 0;
-                span.capacity = 0;
+                *cap_slot = 0;
                 continue;
             }
             let begin = span.start as usize;
@@ -478,7 +498,7 @@ impl<I: index::Key, K: Copy, V: Copy> Paired<I, K, V> {
             let start = self.scratch_keys.len();
             span.start = u32::try_from(start).map_err(|_| missing)?;
             let cap = length.saturating_add(spare);
-            span.capacity = cap;
+            *cap_slot = cap;
             self.scratch_keys.extend_from_slice(live_keys);
             self.scratch_values.extend_from_slice(live_values);
             self.scratch_twins.extend_from_slice(live_twins);
@@ -504,6 +524,7 @@ impl<I, K: Clone, V: Clone> Clone for Paired<I, K, V> {
     fn clone(&self) -> Paired<I, K, V> {
         Paired {
             spans: self.spans.clone(),
+            capacities: self.capacities.clone(),
             keys: self.keys.clone(),
             values: self.values.clone(),
             twins: self.twins.clone(),
@@ -516,6 +537,7 @@ impl<I, K: Clone, V: Clone> Clone for Paired<I, K, V> {
 
     fn clone_from(&mut self, source: &Paired<I, K, V>) {
         self.spans.clone_from(&source.spans);
+        self.capacities.clone_from(&source.capacities);
         self.keys.clone_from(&source.keys);
         self.values.clone_from(&source.values);
         self.twins.clone_from(&source.twins);

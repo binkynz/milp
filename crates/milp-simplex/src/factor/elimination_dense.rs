@@ -163,7 +163,7 @@ impl DenseBump {
         let mut initial_max = 0.0_f64;
         for (r_idx, &row_id) in self.row_ids.iter().enumerate() {
             let entries = active.row(row_id).ok_or(missing)?;
-            for &(pos, value, _) in entries {
+            for &(value, pos, _) in entries {
                 let abs = value.abs();
                 if abs < policy::ZERO {
                     continue;

@@ -122,8 +122,8 @@ impl super::Upper {
                                 let prev = *dst;
                                 let next = prev + entry * neg_solved;
                                 *dst = next;
-                                if (prev.to_bits() << 1) == 0
-                                    && (next.to_bits() << 1) != 0
+                                if prev == 0.0
+                                    && next != 0.0
                                     && let Some(&(_, after_rank)) = pos_bounded.get(after_slot)
                                 {
                                     queue.insert_forward_flat(after_rank)?;
@@ -164,8 +164,8 @@ impl super::Upper {
                                 let prev = *dst;
                                 let next = prev + entry * neg_solved;
                                 *dst = next;
-                                if (prev.to_bits() << 1) == 0
-                                    && (next.to_bits() << 1) != 0
+                                if prev == 0.0
+                                    && next != 0.0
                                     && let Some(&(_, after_rank)) = pos_bounded.get(after_slot)
                                 {
                                     queue.insert_forward(after_rank)?;

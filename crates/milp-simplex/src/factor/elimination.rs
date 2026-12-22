@@ -390,7 +390,7 @@ impl Prepass {
             }
             steps = steps.wrapping_add(1);
 
-            let Some(&[(position, value, _)]) = active.row(row) else {
+            let Some(&[(value, position, _)]) = active.row(row) else {
                 continue;
             };
             if !active.row_live(row)
@@ -597,7 +597,7 @@ impl Kernel {
 
         Ok(entries
             .iter()
-            .filter_map(|&(position, value, _)| {
+            .filter_map(|&(value, position, _)| {
                 let max = active.known_maximum(position)?;
                 active::Active::acceptable(value, max, threshold).then_some(())?;
                 let column_count = u64::from(active.column_length(position)?);

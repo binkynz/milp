@@ -125,12 +125,18 @@ impl Counts {
             if maxima.known(position).is_some() {
                 continue;
             }
+            let len = matrix.column_length(position).ok_or(missing)?;
+            looked = looked.saturating_add(u64::from(len));
+            if !self.parked.any() {
+                continue;
+            }
             let rows = matrix.column(position).ok_or(missing)?;
-
-            looked = looked.saturating_add(rows.len() as u64);
             for &(row, _) in rows {
                 if self.parked.release(row)? == Parking::Parked {
                     self.rows.set(row, matrix.row_length(row).ok_or(missing)?)?;
+                    if !self.parked.any() {
+                        break;
+                    }
                 }
             }
         }
@@ -270,17 +276,19 @@ impl Parked {
         Ok(())
     }
 
-    // Returns where the row was.
+    // Returns where the row was, avoiding stores when already bucketed.
+    #[inline]
     fn release(&mut self, row: slot::Row) -> Result<Parking, session::InvariantError> {
         let parking = self.rows.get_mut(row).ok_or(session::InvariantError {
             at: "parked::release",
         })?;
-        let previous = std::mem::replace(parking, Parking::Bucketed);
-
-        if previous == Parking::Parked {
+        if *parking == Parking::Parked {
+            *parking = Parking::Bucketed;
             self.count = self.count.saturating_sub(1);
+            Ok(Parking::Parked)
+        } else {
+            Ok(Parking::Bucketed)
         }
-        Ok(previous)
     }
 }
 

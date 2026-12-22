@@ -241,7 +241,7 @@ impl Active {
         self.live.columns()
     }
 
-    pub(crate) fn row(&self, row: slot::Row) -> Option<&[(slot::Position, f64, u32)]> {
+    pub(crate) fn row(&self, row: slot::Row) -> Option<&[(f64, slot::Position, u32)]> {
         self.matrix.row(row)
     }
 
@@ -294,7 +294,7 @@ impl Active {
             at: "active::know_maxima",
         };
 
-        for &(position, _, _) in self.matrix.row(row).ok_or(missing)? {
+        for &(_, position, _) in self.matrix.row(row).ok_or(missing)? {
             self.maxima.know(position, &self.matrix)?;
         }
         Ok(())

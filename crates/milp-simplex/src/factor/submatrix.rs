@@ -20,8 +20,8 @@ use crate::{session, slot};
 // last one into its slot, and the moved entry's twin is pointed at the new slot.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Submatrix {
-    // (position, value, slot in the position's pattern)
-    rows: arena::Arena<slot::Row, (slot::Position, f64, u32)>,
+    // (value, position, slot in the position's pattern) — ordered so `f64` sits first (16B, no padding).
+    rows: arena::Arena<slot::Row, (f64, slot::Position, u32)>,
     // (row, slot in the row)
     columns: arena::Arena<slot::Position, (slot::Row, u32)>,
     nonzeros: u64,
@@ -34,10 +34,19 @@ pub(crate) struct Submatrix {
 // again. So a search that tests many rows sharing a long column reads that column rarely, and a
 // maximum that stays known cannot have fallen, so no parked row in it can have become
 // acceptable.
+// Each position's largest active magnitude, stored as an 8-byte `f64` with `STALE_MAX` (`-1.0`)
+// sentinel so the whole array fits in L1 cache. Magnitudes are always `>= 0.0` or `NaN`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Maxima {
-    columns: index::Vec<slot::Position, Maximum>,
+    columns: index::Vec<slot::Position, f64>,
     read: u64,
+}
+
+const STALE_MAX: f64 = -1.0;
+
+#[inline]
+fn is_stale(value: f64) -> bool {
+    value < 0.0
 }
 
 // One elimination step: the pivot's row moves to U, each row below it gets its L multiplier and
@@ -110,13 +119,13 @@ impl Submatrix {
         let in_row = self.rows.length(row).ok_or(missing)?;
         let in_column = self.columns.length(position).ok_or(missing)?;
 
-        self.rows.push(row, (position, value, in_column))?;
+        self.rows.push(row, (value, position, in_column))?;
         self.columns.push(position, (row, in_row))?;
         self.nonzeros = self.nonzeros.saturating_add(1);
         Ok(())
     }
 
-    pub(crate) fn row(&self, row: slot::Row) -> Option<&[(slot::Position, f64, u32)]> {
+    pub(crate) fn row(&self, row: slot::Row) -> Option<&[(f64, slot::Position, u32)]> {
         self.rows.line(row)
     }
 
@@ -141,7 +150,7 @@ impl Submatrix {
         position: slot::Position,
         (row, slot): (slot::Row, u32),
     ) -> Option<f64> {
-        let &(owner, value, _) = self.row(row)?.get(slot as usize)?;
+        let &(value, owner, _) = self.row(row)?.get(slot as usize)?;
 
         (owner == position).then_some(value)
     }
@@ -153,7 +162,7 @@ impl Submatrix {
         (row, slot): (slot::Row, u32),
     ) -> Option<(f64, u32)> {
         let line = self.row(row)?;
-        let &(owner, value, _) = line.get(slot as usize)?;
+        let &(value, owner, _) = line.get(slot as usize)?;
         let len = u32::try_from(line.len()).ok()?;
 
         (owner == position).then_some((value, len))
@@ -183,7 +192,7 @@ impl Submatrix {
         };
         let slot = self
             .row(row)
-            .and_then(|line| line.iter().position(|&(entry, _, _)| entry == position))
+            .and_then(|line| line.iter().position(|&(_, entry, _)| entry == position))
             .ok_or(missing)?;
         let (value, in_column) =
             self.unlink_row_at(row, u32::try_from(slot).map_err(|_| missing)?, position)?;
@@ -205,14 +214,14 @@ impl Submatrix {
         let matches = self
             .row(row)
             .and_then(|line| line.get(slot as usize))
-            .is_some_and(|&(owner, _, _)| owner == position);
+            .is_some_and(|&(_, owner, _)| owner == position);
         if !matches {
             return Ok(None);
         }
         let (_, _, in_column) = self.rows.remove_at(row, slot)?;
         self.nonzeros = self.nonzeros.saturating_sub(1);
 
-        if let Some(&(moved, _, twin)) = self.row(row).and_then(|line| line.get(slot as usize)) {
+        if let Some(&(_, moved, twin)) = self.row(row).and_then(|line| line.get(slot as usize)) {
             let (_, back) = self
                 .columns
                 .line_mut(moved)
@@ -234,17 +243,17 @@ impl Submatrix {
         let missing = session::InvariantError {
             at: "submatrix::unlink_row",
         };
-        let &(owner, _, _) = self
+        let &(_, owner, _) = self
             .row(row)
             .and_then(|line| line.get(slot as usize))
             .ok_or(missing)?;
         if owner != position {
             return Err(missing);
         }
-        let (_, value, in_column) = self.rows.remove_at(row, slot)?;
+        let (value, _, in_column) = self.rows.remove_at(row, slot)?;
         self.nonzeros = self.nonzeros.saturating_sub(1);
 
-        if let Some(&(moved, _, twin)) = self.row(row).and_then(|line| line.get(slot as usize)) {
+        if let Some(&(_, moved, twin)) = self.row(row).and_then(|line| line.get(slot as usize)) {
             let (_, back) = self
                 .columns
                 .line_mut(moved)
@@ -310,7 +319,7 @@ impl Maxima {
     }
 
     pub(crate) fn reset(&mut self, size: u32) {
-        self.columns.fill(size, Maximum::Stale);
+        self.columns.fill(size, STALE_MAX);
     }
 
     // Reads the position's entries only when no step has left its maximum known.
@@ -322,21 +331,20 @@ impl Maxima {
         let missing = session::InvariantError { at: "maxima::know" };
         let maximum = self.columns.get_mut(position).ok_or(missing)?;
 
-        if let Maximum::Known(value) = *maximum {
-            return Ok(value);
+        let current = *maximum;
+        if !is_stale(current) {
+            return Ok(current);
         }
         let (value, read) = matrix.column_max(position).ok_or(missing)?;
 
-        *maximum = Maximum::Known(value);
+        *maximum = value;
         self.read = self.read.saturating_add(read);
         Ok(value)
     }
 
     pub(crate) fn known(&self, position: slot::Position) -> Option<f64> {
-        match self.columns.get(position)? {
-            Maximum::Known(value) => Some(*value),
-            Maximum::Stale => None,
-        }
+        let value = *self.columns.get(position)?;
+        (!is_stale(value)).then_some(value)
     }
 
     // Entries read to find maxima since the last call.
@@ -347,7 +355,7 @@ impl Maxima {
 
 #[inline]
 fn change_max(
-    columns: &mut [Maximum],
+    columns: &mut [f64],
     position: slot::Position,
     old: f64,
     new: f64,
@@ -357,22 +365,23 @@ fn change_max(
         .ok_or(session::InvariantError {
             at: "maxima::change",
         })?;
-    let Maximum::Known(value) = *maximum else {
+    let value = *maximum;
+    if is_stale(value) {
         return Ok(());
-    };
+    }
     if value.is_nan() {
-        *maximum = Maximum::Stale;
+        *maximum = STALE_MAX;
         return Ok(());
     }
     let (old, new) = (old.abs(), new.abs());
     if old < value {
         if new > value || new.is_nan() {
-            *maximum = Maximum::Known(new);
+            *maximum = new;
         }
     } else if new >= old {
-        *maximum = Maximum::Known(new);
+        *maximum = new;
     } else {
-        *maximum = Maximum::Stale;
+        *maximum = STALE_MAX;
     }
     Ok(())
 }
@@ -421,12 +430,7 @@ impl Workspace {
     }
 }
 
-// A position's largest active magnitude, once read, until a step changes the position's entries.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Maximum {
-    Stale,
-    Known(f64),
-}
+// Field-level invariant tests for `Submatrix` and `Maxima`.
 
 #[cfg(test)]
 mod tests {
@@ -444,7 +448,7 @@ mod tests {
 
                 self.row(row).is_some_and(|entries| {
                     counted = counted.saturating_add(entries.len() as u64);
-                    (0_u32..).zip(entries).all(|(slot, &(position, _, twin))| {
+                    (0_u32..).zip(entries).all(|(slot, &(_, position, twin))| {
                         self.column(position)
                             .and_then(|pattern| pattern.get(twin as usize))
                             .is_some_and(|&back| back == (row, slot))
@@ -453,7 +457,7 @@ mod tests {
                     (0_u32..).zip(pattern).all(|(slot, &(row, twin))| {
                         self.row(row)
                             .and_then(|entries| entries.get(twin as usize))
-                            .is_some_and(|&(back, _, at)| (back, at) == (position, slot))
+                            .is_some_and(|&(_, back, at)| (back, at) == (position, slot))
                     })
                 })
             });
@@ -535,7 +539,7 @@ mod tests {
             .row(row)
             .unwrap()
             .iter()
-            .find(|&&(entry, _, _)| entry == position)
+            .find(|&&(_, entry, _)| entry == position)
             .unwrap();
 
         assert!(
