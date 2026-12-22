@@ -108,6 +108,12 @@ impl OrderedPartition {
         self.layout.columns_discrete(num_cols)
     }
 
+    /// Returns all currently non-singleton column indices and their partition positions.
+    #[must_use]
+    pub fn active_column_layout(&self, num_cols: usize) -> (Vec<u32>, Vec<usize>) {
+        self.layout.active_column_layout(num_cols)
+    }
+
     /// Returns the elements in `cell` in partition order.
     #[must_use]
     pub fn cell_vertices(&self, cell: usize) -> &[u32] {
@@ -120,11 +126,11 @@ impl OrderedPartition {
         &self.layout.perm
     }
 
-    /// Selects the target column cell (minimum `num_cols` index cell with `len >= 2`,
-    /// breaking ties by smallest cell length then smallest `cell_starts`).
+    /// Selects the target column cell among `cols` (smallest cell length `>= 2`,
+    /// breaking ties by smallest `cell_starts`).
     #[must_use]
-    pub fn select_target_column_cell(&self, num_cols: usize) -> Option<usize> {
-        self.layout.select_target_column_cell(num_cols)
+    pub fn select_target_column_cell_in(&self, cols: &[u32]) -> Option<usize> {
+        self.layout.select_target_column_cell_in(cols)
     }
 
     /// Saves a rollback checkpoint onto the trail stack.

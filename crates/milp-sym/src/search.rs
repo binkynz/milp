@@ -1,13 +1,18 @@
 //! Deterministic individualize-refine DFS search for group generators.
 //!
 //! Computes exact column automorphisms of the colored bipartite graph via
-//! McKay-style leftmost trace comparison, orbit-partition pruning along paths,
-//! LCA trace recovery, and strict [`clock::DetClock`] work metering.
+//! McKay-style leftmost trace comparison, lazy union-find orbit-partition
+//! pruning over active non-singleton columns, LCA trace recovery, and strict
+//! [`clock::DetClock`] work metering.
 //!
 //! # References
 //!
 //! - Brendan D. McKay and Adolfo Piperno (2014). Practical graph isomorphism, II.
 //!   Journal of Symbolic Computation 60:94-112.
+
+mod orbits;
+
+use std::collections::BTreeMap;
 
 use milp_core::clock;
 
@@ -55,110 +60,84 @@ pub struct SearchResult {
     pub stop_reason: SearchStopReason,
 }
 
-struct OrbitForest {
-    parent: Vec<u32>,
-    rep: Vec<u32>,
-    rank: Vec<u16>,
+struct ActiveColumnMap {
+    cols: Vec<u32>,
+    positions: Vec<usize>,
+    id_of: Vec<u32>,
 }
 
-impl OrbitForest {
-    fn with_cols(num_cols: usize) -> Self {
-        let parent: Vec<u32> = (0..num_cols)
-            .filter_map(|i| u32::try_from(i).ok())
-            .collect();
-        let rep = parent.clone();
+impl ActiveColumnMap {
+    fn from_partition(partition: &refine::OrderedPartition, num_cols: usize) -> Self {
+        let (cols, positions) = partition.active_column_layout(num_cols);
+        let mut id_of = vec![u32::MAX; num_cols];
+        for (idx, &col) in cols.iter().enumerate() {
+            if let (Ok(id), Some(slot)) = (u32::try_from(idx), id_of.get_mut(col as usize)) {
+                *slot = id;
+            }
+        }
 
         Self {
-            parent,
-            rep,
-            rank: vec![0; num_cols],
+            cols,
+            positions,
+            id_of,
         }
     }
 
-    fn find(&mut self, mut x: u32) -> u32 {
-        let mut root = x;
-        while let Some(&p) = self.parent.get(root as usize) {
-            if p == root {
-                break;
-            }
-            root = p;
-        }
-        while x != root {
-            let Some(&next) = self.parent.get(x as usize) else {
-                break;
-            };
-            if let Some(p) = self.parent.get_mut(x as usize) {
-                *p = root;
-            }
-            x = next;
-        }
-
-        root
+    fn active_id(&self, col: u32) -> Option<u32> {
+        let id = self.id_of.get(col as usize).copied()?;
+        (id != u32::MAX).then_some(id)
     }
 
-    fn representative(&mut self, x: u32) -> u32 {
-        let r = self.find(x);
+    fn extract_order(&self, partition: &refine::OrderedPartition) -> Vec<u32> {
+        let perm = partition.perm();
+        let mut order = Vec::with_capacity(self.positions.len());
+        for &pos in &self.positions {
+            if let Some(&v) = perm.get(pos) {
+                order.push(v);
+            }
+        }
 
-        self.rep.get(r as usize).copied().unwrap_or(r)
+        order
+    }
+}
+
+struct GeneratorStore {
+    list: Vec<verify::Permutation>,
+    seen: BTreeMap<verify::Permutation, usize>,
+}
+
+impl GeneratorStore {
+    fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            seen: BTreeMap::new(),
+        }
     }
 
-    fn merge(&mut self, a: u32, b: u32) -> bool {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra == rb {
-            return false;
-        }
-        let rank_a = self.rank.get(ra as usize).copied().unwrap_or(0);
-        let rank_b = self.rank.get(rb as usize).copied().unwrap_or(0);
-        let rep_a = self.rep.get(ra as usize).copied().unwrap_or(ra);
-        let rep_b = self.rep.get(rb as usize).copied().unwrap_or(rb);
-        let min_rep = rep_a.min(rep_b);
-
-        if rank_a < rank_b {
-            if let Some(p) = self.parent.get_mut(ra as usize) {
-                *p = rb;
-            }
-            if let Some(rp) = self.rep.get_mut(rb as usize) {
-                *rp = min_rep;
-            }
-        } else {
-            if let Some(p) = self.parent.get_mut(rb as usize) {
-                *p = ra;
-            }
-            if let Some(rp) = self.rep.get_mut(ra as usize) {
-                *rp = min_rep;
-            }
-            if rank_a == rank_b
-                && let Some(rk) = self.rank.get_mut(ra as usize)
-            {
-                *rk = rk.saturating_add(1);
-            }
-        }
-
-        true
+    fn len(&self) -> usize {
+        self.list.len()
     }
 
-    fn reset(&mut self) {
-        for (idx, p) in self.parent.iter_mut().enumerate() {
-            let v = u32::try_from(idx).unwrap_or(u32::MAX);
-            *p = v;
-            if let Some(r) = self.rep.get_mut(idx) {
-                *r = v;
-            }
+    fn insert_indexed(&mut self, perm: &verify::Permutation) -> usize {
+        if let Some(&idx) = self.seen.get(perm) {
+            return idx;
         }
-        self.rank.fill(0);
-    }
+        let idx = self.list.len();
+        self.seen.insert(perm.clone(), idx);
+        self.list.push(perm.clone());
 
-    fn merge_permutation(&mut self, perm: &verify::Permutation) {
-        for &(c, img) in &perm.support {
-            self.merge(c, img);
-        }
+        idx
     }
 }
 
 struct LeftmostLeaf {
     col_order: Vec<u32>,
     branch_verts: Vec<u32>,
+}
+
+struct SearchPath {
+    branch: Vec<u32>,
+    leftmost: Option<LeftmostLeaf>,
 }
 
 #[derive(Default)]
@@ -175,10 +154,10 @@ struct SearchEngine<'a> {
     limits: SearchLimits,
     cancel: Option<&'a clock::CancelToken>,
     partition: refine::OrderedPartition,
-    branch_path: Vec<u32>,
-    leftmost: Option<LeftmostLeaf>,
-    orbits_at_depth: Vec<OrbitForest>,
-    generators: Vec<verify::Permutation>,
+    active: ActiveColumnMap,
+    path: SearchPath,
+    orbits: orbits::OrbitTracker,
+    generators: GeneratorStore,
     stats: SearchStats,
 }
 
@@ -225,6 +204,7 @@ pub fn discover_generators(
         };
     }
 
+    let active = ActiveColumnMap::from_partition(&partition, sym_graph.num_cols());
     let mut engine = SearchEngine {
         sym_graph,
         verifier,
@@ -232,10 +212,13 @@ pub fn discover_generators(
         limits,
         cancel,
         partition,
-        branch_path: Vec::new(),
-        leftmost: None,
-        orbits_at_depth: Vec::new(),
-        generators: Vec::new(),
+        active,
+        path: SearchPath {
+            branch: Vec::new(),
+            leftmost: None,
+        },
+        orbits: orbits::OrbitTracker::new(),
+        generators: GeneratorStore::new(),
         stats: SearchStats::default(),
     };
 
@@ -243,7 +226,7 @@ pub fn discover_generators(
     engine.explore(0, frame.clock_mut());
 
     SearchResult {
-        generators: engine.generators,
+        generators: engine.generators.list,
         nodes_visited: engine.stats.nodes_visited,
         candidates_checked: engine.stats.candidates_checked,
         stop_reason: engine
@@ -285,12 +268,10 @@ impl<'a> SearchEngine<'a> {
         self.stats.nodes_visited = self.stats.nodes_visited.saturating_add(1);
         clock.record(clock::CounterFamily::Node, 1);
 
-        let num_cols = self.sym_graph.num_cols();
-        if self.partition.columns_discrete(num_cols) {
-            return self.handle_leaf(clock);
-        }
-
-        let Some(target_cell) = self.partition.select_target_column_cell(num_cols) else {
+        let Some(target_cell) = self
+            .partition
+            .select_target_column_cell_in(&self.active.cols)
+        else {
             return self.handle_leaf(clock);
         };
 
@@ -300,12 +281,7 @@ impl<'a> SearchEngine<'a> {
             return None;
         }
 
-        if self.orbits_at_depth.len() <= depth {
-            self.orbits_at_depth
-                .resize_with(depth.saturating_add(1), || OrbitForest::with_cols(num_cols));
-        } else if let Some(forest) = self.orbits_at_depth.get_mut(depth) {
-            forest.reset();
-        }
+        self.orbits.reset_depth(depth);
 
         let node_baseline_len = self.partition.baseline_len();
         let node_trace_mode = self.partition.trace_mode();
@@ -314,16 +290,21 @@ impl<'a> SearchEngine<'a> {
             if self.check_limits(clock) {
                 break;
             }
+            // Unreachable for vertices of non-singleton `target_cell` (all were included in
+            // `ActiveColumnMap`); skipping the orbit lookup only loses pruning, never soundness.
             if !first_in_node
-                && let Some(forest) = self.orbits_at_depth.get_mut(depth)
-                && forest.representative(v) != v
+                && let Some(v_id) = self.active.active_id(v)
+                && self
+                    .orbits
+                    .representative_at(depth, v_id, &self.generators.list, &self.active)
+                    != v_id
             {
                 continue;
             }
 
             let saved_mode = self.partition.trace_mode();
             self.partition.checkpoint();
-            if first_in_node && self.leftmost.is_none() {
+            if first_in_node && self.path.leftmost.is_none() {
                 self.partition.begin_trace_record_preserve();
             } else if matches!(node_trace_mode, refine::TraceMode::Record) {
                 self.partition.begin_trace_match_at(node_baseline_len);
@@ -343,10 +324,10 @@ impl<'a> SearchEngine<'a> {
                     refine::TraceStatus::StrictlyBetter => false,
                     refine::TraceStatus::Equal => true,
                 };
-                if lca_prune || self.leftmost.is_none() {
-                    self.branch_path.push(v);
+                if lca_prune || self.path.leftmost.is_none() {
+                    self.path.branch.push(v);
                     let backtrack_lca = self.explore(depth.saturating_add(1), clock);
-                    self.branch_path.pop();
+                    self.path.branch.pop();
                     self.partition.rollback();
                     self.partition.restore_trace_mode(saved_mode);
                     first_in_node = false;
@@ -368,13 +349,12 @@ impl<'a> SearchEngine<'a> {
     }
 
     fn handle_leaf(&mut self, clock: &mut clock::DetClock) -> Option<usize> {
-        let num_cols = self.sym_graph.num_cols();
-        let col_order = extract_column_order(&self.partition, num_cols);
+        let col_order = self.active.extract_order(&self.partition);
 
-        let Some(leftmost) = self.leftmost.as_ref() else {
-            self.leftmost = Some(LeftmostLeaf {
+        let Some(leftmost) = self.path.leftmost.as_ref() else {
+            self.path.leftmost = Some(LeftmostLeaf {
                 col_order,
-                branch_verts: self.branch_path.clone(),
+                branch_verts: self.path.branch.clone(),
             });
             return None;
         };
@@ -382,18 +362,17 @@ impl<'a> SearchEngine<'a> {
         if col_order.len() != leftmost.col_order.len() {
             return None;
         }
-        let mut dense: Vec<u32> = (0..num_cols)
-            .filter_map(|i| u32::try_from(i).ok())
-            .collect();
+        let mut support = Vec::new();
         for (&orig_c, &cur_c) in leftmost.col_order.iter().zip(col_order.iter()) {
-            if let Some(slot) = dense.get_mut(orig_c as usize) {
-                *slot = cur_c;
+            if orig_c != cur_c {
+                support.push((orig_c, cur_c));
             }
         }
-        let perm = verify::Permutation::from_dense(&dense);
-        if perm.is_identity() {
+        if support.is_empty() {
             return None;
         }
+        support.sort_unstable();
+        let perm = verify::Permutation { support };
 
         self.stats.candidates_checked = self.stats.candidates_checked.saturating_add(1);
         if !self
@@ -403,17 +382,15 @@ impl<'a> SearchEngine<'a> {
             return None;
         }
 
-        if !self.generators.contains(&perm) {
-            self.generators.push(perm.clone());
-        }
+        let gen_idx = self.generators.insert_indexed(&perm);
         // Compute McKay LCA depth as the earliest point where the current path diverges from the
         // leftmost path or `perm` moves a leftmost branch vertex, so orbits merged into
-        // `orbits_at_depth[0..=lca]` strictly stabilize each prefix and backtracking exits any
+        // `orbits.depths[0..=lca]` strictly stabilize each prefix and backtracking exits any
         // non-leftmost subtree immediately without emitting coupled direct-product generators.
         let branch_diff = leftmost
             .branch_verts
             .iter()
-            .zip(self.branch_path.iter())
+            .zip(self.path.branch.iter())
             .position(|(&l, &b)| l != b);
         let first_moved = leftmost
             .branch_verts
@@ -426,22 +403,111 @@ impl<'a> SearchEngine<'a> {
         let limit = lca
             .unwrap_or(leftmost.branch_verts.len())
             .saturating_add(1)
-            .min(self.orbits_at_depth.len());
-        for forest in self.orbits_at_depth.iter_mut().take(limit) {
-            forest.merge_permutation(&perm);
-        }
+            .min(self.orbits.depth_len());
+        self.orbits.record_event(limit, gen_idx);
 
         lca
     }
 }
 
-fn extract_column_order(partition: &refine::OrderedPartition, num_cols: usize) -> Vec<u32> {
-    let mut order = Vec::with_capacity(num_cols);
-    for &v in partition.perm() {
-        if (v as usize) < num_cols {
-            order.push(v);
-        }
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+    use milp_model::policy;
+
+    use crate::{graph, verify};
+
+    fn prod_clock() -> clock::DetClock {
+        clock::DetClock::new(
+            clock::WorkerId::MAIN,
+            policy::ExecutionPolicy::default().family_weights(),
+        )
     }
 
-    order
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform())
+    }
+
+    /// Builds `k` disjoint circulant graphs of `m` vertices (`x_u + x_v <= 1` per edge).
+    fn disjoint_circulants_problem(k: usize, m: usize, chords: &[usize]) -> problem::Problem {
+        let mut b = problem::builder::Builder::new();
+        let mut tag_id = 0_u32;
+        let mut obj = Vec::with_capacity(k * m);
+        for _ in 0..k {
+            let vars: Vec<_> = (0..m).map(|_| b.add_binary().expect("bin")).collect();
+            for u in 0..m {
+                obj.push((vars.get(u).copied().expect("var"), 1_i64));
+                for &d in chords {
+                    let v = (u + d) % m;
+                    let (Some(&vu), Some(&vv)) = (vars.get(u), vars.get(v)) else {
+                        continue;
+                    };
+                    b.add_linear_domain(
+                        vec![(vu, 1), (vv, 1)],
+                        domain::Range::AtMost(1),
+                        problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_id)),
+                    )
+                    .expect("edge");
+                    tag_id = tag_id.saturating_add(1);
+                }
+            }
+        }
+        b.objective(obj).expect("obj");
+        b.build().expect("prob")
+    }
+
+    #[test]
+    fn mid_search_work_limit_enforced_for_large_active_cols_and_is_prefix_deterministic() {
+        // 16 x 300 = 4,800 active symmetric columns (>= default detection_nodes = 4,096).
+        let prob = disjoint_circulants_problem(16, 300, &[1, 7]);
+        let ctx = graph::DetectionContext::default();
+        let mut build_clk = test_clock();
+        let sym_graph = graph::SymGraph::from_problem(&prob, ctx, &mut build_clk).expect("graph");
+        let verifier =
+            verify::AutomorphismVerifier::from_problem(&prob, ctx, &mut build_clk).expect("ver");
+
+        let tight_limits = super::SearchLimits {
+            max_nodes: 4_096,
+            max_generators: 128,
+            budget: clock::QuantizedCap::from_ticks(976),
+        };
+        let wide_limits = super::SearchLimits {
+            max_nodes: 4_096,
+            max_generators: 128,
+            budget: clock::QuantizedCap::from_ticks(2_000),
+        };
+        let mut clk_tight = prod_clock();
+        let mut clk_wide = prod_clock();
+        let res_tight =
+            super::discover_generators(&sym_graph, &verifier, tight_limits, None, &mut clk_tight);
+        let res_wide =
+            super::discover_generators(&sym_graph, &verifier, wide_limits, None, &mut clk_wide);
+
+        assert_eq!(res_tight.stop_reason, super::SearchStopReason::WorkLimit);
+        assert_eq!(res_wide.stop_reason, super::SearchStopReason::WorkLimit);
+        assert!(res_tight.nodes_visited < res_wide.nodes_visited);
+        assert!(res_tight.nodes_visited < 4_096);
+        assert!(!res_tight.generators.is_empty());
+        assert!(res_tight.generators.len() < res_wide.generators.len());
+        assert_eq!(
+            res_wide.generators.get(..res_tight.generators.len()),
+            Some(res_tight.generators.as_slice()),
+            "tighter budget generator list must be an exact prefix of wider budget"
+        );
+    }
+
+    #[test]
+    fn generator_store_deduplicates_without_extra_entries() {
+        let mut store = super::GeneratorStore::new();
+        let p0 = verify::Permutation {
+            support: vec![(0, 1), (1, 0)],
+        };
+        let p1 = verify::Permutation {
+            support: vec![(2, 3), (3, 2)],
+        };
+        assert_eq!(store.insert_indexed(&p0), 0);
+        assert_eq!(store.insert_indexed(&p1), 1);
+        assert_eq!(store.insert_indexed(&p0), 0);
+        assert_eq!(store.len(), 2);
+    }
 }

@@ -101,6 +101,34 @@ impl CellLayout {
     }
 
     #[must_use]
+    pub(super) fn active_column_layout(&self, num_cols: usize) -> (Vec<u32>, Vec<usize>) {
+        let mut cols = Vec::new();
+        for v in 0..num_cols {
+            let Some(&cid) = self.cell_of.get(v) else {
+                continue;
+            };
+            if self.cell_lens.get(cid).copied().unwrap_or(0) >= 2
+                && let Ok(col) = u32::try_from(v)
+            {
+                cols.push(col);
+            }
+        }
+
+        let mut positions = Vec::with_capacity(cols.len());
+        for (pos, &v) in self.perm.iter().enumerate() {
+            let v_idx = v as usize;
+            if v_idx < num_cols
+                && let Some(&cid) = self.cell_of.get(v_idx)
+                && self.cell_lens.get(cid).copied().unwrap_or(0) >= 2
+            {
+                positions.push(pos);
+            }
+        }
+
+        (cols, positions)
+    }
+
+    #[must_use]
     pub(super) fn cell_vertices(&self, cell: usize) -> &[u32] {
         let (Some(&start), Some(&len)) = (self.cell_starts.get(cell), self.cell_lens.get(cell))
         else {
@@ -113,10 +141,10 @@ impl CellLayout {
     }
 
     #[must_use]
-    pub(super) fn select_target_column_cell(&self, num_cols: usize) -> Option<usize> {
+    pub(super) fn select_target_column_cell_in(&self, cols: &[u32]) -> Option<usize> {
         let mut best_cell: Option<((usize, usize), usize)> = None;
-        for v in 0..num_cols {
-            let Some(&cid) = self.cell_of.get(v) else {
+        for &v in cols {
+            let Some(&cid) = self.cell_of.get(v as usize) else {
                 continue;
             };
             let (Some(&start), Some(&len)) = (self.cell_starts.get(cid), self.cell_lens.get(cid))
