@@ -1,5 +1,6 @@
 //! Per-round and per-family deterministic work budget allocation for [`super::CutLoopController`].
 
+use milp_core::util;
 use milp_model::kernel::cut;
 
 use crate::settings;
@@ -117,7 +118,7 @@ impl super::CutLoopController {
                 // Allow up to ~1.5% (`rows / 64`) of LP rows per root round, floored at
                 // `base_cuts` and capped at `2 * base_cuts` so large LPs tighten smoothly
                 // without bloating small or medium models.
-                let prop = u64::try_from(self.shape.row_count / 64).unwrap_or(u64::MAX);
+                let prop = util::sat_u64(self.shape.row_count / 64);
                 let root_target = prop.clamp(base_cuts, base_cuts.saturating_mul(2));
                 usize::try_from(root_target).unwrap_or(128).max(1)
             }

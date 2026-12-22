@@ -40,10 +40,7 @@ pub(super) fn deferred_purge_step(
     state.sync_phase = phase::RootCutSyncPhase::Steady;
     let (_, dyn_nnz_now, dyn_slots_now) = muts.lp.dynamic_cut_footprint();
     if dyn_slots_now > 0 {
-        muts.det_clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(dyn_slots_now).unwrap_or(u64::MAX),
-        );
+        muts.det_clock.record_scan(dyn_slots_now);
     }
     let soft_nnz_cap = pool_select::active_cut_nnz_soft_cap(lctx.initial_nnz);
     let lp_age_override = if dyn_nnz_now >= soft_nnz_cap {

@@ -445,10 +445,7 @@ pub(crate) fn solve_session_detailed(
                     }
                     // One unscaled read per mapped column.
                     if !primal.is_empty() {
-                        clock.record(
-                            clock::CounterFamily::Scan,
-                            u64::try_from(primal.len()).unwrap_or(u64::MAX),
-                        );
+                        clock.record_scan(primal.len());
                     }
                     primal
                 } else {

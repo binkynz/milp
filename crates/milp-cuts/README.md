@@ -12,8 +12,7 @@ cut uses exact `i128` arithmetic and carries VIPR-ready derivation metadata, met
 
 - **`separator`:** `CutSeparator`, `CutSink`, `CutPhase`, `CutPassBudget`, `SeparatorView`,
   `SeparatorOutcome`, `CutError`.
-- **`pool`:** `CutPool`, `PoolEntry`, `PoolEntryState`, `StampedRowRef`, `WorkerCutRecord`,
-  `WorkerSyncDelta`.
+- **`pool`:** `CutPool`, `PoolEntry`, `PoolEntryState`, `WorkerCutRecord`, `WorkerSyncDelta`.
 - **`control`:** `CutLoopController`, `CutSchedulerState`.
 - **`control::round`:** `CutRound`, `CutRoundInput`, `CutRoundOutcome`, `TableauInput` (also
   re-exported at the crate root).

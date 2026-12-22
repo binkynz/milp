@@ -1,6 +1,6 @@
 //! Main epoch-based tree search loop, restart dispatch, and level completion handling.
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, problem, space, util};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, metrics};
@@ -377,8 +377,7 @@ pub(super) fn run_tree_search_loop(
                 break;
             }
         }
-        let prev_paused_count =
-            u64::try_from(paused_progress_before.as_ref().map_or(0, Vec::len)).unwrap_or(u64::MAX);
+        let prev_paused_count = util::sat_u64(paused_progress_before.as_ref().map_or(0, Vec::len));
         if let Some(ref prev_paused) = paused_progress_before
             && matches!(restart_decision, restart::RestartDecision::None)
             && tree.coord.tree.open.queued_len() == frontier_len_before_epoch

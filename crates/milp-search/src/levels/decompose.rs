@@ -1,6 +1,6 @@
 //! Per-level policy resolution, initial component block building, and inter-level splitting.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_exact::number;
 use milp_model::kernel::cert_policy;
 use milp_model::policy;
@@ -32,7 +32,7 @@ pub(super) fn problem_nnz(prob: &problem::Problem) -> u64 {
         nnz = nnz.saturating_add(card.columns().len());
     }
 
-    u64::try_from(nnz.max(1)).unwrap_or(u64::MAX)
+    util::sat_u64(nnz.max(1))
 }
 
 pub(super) fn can_auto_split_from(

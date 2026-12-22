@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use milp_core::problem::{self, column, constraint};
 use milp_core::space::{self, lazy, validity};
-use milp_core::{clock, domain, row_origin};
+use milp_core::{clock, domain, row_origin, util};
 use milp_cuts::pool;
 use milp_model::kernel::{cut, cut_proof};
 use milp_model::lp_bridge::session;
@@ -331,7 +331,7 @@ pub fn apply_lazy_rows_to_lp(
         return Ok(LazyCutApplyOutcome::Unrepresentable);
     }
 
-    let generated_count = u64::try_from(batch.cuts.len()).unwrap_or(u64::MAX);
+    let generated_count = util::sat_u64(batch.cuts.len());
     if generated_count > 0 {
         clock.record(clock::CounterFamily::Cut, generated_count);
     }

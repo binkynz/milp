@@ -1,6 +1,7 @@
 //! Pure deterministic barrier epoch planning matching `specs/EpochCoordinator.tla`.
 
 use milp_core::clock;
+use milp_core::util;
 use milp_exact::number;
 use milp_heur::{self as heur, dive, scheduler, verify};
 use milp_model::kernel::{cert_policy, metrics, model, propagation, regime};
@@ -181,7 +182,7 @@ pub(crate) fn standard_tree_budget_ceiling(
     let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
-    let horizon = u64::try_from(dive::planning_depth(heur_pol)).unwrap_or(u64::MAX);
+    let horizon = util::sat_u64(dive::planning_depth(heur_pol));
 
     (lp_ref / 16).min(costs.call_sub_ticks(rule, horizon, search_metrics))
 }

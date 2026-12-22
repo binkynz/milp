@@ -10,6 +10,8 @@ use crate::kernel::model;
 use crate::lp_bridge::{basis, session};
 use crate::policy;
 
+mod execution;
+
 #[test]
 fn incremental_session_tightens_appends_cut_and_undoes_domain_cleanly() {
     let mut mb = builder::Builder::new();

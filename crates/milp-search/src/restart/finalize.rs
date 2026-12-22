@@ -178,7 +178,7 @@ fn resolve_exhausted_open_bound(
         input.cancel,
         &mut clk,
     );
-    global_clock.merge_deltas([clk.take_delta()]);
+    global_clock.absorb(&mut clk);
     let recession = recession_res?;
     Ok(match recession {
         search::recession::Recession::Ray(ray) => {
@@ -225,7 +225,7 @@ fn certify_candidate_ray(
         (input.mip_policy, input.cancel),
         &mut ray_clk,
     );
-    global_clock.merge_deltas([ray_clk.take_delta()]);
+    global_clock.absorb(&mut ray_clk);
     res
 }
 

@@ -317,7 +317,7 @@ pub(crate) fn commit_barrier_epoch(
             let _trimmed = pool_mut.purge_oldest(excess);
             coord.tables.cuts.rev = coord.tables.cuts.rev.saturating_add(1);
             // Do not elide CutPool broadcasts via last_writer: single-worker local_pool
-            // diverges with node-local and dormant cuts, so StampedRowRef identities must
+            // diverges with node-local and dormant cuts, so StampedPoolRef identities must
             // always be synchronized from the coordinator pool.
             coord.tables.cuts.last_writer = None;
         }

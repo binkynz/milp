@@ -153,7 +153,7 @@ pub(super) fn run_parallel_stage4_workers(
     );
 
     let raw_res = par.execution.execute_epoch(
-        exec::SolveId::new(1),
+        search::next_solve_id(par.execution),
         par.cancel,
         move |wid| -> Result<Stage4WorkerOutput, search::SearchError> {
             let mut clk = clock::DetClock::new(wid, mip_policy.execution.family_weights());

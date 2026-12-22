@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{column, constraint};
+use milp_core::util;
 
 use super::extract;
 use super::gub;
@@ -34,8 +35,7 @@ impl super::Structure {
             i64,
         )> = BTreeSet::new();
 
-        let base_ops = u64::try_from(km.total_nnz())
-            .unwrap_or(u64::MAX)
+        let base_ops = util::sat_u64(km.total_nnz())
             .saturating_mul(64)
             .saturating_add(65_536);
         let cap_sub_ticks = clock
@@ -50,7 +50,7 @@ impl super::Structure {
             // One op per term: the lock update and the unit-clique scan both touch it.
             clk.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
+                util::sat_u64(terms.len().max(1)),
             );
             for term in terms {
                 out.locks.lock_term(term.column, term.coeff, row.range);
@@ -71,7 +71,7 @@ impl super::Structure {
                 });
                 clk.record(
                     clock::CounterFamily::Detection,
-                    u64::try_from(inserted.max(1)).unwrap_or(u64::MAX),
+                    util::sat_u64(inserted.max(1)),
                 );
                 true
             } else {
@@ -99,7 +99,7 @@ impl super::Structure {
             let terms = km.indicator_terms(slot);
             clk.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms.len().saturating_add(1)).unwrap_or(u64::MAX),
+                util::sat_u64(terms.len().saturating_add(1)),
             );
             out.locks.lock_both(ind.literal);
             for term in terms {
@@ -151,7 +151,7 @@ impl super::Structure {
             let cols_slice = km.cardinality_columns(slot);
             clk.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(cols_slice.len().max(1)).unwrap_or(u64::MAX),
+                util::sat_u64(cols_slice.len().max(1)),
             );
             let card_range = card.sense.to_domain_range(card.rhs);
             for &col in cols_slice {
@@ -180,10 +180,7 @@ impl super::Structure {
                         support: Some(card.id),
                         validity: root_validity,
                     });
-                    clk.record(
-                        clock::CounterFamily::Detection,
-                        u64::try_from(inserted).unwrap_or(u64::MAX),
-                    );
+                    clk.record(clock::CounterFamily::Detection, util::sat_u64(inserted));
                 }
             }
         }

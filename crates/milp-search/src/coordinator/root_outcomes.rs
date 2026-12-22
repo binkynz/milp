@@ -154,7 +154,7 @@ pub(super) fn handle_root_unbounded(
         (mip_policy, cancel),
         &mut ray_clock,
     );
-    global_clock.merge_deltas([ray_clock.take_delta()]);
+    global_clock.absorb(&mut ray_clock);
     let ray = ray?;
     let valid_at_orig =
         base_pt.is_some() || !search::recession::has_unfixed_indicators_or_families(orig_prob);

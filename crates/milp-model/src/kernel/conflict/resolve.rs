@@ -2,6 +2,7 @@
 
 use milp_core::domain;
 use milp_core::problem::column;
+use milp_core::util;
 
 use crate::kernel::{model, trail};
 
@@ -362,7 +363,7 @@ fn merge_falsified_depths(
 }
 
 fn len_u64(len: usize) -> u64 {
-    u64::try_from(len).unwrap_or(u64::MAX)
+    util::sat_u64(len)
 }
 
 fn count_at_depth(depths: &[u32], depth: u32) -> usize {

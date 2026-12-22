@@ -4,6 +4,7 @@
 use milp_core::clock;
 use milp_core::problem::{self, column, objective};
 use milp_core::space::{node as space_node, validity};
+use milp_core::util;
 use milp_model::kernel::{cert_policy, conflict, metrics, model, structure, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
@@ -220,7 +221,7 @@ impl ConflictAnalyzer {
             _ => {
                 clock.record(
                     clock::CounterFamily::Propagation,
-                    u64::try_from(initial_conflict.len()).unwrap_or(u64::MAX),
+                    util::sat_u64(initial_conflict.len()),
                 );
                 let norm = kernel_trail::normalize_disjunction(initial_conflict);
                 if norm.is_empty() || norm.len() > ctx.max_clause_len {
@@ -287,7 +288,7 @@ impl ConflictAnalyzer {
             // No insertion charge follows: pay for the per-literal taint and column sweep here.
             clock.record(
                 clock::CounterFamily::Propagation,
-                u64::try_from(norm_lits.len()).unwrap_or(u64::MAX),
+                util::sat_u64(norm_lits.len()),
             );
         }
 

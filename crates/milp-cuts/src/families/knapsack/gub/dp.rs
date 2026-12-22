@@ -1,5 +1,6 @@
 //! Metered DP helpers and reusable scratch buffers for GUB-partitioned knapsack cover lifting.
 
+use milp_core::util;
 use milp_model::kernel::structure;
 
 use crate::families::knapsack;
@@ -34,7 +35,7 @@ fn reset_dp_table(table: &mut Vec<Option<i128>>, dp_len: usize) {
 }
 
 pub(super) fn dp_scan_ops(len: usize) -> u64 {
-    u64::try_from(len.div_ceil(8).max(1)).unwrap_or(u64::MAX)
+    util::sat_u64(len.div_ceil(8).max(1))
 }
 
 pub(super) fn up_lift_group_items(

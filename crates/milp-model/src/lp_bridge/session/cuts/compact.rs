@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use milp_core::util;
 use milp_simplex::{model as simplex_model, session as simplex_session, solve};
 
 use crate::lp_bridge::{basis, session};
@@ -158,7 +159,7 @@ impl session::LpSession {
                 extra_drop.binary_search(&row).is_ok()
             }
         };
-        let cut_scan = u64::try_from(self.cuts.cuts.len()).unwrap_or(u64::MAX);
+        let cut_scan = util::sat_u64(self.cuts.cuts.len());
         let compact_scan = self.simplex.model().nonzeros().saturating_add(cut_scan);
 
         let is_kept = |idx: usize, entry: &session::DynamicCutRow| {
@@ -213,7 +214,7 @@ impl session::LpSession {
                 self.diag.unrecorded_captures.saturating_add(compact_scan);
         } else {
             let cut_refs = self.active_dynamic_cut_refs();
-            let cut_ref_count = u64::try_from(cut_refs.len()).unwrap_or(u64::MAX);
+            let cut_ref_count = util::sat_u64(cut_refs.len());
             let prior_basis =
                 basis::BasisState::capture(&self.simplex, basis::CaptureWeights::Include)
                     .with_cut_refs(cut_refs);
@@ -221,6 +222,7 @@ impl session::LpSession {
                 super::super::warm::capture_entries(&prior_basis).saturating_add(cut_ref_count);
 
             let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
+            fresh.execution = self.execution.clone();
             fresh.basis.basis_epoch = self.basis.basis_epoch;
             fresh.basis.structure_epoch = self.basis.structure_epoch;
             fresh.basis.presolve_warm_state = session::PresolveWarmState::Attempted;

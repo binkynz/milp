@@ -39,8 +39,7 @@ pub(crate) fn run_bounded_presolve(
     });
     let out = res?;
     let spent = pre_clk.spent_sub_ticks().saturating_sub(t_pre);
-    let delta = pre_clk.take_delta();
-    global_clock.merge_deltas([delta]);
+    global_clock.absorb(pre_clk);
 
     Ok((out, spent))
 }

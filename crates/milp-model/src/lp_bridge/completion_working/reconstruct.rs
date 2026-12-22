@@ -2,7 +2,7 @@
 
 use num_traits::Zero as _;
 
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 use milp_exact::{linear, number, value};
 use milp_lp::reconstruct;
 use milp_simplex::session as simplex_session;
@@ -110,9 +110,7 @@ pub(crate) fn reconstruct_basis_rationals(
     }
 
     let eq_nnz = system.nnz();
-    let base_ops = u64::try_from(basic_cols.len().saturating_add(eq_nnz))
-        .unwrap_or(u64::MAX)
-        .max(1);
+    let base_ops = util::sat_u64(basic_cols.len().saturating_add(eq_nnz)).max(1);
 
     let mut out = Vec::with_capacity(cont_cols.len());
     if system.row_count() == basic_cols.len() {

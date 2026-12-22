@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
+use milp_core::util;
 
 use crate::policy;
 
@@ -456,8 +457,7 @@ impl Model {
 
         for (slot, row) in self.constraints.linear_rows.iter().enumerate() {
             let terms = self.linear_terms(slot);
-            nnz_touched =
-                nnz_touched.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX).max(1));
+            nnz_touched = nnz_touched.saturating_add(util::sat_u64(terms.len()).max(1));
             let Some(act) = Self::evaluate_terms_exact(terms, values) else {
                 return (
                     CandidateVerdict::LinearViolated {
@@ -478,8 +478,7 @@ impl Model {
 
         for (slot, ind) in self.constraints.indicators.iter().enumerate() {
             let terms = self.indicator_terms(slot);
-            nnz_touched =
-                nnz_touched.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX).max(1));
+            nnz_touched = nnz_touched.saturating_add(util::sat_u64(terms.len()).max(1));
             let Some(&lit_val) = values.get(ind.literal.slot()) else {
                 return (
                     CandidateVerdict::IndicatorViolated {
@@ -516,8 +515,7 @@ impl Model {
 
         for (slot, card) in self.constraints.cardinalities.iter().enumerate() {
             let cols = self.cardinality_columns(slot);
-            nnz_touched =
-                nnz_touched.saturating_add(u64::try_from(cols.len()).unwrap_or(u64::MAX).max(1));
+            nnz_touched = nnz_touched.saturating_add(util::sat_u64(cols.len()).max(1));
             let mut sum = 0_i128;
             for &col in cols {
                 let Some(&v) = values.get(col.slot()) else {

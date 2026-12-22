@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::domain;
+use milp_core::util;
 
 /// Sign-separated arbitrary-precision integer accumulator representing `pos - neg`.
 #[derive(Clone, Default)]
@@ -313,8 +314,7 @@ fn cmp_limbs_vs_big_mul_u64(
         return cmp_iter_u64_to_slice(den.magnitude(), lhs).reverse();
     }
     let lhs_bits = lhs.last().map_or(0_u64, |&top| {
-        u64::try_from(lhs.len().saturating_sub(1))
-            .unwrap_or(u64::MAX)
+        util::sat_u64(lhs.len().saturating_sub(1))
             .saturating_mul(64)
             .saturating_add(u64::from(64 - top.leading_zeros()))
     });

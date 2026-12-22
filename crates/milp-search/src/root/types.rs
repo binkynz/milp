@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{domain, problem, proof};
+use milp_core::{domain, problem, proof, row_origin};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::lp_cost;
@@ -32,7 +32,7 @@ pub(crate) struct RootPrimalDual {
 pub(crate) struct RootTreeHandoff {
     pub(crate) zero_root_flags: bool,
     pub(crate) root_deltas: Vec<(problem::column::Id, domain::Side, i64)>,
-    pub(crate) root_cuts: Vec<(pool::StampedRowRef, milp_model::kernel::cut::Cut)>,
+    pub(crate) root_cuts: Vec<(row_origin::StampedPoolRef, milp_model::kernel::cut::Cut)>,
     pub(crate) initial_worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
 }
 

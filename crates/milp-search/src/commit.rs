@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use milp_core::{clock, problem};
+use milp_core::{clock, problem, util};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_heur::{self as heur, verify as heur_verify};
@@ -94,7 +94,7 @@ impl CoordinatorState {
         &self,
         active_level: problem::objective::LevelId,
     ) -> Arc<Vec<reduced_costs::GlobalFixing>> {
-        let mut guard = search::lock_unpoisoned(&self.fixings.active_cache);
+        let mut guard = util::lock_unpoisoned(&self.fixings.active_cache);
         if let Some(cached) = guard.as_ref()
             && cached.level == active_level
             && cached.rev == self.fixings.rev

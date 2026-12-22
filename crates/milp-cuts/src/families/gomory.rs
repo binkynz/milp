@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use milp_core::problem::{column, constraint};
 use milp_core::row_origin;
 use milp_core::space::validity;
+use milp_core::util;
 use milp_exact::integer;
 use milp_model::kernel::{cut, structure};
 use milp_model::lp_bridge::{basis, session};
@@ -58,11 +59,10 @@ impl SupportBudgetPolicy {
         } else if rows >= self.floor_bonus_rows {
             floor_bonus
         } else {
-            let span = u64::try_from(self.floor_bonus_rows.saturating_sub(self.full_bonus_rows))
-                .unwrap_or(u64::MAX)
-                .max(1);
+            let span =
+                util::sat_u64(self.floor_bonus_rows.saturating_sub(self.full_bonus_rows)).max(1);
             let remaining = u64::try_from(self.floor_bonus_rows.saturating_sub(rows)).unwrap_or(0);
-            let extra = u64::try_from(cols.saturating_sub(floor_bonus)).unwrap_or(u64::MAX);
+            let extra = util::sat_u64(cols.saturating_sub(floor_bonus));
             let taper = u128::from(extra).saturating_mul(u128::from(remaining)) / u128::from(span);
 
             floor_bonus.saturating_add(usize::try_from(taper).unwrap_or(usize::MAX))
@@ -200,7 +200,7 @@ pub fn separate_session(
                         _ => continue,
                     };
                     // Copy, integrality sweep, gcd fold, and activity sum each touch every term.
-                    work = work.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX));
+                    work = work.saturating_add(util::sat_u64(terms.len()));
                     if terms.is_empty()
                         || !terms.iter().all(|&(c, _)| {
                             env.model.problem.columns().get(c).is_some_and(|col| {

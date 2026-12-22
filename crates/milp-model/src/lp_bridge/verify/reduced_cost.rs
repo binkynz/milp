@@ -200,10 +200,7 @@ pub fn extract_safe_reduced_costs_filtered(
             }
             None => None,
         };
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(col_map.len().max(1)).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(col_map.len().max(1));
         let mut entries = Vec::new();
         for (slot, &sid) in col_map.iter().enumerate() {
             if col_integrality.get(slot).copied() != Some(column::Integrality::Integer) {

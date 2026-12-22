@@ -208,16 +208,12 @@ impl CandidateEvaluator {
             }
             CandidatePoint::OriginalRational(orig_rats) => (None, None, orig_rats),
         };
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(
-                orig_rationals
-                    .len()
-                    .saturating_add(km.num_cols())
-                    .saturating_add(km.total_nnz())
-                    .max(1),
-            )
-            .unwrap_or(u64::MAX),
+        clock.record_scan(
+            orig_rationals
+                .len()
+                .saturating_add(km.num_cols())
+                .saturating_add(km.total_nnz())
+                .max(1),
         );
 
         let orig_levels =

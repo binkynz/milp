@@ -263,7 +263,7 @@ pub(super) fn build_child(
     // deep children (long inherited delta lists) pay for the clone they actually perform.
     clock.record(
         clock::CounterFamily::Node,
-        SPAWN_NODE_OP_WEIGHT.saturating_add(u64::try_from(deltas.len()).unwrap_or(u64::MAX)),
+        SPAWN_NODE_OP_WEIGHT.saturating_add(util::sat_u64(deltas.len())),
     );
 
     // Lower bound is strictly conservative: keep parent's proved lower bound unless arm proved tighter.

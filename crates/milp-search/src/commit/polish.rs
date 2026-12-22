@@ -131,8 +131,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
     );
     let _ = frame.finish();
     let spent = clk.spent_sub_ticks().saturating_sub(t0);
-    let cd = clk.take_delta();
-    call.global_clock.merge_deltas([cd]);
+    call.global_clock.absorb(&mut clk);
     call.global_metrics
         .record_phase(metrics::Phase::SubMip, spent);
     call.global_metrics.record_heur_lp(spent);

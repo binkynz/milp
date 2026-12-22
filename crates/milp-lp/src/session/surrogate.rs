@@ -48,6 +48,7 @@ impl super::ExactLpSession {
             &zero_obj,
             self.policy,
         )?;
+        feas_sess.set_execution(self.nested_execution());
         let req = simplex_solve::Request::new(budget)
             .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
         let step_start = clk.spent_sub_ticks();
@@ -231,6 +232,7 @@ impl super::ExactLpSession {
         };
         let (mut rel_sess, rel_col_ids, rel_row_ids) =
             model::rebuild_simplex_session(&rel_bounds, &rel_rows, &zero_obj, self.policy)?;
+        rel_sess.set_execution(self.nested_execution());
         let req = simplex_solve::Request::new(budget)
             .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
         let step_start = clk.spent_sub_ticks();

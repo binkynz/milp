@@ -134,7 +134,7 @@ pub(super) fn handle_root_stopped(
             (mip_policy, cancel),
             &mut ray_clock,
         );
-        global_clock.merge_deltas([ray_clock.take_delta()]);
+        global_clock.absorb(&mut ray_clock);
         orig?.ok()
     } else {
         None

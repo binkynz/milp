@@ -20,6 +20,7 @@ pub(crate) mod shifted;
 use milp_core::domain;
 use milp_core::problem::{self, column};
 use milp_core::space::{node as space_node, validity};
+use milp_core::util;
 use milp_exact::integer;
 use milp_model::kernel::{cut, cut_proof as pf};
 use milp_model::policy;
@@ -82,7 +83,7 @@ const SORT_COMPARISONS_PER_CUT_OP: u64 = 16;
 /// family budget.
 #[must_use]
 pub fn merge_ops(len: usize) -> u64 {
-    let n = u64::try_from(len).unwrap_or(u64::MAX).max(1);
+    let n = util::sat_u64(len).max(1);
     let log2_ceil = u64::from(u64::BITS - n.saturating_sub(1).leading_zeros()).max(1);
     n.saturating_add(
         n.saturating_mul(log2_ceil)
@@ -530,8 +531,8 @@ pub(super) fn verify_vipr_cut(ctx: &FallbackContext<'_>, built: cut::Cut) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::{domain, util};
 
     use crate::exact;
 
@@ -543,7 +544,7 @@ mod tests {
         for shift in 1_u32..=20 {
             let n = 1_usize << shift;
             let ops = exact::merge_ops(n);
-            let n64 = u64::try_from(n).unwrap_or(u64::MAX);
+            let n64 = util::sat_u64(n);
             // The merge sweep is always paid; comparisons add a log-growing surcharge that stays
             // far below a whole operation per comparison.
             assert!(ops > n64, "n = {n}: {ops}");

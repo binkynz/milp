@@ -2,6 +2,7 @@
 
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint};
+use milp_core::util;
 
 use super::store;
 use crate::policy;
@@ -28,12 +29,8 @@ impl super::Model {
                 binary: col.is_binary(),
             });
         }
-        let integer_density_per_mille = int_cols
-            .saturating_mul(1_000)
-            .checked_div(num_cols)
-            .map_or(policy::PerMille::ZERO, |ratio| {
-                policy::PerMille::const_clamped(u32::try_from(ratio).unwrap_or(1_000))
-            });
+        let integer_density_per_mille =
+            policy::PerMille::const_clamped(util::ratio_per_mille(int_cols, num_cols));
 
         let mut linear_rows = Vec::with_capacity(problem.constraints().linear_count());
         let mut linear_terms = Vec::new();

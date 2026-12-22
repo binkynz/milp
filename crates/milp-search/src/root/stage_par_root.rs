@@ -128,8 +128,7 @@ pub(super) fn run_stage_par_root(
     let par_out = match opening_out {
         par_root::OpeningStageOutcome::Done(out) => out,
         par_root::OpeningStageOutcome::Ready(mut opening) => {
-            let clk_delta = rmut.main_clk.take_delta();
-            rmut.global_clock.merge_deltas([clk_delta]);
+            rmut.global_clock.absorb(rmut.main_clk);
             if opening.dual_bound().is_some()
                 && !opening.has_incumbent()
                 && rmut.best_incumbent.is_none()
@@ -182,8 +181,7 @@ pub(super) fn run_stage_par_root(
         }
     };
 
-    let clk_delta = rmut.main_clk.take_delta();
-    rmut.global_clock.merge_deltas([clk_delta]);
+    rmut.global_clock.absorb(rmut.main_clk);
     root_heur_spent = root_heur_spent.saturating_add(parallel::delta_root_heur_spent(&root_delta));
     rmut.global_metrics.merge_delta(&root_delta);
 

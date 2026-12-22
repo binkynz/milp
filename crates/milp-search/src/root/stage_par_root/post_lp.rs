@@ -93,8 +93,7 @@ pub(super) fn try_close_integral_root(
         return Ok(None);
     };
 
-    let d = rmut.main_clk.take_delta();
-    rmut.global_clock.merge_deltas([d]);
+    rmut.global_clock.absorb(rmut.main_clk);
     if !matches!(
         search::check_budget(mip_policy, rmut.global_clock, rctx.cancel),
         clock::CheckOutcome::Continue

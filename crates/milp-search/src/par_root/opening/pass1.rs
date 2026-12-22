@@ -91,8 +91,7 @@ pub(super) fn run_opening_pass1(
             .add_phase_sub_ticks(metrics::Phase::RootLp, red_lp_spent);
         targets.delta.node_lp_sub_ticks =
             targets.delta.node_lp_sub_ticks.saturating_add(red_lp_spent);
-        let lp_clk = targets.det_clock.take_delta();
-        targets.global_clock.merge_deltas([lp_clk]);
+        targets.global_clock.absorb(targets.det_clock);
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, targets.global_clock, cancel)
         {
@@ -135,8 +134,7 @@ pub(super) fn run_opening_pass1(
             .delta
             .node_lp_sub_ticks
             .saturating_add(root_lp_delta);
-        let lp_clk = targets.det_clock.take_delta();
-        targets.global_clock.merge_deltas([lp_clk]);
+        targets.global_clock.absorb(targets.det_clock);
         if let Some(sb_val) = sb {
             let lb = ctx.objective.bound_from_safe(sb_val);
             super::update_dual_bound_if_improved(
@@ -204,8 +202,7 @@ pub(super) fn run_opening_pass1(
             .delta
             .node_lp_sub_ticks
             .saturating_add(root_lp_delta);
-        let lp_clk = targets.det_clock.take_delta();
-        targets.global_clock.merge_deltas([lp_clk]);
+        targets.global_clock.absorb(targets.det_clock);
         best_basis = Some(
             targets
                 .primary_lp

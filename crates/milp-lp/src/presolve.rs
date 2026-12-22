@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use num_traits::{One as _, Signed as _, Zero as _};
 
-use milp_core::{clock, raw, scale as core_scale};
+use milp_core::{clock, exec, raw, scale as core_scale};
 use milp_exact::{integer, number, rational};
 use milp_simplex::{
     model as simplex_model, policy as simplex_policy, presolve as simplex_presolve,
@@ -52,6 +52,8 @@ pub(crate) struct PresolveInput<'a> {
     pub model: &'a simplex_model::Model,
     /// Simplex policy applied to the reduced session.
     pub policy: simplex_policy::SimplexPolicy,
+    /// Executor the reduced session may race on.
+    pub execution: &'a exec::Execution,
     /// Active scaled column bounds.
     pub prime_bounds: &'a [(Option<i64>, Option<i64>)],
     /// Active scaled mirror rows.
@@ -146,6 +148,7 @@ pub(crate) fn try_solve_presolved(
 
     let red_model = Arc::new(presolved.model().clone());
     let mut red_sess = simplex_session::Session::new(red_model, red_policy);
+    red_sess.set_execution(input.execution.clone());
     let Some(budget) = remaining_presolve_budget(opts, work_clock, call_start_sub) else {
         let used = elapsed_work(work_clock);
         return Ok(done_run(

@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use milp_core::{clock, raw, scale as core_scale};
+use milp_core::{clock, exec, raw, scale as core_scale};
 use milp_exact::number;
 use milp_simplex::{
     model as simplex_model, policy as simplex_policy, presolve as simplex_presolve,
@@ -87,6 +87,7 @@ fn build_presolved_optimal_solution_returns_overflow_on_zero_col_scale() {
     let input = super::PresolveInput {
         model: &model,
         policy: simplex_policy::SimplexPolicy::default(),
+        execution: &exec::Execution::Inline,
         prime_bounds: &[(Some(0), Some(1))],
         rows: &[],
         objective: &obj,
@@ -222,6 +223,7 @@ fn postsolve_substituted_scaled_col_reduces_gcd_and_matches_exact_fraction() {
     let input = super::PresolveInput {
         model: &model,
         policy: simplex_policy::SimplexPolicy::default(),
+        execution: &exec::Execution::Inline,
         prime_bounds: &[
             (Some(-10), Some(10)),
             (Some(0), Some(10)),
@@ -343,6 +345,7 @@ fn postsolve_parallel_scaled_merged_reduces_gcd_and_matches_exact_fraction() {
         let input = super::PresolveInput {
             model: &model,
             policy: simplex_policy::SimplexPolicy::default(),
+            execution: &exec::Execution::Inline,
             prime_bounds: &[
                 (Some(0), Some(x_hi)),
                 (Some(y_lo), Some(4)),

@@ -5,6 +5,7 @@ use num_traits::Zero as _;
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{column, constraint};
+use milp_core::util;
 use milp_exact::number;
 use milp_lp::verify as lp_verify;
 
@@ -68,7 +69,7 @@ pub fn verify_exact_rational_candidate(
             let terms = km.linear_terms(row_slot);
             clock.record(
                 clock::CounterFamily::Propagation,
-                u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
+                util::sat_u64(terms.len().max(1)),
             );
             let mut acc = Some(0_i128);
             for term in terms {
@@ -117,7 +118,7 @@ pub fn verify_exact_rational_candidate(
             let terms = km.linear_terms(row_slot);
             clock.record(
                 clock::CounterFamily::Propagation,
-                u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
+                util::sat_u64(terms.len().max(1)),
             );
             row_terms.clear();
             row_terms.extend(terms.iter().map(|t| (t.column.slot(), t.coeff)));

@@ -27,28 +27,6 @@ pub const fn pool_row_ref(slot: u32) -> row_origin::RowRef {
     row_origin::RowRef::Pool(row_origin::PoolRef::new(slot))
 }
 
-/// Stamped [`row_origin::RowRef`] pairing a pool or local slot handle with its monotonic
-/// generation counter.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StampedRowRef {
-    /// Logical pool or local row reference.
-    pub row_ref: row_origin::RowRef,
-    /// Monotonic generation stamped when this entry was inserted or modified.
-    pub generation: u64,
-}
-
-impl StampedRowRef {
-    /// Pairs `row_ref` with its pool `generation`.
-    #[must_use]
-    pub const fn new(row_ref: row_origin::RowRef, generation: u64) -> Self {
-        Self {
-            row_ref,
-            generation,
-        }
-    }
-}
-
 /// Residency state of a [`PoolEntry`] relative to the active LP relaxation.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,7 +121,7 @@ struct PoolSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerCutRecord {
     /// Generation-stamped pool reference active or deactivated inside the worker LP.
-    pub stamped: StampedRowRef,
+    pub stamped: row_origin::StampedPoolRef,
     /// Whether this cut row is currently deactivated (`true`) rather than active in the LP.
     pub deactivated: bool,
 }
@@ -151,7 +129,7 @@ pub struct WorkerCutRecord {
 impl WorkerCutRecord {
     /// Creates an active [`WorkerCutRecord`].
     #[must_use]
-    pub const fn active(stamped: StampedRowRef) -> Self {
+    pub const fn active(stamped: row_origin::StampedPoolRef) -> Self {
         Self {
             stamped,
             deactivated: false,
@@ -160,7 +138,7 @@ impl WorkerCutRecord {
 
     /// Creates a deactivated [`WorkerCutRecord`].
     #[must_use]
-    pub const fn inactive(stamped: StampedRowRef) -> Self {
+    pub const fn inactive(stamped: row_origin::StampedPoolRef) -> Self {
         Self {
             stamped,
             deactivated: true,
@@ -174,9 +152,9 @@ impl WorkerCutRecord {
 pub struct WorkerSyncDelta {
     /// Cuts to forget unconditionally (removed or generation-mismatched across both active and
     /// deactivated rows).
-    pub forgotten: Vec<StampedRowRef>,
+    pub forgotten: Vec<row_origin::StampedPoolRef>,
     /// Cuts missing or needing re-insertion at the current generation.
-    pub added: Vec<StampedRowRef>,
+    pub added: Vec<row_origin::StampedPoolRef>,
     /// True if a generation mismatch occurred against previously deactivated or active rows.
     pub generation_mismatch_detected: bool,
 }
@@ -331,11 +309,11 @@ impl CutPool {
         self.entry(row_ref).map(|e| e.cut.proof())
     }
 
-    /// Returns the live [`StampedRowRef`] for `row_ref`, if present.
+    /// Returns the live [`row_origin::StampedPoolRef`] for `row_ref`, if present.
     #[must_use]
-    pub fn stamped(&self, row_ref: row_origin::RowRef) -> Option<StampedRowRef> {
+    pub fn stamped(&self, row_ref: row_origin::RowRef) -> Option<row_origin::StampedPoolRef> {
         self.entry(row_ref)
-            .map(|e| StampedRowRef::new(e.row_ref, e.generation))
+            .map(|e| row_origin::StampedPoolRef::new(e.row_ref, e.generation))
     }
 
     /// Iterates all live entries in canonical pool-slot order.
@@ -386,20 +364,20 @@ impl CutPool {
             })
     }
 
-    /// Collects live [`StampedRowRef`] handles currently valid at `(level, lineage)`,
+    /// Collects live [`row_origin::StampedPoolRef`] handles currently valid at `(level, lineage)`,
     /// excluding unselected dormant cuts that have never entered an LP relaxation.
     #[must_use]
     pub fn valid_stamped_refs(
         &self,
         level: objective::LevelId,
         lineage: Option<&space_node::Lineage>,
-    ) -> Vec<StampedRowRef> {
+    ) -> Vec<row_origin::StampedPoolRef> {
         self.slots
             .iter()
             .filter(|slot| slot.acceptance == InsertAcceptanceMode::Accepted)
             .filter_map(|slot| slot.entry.as_ref())
             .filter(|e| structure::is_valid_at(e.cut.validity(), level, lineage))
-            .map(|e| StampedRowRef::new(e.row_ref, e.generation))
+            .map(|e| row_origin::StampedPoolRef::new(e.row_ref, e.generation))
             .collect()
     }
 

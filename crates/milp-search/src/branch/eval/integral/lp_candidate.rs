@@ -32,10 +32,7 @@ pub(super) fn confirm_leaf_closure(
         return super::LeafClosureProof::Proven;
     }
     let num_cols = prob.columns().len();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(num_cols.max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(num_cols.max(1));
     let fixed_singleton = prob.columns().iter().all(|(col_id, _)| {
         trail.box_of(col_id).is_some_and(|cbox| {
             matches!(
@@ -90,10 +87,7 @@ pub(super) fn partial_integer_objective_lower_bound(
     clock: &mut clock::DetClock,
 ) -> Option<number::Rational> {
     let terms = km.level_terms(obj_slot);
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(terms.len().max(1));
     let level_spec = km.levels().get(obj_slot)?;
     let mut sum = level_spec.offset;
     for term in terms {

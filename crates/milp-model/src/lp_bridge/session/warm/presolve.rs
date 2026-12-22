@@ -126,6 +126,7 @@ impl session::LpSession {
             Arc::new(red_model.clone()),
             self.policy.to_simplex_policy(),
         );
+        red_sess.set_execution(self.nested_execution());
         if active_obj_slot > 0 {
             let oid = self
                 .lowered
@@ -238,6 +239,7 @@ impl session::LpSession {
             return Ok(session::PresolveWarmOutcome::default());
         }
 
+        pending.red_sess.set_execution(self.nested_execution());
         let pivots_before = pending.red_sess.counters().pivots;
         let red_req = solve::Request::new(
             solve::Budget::new(solve::Pivots::new(pivots.get())).with_work(work.as_cap()),

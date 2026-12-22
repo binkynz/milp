@@ -14,7 +14,7 @@ use milp_model::lp_bridge::{basis, session};
 /// Single queued cut candidate prepared for batched insertion into an LP session.
 pub(crate) struct QueuedCut {
     /// Generation-stamped pool reference when tracked in [`pool::CutPool`].
-    pub(crate) stamped: Option<pool::StampedRowRef>,
+    pub(crate) stamped: Option<row_origin::StampedPoolRef>,
     /// Owned cut inequality pending insertion.
     pub(crate) cut: cut::Cut,
     /// `true` for newly separated cuts; `false` for re-activated pool hits.
@@ -27,7 +27,7 @@ pub(crate) struct AppliedCut {
     pub(crate) row_id: basis::DynamicRowId,
     /// Generation-stamped pool reference from the queued cut, if present; bound in the LP only
     /// when its generation is still live at commit time.
-    pub(crate) stamped: Option<pool::StampedRowRef>,
+    pub(crate) stamped: Option<row_origin::StampedPoolRef>,
     /// Underlying cut inequality that entered the LP.
     pub(crate) cut: cut::Cut,
     /// `true` when the cut originated from `accepted` rather than `pool_hits`.
@@ -137,9 +137,9 @@ pub(crate) const fn hard_nnz_headroom(initial_nnz: usize, dyn_nnz_now: usize) ->
 /// respecting `nnz_cap`, invoking `accept_ref` to enforce caller-side deduplication.
 pub(crate) fn collect_bounded_batch(
     cut_pool: &mut pool::CutPool,
-    pool_hits: &[pool::StampedRowRef],
+    pool_hits: &[row_origin::StampedPoolRef],
     accepted: &[cut::Cut],
-    pool_refs: &[pool::StampedRowRef],
+    pool_refs: &[row_origin::StampedPoolRef],
     nnz_cap: usize,
     insert_missing: bool,
     mut accept_ref: impl FnMut(row_origin::RowRef) -> bool,

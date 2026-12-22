@@ -6,7 +6,7 @@
 //! (`tie_passes`), persistent lexicographic working formulations (`holds`, `levels`), and
 //! parent-space progress events for decomposed levels (`level_events`).
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, exec, problem, space, util};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::metrics;
@@ -447,16 +447,17 @@ pub(crate) fn with_exact_stop_frame<T>(
     }
 }
 
-/// Locks `mutex`, recovering the guarded value if a panicking holder poisoned it.
-pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Returns an epoch identifier no other solve on `execution`'s pool is using.
+pub(crate) fn next_solve_id(execution: &exec::Execution) -> exec::SolveId {
+    match execution {
+        exec::Execution::Pool { pool, .. } => pool.next_solve_id(),
+        // Without a shared pool there is nothing to tell apart.
+        _ => exec::SolveId::new(0),
+    }
 }
 
 /// Returns the per-mille share of equality rows among all constraints of `problem`.
 pub(crate) fn eq_row_ratio_pm(problem: &problem::Problem) -> u32 {
-    let total = problem.constraints().len().max(1);
     let eq = problem
         .constraints()
         .linear()
@@ -466,7 +467,7 @@ pub(crate) fn eq_row_ratio_pm(problem: &problem::Problem) -> u32 {
         })
         .count();
 
-    u32::try_from(eq.saturating_mul(1_000) / total).unwrap_or(1_000)
+    util::ratio_per_mille(eq, problem.constraints().len())
 }
 
 /// Evaluates stop conditions on `global_clock` against both `execution.work_limit` and

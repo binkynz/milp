@@ -235,10 +235,7 @@ fn fix_and_resolve(
         // A stale or incompatible saved basis only costs warmth: the current basis stays loaded.
         let _ = lp.load_basis_or_adapt(state);
     }
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(fixed.len().saturating_mul(2).max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(fixed.len().saturating_mul(2).max(1));
     for &(col, value) in fixed {
         let Some(live) = lp.column_bounds(col) else {
             return Ok(WorkingCompletion::undecided());

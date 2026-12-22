@@ -38,6 +38,7 @@
 //! them all by bound, so their weight closes and final progress is exactly `1`. Estimates provide
 //! progress telemetry and also inform clairvoyant stall-restart gating in the search loop.
 
+use milp_core::util;
 use milp_exact::number;
 
 use crate::kernel::forecast;
@@ -107,9 +108,7 @@ impl TreeDelta {
     /// Records `count` open nodes of total `weight` fathomed without being processed.
     pub fn record_pruned(&mut self, weight: u128, count: usize) {
         self.closed = self.closed.saturating_add(weight);
-        self.leaves = self
-            .leaves
-            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        self.leaves = self.leaves.saturating_add(util::sat_u64(count));
     }
 }
 
@@ -214,9 +213,9 @@ impl BoundSum {
         loop {
             let s = pow2_neg(self.shift);
             let x = sign * (z * s - anchor * s);
-            if x.is_finite()
-                && let Some((sum, comp)) = neumaier_add(self.sum, self.compensation, x)
-            {
+            let (mut sum, mut comp) = (self.sum, self.compensation);
+            util::neumaier_add(&mut sum, &mut comp, x);
+            if sum.is_finite() && comp.is_finite() {
                 self.sum = sum;
                 self.compensation = comp;
                 return;
@@ -249,22 +248,6 @@ impl BoundSum {
 
         bounded + self.unbounded as f64 * (incumbent - root)
     }
-}
-
-/// Performs one Neumaier compensated addition step `(sum, comp) + x`, returning `None` when
-/// either intermediate result overflows to a non-finite value.
-fn neumaier_add(sum: f64, comp: f64, x: f64) -> Option<(f64, f64)> {
-    let t = sum + x;
-    if !t.is_finite() {
-        return None;
-    }
-    let c = if sum.abs() >= x.abs() {
-        (sum - t) + x
-    } else {
-        (x - t) + sum
-    };
-    let next_comp = comp + c;
-    next_comp.is_finite().then_some((t, next_comp))
 }
 
 /// Open frontier at a barrier, as the coordinator sees it.

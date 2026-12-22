@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use milp_core::problem::{self, column, objective};
 use milp_core::row_origin;
 use milp_core::space::{node as space_node, validity};
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 use milp_model::policy;
 
@@ -457,7 +457,7 @@ pub fn finalize_repaired(
         deriv.relax_tiny_terms(repair.bound_sides, repair.max_dynamism)?;
     *work = work
         .saturating_add(exact::merge_ops(repaired_deriv.len()))
-        .saturating_add(u64::try_from(repaired_deriv.len()).unwrap_or(u64::MAX));
+        .saturating_add(util::sat_u64(repaired_deriv.len()));
     let mut repaired_cols = repair.col_premises;
     repaired_cols.reserve(extra_col_premises.len());
     let mut validity = repair.validity;
@@ -502,7 +502,7 @@ pub(crate) fn finalize_repaired_uncertified(
     let (repaired_deriv, extra_col_premises) = deriv.relax_tiny_terms(bound_sides, max_dynamism)?;
     *work = work
         .saturating_add(exact::merge_ops(repaired_deriv.len()))
-        .saturating_add(u64::try_from(repaired_deriv.len()).unwrap_or(u64::MAX));
+        .saturating_add(util::sat_u64(repaired_deriv.len()));
     for (col_prem, weight) in extra_col_premises {
         if weight != 0
             && !column_bound_is_global(

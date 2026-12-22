@@ -20,6 +20,7 @@ use milp_core::clock;
 use milp_core::invariant;
 use milp_core::problem::objective;
 use milp_core::space::{node as space_node, validity};
+use milp_core::util;
 
 use crate::kernel::{conflict_watch, trail};
 use crate::policy;
@@ -258,10 +259,7 @@ impl ConflictStore {
         if norm.is_empty() {
             return None;
         }
-        clock.record(
-            clock::CounterFamily::Propagation,
-            u64::try_from(norm.len()).unwrap_or(u64::MAX),
-        );
+        clock.record(clock::CounterFamily::Propagation, util::sat_u64(norm.len()));
         let age = clock.spent_sub_ticks();
         let scope = conflict_watch::EvalScope {
             level,

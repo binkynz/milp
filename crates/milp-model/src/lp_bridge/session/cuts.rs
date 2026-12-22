@@ -300,7 +300,7 @@ impl session::LpSession {
             .collect()
     }
 
-    /// Returns active dynamic cut row metadata `(row_id, terms, range)` from the current session.
+    /// Returns active dynamic cut row metadata `(row_id, row_ref, terms, range)` from the current session.
     #[must_use]
     pub fn active_dynamic_cut_rows(&self) -> Vec<session::ActiveDynamicCutRow<'_>> {
         self.cuts
@@ -309,6 +309,7 @@ impl session::LpSession {
             .filter(|entry| entry.active)
             .map(|entry| session::ActiveDynamicCutRow {
                 row_id: basis::DynamicRowId::from_simplex(entry.row),
+                row_ref: entry.row_ref,
                 terms: entry.terms.as_slice(),
                 range: entry.range,
             })

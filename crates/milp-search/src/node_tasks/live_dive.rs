@@ -89,10 +89,7 @@ pub(super) fn maybe_run_live_node_dive(
             .iter()
             .map(|r| verify::rational_to_f64(r).unwrap_or(0.0))
             .collect();
-        slot.state.runtime.clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(vals.len().max(1)).unwrap_or(u64::MAX),
-        );
+        slot.state.runtime.clock.record_scan(vals.len().max(1));
         vals
     });
 

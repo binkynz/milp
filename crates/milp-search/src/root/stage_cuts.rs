@@ -115,8 +115,7 @@ pub(super) fn run_stage_cuts(
             observer: &mut *rmut.observer,
         },
     )?;
-    let post_cut_clk = rmut.main_clk.take_delta();
-    rmut.global_clock.merge_deltas([post_cut_clk]);
+    rmut.global_clock.absorb(rmut.main_clk);
     rmut.global_metrics.merge_delta(&cut_delta);
 
     let (final_root_node, final_primals, zero_root_flags) = match cuts_out {

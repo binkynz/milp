@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
+use milp_core::util;
 use milp_model::kernel::{cut, cut_proof, structure};
 
 use super::vlb;
@@ -541,12 +542,11 @@ impl MirTransformed {
         // premise lists copied into the proof, and one finalisation sweep of the result.
         *work = work
             .saturating_add(exact::merge_ops(restored_terms.len()))
-            .saturating_add(
-                u64::try_from(row_premises.len().saturating_add(col_premises.len()))
-                    .unwrap_or(u64::MAX),
-            );
+            .saturating_add(util::sat_u64(
+                row_premises.len().saturating_add(col_premises.len()),
+            ));
         let deriv = exact::Derivation::raw_exact(restored_terms, final_upper)?;
-        let finalize_ops = u64::try_from(deriv.len()).unwrap_or(u64::MAX);
+        let finalize_ops = util::sat_u64(deriv.len());
         *work = work.saturating_add(finalize_ops);
         let round_mode = if self.slacks.is_empty() {
             cut_proof::RoundMode::IntegerRounded

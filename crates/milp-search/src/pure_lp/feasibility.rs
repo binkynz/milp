@@ -51,6 +51,7 @@ pub(super) fn prove_primal_feasibility(
         problem,
         active_level,
         mip_policy,
+        execution,
         cancel,
         allowance,
         ..
@@ -88,6 +89,7 @@ pub(super) fn prove_primal_feasibility(
         .map_or(active_level, |(id, _)| id);
     let zero_lowered = Arc::new(direct::lower_problem(&zero_prob)?);
     let mut zero_lp = session::LpSession::from_lowered(zero_lowered, mip_policy.lp_bridge);
+    zero_lp.set_execution(execution.clone());
     let plan_rem = allowance
         .cap
         .map(|_| allowance.left(global_clock).sub_ticks());

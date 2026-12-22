@@ -99,7 +99,7 @@ pub fn objective_coeffs_f64_at(km: &model::Model, level_slot: usize) -> Vec<f64>
 #[must_use]
 pub fn objective_coeffs_ops(km: &model::Model, level_slot: usize) -> u64 {
     let terms = km.level_terms(level_slot).len();
-    u64::try_from(km.num_cols().saturating_add(terms)).unwrap_or(u64::MAX)
+    util::sat_u64(km.num_cols().saturating_add(terms))
 }
 
 /// Clamps integer `val` into `[lower, upper]`.

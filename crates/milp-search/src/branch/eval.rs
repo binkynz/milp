@@ -3,7 +3,7 @@
 
 use milp_core::problem::{self, objective};
 use milp_core::space::validity;
-use milp_core::{clock, domain, row_origin};
+use milp_core::{clock, domain, row_origin, util};
 use milp_cuts::{control as scheduler, control::tree_policy, exact, pool};
 use milp_exact::number;
 use milp_model::kernel::{cert_policy, cut, metrics};
@@ -178,9 +178,8 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
                 let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
                 let (dyn_rows, dyn_nnz, scanned_slots) = lp.dynamic_cut_footprint();
                 if scanned_slots > 0 {
-                    let scan_ops = u64::try_from(scanned_slots)
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(u64::try_from(dyn_nnz).unwrap_or(u64::MAX));
+                    let scan_ops =
+                        util::sat_u64(scanned_slots).saturating_add(util::sat_u64(dyn_nnz));
                     let scan_before = clock.spent_sub_ticks();
                     clock.record(clock::CounterFamily::Scan, scan_ops);
                     let scan_delta = clock.spent_sub_ticks().saturating_sub(scan_before);

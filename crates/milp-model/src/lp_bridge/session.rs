@@ -9,7 +9,7 @@ mod warm;
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, row_origin};
+use milp_core::{clock, domain, exec, problem, row_origin, util};
 use milp_exact::number;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{
@@ -121,6 +121,7 @@ pub struct LpSession {
     pub(super) lowered: Arc<direct::LoweredModel>,
     pub(super) simplex: simplex_session::Session,
     pub(super) policy: policy::LpBridgePolicy,
+    execution: exec::Execution,
     cuts: state::DynamicCutTable,
     basis: state::BasisCacheState,
     row_origins: state::BaseRowOriginMode,
@@ -142,6 +143,7 @@ impl LpSession {
             lowered,
             simplex,
             policy: lp_policy,
+            execution: exec::Execution::Inline,
             cuts: state::DynamicCutTable::default(),
             basis: state::BasisCacheState::default(),
             row_origins: state::BaseRowOriginMode::default(),
@@ -173,6 +175,29 @@ impl LpSession {
     #[must_use]
     pub const fn policy(&self) -> policy::LpBridgePolicy {
         self.policy
+    }
+
+    /// Sets how the two engines racing on a cold solve run: side by side given two or more
+    /// workers, otherwise in turn. Outcomes, work and pivots are the same either way.
+    ///
+    /// Every solve asks for a nested executor again, so a session handed to a worker of a running
+    /// epoch solves inline there.
+    pub fn set_execution(&mut self, execution: exec::Execution) {
+        self.execution = execution;
+    }
+
+    // The executor a solve starting on this thread may use: one worker for each racing engine.
+    fn nested_execution(&self) -> exec::Execution {
+        let engines = exec::WorkerCount::new(2).unwrap_or(exec::WorkerCount::ONE);
+
+        self.execution.sub_executor(engines)
+    }
+
+    /// The account of the last cold solve that considered an engine race, if any did. A race on
+    /// the reduced model of a presolve warm start is not reported.
+    #[must_use]
+    pub fn race_report(&self) -> Option<simplex_session::race::Report> {
+        self.simplex.race_report()
     }
 
     /// Lowered model mapping shared with this session.
@@ -375,6 +400,7 @@ impl LpSession {
             verify::ReducedCostCapture::All
         };
 
+        self.simplex.set_execution(self.nested_execution());
         let detailed = match direct::solve_session_detailed(
             &mut self.simplex,
             simplex_req,
@@ -491,7 +517,7 @@ impl LpSession {
         let rows = u64::from(self.simplex.model().rows());
         let captured = u64::from(self.simplex.model().columns())
             .saturating_add(rows.saturating_mul(2))
-            .saturating_add(u64::try_from(self.cuts.cuts.len()).unwrap_or(u64::MAX));
+            .saturating_add(util::sat_u64(self.cuts.cuts.len()));
         weights
             .charge_for(
                 clock::CounterFamily::Engine,

@@ -61,7 +61,7 @@ impl super::CutPool {
     pub fn sync_worker_delta(
         &self,
         worker_cuts: &mut Vec<super::WorkerCutRecord>,
-        desired_shared: &[super::StampedRowRef],
+        desired_shared: &[row_origin::StampedPoolRef],
     ) -> super::WorkerSyncDelta {
         let desired_sorted = desired_shared
             .windows(2)
@@ -144,7 +144,7 @@ impl super::CutPool {
             .iter()
             .map(|s| (s.row_ref, s.generation))
             .collect();
-        let mut present_matching: BTreeSet<super::StampedRowRef> = BTreeSet::new();
+        let mut present_matching: BTreeSet<row_origin::StampedPoolRef> = BTreeSet::new();
         for rec in worker_cuts.drain(..) {
             match desired_map.get(&rec.stamped.row_ref) {
                 Some(&expected_gen) if expected_gen == rec.stamped.generation => {
@@ -180,7 +180,7 @@ impl super::CutPool {
         min_violation: f64,
         max_hits: usize,
         max_dormant_scan_ops: u64,
-    ) -> (Vec<super::StampedRowRef>, u64) {
+    ) -> (Vec<row_origin::StampedPoolRef>, u64) {
         if max_hits == 0
             || (self.residency.reusable_dormant_ids.is_empty()
                 && (lineage.is_none() || self.residency.dormant_ids.is_empty()))
@@ -188,7 +188,7 @@ impl super::CutPool {
             return (Vec::new(), 0);
         }
         let mut scan_ops = 0_u64;
-        let mut hits: Vec<(f64, super::StampedRowRef)> = Vec::new();
+        let mut hits: Vec<(f64, row_origin::StampedPoolRef)> = Vec::new();
         // Always prioritize previously active / sticky dormant cuts first; on subtree nodes
         // (`lineage.is_some()`), spend any remaining probe budget across unselected dormant cuts.
         // Whenever `rem_ops > 0`, pass 1 exhausted `reusable_dormant_ids`, so checking
@@ -234,7 +234,7 @@ impl super::CutPool {
                         if eff.is_finite() {
                             hits.push((
                                 eff,
-                                super::StampedRowRef::new(entry.row_ref, entry.generation),
+                                row_origin::StampedPoolRef::new(entry.row_ref, entry.generation),
                             ));
                         }
                     }
@@ -281,8 +281,8 @@ impl super::CutPool {
         level: objective::LevelId,
         lineage: Option<&space_node::Lineage>,
         min_violation: f64,
-    ) -> Vec<(super::StampedRowRef, &super::PoolEntry)> {
-        let mut hits: Vec<(super::StampedRowRef, &super::PoolEntry)> = Vec::new();
+    ) -> Vec<(row_origin::StampedPoolRef, &super::PoolEntry)> {
+        let mut hits: Vec<(row_origin::StampedPoolRef, &super::PoolEntry)> = Vec::new();
         for entry in self.iter() {
             if !structure::is_valid_at(entry.cut.validity(), level, lineage) {
                 continue;
@@ -290,7 +290,7 @@ impl super::CutPool {
             let viol = entry.cut.activity(point) - (entry.cut.upper() as f64);
             if viol.is_finite() && viol >= min_violation {
                 hits.push((
-                    super::StampedRowRef::new(entry.row_ref, entry.generation),
+                    row_origin::StampedPoolRef::new(entry.row_ref, entry.generation),
                     entry,
                 ));
             }
@@ -402,9 +402,9 @@ fn sync_digest_map(dst: &mut BTreeMap<u64, Vec<u32>>, src: &BTreeMap<u64, Vec<u3
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::domain;
     use milp_core::problem::{column, constraint, objective};
     use milp_core::space::{node, validity};
+    use milp_core::{domain, row_origin};
     use milp_model::kernel::{cut, cut_proof};
 
     use crate::pool;
@@ -700,8 +700,9 @@ mod tests {
     #[test]
     fn sync_worker_delta_matches_across_sorted_unsorted_duplicates_and_inactive() {
         let pool = pool::CutPool::with_capacity(8);
-        let sref =
-            |slot, generation| pool::StampedRowRef::new(pool::pool_row_ref(slot), generation);
+        let sref = |slot, generation| {
+            row_origin::StampedPoolRef::new(pool::pool_row_ref(slot), generation)
+        };
         let active = pool::WorkerCutRecord::active;
         let inactive = pool::WorkerCutRecord::inactive;
 

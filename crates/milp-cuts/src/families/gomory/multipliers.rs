@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::{node as space_node, validity};
+use milp_core::util;
 use milp_model::kernel::{cut, cut_proof, structure};
 
 use super::tableau as gomory_tableau;
@@ -105,7 +106,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
             gomory_tableau::TableauVar::Column(_) | gomory_tableau::TableauVar::CutRow(_) => 0,
         })
         .fold(terms.len(), usize::saturating_add);
-    *work = work.saturating_add(u64::try_from(shift_ops).unwrap_or(u64::MAX));
+    *work = work.saturating_add(util::sat_u64(shift_ops));
     for (&var, &coeff) in &terms {
         let signed_coeff = coeff.checked_mul(sign)?;
         match gomory_tableau::determine_var_shift(
@@ -183,9 +184,9 @@ pub(super) fn derive_gmi_cut_from_multipliers(
             continue;
         };
         // The trial rounds every shifted term and every VUB slack once.
-        *work = work.saturating_add(
-            u64::try_from(shifted_terms.len().saturating_add(vub_slacks.len())).unwrap_or(u64::MAX),
-        );
+        *work = work.saturating_add(util::sat_u64(
+            shifted_terms.len().saturating_add(vub_slacks.len()),
+        ));
         let mut x_terms: Vec<(column::Id, i128)> = Vec::new();
         let mut col_premises: Vec<(cut_proof::ColumnPremise, i128)> = Vec::new();
         let mut local_row_premises = Vec::with_capacity(multipliers.len());
@@ -441,10 +442,9 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         // are built here and copied into the proof.
         *work = work
             .saturating_add(exact::merge_ops(x_terms.len()))
-            .saturating_add(
-                u64::try_from(local_row_premises.len().saturating_add(col_premises.len()))
-                    .unwrap_or(u64::MAX),
-            );
+            .saturating_add(util::sat_u64(
+                local_row_premises.len().saturating_add(col_premises.len()),
+            ));
         // Both branches keep denominator `divisor`: `unscale_rem_comp` either divides all four
         // arrays (`x_terms`, `rhs`, `col_premises`, `local_row_premises`) by `rem_comp` together
         // or leaves all four scaled by `rem_comp`.
@@ -458,7 +458,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         let Some(deriv) = exact::Derivation::raw_exact(x_terms, rhs) else {
             continue;
         };
-        let finalize_ops = u64::try_from(deriv.len()).unwrap_or(u64::MAX);
+        let finalize_ops = util::sat_u64(deriv.len());
         *work = work.saturating_add(finalize_ops);
         let all_int = deriv.all_integer(ctx.env.model.problem);
         if ctx.env.is_certified_vipr() && !all_int && divisor > 1 {

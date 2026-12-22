@@ -46,10 +46,7 @@ pub(super) fn separate_and_apply_round(
     );
     let (_, dyn_nnz_now, dyn_slots_now) = muts.lp.dynamic_cut_footprint();
     if dyn_slots_now > 0 {
-        muts.det_clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(dyn_slots_now).unwrap_or(u64::MAX),
-        );
+        muts.det_clock.record_scan(dyn_slots_now);
     }
     let hard_nnz_headroom = cut_apply::hard_nnz_headroom(lctx.initial_nnz, dyn_nnz_now);
     let mut round_budget = params.budget;

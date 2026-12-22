@@ -7,6 +7,7 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{self, column, objective};
 use milp_core::space::{node as space_node, validity};
+use milp_core::util;
 use milp_exact::number;
 use milp_model::kernel::structure;
 use milp_model::lp_bridge::verify;
@@ -378,7 +379,7 @@ impl ReducedCostFixer {
         };
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(raw_rc.entries.len().max(1)).unwrap_or(u64::MAX),
+            util::sat_u64(raw_rc.entries.len().max(1)),
         );
 
         for entry in &raw_rc.entries {
@@ -468,6 +469,7 @@ mod tests {
     use milp_core::domain;
     use milp_core::problem::{self, builder, column, objective};
     use milp_core::space::validity;
+    use milp_core::util;
     use milp_exact::{number, value};
     use milp_model::kernel::structure;
     use milp_model::lp_bridge::verify;
@@ -489,7 +491,7 @@ mod tests {
         let num_cols = prob.columns().len();
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(num_cols.max(1)).unwrap_or(u64::MAX),
+            util::sat_u64(num_cols.max(1)),
         );
 
         let mut out = Vec::new();

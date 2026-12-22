@@ -2,6 +2,7 @@
 //! shared by parallel root rounds (`par_root`) and parallel Stage-4 heuristics (`root`).
 
 use milp_core::clock;
+use milp_core::util;
 use milp_model::kernel::model;
 use milp_model::lp_bridge::session;
 use milp_model::policy;
@@ -51,11 +52,11 @@ pub(crate) fn water_fill_stop_caps(
         let surplus = rem.saturating_sub(used);
         alloc.copy_from_slice(planned_caps);
         if surplus > 0 {
-            let k = u64::try_from(active.len()).unwrap_or(u64::MAX);
+            let k = util::sat_u64(active.len());
             let base = surplus / k;
             let extra = surplus % k;
             for (rank, idx) in active.into_iter().enumerate() {
-                let bonus = u64::from(u64::try_from(rank).unwrap_or(u64::MAX) < extra);
+                let bonus = u64::from(util::sat_u64(rank) < extra);
                 if let Some(slot) = alloc.get_mut(idx) {
                     *slot = slot.saturating_add(base).saturating_add(bonus);
                 }
@@ -65,7 +66,7 @@ pub(crate) fn water_fill_stop_caps(
     }
 
     while !active.is_empty() && rem > 0 {
-        let count = u64::try_from(active.len()).unwrap_or(u64::MAX);
+        let count = util::sat_u64(active.len());
         let share = rem / count;
         let mut settled_any = false;
         let mut next_active = Vec::with_capacity(active.len());
@@ -84,11 +85,11 @@ pub(crate) fn water_fill_stop_caps(
         }
 
         if !settled_any {
-            let k = u64::try_from(next_active.len()).unwrap_or(u64::MAX);
+            let k = util::sat_u64(next_active.len());
             let base = rem / k;
             let extra = rem % k;
             for (rank, idx) in next_active.into_iter().enumerate() {
-                let bonus = u64::from(u64::try_from(rank).unwrap_or(u64::MAX) < extra);
+                let bonus = u64::from(util::sat_u64(rank) < extra);
                 let cap = planned_caps.get(idx).copied().unwrap_or(0);
                 let grant = base.saturating_add(bonus).min(cap);
                 if let Some(slot) = alloc.get_mut(idx) {
@@ -281,10 +282,7 @@ pub(crate) fn stage4_verify_reserve_sub_ticks(
         .saturating_mul(4)
         .max(1);
     weights
-        .charge_for(
-            clock::CounterFamily::Scan,
-            u64::try_from(scan_ops).unwrap_or(u64::MAX),
-        )
+        .charge_for(clock::CounterFamily::Scan, util::sat_u64(scan_ops))
         .max(1)
 }
 

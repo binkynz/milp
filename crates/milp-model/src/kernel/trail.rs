@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use milp_core::domain;
 use milp_core::problem::column;
+use milp_core::util;
 
 use crate::kernel::model;
 
@@ -167,7 +168,7 @@ impl Trail {
             .saturating_add(self.meta.len())
             .saturating_add(self.decision_marks.len());
 
-        u64::try_from(touched).unwrap_or(u64::MAX).max(1)
+        util::sat_u64(touched).max(1)
     }
 
     /// Builds a root-level trail initialized from [`model::Model`].

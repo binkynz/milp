@@ -1800,7 +1800,7 @@ fn cut_sync_skips_diverged_local_pool_when_table_is_none_and_syncs_coord_pool() 
     assert!(slot.worker_cuts.is_empty());
     assert_eq!(slot.cursors.cuts_rev, 0);
 
-    // With authoritative coordinator pool, cut_sync adopts coord_pool's StampedRowRef.
+    // With authoritative coordinator pool, cut_sync adopts coord_pool's StampedPoolRef.
     sync_worker_pool_cuts(&mut slot, &make_view(Some(Arc::new(coord_pool)))).expect("sync coord");
     assert_eq!(slot.cursors.cuts_rev, 1);
     assert_eq!(slot.worker_cuts.len(), 1);

@@ -1,6 +1,6 @@
 //! Post-cut LP re-solve, reduced-cost fixing, integrality closure, and tail-off purge.
 
-use milp_core::{clock, invariant};
+use milp_core::{clock, invariant, util};
 use milp_cuts::control as scheduler;
 use milp_model::kernel::{metrics, trail as kernel_trail};
 use milp_model::lp_bridge::{basis, session};
@@ -161,16 +161,12 @@ pub(super) fn resolve_after_cuts_step(
                         );
                         // Table build: two column-bound sweeps, the existing-fixing overlay,
                         // and one pass over the anchored reduced costs.
-                        muts.det_clock.record(
-                            clock::CounterFamily::Scan,
-                            u64::try_from(
-                                prob.columns()
-                                    .len()
-                                    .saturating_mul(2)
-                                    .saturating_add(existing.len())
-                                    .saturating_add(rc.entries.len()),
-                            )
-                            .unwrap_or(u64::MAX),
+                        muts.det_clock.record_scan(
+                            prob.columns()
+                                .len()
+                                .saturating_mul(2)
+                                .saturating_add(existing.len())
+                                .saturating_add(rc.entries.len()),
                         );
                         if let Some(rc_table) = rc_table {
                             let face_fixings =
@@ -179,8 +175,7 @@ pub(super) fn resolve_after_cuts_step(
                             // test per anchored entry, then one trail tightening per fixing.
                             muts.det_clock.record(
                                 clock::CounterFamily::Propagation,
-                                u64::try_from(rc.entries.len().saturating_add(face_fixings.len()))
-                                    .unwrap_or(u64::MAX),
+                                util::sat_u64(rc.entries.len().saturating_add(face_fixings.len())),
                             );
                             if apply_root_face_fixings(
                                 active_level,

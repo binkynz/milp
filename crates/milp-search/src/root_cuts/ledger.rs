@@ -16,7 +16,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AppliedRow {
     pub(super) row_id: basis::DynamicRowId,
-    pub(super) stamped: pool::StampedRowRef,
+    pub(super) stamped: row_origin::StampedPoolRef,
     pub(super) slack_streak: u32,
 }
 
@@ -66,7 +66,11 @@ impl RootCutLedger {
     ///
     /// If the pool evicted that entry and reused its slot before binding, `stamped` fails the
     /// generation check and the row is treated as stale rather than binding to the replacement cut.
-    pub(super) fn track(&mut self, row_id: basis::DynamicRowId, stamped: pool::StampedRowRef) {
+    pub(super) fn track(
+        &mut self,
+        row_id: basis::DynamicRowId,
+        stamped: row_origin::StampedPoolRef,
+    ) {
         self.rows.push(AppliedRow {
             row_id,
             stamped,
@@ -130,7 +134,7 @@ impl RootCutLedger {
         det_clock: &mut clock::DetClock,
     ) -> BTreeMap<basis::DynamicRowId, basis::BasisStatus> {
         let statuses: BTreeMap<_, _> = lp.dynamic_row_statuses().into_iter().collect();
-        record_scan(det_clock, self.len().saturating_add(statuses.len()));
+        det_clock.record_scan(self.len().saturating_add(statuses.len()));
 
         statuses
     }
@@ -162,7 +166,7 @@ impl RootCutLedger {
                 cut_pool.mark_active(row.stamped.row_ref);
             }
         }
-        record_scan(det_clock, scanned_terms);
+        det_clock.record_scan(scanned_terms);
     }
 
     /// Drops every row matching `should_drop` from the LP, parks its pool entry as dormant, and
@@ -212,7 +216,7 @@ impl RootCutLedger {
         type CutRowKey<'a> = ((Option<i64>, Option<i64>), &'a [(column::Id, i64)]);
 
         let active_rows = lp.active_dynamic_cut_rows();
-        record_scan(det_clock, active_rows.len().saturating_add(self.len()));
+        det_clock.record_scan(active_rows.len().saturating_add(self.len()));
 
         let mut active_by_terms: BTreeMap<CutRowKey<'_>, Vec<usize>> = BTreeMap::new();
         for (pos, row) in active_rows.iter().enumerate() {
@@ -260,11 +264,4 @@ impl RootCutLedger {
         retained.sort_by_key(|&(pos, _)| pos);
         self.rows = retained.into_iter().map(|(_, row)| row).collect();
     }
-}
-
-fn record_scan(det_clock: &mut clock::DetClock, ops: usize) {
-    det_clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ops).unwrap_or(u64::MAX),
-    );
 }

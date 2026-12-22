@@ -25,10 +25,10 @@ pub(super) fn settle(
         problem,
         active_level,
         held_levels,
-        lowered: _,
         mip_policy,
         cancel,
         allowance,
+        ..
     } = *dispatch;
     let mut work_clock =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());

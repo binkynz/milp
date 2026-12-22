@@ -120,6 +120,8 @@ pub(crate) fn run_opening_stage(
     req_in: &ParRootRequest<'_>,
     targets: &mut ParRootTargets<'_>,
 ) -> Result<OpeningStageOutcome, search::SearchError> {
+    // The primary LP is solved between epochs, on the coordinator's own thread.
+    targets.primary_lp.set_execution(req_in.execution.clone());
     let effective_workers = req_in.execution.workers().get() as usize;
     let initial = ParRootState {
         best_incumbent: req_in.carried_incumbent.clone(),

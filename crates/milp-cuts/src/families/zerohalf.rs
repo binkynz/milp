@@ -17,6 +17,7 @@ mod emit;
 use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::problem::column;
+use milp_core::util;
 
 use crate::env as separate;
 use crate::exact;
@@ -142,14 +143,13 @@ pub fn separate(
         if has_unabsorbable_odd {
             continue;
         }
-        let next_rows = u64::try_from(selected_bases.len().saturating_add(1)).unwrap_or(u64::MAX);
-        let next_cols =
-            u64::try_from(active_odd.len().saturating_add(new_cols)).unwrap_or(u64::MAX);
+        let next_rows = util::sat_u64(selected_bases.len().saturating_add(1));
+        let next_cols = util::sat_u64(active_odd.len().saturating_add(new_cols));
         let cost = next_rows
             .saturating_mul(next_cols)
             .saturating_mul(1_u64.saturating_add(next_rows / ELIM_COST_ROW_DIVISOR));
         if !selected_bases.is_empty() && cost > elim_budget {
-            let cur_cols = u64::try_from(active_odd.len()).unwrap_or(u64::MAX);
+            let cur_cols = util::sat_u64(active_odd.len());
             if next_rows
                 .saturating_mul(cur_cols)
                 .saturating_mul(1_u64.saturating_add(next_rows / ELIM_COST_ROW_DIVISOR))

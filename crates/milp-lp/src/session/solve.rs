@@ -44,6 +44,8 @@ impl super::ExactLpSession {
         self.policy.dispatch.method = method;
         self.policy.scaling.mode = scaling;
         self.policy.perturbation.seed = seed;
+        let execution = self.nested_execution();
+        self.session.set_execution(execution.clone());
 
         if clock::CancelToken::any_cancelled(cancel) {
             self.record_elapsed(clk, call_start_sub);
@@ -80,6 +82,7 @@ impl super::ExactLpSession {
             let input = presolve::PresolveInput {
                 model: self.session.model(),
                 policy: self.policy,
+                execution: &execution,
                 prime_bounds: self.model.prime_bounds(),
                 rows: self.model.rows(),
                 objective: self.model.objective(),
@@ -173,7 +176,7 @@ impl super::ExactLpSession {
                             Some(ray_b) => {
                                 let (verdict, rec_pivots) = recession::settle_with_pivots(
                                     &mirror,
-                                    self.policy,
+                                    (self.policy, &execution),
                                     ray_b,
                                     cancel,
                                     clk,
@@ -287,7 +290,7 @@ impl super::ExactLpSession {
                     let mirror = self.model.as_view();
                     let ray_start = clk.spent_sub_ticks();
                     let (ray, rec_pivots) =
-                        recession::ray(&mirror, self.policy, ray_b, cancel, clk)
+                        recession::ray(&mirror, (self.policy, &execution), ray_b, cancel, clk)
                             .map_err(crate::map_engine_invariant_err)?;
                     self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
                     call_budget.record_pivots(rec_pivots);

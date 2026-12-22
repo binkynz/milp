@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_exact::{number, value};
 use milp_simplex::{model as simplex_model, policy as simplex_policy, session as simplex_session};
 
@@ -186,15 +186,11 @@ fn solve_completion_inner(
         return CompletionStatus::Undecided;
     }
     let num_cols = km.num_cols();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(
-            num_cols
-                .saturating_add(request.fixed.len())
-                .div_ceil(16)
-                .max(1),
-        )
-        .unwrap_or(1),
+    clock.record_scan(
+        num_cols
+            .saturating_add(request.fixed.len())
+            .div_ceil(16)
+            .max(1),
     );
     let mut fixed_vals: Vec<Option<i64>> = vec![None; num_cols];
 
@@ -250,10 +246,7 @@ fn solve_completion_inner(
                 number::Rational::from_value(value::Value::from_i128(i128::from(v.unwrap_or(0))))
             })
             .collect::<Vec<_>>();
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
-        );
+        clock.record_scan(km.total_nnz().div_ceil(8).max(1));
         return match verify::verify_exact_rational_candidate(km, &rats, clock) {
             Ok(()) => CompletionStatus::OptimalExact { values: rats },
             Err(verify::VerifyError::RationalCandidateInvalid) => CompletionStatus::Infeasible,
@@ -320,10 +313,7 @@ fn solve_completion_inner(
             _ => {}
         }
     }
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(row_scan_ops.div_ceil(8).max(1)).unwrap_or(1),
-    );
+    clock.record_scan(row_scan_ops.div_ceil(8).max(1));
 
     // Fast FeasibilityOnly check before spawning a simplex session when continuous costs are zero.
     let mut cont_costs = vec![0_i128; cont_cols.len()];
@@ -359,10 +349,7 @@ fn solve_completion_inner(
                     i128::from(val),
                 )));
             }
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
-            );
+            clock.record_scan(km.total_nnz().div_ceil(8).max(1));
             if verify::verify_exact_rational_candidate(km, &full_values, clock).is_ok()
                 && verify_indicators_and_cardinalities_exact(km, &full_values, clock)
             {
@@ -439,16 +426,12 @@ fn solve_completion_inner(
             return CompletionStatus::Undecided;
         }
     }
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(
-            cont_cols
-                .len()
-                .saturating_add(simplex_nnz)
-                .div_ceil(8)
-                .max(1),
-        )
-        .unwrap_or(1),
+    clock.record_scan(
+        cont_cols
+            .len()
+            .saturating_add(simplex_nnz)
+            .div_ceil(8)
+            .max(1),
     );
     if clock.is_frame_expired() {
         return CompletionStatus::Undecided;
@@ -536,10 +519,7 @@ pub(super) fn verify_indicators_and_cardinalities_exact(
         )
         .fold(0_usize, usize::saturating_add);
     if touched > 0 {
-        clock.record(
-            clock::CounterFamily::Propagation,
-            u64::try_from(touched).unwrap_or(u64::MAX),
-        );
+        clock.record(clock::CounterFamily::Propagation, util::sat_u64(touched));
     }
 
     verify::check_indicators_and_cardinalities_exact(km, values).valid

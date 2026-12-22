@@ -1,7 +1,7 @@
 //! Credit-gated warm-basis live-node diving request, result, and step execution.
 
 use milp_core::problem::column;
-use milp_core::{clock, domain, invariant};
+use milp_core::{clock, domain, invariant, util};
 use milp_model::kernel::{dive, trail as kernel_trail};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
@@ -118,10 +118,7 @@ impl super::WorkerState {
                 .len()
                 .saturating_add(req.node.payload.deltas.len());
             if scan_ops > 0 {
-                self.runtime.clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(scan_ops).unwrap_or(u64::MAX),
-                );
+                self.runtime.clock.record_scan(scan_ops);
             }
             let mut incoming_global = std::mem::take(&mut self.scratch.incoming_global);
             path_cache::fill_valid_global_fixings(req.spec, &mut incoming_global);
@@ -345,7 +342,7 @@ impl super::WorkerState {
         frame.record(
             clock::CounterFamily::Scan,
             dive::objective_coeffs_ops(km, active_slot)
-                .saturating_add(u64::try_from(ncols.saturating_mul(2)).unwrap_or(u64::MAX)),
+                .saturating_add(util::sat_u64(ncols.saturating_mul(2))),
         );
         let mut cur_primal = req.initial_primals.to_vec();
         let mut open_int_cols: Vec<usize> = km

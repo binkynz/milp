@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use num_traits::{Signed as _, Zero as _};
 
-use milp_core::{clock, domain, invariant, scale as core_scale};
+use milp_core::{clock, domain, exec, invariant, scale as core_scale};
 use milp_exact::{number, rational};
 use milp_simplex::{cert as simplex_cert, policy as simplex_policy, solve as simplex_solve};
 
@@ -75,12 +75,12 @@ pub(crate) fn build_recession_model(
 /// simplex pivots executed on the temporary session.
 pub(crate) fn ray(
     mirror: &crate::MirrorView<'_>,
-    policy: simplex_policy::SimplexPolicy,
+    engine: (simplex_policy::SimplexPolicy, &exec::Execution),
     budget: simplex_solve::Budget,
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> Result<(Option<crate::LpRay>, u64), invariant::Error> {
-    let (verdict, pivots) = settle_with_pivots(mirror, policy, budget, cancel, work_clock)?;
+    let (verdict, pivots) = settle_with_pivots(mirror, engine, budget, cancel, work_clock)?;
     let ray = match verdict {
         RecessionVerdict::Ray(ray) => Some(ray),
         RecessionVerdict::Bounded | RecessionVerdict::Undecided { .. } => None,
@@ -98,7 +98,8 @@ pub fn settle(
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> RecessionVerdict {
-    match settle_with_pivots(mirror, policy, budget, cancel, work_clock) {
+    let engine = (policy, &exec::Execution::Inline);
+    match settle_with_pivots(mirror, engine, budget, cancel, work_clock) {
         Ok((verdict, _)) => verdict,
         Err(_err) => RecessionVerdict::Undecided {
             reason: crate::StopReason::Aborted,
@@ -110,7 +111,7 @@ pub fn settle(
 /// simplex pivots executed on the temporary session.
 pub(crate) fn settle_with_pivots(
     mirror: &crate::MirrorView<'_>,
-    policy: simplex_policy::SimplexPolicy,
+    engine: (simplex_policy::SimplexPolicy, &exec::Execution),
     budget: simplex_solve::Budget,
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
@@ -124,6 +125,7 @@ pub(crate) fn settle_with_pivots(
         ));
     }
 
+    let (policy, execution) = engine;
     let (bounds, rows) = build_recession_model(mirror.prime_bounds, mirror.rows);
     let Ok((mut sess, col_ids, row_ids)) =
         session::model::rebuild_simplex_session(&bounds, &rows, mirror.objective, policy)
@@ -135,6 +137,7 @@ pub(crate) fn settle_with_pivots(
             0,
         ));
     };
+    sess.set_execution(execution.clone());
 
     let req = simplex_solve::Request::new(budget)
         .with_bound(simplex_policy::BoundEvaluationPolicy::Asked);

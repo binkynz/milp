@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 
 use milp_core::space::node as space_node;
+use milp_core::util;
 use milp_exact::number;
 use milp_model::policy;
 
@@ -135,7 +136,7 @@ impl super::FrontierQueue {
         let gap_pm = fraction_to_per_mille(self.gap_fraction());
         let stall_epochs = u64::from(self.selection.selection_ctx.dual_stall_epochs);
         let stall_pm = (stall_epochs.saturating_mul(1_000)) / stall_epochs.saturating_add(4);
-        let open = u64::try_from(self.indices.nodes.len()).unwrap_or(u64::MAX);
+        let open = util::sat_u64(self.indices.nodes.len());
         let processed = self
             .selection
             .selection_ctx
@@ -143,7 +144,7 @@ impl super::FrontierQueue {
             .max(self.plunge.pop_count)
             .max(1);
         let ratio_pm = open.saturating_mul(1_000) / open.saturating_add(processed);
-        let mem_limit = u64::try_from(self.memory.switch_limit.max(1)).unwrap_or(u64::MAX);
+        let mem_limit = util::sat_u64(self.memory.switch_limit.max(1));
         let mem_pm = (open.saturating_mul(1_000) / mem_limit).min(1_000);
         let pressure_pm = ratio_pm.max(mem_pm);
 

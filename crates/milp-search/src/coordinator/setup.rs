@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem, proof, space};
+use milp_core::{clock, exec, problem, proof, space};
 use milp_cuts::pool;
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, conflict, metrics};
@@ -20,6 +20,7 @@ pub(super) struct LevelSetupEnv<'a> {
     pub(super) prob: &'a Arc<problem::Problem>,
     pub(super) active_level: problem::objective::LevelId,
     pub(super) mip_policy: &'a policy::MipPolicy,
+    pub(super) execution: &'a exec::Execution,
     pub(super) cert_pol: cert_policy::CertificationPolicy,
     pub(super) cancel: Option<&'a clock::CancelToken>,
     pub(super) cached_reduced: Option<super::CachedReducedState>,
@@ -68,7 +69,7 @@ pub(super) fn run_pure_lp_fast_path(
         prob,
         active_level,
         proof::HeldLevels::Only(&held_ids),
-        mip_policy,
+        (mip_policy, env.execution),
         input.clone_state.carried_basis.as_ref(),
         (cancel, &mut *global_clock, &mut *global_metrics),
     )?;

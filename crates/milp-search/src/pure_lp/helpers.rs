@@ -113,6 +113,7 @@ pub(super) fn try_settle_unbounded_ray(
         mip_policy,
         cancel,
         allowance,
+        ..
     } = *dispatch;
     let ray_hit = match run_in_stop_frame_checked(
         mip_policy,

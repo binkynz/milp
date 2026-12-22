@@ -1,8 +1,7 @@
 //! Pool selection, in-place tightening, insertion, and NNZ-cap purging for
 //! [`super::super::CutRound`].
 
-use milp_core::clock;
-use milp_core::problem;
+use milp_core::{clock, problem, row_origin, util};
 use milp_model::kernel::cut;
 use milp_model::policy;
 
@@ -15,7 +14,7 @@ use crate::separator;
 
 pub(in crate::control::round) struct SelectedCutsOutcome {
     pub(in crate::control::round) accepted: Vec<cut::Cut>,
-    pub(in crate::control::round) pool_refs: Vec<pool::StampedRowRef>,
+    pub(in crate::control::round) pool_refs: Vec<row_origin::StampedPoolRef>,
     pub(in crate::control::round) error: Option<separator::CutError>,
 }
 
@@ -54,8 +53,7 @@ pub(in crate::control::round) fn select_and_insert_cuts(
     let cuts_budget = if input.budget.cuts_remaining == 0 {
         0
     } else {
-        let scaled = u64::try_from(input.budget.cuts_remaining)
-            .unwrap_or(u64::MAX)
+        let scaled = util::sat_u64(input.budget.cuts_remaining)
             .saturating_mul(u64::from(density.round_cap_scale_milli()))
             / 1_000;
         usize::try_from(scaled).unwrap_or(usize::MAX).max(1)

@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
+use milp_core::util;
 use milp_exact::integer;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
@@ -121,15 +122,12 @@ pub fn separate(
     let constraint_count = env.model.problem.constraints().len();
     // The lookup clears two per-constraint slot tables and sweeps every base once; one op per 8
     // slots or bases, the rate used for other plain sweeps in the separators.
-    work = work.saturating_add(
-        u64::try_from(
-            constraint_count
-                .saturating_mul(2)
-                .saturating_add(bases.len())
-                .div_ceil(8),
-        )
-        .unwrap_or(u64::MAX),
-    );
+    work = work.saturating_add(util::sat_u64(
+        constraint_count
+            .saturating_mul(2)
+            .saturating_add(bases.len())
+            .div_ceil(8),
+    ));
     let mut base_lookup = separate::SupportBaseLookup::new(constraint_count, bases);
 
     for base in bases {

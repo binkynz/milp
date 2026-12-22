@@ -4,6 +4,7 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
 use milp_core::space::node as space_node;
+use milp_core::util;
 
 use super::activity;
 use super::bounds;
@@ -55,7 +56,7 @@ impl super::Propagation {
         }
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(spec.len.max(1)).unwrap_or(u64::MAX),
+            util::sat_u64(spec.len.max(1)),
         );
         let mut added = 0_usize;
         // The scan also measures the row's current maximum term spread, so the gate above
@@ -147,7 +148,7 @@ impl super::Propagation {
         };
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(ind.len.saturating_add(1)).unwrap_or(u64::MAX),
+            util::sat_u64(ind.len.saturating_add(1)),
         );
 
         let active_lit = trail::Literal::from_indicator(ind.literal, ind.active_on);
@@ -322,7 +323,7 @@ impl super::Propagation {
         };
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(card.len.max(1)).unwrap_or(u64::MAX),
+            util::sat_u64(card.len.max(1)),
         );
 
         let needs_at_most = matches!(

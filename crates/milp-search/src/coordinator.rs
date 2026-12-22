@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, exec, problem, proof, space};
-use milp_cuts::pool;
+use milp_core::{clock, domain, exec, problem, proof, row_origin, space};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_model::kernel::{cert_policy, cut, metrics};
@@ -84,7 +83,7 @@ pub(crate) struct DeferredRootPolish {
     lowered: Arc<direct::LoweredModel>,
     basis: basis::BasisState,
     deltas: Vec<(problem::column::Id, domain::Side, i64)>,
-    cuts: Vec<(pool::StampedRowRef, cut::Cut)>,
+    cuts: Vec<(row_origin::StampedPoolRef, cut::Cut)>,
 }
 
 pub(crate) mod records;
@@ -292,6 +291,7 @@ pub(crate) fn solve_single_level_with_control(
                 prob: &prob,
                 active_level,
                 mip_policy,
+                execution,
                 cert_pol,
                 cancel,
                 cached_reduced: control.cached_reduced,
@@ -311,6 +311,7 @@ pub(crate) fn solve_single_level_with_control(
             prob: &prob,
             active_level,
             mip_policy,
+            execution,
             cert_pol,
             cancel,
             cached_reduced: control.cached_reduced,
@@ -455,7 +456,7 @@ pub(crate) fn solve_single_level_with_control(
             root_reduced_costs.as_ref(),
         );
     }
-    let solve_id = exec::SolveId::new(1);
+    let solve_id = search::next_solve_id(execution);
     let mut barrier_runner = barrier::BarrierRunner::new_with_lowered(
         execution.clone(),
         solve_id,

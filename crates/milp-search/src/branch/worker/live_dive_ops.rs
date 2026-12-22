@@ -353,10 +353,7 @@ pub(super) fn fill_live_dive_choices(
         });
     }
 
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(inspected.saturating_add(choices.len()).max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(inspected.saturating_add(choices.len()).max(1));
     choices.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.col.cmp(&b.col)));
 }
 
@@ -370,10 +367,7 @@ pub(super) fn verify_live_dive_integral(
 ) -> Option<state::IncumbentState> {
     let km = &spec.ctx.problems.kernel_model;
     let ncols = km.num_cols();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(ncols.max(1));
 
     let mut int_vals = Vec::with_capacity(ncols);
     for (idx, col_spec) in km.columns().iter().enumerate() {

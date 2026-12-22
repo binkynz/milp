@@ -7,7 +7,7 @@ use std::sync::Arc;
 #[cfg(feature = "vipr")]
 use milp_cert::{self as cert, leaf as cert_leaf, stitch};
 use milp_core::problem::column;
-use milp_core::{clock, domain, row_origin};
+use milp_core::{clock, domain, row_origin, util};
 use milp_cuts::pool;
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session};
@@ -19,16 +19,23 @@ use crate::branch::state;
 use crate::branch::store;
 use crate::{self as search};
 
-type CutCandidateKey = (bool, bool, u64, Reverse<u32>, u32, pool::StampedRowRef);
+type CutCandidateKey = (
+    bool,
+    bool,
+    u64,
+    Reverse<u32>,
+    u32,
+    row_origin::StampedPoolRef,
+);
 
 /// Reusable scratch buffers for [`sync_worker_pool_cuts_for_node`], eliminating per-sync
 /// `BTreeSet` and `Vec` heap allocations after warmup.
 #[derive(Default)]
 pub(super) struct CutSyncScratch {
-    desired_sorted: Vec<pool::StampedRowRef>,
+    desired_sorted: Vec<row_origin::StampedPoolRef>,
     active_flags: Vec<bool>,
     chosen_flags: Vec<bool>,
-    desired: Vec<pool::StampedRowRef>,
+    desired: Vec<row_origin::StampedPoolRef>,
     candidates: Vec<CutCandidateKey>,
 }
 
@@ -65,11 +72,8 @@ pub(super) fn sync_worker_pool_cuts_for_node(
         return Ok(());
     };
     let desired_all = pool_ref.valid_stamped_refs(view.ctx.objective.active_level, None);
-    slot.state.runtime.clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(desired_all.len()).unwrap_or(u64::MAX),
-    );
-    let live_entry = |s: &pool::StampedRowRef| {
+    slot.state.runtime.clock.record_scan(desired_all.len());
+    let live_entry = |s: &row_origin::StampedPoolRef| {
         pool_ref
             .entry(s.row_ref)
             .filter(|e| e.generation() == s.generation)
@@ -171,10 +175,10 @@ pub(super) fn sync_worker_pool_cuts_for_node(
             let log_n = usize::try_from(scratch.candidates.len().ilog2())
                 .unwrap_or(0)
                 .saturating_add(1);
-            slot.state.runtime.clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(scratch.candidates.len().saturating_mul(log_n)).unwrap_or(u64::MAX),
-            );
+            slot.state
+                .runtime
+                .clock
+                .record_scan(scratch.candidates.len().saturating_mul(log_n));
             scratch
                 .candidates
                 .sort_by_key(|item| (item.0, item.1, item.2, item.3, item.4, item.5));
@@ -187,11 +191,10 @@ pub(super) fn sync_worker_pool_cuts_for_node(
     scratch
         .desired
         .sort_by_key(|stamped| (stamped.generation, stamped.row_ref));
-    slot.state.runtime.clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(slot.worker_cuts.len().saturating_add(scratch.desired.len()))
-            .unwrap_or(u64::MAX),
-    );
+    slot.state
+        .runtime
+        .clock
+        .record_scan(slot.worker_cuts.len().saturating_add(scratch.desired.len()));
     let delta = pool_ref.sync_worker_delta(&mut slot.worker_cuts, &scratch.desired);
 
     let needs_rebuild = delta.generation_mismatch_detected
@@ -255,14 +258,8 @@ pub(super) fn append_global_pool_cuts(
         return;
     }
     let nnz: usize = items.iter().map(|&(_, e)| e.cut().terms().len()).sum();
-    clk.record(
-        clock::CounterFamily::Cut,
-        u64::try_from(items.len()).unwrap_or(u64::MAX),
-    );
-    clk.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(nnz).unwrap_or(u64::MAX),
-    );
+    clk.record(clock::CounterFamily::Cut, util::sat_u64(items.len()));
+    clk.record_scan(nnz);
     let rows: Vec<(&[(column::Id, i64)], domain::Range)> = items
         .iter()
         .map(|&(_, e)| (e.cut().terms(), domain::Range::AtMost(e.cut().upper())))

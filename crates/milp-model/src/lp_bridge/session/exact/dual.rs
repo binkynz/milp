@@ -2,7 +2,7 @@
 
 use num_traits::{One as _, Zero as _};
 
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 use milp_exact::{linear, number};
 use milp_lp::reconstruct as lp_reconstruct;
 use milp_lp::verify as lp_verify;
@@ -197,12 +197,11 @@ impl session::LpSession {
         }
 
         let total_nnz = all_terms.len();
-        let scan_ops = u64::try_from(
+        let scan_ops = util::sat_u64(
             cols.len()
                 .saturating_add(owned_rows.len())
                 .saturating_add(total_nnz),
         )
-        .unwrap_or(u64::MAX)
         .max(1);
         clock.record(clock::CounterFamily::Scan, scan_ops);
 
@@ -295,9 +294,7 @@ impl session::LpSession {
                     bt_nnz = bt_nnz.saturating_add(1);
                 }
             }
-            let factor_ops = u64::try_from(k.saturating_add(bt_nnz))
-                .unwrap_or(u64::MAX)
-                .max(1);
+            let factor_ops = util::sat_u64(k.saturating_add(bt_nnz)).max(1);
             clock.record(clock::CounterFamily::Factorisation, factor_ops);
 
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -326,12 +323,11 @@ impl session::LpSession {
         };
 
         lp_verify::normalize_positive_den(&mut y_n_nums, &mut y_den);
-        let verify_ops = u64::try_from(
+        let verify_ops = util::sat_u64(
             cols.len()
                 .saturating_add(basic_cols.len())
                 .saturating_add(nb_nnz),
         )
-        .unwrap_or(u64::MAX)
         .max(1);
         clock.record(clock::CounterFamily::CorrectionWide, verify_ops);
 

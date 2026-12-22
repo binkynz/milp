@@ -302,7 +302,7 @@ pub(super) struct PoolCutSink<'a> {
     cut_pool: &'a mut pool::CutPool,
     budget: &'a mut CutPassBudget,
     accepted: Vec<cut::Cut>,
-    pool_refs: Vec<pool::StampedRowRef>,
+    pool_refs: Vec<row_origin::StampedPoolRef>,
     accepted_rrefs: BTreeSet<row_origin::RowRef>,
 }
 
@@ -325,7 +325,7 @@ impl<'a> PoolCutSink<'a> {
         self,
     ) -> (
         Vec<cut::Cut>,
-        Vec<pool::StampedRowRef>,
+        Vec<row_origin::StampedPoolRef>,
         BTreeSet<row_origin::RowRef>,
     ) {
         (self.accepted, self.pool_refs, self.accepted_rrefs)

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use milp_core::problem::constraint;
 use milp_core::space::validity;
+use milp_core::util;
 use milp_exact::integer;
 use milp_model::kernel::cut;
 
@@ -24,7 +25,7 @@ pub(super) fn level_bound_sides(
         return None;
     }
     let cols = env.model.problem.columns();
-    *work = work.saturating_add(u64::try_from(cols.len().div_ceil(8)).unwrap_or(u64::MAX));
+    *work = work.saturating_add(util::sat_u64(cols.len().div_ceil(8)));
     Some(
         cols.iter()
             .map(|(_, col)| exact::BoundSides::from_column(col))

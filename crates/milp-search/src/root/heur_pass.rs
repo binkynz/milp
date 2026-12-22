@@ -172,8 +172,7 @@ pub(super) fn run_root_heur_pass(
     if sw.heur_lp_sub_ticks > 0 {
         global_metrics.record_heur_lp(sw.heur_lp_sub_ticks);
     }
-    let h_clk = main_clk.take_delta();
-    global_clock.merge_deltas([h_clk]);
+    global_clock.absorb(main_clk);
 
     let mut improved = false;
     for cand in cands {

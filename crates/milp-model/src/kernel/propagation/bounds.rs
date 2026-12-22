@@ -5,6 +5,7 @@ use num_traits::ToPrimitive as _;
 use milp_core::domain;
 use milp_core::invariant;
 use milp_core::problem::{column, constraint};
+use milp_core::util;
 use milp_exact::number;
 
 use super::activity;
@@ -65,7 +66,7 @@ impl StepOutcome {
 
 /// Converts an element count into clock ops, saturating on (theoretical) overflow.
 pub(super) fn usize_ops(count: usize) -> u64 {
-    u64::try_from(count).unwrap_or(u64::MAX)
+    util::sat_u64(count)
 }
 
 pub(super) fn derive_bound_literal(

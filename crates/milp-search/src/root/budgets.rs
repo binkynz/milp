@@ -1,6 +1,6 @@
 //! Gap scaling, Stage-4 budget ceilings, and incumbent/bound merge helpers.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, problem, util};
 use milp_exact::number;
 use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{metrics, regime};
@@ -86,7 +86,7 @@ pub(super) fn rounding_price_sub(
     weights: clock::FamilyWeights,
 ) -> u64 {
     epoch::TreeRuleCosts::for_model(km, weights)
-        .sweep_call_sub_ticks(u64::try_from(heur::ROUNDING_MODES).unwrap_or(u64::MAX))
+        .sweep_call_sub_ticks(util::sat_u64(heur::ROUNDING_MODES))
 }
 
 /// Pre-cut rounding share: one priced rounding call; its completion is granted separately.

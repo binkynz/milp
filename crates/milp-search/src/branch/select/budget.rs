@@ -1,5 +1,6 @@
 //! Strong-branching work budgets, adaptive probe policies, and ordered index cursor helpers.
 
+use milp_core::util;
 use milp_model::kernel::metrics;
 use milp_model::policy;
 
@@ -87,7 +88,7 @@ pub(super) fn compute_sb_budget_with_context(
     let reliable_count = ctx.total_eligible.saturating_sub(ctx.unreliable_count);
     let rel_denom = ctx.total_integer_cols.max(ctx.total_eligible).max(1);
     let rel_scale_ppm = super::PPM_SCALE.saturating_sub(
-        750_000_u64.saturating_mul(u64::try_from(reliable_count).unwrap_or(u64::MAX))
+        750_000_u64.saturating_mul(util::sat_u64(reliable_count))
             / u64::try_from(rel_denom).unwrap_or(1),
     );
     let target_sb_sub = (effective_lp_sub / 4).max(1);
@@ -210,7 +211,7 @@ pub(super) fn scale_nonzero(base: usize, scale_ppm: u64) -> usize {
     if base == 0 {
         return 0;
     }
-    let scaled = (u128::from(u64::try_from(base).unwrap_or(u64::MAX))
+    let scaled = (u128::from(util::sat_u64(base))
         .saturating_mul(u128::from(scale_ppm))
         .saturating_add(u128::from(super::PPM_SCALE / 2)))
         / u128::from(super::PPM_SCALE);

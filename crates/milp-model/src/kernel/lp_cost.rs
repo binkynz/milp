@@ -5,6 +5,8 @@
 //! later epoch on a reduced model rescales it by the nonzero ratio instead of re-measuring only a
 //! warm re-solve.
 
+use milp_core::util;
+
 /// Measured cold root LP cost, un-starved full-matrix resolve anchor, and model nonzeros.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LpCostRecord {
@@ -21,7 +23,7 @@ impl LpCostRecord {
         Self {
             cold_root_sub_ticks: sub_ticks,
             effective_resolve_sub_ticks: effective_resolve_sub_ticks.max(sub_ticks),
-            cold_root_nnz: u64::try_from(nnz.max(1)).unwrap_or(u64::MAX),
+            cold_root_nnz: util::sat_u64(nnz.max(1)),
         }
     }
 
@@ -45,7 +47,7 @@ impl LpCostRecord {
         if raw == 0 {
             return None;
         }
-        let nnz_u64 = u64::try_from(nnz.max(1)).unwrap_or(u64::MAX);
+        let nnz_u64 = util::sat_u64(nnz.max(1));
         let scaled = u128::from(raw)
             .saturating_mul(u128::from(nnz_u64))
             .checked_div(u128::from(self.cold_root_nnz.max(1)))

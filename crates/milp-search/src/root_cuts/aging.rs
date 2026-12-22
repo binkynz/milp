@@ -84,15 +84,11 @@ pub(super) fn deactivate_stale_cuts_and_age_pool(
     let lp_age = lp_age_override.map_or(base_lp_age, |ov| ov.min(base_lp_age).max(1));
     let pool_age = base_lp_age.saturating_mul(2).max(8);
 
-    det_clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(
-            applied
-                .len()
-                .saturating_add(cut_pool.active_len())
-                .saturating_add(cut_pool.reusable_dormant_len()),
-        )
-        .unwrap_or(u64::MAX),
+    det_clock.record_scan(
+        applied
+            .len()
+            .saturating_add(cut_pool.active_len())
+            .saturating_add(cut_pool.reusable_dormant_len()),
     );
 
     let deactivation =

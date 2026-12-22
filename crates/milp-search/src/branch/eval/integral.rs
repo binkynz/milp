@@ -226,10 +226,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
                 Some(raw) => match rounded_f64_to_i64(raw) {
                     Some(rounded) => rounded,
                     None => {
-                        clock.record(
-                            clock::CounterFamily::Scan,
-                            u64::try_from(scratch.int_vals.len().max(1)).unwrap_or(u64::MAX),
-                        );
+                        clock.record_scan(scratch.int_vals.len().max(1));
                         return Ok(IntegralNodeDisposition::Rejected);
                     }
                 },
@@ -243,10 +240,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
             scratch.int_vals.push(0);
         }
     }
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(scratch.int_vals.len().max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(scratch.int_vals.len().max(1));
     let km = &req.ctx.problems.kernel_model;
 
     let point = if km.num_continuous_cols() > 0 {
@@ -301,10 +295,7 @@ pub(crate) fn evaluate_integral_node_with_scratch(
             return Ok(IntegralNodeDisposition::Rejected);
         }
         let terms = km.level_terms(req.ctx.objective.active_slot);
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(terms.len().max(1));
         if req.held_limits.is_empty()
             && req.ctx.problems.postsolve.is_identity()
             && req

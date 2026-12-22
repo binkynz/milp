@@ -3,6 +3,7 @@
 use num_traits::One as _;
 
 use milp_core::clock;
+use milp_core::util;
 use milp_exact::{linear, number};
 use milp_lp::reconstruct as lp_reconstruct;
 use milp_simplex::bound;
@@ -75,7 +76,7 @@ impl session::LpSession {
         let row_sources = self.row_sources(num_rows);
         let mut system = lp_reconstruct::DirectLinearSystem::with_capacity(basic_count);
         let mut tight_nnz = 0_usize;
-        let mut pending_scan = u64::try_from(num_cols.saturating_add(num_rows)).unwrap_or(u64::MAX);
+        let mut pending_scan = util::sat_u64(num_cols.saturating_add(num_rows));
         let mut scratch_terms: Vec<(usize, i64)> = Vec::new();
         for (r_idx, source) in row_sources.iter().enumerate() {
             let r_u32 = u32::try_from(r_idx).ok()?;
@@ -135,7 +136,7 @@ impl session::LpSession {
                 }
             };
             tight_nnz = tight_nnz.saturating_add(row_nnz);
-            pending_scan = pending_scan.saturating_add(u64::try_from(row_nnz).unwrap_or(u64::MAX));
+            pending_scan = pending_scan.saturating_add(util::sat_u64(row_nnz));
             system.push_row(&scratch_terms, rhs.into_bigint());
         }
         clock.record(clock::CounterFamily::Scan, pending_scan.max(1));
@@ -143,9 +144,7 @@ impl session::LpSession {
             return None;
         }
 
-        let base_ops = u64::try_from(basic_count.saturating_add(tight_nnz))
-            .unwrap_or(u64::MAX)
-            .max(1);
+        let base_ops = util::sat_u64(basic_count.saturating_add(tight_nnz)).max(1);
         let (numerators, common_den) = if basic_count == 0 {
             (Vec::new(), num_bigint::BigInt::one())
         } else {

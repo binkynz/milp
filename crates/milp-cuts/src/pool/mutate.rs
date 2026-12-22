@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use milp_core::row_origin;
+use milp_core::util;
 use milp_model::kernel::cut;
 
 impl super::CutPool {
@@ -32,13 +33,13 @@ impl super::CutPool {
 
     /// Inserts `new_cut` into the pool, deduplicating identical cuts and bumping the slot
     /// generation counter. Returns `None` if pool capacity is exhausted after purging aged entries.
-    pub fn insert(&mut self, new_cut: cut::Cut) -> Option<super::StampedRowRef> {
+    pub fn insert(&mut self, new_cut: cut::Cut) -> Option<row_origin::StampedPoolRef> {
         self.insert_with_mode(new_cut, super::InsertAcceptanceMode::Accepted)
     }
 
     /// Inserts an unselected valid inequality as [`super::PoolEntryState::Dormant`] without
     /// incrementing accepted-family history counters.
-    pub fn insert_dormant(&mut self, new_cut: cut::Cut) -> Option<super::StampedRowRef> {
+    pub fn insert_dormant(&mut self, new_cut: cut::Cut) -> Option<row_origin::StampedPoolRef> {
         self.insert_with_mode(new_cut, super::InsertAcceptanceMode::UnselectedDormant)
     }
 
@@ -46,7 +47,7 @@ impl super::CutPool {
         &mut self,
         new_cut: cut::Cut,
         mode: super::InsertAcceptanceMode,
-    ) -> Option<super::StampedRowRef> {
+    ) -> Option<row_origin::StampedPoolRef> {
         let digest = new_cut.hash().digest;
         if let Some(bucket) = self.digests.by_digest.get(&digest) {
             let new_upper = new_cut.upper();
@@ -60,7 +61,7 @@ impl super::CutPool {
                     && entry.cut.validity() == new_validity
                     && entry.cut.terms() == new_terms
                 {
-                    let stamped = super::StampedRowRef::new(entry.row_ref, entry.generation);
+                    let stamped = row_origin::StampedPoolRef::new(entry.row_ref, entry.generation);
                     if mode == super::InsertAcceptanceMode::Accepted
                         && slot.acceptance == super::InsertAcceptanceMode::UnselectedDormant
                         && let Some(slot_mut) = self.slots.get_mut(slot_usize)
@@ -133,7 +134,7 @@ impl super::CutPool {
         self.meta.active_count = self.meta.active_count.saturating_add(1);
         self.residency.dormant_nnz = self.residency.dormant_nnz.saturating_add(cut_nnz);
 
-        Some(super::StampedRowRef::new(row_ref, slot_gen))
+        Some(row_origin::StampedPoolRef::new(row_ref, slot_gen))
     }
 
     /// Replaces or tightens an existing pool slot in place, bumping its monotonic generation so
@@ -143,7 +144,7 @@ impl super::CutPool {
         &mut self,
         row_ref: row_origin::RowRef,
         updated: cut::Cut,
-    ) -> Option<super::StampedRowRef> {
+    ) -> Option<row_origin::StampedPoolRef> {
         let row_origin::RowRef::Pool(pool_ref) = row_ref else {
             return None;
         };
@@ -201,7 +202,7 @@ impl super::CutPool {
                 .push(slot_u32);
         }
 
-        Some(super::StampedRowRef::new(row_ref, new_gen))
+        Some(row_origin::StampedPoolRef::new(row_ref, new_gen))
     }
 
     /// Evicts `row_ref` from the pool, leaving its slot generation intact for later reuse detection.
@@ -354,7 +355,7 @@ impl super::CutPool {
         if self.total_nnz() <= nnz_cap || self.residency.dormant_ids.is_empty() {
             return 0;
         }
-        let scan_ops = u64::try_from(self.residency.dormant_ids.len()).unwrap_or(u64::MAX);
+        let scan_ops = util::sat_u64(self.residency.dormant_ids.len());
         let mut victims: Vec<(bool, f64, u32, row_origin::RowRef)> = self
             .dormant_iter()
             .filter(|e| !e.sticky && !protected.contains(&e.row_ref))

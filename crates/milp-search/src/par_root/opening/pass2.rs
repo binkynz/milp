@@ -130,8 +130,7 @@ pub(super) fn run_opening_pass2(
         .delta
         .add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
     targets.delta.node_lp_sub_ticks = targets.delta.node_lp_sub_ticks.saturating_add(lp_delta);
-    let lp_clk2 = targets.det_clock.take_delta();
-    targets.global_clock.merge_deltas([lp_clk2]);
+    targets.global_clock.absorb(targets.det_clock);
     best_basis = Some(
         targets
             .primary_lp

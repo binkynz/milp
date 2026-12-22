@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use milp_core::clock;
+use milp_core::{clock, exec};
 use milp_exact::number;
 use milp_simplex::policy as simplex_policy;
 
 use crate::ExactLpRelaxation as _;
+
+mod execution;
 
 fn rat(n: i128, d: i128) -> number::Rational {
     number::Rational::new(n, d).expect("valid rational")
@@ -222,7 +224,10 @@ fn recession_settle_with_pivots_reports_executed_simplex_pivots() {
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     let (verdict, pivots) = crate::recession::settle_with_pivots(
         &mirror,
-        simplex_policy::SimplexPolicy::default(),
+        (
+            simplex_policy::SimplexPolicy::default(),
+            &exec::Execution::Inline,
+        ),
         milp_simplex::solve::Budget::new(milp_simplex::solve::Pivots::new(1000)),
         None,
         &mut clk,

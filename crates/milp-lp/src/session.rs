@@ -16,7 +16,7 @@ mod trail;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use milp_core::{clock, domain, problem, raw, scale as core_scale};
+use milp_core::{clock, domain, exec, problem, raw, scale as core_scale};
 use milp_exact::{integer, number};
 use milp_simplex::{policy as simplex_policy, session as simplex_session};
 
@@ -41,6 +41,7 @@ pub struct ExactLpSession {
     phase: SessionPhase,
     session: simplex_session::Session,
     policy: simplex_policy::SimplexPolicy,
+    execution: exec::Execution,
     model: SessionModel,
     trail: Vec<trail::TrailEntry>,
     next_trail_stamp: u64,
@@ -85,6 +86,7 @@ impl ExactLpSession {
             phase: SessionPhase::Clean,
             session: sess,
             policy,
+            execution: exec::Execution::Inline,
             model,
             trail: Vec::new(),
             next_trail_stamp: 1,
@@ -389,6 +391,22 @@ impl ExactLpSession {
     #[must_use]
     pub const fn policy(&self) -> &simplex_policy::SimplexPolicy {
         &self.policy
+    }
+
+    /// Sets how the two engines racing on a cold solve run: side by side given two or more
+    /// workers, otherwise in turn. Solutions, work and pivots are the same either way.
+    ///
+    /// Every solve asks for a nested executor again, so a session handed to a worker of a running
+    /// epoch solves inline there.
+    pub fn set_execution(&mut self, execution: exec::Execution) {
+        self.execution = execution;
+    }
+
+    // The executor a solve starting on this thread may use: one worker for each racing engine.
+    fn nested_execution(&self) -> exec::Execution {
+        let engines = exec::WorkerCount::new(2).unwrap_or(exec::WorkerCount::ONE);
+
+        self.execution.sub_executor(engines)
     }
 
     /// Returns a read-only borrow of the underlying simplex session.

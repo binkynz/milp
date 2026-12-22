@@ -1,6 +1,6 @@
 //! Stage 4 of Node 0: work-anchored root primal heuristic suite and parallel role dispatch.
 
-use milp_core::{clock, space};
+use milp_core::{clock, space, util};
 use milp_exact::number;
 use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::metrics;
@@ -156,9 +156,8 @@ pub(super) fn run_stage_heuristics(
             let weights = mip_policy.execution.family_weights();
             let rounding_price = budgets::rounding_price_sub(km, weights);
             let sweep_call = epoch::TreeRuleCosts::for_model(km, weights).sweep_call_sub_ticks(1);
-            let constructive_price = sweep_call.saturating_mul(
-                u64::try_from(pass0_rules.len().saturating_sub(1)).unwrap_or(u64::MAX),
-            );
+            let constructive_price =
+                sweep_call.saturating_mul(util::sat_u64(pass0_rules.len().saturating_sub(1)));
             let mut completed_mask = entry.resume.completed_mask;
             let mut stage_used = entry.resume.stage_used;
             let mut stage4_comp_used = entry.resume.comp_used;

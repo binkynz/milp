@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem, proof};
+use milp_core::{clock, exec, problem, proof};
 use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
@@ -84,7 +84,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
     problem: &Arc<problem::Problem>,
     active_level: problem::objective::LevelId,
     held_levels: proof::HeldLevels<'_>,
-    mip_policy: &policy::MipPolicy,
+    config: (&policy::MipPolicy, &exec::Execution),
     warm_basis: Option<&basis::BasisState>,
     run: (
         Option<&clock::CancelToken>,
@@ -92,6 +92,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
         &mut metrics::Metrics,
     ),
 ) -> Result<PureLpResult, search::SearchError> {
+    let (mip_policy, execution) = config;
     let (cancel, global_clock, global_metrics) = run;
     if !problem
         .objectives()
@@ -117,6 +118,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
 
     let lowered = Arc::new(direct::lower_problem(problem)?);
     let mut lp = session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
+    lp.set_execution(execution.clone());
     if active_level.slot() > 0 {
         lp.activate_objective(active_level.slot())?;
     }
@@ -155,6 +157,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
         held_levels,
         lowered: &lowered,
         mip_policy,
+        execution,
         cancel,
         allowance,
     };
@@ -229,6 +232,7 @@ struct Dispatch<'a> {
     held_levels: proof::HeldLevels<'a>,
     lowered: &'a direct::LoweredModel,
     mip_policy: &'a policy::MipPolicy,
+    execution: &'a exec::Execution,
     cancel: Option<&'a clock::CancelToken>,
     allowance: helpers::Allowance,
 }
@@ -260,9 +264,8 @@ fn run_lp(
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::clock;
-    use milp_core::domain;
     use milp_core::problem::{self, builder, column, constraint, objective};
+    use milp_core::{clock, domain, exec};
     use milp_exact::number;
     use milp_model::kernel::metrics;
     use milp_model::policy;
@@ -282,7 +285,7 @@ mod tests {
             problem,
             active_level,
             milp_core::proof::HeldLevels::AllEarlier,
-            mip_policy,
+            (mip_policy, &exec::Execution::Inline),
             warm_basis,
             (cancel, global_clock, global_metrics),
         )

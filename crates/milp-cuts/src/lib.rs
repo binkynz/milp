@@ -23,7 +23,7 @@ pub use control::tree_policy::{TreeCutPolicy, TreeFamilyTracker};
 pub use control::{CutLoopController, CutSchedulerState};
 pub use families::gomory::TableauRowMapping;
 pub use families::gomory::tableau::{TableauRowOrigin, TableauVar};
-pub use pool::{CutPool, PoolEntry, PoolEntryState, StampedRowRef, WorkerCutRecord};
+pub use pool::{CutPool, PoolEntry, PoolEntryState, WorkerCutRecord};
 pub use separator::{
     CutError, CutPassBudget, CutPhase, CutSeparator, CutSink, SeparatorOutcome, SeparatorView,
 };

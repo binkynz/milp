@@ -6,6 +6,7 @@ mod scoring_dominance;
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{column, metadata};
+use milp_core::util;
 use milp_exact::number;
 
 use super::budget;
@@ -24,7 +25,7 @@ impl select::ReliabilitySelector {
         }
         clock.record(
             clock::CounterFamily::Node,
-            u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
+            util::sat_u64(input.candidates.len()),
         );
 
         let eligible = collect_eligible_candidates(&input);

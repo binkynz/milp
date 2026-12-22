@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use milp_core::clock;
+use milp_core::util;
 use milp_simplex::session::snapshot as simplex_snapshot;
 use milp_simplex::{bound, policy as simplex_policy, session as simplex_session, solve};
 
@@ -185,7 +186,7 @@ impl session::LpSession {
     #[must_use]
     pub fn capture_basis(&mut self, capture_weights: basis::CaptureWeights) -> basis::BasisState {
         let cut_refs = self.active_dynamic_cut_refs();
-        let cut_ref_count = u64::try_from(cut_refs.len()).unwrap_or(u64::MAX);
+        let cut_ref_count = util::sat_u64(cut_refs.len());
         let captured =
             basis::BasisState::capture(&self.simplex, capture_weights).with_cut_refs(cut_refs);
         let add = capture_entries(&captured).saturating_add(cut_ref_count);

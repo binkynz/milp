@@ -34,10 +34,10 @@ pub(super) fn fill_optimal_candidates(
             worker.relaxation.lp.basic_mip_columns(),
             out,
         );
-        worker.runtime.clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(num_rows.saturating_add(out.len())).unwrap_or(u64::MAX),
-        );
+        worker
+            .runtime
+            .clock
+            .record_scan(num_rows.saturating_add(out.len()));
         #[cfg(debug_assertions)]
         if num_cols <= 4_096 {
             debug_assert_eq!(
@@ -53,10 +53,7 @@ pub(super) fn fill_optimal_candidates(
             );
         }
     } else {
-        worker.runtime.clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(num_cols).unwrap_or(u64::MAX),
-        );
+        worker.runtime.clock.record_scan(num_cols);
         eval::candidates::fill_fractional_candidates_dense(
             &spec.ctx.problems.problem,
             &worker.relaxation.trail,

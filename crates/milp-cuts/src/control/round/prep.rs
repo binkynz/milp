@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::clock;
 use milp_core::problem::{self, column};
 use milp_core::space::validity;
+use milp_core::util;
 use milp_model::kernel::cut_proof as cp;
 use milp_model::policy;
 
@@ -186,10 +187,7 @@ pub(super) fn base_collect_ops(bases: &[separate::BaseInequality], constraint_co
     bases
         .iter()
         .map(|b| u64::try_from(b.derivation.len().saturating_add(b.rows.len())).unwrap_or(1))
-        .fold(
-            u64::try_from(constraint_count).unwrap_or(u64::MAX),
-            u64::saturating_add,
-        )
+        .fold(util::sat_u64(constraint_count), u64::saturating_add)
 }
 
 // Scan ops for one plain sweep or copy of `bases`: a quarter op per term (contiguous `i128`
@@ -208,7 +206,7 @@ pub(super) fn base_copy_ops(bases: &[separate::BaseInequality]) -> u64 {
 
 // Scan ops for comparing or copying `len` bound-side entries, at the per-column sweep rate.
 pub(super) fn side_sweep_ops(len: usize) -> u64 {
-    u64::try_from(len.div_ceil(8)).unwrap_or(u64::MAX)
+    util::sat_u64(len.div_ceil(8))
 }
 
 #[track_caller]
@@ -349,7 +347,7 @@ pub(super) fn project_facility_bases(
                 .all(|(c, _)| is_unfixed_binary(prob, col_sides, c))
         {
             // The key copy plus the ordered-set insert comparing keys term by term.
-            ops = ops.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(u64::MAX));
+            ops = ops.saturating_add(util::sat_u64(base.derivation.len()));
             let terms: Vec<(column::Id, i128)> = base.derivation.terms().collect();
             seen_keys
                 .entry(base.derivation.upper())
@@ -367,8 +365,7 @@ pub(super) fn project_facility_bases(
         if len < 2 {
             continue;
         }
-        ops = ops
-            .saturating_add(u64::try_from(len.saturating_add(base.rows.len())).unwrap_or(u64::MAX));
+        ops = ops.saturating_add(util::sat_u64(len.saturating_add(base.rows.len())));
         let Some(mut cur_validity) =
             separate::join_validity(base.validity, scope.validity, scope.lineage)
         else {
@@ -386,7 +383,7 @@ pub(super) fn project_facility_bases(
             let col_is_bin = is_unfixed_binary(prob, col_sides, col);
             let mut best_sub: Option<(bool, u128, i128, FacilityVarSub)> = None;
             if let Some(cands) = subs_by_var.get(&col) {
-                ops = ops.saturating_add(u64::try_from(cands.len()).unwrap_or(u64::MAX));
+                ops = ops.saturating_add(util::sat_u64(cands.len()));
                 for &sub in cands {
                     let sign_matches = (coeff < 0 && sub.a_var > 0) || (coeff > 0 && sub.a_var < 0);
                     if !sign_matches || (col_is_bin && coeff > 0) {

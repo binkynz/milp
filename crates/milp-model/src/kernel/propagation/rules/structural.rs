@@ -3,6 +3,7 @@
 use milp_core::clock;
 use milp_core::problem::{column, objective};
 use milp_core::space::node as space_node;
+use milp_core::util;
 
 use super::super::bounds;
 use crate::kernel::{structure, trail};
@@ -81,7 +82,7 @@ impl super::super::Propagation {
                 }
                 clock.record(
                     clock::CounterFamily::Propagation,
-                    u64::try_from(rec.members.len()).unwrap_or(u64::MAX),
+                    util::sat_u64(rec.members.len()),
                 );
                 if !structure::is_valid_at(rec.validity, level, lineage) {
                     continue;

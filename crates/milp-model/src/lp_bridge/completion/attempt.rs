@@ -169,10 +169,7 @@ pub(super) fn run_completion_attempt(
         }
     }
 
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ctx.km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
-    );
+    clock.record_scan(ctx.km.total_nnz().div_ceil(8).max(1));
     match verify::verify_exact_rational_candidate(ctx.km, &full_values, clock) {
         Ok(()) if super::verify_indicators_and_cardinalities_exact(ctx.km, &full_values, clock) => {
             (

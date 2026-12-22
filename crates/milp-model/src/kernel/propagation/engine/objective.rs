@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 
 use milp_core::clock;
 use milp_core::problem::column;
+use milp_core::util;
 use milp_exact::number;
 
 use super::super::bounds;
@@ -70,7 +71,7 @@ impl super::super::Propagation {
                 state::ObjectiveCutoffCache::build(&self.model, level_slot, &self.sync.boxes_cache);
             clock.record(
                 clock::CounterFamily::Propagation,
-                u64::try_from(cache.terms.len().max(1)).unwrap_or(u64::MAX),
+                util::sat_u64(cache.terms.len().max(1)),
             );
             self.activities.objective_cache = Some(cache);
         }
@@ -137,7 +138,7 @@ impl super::super::Propagation {
         }
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(candidates.len().max(1)).unwrap_or(u64::MAX),
+            util::sat_u64(candidates.len().max(1)),
         );
 
         let mut applied = 0_usize;

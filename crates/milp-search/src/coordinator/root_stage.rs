@@ -158,8 +158,7 @@ pub(super) fn run_root_stage_or_resume(
                         cancel,
                         &mut pre_clk,
                     );
-                    let wd = pre_clk.take_delta();
-                    global_clock.merge_deltas([wd]);
+                    global_clock.absorb(&mut pre_clk);
                     if let Some(ref inc_rec) = inc {
                         observer.on_event(&search::SearchEvent::IncumbentAccepted {
                             level: active_level,

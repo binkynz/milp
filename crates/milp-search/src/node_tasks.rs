@@ -83,10 +83,10 @@ impl LazyNodeBoxes {
         self.deltas_start = self.trail_and_deltas.len();
         self.trail_and_deltas
             .extend(deltas.iter().map(|d| (d.column, d.side, d.value)));
-        slot.state.runtime.clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(self.trail_and_deltas.len()).unwrap_or(u64::MAX),
-        );
+        slot.state
+            .runtime
+            .clock
+            .record_scan(self.trail_and_deltas.len());
         if !Arc::ptr_eq(&self.model, model) {
             self.model = Arc::clone(model);
         }
@@ -109,10 +109,7 @@ impl LazyNodeBoxes {
         trail_and_deltas.extend(entries.iter().map(|e| (e.column, e.side, e.applied)));
         let deltas_start = trail_and_deltas.len();
         trail_and_deltas.extend(deltas.iter().map(|d| (d.column, d.side, d.value)));
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(trail_and_deltas.len()).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(trail_and_deltas.len());
         Self {
             model: Arc::clone(model),
             trail_and_deltas,
@@ -141,10 +138,7 @@ impl LazyNodeBoxes {
             .len()
             .saturating_add(self.trail_and_deltas.len())
             .saturating_add(self.global_fixings.len());
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ops).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(ops);
         let ordered = trail_part
             .iter()
             .copied()

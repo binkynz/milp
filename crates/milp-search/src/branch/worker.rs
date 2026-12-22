@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use milp_core::problem::column;
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 use milp_cuts::control as scheduler;
 use milp_model::kernel::{metrics, propagation};
 use milp_model::lp_bridge::{direct, session};
@@ -232,9 +232,7 @@ impl WorkerState {
             // barrier delta push, and the dense worker score.
             self.runtime.clock.record(
                 clock::CounterFamily::Node,
-                u64::try_from(new_bumps.len())
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(4),
+                util::sat_u64(new_bumps.len()).saturating_mul(4),
             );
             self.policies
                 .branch_selector

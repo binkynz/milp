@@ -9,9 +9,9 @@ mod driver;
 mod phases;
 mod prep;
 
-use milp_core::clock;
 use milp_core::problem::objective;
 use milp_core::space::node as space_node;
+use milp_core::{clock, row_origin};
 use milp_model::ablation;
 use milp_model::kernel::cut;
 use milp_model::lp_bridge::{basis, session};
@@ -49,9 +49,9 @@ pub struct CutRoundOutcome {
     /// Newly separated cuts accepted by efficacy, dynamism, orthogonality, and budget filters.
     pub accepted: Vec<cut::Cut>,
     /// Generation-stamped pool handles for newly inserted accepted cuts.
-    pub pool_refs: Vec<pool::StampedRowRef>,
+    pub pool_refs: Vec<row_origin::StampedPoolRef>,
     /// Pre-existing pool cuts violated at the current LP point (`>= min_violation`).
-    pub pool_hits: Vec<pool::StampedRowRef>,
+    pub pool_hits: Vec<row_origin::StampedPoolRef>,
     /// Total deterministic work sub-ticks consumed across pool scan, preparation, separation, and selection.
     pub work_spent: u64,
     /// Per-family generated-cut counts (before cross-family pool selection), indexed by

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem, proof, space};
+use milp_core::{clock, problem, proof, space, util};
 use milp_exact::{number, value};
 use milp_heur::{self as heur, adapter, scheduler, suite};
 use milp_model::kernel::{dive, metrics, regime};
@@ -384,9 +384,7 @@ pub(super) fn run_single_thread_steering_heuristics(
             .filter(|rule| **rule != heur::RuleFamily::FeasibilityJump)
             .count();
         let base_cap = search_cap
-            .saturating_add(
-                setup_sub.saturating_mul(u64::try_from(setup_rules).unwrap_or(u64::MAX)),
-            )
+            .saturating_add(setup_sub.saturating_mul(util::sat_u64(setup_rules)))
             .min(steering_rem);
         let rem_opt = search::remaining_work_sub_ticks(mip_policy, global_clock);
         if rem_opt == Some(0) {
@@ -426,7 +424,7 @@ pub(super) fn run_single_thread_steering_heuristics(
             comp_rem.saturating_sub(sw.heur_lp_sub_ticks.max(spent_h.saturating_sub(base_cap)));
         delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
         delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
-        global_clock.merge_deltas([det_clock.take_delta()]);
+        global_clock.absorb(det_clock);
         for cand in cands {
             let cand_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
             if cand_rem == Some(0) || clock::CancelToken::any_cancelled(cancel) {

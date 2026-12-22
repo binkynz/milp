@@ -29,6 +29,7 @@ pub(super) fn prove_feasibility_along_ray(
         problem,
         active_level,
         mip_policy,
+        execution,
         cancel,
         allowance,
         ..
@@ -108,6 +109,7 @@ pub(super) fn prove_feasibility_along_ray(
     let rel_prob = Arc::new(builder.build().map_err(map_build_err)?);
     let rel_lowered = Arc::new(direct::lower_problem(&rel_prob)?);
     let mut rel_lp = session::LpSession::from_lowered(rel_lowered, mip_policy.lp_bridge);
+    rel_lp.set_execution(execution.clone());
     let plan_rem = allowance
         .cap
         .map(|_| allowance.left(global_clock).sub_ticks());

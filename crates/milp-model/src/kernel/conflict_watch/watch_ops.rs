@@ -4,6 +4,7 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::invariant;
 use milp_core::space::validity;
+use milp_core::util;
 
 use crate::kernel::trail;
 
@@ -97,7 +98,7 @@ impl super::WatchArena {
         }
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(slice.len()).unwrap_or(u64::MAX),
+            util::sat_u64(slice.len()),
         );
 
         let resolve_other = |other: trail::Literal| {

@@ -1,7 +1,7 @@
 //! LP-assisted strong-branching selection loop with probing, caching, dominance, and learning.
 
 use milp_core::problem::column;
-use milp_core::{clock, domain, invariant};
+use milp_core::{clock, domain, invariant, util};
 use milp_exact::number;
 use milp_model::kernel::pseudocost as kpc;
 use milp_simplex::bound;
@@ -124,23 +124,14 @@ impl super::ReliabilitySelector {
         // Eligibility sweep (priority filter, collect, col sort) touches every input candidate;
         // the reliability pass looks up and scores every eligible candidate, mirroring the
         // per-candidate node charge of `select_branch`.
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
-        );
-        clock.record(
-            clock::CounterFamily::Node,
-            u64::try_from(eligible_len).unwrap_or(u64::MAX),
-        );
+        clock.record_scan(input.candidates.len());
+        clock.record(clock::CounterFamily::Node, util::sat_u64(eligible_len));
 
         let total_integer_cols = match self.total_integer_cols {
             Some(count) => count,
             None => {
                 let integrality = &lp.lowered().col_integrality;
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(integrality.len()).unwrap_or(u64::MAX),
-                );
+                clock.record_scan(integrality.len());
                 integrality
                     .iter()
                     .filter(|&&k| k == column::Integrality::Integer)
@@ -503,10 +494,7 @@ impl super::ReliabilitySelector {
             .map(|lc| &lc.spec.0.problems.structure.locks);
         // Final selection pass: one open-bound check plus a probe lookup or pseudocost score
         // per eligible candidate.
-        clock.record(
-            clock::CounterFamily::Node,
-            u64::try_from(eligible_len).unwrap_or(u64::MAX),
-        );
+        clock.record(clock::CounterFamily::Node, util::sat_u64(eligible_len));
 
         let sel_env = probe_eval::CandidateSelectionEnv {
             table: &self.table,

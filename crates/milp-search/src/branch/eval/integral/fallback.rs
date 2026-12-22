@@ -90,10 +90,7 @@ pub fn fallback_branch_rejected_integral(
         }
     }
 
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(prob.columns().len().max(1)).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(prob.columns().len().max(1));
     let mut best_frac: Option<(f64, column::Id)> = None;
     for (col_id, col_def) in prob.columns().iter() {
         if col_def.integrality() != column::Integrality::Integer {

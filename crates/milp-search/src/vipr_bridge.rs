@@ -186,7 +186,7 @@ pub(crate) fn emit_root_vipr_claim(
         Some(&cached_model),
         &mut clk,
     );
-    global_clock.merge_deltas([clk.take_delta()]);
+    global_clock.absorb(&mut clk);
     let claim = match claim_res {
         Ok(claim) => claim,
         Err(cert::ViprError::ProofCapExceeded { .. }) => {
@@ -299,7 +299,7 @@ pub(crate) fn finalize_tree_vipr(
                 &req,
                 &mut leaf_clk,
             );
-            global_clock.merge_deltas([leaf_clk.take_delta()]);
+            global_clock.absorb(&mut leaf_clk);
             let claim = match claim_res {
                 Ok(claim) => claim,
                 Err(cert::ViprError::ProofCapExceeded { .. }) => {

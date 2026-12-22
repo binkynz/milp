@@ -65,10 +65,7 @@ pub(super) fn record_box_build(
         .num_cols()
         .saturating_add(view.bounds.global_fixings.len())
         .saturating_add(node.payload.deltas.len());
-    slot.state.runtime.clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ops).unwrap_or(u64::MAX),
-    );
+    slot.state.runtime.clock.record_scan(ops);
 }
 
 pub(super) fn resolve_tree_heur_relaxation(

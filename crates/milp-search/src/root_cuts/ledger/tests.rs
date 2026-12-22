@@ -1,5 +1,5 @@
 use milp_core::problem::{self, builder, column, constraint, objective};
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, row_origin};
 use milp_cuts::pool;
 use milp_model::kernel::{cut, cut_proof};
 use milp_model::lp_bridge::{basis, session};
@@ -62,7 +62,11 @@ impl Fixture {
         fx
     }
 
-    fn apply(&mut self, col: column::Id, stamped: pool::StampedRowRef) -> basis::DynamicRowId {
+    fn apply(
+        &mut self,
+        col: column::Id,
+        stamped: row_origin::StampedPoolRef,
+    ) -> basis::DynamicRowId {
         let row_id = self
             .lp
             .append_integer_row(&[(col, 1)], domain::Range::AtMost(1))
@@ -97,7 +101,7 @@ impl Fixture {
         *self.cols.get(idx).expect("col")
     }
 
-    fn state(&self, stamped: pool::StampedRowRef) -> Option<pool::PoolEntryState> {
+    fn state(&self, stamped: row_origin::StampedPoolRef) -> Option<pool::PoolEntryState> {
         self.pool.entry(stamped.row_ref).map(pool::PoolEntry::state)
     }
 

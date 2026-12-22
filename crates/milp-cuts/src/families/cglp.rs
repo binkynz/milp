@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use milp_core::problem::column;
 use milp_core::space::validity;
+use milp_core::util;
 use milp_model::kernel::cut_proof;
 use milp_model::kernel::structure;
 
@@ -157,7 +158,7 @@ fn collect_active_rows(
     let mut work = 0_u64;
     let scan_budget = (env.control.budget / 2).max(1);
 
-    let sort_cost = u64::try_from(bases.len().div_ceil(8)).unwrap_or(u64::MAX);
+    let sort_cost = util::sat_u64(bases.len().div_ceil(8));
     let ordered_indices: Vec<usize> = if sort_cost < scan_budget {
         work = work.saturating_add(sort_cost);
         let mut ranked: Vec<(usize, usize)> = bases

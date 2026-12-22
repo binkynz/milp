@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 use milp_core::clock;
 use milp_core::problem;
 use milp_core::space::{self, validity};
+use milp_core::util;
 use milp_cuts::control::{self as scheduler, round};
 use milp_cuts::env as separate;
 use milp_cuts::{exact, pool, settings};
@@ -117,16 +118,16 @@ pub(crate) fn run_node_cut_round_with_controller(
         // active entry cloned with its terms, all dynamic cut slots, and active dynamic cut nnz.
         let cloned_terms = active_entries
             .iter()
-            .map(|entry| u64::try_from(entry.cut().terms().len()).unwrap_or(u64::MAX))
+            .map(|entry| util::sat_u64(entry.cut().terms().len()))
             .fold(0_u64, u64::saturating_add);
         let setup_scanned = [
-            u64::try_from(col_sides.len()).unwrap_or(u64::MAX),
-            u64::try_from(row_sides.len()).unwrap_or(u64::MAX),
+            util::sat_u64(col_sides.len()),
+            util::sat_u64(row_sides.len()),
             pool_scanned,
-            u64::try_from(active_entries.len()).unwrap_or(u64::MAX),
+            util::sat_u64(active_entries.len()),
             cloned_terms,
-            u64::try_from(dyn_total_slots).unwrap_or(u64::MAX),
-            u64::try_from(dyn_rows_nnz).unwrap_or(u64::MAX),
+            util::sat_u64(dyn_total_slots),
+            util::sat_u64(dyn_rows_nnz),
         ]
         .into_iter()
         .fold(0_u64, u64::saturating_add);

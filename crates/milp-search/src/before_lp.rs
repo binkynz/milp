@@ -44,7 +44,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, exec, problem};
+use milp_core::{clock, domain, exec, problem, util};
 use milp_exact::number;
 use milp_heur::{self as heur, adapter, scheduler};
 use milp_model::kernel::{metrics, propagation, trail};
@@ -297,12 +297,12 @@ impl BeforeLpGate {
         }
         // Exact integer count (not the per-mille density, which rounds a handful of integer
         // columns in a large continuous model down to zero).
-        let integers = u64::try_from(km.num_integer_cols()).unwrap_or(u64::MAX);
+        let integers = util::sat_u64(km.num_integer_cols());
         if integers == 0 {
             return GateDecision::Skip;
         }
 
-        let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
+        let nnz = util::sat_u64(km.total_nnz());
         let raw_prop = gate_policy.propagation.sub_ticks(nnz, integers).max(1);
         let raw_stage_sum = PreLpStage::CANONICAL
             .iter()
@@ -454,10 +454,7 @@ impl BeforeLpGate {
                 propagation::PropagateOutcome::Consistent { .. }
                 | propagation::PropagateOutcome::BudgetExpired { .. } => {
                     let entries = root_trail.entries();
-                    main_clk.record(
-                        clock::CounterFamily::Scan,
-                        u64::try_from(entries.len()).unwrap_or(u64::MAX),
-                    );
+                    main_clk.record_scan(entries.len());
                     for entry in entries {
                         if let Some(col_spec) = km.columns().get(entry.column.slot())
                             && col_spec.integrality == problem::column::Integrality::Integer
@@ -473,7 +470,7 @@ impl BeforeLpGate {
             (out, fixings)
         };
         let mut pipeline_spent = main_clk.spent_sub_ticks();
-        global_clock.merge_deltas([main_clk.take_delta()]);
+        global_clock.absorb(&mut main_clk);
         let root_prop = match prop_res {
             propagation::PropagateOutcome::Invariant(err) => {
                 return Err(search::SearchError::Invariant { detail: err });
@@ -666,7 +663,7 @@ impl BeforeLpGate {
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::{clock, domain, exec, problem};
+    use milp_core::{clock, domain, exec, problem, util};
     use milp_heur::scheduler;
     use milp_model::kernel::{metrics, model};
     use milp_model::policy;
@@ -1620,8 +1617,8 @@ mod tests {
             assert_eq!(p1.stages, p4.stages);
             assert_eq!(p1.propagation_sub_ticks, p4.propagation_sub_ticks);
             assert!(p1.propagation_sub_ticks <= early_cap_sub);
-            let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
-            let integers = u64::try_from(km.num_integer_cols()).unwrap_or(u64::MAX);
+            let nnz = util::sat_u64(km.total_nnz());
+            let integers = util::sat_u64(km.num_integer_cols());
             let clipped = p1.stages.iter().any(|s| {
                 s.stage != before_lp::PreLpStage::WalkRepair
                     && s.limit_sub_ticks < s.stage.limit(&gate).sub_ticks(nnz, integers)
@@ -1657,8 +1654,8 @@ mod tests {
                     let raw_walk = gate
                         .walk_repair
                         .sub_ticks(
-                            u64::try_from(km.total_nnz()).unwrap_or(u64::MAX),
-                            u64::try_from(km.num_integer_cols()).unwrap_or(u64::MAX),
+                            util::sat_u64(km.total_nnz()),
+                            util::sat_u64(km.num_integer_cols()),
                         )
                         .max(1);
                     assert!(stage_plan.limit_sub_ticks <= cap_sub);
@@ -1673,8 +1670,8 @@ mod tests {
                         .stage
                         .limit(&gate)
                         .sub_ticks(
-                            u64::try_from(km.total_nnz()).unwrap_or(u64::MAX),
-                            u64::try_from(km.num_integer_cols()).unwrap_or(u64::MAX),
+                            util::sat_u64(km.total_nnz()),
+                            util::sat_u64(km.num_integer_cols()),
                         )
                         .max(1);
                     assert!(

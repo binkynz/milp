@@ -3,6 +3,7 @@
 
 use milp_core::clock;
 use milp_core::problem::column;
+use milp_core::util;
 use milp_model::ablation;
 use milp_model::kernel::cut;
 
@@ -113,7 +114,7 @@ pub(in crate::control::round) fn classify_round_families(
     let col_scan_ops = u64::try_from(total_cols)
         .unwrap_or(0)
         .div_ceil(8)
-        .saturating_add(u64::try_from(nonunit_scanned.div_ceil(4)).unwrap_or(u64::MAX));
+        .saturating_add(util::sat_u64(nonunit_scanned.div_ceil(4)));
     prep::charge_round_work(clock, clock::CounterFamily::Scan, col_scan_ops, work_spent);
     let int_ratio_ppm = int_cols
         .saturating_mul(1_000_000)

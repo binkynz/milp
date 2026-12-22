@@ -127,7 +127,7 @@ pub(super) fn run_parallel_rounds(
             heur_scheduler: Box::new(heur_scheduler.clone()),
         });
 
-        let solve_id = exec::SolveId::new(u64::from(round_idx) + 1);
+        let solve_id = search::next_solve_id(execution);
         let env_ref = Arc::clone(&env);
         let roles_ref = Arc::new(role_plan);
         let cancel_owned = cancel.cloned();
@@ -525,7 +525,7 @@ mod tests {
         let mut clk0 =
             clock::DetClock::new(clock::WorkerId::MAIN, zero_pol.execution.family_weights());
         clk0.record(clock::CounterFamily::Scan, 1);
-        exhausted_global.merge_deltas([clk0.take_delta()]);
+        exhausted_global.absorb(&mut clk0);
         let mut det0 =
             clock::DetClock::new(clock::WorkerId::MAIN, zero_pol.execution.family_weights());
         let mut delta0 = metrics::MetricsDelta::new();

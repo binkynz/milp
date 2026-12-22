@@ -359,8 +359,7 @@ pub(crate) fn polish_root_lp_dual_bound(
     if spent > 0 {
         delta.add_phase_sub_ticks(metrics::Phase::RootLp, spent);
         delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(spent);
-        let d = det_clock.take_delta();
-        global_clock.merge_deltas([d]);
+        global_clock.absorb(det_clock);
     }
     pol.apply_monotone(root_lb);
 }
@@ -485,7 +484,7 @@ mod tests {
         let mut seed_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
         seed_clk.record(clock::CounterFamily::Scan, 1);
-        global_clock.merge_deltas([seed_clk.take_delta()]);
+        global_clock.absorb(&mut seed_clk);
         let lctx = super::super::CutLoopCtx {
             ctx: &ctx,
             mip_policy: &mip,

@@ -1,7 +1,7 @@
 //! Worker pseudocost, conflict/inference score updates, and paused-node construction.
 
 use milp_core::problem::column;
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, util};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::{conflict, metrics, model, structure, trail as kernel_trail};
@@ -310,10 +310,7 @@ pub(super) fn populate_inference_gains(
     if cands.is_empty() {
         return;
     }
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(cands.len()).unwrap_or(u64::MAX),
-    );
+    clock.record_scan(cands.len());
     let mut struct_max = 0_usize;
     for cand in cands.iter() {
         let links = st
@@ -342,7 +339,7 @@ pub(super) fn populate_inference_gains(
                 .len()
                 .saturating_add(st.cliques.cliques_of(col_id).len())
                 .saturating_add(km.literal_indicator_slots(col_id).len());
-            let scaled = (u128::from(u64::try_from(struct_links).unwrap_or(u64::MAX))
+            let scaled = (u128::from(util::sat_u64(struct_links))
                 * u128::from(INFER_STRUCT_CAP_PPM))
                 / u128::from(u64::try_from(struct_max).unwrap_or(1));
 

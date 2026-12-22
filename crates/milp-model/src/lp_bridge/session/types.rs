@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use milp_core::{domain, problem};
+use milp_core::{domain, problem, row_origin};
 use milp_exact::value;
 use milp_simplex::{bound, session as simplex_session, solve};
 
@@ -93,6 +93,8 @@ impl std::fmt::Display for InvalidObjectiveDisplay {
 pub struct ActiveDynamicCutRow<'a> {
     /// Dynamic row identifier inside the working LP.
     pub row_id: basis::DynamicRowId,
+    /// Origin reference attached with [`super::LpSession::set_dynamic_cut_ref`].
+    pub row_ref: Option<row_origin::RowRef>,
     /// Original-column sparse terms `(col, coeff)`.
     pub terms: &'a [(problem::column::Id, i64)],
     /// Exact activity bounds for the dynamic row.

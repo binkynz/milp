@@ -6,6 +6,7 @@ use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
+use milp_core::util;
 use milp_model::kernel::{cut_proof as cp, structure};
 
 use crate::env;
@@ -150,9 +151,7 @@ impl DerivedVubIndex {
                 // One ordered-map probe or insert plus the scaled premise rows copied into it;
                 // a pair the remaining budget cannot pay for ends the build, keeping the pairs
                 // already recorded, so the meter never passes its budget.
-                let record_ops = u64::try_from(scaled_rows.len())
-                    .unwrap_or(u64::MAX)
-                    .saturating_add(1);
+                let record_ops = util::sat_u64(scaled_rows.len()).saturating_add(1);
                 if meter.work.saturating_add(record_ops) > meter.budget {
                     break 'bases;
                 }
@@ -269,9 +268,7 @@ impl DerivedVubIndex {
                     // meter charges for its other passes; the lookup below rides on the
                     // per-record charge above, like the premise lookup beside it.
                     let existing_entries = self.table.entries_of(vub.variable);
-                    *work = work.saturating_add(
-                        u64::try_from(existing_entries.len().div_ceil(8)).unwrap_or(u64::MAX),
-                    );
+                    *work = work.saturating_add(util::sat_u64(existing_entries.len().div_ceil(8)));
                     for existing in existing_entries {
                         held.entry((
                             existing.variable,

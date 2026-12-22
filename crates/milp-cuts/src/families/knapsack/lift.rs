@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use milp_core::domain;
 use milp_core::space::validity;
+use milp_core::util;
 use milp_model::kernel::{cut, cut_proof as cp, structure};
 
 use crate::{env as separate, exact};
@@ -238,16 +239,13 @@ pub(super) fn lift_cover(
     // terms, the premise copies into the proof, and one finalisation sweep.
     *work = work
         .saturating_add(exact::merge_ops(lifted.len()))
-        .saturating_add(u64::try_from(lifted.len()).unwrap_or(u64::MAX))
-        .saturating_add(
-            u64::try_from(
-                knapsack
-                    .row_premises
-                    .len()
-                    .saturating_add(knapsack.bound_premises.len()),
-            )
-            .unwrap_or(u64::MAX),
-        );
+        .saturating_add(util::sat_u64(lifted.len()))
+        .saturating_add(util::sat_u64(
+            knapsack
+                .row_premises
+                .len()
+                .saturating_add(knapsack.bound_premises.len()),
+        ));
     build_knapsack_cut(
         env,
         &knapsack.row_premises,
@@ -335,7 +333,7 @@ pub(super) fn dp_up_lift(
 
 // One op per 8 table slots swept, the rate of the other plain sweeps in the separators.
 fn dp_scan_ops(len: usize) -> u64 {
-    u64::try_from(len.div_ceil(8).max(1)).unwrap_or(u64::MAX)
+    util::sat_u64(len.div_ceil(8).max(1))
 }
 
 // Inserts an item of lifted coefficient `step` into a table that stores only reachable indices,

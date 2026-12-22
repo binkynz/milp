@@ -77,7 +77,7 @@ fn deferred_root_polish_lifts_near_integer_bound_once_incumbent_enters_window() 
     let coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
         mip_policy,
         frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
-        cut_pool: super::pool::CutPool::with_capacity(64),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(64),
         fixings: branch::reduced_costs::GlobalFixingTable::default(),
         incumbent: None,
         incumbent_kernel_pool: Vec::new(),
@@ -246,7 +246,7 @@ fn deferred_root_polish_aborts_on_crossed_delta_without_updating_dual_bound() {
     let coord = super::commit::CoordinatorState::new(super::commit::CoordinatorInit {
         mip_policy,
         frontier: branch::store::FrontierQueue::new(mip_policy.branch.node_selection),
-        cut_pool: super::pool::CutPool::with_capacity(64),
+        cut_pool: milp_cuts::pool::CutPool::with_capacity(64),
         fixings: branch::reduced_costs::GlobalFixingTable::default(),
         incumbent: Some(inc),
         incumbent_kernel_pool: Vec::new(),
