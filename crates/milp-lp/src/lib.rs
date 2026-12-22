@@ -391,3 +391,9 @@ pub(crate) fn map_simplex_invariant_err(err: simplex_session::InvariantError) ->
         detail: err.to_string(),
     }
 }
+
+pub(crate) fn map_engine_invariant_err(err: milp_core::invariant::Error) -> LpError {
+    LpError::Simplex {
+        detail: err.to_string(),
+    }
+}

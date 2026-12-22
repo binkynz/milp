@@ -160,7 +160,7 @@ impl ExactScaler {
         let snapped_owner;
         let working = match self.policy {
             ScalePolicy::Snap => {
-                snapped_owner = exact::snap_raw_model(model, self.snap_digits, abort)?;
+                snapped_owner = exact::snap::snap_raw_model(model, self.snap_digits, abort)?;
                 &snapped_owner
             }
             ScalePolicy::Exact | ScalePolicy::Compat(_) => model,

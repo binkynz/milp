@@ -168,10 +168,7 @@ impl super::ExactLpSession {
                 let candidate_ray = if has_steered_side {
                     let mirror = self.model.as_view();
                     let ray_start = clk.spent_sub_ticks();
-                    let direct_ray = recession::extract_unbounded_ray_mirror(&mirror, &view)
-                        .map_err(|err| crate::LpError::Simplex {
-                            detail: err.to_string(),
-                        })?;
+                    let direct_ray = recession::extract_unbounded_ray_mirror(&mirror, &view)?;
                     let needs_recession = direct_ray.is_none() && recession::rests_outward(&view);
                     let solve_pivots = self.session.counters().pivots.saturating_sub(pivots_before);
                     call_budget.record_pivots(solve_pivots);
@@ -185,7 +182,8 @@ impl super::ExactLpSession {
                                     ray_b,
                                     cancel,
                                     clk,
-                                );
+                                )
+                                .map_err(crate::map_engine_invariant_err)?;
                                 self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
                                 call_budget.record_pivots(rec_pivots);
                                 match verdict {
@@ -294,7 +292,8 @@ impl super::ExactLpSession {
                     let mirror = self.model.as_view();
                     let ray_start = clk.spent_sub_ticks();
                     let (ray, rec_pivots) =
-                        recession::ray(&mirror, self.policy, ray_b, cancel, clk);
+                        recession::ray(&mirror, self.policy, ray_b, cancel, clk)
+                            .map_err(crate::map_engine_invariant_err)?;
                     self.pivots_offset = self.pivots_offset.saturating_add(rec_pivots);
                     call_budget.record_pivots(rec_pivots);
                     call_budget.record_work(clk.spent_sub_ticks().saturating_sub(ray_start));

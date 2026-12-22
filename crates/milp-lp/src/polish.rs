@@ -241,11 +241,7 @@ fn run_polish_ladder(
                         == simplex_solve::solution::VertexConfirmation::Confirmed
                     && let Some(mirror) = ctx.mirror
                 {
-                    recession::extract_unbounded_ray_mirror(mirror, &view).map_err(|err| {
-                        crate::LpError::Simplex {
-                            detail: err.to_string(),
-                        }
-                    })?
+                    recession::extract_unbounded_ray_mirror(mirror, &view)?
                 } else {
                     None
                 };

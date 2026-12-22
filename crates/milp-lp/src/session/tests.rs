@@ -226,7 +226,8 @@ fn recession_settle_with_pivots_reports_executed_simplex_pivots() {
         milp_simplex::solve::Budget::new(milp_simplex::solve::Pivots::new(1000)),
         None,
         &mut clk,
-    );
+    )
+    .expect("bounded free recession settle");
     assert_eq!(verdict, crate::recession::RecessionVerdict::Bounded);
     assert!(
         pivots > 0,

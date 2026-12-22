@@ -431,12 +431,10 @@ fn reduced_has_unbounded_indicator(
         col_ids: &reduced.col_ids,
     };
 
-    Ok(recession::extract_unbounded_ray_mirror(&red_mirror, view)
-        .map_err(|err| crate::LpError::Simplex {
-            detail: err.to_string(),
-        })?
-        .is_some()
-        || recession::rests_outward(view))
+    Ok(
+        recession::extract_unbounded_ray_mirror(&red_mirror, view)?.is_some()
+            || recession::rests_outward(view),
+    )
 }
 
 fn build_presolved_optimal_solution(

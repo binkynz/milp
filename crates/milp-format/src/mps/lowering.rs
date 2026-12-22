@@ -439,14 +439,14 @@ impl mps::Mps {
 
     /// Reconstructs a canonical [`mps::Mps`] model from a [`core_problem::Problem`].
     pub fn from_problem(problem: &core_problem::Problem) -> Result<mps::Mps, mps::MpsProblemError> {
-        raw::from_problem_with_labels(problem, None, None)
+        raw::problem::from_problem_with_labels(problem, None, None)
     }
 
     /// Reconstructs a canonical [`mps::Mps`] model from a [`metadata::Labelled`] problem.
     pub fn from_labelled_problem(
         labelled: &metadata::Labelled<String, String>,
     ) -> Result<mps::Mps, mps::MpsProblemError> {
-        raw::from_labelled_problem(labelled)
+        raw::problem::from_labelled_problem(labelled)
     }
 
     fn by_row(entries: &[mps::Entry], rows: usize) -> Vec<Option<decimal::Decimal>> {
