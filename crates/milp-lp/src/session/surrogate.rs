@@ -101,7 +101,7 @@ impl super::ExactLpSession {
             };
             let needs_polish = !matches!(phase, FeasPhase::ConfirmedOptimal) || {
                 let snap = feas_sess.basis(simplex_session::snapshot::Weights::Drop);
-                reconstruct::reconstruct_basis_exact(&verify_target, &feas_sess, &snap, cancel)
+                reconstruct::reconstruct_basis_deferred(&verify_target, &feas_sess, &snap, cancel)
                     .is_none()
             };
             if needs_polish {
@@ -279,11 +279,11 @@ impl super::ExactLpSession {
                 };
                 let snap = rel_sess.basis(simplex_session::snapshot::Weights::Drop);
                 let Some(recon) =
-                    reconstruct::reconstruct_basis_exact(&target, &rel_sess, &snap, cancel)
+                    reconstruct::reconstruct_basis_deferred(&target, &rel_sess, &snap, cancel)
                 else {
                     return Ok(None);
                 };
-                let base_vals: Vec<num_rational::BigRational> = match recon.primal {
+                let base_vals: Vec<num_rational::BigRational> = match recon.primal.into_scaled()? {
                     verify::PrimalCheck::Exact { scaled_primals, .. } => scaled_primals
                         .into_iter()
                         .map(number::Rational::into_big_rational)

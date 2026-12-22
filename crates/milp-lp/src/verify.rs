@@ -4,10 +4,11 @@
 //! exact dual-bound evaluation, and rational linear row validation using a shared `GcdScratch`
 //! buffer to amortize denominator reductions.
 
-mod dual;
+pub(crate) mod dual;
 pub(crate) mod primal;
 #[cfg(test)]
 mod tests;
+pub(crate) mod unscale;
 
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 

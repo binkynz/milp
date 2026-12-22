@@ -227,7 +227,11 @@ pub(crate) fn settle_with_pivots(
     };
 
     let pivots = sess.counters().pivots;
-    let (values, objective) = match reconstructed.primal {
+    let (values, objective) = match reconstructed
+        .primal
+        .into_scaled()
+        .map_err(|_| invariant::Error::new(&"recession::into_scaled"))?
+    {
         verify::PrimalCheck::Exact {
             scaled_primals,
             objective_min,

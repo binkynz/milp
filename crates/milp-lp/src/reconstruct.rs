@@ -5,6 +5,8 @@
 //! both solvers.
 
 mod fallback;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 
@@ -267,28 +269,36 @@ pub fn solve_dual_basis_system(
     )
 }
 
-/// Reconstructs and verifies exact primal and dual basis solutions (`B x_B = rhs`, `B^T y_N = c_B`)
-/// with unlimited sparse Markowitz fallback.
+/// Unreduced exact primal-dual basis witness deferring GCD reduction until both checks pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeferredBasis {
+    /// Unreduced verified primal witness.
+    pub(crate) primal: verify::unscale::DeferredPrimal,
+    /// Unreduced verified dual witness.
+    pub(crate) duals: verify::dual::DeferredDuals,
+}
+
+/// Reconstructs and verifies exact primal and dual basis solutions without running `FixedDenomGcd`.
 #[must_use]
-pub(crate) fn reconstruct_basis_exact(
+pub(crate) fn reconstruct_basis_deferred(
     target: &VerifyTarget<'_>,
     sess: &simplex_session::Session,
     basis_snap: &simplex_session::snapshot::Snapshot,
     abort: Option<&clock::CancelToken>,
-) -> Option<ReconstructedBasis> {
-    reconstruct_basis_exact_with_limit(target, sess, basis_snap, linear::Limit::Unlimited, abort)
+) -> Option<DeferredBasis> {
+    reconstruct_basis_deferred_with_limit(target, sess, basis_snap, linear::Limit::Unlimited, abort)
 }
 
-/// Reconstructs and verifies exact primal and dual basis solutions (`B x_B = rhs`, `B^T y_N = c_B`)
-/// with configurable Markowitz fallback `limit` and cooperative `abort`.
+/// Reconstructs and verifies exact primal and dual basis solutions with configurable Markowitz
+/// fallback `limit` and cooperative `abort`, keeping unreduced numerators and denominators.
 #[must_use]
-pub(crate) fn reconstruct_basis_exact_with_limit(
+pub(crate) fn reconstruct_basis_deferred_with_limit(
     target: &VerifyTarget<'_>,
     sess: &simplex_session::Session,
     basis_snap: &simplex_session::snapshot::Snapshot,
     limit: linear::Limit,
     abort: Option<&clock::CancelToken>,
-) -> Option<ReconstructedBasis> {
+) -> Option<DeferredBasis> {
     if target.col_ids.len() != target.prime_bounds.len()
         || target.costs_min.len() != target.prime_bounds.len()
         || target.rows.len() != target.row_ids.len()
@@ -401,14 +411,22 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
 
     let k = basic_cols.len();
     if k != nonbasic_rows.len() {
-        return fallback::reconstruct_rational_fallback(&ctx, &nonbasic_vals, limit, abort);
+        return fallback::reconstruct_rational_fallback_deferred(
+            &ctx,
+            &nonbasic_vals,
+            limit,
+            abort,
+        );
     }
 
     if k == 0 {
         let one = num_bigint::BigInt::one();
-        let (duals_min, reduced_costs_min) =
-            unpack_dual_check(verify::verify_duals(&ctx, &[], &one)?);
-        let primal = verify::verify_primals(&ctx, &nonbasic_vals, &[], &one).or_else(|| {
+        let duals = verify::dual::verify_duals_deferred(&ctx, &[], &one)?;
+        let (vals, obj) = if let Some(obj) =
+            verify::primal::verify_primals_deferred(&ctx, &nonbasic_vals, &[], &one)
+        {
+            (nonbasic_vals, obj)
+        } else {
             if singly_steered || !doubly_steered_nonzero {
                 return None;
             }
@@ -417,13 +435,11 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
                 &col_statuses,
                 verify::SteeringMode::AllowSteered,
             )?;
-            verify::verify_primals(&ctx, &steered, &[], &one)
-        })?;
-        return Some(ReconstructedBasis {
-            primal,
-            duals_min,
-            reduced_costs_min,
-        });
+            let obj = verify::primal::verify_primals_deferred(&ctx, &steered, &[], &one)?;
+            (steered, obj)
+        };
+        let primal = pack_deferred_primal(vals, col_to_basic, Vec::new(), one, obj);
+        return Some(DeferredBasis { primal, duals });
     }
 
     let NonbasicRhs {
@@ -458,15 +474,14 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
     verify::normalize_positive_den(&mut x_b_nums, &mut x_den);
     verify::normalize_positive_den(&mut y_n_nums, &mut y_den);
 
-    let (duals_min, reduced_costs_min) =
-        unpack_dual_check(verify::verify_duals(&ctx, &y_n_nums, &y_den)?);
+    // Check dual signs first without running `FixedDenomGcd` reduction.
+    let duals = verify::dual::verify_duals_deferred(&ctx, &y_n_nums, &y_den)?;
 
-    if let Some(primal) = verify::verify_primals(&ctx, &nonbasic_vals, &x_b_nums, &x_den) {
-        return Some(ReconstructedBasis {
-            primal,
-            duals_min,
-            reduced_costs_min,
-        });
+    if let Some(obj) =
+        verify::primal::verify_primals_deferred(&ctx, &nonbasic_vals, &x_b_nums, &x_den)
+    {
+        let primal = pack_deferred_primal(nonbasic_vals, col_to_basic, x_b_nums, x_den, obj);
+        return Some(DeferredBasis { primal, duals });
     }
 
     if !singly_steered && doubly_steered_nonzero {
@@ -488,25 +503,45 @@ pub(crate) fn reconstruct_basis_exact_with_limit(
         let solved = solve_primal_basis_system(k, &primal_rows, &steered_rhs, limit, abort)?;
         let (mut x2_nums, mut x2_den) = solved.solution;
         verify::normalize_positive_den(&mut x2_nums, &mut x2_den);
-        if let Some(primal) = verify::verify_primals(&ctx, &steered_vals, &x2_nums, &x2_den) {
-            return Some(ReconstructedBasis {
-                primal,
-                duals_min,
-                reduced_costs_min,
-            });
+        if let Some(obj) =
+            verify::primal::verify_primals_deferred(&ctx, &steered_vals, &x2_nums, &x2_den)
+        {
+            let primal = pack_deferred_primal(steered_vals, col_to_basic, x2_nums, x2_den, obj);
+            return Some(DeferredBasis { primal, duals });
         }
     }
 
     None
 }
 
-fn unpack_dual_check(check: verify::DualCheck) -> (Vec<number::Rational>, Vec<number::Rational>) {
-    match check {
-        verify::DualCheck::Exact {
-            duals_min,
-            reduced_costs_min,
-        } => (duals_min, reduced_costs_min),
-        verify::DualCheck::VerifiedOnly => (Vec::new(), Vec::new()),
+fn pack_deferred_primal(
+    nonbasic_vals: Vec<i64>,
+    col_to_basic: Vec<u32>,
+    x_b_nums: Vec<num_bigint::BigInt>,
+    x_den: num_bigint::BigInt,
+    obj: verify::primal::DeferredPrimalObj,
+) -> verify::unscale::DeferredPrimal {
+    match obj {
+        verify::primal::DeferredPrimalObj::Small {
+            x_b_nums: x_small,
+            x_den: den_small,
+            objective_min_num,
+        } => verify::unscale::DeferredPrimal::Small {
+            nonbasic_vals,
+            col_to_basic,
+            x_b_nums: x_small,
+            objective_min_num,
+            x_den: den_small,
+        },
+        verify::primal::DeferredPrimalObj::Big { objective_min_num } => {
+            verify::unscale::DeferredPrimal::Big {
+                nonbasic_vals,
+                col_to_basic,
+                x_b_nums,
+                objective_min_num,
+                x_den,
+            }
+        }
     }
 }
 

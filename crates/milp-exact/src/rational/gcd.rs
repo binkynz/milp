@@ -149,7 +149,7 @@ fn trim_limbs(limbs: &mut Vec<u64>) {
     }
 }
 
-pub(super) fn load_shifted_limbs(val: &num_bigint::BigUint, shift: u64, out: &mut Vec<u64>) {
+pub(crate) fn load_shifted_limbs(val: &num_bigint::BigUint, shift: u64, out: &mut Vec<u64>) {
     out.clear();
     let word_shift = usize::try_from(shift / 64).unwrap_or(usize::MAX);
     let bit_shift = u32::try_from(shift % 64).unwrap_or(0);
@@ -205,7 +205,7 @@ fn strip_trailing_zeros_limbs(limbs: &mut Vec<u64>) {
 }
 
 #[inline]
-pub(super) fn limbs_bit_len(limbs: &[u64]) -> u64 {
+pub(crate) fn limbs_bit_len(limbs: &[u64]) -> u64 {
     let Some(&top) = limbs.last() else {
         return 0;
     };
@@ -216,7 +216,7 @@ pub(super) fn limbs_bit_len(limbs: &[u64]) -> u64 {
 }
 
 #[inline]
-pub(super) fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
+pub(crate) fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
     a.len()
         .cmp(&b.len())
         .then_with(|| a.iter().rev().cmp(b.iter().rev()))
@@ -234,7 +234,7 @@ fn limbs_to_u128(limbs: &[u64]) -> u128 {
     u128::from(lo) | (u128::from(hi) << 64)
 }
 
-pub(super) fn limbs_to_biguint(limbs: &[u64]) -> num_bigint::BigUint {
+pub(crate) fn limbs_to_biguint(limbs: &[u64]) -> num_bigint::BigUint {
     if limbs.is_empty() {
         return num_bigint::BigUint::zero();
     }
@@ -266,7 +266,7 @@ fn lehmer_cofactors_limbs(a: &[u64], b: &[u64], a_bits: u64) -> Option<LehmerMat
     lehmer_cofactors_limbs_inner(a, b, a_bits, None)
 }
 
-pub(super) fn lehmer_cofactors_limbs_bounded(
+pub(crate) fn lehmer_cofactors_limbs_bounded(
     a: &[u64],
     b: &[u64],
     a_bits: u64,
@@ -386,7 +386,7 @@ fn lehmer_cofactors_limbs_inner(
     })
 }
 
-pub(super) fn fused_add_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
+pub(crate) fn fused_add_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
     out.clear();
     let n = x.len().max(y.len());
     out.reserve(n.saturating_add(2));
@@ -416,7 +416,7 @@ pub(super) fn fused_add_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &
     trim_limbs(out);
 }
 
-pub(super) fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
+pub(crate) fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
     out.clear();
     let n = x.len().max(y.len());
     out.reserve(n.saturating_add(1));

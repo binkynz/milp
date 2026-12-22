@@ -452,7 +452,8 @@ fn verify_duals_big_covers_nonzero_rc_for_zero_unit_and_extreme_costs() {
         need_duals: super::NeedDuals::ScaledOnly,
     };
     assert_eq!(
-        super::dual::verify_duals_big(&ctx_scaled, &y_nums, &y_den),
+        super::dual::verify_duals_big_deferred(&ctx_scaled, &y_nums, &y_den)
+            .and_then(|d| d.materialize(ctx_scaled.rows.len())),
         Some(super::DualCheck::VerifiedOnly)
     );
 
@@ -463,7 +464,9 @@ fn verify_duals_big_covers_nonzero_rc_for_zero_unit_and_extreme_costs() {
     let super::DualCheck::Exact {
         duals_min,
         reduced_costs_min,
-    } = super::dual::verify_duals_big(&ctx_yes, &y_nums, &y_den).expect("exact duals valid")
+    } = super::dual::verify_duals_big_deferred(&ctx_yes, &y_nums, &y_den)
+        .and_then(|d| d.materialize(ctx_yes.rows.len()))
+        .expect("exact duals valid")
     else {
         panic!("expected exact dual check");
     };
@@ -499,7 +502,7 @@ fn verify_duals_big_covers_nonzero_rc_for_zero_unit_and_extreme_costs() {
         col_statuses: &bad_statuses,
         ..ctx_scaled
     };
-    assert!(super::dual::verify_duals_big(&ctx_bad, &y_nums, &y_den).is_none());
+    assert!(super::dual::verify_duals_big_deferred(&ctx_bad, &y_nums, &y_den).is_none());
 }
 
 #[test]
@@ -561,12 +564,25 @@ fn add_mul_i64_and_big_primal_verifiers_handle_i64_min_and_max() {
         nonbasic_rows: &[],
         need_duals: super::NeedDuals::ScaledOnly,
     };
+    let obj_num = super::primal::check_primals_big_obj(
+        &ctx,
+        &[0, nb_val],
+        std::slice::from_ref(&x0_num),
+        &den,
+    )
+    .expect("extreme i64 primal must verify");
     let super::PrimalCheck::Scaled {
         primal_nums,
         objective_min_num,
         common_den,
-    } = super::primal::verify_primals_big(&ctx, &[0, nb_val], std::slice::from_ref(&x0_num), &den)
-        .expect("extreme i64 primal must verify")
+    } = super::primal::finish_primal_big(
+        &ctx,
+        &[0, nb_val],
+        std::slice::from_ref(&x0_num),
+        &den,
+        obj_num,
+    )
+    .expect("extreme i64 primal must finish")
     else {
         panic!("expected scaled primal check");
     };
@@ -582,7 +598,7 @@ fn add_mul_i64_and_big_primal_verifiers_handle_i64_min_and_max() {
 
     // One below i64::MIN bound must reject.
     let too_low = &x0_num - 1_i64;
-    assert!(super::primal::verify_primals_big(&ctx, &[0, nb_val], &[too_low], &den).is_none());
+    assert!(super::primal::check_primals_big_obj(&ctx, &[0, nb_val], &[too_low], &den).is_none());
 
     // verify_orig_primals_big with i64::MIN and i64::MAX bounds and coefficients.
     let prime_bounds = [

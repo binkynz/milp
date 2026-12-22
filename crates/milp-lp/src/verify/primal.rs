@@ -5,15 +5,33 @@ use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 use milp_core::domain;
 use milp_exact::{integer, number, rational};
 
-/// Verifies exact primal feasibility of `(x_b_nums / x_den, nonbasic_vals)` against all active
-/// column boxes and row ranges, using an `i128` fast path with exact `BigInt` fallback.
+/// Unreduced objective numerator verified by [`verify_primals_deferred`].
+pub(crate) enum DeferredPrimalObj {
+    /// Inline `i128` fast-path primal verification succeeded.
+    Small {
+        /// Basic variable numerators over `x_den`.
+        x_b_nums: Vec<i128>,
+        /// Strictly positive shared denominator.
+        x_den: i128,
+        /// Minimization objective numerator over `x_den`.
+        objective_min_num: i128,
+    },
+    /// Arbitrary-precision primal verification succeeded.
+    Big {
+        /// Minimization objective numerator over the caller's `x_den`.
+        objective_min_num: num_bigint::BigInt,
+    },
+}
+
+/// Verifies exact primal feasibility of `(x_b_nums / x_den, nonbasic_vals)` without running
+/// `FixedDenomGcd` reduction or materializing rational vectors.
 #[must_use]
-pub fn verify_primals(
+pub(crate) fn verify_primals_deferred(
     ctx: &super::EvalContext<'_>,
     nonbasic_vals: &[i64],
     x_b_nums: &[num_bigint::BigInt],
     x_den: &num_bigint::BigInt,
-) -> Option<super::PrimalCheck> {
+) -> Option<DeferredPrimalObj> {
     if !x_den.is_positive() {
         return None;
     }
@@ -29,22 +47,102 @@ pub fn verify_primals(
             .map(num_bigint::BigInt::to_i128)
             .collect::<Option<Vec<_>>>()
     {
-        match verify_primals_i128(ctx, nonbasic_vals, &x_i128, den_i128) {
-            super::FastCheck::Verified(res) => return Some(res),
+        match check_primals_i128_obj(ctx, nonbasic_vals, &x_i128, den_i128) {
+            super::FastCheck::Verified(objective_min_num) => {
+                return Some(DeferredPrimalObj::Small {
+                    x_b_nums: x_i128,
+                    x_den: den_i128,
+                    objective_min_num,
+                });
+            }
             super::FastCheck::Rejected => return None,
             super::FastCheck::Overflow => {}
         }
     }
 
-    verify_primals_big(ctx, nonbasic_vals, x_b_nums, x_den)
+    check_primals_big_obj(ctx, nonbasic_vals, x_b_nums, x_den)
+        .map(|objective_min_num| DeferredPrimalObj::Big { objective_min_num })
 }
 
-fn verify_primals_i128(
+/// Verifies exact primal feasibility of `(x_b_nums / x_den, nonbasic_vals)` against all active
+/// column boxes and row ranges, using an `i128` fast path with exact `BigInt` fallback.
+#[must_use]
+pub fn verify_primals(
+    ctx: &super::EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[num_bigint::BigInt],
+    x_den: &num_bigint::BigInt,
+) -> Option<super::PrimalCheck> {
+    let obj = verify_primals_deferred(ctx, nonbasic_vals, x_b_nums, x_den)?;
+    match obj {
+        DeferredPrimalObj::Small {
+            x_b_nums: x_i128,
+            x_den: den_i128,
+            objective_min_num,
+        } => {
+            if let Some(res) =
+                finish_primal_i128(ctx, nonbasic_vals, &x_i128, den_i128, objective_min_num)
+            {
+                return Some(res);
+            }
+            let obj_big = num_bigint::BigInt::from(objective_min_num);
+            finish_primal_big(ctx, nonbasic_vals, x_b_nums, x_den, obj_big)
+        }
+        DeferredPrimalObj::Big { objective_min_num } => {
+            finish_primal_big(ctx, nonbasic_vals, x_b_nums, x_den, objective_min_num)
+        }
+    }
+}
+
+fn finish_primal_i128(
     ctx: &super::EvalContext<'_>,
     nonbasic_vals: &[i64],
     x_b_nums: &[i128],
     x_den: i128,
-) -> super::FastCheck<super::PrimalCheck> {
+    obj_num: i128,
+) -> Option<super::PrimalCheck> {
+    if ctx.need_duals == super::NeedDuals::ScaledOnly {
+        let mut primal_nums = Vec::with_capacity(ctx.cols.len());
+        for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
+            if b_slot == u32::MAX {
+                let scaled = i128::from(nb_val).checked_mul(x_den)?;
+                primal_nums.push(num_bigint::BigInt::from(scaled));
+            } else {
+                let b_idx = usize::try_from(b_slot).ok()?;
+                let &x_num = x_b_nums.get(b_idx)?;
+                primal_nums.push(num_bigint::BigInt::from(x_num));
+            }
+        }
+        return Some(super::PrimalCheck::Scaled {
+            primal_nums,
+            objective_min_num: num_bigint::BigInt::from(obj_num),
+            common_den: num_bigint::BigInt::from(x_den),
+        });
+    }
+
+    let mut scaled_primals = Vec::with_capacity(ctx.cols.len());
+    for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
+        if b_slot == u32::MAX {
+            scaled_primals.push(number::Rational::from(i128::from(nb_val)));
+        } else {
+            let b_idx = usize::try_from(b_slot).ok()?;
+            let &x_num = x_b_nums.get(b_idx)?;
+            scaled_primals.push(super::rational_from_i128_pair(x_num, x_den)?);
+        }
+    }
+    let objective_min = super::rational_from_i128_pair(obj_num, x_den)?;
+    Some(super::PrimalCheck::Exact {
+        scaled_primals,
+        objective_min,
+    })
+}
+
+fn check_primals_i128_obj(
+    ctx: &super::EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[i128],
+    x_den: i128,
+) -> super::FastCheck<i128> {
     for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             if (!col.free_lower.is_free() && nb_val < col.lower)
@@ -177,58 +275,7 @@ fn verify_primals_i128(
     let Some(obj_num) = obj_nb_scaled.checked_add(obj_basic) else {
         return super::FastCheck::Overflow;
     };
-
-    if ctx.need_duals == super::NeedDuals::ScaledOnly {
-        let mut primal_nums = Vec::with_capacity(ctx.cols.len());
-        for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
-            if b_slot == u32::MAX {
-                let Some(scaled) = i128::from(nb_val).checked_mul(x_den) else {
-                    return super::FastCheck::Overflow;
-                };
-                primal_nums.push(num_bigint::BigInt::from(scaled));
-            } else {
-                let Ok(b_idx) = usize::try_from(b_slot) else {
-                    return super::FastCheck::Overflow;
-                };
-                let Some(&x_num) = x_b_nums.get(b_idx) else {
-                    return super::FastCheck::Overflow;
-                };
-                primal_nums.push(num_bigint::BigInt::from(x_num));
-            }
-        }
-
-        return super::FastCheck::Verified(super::PrimalCheck::Scaled {
-            primal_nums,
-            objective_min_num: num_bigint::BigInt::from(obj_num),
-            common_den: num_bigint::BigInt::from(x_den),
-        });
-    }
-
-    let mut scaled_primals = Vec::with_capacity(ctx.cols.len());
-    for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
-        if b_slot == u32::MAX {
-            scaled_primals.push(number::Rational::from(i128::from(nb_val)));
-        } else {
-            let Ok(b_idx) = usize::try_from(b_slot) else {
-                return super::FastCheck::Overflow;
-            };
-            let Some(&x_num) = x_b_nums.get(b_idx) else {
-                return super::FastCheck::Overflow;
-            };
-            let Some(val) = super::rational_from_i128_pair(x_num, x_den) else {
-                return super::FastCheck::Overflow;
-            };
-            scaled_primals.push(val);
-        }
-    }
-
-    match super::rational_from_i128_pair(obj_num, x_den) {
-        Some(objective_min) => super::FastCheck::Verified(super::PrimalCheck::Exact {
-            scaled_primals,
-            objective_min,
-        }),
-        None => super::FastCheck::Overflow,
-    }
+    super::FastCheck::Verified(obj_num)
 }
 
 enum NbAcc {
@@ -272,12 +319,12 @@ impl NbAcc {
     }
 }
 
-pub(super) fn verify_primals_big(
+pub(super) fn check_primals_big_obj(
     ctx: &super::EvalContext<'_>,
     nonbasic_vals: &[i64],
     x_b_nums: &[num_bigint::BigInt],
     x_den: &num_bigint::BigInt,
-) -> Option<super::PrimalCheck> {
+) -> Option<num_bigint::BigInt> {
     for ((col, &b_slot), &nb_val) in ctx.cols.iter().zip(ctx.col_to_basic).zip(nonbasic_vals) {
         if b_slot == u32::MAX {
             if (!col.free_lower.is_free() && nb_val < col.lower)
@@ -344,7 +391,16 @@ pub(super) fn verify_primals_big(
         }
     }
     obj_nb.add_scaled_into(&mut obj_num, x_den);
+    Some(obj_num)
+}
 
+pub(super) fn finish_primal_big(
+    ctx: &super::EvalContext<'_>,
+    nonbasic_vals: &[i64],
+    x_b_nums: &[num_bigint::BigInt],
+    x_den: &num_bigint::BigInt,
+    obj_num: num_bigint::BigInt,
+) -> Option<super::PrimalCheck> {
     if ctx.need_duals == super::NeedDuals::ScaledOnly {
         let mut primal_nums = Vec::with_capacity(ctx.cols.len());
         for (&b_slot, &nb_val) in ctx.col_to_basic.iter().zip(nonbasic_vals) {
@@ -706,10 +762,12 @@ mod unit_tests {
         let one_term = num_bigint::BigInt::from(i64::MIN) * num_bigint::BigInt::from(i64::MIN);
         let nb_sum = &one_term * 3_i64;
         let x_b_nums = [-&nb_sum];
+        let obj_num = super::check_primals_big_obj(&ctx, &nonbasic_vals, &x_b_nums, &x_den)
+            .expect("big primal obj check");
         let crate::verify::PrimalCheck::Exact {
             scaled_primals,
             objective_min,
-        } = super::verify_primals_big(&ctx, &nonbasic_vals, &x_b_nums, &x_den)
+        } = super::finish_primal_big(&ctx, &nonbasic_vals, &x_b_nums, &x_den, obj_num)
             .expect("big primal verification must promote i128 overflow cleanly")
         else {
             panic!("expected exact primal check");
@@ -758,11 +816,20 @@ mod unit_tests {
         let neg_one_term = num_bigint::BigInt::from(i64::MIN) * num_bigint::BigInt::from(i64::MAX);
         let neg_nb_sum = &neg_one_term * 3_i64;
         let neg_x_b_nums = [-&neg_nb_sum * 6_i64 - 2_i64];
+        let neg_obj_num =
+            super::check_primals_big_obj(&neg_ctx, &neg_nonbasic_vals, &neg_x_b_nums, &neg_x_den)
+                .expect("neg big primal obj check");
         let crate::verify::PrimalCheck::Exact {
             scaled_primals: neg_primals,
             objective_min: neg_obj,
-        } = super::verify_primals_big(&neg_ctx, &neg_nonbasic_vals, &neg_x_b_nums, &neg_x_den)
-            .expect("big primal verification must promote negative i128 overflow with x_den > 1")
+        } = super::finish_primal_big(
+            &neg_ctx,
+            &neg_nonbasic_vals,
+            &neg_x_b_nums,
+            &neg_x_den,
+            neg_obj_num,
+        )
+        .expect("big primal verification must promote negative i128 overflow with x_den > 1")
         else {
             panic!("expected exact primal check");
         };

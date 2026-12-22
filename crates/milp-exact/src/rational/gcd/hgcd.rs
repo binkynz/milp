@@ -125,42 +125,71 @@ pub(super) fn diff_exceeds_pow2(u: &num_bigint::BigUint, v: &num_bigint::BigUint
     (u - v).bits() > p
 }
 
-/// Computes `(q, r)` for `u >= v > 0` without full Knuth division when `q == 1`.
+/// Computes `(q, r)` for `u >= v > 0`, avoiding division and `q * v` multiplication when
+/// `u.bits() - v.bits() <= 4`.
 #[inline]
-fn div_rem_small(
+pub(super) fn div_rem_small(
     u: &num_bigint::BigUint,
     v: &num_bigint::BigUint,
 ) -> (num_bigint::BigUint, num_bigint::BigUint) {
-    if u.bits() == v.bits() {
+    let gap = u.bits().saturating_sub(v.bits());
+    if gap == 0 {
         let d = u - v;
         debug_assert!(d < *v);
         return (num_bigint::BigUint::one(), d);
     }
+    if gap == 1 {
+        let mut r = u - v;
+        let mut q = 1_u64;
+        while r >= *v {
+            r -= v;
+            q += 1;
+        }
+        debug_assert!(r < *v && q <= 3);
+        return (num_bigint::BigUint::from(q), r);
+    }
+    if gap <= 4 {
+        let mut r = u.clone();
+        let mut shifted = v << gap;
+        let mut q = 0_u64;
+        for shift in (0..=gap).rev() {
+            if r >= shifted {
+                r -= &shifted;
+                q |= 1_u64 << shift;
+            }
+            if shift > 0 {
+                shifted >>= 1_u32;
+            }
+        }
+        debug_assert!(r < *v);
+        return (num_bigint::BigUint::from(q), r);
+    }
     let q = u / v;
-    let r = if q.is_one() { u - v } else { u - &q * v };
+    let r = u - &q * v;
     (q, r)
 }
 
-fn low_bits(x: &num_bigint::BigUint, p: u64) -> num_bigint::BigUint {
+fn low_bits(x: &num_bigint::BigUint, p: u64, buf: &mut Vec<u32>) -> num_bigint::BigUint {
     if x.bits() <= p {
         return x.clone();
     }
     let full_u32s = usize::try_from(p / 32).unwrap_or(usize::MAX);
     let rem_bits = u32::try_from(p % 32).unwrap_or(0);
     let mut iter = x.iter_u32_digits();
-    let mut u32s = Vec::with_capacity(full_u32s.saturating_add(usize::from(rem_bits > 0)));
+    buf.clear();
+    buf.reserve(full_u32s.saturating_add(usize::from(rem_bits > 0)));
     for _ in 0..full_u32s {
         let Some(d) = iter.next() else {
             break;
         };
-        u32s.push(d);
+        buf.push(d);
     }
     if rem_bits > 0
         && let Some(d) = iter.next()
     {
-        u32s.push(d & ((1_u32 << rem_bits) - 1));
+        buf.push(d & ((1_u32 << rem_bits) - 1));
     }
-    num_bigint::BigUint::new(u32s)
+    num_bigint::BigUint::from_slice(buf)
 }
 
 /// Computes `(u, v) = M^{-1}(a, b)` using already-reduced upper halves `(c, d) = M^{-1}(a >> p, b >> p)`
@@ -172,9 +201,10 @@ pub(super) fn adjust_inv(
     c: &num_bigint::BigUint,
     d: &num_bigint::BigUint,
     p: u64,
+    low_buf: &mut Vec<u32>,
 ) -> Option<(num_bigint::BigUint, num_bigint::BigUint)> {
-    let a0 = low_bits(a, p);
-    let b0 = low_bits(b, p);
+    let a0 = low_bits(a, p, low_buf);
+    let b0 = low_bits(b, p, low_buf);
     let c_hi = c << p;
     let d_hi = d << p;
     let (u, v) = if m.even {
@@ -281,6 +311,7 @@ pub(super) fn hgcd_inner(
     a: &num_bigint::BigUint,
     b: &num_bigint::BigUint,
     mode: MatrixMode,
+    low_buf: &mut Vec<u32>,
 ) -> Option<(num_bigint::BigUint, num_bigint::BigUint, Option<HgcdMatrix>)> {
     let n = a.bits();
     let p = n.div_ceil(2);
@@ -295,9 +326,9 @@ pub(super) fn hgcd_inner(
 
     let a1 = a >> p;
     let b1 = b >> p;
-    let (mut u, mut v, mut m) = match hgcd_inner(&a1, &b1, MatrixMode::Need) {
+    let (mut u, mut v, mut m) = match hgcd_inner(&a1, &b1, MatrixMode::Need, low_buf) {
         Some((c, d, Some(mat))) => {
-            let (u, v) = adjust_inv(&mat, a, b, &c, &d, p)?;
+            let (u, v) = adjust_inv(&mat, a, b, &c, &d, p, low_buf)?;
             (u, v, mat)
         }
         _ => (a.clone(), b.clone(), HgcdMatrix::identity()),
@@ -342,10 +373,10 @@ pub(super) fn hgcd_inner(
 
     let u2 = &u >> s2;
     let v2 = &v >> s2;
-    let Some((c2, d2, Some(m2))) = hgcd_inner(&u2, &v2, MatrixMode::Need) else {
+    let Some((c2, d2, Some(m2))) = hgcd_inner(&u2, &v2, MatrixMode::Need, low_buf) else {
         return progressed.then_some((u, v, (mode == MatrixMode::Need).then_some(m)));
     };
-    let Some((u_fin, v_fin)) = adjust_inv(&m2, &u, &v, &c2, &d2, s2) else {
+    let Some((u_fin, v_fin)) = adjust_inv(&m2, &u, &v, &c2, &d2, s2, low_buf) else {
         return progressed.then_some((u, v, (mode == MatrixMode::Need).then_some(m)));
     };
     let mat_out = (mode == MatrixMode::Need).then(|| m.mul(&m2));
@@ -358,6 +389,7 @@ pub(super) fn gcd_odd_biguint_hgcd(
     shift: u64,
     scratch: &mut super::GcdScratch,
 ) -> num_bigint::BigUint {
+    let mut low_buf = Vec::new();
     while !b.is_zero() {
         if a < b {
             mem::swap(&mut a, &mut b);
@@ -373,7 +405,7 @@ pub(super) fn gcd_odd_biguint_hgcd(
             return super::gcd_odd_limbs_with_scratch(shift, scratch);
         }
         if a_bits.saturating_sub(b_bits) <= a_bits / 4 {
-            if let Some((mut u, v, _)) = hgcd_inner(&a, &b, MatrixMode::Discard) {
+            if let Some((mut u, v, _)) = hgcd_inner(&a, &b, MatrixMode::Discard, &mut low_buf) {
                 if v.is_zero() {
                     let tz = u.trailing_zeros().unwrap_or(0);
                     if tz > 0 {
@@ -383,7 +415,8 @@ pub(super) fn gcd_odd_biguint_hgcd(
                 }
                 let rem = if u.bits() == v.bits() {
                     let d = u - &v;
-                    if d < v { d } else { d % &v }
+                    debug_assert!(d < v);
+                    d
                 } else {
                     u % &v
                 };

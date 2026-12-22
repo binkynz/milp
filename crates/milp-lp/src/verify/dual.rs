@@ -48,14 +48,119 @@ pub fn rc_sign_ok(
     }
 }
 
-/// Verifies dual feasibility of `y_n_nums / y_den` and reduced costs `c - A^T y`, returning exact
-/// rational vectors when `ctx.need_duals == NeedDuals::Yes`.
+/// Unreduced reduced-cost numerator entry stored until primal verification passes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RcEntry {
+    /// Reduced cost is exactly zero.
+    Zero,
+    /// `(A^T y)_j == 0`, so reduced cost is the exact integer `costs_min[j]`.
+    Unperturbed(i64),
+    /// Unreduced reduced-cost numerator over `y_den`.
+    Scaled(num_bigint::BigInt),
+}
+
+/// Deferred dual verification witness holding unreduced numerators and denominator until
+/// primal verification succeeds (or until fused unscaling + single GCD reduction).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeferredDuals {
+    /// Dual feasibility verified without retaining dual vectors (`NeedDuals::ScaledOnly`).
+    VerifiedOnly,
+    /// Inline `i128` unreduced dual multipliers and reduced costs over positive `y_den`.
+    Small {
+        /// Sparse `(row_idx, numerator)` pairs for non-zero nonbasic row multipliers.
+        y_nonbasic: Vec<(usize, i128)>,
+        /// Reduced-cost numerators indexed by column slot.
+        rc_nums: Vec<i128>,
+        /// Strictly positive shared denominator.
+        y_den: i128,
+    },
+    /// Arbitrary-precision unreduced dual multipliers and reduced costs over positive `y_den`.
+    Big {
+        /// Sparse `(row_idx, numerator)` pairs for non-zero nonbasic row multipliers.
+        y_nonbasic: Vec<(usize, num_bigint::BigInt)>,
+        /// Reduced-cost entries indexed by column slot.
+        rc_nums: Vec<RcEntry>,
+        /// Strictly positive shared denominator.
+        y_den: num_bigint::BigInt,
+    },
+}
+
+impl DeferredDuals {
+    /// Reduces the deferred unreduced witness into canonical lowest-terms scaled rationals.
+    #[must_use]
+    pub(crate) fn materialize(self, row_count: usize) -> Option<super::DualCheck> {
+        match self {
+            Self::VerifiedOnly => Some(super::DualCheck::VerifiedOnly),
+            Self::Small {
+                y_nonbasic,
+                rc_nums,
+                y_den,
+            } => {
+                let mut duals_min = vec![number::Rational::zero(); row_count];
+                for (r_idx, y) in y_nonbasic {
+                    if let Some(dst) = duals_min.get_mut(r_idx) {
+                        *dst = super::rational_from_i128_pair(y, y_den)?;
+                    }
+                }
+                let reduced_costs_min = rc_nums
+                    .into_iter()
+                    .map(|rc| super::rational_from_i128_pair(rc, y_den))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(super::DualCheck::Exact {
+                    duals_min,
+                    reduced_costs_min,
+                })
+            }
+            Self::Big {
+                y_nonbasic,
+                rc_nums,
+                y_den,
+            } => {
+                let mut fixed_gcd = rational::FixedDenomGcd::new(y_den.magnitude());
+                let y_den_neg = y_den.is_negative();
+                let mut duals_min = vec![number::Rational::zero(); row_count];
+                for (r_idx, y) in y_nonbasic {
+                    if let Some(dst) = duals_min.get_mut(r_idx) {
+                        *dst = number::Rational::from_bigint_parts_with_fixed_denom(
+                            y,
+                            y_den_neg,
+                            &mut fixed_gcd,
+                        )
+                        .ok()?;
+                    }
+                }
+                let reduced_costs_min = rc_nums
+                    .into_iter()
+                    .map(|entry| match entry {
+                        RcEntry::Zero => Some(number::Rational::zero()),
+                        RcEntry::Unperturbed(c) => Some(number::Rational::from(i128::from(c))),
+                        RcEntry::Scaled(rc_num) => {
+                            number::Rational::from_bigint_parts_with_fixed_denom(
+                                rc_num,
+                                y_den_neg,
+                                &mut fixed_gcd,
+                            )
+                            .ok()
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(super::DualCheck::Exact {
+                    duals_min,
+                    reduced_costs_min,
+                })
+            }
+        }
+    }
+}
+
+/// Verifies dual feasibility of `y_n_nums / y_den` and reduced costs `c - A^T y` without running
+/// `FixedDenomGcd` reduction, keeping unreduced numerators when `ctx.need_duals == NeedDuals::Yes`.
 #[must_use]
-pub fn verify_duals(
+pub(crate) fn verify_duals_deferred(
     ctx: &super::EvalContext<'_>,
     y_n_nums: &[num_bigint::BigInt],
     y_den: &num_bigint::BigInt,
-) -> Option<super::DualCheck> {
+) -> Option<DeferredDuals> {
     if !y_den.is_positive()
         || ctx.nonbasic_rows.len() != y_n_nums.len()
         || ctx.cols.len() != ctx.costs_min.len()
@@ -70,14 +175,25 @@ pub fn verify_duals(
             .map(num_bigint::BigInt::to_i128)
             .collect::<Option<Vec<_>>>()
     {
-        match verify_duals_i128(ctx, &y_i128, den_i128) {
+        match verify_duals_i128_deferred(ctx, &y_i128, den_i128) {
             super::FastCheck::Verified(res) => return Some(res),
             super::FastCheck::Rejected => return None,
             super::FastCheck::Overflow => {}
         }
     }
 
-    verify_duals_big(ctx, y_n_nums, y_den)
+    verify_duals_big_deferred(ctx, y_n_nums, y_den)
+}
+
+/// Verifies dual feasibility of `y_n_nums / y_den` and reduced costs `c - A^T y`, returning exact
+/// rational vectors when `ctx.need_duals == NeedDuals::Yes`.
+#[must_use]
+pub fn verify_duals(
+    ctx: &super::EvalContext<'_>,
+    y_n_nums: &[num_bigint::BigInt],
+    y_den: &num_bigint::BigInt,
+) -> Option<super::DualCheck> {
+    verify_duals_deferred(ctx, y_n_nums, y_den)?.materialize(ctx.rows.len())
 }
 
 /// Verifies dual feasibility of `y_n_nums / y_den` and returns the certified weak-duality
@@ -169,11 +285,11 @@ fn compute_rc_i128(
     super::FastCheck::Verified(rc_nums)
 }
 
-fn verify_duals_i128(
+fn verify_duals_i128_deferred(
     ctx: &super::EvalContext<'_>,
     y_n_nums: &[i128],
     y_den: i128,
-) -> super::FastCheck<super::DualCheck> {
+) -> super::FastCheck<DeferredDuals> {
     let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den) {
         super::FastCheck::Verified(rc) => rc,
         super::FastCheck::Rejected => return super::FastCheck::Rejected,
@@ -181,30 +297,22 @@ fn verify_duals_i128(
     };
 
     match ctx.need_duals {
-        super::NeedDuals::ScaledOnly => super::FastCheck::Verified(super::DualCheck::VerifiedOnly),
+        super::NeedDuals::ScaledOnly => super::FastCheck::Verified(DeferredDuals::VerifiedOnly),
         super::NeedDuals::Yes => {
-            let mut duals_min = vec![number::Rational::zero(); ctx.rows.len()];
+            let mut y_nonbasic = Vec::new();
             for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+                if y == 0 {
+                    continue;
+                }
                 let Ok(r_idx) = usize::try_from(r_slot) else {
                     return super::FastCheck::Overflow;
                 };
-                if let Some(dst) = duals_min.get_mut(r_idx) {
-                    let Some(val) = super::rational_from_i128_pair(y, y_den) else {
-                        return super::FastCheck::Overflow;
-                    };
-                    *dst = val;
-                }
+                y_nonbasic.push((r_idx, y));
             }
-            let Some(reduced_costs_min) = rc_nums
-                .into_iter()
-                .map(|rc| super::rational_from_i128_pair(rc, y_den))
-                .collect::<Option<Vec<_>>>()
-            else {
-                return super::FastCheck::Overflow;
-            };
-            super::FastCheck::Verified(super::DualCheck::Exact {
-                duals_min,
-                reduced_costs_min,
+            super::FastCheck::Verified(DeferredDuals::Small {
+                y_nonbasic,
+                rc_nums,
+                y_den,
             })
         }
     }
@@ -342,12 +450,12 @@ pub(super) fn sign_of_scaled_den_sub(
     }
 }
 
-pub(super) fn verify_duals_big(
+pub(super) fn verify_duals_big_deferred(
     ctx: &super::EvalContext<'_>,
     y_n_nums: &[num_bigint::BigInt],
     y_den: &num_bigint::BigInt,
-) -> Option<super::DualCheck> {
-    let mut at_y = compute_at_y_big(ctx, y_n_nums)?;
+) -> Option<DeferredDuals> {
+    let at_y = compute_at_y_big(ctx, y_n_nums)?;
 
     match ctx.need_duals {
         super::NeedDuals::ScaledOnly => {
@@ -367,72 +475,52 @@ pub(super) fn verify_duals_big(
                     return None;
                 }
             }
-            Some(super::DualCheck::VerifiedOnly)
+            Some(DeferredDuals::VerifiedOnly)
         }
         super::NeedDuals::Yes => {
-            let mut unperturbed = vec![false; ctx.cols.len()];
-            for ((((col, &status), &c), at_y_slot), unpert) in ctx
+            let mut rc_nums = Vec::with_capacity(ctx.cols.len());
+            for (((col, &status), &c), at_y_slot) in ctx
                 .cols
                 .iter()
                 .zip(ctx.col_statuses)
                 .zip(ctx.costs_min)
-                .zip(&mut at_y)
-                .zip(&mut unperturbed)
+                .zip(at_y)
             {
                 if at_y_slot.is_zero() {
-                    *unpert = true;
                     if !rc_sign_ok(col, status, super::SignClass::of_i128(i128::from(c))) {
                         return None;
                     }
+                    rc_nums.push(if c == 0 {
+                        RcEntry::Zero
+                    } else {
+                        RcEntry::Unperturbed(c)
+                    });
                 } else {
-                    let prod = std::mem::take(at_y_slot);
-                    *at_y_slot = sub_from_scaled_den(c, y_den, prod);
-                    if !rc_sign_ok(col, status, super::SignClass::of_big(at_y_slot)) {
+                    let rc_num = sub_from_scaled_den(c, y_den, at_y_slot);
+                    if !rc_sign_ok(col, status, super::SignClass::of_big(&rc_num)) {
                         return None;
                     }
+                    rc_nums.push(if rc_num.is_zero() {
+                        RcEntry::Zero
+                    } else {
+                        RcEntry::Scaled(rc_num)
+                    });
                 }
             }
 
-            let mut fixed_gcd = rational::FixedDenomGcd::new(y_den.magnitude());
-            let y_den_neg = y_den.is_negative();
-            let mut duals_min = vec![number::Rational::zero(); ctx.rows.len()];
+            let mut y_nonbasic = Vec::new();
             for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
                 if y.is_zero() {
                     continue;
                 }
                 let r_idx = usize::try_from(r_slot).ok()?;
-                if let Some(dst) = duals_min.get_mut(r_idx) {
-                    *dst = number::Rational::from_bigint_parts_with_fixed_denom(
-                        y.clone(),
-                        y_den_neg,
-                        &mut fixed_gcd,
-                    )
-                    .ok()?;
-                }
+                y_nonbasic.push((r_idx, y.clone()));
             }
-            let reduced_costs_min = at_y
-                .into_iter()
-                .zip(unperturbed)
-                .zip(ctx.costs_min)
-                .map(|((rc_num, unpert), &c)| {
-                    if unpert {
-                        Some(number::Rational::from(i128::from(c)))
-                    } else if rc_num.is_zero() {
-                        Some(number::Rational::zero())
-                    } else {
-                        number::Rational::from_bigint_parts_with_fixed_denom(
-                            rc_num,
-                            y_den_neg,
-                            &mut fixed_gcd,
-                        )
-                        .ok()
-                    }
-                })
-                .collect::<Option<Vec<_>>>()?;
 
-            Some(super::DualCheck::Exact {
-                duals_min,
-                reduced_costs_min,
+            Some(DeferredDuals::Big {
+                y_nonbasic,
+                rc_nums,
+                y_den: y_den.clone(),
             })
         }
     }

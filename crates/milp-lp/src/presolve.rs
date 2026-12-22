@@ -259,7 +259,7 @@ pub(crate) fn try_solve_presolved(
                         primal_nums,
                         objective_min_num,
                         common_den,
-                    } = reconstructed.primal
+                    } = reconstructed.primal.into_scaled()?
                     else {
                         return Ok(PresolvedRun::Fallback {
                             extra_pivots: red_pivots,

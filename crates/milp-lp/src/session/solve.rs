@@ -234,7 +234,7 @@ impl super::ExactLpSession {
                     let init_snap = self.session.basis(simplex_session::snapshot::Weights::Drop);
                     let confirmed_primal = vertex_confirmation
                         == simplex_solve::solution::VertexConfirmation::Confirmed
-                        && reconstruct::reconstruct_basis_exact(
+                        && reconstruct::reconstruct_basis_deferred(
                             &target,
                             &self.session,
                             &init_snap,
@@ -397,101 +397,15 @@ impl super::ExactLpSession {
             } => (reconstructed, basis_snap),
         };
 
-        let (scaled_primals, scaled_obj) = match reconstructed.primal {
-            verify::PrimalCheck::Exact {
-                scaled_primals,
-                objective_min,
-            } => (scaled_primals, objective_min),
-            verify::PrimalCheck::Scaled {
-                primal_nums,
-                objective_min_num,
-                common_den,
-            } => {
-                let mut scratch = milp_exact::rational::GcdScratch::new();
-                let obj = verify::rational_from_owned_big_pair_with_scratch(
-                    objective_min_num,
-                    &common_den,
-                    &mut scratch,
-                )
-                .ok_or_else(|| crate::LpError::Simplex {
-                    detail: "exact primal denominator was zero".to_owned(),
-                })?;
-                let primals = primal_nums
-                    .into_iter()
-                    .map(|n| {
-                        verify::rational_from_owned_big_pair_with_scratch(
-                            n,
-                            &common_den,
-                            &mut scratch,
-                        )
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| crate::LpError::Simplex {
-                        detail: "exact primal denominator was zero".to_owned(),
-                    })?;
-                (primals, obj)
-            }
-        };
-
-        let sign = match self.model.objective().sense {
-            crate::LpSense::Minimize => number::Rational::one(),
-            crate::LpSense::Maximize => number::Rational::from(-1_i128),
-        };
-        let sigma = self.model.objective().rescale.sigma();
-        let scale_dual_val =
-            |val: number::Rational, scale_factor: &number::Rational| -> Result<_, crate::LpError> {
-                if val.is_zero() {
-                    return Ok(number::Rational::zero());
-                }
-                let ratio = (&sign * scale_factor)
-                    .checked_div(sigma)
-                    .ok_or(crate::LpError::Overflow)?;
-                Ok(match ratio.as_i128() {
-                    Some(1) => val,
-                    Some(-1) => val.negated(),
-                    _ => val * ratio,
-                })
-            };
-        let duals = if reconstructed.duals_min.is_empty() {
-            Vec::new()
-        } else {
-            reconstructed
-                .duals_min
-                .into_iter()
-                .zip(self.model.rows())
-                .map(|(y, row)| scale_dual_val(y, &row.scale))
-                .collect::<Result<Vec<_>, crate::LpError>>()?
-        };
-        let reduced_costs = if reconstructed.reduced_costs_min.is_empty() {
-            Vec::new()
-        } else {
-            reconstructed
-                .reduced_costs_min
-                .into_iter()
-                .zip(self.model.col_scales())
-                .map(|(rc, cs)| scale_dual_val(rc, cs))
-                .collect::<Result<Vec<_>, crate::LpError>>()?
-        };
-
-        let unscaled_primals: Vec<number::Rational> = scaled_primals
-            .into_iter()
-            .zip(self.model.col_scales())
-            .map(|(x_s, cs)| {
-                if cs.as_i128() == Some(1) {
-                    Ok(x_s)
-                } else {
-                    x_s.checked_div(cs).ok_or(crate::LpError::Overflow)
-                }
-            })
-            .collect::<Result<Vec<_>, crate::LpError>>()?;
-
-        let orig_obj = self
-            .model
-            .objective()
-            .rescale
-            .unscale(&scaled_obj)
-            .map_err(|_| crate::LpError::Overflow)?;
-        let safe_dual = Some(orig_obj.clone());
+        let parts = verify::unscale::unscale_and_reduce_basis(
+            reconstructed.primal,
+            reconstructed.duals,
+            self.model.objective().sense,
+            &self.model.objective().rescale,
+            self.model.rows(),
+            self.model.col_scales(),
+        )?;
+        let safe_dual = Some(parts.objective.clone());
 
         let mut basis = Vec::with_capacity(self.model.num_vars());
         for &sid in self.model.col_ids() {
@@ -508,11 +422,11 @@ impl super::ExactLpSession {
             crate::Status::Optimal,
             Some(crate::StopReason::Completed),
             outcome::LpSolutionParts {
-                objective: Some(orig_obj),
+                objective: Some(parts.objective),
                 safe_dual_bound: safe_dual,
-                primals: unscaled_primals,
-                duals,
-                reduced_costs,
+                primals: parts.primals,
+                duals: parts.duals,
+                reduced_costs: parts.reduced_costs,
                 basis,
                 pivots: self.pivots(),
                 work_units: self.work_units(),

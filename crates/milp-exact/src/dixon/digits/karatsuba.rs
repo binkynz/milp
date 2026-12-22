@@ -163,7 +163,7 @@ fn trim_len(xs: &[u64]) -> usize {
     xs.iter().rposition(|&d| d != 0).map_or(0, |i| i + 1)
 }
 
-pub(super) fn mul_base_p_full_scratch<P: modular::PrimeSpec>(
+pub(crate) fn mul_base_p_full_scratch<P: modular::PrimeSpec>(
     a: &[u64],
     b: &[u64],
     out: &mut [u64],

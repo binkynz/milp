@@ -39,8 +39,8 @@ pub(crate) enum VerifiedBasis {
     },
     /// Exact primal-dual basis verified on `basis_snap`.
     Optimal {
-        /// Verified primal and dual coordinates.
-        reconstructed: Box<reconstruct::ReconstructedBasis>,
+        /// Unreduced verified primal and dual witnesses.
+        reconstructed: Box<reconstruct::DeferredBasis>,
         /// Winning simplex basis snapshot.
         basis_snap: simplex_session::snapshot::Snapshot,
         /// Extra simplex pivots spent during polishing.
@@ -145,7 +145,7 @@ pub(crate) fn verify_or_polish_optimal(
 ) -> Result<VerifiedBasis, crate::LpError> {
     let init_snap = sess.basis(simplex_session::snapshot::Weights::Drop);
     if let Some(reconstructed) =
-        reconstruct::reconstruct_basis_exact(&ctx.target, sess, &init_snap, cancel)
+        reconstruct::reconstruct_basis_deferred(&ctx.target, sess, &init_snap, cancel)
     {
         return Ok(VerifiedBasis::Optimal {
             reconstructed: Box::new(reconstructed),
@@ -263,7 +263,7 @@ fn run_polish_ladder(
         if keep_optimal {
             let keep_snap = sess.basis(simplex_session::snapshot::Weights::Keep);
             if let Some(reconstructed) =
-                reconstruct::reconstruct_basis_exact(&ctx.target, sess, &keep_snap, cancel)
+                reconstruct::reconstruct_basis_deferred(&ctx.target, sess, &keep_snap, cancel)
             {
                 *winning_snap = Some(keep_snap.clone());
                 if let Some(ray) = unbounded_ray {
@@ -388,7 +388,8 @@ pub(crate) fn polish_feasibility_session(
             }
             if solved_optimal {
                 let p_snap = sess.basis(simplex_session::snapshot::Weights::Keep);
-                if reconstruct::reconstruct_basis_exact(target, sess, &p_snap, cancel).is_some() {
+                if reconstruct::reconstruct_basis_deferred(target, sess, &p_snap, cancel).is_some()
+                {
                     winning_snap = Some(p_snap);
                     final_outcome = Some(FeasPolishOutcome::Optimal {
                         pivots: spent_pivots,

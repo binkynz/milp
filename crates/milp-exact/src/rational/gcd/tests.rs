@@ -347,6 +347,7 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
         m_odd.m00
     );
 
+    let mut low_buf = Vec::new();
     // adjust_inv acceptance and rejection paths (underflow for both parities and u < v).
     let p = 8_u64;
     let shift_a = num_bigint::BigUint::from(100_u64);
@@ -367,6 +368,7 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
         &num_bigint::BigUint::from(30_u64),
         &num_bigint::BigUint::from(10_u64),
         p,
+        &mut low_buf,
     )
     .expect("valid adjust_inv for even=false");
     assert_eq!(&m_q3.m00 * &u_ok + &m_q3.m01 * &v_ok, a_ok);
@@ -381,6 +383,7 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
             &one,
             &zero,
             p,
+            &mut low_buf,
         )
         .is_none()
     );
@@ -395,6 +398,7 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
             &zero,
             &zero,
             p,
+            &mut low_buf,
         )
         .is_none()
     );
@@ -407,6 +411,7 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
             &zero,
             &num_bigint::BigUint::from(2_u64),
             p,
+            &mut low_buf,
         )
         .is_none()
     );
@@ -424,6 +429,7 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
             &zero,
             &one,
             p,
+            &mut low_buf,
         )
         .is_none()
     );
@@ -436,6 +442,7 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
             &one,
             &zero,
             p,
+            &mut low_buf,
         )
         .is_none()
     );
@@ -448,6 +455,7 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
             &zero,
             &num_bigint::BigUint::from(2_u64),
             p,
+            &mut low_buf,
         )
         .is_none()
     );
@@ -473,23 +481,33 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
     // Direct hgcd_inner tests above HGCD_BASE_BITS.
     // 1. a == b returns None.
     let eq_val = (&one << (super::hgcd::HGCD_BASE_BITS + 100)) + 17_u64;
-    assert!(super::hgcd::hgcd_inner(&eq_val, &eq_val, super::hgcd::MatrixMode::Need).is_none());
+    assert!(
+        super::hgcd::hgcd_inner(
+            &eq_val,
+            &eq_val,
+            super::hgcd::MatrixMode::Need,
+            &mut low_buf
+        )
+        .is_none()
+    );
 
     // 2. Deterministic Fibonacci pairs spanning single- and multi-level recursion.
     let mut saw_odd_parity = false;
     for steps in [3200_usize, 4500, 6000, 9000] {
         let (f_lo, f_hi) = fib_pair(steps);
         assert!(f_hi.bits() > super::hgcd::HGCD_BASE_BITS);
-        let (u, v, mat) = super::hgcd::hgcd_inner(&f_hi, &f_lo, super::hgcd::MatrixMode::Need)
-            .expect("fibonacci pair above HGCD_BASE_BITS must make progress");
+        let (u, v, mat) =
+            super::hgcd::hgcd_inner(&f_hi, &f_lo, super::hgcd::MatrixMode::Need, &mut low_buf)
+                .expect("fibonacci pair above HGCD_BASE_BITS must make progress");
         let m = mat.expect("Need mode must return matrix");
         assert!(!m.is_identity());
         assert_hgcd_invariants(&f_hi, &f_lo, &u, &v, &m);
         if !m.even {
             saw_odd_parity = true;
         }
-        let disc = super::hgcd::hgcd_inner(&f_hi, &f_lo, super::hgcd::MatrixMode::Discard)
-            .expect("Discard mode must match Need progress");
+        let disc =
+            super::hgcd::hgcd_inner(&f_hi, &f_lo, super::hgcd::MatrixMode::Discard, &mut low_buf)
+                .expect("Discard mode must match Need progress");
         assert!(disc.2.is_none());
         assert_eq!(disc.0, u);
         assert_eq!(disc.1, v);
@@ -504,8 +522,9 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
     let sw_q = &one << 1200_u32;
     let sw_a = &sw_b * &sw_q + 3_u64;
     assert!(sw_a.bits() > super::hgcd::HGCD_BASE_BITS);
-    let (su, sv, smat) = super::hgcd::hgcd_inner(&sw_a, &sw_b, super::hgcd::MatrixMode::Need)
-        .expect("step_q_minus_one_swap case must progress");
+    let (su, sv, smat) =
+        super::hgcd::hgcd_inner(&sw_a, &sw_b, super::hgcd::MatrixMode::Need, &mut low_buf)
+            .expect("step_q_minus_one_swap case must progress");
     let sm = smat.expect("Need mode must return matrix");
     assert_eq!(sm.m00, one);
     assert_eq!(sm.m01, sw_q - &one);
@@ -519,11 +538,60 @@ fn hgcd_direct_invariants_base_adjust_inv_and_edge_branches() {
     let op_q = (&one << 1200_u32) + &one;
     let op_a = &op_b * &op_q + ((&one << 1270_u32) + 11_u64);
     assert!(op_a.bits() > super::hgcd::HGCD_BASE_BITS);
-    let (ou, ov, omat) = super::hgcd::hgcd_inner(&op_a, &op_b, super::hgcd::MatrixMode::Need)
-        .expect("odd-parity step_q case must progress");
+    let (ou, ov, omat) =
+        super::hgcd::hgcd_inner(&op_a, &op_b, super::hgcd::MatrixMode::Need, &mut low_buf)
+            .expect("odd-parity step_q case must progress");
     let om = omat.expect("Need mode must return matrix");
     assert!(!om.even);
     assert_hgcd_invariants(&op_a, &op_b, &ou, &ov, &om);
+}
+
+#[test]
+fn div_rem_small_matches_exact_quotient_and_remainder_across_bit_gaps() {
+    let one = num_bigint::BigUint::one();
+    for v_bits in [1_u32, 2, 31, 32, 33, 64, 128, 1024] {
+        let v_bases = [
+            &one << (v_bits - 1),
+            (&one << v_bits) - &one,
+            (&one << (v_bits - 1)) | num_bigint::BigUint::from(17_u64),
+        ];
+        for v in &v_bases {
+            if v.is_zero() {
+                continue;
+            }
+            for gap in 0_u32..=8 {
+                let u_lo = if gap == 0 {
+                    v.clone()
+                } else {
+                    &one << (v_bits + gap - 1)
+                };
+                let u_hi = (&one << (v_bits + gap)) - &one;
+                let u_mid = (&u_lo + &u_hi) >> 1_u32;
+                for u in [&u_lo, &u_mid, &u_hi] {
+                    if u < v {
+                        continue;
+                    }
+                    let (q, r) = super::hgcd::div_rem_small(u, v);
+                    assert_eq!(&q * v + &r, *u, "v_bits={v_bits}, gap={gap}");
+                    assert!(r < *v, "v_bits={v_bits}, gap={gap}");
+                    assert_eq!(q, u / v, "v_bits={v_bits}, gap={gap}");
+                }
+            }
+            // Exact multiples around gap == 1..=4 boundaries.
+            for mult in 1_u64..=35 {
+                let u = v * mult;
+                let (q, r) = super::hgcd::div_rem_small(&u, v);
+                assert_eq!(q, num_bigint::BigUint::from(mult));
+                assert!(r.is_zero());
+                if mult > 1 {
+                    let u_m1 = &u - &one;
+                    let (qm, rm) = super::hgcd::div_rem_small(&u_m1, v);
+                    assert_eq!(qm, num_bigint::BigUint::from(mult - 1));
+                    assert_eq!(rm, v - &one);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -641,11 +709,12 @@ proptest! {
         if a < b {
             std::mem::swap(&mut a, &mut b);
         }
-        if let Some((u, v, mat)) = super::hgcd::hgcd_inner(&a, &b, super::hgcd::MatrixMode::Need) {
+        let mut low_buf = Vec::new();
+        if let Some((u, v, mat)) = super::hgcd::hgcd_inner(&a, &b, super::hgcd::MatrixMode::Need, &mut low_buf) {
             let m = mat.expect("Need mode must return matrix");
             prop_assert!(!m.is_identity());
             assert_hgcd_invariants(&a, &b, &u, &v, &m);
-            let disc = super::hgcd::hgcd_inner(&a, &b, super::hgcd::MatrixMode::Discard);
+            let disc = super::hgcd::hgcd_inner(&a, &b, super::hgcd::MatrixMode::Discard, &mut low_buf);
             prop_assert!(disc.is_some());
             if let Some((du, dv, dmat)) = disc {
                 prop_assert!(dmat.is_none());
@@ -653,7 +722,7 @@ proptest! {
                 prop_assert_eq!(dv, v);
             }
         } else {
-            let disc = super::hgcd::hgcd_inner(&a, &b, super::hgcd::MatrixMode::Discard);
+            let disc = super::hgcd::hgcd_inner(&a, &b, super::hgcd::MatrixMode::Discard, &mut low_buf);
             prop_assert!(disc.is_none());
         }
     }

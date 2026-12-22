@@ -9,23 +9,25 @@ use milp_exact::linear;
 
 use crate::verify;
 
-pub(super) fn reconstruct_rational_fallback(
+pub(super) fn reconstruct_rational_fallback_deferred(
     ctx: &verify::EvalContext<'_>,
     nonbasic_vals: &[i64],
     limit: linear::Limit,
     abort: Option<&clock::CancelToken>,
-) -> Option<super::ReconstructedBasis> {
+) -> Option<super::DeferredBasis> {
     let basic_count = ctx.col_to_basic.iter().filter(|&&b| b != u32::MAX).count();
     if basic_count == 0 && ctx.nonbasic_rows.is_empty() {
         let one = num_bigint::BigInt::one();
-        let (duals_min, reduced_costs_min) =
-            super::unpack_dual_check(verify::verify_duals(ctx, &[], &one)?);
-        let primal = verify::verify_primals(ctx, nonbasic_vals, &[], &one)?;
-        return Some(super::ReconstructedBasis {
-            primal,
-            duals_min,
-            reduced_costs_min,
-        });
+        let duals = verify::dual::verify_duals_deferred(ctx, &[], &one)?;
+        let obj = verify::primal::verify_primals_deferred(ctx, nonbasic_vals, &[], &one)?;
+        let primal = super::pack_deferred_primal(
+            nonbasic_vals.to_vec(),
+            ctx.col_to_basic.to_vec(),
+            Vec::new(),
+            one,
+            obj,
+        );
+        return Some(super::DeferredBasis { primal, duals });
     }
     if ctx.nonbasic_rows.len() < basic_count {
         return None;
@@ -72,17 +74,19 @@ pub(super) fn reconstruct_rational_fallback(
         x_b_nums.push(numer_map.get(&b_idx)?.clone());
     }
     verify::normalize_positive_den(&mut x_b_nums, &mut common_den);
-    let primal = verify::verify_primals(ctx, nonbasic_vals, &x_b_nums, &common_den)?;
+    let obj = verify::primal::verify_primals_deferred(ctx, nonbasic_vals, &x_b_nums, &common_den)?;
 
     let (y_n_nums, y_den) = solve_fallback_duals(ctx, basic_count, limit, flag)?;
-    let (duals_min, reduced_costs_min) =
-        super::unpack_dual_check(verify::verify_duals(ctx, &y_n_nums, &y_den)?);
+    let duals = verify::dual::verify_duals_deferred(ctx, &y_n_nums, &y_den)?;
+    let primal = super::pack_deferred_primal(
+        nonbasic_vals.to_vec(),
+        ctx.col_to_basic.to_vec(),
+        x_b_nums,
+        common_den,
+        obj,
+    );
 
-    Some(super::ReconstructedBasis {
-        primal,
-        duals_min,
-        reduced_costs_min,
-    })
+    Some(super::DeferredBasis { primal, duals })
 }
 
 fn solve_fallback_duals(
@@ -235,7 +239,7 @@ mod tests {
             need_duals: verify::NeedDuals::ScaledOnly,
         };
         assert!(
-            super::reconstruct_rational_fallback(
+            super::reconstruct_rational_fallback_deferred(
                 &bad_ctx,
                 &nonbasic_vals,
                 linear::Limit::Unlimited,
@@ -251,14 +255,21 @@ mod tests {
             need_duals: verify::NeedDuals::Yes,
             ..bad_ctx
         };
-        let ok = super::reconstruct_rational_fallback(
+        let ok = super::reconstruct_rational_fallback_deferred(
             &good_ctx,
             &nonbasic_vals,
             linear::Limit::Unlimited,
             None,
         )
         .expect("dual-feasible non-square basis must verify");
-        assert_eq!(ok.duals_min.len(), 2);
-        assert_eq!(ok.reduced_costs_min.len(), 1);
+        let verify::DualCheck::Exact {
+            duals_min,
+            reduced_costs_min,
+        } = ok.duals.materialize(rows.len()).expect("materialize duals")
+        else {
+            panic!("expected exact dual check");
+        };
+        assert_eq!(duals_min.len(), 2);
+        assert_eq!(reduced_costs_min.len(), 1);
     }
 }
