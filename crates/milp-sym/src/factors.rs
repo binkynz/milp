@@ -60,6 +60,8 @@ pub struct OrbitalGroup {
     col_gen_offsets: Vec<usize>,
     /// Flattened generator indices touching each column.
     col_gen_indices: Vec<usize>,
+    /// Target image of `col` under the parallel generator in `col_gen_indices`.
+    col_gen_images: Vec<u32>,
 }
 
 impl OrbitalGroup {
@@ -83,6 +85,15 @@ impl OrbitalGroup {
         let start = *self.col_gen_offsets.get(col)?;
         let end = *self.col_gen_offsets.get(col.saturating_add(1))?;
         self.col_gen_indices.get(start..end)
+    }
+
+    /// Returns parallel slices of generator indices and image columns for `col`.
+    pub(super) fn gen_edges_for_col(&self, col: usize) -> Option<(&[usize], &[u32])> {
+        let start = *self.col_gen_offsets.get(col)?;
+        let end = *self.col_gen_offsets.get(col.saturating_add(1))?;
+        let gids = self.col_gen_indices.get(start..end)?;
+        let imgs = self.col_gen_images.get(start..end)?;
+        Some((gids, imgs))
     }
 }
 
@@ -344,7 +355,7 @@ fn build_orbital_group(
     let num_gens = generators.len();
     let mut gen_offsets = Vec::with_capacity(num_gens.saturating_add(1));
     let mut gen_moved_cols = Vec::new();
-    let mut by_col: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
+    let mut by_col: Vec<Vec<(usize, u32)>> = vec![Vec::new(); num_cols];
 
     let mut cursor = 0_usize;
     for (gid, perm) in generators.iter().enumerate() {
@@ -352,9 +363,9 @@ fn build_orbital_group(
         for &(col, img) in &perm.support {
             gen_moved_cols.push((col, img));
             if let Some(list) = by_col.get_mut(col as usize)
-                && list.last().copied() != Some(gid)
+                && list.last().copied().map(|(g, _)| g) != Some(gid)
             {
-                list.push(gid);
+                list.push((gid, img));
             }
             cursor = cursor.saturating_add(1);
         }
@@ -363,11 +374,15 @@ fn build_orbital_group(
 
     let mut col_gen_offsets = Vec::with_capacity(num_cols.saturating_add(1));
     let mut col_gen_indices = Vec::new();
+    let mut col_gen_images = Vec::new();
     let mut c_cursor = 0_usize;
     for list in by_col {
         col_gen_offsets.push(c_cursor);
         c_cursor = c_cursor.saturating_add(list.len());
-        col_gen_indices.extend(list);
+        for (gid, img) in list {
+            col_gen_indices.push(gid);
+            col_gen_images.push(img);
+        }
     }
     col_gen_offsets.push(c_cursor);
 
@@ -384,6 +399,7 @@ fn build_orbital_group(
         gen_moved_cols,
         col_gen_offsets,
         col_gen_indices,
+        col_gen_images,
     }
 }
 

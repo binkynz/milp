@@ -11,13 +11,15 @@
 //!   symmetry handling methods for mixed integer programs. Mathematical
 //!   Programming Computation 11:37-93.
 
+mod build;
+mod check;
 mod index;
 
 use std::collections::BTreeMap;
 
 use milp_core::{clock, problem};
 
-use super::{graph, util};
+use super::graph;
 
 /// Sparse or dense column permutation representation over `0..num_cols`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -128,14 +130,14 @@ impl Permutation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct CanonicalLinear {
     lower: Option<i64>,
     upper: Option<i64>,
     terms: Vec<(u32, i64)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct CanonicalIndicator {
     active_on: u8,
     mode: u8,
@@ -145,11 +147,56 @@ struct CanonicalIndicator {
     terms: Vec<(u32, i64)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct CanonicalCardinality {
     sense: u8,
     rhs: u32,
     columns: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PermMapScratch {
+    stamp: u32,
+    col_stamp: Vec<u32>,
+    img_stamp: Vec<u32>,
+    dense_img: Vec<u32>,
+}
+
+impl PermMapScratch {
+    fn begin(&mut self, num_cols: usize) -> u32 {
+        if self.col_stamp.len() < num_cols {
+            self.col_stamp.resize(num_cols, 0);
+            self.img_stamp.resize(num_cols, 0);
+            self.dense_img.resize(num_cols, 0);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.col_stamp.fill(0);
+            self.img_stamp.fill(0);
+            self.stamp = 1;
+        }
+
+        self.stamp
+    }
+
+    fn image_of(&self, col: u32) -> u32 {
+        let idx = col as usize;
+        if self.col_stamp.get(idx).copied() == Some(self.stamp) {
+            self.dense_img.get(idx).copied().unwrap_or(col)
+        } else {
+            col
+        }
+    }
+}
+
+/// Reusable scratch buffers for [`AutomorphismVerifier::verify_with_scratch`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct VerifyScratch {
+    perm_map: PermMapScratch,
+    touched: index::TouchedScratch,
+    mapped_linear: CanonicalLinear,
+    mapped_indicator: CanonicalIndicator,
+    mapped_cardinality: CanonicalCardinality,
 }
 
 /// Pre-canonicalized problem structure enabling exact support-indexed verification
@@ -167,253 +214,19 @@ pub struct AutomorphismVerifier {
 }
 
 impl AutomorphismVerifier {
-    /// Constructs an exact verifier directly from `problem` and `ctx`,
-    /// metering construction work deterministically on `clock`.
-    pub fn from_problem(
-        problem: &problem::Problem,
-        ctx: graph::DetectionContext<'_>,
-        clock: &mut clock::DetClock,
-    ) -> Result<Self, graph::GraphError> {
-        let num_cols = problem.columns().len();
-        let mut col_bounds = Vec::with_capacity(num_cols);
-        for (_, col) in problem.columns().iter() {
-            let (lo, hi) = (col.lower().finite(), col.upper().finite());
-            let is_int = matches!(col.integrality(), problem::column::Integrality::Integer);
-            col_bounds.push((lo, hi, is_int));
-        }
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(num_cols).unwrap_or(u64::MAX),
-        );
-
-        let mut frozen_cols = vec![false; num_cols];
-        let mut freeze_work = 0_u64;
-        for fam in problem.families().iter() {
-            if !fam.is_equivariant() {
-                for &col in fam.support().iter().chain(fam.owned().iter()) {
-                    freeze_work = freeze_work.saturating_add(1);
-                    if let Some(flag) = frozen_cols.get_mut(col.slot()) {
-                        *flag = true;
-                    }
-                }
-            }
-        }
-        if let Some(hold) = ctx.hold_lowering
-            && !hold.is_equivariant()
-        {
-            let level_ids: Vec<_> = problem.objectives().levels().map(|(id, _)| id).collect();
-            let iter_ids = if level_ids.is_empty() {
-                vec![problem::objective::LevelId::new(0)]
-            } else {
-                level_ids
-            };
-            for level_id in iter_ids {
-                let (cols, cons) = hold.support(level_id);
-                for col in cols {
-                    freeze_work = freeze_work.saturating_add(1);
-                    if let Some(flag) = frozen_cols.get_mut(col.slot()) {
-                        *flag = true;
-                    }
-                }
-                for con in cons {
-                    freeze_work = freeze_work.saturating_add(1);
-                    if let Some(c) = problem.constraints().get(con) {
-                        util::freeze_constraint_columns(c, &mut frozen_cols)?;
-                    }
-                }
-            }
-        }
-        if matches!(ctx.tie_action, graph::TieAction::Fixing) {
-            for entry in problem.tie().entries() {
-                freeze_work = freeze_work.saturating_add(1);
-                if let Some(flag) = frozen_cols.get_mut(entry.column().slot()) {
-                    *flag = true;
-                }
-            }
-        }
-        if freeze_work > 0 {
-            clock.record(clock::CounterFamily::Detection, freeze_work);
-        }
-
-        let mut obj_maps = Vec::with_capacity(problem.objectives().objectives().len());
-        let mut obj_work = 0_u64;
-        for obj in problem.objectives().objectives() {
-            obj_work =
-                obj_work.saturating_add(u64::try_from(obj.terms().len()).unwrap_or(u64::MAX));
-            let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
-            for &(col, coeff) in obj.terms() {
-                let slot = u32::try_from(col.slot())
-                    .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?;
-                let e = acc.entry(slot).or_insert(0);
-                *e = (*e)
-                    .checked_add(i128::from(coeff))
-                    .ok_or(graph::GraphError::CoefficientOverflow)?;
-            }
-            let mut exact = BTreeMap::new();
-            for (c, v) in acc {
-                if v == 0 {
-                    continue;
-                }
-                let coeff = i64::try_from(v).map_err(|_| graph::GraphError::CoefficientOverflow)?;
-                exact.insert(c, coeff);
-            }
-            obj_maps.push(exact);
-        }
-        if obj_work > 0 {
-            clock.record(clock::CounterFamily::Detection, obj_work);
-        }
-
-        let mut linear_rows: BTreeMap<CanonicalLinear, usize> = BTreeMap::new();
-        let mut indicator_rows: BTreeMap<CanonicalIndicator, usize> = BTreeMap::new();
-        let mut cardinality_rows: BTreeMap<CanonicalCardinality, usize> = BTreeMap::new();
-        let mut con_work = 0_u64;
-
-        for (_, con) in problem.constraints().iter() {
-            match con.kind() {
-                problem::constraint::ConstraintKind::Linear(row) => {
-                    con_work = con_work
-                        .saturating_add(u64::try_from(row.terms().len()).unwrap_or(u64::MAX));
-                    let (lower, upper) = row.range().bounds();
-                    let terms = canonical_terms(row.terms(), num_cols)?;
-                    let key = CanonicalLinear {
-                        lower,
-                        upper,
-                        terms,
-                    };
-                    let cnt = linear_rows.entry(key).or_insert(0);
-                    *cnt = cnt.saturating_add(1);
-                }
-                problem::constraint::ConstraintKind::Indicator(ind) => {
-                    con_work = con_work.saturating_add(
-                        u64::try_from(ind.terms().len().saturating_add(1)).unwrap_or(u64::MAX),
-                    );
-                    let (lower, upper) = ind.range().bounds();
-                    let terms = canonical_terms(ind.terms(), num_cols)?;
-                    let lit = u32::try_from(ind.literal().slot())
-                        .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?;
-                    let key = CanonicalIndicator {
-                        active_on: encode_active_on(ind.active_on()),
-                        mode: encode_mode(ind.mode())?,
-                        literal: lit,
-                        lower,
-                        upper,
-                        terms,
-                    };
-                    let cnt = indicator_rows.entry(key).or_insert(0);
-                    *cnt = cnt.saturating_add(1);
-                }
-                problem::constraint::ConstraintKind::Cardinality(card) => {
-                    con_work = con_work
-                        .saturating_add(u64::try_from(card.columns().len()).unwrap_or(u64::MAX));
-                    let mut columns = Vec::with_capacity(card.columns().len());
-                    for c in card.columns() {
-                        columns.push(
-                            u32::try_from(c.slot())
-                                .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?,
-                        );
-                    }
-                    columns.sort_unstable();
-                    let key = CanonicalCardinality {
-                        sense: encode_card_sense(card.sense()),
-                        rhs: card.rhs(),
-                        columns,
-                    };
-                    let cnt = cardinality_rows.entry(key).or_insert(0);
-                    *cnt = cnt.saturating_add(1);
-                }
-                // Fail closed for future `#[non_exhaustive]` variants instead of skipping constraints.
-                _ => return Err(graph::GraphError::UnsupportedConstraintKind),
-            }
-        }
-        if con_work > 0 {
-            clock.record(clock::CounterFamily::Detection, con_work);
-        }
-
-        let linear = index::IndexedRows::build(
-            num_cols,
-            linear_rows,
-            |row, push| {
-                for &(col, _) in &row.terms {
-                    push(col);
-                }
-            },
-            clock,
-        );
-        let indicators = index::IndexedRows::build(
-            num_cols,
-            indicator_rows,
-            |ind, push| {
-                push(ind.literal);
-                for &(col, _) in &ind.terms {
-                    push(col);
-                }
-            },
-            clock,
-        );
-        let cardinalities = index::IndexedRows::build(
-            num_cols,
-            cardinality_rows,
-            |card, push| {
-                for &col in &card.columns {
-                    push(col);
-                }
-            },
-            clock,
-        );
-
-        let tie_coords = build_tie_coords(problem, ctx.tie_action, num_cols, clock)?;
-
-        Ok(Self {
-            num_cols,
-            col_bounds,
-            frozen_cols,
-            obj_maps,
-            linear,
-            indicators,
-            cardinalities,
-            tie_coords,
-        })
-    }
-
-    /// Returns `true` if `perm` is a valid exact column automorphism of the problem.
+    /// Returns `true` if `perm` is a valid exact column automorphism, reusing `scratch`.
     #[must_use]
-    pub fn verify(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
+    pub(super) fn verify_with_scratch(
+        &self,
+        perm: &Permutation,
+        scratch: &mut VerifyScratch,
+        clock: &mut clock::DetClock,
+    ) -> bool {
         if perm.is_identity() {
             return true;
         }
-        let mut seen = BTreeMap::new();
-        let mut prev_col: Option<u32> = None;
-        for &(col, img) in &perm.support {
-            if prev_col.is_some_and(|prev| prev >= col) {
-                return false;
-            }
-            prev_col = Some(col);
-            let idx = col as usize;
-            let img_idx = img as usize;
-            if idx >= self.num_cols || img_idx >= self.num_cols {
-                return false;
-            }
-            if seen.insert(img, ()).is_some() {
-                return false;
-            }
-            if self.frozen_cols.get(idx).copied().unwrap_or(false) && col != img {
-                return false;
-            }
-            if self.col_bounds.get(idx) != self.col_bounds.get(img_idx) {
-                return false;
-            }
-        }
-        if seen.len() != perm.support.len() {
+        if !self.validate_support(perm, &mut scratch.perm_map) {
             return false;
-        }
-        for &(_, img) in &perm.support {
-            if perm
-                .support
-                .binary_search_by_key(&img, |&(c, _)| c)
-                .is_err()
-            {
-                return false;
-            }
         }
 
         clock.record(
@@ -441,149 +254,18 @@ impl AutomorphismVerifier {
             }
         }
 
-        if !self.verify_linear(perm, clock) {
+        if !self.verify_linear(perm, scratch, clock) {
             return false;
         }
-        if !self.verify_indicators(perm, clock) {
+        if !self.verify_indicators(perm, scratch, clock) {
             return false;
         }
-        if !self.verify_cardinalities(perm, clock) {
+        if !self.verify_cardinalities(perm, scratch, clock) {
             return false;
         }
 
         true
     }
-
-    fn verify_linear(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
-        let touched = index::collect_touched_rows(&self.linear.by_col, perm);
-        let mut work = 0_u64;
-        for rid in touched {
-            let Some((row, count)) = self.linear.entries.get(rid) else {
-                continue;
-            };
-            let mut mapped_terms = Vec::with_capacity(row.terms.len());
-            for &(col, coeff) in &row.terms {
-                mapped_terms.push((perm.image_of(col), coeff));
-            }
-            mapped_terms.sort_unstable();
-            let mapped = CanonicalLinear {
-                lower: row.lower,
-                upper: row.upper,
-                terms: mapped_terms,
-            };
-            work = work.saturating_add(u64::try_from(row.terms.len()).unwrap_or(u64::MAX));
-            if self.linear.counts.get(&mapped).copied().unwrap_or(0) != *count {
-                clock.record(clock::CounterFamily::Detection, work);
-                return false;
-            }
-        }
-        clock.record(clock::CounterFamily::Detection, work);
-
-        true
-    }
-
-    fn verify_indicators(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
-        let touched = index::collect_touched_rows(&self.indicators.by_col, perm);
-        let mut work = 0_u64;
-        for rid in touched {
-            let Some((ind, count)) = self.indicators.entries.get(rid) else {
-                continue;
-            };
-            let img_lit = perm.image_of(ind.literal);
-            let mut mapped_terms = Vec::with_capacity(ind.terms.len());
-            for &(col, coeff) in &ind.terms {
-                mapped_terms.push((perm.image_of(col), coeff));
-            }
-            mapped_terms.sort_unstable();
-            let mapped = CanonicalIndicator {
-                active_on: ind.active_on,
-                mode: ind.mode,
-                literal: img_lit,
-                lower: ind.lower,
-                upper: ind.upper,
-                terms: mapped_terms,
-            };
-            work = work.saturating_add(
-                u64::try_from(ind.terms.len().saturating_add(1)).unwrap_or(u64::MAX),
-            );
-            if self.indicators.counts.get(&mapped).copied().unwrap_or(0) != *count {
-                clock.record(clock::CounterFamily::Detection, work);
-                return false;
-            }
-        }
-        clock.record(clock::CounterFamily::Detection, work);
-
-        true
-    }
-
-    fn verify_cardinalities(&self, perm: &Permutation, clock: &mut clock::DetClock) -> bool {
-        let touched = index::collect_touched_rows(&self.cardinalities.by_col, perm);
-        let mut work = 0_u64;
-        for rid in touched {
-            let Some((card, count)) = self.cardinalities.entries.get(rid) else {
-                continue;
-            };
-            let mut mapped_cols = Vec::with_capacity(card.columns.len());
-            for &col in &card.columns {
-                mapped_cols.push(perm.image_of(col));
-            }
-            mapped_cols.sort_unstable();
-            let mapped = CanonicalCardinality {
-                sense: card.sense,
-                rhs: card.rhs,
-                columns: mapped_cols,
-            };
-            work = work.saturating_add(u64::try_from(card.columns.len()).unwrap_or(u64::MAX));
-            if self.cardinalities.counts.get(&mapped).copied().unwrap_or(0) != *count {
-                clock.record(clock::CounterFamily::Detection, work);
-                return false;
-            }
-        }
-        clock.record(clock::CounterFamily::Detection, work);
-
-        true
-    }
-}
-
-fn build_tie_coords(
-    problem: &problem::Problem,
-    tie_action: graph::TieAction,
-    num_cols: usize,
-    clock: &mut clock::DetClock,
-) -> Result<Vec<BTreeMap<u32, i64>>, graph::GraphError> {
-    if !matches!(tie_action, graph::TieAction::Permuting) {
-        return Ok(Vec::new());
-    }
-    let entries = problem.tie().entries();
-    clock.record(
-        clock::CounterFamily::Detection,
-        u64::try_from(entries.len()).unwrap_or(u64::MAX),
-    );
-    let mut grouped: BTreeMap<u32, BTreeMap<u32, i128>> = BTreeMap::new();
-    for entry in entries {
-        let col = u32::try_from(entry.column().slot())
-            .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?;
-        let coord_map = grouped.entry(entry.coordinate().get()).or_default();
-        let val = coord_map.entry(col).or_insert(0);
-        *val = (*val)
-            .checked_add(i128::from(entry.scale()))
-            .ok_or(graph::GraphError::CoefficientOverflow)?;
-    }
-
-    let mut coords = Vec::with_capacity(grouped.len());
-    for coord_map in grouped.into_values() {
-        let mut exact = BTreeMap::new();
-        for (c, v) in coord_map {
-            if v == 0 {
-                continue;
-            }
-            let scale = i64::try_from(v).map_err(|_| graph::GraphError::CoefficientOverflow)?;
-            exact.insert(c, scale);
-        }
-        coords.push(exact);
-    }
-
-    Ok(coords)
 }
 
 pub(super) fn canonical_terms(
@@ -609,31 +291,6 @@ pub(super) fn canonical_terms(
     }
 
     Ok(out)
-}
-
-const fn encode_active_on(active: problem::constraint::ActiveOn) -> u8 {
-    match active {
-        problem::constraint::ActiveOn::Zero => 0,
-        problem::constraint::ActiveOn::One => 1,
-    }
-}
-
-const fn encode_mode(mode: problem::constraint::IndicatorMode) -> Result<u8, graph::GraphError> {
-    match mode {
-        problem::constraint::IndicatorMode::If => Ok(0),
-        problem::constraint::IndicatorMode::OnlyIf => Ok(1),
-        problem::constraint::IndicatorMode::Iff => Ok(2),
-        // Fail closed for future `#[non_exhaustive]` variants instead of aliasing to a sentinel.
-        _ => Err(graph::GraphError::UnsupportedIndicatorMode),
-    }
-}
-
-const fn encode_card_sense(sense: problem::constraint::CardinalitySense) -> u8 {
-    match sense {
-        problem::constraint::CardinalitySense::AtMost => 0,
-        problem::constraint::CardinalitySense::AtLeast => 1,
-        problem::constraint::CardinalitySense::Equal => 2,
-    }
 }
 
 #[cfg(test)]
@@ -700,24 +357,8 @@ mod tests {
             u32::try_from(free_col.slot()).expect("slot"),
         ]);
         assert!(
-            !verifier.verify(&swap, &mut clk),
+            !verifier.verify_with_scratch(&swap, &mut verify::VerifyScratch::default(), &mut clk),
             "swapping [0, +inf) with [0, BOUND_LIMIT] must be rejected"
-        );
-    }
-
-    #[test]
-    fn indicator_modes_encode_to_distinct_ok_tags() {
-        assert_eq!(
-            super::encode_mode(problem::constraint::IndicatorMode::If),
-            Ok(0)
-        );
-        assert_eq!(
-            super::encode_mode(problem::constraint::IndicatorMode::OnlyIf),
-            Ok(1)
-        );
-        assert_eq!(
-            super::encode_mode(problem::constraint::IndicatorMode::Iff),
-            Ok(2)
         );
     }
 }

@@ -19,6 +19,15 @@ fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
 }
 
+fn verify_perm(
+    verifier: &verify::AutomorphismVerifier,
+    perm: &verify::Permutation,
+    clk: &mut clock::DetClock,
+) -> bool {
+    let mut scratch = verify::VerifyScratch::default();
+    verifier.verify_with_scratch(perm, &mut scratch, clk)
+}
+
 fn tag(i: usize) -> problem::constraint::Origin {
     problem::constraint::Origin::Model(problem::constraint::Tag::new(u32::try_from(i).unwrap()))
 }
@@ -229,7 +238,10 @@ fn search_preserves_valid_generators_across_subtrees() {
             &mut clk,
         );
         for g in &res.generators {
-            assert!(verifier.verify(g, &mut clk), "{name}: invalid generator");
+            assert!(
+                verify_perm(&verifier, g, &mut clk),
+                "{name}: invalid generator"
+            );
         }
         let order = generated_group_order(&res.generators, num_verts);
         assert_eq!(
@@ -345,7 +357,7 @@ fn overflowing_duplicate_terms_return_error() {
         let swap = verify::Permutation {
             support: vec![(0, 1), (1, 0)],
         };
-        assert!(verifier.verify(&swap, &mut clk));
+        assert!(verify_perm(&verifier, &swap, &mut clk));
     }
 }
 
@@ -416,11 +428,11 @@ fn verify_work_with_unrelated_rows(num_unrelated_pairs: usize) -> u64 {
     let valid_swap = verify::Permutation {
         support: vec![(0, 1), (1, 0), (2, 3), (3, 2)],
     };
-    assert!(verifier.verify(&valid_swap, &mut verify_clk));
+    assert!(verify_perm(&verifier, &valid_swap, &mut verify_clk));
     let bad_swap = verify::Permutation {
         support: vec![(0, 1), (1, 0)],
     };
-    assert!(!verifier.verify(&bad_swap, &mut verify_clk));
+    assert!(!verify_perm(&verifier, &bad_swap, &mut verify_clk));
     verify_clk.spent_sub_ticks()
 }
 
@@ -745,7 +757,7 @@ fn detected_generators_and_orbitope_actions_preserve_all_binary_assignments() {
     assert_eq!(spec.staircase_rows, 2);
 
     for g in &det.generators {
-        assert!(verifier.verify(g, &mut clk));
+        assert!(verify_perm(&verifier, g, &mut clk));
         assert_perm_preserves_feasible_and_obj(&prob, g, "detected_gen");
     }
 
@@ -762,7 +774,10 @@ fn detected_generators_and_orbitope_actions_preserve_all_binary_assignments() {
             }
         }
         let perm = verify::Permutation::from_dense(&dense);
-        assert!(verifier.verify(&perm, &mut clk), "orbitope perm rejected");
+        assert!(
+            verify_perm(&verifier, &perm, &mut clk),
+            "orbitope perm rejected"
+        );
         assert_perm_preserves_feasible_and_obj(&prob, &perm, "orbitope_col_perm");
     }
 
@@ -774,7 +789,7 @@ fn detected_generators_and_orbitope_actions_preserve_all_binary_assignments() {
             .collect();
         rng.shuffle(&mut dense);
         let perm = verify::Permutation::from_dense(&dense);
-        if verifier.verify(&perm, &mut clk) {
+        if verify_perm(&verifier, &perm, &mut clk) {
             assert_perm_preserves_feasible_and_obj(&prob, &perm, &format!("rand_trial_{trial}"));
         }
     }
@@ -854,7 +869,10 @@ fn verifier_rejects_malformed_and_non_preserving_permutations() {
         },
     ];
     for bad in &malformed {
-        assert!(!verifier.verify(bad, &mut clk), "must reject {bad:?}");
+        assert!(
+            !verify_perm(&verifier, bad, &mut clk),
+            "must reject {bad:?}"
+        );
     }
 
     // Tie coordinate mismatch under TieAction::Permuting.
@@ -886,7 +904,7 @@ fn verifier_rejects_malformed_and_non_preserving_permutations() {
         &mut clk,
     )
     .unwrap();
-    assert!(!v_perm.verify(&swap, &mut clk));
+    assert!(!verify_perm(&v_perm, &swap, &mut clk));
     let v_ign = verify::AutomorphismVerifier::from_problem(
         &tprob,
         graph::DetectionContext {
@@ -896,7 +914,7 @@ fn verifier_rejects_malformed_and_non_preserving_permutations() {
         &mut clk,
     )
     .unwrap();
-    assert!(v_ign.verify(&swap, &mut clk));
+    assert!(verify_perm(&v_ign, &swap, &mut clk));
     let v_fix = verify::AutomorphismVerifier::from_problem(
         &tprob,
         graph::DetectionContext {
@@ -906,7 +924,7 @@ fn verifier_rejects_malformed_and_non_preserving_permutations() {
         &mut clk,
     )
     .unwrap();
-    assert!(!v_fix.verify(&swap, &mut clk));
+    assert!(!verify_perm(&v_fix, &swap, &mut clk));
 }
 
 #[test]

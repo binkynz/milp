@@ -161,9 +161,17 @@ struct LeftmostLeaf {
     branch_verts: Vec<u32>,
 }
 
+#[derive(Default)]
+struct SearchStats {
+    nodes_visited: usize,
+    candidates_checked: usize,
+    stop_reason: Option<SearchStopReason>,
+}
+
 struct SearchEngine<'a> {
     sym_graph: &'a graph::SymGraph,
     verifier: &'a verify::AutomorphismVerifier,
+    verify_scratch: verify::VerifyScratch,
     limits: SearchLimits,
     cancel: Option<&'a clock::CancelToken>,
     partition: refine::OrderedPartition,
@@ -171,9 +179,7 @@ struct SearchEngine<'a> {
     leftmost: Option<LeftmostLeaf>,
     orbits_at_depth: Vec<OrbitForest>,
     generators: Vec<verify::Permutation>,
-    nodes_visited: usize,
-    candidates_checked: usize,
-    stop_reason: Option<SearchStopReason>,
+    stats: SearchStats,
 }
 
 /// Runs bounded deterministic symmetry generator discovery on `sym_graph`.
@@ -222,6 +228,7 @@ pub fn discover_generators(
     let mut engine = SearchEngine {
         sym_graph,
         verifier,
+        verify_scratch: verify::VerifyScratch::default(),
         limits,
         cancel,
         partition,
@@ -229,9 +236,7 @@ pub fn discover_generators(
         leftmost: None,
         orbits_at_depth: Vec::new(),
         generators: Vec::new(),
-        nodes_visited: 0,
-        candidates_checked: 0,
-        stop_reason: None,
+        stats: SearchStats::default(),
     };
 
     engine.partition.begin_trace_record();
@@ -239,31 +244,34 @@ pub fn discover_generators(
 
     SearchResult {
         generators: engine.generators,
-        nodes_visited: engine.nodes_visited,
-        candidates_checked: engine.candidates_checked,
-        stop_reason: engine.stop_reason.unwrap_or(SearchStopReason::Exhausted),
+        nodes_visited: engine.stats.nodes_visited,
+        candidates_checked: engine.stats.candidates_checked,
+        stop_reason: engine
+            .stats
+            .stop_reason
+            .unwrap_or(SearchStopReason::Exhausted),
     }
 }
 
 impl<'a> SearchEngine<'a> {
     fn check_limits(&mut self, clock: &clock::DetClock) -> bool {
-        if self.stop_reason.is_some() {
+        if self.stats.stop_reason.is_some() {
             return true;
         }
         if clock::CancelToken::any_cancelled(self.cancel) {
-            self.stop_reason = Some(SearchStopReason::Cancelled);
+            self.stats.stop_reason = Some(SearchStopReason::Cancelled);
             return true;
         }
         if self.generators.len() >= self.limits.max_generators {
-            self.stop_reason = Some(SearchStopReason::GeneratorLimit);
+            self.stats.stop_reason = Some(SearchStopReason::GeneratorLimit);
             return true;
         }
-        if self.nodes_visited >= self.limits.max_nodes {
-            self.stop_reason = Some(SearchStopReason::NodeLimit);
+        if self.stats.nodes_visited >= self.limits.max_nodes {
+            self.stats.stop_reason = Some(SearchStopReason::NodeLimit);
             return true;
         }
         if clock.is_frame_expired() {
-            self.stop_reason = Some(SearchStopReason::WorkLimit);
+            self.stats.stop_reason = Some(SearchStopReason::WorkLimit);
             return true;
         }
 
@@ -274,7 +282,7 @@ impl<'a> SearchEngine<'a> {
         if self.check_limits(clock) {
             return None;
         }
-        self.nodes_visited = self.nodes_visited.saturating_add(1);
+        self.stats.nodes_visited = self.stats.nodes_visited.saturating_add(1);
         clock.record(clock::CounterFamily::Node, 1);
 
         let num_cols = self.sym_graph.num_cols();
@@ -387,8 +395,11 @@ impl<'a> SearchEngine<'a> {
             return None;
         }
 
-        self.candidates_checked = self.candidates_checked.saturating_add(1);
-        if !self.verifier.verify(&perm, clock) {
+        self.stats.candidates_checked = self.stats.candidates_checked.saturating_add(1);
+        if !self
+            .verifier
+            .verify_with_scratch(&perm, &mut self.verify_scratch, clock)
+        {
             return None;
         }
 

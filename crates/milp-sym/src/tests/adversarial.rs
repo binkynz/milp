@@ -11,6 +11,15 @@ fn test_clock() -> clock::DetClock {
     clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
 }
 
+fn verify_perm(
+    verifier: &verify::AutomorphismVerifier,
+    perm: &verify::Permutation,
+    clk: &mut clock::DetClock,
+) -> bool {
+    let mut scratch = verify::VerifyScratch::default();
+    verifier.verify_with_scratch(perm, &mut scratch, clk)
+}
+
 fn tag(i: u32) -> problem::constraint::Origin {
     problem::constraint::Origin::Model(problem::constraint::Tag::new(i))
 }
@@ -128,8 +137,14 @@ fn free_sides_are_separated_from_finite_limit_bounds_and_match_each_other() {
         );
 
         let verifier = verify::AutomorphismVerifier::from_problem(&prob, ctx, &mut clk).unwrap();
-        assert!(!verifier.verify(&swap_perm(c0, c1), &mut clk), "{label}");
-        assert!(verifier.verify(&swap_perm(c0, c2), &mut clk), "{label}");
+        assert!(
+            !verify_perm(&verifier, &swap_perm(c0, c1), &mut clk),
+            "{label}"
+        );
+        assert!(
+            verify_perm(&verifier, &swap_perm(c0, c2), &mut clk),
+            "{label}"
+        );
     }
 }
 
@@ -183,8 +198,8 @@ fn ranged_rows_duplicate_canceling_terms_and_negative_coeffs() {
         &mut clk,
     )
     .unwrap();
-    assert!(verifier.verify(&swap_perm(x0, x1), &mut clk));
-    assert!(!verifier.verify(&swap_perm(x0, x2), &mut clk));
+    assert!(verify_perm(&verifier, &swap_perm(x0, x1), &mut clk));
+    assert!(!verify_perm(&verifier, &swap_perm(x0, x2), &mut clk));
     assert_eq!(generated_group_order(&det.generators, 3), 2);
 }
 
@@ -291,7 +306,7 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
             .unwrap();
             assert!(det.generators.is_empty());
             assert_eq!(det.stop_reason, search::SearchStopReason::TrivialNoSymmetry);
-            assert!(!v.verify(&swap_perm(a, c), &mut clk));
+            assert!(!verify_perm(&v, &swap_perm(a, c), &mut clk));
         }
     }
 
@@ -323,7 +338,7 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
         let mut clk = test_clock();
         let ctx = graph::DetectionContext::default();
         let v = verify::AutomorphismVerifier::from_problem(&prob, ctx, &mut clk).unwrap();
-        assert!(!v.verify(&swap_perm(a, c), &mut clk));
+        assert!(!verify_perm(&v, &swap_perm(a, c), &mut clk));
     }
 
     // Literal also appearing in payload (bypassing builder restriction via `Problem::new`):
@@ -391,8 +406,8 @@ fn indicators_separate_modes_polarity_and_literal_payload_coeff() {
             &mut clk,
         )
         .unwrap();
-        assert!(v.verify(&swap_perm(a, c), &mut clk));
-        assert!(!v.verify(&swap_perm(a, d), &mut clk));
+        assert!(verify_perm(&v, &swap_perm(a, c), &mut clk));
+        assert!(!verify_perm(&v, &swap_perm(a, d), &mut clk));
         assert_eq!(generated_group_order(&det.generators, 4), 2);
     }
 
@@ -458,7 +473,7 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
                 &mut clk,
             )
             .unwrap();
-            assert!(!v.verify(&swap_perm(a, c), &mut clk));
+            assert!(!verify_perm(&v, &swap_perm(a, c), &mut clk));
         }
     }
 
@@ -495,8 +510,8 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
         )
         .unwrap();
         let v = verify::AutomorphismVerifier::from_problem(&prob, ctx, &mut clk).unwrap();
-        assert!(!v.verify(&swap_perm(a, c), &mut clk));
-        assert!(v.verify(&swap_perm(z0, z1), &mut clk));
+        assert!(!verify_perm(&v, &swap_perm(a, c), &mut clk));
+        assert!(verify_perm(&v, &swap_perm(z0, z1), &mut clk));
         assert_eq!(generated_group_order(&det.generators, 4), 2);
     }
     // Symmetric pair of matching Equal cardinalities preserves (a, c) swap.
@@ -558,7 +573,7 @@ fn cardinalities_separate_senses_rhs_and_duplicate_multiplicities() {
         let mut clk = test_clock();
         let ctx = graph::DetectionContext::default();
         let v_asym = verify::AutomorphismVerifier::from_problem(&asym_prob, ctx, &mut clk).unwrap();
-        assert!(!v_asym.verify(&swap_perm(a, c), &mut clk));
+        assert!(!verify_perm(&v_asym, &swap_perm(a, c), &mut clk));
         let det_asym = crate::detect_symmetries(
             &asym_prob,
             policy::SymmetryPolicy::default(),
@@ -647,9 +662,9 @@ fn multi_objective_levels_preserve_every_level_not_just_level_zero() {
     )
     .unwrap();
     let v = verify::AutomorphismVerifier::from_problem(&prob, ctx, &mut clk).unwrap();
-    assert!(v.verify(&swap_perm(x0, x1), &mut clk));
-    assert!(!v.verify(&swap_perm(x0, x2), &mut clk));
-    assert!(!v.verify(&swap_perm(x1, x2), &mut clk));
+    assert!(verify_perm(&v, &swap_perm(x0, x1), &mut clk));
+    assert!(!verify_perm(&v, &swap_perm(x0, x2), &mut clk));
+    assert!(!verify_perm(&v, &swap_perm(x1, x2), &mut clk));
     assert_eq!(generated_group_order(&det.generators, 3), 2);
 }
 
@@ -675,14 +690,16 @@ fn verifier_rejects_unsorted_and_duplicate_key_permutation_support() {
     )
     .unwrap();
 
-    assert!(v.verify(&swap_perm(x0, x1), &mut clk));
-    assert!(!v.verify(
+    assert!(verify_perm(&v, &swap_perm(x0, x1), &mut clk));
+    assert!(!verify_perm(
+        &v,
         &verify::Permutation {
             support: vec![(1, 0), (0, 1)],
         },
         &mut clk,
     ));
-    assert!(!v.verify(
+    assert!(!verify_perm(
+        &v,
         &verify::Permutation {
             support: vec![(0, 1), (0, 2), (1, 0)],
         },

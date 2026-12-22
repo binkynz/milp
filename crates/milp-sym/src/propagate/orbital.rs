@@ -1,7 +1,5 @@
 //! Dynamic orbital fixing and setwise stabilizer tracking along a branch path.
 
-use std::collections::BTreeMap;
-
 use milp_core::clock;
 
 use crate::factors;
@@ -15,15 +13,25 @@ pub fn propagate_orbital_group(
     fixings: &mut Vec<super::SymmetryFixing>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    propagate_orbital_group_masked(group, None, bounds, branch_path, fixings, clock)
+    let mut scratch = super::OrbitalScratch::default();
+    propagate_orbital_group_masked_with_scratch(
+        group,
+        None,
+        bounds,
+        branch_path,
+        fixings,
+        &mut scratch,
+        clock,
+    )
 }
 
-pub(super) fn propagate_orbital_group_masked(
+pub(super) fn propagate_orbital_group_masked_with_scratch(
     group: &factors::OrbitalGroup,
     excluded_gens: Option<&[bool]>,
     bounds: &mut [(i64, i64)],
     branch_path: &[super::BranchDecision],
     fixings: &mut Vec<super::SymmetryFixing>,
+    scratch: &mut super::OrbitalScratch,
     clock: &mut clock::DetClock,
 ) -> bool {
     if branch_path.is_empty() || group.generators.is_empty() {
@@ -31,29 +39,64 @@ pub(super) fn propagate_orbital_group_masked(
     }
 
     let num_gens = group.generators.len();
-    let mut gen_active = vec![true; num_gens];
+    let num_cols = bounds.len();
+    scratch.gen_active.clear();
+    scratch.gen_active.resize(num_gens, true);
     if let Some(excl) = excluded_gens {
-        for (gid, active) in gen_active.iter_mut().enumerate() {
-            if excl.get(gid).copied().unwrap_or(false) {
+        for (active, &is_excl) in scratch.gen_active.iter_mut().zip(excl.iter()) {
+            if is_excl {
                 *active = false;
             }
         }
     }
 
-    let mut branch_vals: BTreeMap<u32, i64> = BTreeMap::new();
-    for step in branch_path {
-        if group
-            .binary_cols
-            .get(step.column as usize)
-            .copied()
-            .unwrap_or(false)
-            && (step.branched_val == 0 || step.branched_val == 1)
-        {
-            branch_vals.entry(step.column).or_insert(step.branched_val);
+    for col in scratch.branch_val_dirty.drain(..) {
+        if let Some(slot) = scratch.branch_val_dense.get_mut(col as usize) {
+            *slot = -1;
         }
     }
+    if scratch.branch_val_dense.len() < num_cols {
+        scratch.branch_val_dense.resize(num_cols, -1);
+    }
+    for col in scratch.stabilized_dirty.drain(..) {
+        if let Some(slot) = scratch.stabilized_set.get_mut(col as usize) {
+            *slot = None;
+        }
+    }
+    if scratch.stabilized_set.len() < num_cols {
+        scratch.stabilized_set.resize(num_cols, None);
+    }
+    if scratch.visited_stamp.len() < num_cols {
+        scratch.visited_stamp.resize(num_cols, 0);
+    }
+    let path_steps = u32::try_from(branch_path.len()).unwrap_or(u32::MAX);
+    if scratch.visit_stamp.checked_add(path_steps).is_none() {
+        scratch.visited_stamp.fill(0);
+        scratch.visit_stamp = 0;
+    }
+
+    let (Some(branch_val_dense), Some(stabilized_set), Some(visited_stamp)) = (
+        scratch.branch_val_dense.get_mut(..num_cols),
+        scratch.stabilized_set.get_mut(..num_cols),
+        scratch.visited_stamp.get_mut(..num_cols),
+    ) else {
+        return true;
+    };
+
+    for step in branch_path {
+        let c_idx = step.column as usize;
+        if group.binary_cols.get(c_idx).copied().unwrap_or(false)
+            && (step.branched_val == 0 || step.branched_val == 1)
+            && let Some(slot) = branch_val_dense.get_mut(c_idx)
+            && *slot < 0
+        {
+            *slot = if step.branched_val == 0 { 0 } else { 1 };
+            scratch.branch_val_dirty.push(step.column);
+        }
+    }
+
     let mut init_scan_ops = 0_u64;
-    for (gid, active) in gen_active.iter_mut().enumerate() {
+    for (gid, active) in scratch.gen_active.iter_mut().enumerate() {
         if !*active {
             continue;
         }
@@ -64,8 +107,8 @@ pub(super) fn propagate_orbital_group_masked(
             init_scan_ops.saturating_add(u64::try_from(moved.len()).unwrap_or(u64::MAX));
         let bounds_ok = moved.iter().all(|&(src, dst)| {
             match (
-                pre_branch_bound(group, &branch_vals, bounds, src),
-                pre_branch_bound(group, &branch_vals, bounds, dst),
+                pre_branch_bound(group, branch_val_dense, bounds, src),
+                pre_branch_bound(group, branch_val_dense, bounds, dst),
             ) {
                 (Some(b_src), Some(b_dst)) => b_src == b_dst,
                 _ => false,
@@ -79,14 +122,10 @@ pub(super) fn propagate_orbital_group_masked(
         clock.record(clock::CounterFamily::Propagation, init_scan_ops);
     }
 
-    let mut stabilized_set: Vec<Option<i64>> = vec![None; bounds.len()];
-    let mut visited_cols = vec![false; bounds.len()];
-    let mut queue = Vec::new();
-    let mut newly_stabilized = Vec::new();
     let mut changed = false;
 
     for step in branch_path {
-        newly_stabilized.clear();
+        scratch.newly_stabilized.clear();
         let step_is_binary = group
             .binary_cols
             .get(step.column as usize)
@@ -111,18 +150,19 @@ pub(super) fn propagate_orbital_group_masked(
                 }
             }
 
-            let mut scratch = OrbitFixScratch {
-                gen_active: &gen_active,
-                visited_cols: &mut visited_cols,
-                queue: &mut queue,
+            let mut fix_ctx = OrbitFixCtx {
+                gen_active: &scratch.gen_active,
+                visited_stamp,
+                visit_stamp: &mut scratch.visit_stamp,
+                queue: &mut scratch.queue,
                 bounds,
                 fixings,
                 changed: &mut changed,
             };
-            if !stabilize_and_fix_orbit(group, step.column, target_val, &mut scratch, clock) {
+            if !stabilize_and_fix_orbit(group, step.column, target_val, &mut fix_ctx, clock) {
                 return false;
             }
-            for &member in &queue {
+            for &member in &scratch.queue {
                 let m_idx = member as usize;
                 if !group.binary_cols.get(m_idx).copied().unwrap_or(false) {
                     continue;
@@ -135,7 +175,8 @@ pub(super) fn propagate_orbital_group_masked(
                     }
                     if slot.is_none() {
                         *slot = Some(target_val);
-                        newly_stabilized.push(member);
+                        scratch.stabilized_dirty.push(member);
+                        scratch.newly_stabilized.push(member);
                     }
                 }
             }
@@ -155,27 +196,29 @@ pub(super) fn propagate_orbital_group_masked(
             }
             if slot.is_none() {
                 *slot = Some(step.branched_val);
-                newly_stabilized.push(step.column);
+                scratch.stabilized_dirty.push(step.column);
+                scratch.newly_stabilized.push(step.column);
             }
         }
 
         let mask_ctx = StabilizerMaskCtx {
             group,
-            stabilized_set: &stabilized_set,
-            branch_vals: &branch_vals,
+            stabilized_set,
+            branch_val_dense,
             bounds,
         };
-        for &stab_col in &newly_stabilized {
-            update_stabilizer_mask(&mask_ctx, stab_col, &mut gen_active, clock);
+        for &stab_col in &scratch.newly_stabilized {
+            update_stabilizer_mask(&mask_ctx, stab_col, &mut scratch.gen_active, clock);
         }
     }
 
     true
 }
 
-struct OrbitFixScratch<'a> {
+struct OrbitFixCtx<'a> {
     gen_active: &'a [bool],
-    visited_cols: &'a mut [bool],
+    visited_stamp: &'a mut [u32],
+    visit_stamp: &'a mut u32,
     queue: &'a mut Vec<u32>,
     bounds: &'a mut [(i64, i64)],
     fixings: &'a mut Vec<super::SymmetryFixing>,
@@ -186,54 +229,51 @@ fn stabilize_and_fix_orbit(
     group: &factors::OrbitalGroup,
     seed: u32,
     target_val: i64,
-    scratch: &mut OrbitFixScratch<'_>,
+    ctx: &mut OrbitFixCtx<'_>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    scratch.queue.clear();
+    ctx.queue.clear();
     let seed_idx = seed as usize;
-    if seed_idx >= scratch.visited_cols.len() {
+    if seed_idx >= ctx.visited_stamp.len() {
         return true;
     }
-    for flag in scratch.visited_cols.iter_mut() {
-        *flag = false;
+    *ctx.visit_stamp = ctx.visit_stamp.wrapping_add(1);
+    if *ctx.visit_stamp == 0 {
+        ctx.visited_stamp.fill(0);
+        *ctx.visit_stamp = 1;
     }
-    if let Some(flag) = scratch.visited_cols.get_mut(seed_idx) {
-        *flag = true;
+    let stamp = *ctx.visit_stamp;
+    if let Some(slot) = ctx.visited_stamp.get_mut(seed_idx) {
+        *slot = stamp;
     }
-    scratch.queue.push(seed);
+    ctx.queue.push(seed);
 
     let mut head = 0_usize;
-    while let Some(&col) = scratch.queue.get(head) {
+    while let Some(&col) = ctx.queue.get(head) {
         head = head.saturating_add(1);
         let c_idx = col as usize;
-        let Some(gen_slice) = group.gen_indices_for_col(c_idx) else {
+        let Some((gen_slice, img_slice)) = group.gen_edges_for_col(c_idx) else {
             continue;
         };
         clock.record(
             clock::CounterFamily::Propagation,
             u64::try_from(gen_slice.len()).unwrap_or(u64::MAX),
         );
-        for &gid in gen_slice {
-            if !scratch.gen_active.get(gid).copied().unwrap_or(false) {
+        for (&gid, &img) in gen_slice.iter().zip(img_slice.iter()) {
+            if !ctx.gen_active.get(gid).copied().unwrap_or(false) {
                 continue;
             }
-            let Some(perm) = group.generators.get(gid) else {
-                continue;
-            };
-            let img = perm.image_of(col);
-            let img_idx = img as usize;
-            if img_idx < scratch.visited_cols.len()
-                && !scratch.visited_cols.get(img_idx).copied().unwrap_or(true)
+            if let Some(slot) = ctx.visited_stamp.get_mut(img as usize)
+                && *slot != stamp
             {
-                if let Some(flag) = scratch.visited_cols.get_mut(img_idx) {
-                    *flag = true;
-                }
-                scratch.queue.push(img);
+                *slot = stamp;
+                ctx.queue.push(img);
             }
         }
     }
 
-    for &member in scratch.queue.iter() {
+    ctx.fixings.reserve(ctx.queue.len());
+    for &member in ctx.queue.iter() {
         let m_idx = member as usize;
         if !group.binary_cols.get(m_idx).copied().unwrap_or(false) {
             continue;
@@ -243,9 +283,9 @@ fn stabilize_and_fix_orbit(
             target_val,
             target_val,
             super::FixingOrigin::DynamicOrbital,
-            scratch.bounds,
-            scratch.fixings,
-            scratch.changed,
+            ctx.bounds,
+            ctx.fixings,
+            ctx.changed,
         ) {
             return false;
         }
@@ -256,29 +296,29 @@ fn stabilize_and_fix_orbit(
 
 fn pre_branch_bound(
     group: &factors::OrbitalGroup,
-    branch_vals: &BTreeMap<u32, i64>,
+    branch_val_dense: &[i8],
     bounds: &[(i64, i64)],
     col: u32,
 ) -> Option<(i64, i64)> {
     let cur = *bounds.get(col as usize)?;
-    if group
-        .binary_cols
-        .get(col as usize)
-        .copied()
-        .unwrap_or(false)
-        && let Some(&branched_val) = branch_vals.get(&col)
-        && (cur == (0, 1) || cur == (branched_val, branched_val))
-    {
-        Some((0, 1))
-    } else {
-        Some(cur)
+    if cur.0 != cur.1 || (cur.0 != 0 && cur.0 != 1) {
+        return Some(cur);
     }
+    let c_idx = col as usize;
+    if group.binary_cols.get(c_idx).copied().unwrap_or(false)
+        && let Some(&bv) = branch_val_dense.get(c_idx)
+        && i64::from(bv) == cur.0
+    {
+        return Some((0, 1));
+    }
+
+    Some(cur)
 }
 
 struct StabilizerMaskCtx<'a> {
     group: &'a factors::OrbitalGroup,
     stabilized_set: &'a [Option<i64>],
-    branch_vals: &'a BTreeMap<u32, i64>,
+    branch_val_dense: &'a [i8],
     bounds: &'a [(i64, i64)],
 }
 
@@ -313,8 +353,8 @@ fn update_stabilizer_mask(
                 val_src == val_dst
             } else {
                 match (
-                    pre_branch_bound(ctx.group, ctx.branch_vals, ctx.bounds, src),
-                    pre_branch_bound(ctx.group, ctx.branch_vals, ctx.bounds, dst),
+                    pre_branch_bound(ctx.group, ctx.branch_val_dense, ctx.bounds, src),
+                    pre_branch_bound(ctx.group, ctx.branch_val_dense, ctx.bounds, dst),
                 ) {
                     (Some(b_src), Some(b_dst)) => b_src == b_dst,
                     _ => false,
@@ -687,5 +727,146 @@ mod tests {
         ));
         assert_eq!(nb_bounds, vec![(0, 5), (0, 5)]);
         assert!(nb_fixings.is_empty());
+    }
+
+    #[test]
+    fn scratch_reuse_clamps_to_shrunk_bounds_and_handles_stamp_wrap() {
+        let mut builder = problem::builder::Builder::new();
+        for _ in 0..6 {
+            builder.add_binary().unwrap();
+        }
+        let prob = builder.build().unwrap();
+        // Two disjoint S_2/S_3 components: {0, 1, 2, 3} and {4, 5}.
+        let gens = vec![
+            verify::Permutation {
+                support: vec![(0, 1), (1, 0)],
+            },
+            verify::Permutation {
+                support: vec![(1, 2), (2, 1)],
+            },
+            verify::Permutation {
+                support: vec![(2, 3), (3, 2)],
+            },
+            verify::Permutation {
+                support: vec![(4, 5), (5, 4)],
+            },
+        ];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let structure = factors::compile_structure(&prob, &gens, &mut clk);
+        let group = structure.orbital_group.as_ref().unwrap();
+        let mut scratch = super::super::OrbitalScratch::default();
+
+        // First call grows scratch buffers to 6 columns and marks columns 4 and 5 dirty.
+        let mut bounds_long = vec![(0_i64, 1_i64); 6];
+        let mut fixings_long = Vec::new();
+        let path_long = [super::super::BranchDecision {
+            column: 4,
+            branched_val: 1,
+            sibling_explored: true,
+        }];
+        assert!(super::propagate_orbital_group_masked_with_scratch(
+            group,
+            None,
+            &mut bounds_long,
+            &path_long,
+            &mut fixings_long,
+            &mut scratch,
+            &mut clk,
+        ));
+        assert_eq!(bounds_long.get(4..6), Some([(1, 1), (1, 1)].as_slice()));
+
+        // Second call shrinks bounds to 4 columns with conflicting out-of-range steps on col 4:
+        // must ignore col 4 completely, avoid charging BFS/stabilizer work for col 4, and not conflict.
+        let mut bounds_short = vec![(0_i64, 1_i64); 4];
+        let mut fixings_short = Vec::new();
+        let path_oob = [
+            super::super::BranchDecision {
+                column: 4,
+                branched_val: 0,
+                sibling_explored: true,
+            },
+            super::super::BranchDecision {
+                column: 4,
+                branched_val: 1,
+                sibling_explored: false,
+            },
+        ];
+        let mut clk_short =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut clk_fresh =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        assert!(super::propagate_orbital_group_masked_with_scratch(
+            group,
+            None,
+            &mut bounds_short,
+            &path_oob,
+            &mut fixings_short,
+            &mut scratch,
+            &mut clk_short,
+        ));
+        let mut fresh_scratch = super::super::OrbitalScratch::default();
+        let mut bounds_fresh = vec![(0_i64, 1_i64); 4];
+        let mut fixings_fresh = Vec::new();
+        assert!(super::propagate_orbital_group_masked_with_scratch(
+            group,
+            None,
+            &mut bounds_fresh,
+            &path_oob,
+            &mut fixings_fresh,
+            &mut fresh_scratch,
+            &mut clk_fresh,
+        ));
+        assert!(fixings_short.is_empty());
+        assert_eq!(bounds_short, vec![(0, 1); 4]);
+        assert_eq!(
+            clk_short.spent_ticks_f64().to_bits(),
+            clk_fresh.spent_ticks_f64().to_bits()
+        );
+
+        // Third call wraps visit_stamp while bounds remain shrunk, then grows back to 6 columns
+        // and verifies prior dirty entries on 4..6 were cleared and BFS works without stale stamps.
+        scratch.visit_stamp = u32::MAX - 1;
+        let mut bounds_wrap_short = vec![(0_i64, 1_i64); 4];
+        let mut fixings_wrap_short = Vec::new();
+        let path_wrap = [
+            super::super::BranchDecision {
+                column: 0,
+                branched_val: 0,
+                sibling_explored: true,
+            },
+            super::super::BranchDecision {
+                column: 4,
+                branched_val: 1,
+                sibling_explored: true,
+            },
+        ];
+        assert!(super::propagate_orbital_group_masked_with_scratch(
+            group,
+            None,
+            &mut bounds_wrap_short,
+            &path_wrap,
+            &mut fixings_wrap_short,
+            &mut scratch,
+            &mut clk,
+        ));
+        assert_eq!(bounds_wrap_short, vec![(0, 0); 4]);
+
+        let mut bounds_regrow = vec![(0_i64, 1_i64); 6];
+        let mut fixings_regrow = Vec::new();
+        let path_regrow = [super::super::BranchDecision {
+            column: 4,
+            branched_val: 0,
+            sibling_explored: true,
+        }];
+        assert!(super::propagate_orbital_group_masked_with_scratch(
+            group,
+            None,
+            &mut bounds_regrow,
+            &path_regrow,
+            &mut fixings_regrow,
+            &mut scratch,
+            &mut clk,
+        ));
+        assert_eq!(bounds_regrow.get(4..6), Some([(0, 0), (0, 0)].as_slice()));
     }
 }

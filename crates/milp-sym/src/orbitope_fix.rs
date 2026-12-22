@@ -147,7 +147,8 @@ pub(super) fn propagate_packing_staircase(
         if min_prev >= first_c_one {
             return false;
         }
-        let mut prev_candidates = Vec::new();
+        let mut prev_cand_count = 0_usize;
+        let mut only_prev_col: Option<u32> = None;
         let mut prev_already_one = false;
         for r in min_prev..first_c_one {
             if let Some(&col) = spec
@@ -161,16 +162,20 @@ pub(super) fn propagate_packing_staircase(
                     break;
                 }
                 if hi == 1 {
-                    prev_candidates.push(col);
+                    prev_cand_count = prev_cand_count.saturating_add(1);
+                    only_prev_col = Some(col);
+                    if prev_cand_count > 1 {
+                        break;
+                    }
                 }
             }
         }
         if !prev_already_one {
-            if prev_candidates.is_empty() {
+            if prev_cand_count == 0 {
                 return false;
             }
-            if prev_candidates.len() == 1
-                && let Some(&only_col) = prev_candidates.first()
+            if prev_cand_count == 1
+                && let Some(only_col) = only_prev_col
                 && !propagate::fix_bound(
                     only_col,
                     1,
@@ -255,4 +260,46 @@ pub(super) fn propagate_adjacent_columns_lex(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{orbitope, propagate};
+
+    #[test]
+    fn backward_forcing_early_break_matches_when_later_row_is_fixed_one() {
+        // 4x2 packing orbitope matrix:
+        // col 0: rows 0, 1 are (0, 1) (triggers prev_cand_count > 1 early break), row 2 is (1, 1).
+        // col 1: row 3 is (1, 1) (first_c_one = 3).
+        let spec = orbitope::OrbitopalSpec {
+            kind: orbitope::OrbitopeKind::Packing,
+            rows: 4,
+            cols: 2,
+            staircase_rows: 4,
+            partitioning_rows: 0,
+            matrix: vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]],
+        };
+        let mut bounds = vec![
+            (0_i64, 1_i64),
+            (0, 1),
+            (1, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (1, 1),
+        ];
+        let mut fixings: Vec<propagate::SymmetryFixing> = Vec::new();
+        let mut changed = false;
+        assert!(super::propagate_packing_staircase(
+            &spec,
+            &mut bounds,
+            &mut fixings,
+            &mut changed,
+        ));
+        // Only upper-triangle col 1 row 0 should be forced to 0; col 0 rows 0..2 stay unfixed.
+        assert_eq!(bounds.first(), Some(&(0, 1)));
+        assert_eq!(bounds.get(1), Some(&(0, 1)));
+        assert_eq!(bounds.get(2), Some(&(1, 1)));
+    }
 }
