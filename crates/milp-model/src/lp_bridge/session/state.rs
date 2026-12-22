@@ -1,18 +1,39 @@
 //! Grouped basis-cache, dynamic-cut, base-row-origin, and diagnostic state owned by
 //! [`session::LpSession`].
 
-use std::collections::BTreeMap;
-
 use milp_simplex::{model as simplex_model, solve};
 
 use super::exact;
 use crate::lp_bridge::{session, verify};
 
-/// Active dynamic cutting-plane storage paired with its simplex-row lookup index.
+/// Active dynamic cutting-plane storage with reusable mapping and deactivation scratch buffers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct DynamicCutTable {
     pub(super) cuts: Vec<session::DynamicCutRow>,
-    pub(super) index: BTreeMap<simplex_model::row::Id, usize>,
+    pub(super) mapped_scratch: Vec<(simplex_model::column::Id, i64)>,
+    pub(super) row_id_scratch: Vec<simplex_model::row::Id>,
+}
+
+impl DynamicCutTable {
+    /// Looks up the slot of dynamic cut `rid` in `cuts`, which is maintained in strictly
+    /// ascending simplex [`simplex_model::row::Id`] order. Uses an `O(1)` dense-offset probe
+    /// before falling back to binary search.
+    #[inline]
+    pub(super) fn index_of(&self, rid: simplex_model::row::Id) -> Option<usize> {
+        let first = self.cuts.first()?.row.get();
+        let last = self.cuts.last()?.row.get();
+        let target = rid.get();
+        if target < first || target > last {
+            return None;
+        }
+        let est = usize::try_from(target - first).ok()?;
+        if let Some(entry) = self.cuts.get(est)
+            && entry.row == rid
+        {
+            return Some(est);
+        }
+        self.cuts.binary_search_by_key(&rid, |entry| entry.row).ok()
+    }
 }
 
 /// Cached basis snapshots, monotonic basis/structure epochs, and pending presolve warm state.

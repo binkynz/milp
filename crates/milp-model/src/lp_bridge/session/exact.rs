@@ -194,7 +194,7 @@ impl session::LpSession {
                     session::BaseRowOrigin::Card(slot) => FarkasRowOrigin::CardinalityRow(slot),
                 }
             } else {
-                let &d_idx = self.cuts.index.get(&rid)?;
+                let d_idx = self.cuts.index_of(rid)?;
                 let cut = self.cuts.cuts.get(d_idx).filter(|entry| entry.active)?;
                 match cut.scope {
                     session::DynamicCutScope::Global => FarkasRowOrigin::GlobalCut {
