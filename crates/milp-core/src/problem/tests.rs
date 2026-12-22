@@ -4,12 +4,13 @@
 use std::cmp::Ordering;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use milp_exact::{decimal, number};
 
 use crate::problem::{self, builder, column, constraint, metadata, objective, scalar, value};
 use crate::space::{self, lazy};
-use crate::{check, domain, raw, scale};
+use crate::{check, domain, invariant, raw, scale};
 
 fn dec(s: &str) -> decimal::Decimal {
     s.parse().unwrap()
@@ -498,4 +499,59 @@ fn from_scaled_spec_preserves_rescale_grids_and_level_rows() {
     assert_eq!(l1.position(), objective::Position::Last);
     assert_eq!(l1.grid(), Some(1));
     assert_eq!(l1.row(), None);
+}
+
+/// Counts `ERROR` events emitted on the current thread while installed.
+struct ErrorCounter(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for ErrorCounter {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::ERROR {
+            self.0.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn building_valid_scaled_rows_logs_no_invariant_errors() {
+    let errors = Arc::new(AtomicUsize::new(0));
+    tracing::subscriber::with_default(ErrorCounter(Arc::clone(&errors)), || {
+        let mut b = builder::Builder::new();
+        let xs: Vec<column::Id> = (0..8).map(|_| b.add_integer(0, 10).unwrap()).collect();
+        let lit = b.add_binary().unwrap();
+        let origin = constraint::Origin::Model(constraint::Tag::new(0));
+        let terms: Vec<_> = xs.iter().map(|&x| (x, dec("0.5"))).collect();
+        b.add_linear(terms.clone(), scalar::LinearRange::le(dec("3.5")), origin)
+            .unwrap();
+        b.add_indicator(
+            lit,
+            constraint::ActiveOn::One,
+            constraint::IndicatorMode::If,
+            terms,
+            scalar::LinearRange::le(dec("2.5")),
+            origin,
+        )
+        .unwrap();
+        assert_eq!(errors.load(AtomicOrdering::Relaxed), 0);
+
+        // The counter does observe a genuinely constructed invariant error.
+        let _ = invariant::Error::new(&"problem::tests::control");
+        assert_eq!(errors.load(AtomicOrdering::Relaxed), 1);
+    });
 }

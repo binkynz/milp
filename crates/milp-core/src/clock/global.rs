@@ -196,6 +196,18 @@ impl GlobalClock {
         self.epoch = self.epoch.saturating_add(1);
     }
 
+    /// Merges the unflushed work of `clk` as one epoch and returns the sub-ticks merged.
+    ///
+    /// Equivalent to [`GlobalClock::merge_deltas`] over a single [`clock::DetClock::take_delta`]:
+    /// the epoch advances even when no work is pending, and inside a [`clock::DummyClockGuard`]
+    /// nothing is flushed and `0` is returned.
+    pub fn absorb(&mut self, clk: &mut clock::DetClock) -> u64 {
+        let delta = clk.take_delta();
+        self.merge_deltas([delta]);
+
+        delta.sub_ticks()
+    }
+
     /// Commits current phase/level sub-ticks and stats into the historical baseline and resets
     /// per-worker counters for the next restart or lexicographic level.
     pub fn roll_over(&mut self) {

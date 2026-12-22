@@ -1,6 +1,7 @@
 //! Persistent caller-owned OS thread pool implementation with per-solve fair queues, panic
 //! isolation, and full in-flight barrier drain.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -8,7 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
-use crate::{clock, exec};
+use crate::{clock, exec, util};
+
+/// First identifier handed out by [`ThreadPool::next_solve_id`]; every `u32` value stays free for
+/// identifiers chosen by callers.
+const FIRST_ALLOCATED_SOLVE: u64 = 1 << 32;
+
+thread_local! {
+    static WORKER_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
 
 /// Caller-owned bounded pool of persistent OS worker threads (`Clone` via `Arc`).
 ///
@@ -36,7 +45,7 @@ impl ThreadPool {
                 shutdown: PoolShutdown::Running,
             }),
             work_available: Condvar::new(),
-            next_solve: AtomicU64::new(1),
+            next_solve: AtomicU64::new(FIRST_ALLOCATED_SOLVE),
         });
 
         let mut inner = PoolInner {
@@ -71,6 +80,9 @@ impl ThreadPool {
     }
 
     /// Allocates a fresh unique [`exec::SolveId`] from this pool's monotonic counter.
+    ///
+    /// Allocated identifiers start above `u32::MAX`, so they never collide with fixed identifiers
+    /// in the `u32` range and concurrent phases never raise [`exec::ExecError::DuplicateSolve`].
     pub fn next_solve_id(&self) -> exec::SolveId {
         let id = self.inner.shared.next_solve.fetch_add(1, Ordering::Relaxed);
         exec::SolveId::new(id)
@@ -116,7 +128,7 @@ impl ThreadPool {
                 cancel: cancel_ref,
                 run: Box::new(move || {
                     let out = task_ref(worker);
-                    let mut guard = lock_unpoisoned(&results_ref);
+                    let mut guard = util::lock_unpoisoned(&results_ref);
                     if let Some(slot) = guard.get_mut(worker.index()) {
                         *slot = Some(out);
                     }
@@ -125,7 +137,7 @@ impl ThreadPool {
         }
 
         {
-            let mut state = lock_unpoisoned(&self.inner.shared.state);
+            let mut state = util::lock_unpoisoned(&self.inner.shared.state);
             if state.shutdown == PoolShutdown::ShuttingDown {
                 return Err(exec::ExecError::PoolShutDown);
             }
@@ -151,23 +163,23 @@ impl ThreadPool {
         };
 
         let main_aborted = cancel.is_some_and(clock::CancelToken::is_cancelled) || {
-            let state = lock_unpoisoned(&self.inner.shared.state);
+            let state = util::lock_unpoisoned(&self.inner.shared.state);
             state
                 .solves
                 .get(&solve)
                 .is_some_and(|queue| queue.health == QueueHealth::Poisoned)
         };
         if !main_aborted {
-            let main_res = catch_unwind(AssertUnwindSafe(|| task_arc(clock::WorkerId::MAIN)));
+            let main_res = run_as_worker(|| task_arc(clock::WorkerId::MAIN));
             match main_res {
                 Ok(out) => {
-                    let mut guard = lock_unpoisoned(&results);
+                    let mut guard = util::lock_unpoisoned(&results);
                     if let Some(slot) = guard.get_mut(clock::WorkerId::MAIN.index()) {
                         *slot = Some(out);
                     }
                 }
                 Err(_) => {
-                    let mut state = lock_unpoisoned(&self.inner.shared.state);
+                    let mut state = util::lock_unpoisoned(&self.inner.shared.state);
                     if let Some(queue) = state.solves.get_mut(&solve) {
                         queue.health = QueueHealth::Poisoned;
                         queue.panicked_worker.get_or_insert(clock::WorkerId::MAIN);
@@ -178,7 +190,7 @@ impl ThreadPool {
 
         let (panicked_worker, was_poisoned) = loop {
             let claimed = {
-                let mut state = lock_unpoisoned(&self.inner.shared.state);
+                let mut state = util::lock_unpoisoned(&self.inner.shared.state);
                 let Some(queue) = state.solves.get_mut(&solve) else {
                     break (None, false);
                 };
@@ -202,14 +214,12 @@ impl ThreadPool {
 
             if let Some((queued, skip)) = claimed
                 && !skip
+                && run_as_worker(queued.run).is_err()
             {
-                let res = catch_unwind(AssertUnwindSafe(queued.run));
-                if res.is_err() {
-                    let mut state = lock_unpoisoned(&self.inner.shared.state);
-                    if let Some(queue) = state.solves.get_mut(&solve) {
-                        queue.health = QueueHealth::Poisoned;
-                        queue.panicked_worker.get_or_insert(queued.worker);
-                    }
+                let mut state = util::lock_unpoisoned(&self.inner.shared.state);
+                if let Some(queue) = state.solves.get_mut(&solve) {
+                    queue.health = QueueHealth::Poisoned;
+                    queue.panicked_worker.get_or_insert(queued.worker);
                 }
             }
         };
@@ -223,7 +233,7 @@ impl ThreadPool {
             });
         }
 
-        let mut guard = lock_unpoisoned(&results);
+        let mut guard = util::lock_unpoisoned(&results);
         let collected: Option<Vec<R>> = guard.iter_mut().map(Option::take).collect();
         match collected {
             Some(values) => Ok(values),
@@ -249,7 +259,7 @@ impl fmt::Debug for PoolInner {
 impl Drop for PoolInner {
     fn drop(&mut self) {
         {
-            let mut state = lock_unpoisoned(&self.shared.state);
+            let mut state = util::lock_unpoisoned(&self.shared.state);
             state.shutdown = PoolShutdown::ShuttingDown;
         }
         self.shared.work_available.notify_all();
@@ -304,7 +314,7 @@ struct SolveDrainGuard {
 
 impl Drop for SolveDrainGuard {
     fn drop(&mut self) {
-        let mut state = lock_unpoisoned(&self.shared.state);
+        let mut state = util::lock_unpoisoned(&self.shared.state);
         while let Some(queue) = state.solves.get_mut(&self.solve) {
             queue.health = QueueHealth::Poisoned;
             queue.tasks.clear();
@@ -320,8 +330,33 @@ impl Drop for SolveDrainGuard {
     }
 }
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+struct WorkerDepthGuard {
+    outer: u32,
+}
+
+impl WorkerDepthGuard {
+    fn enter() -> WorkerDepthGuard {
+        let outer = WORKER_DEPTH.get();
+        WORKER_DEPTH.set(outer.saturating_add(1));
+        WorkerDepthGuard { outer }
+    }
+}
+
+impl Drop for WorkerDepthGuard {
+    fn drop(&mut self) {
+        WORKER_DEPTH.set(self.outer);
+    }
+}
+
+/// Returns `true` while the current thread runs a task of a multi-worker epoch.
+pub(super) fn inside_worker() -> bool {
+    WORKER_DEPTH.get() > 0
+}
+
+/// Runs one multi-worker epoch task with [`inside_worker`] set, containing any panic.
+fn run_as_worker<R>(task: impl FnOnce() -> R) -> thread::Result<R> {
+    let _depth = WorkerDepthGuard::enter();
+    catch_unwind(AssertUnwindSafe(task))
 }
 
 fn pick_fair_solve(state: &mut PoolState) -> Option<(exec::SolveId, QueuedTask)> {
@@ -343,7 +378,7 @@ fn pick_fair_solve(state: &mut PoolState) -> Option<(exec::SolveId, QueuedTask)>
 fn pool_worker_loop(shared: Arc<PoolShared>) {
     loop {
         let (solve, task, aborted) = {
-            let mut state = lock_unpoisoned(&shared.state);
+            let mut state = util::lock_unpoisoned(&shared.state);
             loop {
                 if let Some((solve, task)) = pick_fair_solve(&mut state) {
                     let aborted = state
@@ -366,14 +401,13 @@ fn pool_worker_loop(shared: Arc<PoolShared>) {
             }
         };
 
-        let panicked = if aborted {
-            false
-        } else {
-            catch_unwind(AssertUnwindSafe(task.run)).is_err()
-        };
+        // An aborted task is also dropped here, before the barrier is released: it may own the
+        // last pool handle, which must never be dropped on one of the pool's own threads.
+        let run = task.run;
+        let panicked = run_as_worker(move || if aborted { drop(run) } else { run() }).is_err();
 
         {
-            let mut state = lock_unpoisoned(&shared.state);
+            let mut state = util::lock_unpoisoned(&shared.state);
             if let Some(queue) = state.solves.get_mut(&solve) {
                 queue.in_flight = queue.in_flight.saturating_sub(1);
                 if panicked {
@@ -435,15 +469,15 @@ where
                 if cancel.is_some_and(clock::CancelToken::is_cancelled) {
                     return;
                 }
-                match catch_unwind(AssertUnwindSafe(|| task(worker))) {
+                match run_as_worker(|| task(worker)) {
                     Ok(value) => {
-                        let mut guard = lock_unpoisoned(results_ref);
+                        let mut guard = util::lock_unpoisoned(results_ref);
                         if let Some(slot) = guard.get_mut(worker.index()) {
                             *slot = Some(value);
                         }
                     }
                     Err(_) => {
-                        let mut guard = lock_unpoisoned(panicked_ref);
+                        let mut guard = util::lock_unpoisoned(panicked_ref);
                         guard.get_or_insert(worker);
                     }
                 }
@@ -451,26 +485,26 @@ where
         }
 
         if !cancel.is_some_and(clock::CancelToken::is_cancelled) {
-            match catch_unwind(AssertUnwindSafe(|| task(clock::WorkerId::MAIN))) {
+            match run_as_worker(|| task(clock::WorkerId::MAIN)) {
                 Ok(value) => {
-                    let mut guard = lock_unpoisoned(&results);
+                    let mut guard = util::lock_unpoisoned(&results);
                     if let Some(slot) = guard.get_mut(clock::WorkerId::MAIN.index()) {
                         *slot = Some(value);
                     }
                 }
                 Err(_) => {
-                    let mut guard = lock_unpoisoned(&panicked);
+                    let mut guard = util::lock_unpoisoned(&panicked);
                     guard.get_or_insert(clock::WorkerId::MAIN);
                 }
             }
         }
     });
 
-    if let Some(worker) = *lock_unpoisoned(&panicked) {
+    if let Some(worker) = *util::lock_unpoisoned(&panicked) {
         return Err(exec::ExecError::WorkerPanicked { solve, worker });
     }
 
-    let mut guard = lock_unpoisoned(&results);
+    let mut guard = util::lock_unpoisoned(&results);
     let collected: Option<Vec<R>> = guard.iter_mut().map(Option::take).collect();
     match collected {
         Some(values) => Ok(values),

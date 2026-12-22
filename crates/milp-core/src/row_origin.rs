@@ -1,8 +1,8 @@
 //! Lightweight row origin identifiers and separator family enums.
 //!
 //! Decouples LP row tracking from cutting-plane storage implementations by providing pure `Copy`
-//! indices (`PoolRef`, `LocalRef`, `ConflictRef`, `RowRef`) and separator family identifiers
-//! (`CutFamily`).
+//! indices (`PoolRef`, `LocalRef`, `ConflictRef`, `RowRef`), generation-stamped references
+//! (`StampedPoolRef`), and separator family identifiers (`CutFamily`).
 
 use std::fmt;
 
@@ -135,6 +135,35 @@ impl fmt::Display for RowRef {
     }
 }
 
+/// [`RowRef`] paired with the generation of the record it named when stamped.
+///
+/// A reused or modified record carries a newer generation, so a stale reference compares unequal.
+/// Orders by `row_ref`, then `generation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StampedPoolRef {
+    /// Referenced derived row.
+    pub row_ref: RowRef,
+    /// Generation of the record when this reference was taken.
+    pub generation: u64,
+}
+
+impl StampedPoolRef {
+    /// Pairs `row_ref` with its record `generation`.
+    #[must_use]
+    pub const fn new(row_ref: RowRef, generation: u64) -> StampedPoolRef {
+        StampedPoolRef {
+            row_ref,
+            generation,
+        }
+    }
+}
+
+impl fmt::Display for StampedPoolRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}@{}", self.row_ref, self.generation)
+    }
+}
+
 /// Cutting-plane separator family in canonical root-loop execution order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CutFamily {
@@ -252,6 +281,20 @@ mod tests {
         assert_eq!(rl.local(), Some(l));
         assert_eq!(rc.conflict(), Some(c));
         assert!(rp < rl && rl < rc);
+    }
+
+    #[test]
+    fn stamped_refs_distinguish_generations_and_order_by_row_first() {
+        let pool = row_origin::RowRef::Pool(row_origin::PoolRef::new(3));
+        let local = row_origin::RowRef::Local(row_origin::LocalRef::new(0));
+        let old = row_origin::StampedPoolRef::new(pool, 7);
+        let new = row_origin::StampedPoolRef::new(pool, 8);
+        assert_eq!((old.row_ref, old.generation), (pool, 7));
+        assert_ne!(old, new);
+        assert!(old < new);
+        assert!(new < row_origin::StampedPoolRef::new(local, 0));
+        assert_eq!(old.to_string(), "pool#3@7");
+        assert_eq!(BTreeSet::from([new, old, old]).len(), 2);
     }
 
     #[test]

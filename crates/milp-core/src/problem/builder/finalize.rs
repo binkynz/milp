@@ -236,9 +236,9 @@ impl super::Builder {
             if rat.is_zero() {
                 continue;
             }
-            let scaled = rat.checked_div(col_scale).ok_or(super::Error::Invariant(
-                invariant::Error::new(&"builder::col_scale"),
-            ))?;
+            let scaled = rat
+                .checked_div(col_scale)
+                .ok_or_else(|| invariant::Error::new(&"builder::col_scale"))?;
             out.push((id, scaled));
         }
 

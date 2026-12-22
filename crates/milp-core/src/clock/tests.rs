@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::clock;
+use crate::clock::{self, frame};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Decision {
@@ -540,4 +540,194 @@ fn stop_remaining_includes_enclosing_stop_cap_while_budget_remaining_excludes_it
 
     assert_eq!(stop.stop_remaining_sub_ticks(), 0);
     assert!(stop.is_expired());
+}
+
+#[test]
+fn record_scan_charges_like_a_scan_record() {
+    let weights = clock::FamilyWeights::default();
+    let mut scanned = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+    let mut recorded = scanned.clone();
+    for len in [0_usize, 1, 37, usize::MAX] {
+        scanned.record_scan(len);
+        recorded.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(len).unwrap_or(u64::MAX),
+        );
+        assert_eq!(scanned.spent_sub_ticks(), recorded.spent_sub_ticks());
+        assert_eq!(scanned.stats(), recorded.stats());
+    }
+}
+
+#[test]
+fn absorb_matches_a_single_delta_merge_and_flushes_once() {
+    let weights = clock::FamilyWeights::default();
+    let mut absorbed = clock::GlobalClock::new(weights);
+    let mut merged = clock::GlobalClock::new(weights);
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(3), weights);
+
+    for ops in [5_u64, 0, 11] {
+        clk.record(clock::CounterFamily::Cut, ops);
+        let mut twin = clk.clone();
+        let delta = twin.take_delta();
+        merged.merge_deltas([delta]);
+
+        assert_eq!(absorbed.absorb(&mut clk), delta.sub_ticks());
+        assert_eq!(clk.unflushed_sub_ticks(), 0);
+        assert_eq!(
+            absorbed.cumulative_sub_ticks(),
+            merged.cumulative_sub_ticks()
+        );
+        assert_eq!(absorbed.stats(), merged.stats());
+        assert_eq!(absorbed.epoch(), merged.epoch());
+        assert_eq!(
+            absorbed.worker_sub_ticks(clk.worker()),
+            clk.spent_sub_ticks()
+        );
+    }
+
+    let before = absorbed.cumulative_sub_ticks();
+    let mut probe = clk.enter_dummy();
+    probe.clock_mut().record_scan(100);
+    assert_eq!(absorbed.absorb(probe.clock_mut()), 0);
+    assert_eq!(absorbed.cumulative_sub_ticks(), before);
+}
+
+#[test]
+fn optional_stop_frame_bounds_expiry_only_and_restores_the_stack() {
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+
+    assert_eq!(
+        clk.with_optional_stop_frame(None, |inner| inner.frame_depth()),
+        0
+    );
+
+    let seen = clk.with_optional_stop_frame(Some(2), |inner| {
+        inner.charge_sub_ticks(1);
+        let early = inner.is_frame_expired();
+        inner.charge_sub_ticks(1);
+        (
+            early,
+            inner.is_frame_expired(),
+            inner.frame_budget_remaining_sub_ticks(),
+        )
+    });
+    assert_eq!(seen, (false, true, None));
+
+    // A zero stop still admits one sub-tick of work.
+    let expired_on_entry = clk.with_optional_stop_frame(Some(0), |inner| inner.is_frame_expired());
+    assert!(!expired_on_entry);
+    assert_eq!(clk.frame_depth(), 0);
+    assert_eq!(clk.spent_sub_ticks(), 2);
+}
+
+#[test]
+fn typed_frames_match_untyped_frames_across_nesting_ladder() {
+    let weights = clock::FamilyWeights::unit_sub_ticks();
+    let caps = [0_u64, 1, 7, 64, u64::MAX];
+    for start in [0_u64, 5, u64::MAX - 3] {
+        for outer_budget in caps {
+            for stop in caps {
+                for inner_budget in caps {
+                    let mut typed = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+                    typed.charge_sub_ticks(start);
+                    let mut untyped = typed.clone();
+
+                    let mut outer = typed.push_budget_frame_sub_ticks(outer_budget, None);
+                    let mut outer_ref = untyped.push_frame_sub_ticks(outer_budget);
+                    let mut mid = outer.push_typed_stop_frame_sub_ticks(stop);
+                    let mut mid_ref = outer_ref.push_stop_frame_sub_ticks(stop);
+                    mid.charge_sub_ticks(3);
+                    mid_ref.charge_sub_ticks(3);
+                    assert_eq!(mid.is_expired(), mid_ref.is_expired());
+                    assert_eq!(
+                        mid.stop_remaining_sub_ticks(),
+                        mid_ref.stop_remaining_sub_ticks()
+                    );
+
+                    let inner = mid.push_budget_frame_sub_ticks(inner_budget, Some(9));
+                    let inner_ref = mid_ref
+                        .clock_mut()
+                        .push_bounded_frame_sub_ticks(inner_budget, Some(9));
+                    assert_eq!(
+                        Some(inner.budget_remaining_sub_ticks()),
+                        inner_ref.budget_remaining_sub_ticks()
+                    );
+                    assert_eq!(
+                        inner.stop_remaining_sub_ticks(),
+                        inner_ref.stop_remaining_sub_ticks()
+                    );
+                    assert_eq!(inner.is_expired(), inner_ref.is_expired());
+                    assert_eq!(inner.depth(), 3);
+                    assert_eq!(inner.finish(), 0);
+
+                    assert_eq!(mid.depth(), 2);
+                    drop(mid);
+                    assert_eq!(outer.depth(), 1);
+                    let _ = outer.finish();
+                    assert_eq!(typed.frame_depth(), 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn budget_frame_reports_its_budget_unaffected_by_stops() {
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+    let mut budget = clk.push_budget_frame_sub_ticks(10, Some(4));
+    assert_eq!(budget.budget_remaining_sub_ticks(), 10);
+    assert_eq!(budget.stop_remaining_sub_ticks(), 4);
+
+    budget.record(clock::CounterFamily::Engine, 4);
+    assert!(budget.is_expired());
+    assert_eq!(budget.budget_remaining_sub_ticks(), 6);
+    assert_eq!(budget.stop_remaining_sub_ticks(), 0);
+
+    // A wider child budget cannot exceed what the parent has left.
+    let child = budget.push_budget_frame_sub_ticks(100, None);
+    assert_eq!(child.budget_remaining_sub_ticks(), 6);
+    drop(child);
+
+    budget.tick(50, 0);
+    assert_eq!(budget.budget_remaining_sub_ticks(), 0);
+    assert_eq!(budget.elapsed_sub_ticks(), 54);
+    assert_eq!(budget.finish(), 54);
+}
+
+#[test]
+fn clock_stack_tracks_budget_and_stop_deadlines_separately() {
+    let budget = |cap| frame::FrameCaps {
+        budget_sub_ticks: Some(cap),
+        stop_sub_ticks: None,
+    };
+    let stop = |cap| frame::FrameCaps {
+        budget_sub_ticks: None,
+        stop_sub_ticks: Some(cap),
+    };
+    let deadlines = |stack: &clock::ClockStack| {
+        (
+            stack.current_budget_deadline(),
+            stack.current_stop_deadline(),
+            stack.current_deadline(),
+        )
+    };
+
+    let mut stack = clock::ClockStack::new();
+    assert_eq!(deadlines(&stack), (None, None, None));
+    stack.push(0, budget(50));
+    assert_eq!(deadlines(&stack), (Some(50), None, Some(50)));
+    stack.push(10, stop(20));
+    assert_eq!(deadlines(&stack), (Some(50), Some(30), Some(30)));
+    stack.push(12, stop(100));
+    assert_eq!(deadlines(&stack), (Some(50), Some(30), Some(30)));
+    stack.push(12, budget(5));
+    assert_eq!(deadlines(&stack), (Some(17), Some(30), Some(17)));
+    stack.truncate(2);
+    assert_eq!(deadlines(&stack), (Some(50), Some(30), Some(30)));
 }

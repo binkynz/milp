@@ -4,8 +4,15 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FrameEntry {
     start_sub_ticks: u64,
-    deadline_sub_ticks: u64,
     budget_deadline_sub_ticks: Option<u64>,
+    stop_deadline_sub_ticks: Option<u64>,
+}
+
+impl FrameEntry {
+    fn deadline_sub_ticks(&self) -> u64 {
+        min_deadline(self.budget_deadline_sub_ticks, self.stop_deadline_sub_ticks)
+            .unwrap_or(u64::MAX)
+    }
 }
 
 /// Caps applied by one pushed [`ClockFrame`].
@@ -23,9 +30,9 @@ pub(super) struct FrameCaps {
 
 /// Worker-local stack of nested sub-search deadline frames.
 ///
-/// Each pushed frame clamps its absolute sub-tick deadline to
-/// `min(parent_deadline, now.saturating_add(own_cap_sub_ticks))`, ensuring nested phases can only
-/// tighten their inherited bound and never observe global root limits.
+/// Each frame tracks its budget and stop deadlines separately, each clamped to the parent's
+/// deadline of the same role; the effective deadline is the smaller of the two. Nested phases can
+/// only tighten their inherited bounds and never observe global root limits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClockStack {
     frames: Vec<FrameEntry>,
@@ -44,7 +51,7 @@ impl ClockStack {
 
     /// Returns the active innermost frame deadline in sub-ticks, or `None` if no frame is open.
     pub fn current_deadline(&self) -> Option<u64> {
-        self.frames.last().map(|frame| frame.deadline_sub_ticks)
+        self.frames.last().map(FrameEntry::deadline_sub_ticks)
     }
 
     /// Returns `true` when at least one frame is open and `now_sub_ticks >= current_deadline`.
@@ -61,28 +68,33 @@ impl ClockStack {
             .and_then(|frame| frame.budget_deadline_sub_ticks)
     }
 
+    /// Returns the innermost stop deadline in sub-ticks: the minimum over every open frame's
+    /// stop cap, ignoring budget caps, or `None` if no stop cap is open.
+    ///
+    /// May depend on the global work limit, so it must never steer algorithmic decisions.
+    pub fn current_stop_deadline(&self) -> Option<u64> {
+        self.frames
+            .last()
+            .and_then(|frame| frame.stop_deadline_sub_ticks)
+    }
+
     pub(super) fn push(&mut self, now_sub_ticks: u64, caps: FrameCaps) -> (usize, u64) {
         let prev_len = self.frames.len();
-        let parent_budget = self.current_budget_deadline();
-        let own_budget = caps
-            .budget_sub_ticks
-            .map(|cap| now_sub_ticks.saturating_add(cap));
-        let own_stop = caps
-            .stop_sub_ticks
-            .map(|cap| now_sub_ticks.saturating_add(cap));
-        let budget_deadline_sub_ticks = min_deadline(parent_budget, own_budget);
-        let own_deadline = min_deadline(own_budget, own_stop).unwrap_or(u64::MAX);
-        let deadline_sub_ticks = match self.current_deadline() {
-            Some(parent) => parent.min(own_deadline),
-            None => own_deadline,
-        };
-        self.frames.push(FrameEntry {
+        let own_deadline = |cap: u64| now_sub_ticks.saturating_add(cap);
+        let entry = FrameEntry {
             start_sub_ticks: now_sub_ticks,
-            deadline_sub_ticks,
-            budget_deadline_sub_ticks,
-        });
+            budget_deadline_sub_ticks: min_deadline(
+                self.current_budget_deadline(),
+                caps.budget_sub_ticks.map(own_deadline),
+            ),
+            stop_deadline_sub_ticks: min_deadline(
+                self.current_stop_deadline(),
+                caps.stop_sub_ticks.map(own_deadline),
+            ),
+        };
+        self.frames.push(entry);
 
-        (prev_len, deadline_sub_ticks)
+        (prev_len, entry.deadline_sub_ticks())
     }
 
     pub(super) fn truncate(&mut self, len: usize) {

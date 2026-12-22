@@ -219,6 +219,29 @@ impl Execution {
         }
     }
 
+    /// Returns an execution mode for a nested phase, capped at
+    /// `min(self.workers(), max_workers)` logical workers.
+    ///
+    /// Inside any task of a multi-worker epoch this is always [`Execution::Inline`], whichever OS
+    /// thread runs the task: pool epochs must not be nested in pool workers, and the result must
+    /// not depend on thread scheduling. A one-worker result is also [`Execution::Inline`].
+    #[must_use]
+    pub fn sub_executor(&self, max_workers: WorkerCount) -> Execution {
+        let workers = self.workers().min(max_workers);
+        if workers == WorkerCount::ONE || pool::inside_worker() {
+            return Execution::Inline;
+        }
+
+        match self {
+            Execution::Inline => Execution::Inline,
+            Execution::Dedicated(_) => Execution::Dedicated(workers),
+            Execution::Pool { pool, .. } => Execution::Pool {
+                pool: pool.clone(),
+                workers,
+            },
+        }
+    }
+
     /// Executes one synchronous epoch across `self.workers()` logical workers, waiting for all
     /// workers to drain before returning.
     pub fn execute_epoch<R, F>(

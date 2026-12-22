@@ -1,7 +1,7 @@
 //! Canonical linear expression summation and column-bound activity reachability checks.
 
-use crate::domain;
 use crate::problem::column;
+use crate::{domain, util};
 
 /// Canonicalized linear expression: duplicate columns summed in `i128`, zeros dropped, sorted by
 /// column [`column::Id`], and checked to fit in `i64`.
@@ -16,7 +16,7 @@ impl Sum {
     /// or any non-zero final coefficient exceeds `i64`.
     pub fn new(terms: impl IntoIterator<Item = (column::Id, i128)>) -> Option<Sum> {
         let mut listed: Vec<(column::Id, i128)> = terms.into_iter().collect();
-        let taken = u64::try_from(listed.len()).unwrap_or(u64::MAX);
+        let taken = util::sat_u64(listed.len());
         listed.sort_by_key(|(id, _)| *id);
         let mut summed: Vec<(column::Id, i64)> = Vec::with_capacity(listed.len());
         let mut open: Option<(column::Id, i128)> = None;

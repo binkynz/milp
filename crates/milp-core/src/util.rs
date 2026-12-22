@@ -1,7 +1,7 @@
 //! Shared low-level numeric, hashing, and timeout-forwarding primitives.
 
 use std::io;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -128,6 +128,64 @@ pub const fn f64_to_i64_clamped(v: f64) -> i64 {
     }
 }
 
+/// Converts `n` to `u64`, saturating at `u64::MAX` on targets where `usize` is wider.
+#[must_use]
+pub const fn sat_u64(n: usize) -> u64 {
+    let wide = n as u128;
+    if wide > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        wide as u64
+    }
+}
+
+/// Computes `floor(num * 1_000 / den)` for `usize` counts; see [`ratio_per_mille_u64`] for the
+/// zero-denominator and saturation behavior.
+#[must_use]
+pub const fn ratio_per_mille(num: usize, den: usize) -> u32 {
+    ratio_per_mille_u64(sat_u64(num), sat_u64(den))
+}
+
+/// Computes `floor(num * 1_000 / den)`, returning `0` when `den == 0`.
+///
+/// The product is formed in `u128`, so it never overflows. The ratio is not clamped to `1_000`:
+/// `num > den` yields a value above `1_000`, saturating at `u32::MAX`.
+#[must_use]
+pub const fn ratio_per_mille_u64(num: u64, den: u64) -> u32 {
+    if den == 0 {
+        return 0;
+    }
+    let ratio = (num as u128) * 1_000 / (den as u128);
+    if ratio > u32::MAX as u128 {
+        u32::MAX
+    } else {
+        ratio as u32
+    }
+}
+
+/// Adds `term` to the compensated sum `(sum, comp)` by one Neumaier step.
+///
+/// The rounding error of `sum + term` accumulates in `comp`; the compensated total is
+/// `sum + comp`. The operation order is fixed, so equal inputs give bit-identical results.
+#[inline]
+pub fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
+    let next = *sum + term;
+    let delta = if sum.abs() >= term.abs() {
+        (*sum - next) + term
+    } else {
+        (term - next) + *sum
+    };
+    *comp += delta;
+    *sum = next;
+}
+
+/// Locks `mutex`, recovering the guarded value if a panicking holder poisoned it.
+///
+/// Use only where the guarded value stays valid after a panic mid-update.
+pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Computes the 64-bit FNV-1a hash of `bytes`.
 #[must_use]
 pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -224,10 +282,7 @@ impl TimeoutWatchdog {
             .name(String::from("milp-watchdog"))
             .spawn(move || {
                 let (lock, cvar) = &*worker_state;
-                let mut stopped = match lock.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
+                let mut stopped = lock_unpoisoned(lock);
                 while !*stopped {
                     if external.iter().any(clock::CancelToken::is_cancelled) {
                         target.cancel();
@@ -268,10 +323,7 @@ impl Drop for TimeoutWatchdog {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             let (lock, cvar) = &*worker.state;
-            let mut stopped = match lock.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut stopped = lock_unpoisoned(lock);
             *stopped = true;
             cvar.notify_all();
             drop(stopped);

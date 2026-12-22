@@ -202,3 +202,134 @@ fn cancel_token_aborts_unclaimed_tasks_and_drains_inflight_tasks() {
         completed.load(Ordering::Acquire)
     );
 }
+
+fn count(workers: u16) -> exec::WorkerCount {
+    exec::WorkerCount::new(workers).unwrap()
+}
+
+fn pool_execution(threads: u16, workers: u16) -> exec::Execution {
+    exec::Execution::Pool {
+        pool: exec::ThreadPool::new(exec::ThreadPoolConfig::new(count(threads))).unwrap(),
+        workers: count(workers),
+    }
+}
+
+#[test]
+fn sub_executor_caps_workers_and_keeps_the_mode_outside_workers() {
+    let inline = exec::Execution::Inline.sub_executor(count(8));
+    assert!(matches!(inline, exec::Execution::Inline));
+
+    let dedicated = exec::Execution::Dedicated(count(4));
+    assert!(matches!(
+        dedicated.sub_executor(count(3)),
+        exec::Execution::Dedicated(workers) if workers == count(3)
+    ));
+
+    let pooled = pool_execution(2, 4);
+    assert_eq!(pooled.sub_executor(count(16)).workers(), count(4));
+    let capped = pooled.sub_executor(count(2));
+    assert!(matches!(
+        capped,
+        exec::Execution::Pool { workers, .. } if workers == count(2)
+    ));
+    assert_eq!(
+        capped
+            .execute_epoch(exec::SolveId::new(1), None, clock::WorkerId::get)
+            .unwrap(),
+        vec![0, 1]
+    );
+
+    for execution in [dedicated, pooled] {
+        let single = execution.sub_executor(exec::WorkerCount::ONE);
+        assert!(matches!(single, exec::Execution::Inline));
+    }
+}
+
+#[test]
+fn sub_executor_is_inline_in_every_worker_and_nested_epochs_complete() {
+    // More logical workers than threads, so the caller also helps with queued tasks.
+    for execution in [
+        pool_execution(1, 6),
+        pool_execution(2, 6),
+        exec::Execution::Dedicated(count(6)),
+    ] {
+        let outer = execution.clone();
+        let nested = execution
+            .execute_epoch(exec::SolveId::new(1), None, move |worker| {
+                let inner = outer.sub_executor(count(6));
+                // Reuses the active outer identifier, which only an inline epoch accepts.
+                let ran = inner.execute_epoch(exec::SolveId::new(1), None, move |_| worker.get());
+                (matches!(inner, exec::Execution::Inline), ran)
+            })
+            .unwrap();
+        let expected: Vec<_> = (0..6_u16).map(|w| (true, Ok(vec![w]))).collect();
+        assert_eq!(nested, expected);
+
+        // The caller thread leaves worker scope with the epoch.
+        assert_eq!(execution.sub_executor(count(6)).workers(), count(6));
+    }
+}
+
+#[test]
+fn worker_scope_is_left_after_a_task_panics() {
+    for execution in [pool_execution(1, 3), exec::Execution::Dedicated(count(3))] {
+        let failed = execution.execute_epoch(exec::SolveId::new(1), None, |worker| {
+            if worker == clock::WorkerId::MAIN {
+                panic!("deliberate main panic");
+            }
+        });
+        assert!(matches!(
+            failed,
+            Err(exec::ExecError::WorkerPanicked { .. })
+        ));
+        assert_eq!(execution.sub_executor(count(3)).workers(), count(3));
+    }
+}
+
+#[test]
+fn next_solve_id_is_monotonic_and_clear_of_caller_chosen_ids() {
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(count(1))).unwrap();
+    let first = pool.next_solve_id();
+    assert!(first.get() > u64::from(u32::MAX));
+    let shared = pool.clone();
+    assert!(shared.next_solve_id() > first);
+    assert!(pool.next_solve_id().get() > first.get() + 1);
+
+    // Allocated phases run while an epoch under a fixed identifier is still active.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (task_entered, task_release) = (Arc::clone(&entered), Arc::clone(&release));
+    let fixed_pool = pool.clone();
+    let fixed = thread::spawn(move || {
+        fixed_pool.execute_epoch(exec::SolveId::new(1), count(2), None, move |worker| {
+            if worker == clock::WorkerId::MAIN {
+                task_entered.wait();
+                task_release.wait();
+            }
+        })
+    });
+    entered.wait();
+    let results: Vec<_> = (0..4)
+        .map(|_| pool.execute_epoch(pool.next_solve_id(), count(2), None, |w| w.get()))
+        .collect();
+    release.wait();
+    assert!(fixed.join().unwrap().is_ok());
+    assert!(results.into_iter().all(|ran| ran == Ok(vec![0, 1])));
+}
+
+#[test]
+fn cancelled_epoch_releases_every_task_before_returning() {
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(count(4))).unwrap();
+    for _ in 0..4_000 {
+        let cancel = clock::CancelToken::new();
+        let signal = cancel.clone();
+        let owned = Arc::new(());
+        let held = Arc::clone(&owned);
+        // The main worker cancels mid-epoch, so pool threads claim and abort queued tasks.
+        let _ = pool.execute_epoch(pool.next_solve_id(), count(16), Some(&cancel), move |_| {
+            signal.cancel();
+            Arc::strong_count(&held)
+        });
+        assert_eq!(Arc::strong_count(&owned), 1);
+    }
+}

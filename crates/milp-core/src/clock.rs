@@ -19,6 +19,8 @@
 //! work limit; they bound expiry only and stay invisible to that accessor. Expiry is a pure stop,
 //! so every decision taken before a stop is identical under a limit `L` and any larger limit,
 //! which keeps the strict prefix property (frame budgets never depend on `limit - spent`).
+//! [`BudgetFrame`] and [`StopFrame`] carry the role in the type: only the former exposes a
+//! remaining planning budget.
 //!
 //! # References
 //!
@@ -32,16 +34,20 @@ mod frame;
 mod global;
 #[cfg(test)]
 mod tests;
+mod typed_frame;
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::util;
 
 pub use self::family::{
     CounterFamily, FamilyWeights, NODE_BASE_OPS, SIMPLEX_PIVOT_OPS, UnweightedStats,
 };
 pub use self::frame::{ClockFrame, ClockStack, ClockView, DummyClockGuard};
 pub use self::global::{ClockDelta, DeterministicRng, GlobalClock};
+pub use self::typed_frame::{BudgetFrame, StopFrame};
 
 /// Dense identifier of a logical solver worker (`0` is [`WorkerId::MAIN`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -351,6 +357,11 @@ impl DetClock {
         self.active.sub_ticks = self.active.sub_ticks.saturating_add(delta);
     }
 
+    /// Records a scan over `len` entries in [`CounterFamily::Scan`].
+    pub fn record_scan(&mut self, len: usize) {
+        self.record(CounterFamily::Scan, util::sat_u64(len));
+    }
+
     /// Saturatingly advances sub-ticks by `ops << shift` without consulting wall-clock time.
     pub fn tick(&mut self, ops: u64, shift: u32) {
         if ops == 0 {
@@ -461,6 +472,51 @@ impl DetClock {
             budget_sub_ticks: Some(budget_sub_ticks),
             stop_sub_ticks,
         })
+    }
+
+    /// Opens a [`BudgetFrame`] with planning budget `budget_sub_ticks` and an optional hard stop
+    /// `stop_sub_ticks`, bounded exactly as [`DetClock::push_bounded_frame_sub_ticks`].
+    pub fn push_budget_frame_sub_ticks(
+        &mut self,
+        budget_sub_ticks: u64,
+        stop_sub_ticks: Option<u64>,
+    ) -> BudgetFrame<'_> {
+        let own_deadline = self.active.sub_ticks.saturating_add(budget_sub_ticks);
+        let budget_deadline_sub_ticks = self
+            .active
+            .stack
+            .current_budget_deadline()
+            .map_or(own_deadline, |parent| parent.min(own_deadline));
+
+        BudgetFrame {
+            frame: self.push_bounded_frame_sub_ticks(budget_sub_ticks, stop_sub_ticks),
+            budget_deadline_sub_ticks,
+        }
+    }
+
+    /// Opens a [`StopFrame`], bounded exactly as [`DetClock::push_stop_frame_sub_ticks`].
+    pub fn push_typed_stop_frame_sub_ticks(&mut self, stop_sub_ticks: u64) -> StopFrame<'_> {
+        StopFrame {
+            frame: self.push_stop_frame_sub_ticks(stop_sub_ticks),
+        }
+    }
+
+    /// Runs `op` inside a [`StopFrame`] when `stop_sub_ticks` is `Some`, or directly otherwise.
+    ///
+    /// A zero stop is raised to one sub-tick, so `op` never starts inside a frame that this call
+    /// already expired.
+    pub fn with_optional_stop_frame<T>(
+        &mut self,
+        stop_sub_ticks: Option<u64>,
+        op: impl FnOnce(&mut DetClock) -> T,
+    ) -> T {
+        match stop_sub_ticks {
+            Some(limit) => {
+                let mut frame = self.push_typed_stop_frame_sub_ticks(limit.max(1));
+                op(frame.clock_mut())
+            }
+            None => op(self),
+        }
     }
 
     /// Returns the deterministic work still available to planning decisions in the active

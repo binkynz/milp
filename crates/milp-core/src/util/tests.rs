@@ -1,3 +1,5 @@
+use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
@@ -300,4 +302,68 @@ fn timeout_watchdog_skips_thread_when_unbounded_and_forwards_signals() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(timed.token().is_cancelled());
+}
+
+#[test]
+fn sat_u64_is_exact_over_the_usize_range() {
+    const AT_COMPILE_TIME: u64 = util::sat_u64(7);
+    assert_eq!(AT_COMPILE_TIME, 7);
+    for n in [0_usize, 1, 1_000, usize::MAX - 1, usize::MAX] {
+        assert_eq!(util::sat_u64(n), u64::try_from(n).unwrap_or(u64::MAX));
+    }
+}
+
+#[test]
+fn ratio_per_mille_floors_and_handles_zero_and_extreme_operands() {
+    const HALF: u32 = util::ratio_per_mille(1, 2);
+    assert_eq!(HALF, 500);
+    assert_eq!(util::ratio_per_mille(0, 0), 0);
+    assert_eq!(util::ratio_per_mille(5, 0), 0);
+    assert_eq!(util::ratio_per_mille(0, 5), 0);
+    assert_eq!(util::ratio_per_mille(2, 3), 666);
+    assert_eq!(util::ratio_per_mille(999, 1_000), 999);
+    assert_eq!(util::ratio_per_mille(3, 2), 1_500);
+
+    // `num * 1_000` exceeds `u64` here, yet the ratio stays exact.
+    assert_eq!(util::ratio_per_mille_u64(u64::MAX, u64::MAX), 1_000);
+    assert_eq!(util::ratio_per_mille_u64(u64::MAX / 2, u64::MAX), 499);
+    assert_eq!(util::ratio_per_mille_u64(u64::MAX, 1), u32::MAX);
+}
+
+#[test]
+fn neumaier_add_recovers_terms_lost_to_plain_summation() {
+    let total = |terms: &[f64]| {
+        let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
+        for &term in terms {
+            util::neumaier_add(&mut sum, &mut comp, term);
+        }
+        (sum, comp)
+    };
+
+    // The second term exceeds the running sum, exercising the swapped compensation order.
+    assert_eq!(total(&[1.0, 1e100, 1.0, -1e100]), (0.0, 2.0));
+
+    let big = 9_007_199_254_740_992.0_f64;
+    assert_eq!(total(&[big, 1.0, -big]), (0.0, 1.0));
+    assert_eq!(total(&[]), (0.0, 0.0));
+}
+
+#[test]
+fn lock_unpoisoned_recovers_the_value_left_by_a_panicking_holder() {
+    let mutex = Mutex::new(1_u32);
+    let panicked = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let mut guard = mutex.lock().unwrap();
+                *guard = 2;
+                panic!("deliberate panic while holding the lock");
+            })
+            .join()
+            .is_err()
+    });
+    assert!(panicked);
+    assert!(mutex.is_poisoned());
+
+    *util::lock_unpoisoned(&mutex) += 1;
+    assert_eq!(*util::lock_unpoisoned(&mutex), 3);
 }
