@@ -63,6 +63,38 @@ impl LazyNodeBoxes {
         )
     }
 
+    /// Updates `self` in place with `node`'s boxes on `slot`'s current trail, reusing buffers.
+    fn capture_into(
+        &mut self,
+        slot: &mut WorkerSlot,
+        view: &EpochSharedView,
+        node: &store::StoredNode,
+    ) {
+        let model = &view.ctx.problems.kernel_model;
+        let kernel_trail = slot.state.relaxation.trail.kernel();
+        let global_fixings = &view.bounds.global_fixings;
+        let deltas = &node.payload.deltas;
+        let entries = kernel_trail.entries();
+        self.trail_and_deltas.clear();
+        self.trail_and_deltas
+            .reserve(entries.len().saturating_add(deltas.len()));
+        self.trail_and_deltas
+            .extend(entries.iter().map(|e| (e.column, e.side, e.applied)));
+        self.deltas_start = self.trail_and_deltas.len();
+        self.trail_and_deltas
+            .extend(deltas.iter().map(|d| (d.column, d.side, d.value)));
+        slot.state.runtime.clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(self.trail_and_deltas.len()).unwrap_or(u64::MAX),
+        );
+        if !Arc::ptr_eq(&self.model, model) {
+            self.model = Arc::clone(model);
+        }
+        if !Arc::ptr_eq(&self.global_fixings, global_fixings) {
+            self.global_fixings = Arc::clone(global_fixings);
+        }
+    }
+
     /// Captures the boxes of `kernel_trail` under `global_fixings` and `deltas`, one Scan op per
     /// tightening copied.
     fn from_parts(

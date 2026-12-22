@@ -141,6 +141,14 @@ pub(super) fn rounded_f64_to_i64(value: f64) -> Option<i64> {
     Some(if neg { -mag } else { mag })
 }
 
+/// Reusable per-worker scratch buffers for integral node verification.
+#[derive(Debug, Default)]
+pub(crate) struct IntegralScratch {
+    int_vals: Vec<i64>,
+    vals_i128: Vec<i128>,
+    fixed: Vec<(column::Id, i64)>,
+}
+
 /// Verifies an LP-integral point against exact problem, held-level, and lazy constraints,
 /// emitting tie children or re-enqueue children with newly separated cuts.
 ///
@@ -161,6 +169,34 @@ pub fn evaluate_integral_node(
     node_allocator: &mut store::NodeAllocator,
     clock: &mut clock::DetClock,
 ) -> Result<IntegralNodeDisposition, branch::BranchError> {
+    let mut scratch = IntegralScratch::default();
+    evaluate_integral_node_with_scratch(
+        req,
+        primals,
+        trail,
+        lp,
+        cut_pool,
+        node_allocator,
+        &mut scratch,
+        clock,
+    )
+}
+
+/// Same as [`evaluate_integral_node`], reusing caller-owned `scratch` buffers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reusable scratch buffer mirrors the worker state without bundling unrelated lifetimes"
+)]
+pub(crate) fn evaluate_integral_node_with_scratch(
+    req: IntegralNodeRequest<'_>,
+    primals: &[f64],
+    trail: &trail::BranchTrail,
+    lp: &mut session::LpSession,
+    cut_pool: Option<&mut pool::CutPool>,
+    node_allocator: &mut store::NodeAllocator,
+    scratch: &mut IntegralScratch,
+    clock: &mut clock::DetClock,
+) -> Result<IntegralNodeDisposition, branch::BranchError> {
     let prob = &req.ctx.problems.problem;
     let strictly_bound_dominated = matches!(
         (req.node_lower, req.incumbent_bound),
@@ -179,7 +215,8 @@ pub fn evaluate_integral_node(
         return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
     }
 
-    let mut int_vals = Vec::with_capacity(prob.columns().len());
+    scratch.int_vals.clear();
+    scratch.int_vals.reserve(prob.columns().len());
     let mut all_int_fixed = true;
     for (col_id, col_def) in prob.columns().iter() {
         if col_def.integrality() == column::Integrality::Integer {
@@ -189,7 +226,7 @@ pub fn evaluate_integral_node(
                     None => {
                         clock.record(
                             clock::CounterFamily::Scan,
-                            u64::try_from(int_vals.len().max(1)).unwrap_or(u64::MAX),
+                            u64::try_from(scratch.int_vals.len().max(1)).unwrap_or(u64::MAX),
                         );
                         return Ok(IntegralNodeDisposition::Rejected);
                     }
@@ -199,14 +236,14 @@ pub fn evaluate_integral_node(
             all_int_fixed &= trail.box_of(col_id).is_some_and(|cbox| {
                 cbox.lower.finite() == Some(val) && cbox.upper.finite() == Some(val)
             });
-            int_vals.push(val);
+            scratch.int_vals.push(val);
         } else {
-            int_vals.push(0);
+            scratch.int_vals.push(0);
         }
     }
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(int_vals.len().max(1)).unwrap_or(u64::MAX),
+        u64::try_from(scratch.int_vals.len().max(1)).unwrap_or(u64::MAX),
     );
     let km = &req.ctx.problems.kernel_model;
 
@@ -214,7 +251,7 @@ pub fn evaluate_integral_node(
         if let Some(partial_lb) = partial_integer_objective_lower_bound(
             km,
             req.ctx.objective.active_slot,
-            &int_vals,
+            &scratch.int_vals,
             trail,
             clock,
         ) && is_exact_obj_dominated(prob, &req, &partial_lb)
@@ -226,7 +263,7 @@ pub fn evaluate_integral_node(
             }
             return Ok(IntegralNodeDisposition::Rejected);
         }
-        match node_lp_candidate(&req, &int_vals, lp, clock)? {
+        match node_lp_candidate(&req, &scratch.int_vals, &mut scratch.fixed, lp, clock)? {
             NodeLpCandidate::Exact(values) => candidate::CandidatePoint::ReducedRational(values),
             NodeLpCandidate::CutoffDominated => {
                 if all_int_fixed {
@@ -239,8 +276,11 @@ pub fn evaluate_integral_node(
             NodeLpCandidate::Settled(disposition) => return Ok(*disposition),
         }
     } else {
-        let vals_i128: Vec<i128> = int_vals.iter().map(|&v| i128::from(v)).collect();
-        let (verdict, touched) = km.check_candidate_counted(&vals_i128);
+        scratch.vals_i128.clear();
+        scratch
+            .vals_i128
+            .extend(scratch.int_vals.iter().map(|&v| i128::from(v)));
+        let (verdict, touched) = km.check_candidate_counted(&scratch.vals_i128);
         clock.record(clock::CounterFamily::Scan, touched.max(1));
         if verdict != model::CandidateVerdict::Satisfied {
             return Ok(IntegralNodeDisposition::Rejected);
@@ -260,7 +300,7 @@ pub fn evaluate_integral_node(
                 .listed()
                 .is_empty()
             && let Some(level_spec) = km.levels().get(req.ctx.objective.active_slot)
-            && let Some(dot) = model::Model::evaluate_terms_exact(terms, &vals_i128)
+            && let Some(dot) = model::Model::evaluate_terms_exact(terms, &scratch.vals_i128)
             && let Some(obj_exact) = dot.checked_add(level_spec.offset)
             && is_exact_obj_dominated(prob, &req, &number::Rational::from(obj_exact))
         {
@@ -271,7 +311,9 @@ pub fn evaluate_integral_node(
             }
             return Ok(IntegralNodeDisposition::Rejected);
         }
-        candidate::CandidatePoint::ReducedIntegral(space::Point::new(int_vals))
+        candidate::CandidatePoint::ReducedIntegral(space::Point::new(std::mem::take(
+            &mut scratch.int_vals,
+        )))
     };
 
     let eval_res = candidate::CandidateEvaluator::evaluate(
@@ -503,6 +545,7 @@ enum NodeLpCandidate {
 fn node_lp_candidate(
     req: &IntegralNodeRequest<'_>,
     int_vals: &[i64],
+    fixed: &mut Vec<(column::Id, i64)>,
     lp: &mut session::LpSession,
     clock: &mut clock::DetClock,
 ) -> Result<NodeLpCandidate, branch::BranchError> {
@@ -514,12 +557,13 @@ fn node_lp_candidate(
         return Ok(NodeLpCandidate::Exact(values));
     }
 
-    let fixed: Vec<(column::Id, i64)> = prob
-        .columns()
-        .iter()
-        .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
-        .filter_map(|(id, _)| int_vals.get(id.slot()).map(|&v| (id, v)))
-        .collect();
+    fixed.clear();
+    fixed.extend(
+        prob.columns()
+            .iter()
+            .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
+            .filter_map(|(id, _)| int_vals.get(id.slot()).map(|&v| (id, v))),
+    );
     let node_work = lp.policy().node_work_cap;
     let completion_cutoff = req.incumbent_bound.map(|inc| {
         let ties_prune = prob.tie().entries().is_empty()
@@ -541,7 +585,7 @@ fn node_lp_candidate(
     let done = milp_model::lp_bridge::completion_working::complete_on_working_lp_with_cutoff(
         lp,
         km,
-        &fixed,
+        fixed,
         milp_model::lp_bridge::completion_working::WorkingCompletionOptions {
             work: node_work,
             warm: req.node.payload.completion_basis.as_ref(),
@@ -581,7 +625,7 @@ fn node_lp_candidate(
             // rejects the point; an undecided verdict proves nothing about this subtree, so the
             // node pauses without a resume basis and the worker splits it by fallback branching
             // where it can, instead of closing a subtree that may hold the optimum.
-            let comp_req = completion::CompletionRequest::new(km, &fixed, &req.lp_policy)
+            let comp_req = completion::CompletionRequest::new(km, fixed, &req.lp_policy)
                 .with_objective(req.ctx.objective.active_slot);
             match completion::solve_exact_completion(&comp_req, req.cancel, clock) {
                 completion::CompletionStatus::OptimalExact { values } => {

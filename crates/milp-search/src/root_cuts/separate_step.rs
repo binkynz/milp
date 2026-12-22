@@ -70,11 +70,7 @@ pub(super) fn separate_and_apply_round(
         .iter()
         .filter_map(|(&dyn_id, &rref)| muts.cut_pool.entry(rref).cloned().map(|e| (dyn_id, e)))
         .collect();
-    let active_only_entries: Vec<pool::PoolEntry> = active_pair_entries
-        .iter()
-        .map(|(_, entry)| entry.clone())
-        .collect();
-    let active_snaps = cut_apply::active_snapshots(&active_only_entries);
+    let active_snaps = cut_apply::active_snapshots_from_pairs(&active_pair_entries);
     let mapping = cut_apply::tableau_mapping_from_pairs(&active_pair_entries);
 
     let cut_input =

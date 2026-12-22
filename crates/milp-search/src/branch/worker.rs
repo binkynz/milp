@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use milp_core::clock;
 use milp_core::problem::column;
+use milp_core::{clock, domain};
 use milp_cuts::control as scheduler;
 use milp_model::kernel::{metrics, propagation};
 use milp_model::lp_bridge::{direct, session};
@@ -14,7 +14,7 @@ use milp_model::policy;
 use milp_sym::propagate as sym_prop;
 
 use crate::branch::{
-    self, learn, pseudocost, reduced_costs, select, state, store, trail, tree_cuts,
+    self, eval, learn, pseudocost, reduced_costs, select, state, store, trail, tree_cuts,
 };
 
 mod learning;
@@ -115,6 +115,18 @@ pub struct WorkerEpochDelta {
     pub global_fixings: Vec<reduced_costs::GlobalFixing>,
 }
 
+/// Reusable per-worker scratch buffers eliminating per-node heap allocations across hot paths.
+#[derive(Debug, Default)]
+struct WorkerScratch {
+    cut_round: tree_cuts::round::NodeCutScratch,
+    integral: eval::integral::IntegralScratch,
+    incoming_global: Vec<(column::Id, domain::Side, i64)>,
+    rc_fixings: Vec<reduced_costs::GlobalFixing>,
+    candidates: Vec<branch::BranchCandidate>,
+    live_dive_choices: Vec<live_dive::LiveDiveChoice>,
+    live_dive_decisions: Vec<(column::Id, domain::Side, i64)>,
+}
+
 /// Complete worker execution state organized cleanly into four cohesive lifecycle groups.
 #[non_exhaustive]
 pub struct WorkerState {
@@ -128,6 +140,7 @@ pub struct WorkerState {
     pub pending: PendingWorkerOutput,
     active_path: path_cache::ActivePathCache,
     tree_cuts: tree_cuts::TreeCutController,
+    scratch: WorkerScratch,
 }
 
 impl WorkerState {
@@ -190,6 +203,7 @@ impl WorkerState {
                 root_lp_mark,
             ),
             tree_cuts: tree_cuts::TreeCutController::default(),
+            scratch: WorkerScratch::default(),
         })
     }
 

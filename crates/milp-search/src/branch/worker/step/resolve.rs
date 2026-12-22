@@ -283,23 +283,29 @@ fn apply_reduced_cost_fixings(
     let rc_lb = number::Rational::from_value(raw_rc.lp_bound)
         + number::Rational::from(spec.ctx.objective.offset);
     let rc_cutoff = if spec.incumbent_rank.is_none() {
-        spec.ctx
-            .objective
-            .strict_rc_cutoff(&spec.ctx.problems.problem, inc)
+        std::borrow::Cow::Owned(
+            spec.ctx
+                .objective
+                .strict_rc_cutoff(&spec.ctx.problems.problem, inc),
+        )
     } else {
-        inc.clone()
+        std::borrow::Cow::Borrowed(inc)
     };
-    let fixings = reduced_costs::ReducedCostFixer::deduce_fixings_from_raw(
+    let mut fixings = std::mem::take(&mut worker.scratch.rc_fixings);
+    reduced_costs::ReducedCostFixer::deduce_fixings_from_raw_into(
         &spec.ctx.problems.problem,
         &worker.relaxation.trail,
         &raw_rc,
         &rc_lb,
-        &rc_cutoff,
+        rc_cutoff.as_ref(),
         spec.ctx.objective.cutoff_validity(),
         &mut worker.runtime.clock,
+        &mut fixings,
     );
     let tight_before = worker.pending.metrics.tightenings;
-    for f in fixings {
+    let mut closed_cutoff = false;
+    let mut apply_err: Option<branch::BranchError> = None;
+    for &f in &fixings {
         node.payload.deltas.push(
             trail::PendingBoundDelta::new(f.column, f.side, f.value, trail::BoxOrigin::Exact)
                 .with_depth(node.tree.depth),
@@ -310,7 +316,7 @@ fn apply_reduced_cost_fixings(
         {
             worker.pending.global_fixings.push(f);
         }
-        if !trail::tighten_trail_and_lp(
+        match trail::tighten_trail_and_lp(
             &mut worker.relaxation.trail,
             &mut worker.relaxation.lp,
             &mut worker.pending.metrics.tightenings,
@@ -319,9 +325,25 @@ fn apply_reduced_cost_fixings(
                 level: spec.ctx.objective.active_level,
             },
             trail::BoxOrigin::Exact,
-        )? {
-            return Ok(RcStep::ClosedCutoff);
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                closed_cutoff = true;
+                break;
+            }
+            Err(err) => {
+                apply_err = Some(err);
+                break;
+            }
         }
+    }
+    fixings.clear();
+    worker.scratch.rc_fixings = fixings;
+    if let Some(err) = apply_err {
+        return Err(err);
+    }
+    if closed_cutoff {
+        return Ok(RcStep::ClosedCutoff);
     }
     let resolve_elapsed = worker
         .runtime

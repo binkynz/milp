@@ -310,15 +310,18 @@ fn collect_fractional_candidates_basic_matches_dense_across_width_ladder() {
         let inference_gains: Vec<u64> = (0..cols)
             .map(|i| u64::try_from((i % 4) * 10).unwrap_or(0))
             .collect();
-        let expected = eval::candidates::collect_fractional_candidates_dense(
+        let mut expected = Vec::new();
+        eval::candidates::fill_fractional_candidates_dense(
             &prob,
             &tr,
             &primals,
             &conflict_scores,
             4.0,
             &inference_gains,
+            &mut expected,
         );
-        let basic = eval::candidates::collect_fractional_candidates_basic_dense(
+        let mut basic = Vec::new();
+        eval::candidates::fill_fractional_candidates_basic_dense(
             &prob,
             &tr,
             &primals,
@@ -328,6 +331,7 @@ fn collect_fractional_candidates_basic_matches_dense_across_width_ladder() {
                 inference_gains: &inference_gains,
             },
             lp.basic_mip_columns(),
+            &mut basic,
         );
         assert_eq!(basic, expected, "cols={cols}, rhs={upper_rhs}");
         let basic_ids: Vec<column::Id> = lp.basic_mip_columns().collect();

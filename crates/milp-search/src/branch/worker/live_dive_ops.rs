@@ -214,11 +214,12 @@ pub(super) fn propagate_live_dive_step(
     }
 }
 
-pub(super) fn collect_live_dive_choices(
+pub(super) fn fill_live_dive_choices(
     ctx: &live_dive::LiveDiveChoiceContext<'_>,
     open_int_cols: &mut Vec<usize>,
     clock: &mut clock::DetClock,
-) -> Vec<live_dive::LiveDiveChoice> {
+    choices: &mut Vec<live_dive::LiveDiveChoice>,
+) {
     let km = &ctx.spec.ctx.problems.kernel_model;
     let st = &ctx.spec.ctx.problems.structure;
     let branch_trail = ctx.branch_trail;
@@ -232,7 +233,7 @@ pub(super) fn collect_live_dive_choices(
         })
     });
 
-    let mut choices = Vec::new();
+    choices.clear();
     for &c in open_int_cols.iter() {
         let Some(spec) = columns.get(c) else {
             continue;
@@ -357,8 +358,6 @@ pub(super) fn collect_live_dive_choices(
         u64::try_from(inspected.saturating_add(choices.len()).max(1)).unwrap_or(u64::MAX),
     );
     choices.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.col.cmp(&b.col)));
-
-    choices
 }
 
 pub(super) fn verify_live_dive_integral(

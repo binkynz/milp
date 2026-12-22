@@ -298,6 +298,7 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
         lp_cutoff: None,
         cancel: None,
     };
+    let mut scratch = tree_cuts::round::NodeCutScratch::default();
     let _ = eval::solve_relaxation_with_tree_cuts_and_basis(
         ineligible_req,
         &tr,
@@ -308,7 +309,7 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
             emitted_cuts: &mut Vec::new(),
             applied_cut_refs: &mut Vec::new(),
         },
-        (&mut tree_cuts, &mut cut_sched),
+        (&mut tree_cuts, &mut cut_sched, &mut scratch),
         &mut clk,
     )
     .unwrap();
@@ -328,7 +329,7 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
             emitted_cuts: &mut Vec::new(),
             applied_cut_refs: &mut Vec::new(),
         },
-        (&mut tree_cuts, &mut cut_sched),
+        (&mut tree_cuts, &mut cut_sched, &mut scratch),
         &mut clk,
     )
     .unwrap();
@@ -688,6 +689,7 @@ fn dominated_and_disabled_nodes_pay_zero_tree_cut_scan_ticks() {
     let mut emitted = Vec::new();
     let mut applied = Vec::new();
     let dom_inc = number::Rational::from(0_i64);
+    let mut scratch = tree_cuts::round::NodeCutScratch::default();
     let _ = eval::solve_relaxation_with_tree_cuts_and_basis(
         eval::RelaxSolveRequest {
             ctx: &ctx,
@@ -706,7 +708,7 @@ fn dominated_and_disabled_nodes_pay_zero_tree_cut_scan_ticks() {
             emitted_cuts: &mut emitted,
             applied_cut_refs: &mut applied,
         },
-        (&mut tree_cuts, &mut cut_sched),
+        (&mut tree_cuts, &mut cut_sched, &mut scratch),
         &mut clk,
     )
     .unwrap();
@@ -742,7 +744,7 @@ fn dominated_and_disabled_nodes_pay_zero_tree_cut_scan_ticks() {
             emitted_cuts: &mut emitted,
             applied_cut_refs: &mut applied,
         },
-        (&mut tree_cuts, &mut cut_sched),
+        (&mut tree_cuts, &mut cut_sched, &mut scratch),
         &mut clk,
     )
     .unwrap();

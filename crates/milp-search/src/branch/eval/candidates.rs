@@ -54,6 +54,7 @@ pub fn collect_fractional_candidates(
 
 /// Extracts fractional integer branching candidates using dense slot-indexed conflict scores
 /// and precomputed `conflict_max` / dense inference gains (`&[]` when populated later).
+#[cfg(debug_assertions)]
 pub(crate) fn collect_fractional_candidates_dense(
     prob: &problem::Problem,
     branch_trail: &trail::BranchTrail,
@@ -62,12 +63,36 @@ pub(crate) fn collect_fractional_candidates_dense(
     conflict_max: f64,
     inference_gains: &[u64],
 ) -> Vec<branch::BranchCandidate> {
+    let mut out = Vec::new();
+    fill_fractional_candidates_dense(
+        prob,
+        branch_trail,
+        primals,
+        conflict_scores,
+        conflict_max,
+        inference_gains,
+        &mut out,
+    );
+    out
+}
+
+/// Fills `out` with fractional integer branching candidates using dense slot-indexed conflict
+/// scores and precomputed `conflict_max` / dense inference gains (`&[]` when populated later).
+pub(crate) fn fill_fractional_candidates_dense(
+    prob: &problem::Problem,
+    branch_trail: &trail::BranchTrail,
+    primals: &[f64],
+    conflict_scores: &[f64],
+    conflict_max: f64,
+    inference_gains: &[u64],
+    out: &mut Vec<branch::BranchCandidate>,
+) {
     let scores = DenseCandidateScores {
         conflict_scores,
         conflict_max,
         inference_gains,
     };
-    collect_fractional_candidates_with(
+    fill_fractional_candidates_with(
         prob,
         branch_trail,
         primals,
@@ -79,18 +104,20 @@ pub(crate) fn collect_fractional_candidates_dense(
                 .copied()
                 .unwrap_or(0)
         },
-    )
+        out,
+    );
 }
 
-/// Extracts fractional integer branching candidates over `basic_cols` and sorts into canonical
-/// column order (`<= O(m)` instead of `O(n)`).
-pub(crate) fn collect_fractional_candidates_basic_dense(
+/// Fills `out` with fractional integer branching candidates over `basic_cols` and sorts into
+/// canonical column order (`<= O(m)` instead of `O(n)`).
+pub(crate) fn fill_fractional_candidates_basic_dense(
     prob: &problem::Problem,
     branch_trail: &trail::BranchTrail,
     primals: &[f64],
     scores: DenseCandidateScores<'_>,
     basic_cols: impl Iterator<Item = column::Id>,
-) -> Vec<branch::BranchCandidate> {
+    out: &mut Vec<branch::BranchCandidate>,
+) {
     let priorities = prob.priorities();
     let conflict_ppm_fn =
         |col_id| dense_conflict_ppm(scores.conflict_scores, scores.conflict_max, col_id);
@@ -101,7 +128,7 @@ pub(crate) fn collect_fractional_candidates_basic_dense(
             .copied()
             .unwrap_or(0)
     };
-    let mut out = Vec::new();
+    out.clear();
 
     for col_id in basic_cols {
         if let Some(col_def) = prob.columns().get(col_id)
@@ -117,7 +144,6 @@ pub(crate) fn collect_fractional_candidates_basic_dense(
         }
     }
     out.sort_unstable_by_key(|c| c.col);
-    out
 }
 
 /// Returns `true` if any unfixed integer column in `cols` has a fractional primal value.
@@ -208,8 +234,31 @@ where
     F: Fn(column::Id) -> u64,
     G: Fn(column::Id) -> u64,
 {
-    let priorities = prob.priorities();
     let mut out = Vec::new();
+    fill_fractional_candidates_with(
+        prob,
+        branch_trail,
+        primals,
+        conflict_ppm_fn,
+        infer_ppm_fn,
+        &mut out,
+    );
+    out
+}
+
+fn fill_fractional_candidates_with<F, G>(
+    prob: &problem::Problem,
+    branch_trail: &trail::BranchTrail,
+    primals: &[f64],
+    conflict_ppm_fn: F,
+    infer_ppm_fn: G,
+    out: &mut Vec<branch::BranchCandidate>,
+) where
+    F: Fn(column::Id) -> u64,
+    G: Fn(column::Id) -> u64,
+{
+    let priorities = prob.priorities();
+    out.clear();
 
     for (col_id, col_def) in prob.columns().iter() {
         if let Some(cand) = build_fractional_candidate(
@@ -222,8 +271,6 @@ where
             out.push(cand);
         }
     }
-
-    out
 }
 
 fn float_score_to_ppm(s: f64) -> u64 {

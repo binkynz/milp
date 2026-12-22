@@ -10,17 +10,18 @@ use super::learning;
 use super::step;
 use crate::branch::{self, eval, probe, select, spawn, store, trail};
 
-pub(super) fn collect_optimal_candidates(
+pub(super) fn fill_optimal_candidates(
     spec: &super::NodeRunSpec<'_>,
     worker: &mut super::WorkerState,
     primals: &[f64],
-) -> Vec<branch::BranchCandidate> {
+    out: &mut Vec<branch::BranchCandidate>,
+) {
     // Candidate collection needs only the <= m basic columns when rows < cols because nonbasics
     // at an optimal simplex vertex sit at exact integer bounds.
     let num_rows = worker.relaxation.lp.basic_row_count();
     let num_cols = spec.ctx.problems.problem.columns().len();
-    let mut cands = if worker.relaxation.lp.has_settled_basis() && num_rows < num_cols {
-        let out = eval::candidates::collect_fractional_candidates_basic_dense(
+    if worker.relaxation.lp.has_settled_basis() && num_rows < num_cols {
+        eval::candidates::fill_fractional_candidates_basic_dense(
             &spec.ctx.problems.problem,
             &worker.relaxation.trail,
             primals,
@@ -30,6 +31,7 @@ pub(super) fn collect_optimal_candidates(
                 inference_gains: &[],
             },
             worker.relaxation.lp.basic_mip_columns(),
+            out,
         );
         worker.runtime.clock.record(
             clock::CounterFamily::Scan,
@@ -38,7 +40,7 @@ pub(super) fn collect_optimal_candidates(
         #[cfg(debug_assertions)]
         if num_cols <= 4_096 {
             debug_assert_eq!(
-                out,
+                *out,
                 eval::candidates::collect_fractional_candidates_dense(
                     &spec.ctx.problems.problem,
                     &worker.relaxation.trail,
@@ -49,31 +51,29 @@ pub(super) fn collect_optimal_candidates(
                 )
             );
         }
-        out
     } else {
         worker.runtime.clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(num_cols).unwrap_or(u64::MAX),
         );
-        eval::candidates::collect_fractional_candidates_dense(
+        eval::candidates::fill_fractional_candidates_dense(
             &spec.ctx.problems.problem,
             &worker.relaxation.trail,
             primals,
             &worker.policies.conflict_scores,
             worker.policies.conflict_max,
             &[],
-        )
-    };
+            out,
+        );
+    }
     learning::populate_inference_gains(
-        &mut cands,
+        out,
         &spec.ctx.problems.kernel_model,
         &spec.ctx.problems.structure,
         &worker.policies.inference_scores,
         worker.policies.inference_max,
         &mut worker.runtime.clock,
     );
-
-    cands
 }
 
 pub(super) fn handle_optimal_node(
@@ -91,11 +91,47 @@ pub(super) fn handle_optimal_node(
     (resolve_pass, step_start_sub): (usize, u64),
     artifacts: &mut step::StepArtifacts,
 ) -> Result<step::OptimalDisposition, branch::BranchError> {
+    let mut cands = std::mem::take(&mut worker.scratch.candidates);
+    let res = handle_optimal_node_with_cands(
+        spec,
+        node,
+        worker,
+        tables,
+        view,
+        (resolve_pass, step_start_sub),
+        artifacts,
+        &mut cands,
+    );
+    cands.clear();
+    worker.scratch.candidates = cands;
+    res
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrowed scratch candidate buffer avoids per-node Vec allocation"
+)]
+fn handle_optimal_node_with_cands(
+    spec: &super::NodeRunSpec<'_>,
+    node: &mut store::StoredNode,
+    worker: &mut super::WorkerState,
+    tables: &mut super::NodeStepTables<'_>,
+    view: (
+        f64,
+        Option<number::Rational>,
+        eval::LeafClosureProof,
+        &[f64],
+        Option<i64>,
+    ),
+    (resolve_pass, step_start_sub): (usize, u64),
+    artifacts: &mut step::StepArtifacts,
+    cands: &mut Vec<branch::BranchCandidate>,
+) -> Result<step::OptimalDisposition, branch::BranchError> {
     let (mut objective_approx, mut node_lb, own_lower_proven, orig_primals, lp_cutoff) = view;
     let strict_primal_storage: Option<Vec<f64>>;
     let mut active_primals: &[f64] = orig_primals;
     worker.sync_pending_conflicts_to_steering();
-    let mut cands = collect_optimal_candidates(spec, worker, active_primals);
+    fill_optimal_candidates(spec, worker, active_primals, cands);
 
     if cands.is_empty() {
         let lp_policy = worker.policies.mip.lp_bridge;
@@ -112,13 +148,14 @@ pub(super) fn handle_optimal_node(
                 objective_approx,
                 cancel: tables.cancel,
             };
-            eval::evaluate_integral_node(
+            eval::integral::evaluate_integral_node_with_scratch(
                 int_req,
                 active_primals,
                 &worker.relaxation.trail,
                 &mut worker.relaxation.lp,
                 tables.cut_pool.as_deref_mut(),
                 &mut worker.runtime.node_allocator,
+                &mut worker.scratch.integral,
                 &mut worker.runtime.clock,
             )?
         };
@@ -271,7 +308,7 @@ pub(super) fn handle_optimal_node(
                             if let Some(sp) = strict_primal_storage.as_deref() {
                                 active_primals = sp;
                             }
-                            cands = collect_optimal_candidates(spec, worker, active_primals);
+                            fill_optimal_candidates(spec, worker, active_primals, cands);
                         }
                         _ => {}
                     }
@@ -366,7 +403,7 @@ pub(super) fn handle_optimal_node(
         node_id: node.id,
         depth: node.tree.depth,
         policy: &worker.policies.mip.branch,
-        candidates: &cands,
+        candidates: cands.as_slice(),
         metrics: &combined_metrics,
     };
     let sel_ctx =

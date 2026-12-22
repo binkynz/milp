@@ -48,12 +48,13 @@ pub(super) fn solve_relaxation_with_tree_cuts(
     cut_scheduler: &mut scheduler::CutSchedulerState,
     clock: &mut clock::DetClock,
 ) -> Result<session::LpOutcome, super::BranchError> {
+    let mut scratch = tree_cuts::round::NodeCutScratch::default();
     let (outcome, _) = eval::solve_relaxation_with_tree_cuts_and_basis(
         req,
         trail,
         lp,
         targets,
-        (tree_cuts, cut_scheduler),
+        (tree_cuts, cut_scheduler, &mut scratch),
         clock,
     )?;
 
@@ -87,6 +88,7 @@ pub(super) fn run_node_cut_round(
         controller.seed_from_pool_history(cut_pool.accepted_by_slot());
     }
     let budget = controller.next_round_budget();
+    let mut scratch = tree_cuts::round::NodeCutScratch::default();
     let mut runtime = tree_cuts::round::NodeCutRoundRuntime {
         cut_pool,
         controller: &mut controller,
@@ -95,6 +97,7 @@ pub(super) fn run_node_cut_round(
         clock,
         rc_raw_cutoff: None,
         ablation: None,
+        scratch: &mut scratch,
     };
     let (res, _, _) =
         tree_cuts::round::run_node_cut_round_with_controller(req, trail, lp, &mut runtime)?;

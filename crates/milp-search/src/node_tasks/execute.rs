@@ -342,12 +342,23 @@ pub(crate) fn execute_worker_assignment(
                             frac_snapshot.as_ref(),
                         )
                     {
-                        frac_snapshot = Some(super::FractionalNodeSnapshot {
-                            depth: node.tree.depth,
-                            primals: primals.clone(),
-                            lower_bound: node.bound.lower.clone(),
-                            local_boxes: super::LazyNodeBoxes::capture(slot, view, &node),
-                        });
+                        match frac_snapshot {
+                            Some(ref mut fs) => {
+                                fs.depth = node.tree.depth;
+                                fs.primals.clear();
+                                fs.primals.extend_from_slice(primals);
+                                fs.lower_bound.clone_from(&node.bound.lower);
+                                fs.local_boxes.capture_into(slot, view, &node);
+                            }
+                            None => {
+                                frac_snapshot = Some(super::FractionalNodeSnapshot {
+                                    depth: node.tree.depth,
+                                    primals: primals.clone(),
+                                    lower_bound: node.bound.lower.clone(),
+                                    local_boxes: super::LazyNodeBoxes::capture(slot, view, &node),
+                                });
+                            }
+                        }
                     }
 
                     let mut ran_dive_on_this_node = false;

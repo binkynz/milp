@@ -140,16 +140,23 @@ pub fn run_node_step(
     worker: &mut super::WorkerState,
     tables: &mut NodeStepTables<'_>,
 ) -> Result<NodeStepResult, branch::BranchError> {
-    let incoming_global = path_cache::collect_valid_global_fixings(spec);
-    worker
-        .active_path
-        .rewind_to_lca(&mut worker.relaxation, spec, &incoming_global, node)?;
+    let mut incoming_global = std::mem::take(&mut worker.scratch.incoming_global);
+    path_cache::fill_valid_global_fixings(spec, &mut incoming_global);
+    let rewind_res =
+        worker
+            .active_path
+            .rewind_to_lca(&mut worker.relaxation, spec, &incoming_global, node);
+    if let Err(err) = rewind_res {
+        worker.scratch.incoming_global = incoming_global;
+        return Err(err);
+    }
     worker
         .relaxation
         .propagator
         .record_pending_work(&mut worker.runtime.clock);
     let dyn_mark = worker.relaxation.lp.dynamic_cut_mark();
     let res = run_node_step_inner(spec, &incoming_global, dyn_mark, node, worker, tables);
+    worker.scratch.incoming_global = incoming_global;
     if let Ok(ref step_res) = res
         && matches!(step_res.kind, NodeStepKind::Paused { .. })
     {

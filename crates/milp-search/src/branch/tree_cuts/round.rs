@@ -1,10 +1,13 @@
 //! Tree-node cutting-plane and fractional-lazy separation round execution.
 
+use std::sync::{Arc, Weak};
+
 use milp_core::clock;
+use milp_core::problem;
 use milp_core::space::{self, validity};
 use milp_cuts::control::{self as scheduler, round};
 use milp_cuts::env as separate;
-use milp_cuts::{pool, settings};
+use milp_cuts::{exact, pool, settings};
 use milp_exact::{number, value};
 use milp_model::kernel::{cut, metrics, structure};
 use milp_model::lp_bridge::{basis, session};
@@ -14,6 +17,15 @@ use milp_simplex::solve as simplex_solve;
 use crate::branch::{self, candidate_lazy, eval, trail};
 use crate::cut_apply;
 
+/// Reusable per-worker scratch buffers for tree-node cut separation rounds.
+#[derive(Debug, Default)]
+pub(crate) struct NodeCutScratch {
+    col_sides: Vec<exact::BoundSides>,
+    row_sides: Vec<exact::BoundSides>,
+    row_sides_prob: Option<Weak<problem::Problem>>,
+    active_entries: Vec<pool::PoolEntry>,
+}
+
 pub(crate) struct NodeCutRoundRuntime<'a> {
     pub(crate) cut_pool: &'a mut pool::CutPool,
     pub(crate) controller: &'a mut scheduler::CutLoopController,
@@ -22,6 +34,7 @@ pub(crate) struct NodeCutRoundRuntime<'a> {
     pub(crate) clock: &'a mut clock::DetClock,
     pub(crate) rc_raw_cutoff: Option<number::Rational>,
     pub(crate) ablation: Option<&'a ablation::AblationOverrides>,
+    pub(crate) scratch: &'a mut NodeCutScratch,
 }
 
 pub(crate) fn run_node_cut_round_with_controller(
@@ -51,25 +64,38 @@ pub(crate) fn run_node_cut_round_with_controller(
 
     if !budget.exhausted() && !clock::CancelToken::any_cancelled(req.cancel) {
         let sep_before = clock.spent_sub_ticks();
-        let col_sides = eval::build_column_sides(prob, trail);
-        let row_sides = eval::build_linear_row_sides(prob);
+        let scratch = &mut *rt.scratch;
+        eval::fill_column_sides(prob, trail, &mut scratch.col_sides);
+        let row_sides_cached =
+            scratch.row_sides_prob.as_ref().is_some_and(|w| {
+                w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(prob))
+            }) && scratch.row_sides.len() == prob.constraints().len();
+        if !row_sides_cached {
+            eval::fill_linear_row_sides(prob, &mut scratch.row_sides);
+            scratch.row_sides_prob = Some(Arc::downgrade(prob));
+        }
+        let col_sides = &scratch.col_sides;
+        let row_sides = &scratch.row_sides;
         let node_val = eval::node_validity(req.ctx, req.node);
         let scope = separate::SeparationScope::root(node_val, req.ctx.objective.active_level)
             .with_lineage(Some(&req.node.tree.lineage));
 
         let mut pool_scanned: u64 = 0;
-        let active_entries: Vec<pool::PoolEntry> = cut_pool
-            .active_iter()
-            .filter(|entry| {
-                pool_scanned = pool_scanned.saturating_add(1);
-                structure::is_valid_at(
-                    entry.cut().validity(),
-                    req.ctx.objective.active_level,
-                    Some(&req.node.tree.lineage),
-                )
-            })
-            .cloned()
-            .collect();
+        scratch.active_entries.clear();
+        scratch.active_entries.extend(
+            cut_pool
+                .active_iter()
+                .filter(|entry| {
+                    pool_scanned = pool_scanned.saturating_add(1);
+                    structure::is_valid_at(
+                        entry.cut().validity(),
+                        req.ctx.objective.active_level,
+                        Some(&req.node.tree.lineage),
+                    )
+                })
+                .cloned(),
+        );
+        let active_entries = &scratch.active_entries;
         let (_, _, dyn_total_slots) = lp.dynamic_cut_footprint();
         let active_dyn_rows = lp.active_dynamic_cut_rows();
         let dyn_rows_count = active_dyn_rows.len();
@@ -107,40 +133,47 @@ pub(crate) fn run_node_cut_round_with_controller(
         if setup_scanned > 0 {
             clock.record(clock::CounterFamily::Scan, setup_scanned);
         }
-        let active_snaps = cut_apply::active_snapshots(&active_entries);
-        let mapping = cut_apply::tableau_mapping_by_signature(&active_entries, active_dyn_rows);
+        let round_out = {
+            let active_snaps = cut_apply::active_snapshots(active_entries);
+            let mapping = cut_apply::tableau_mapping_by_signature(active_entries, active_dyn_rows);
 
-        let pass_nnz_cap = budget
-            .nnz_remaining
-            .min(cut_apply::hard_nnz_headroom(initial_nnz, dyn_rows_nnz));
-        let mut round_budget = budget;
-        round_budget.work_remaining = round_budget
-            .work_remaining
-            .saturating_sub(clock.spent_sub_ticks().saturating_sub(sep_before));
-        round_budget.nnz_remaining = pass_nnz_cap;
+            let pass_nnz_cap = budget
+                .nnz_remaining
+                .min(cut_apply::hard_nnz_headroom(initial_nnz, dyn_rows_nnz));
+            let mut round_budget = budget;
+            round_budget.work_remaining = round_budget
+                .work_remaining
+                .saturating_sub(clock.spent_sub_ticks().saturating_sub(sep_before));
+            round_budget.nnz_remaining = pass_nnz_cap;
 
-        let round_input = round::CutRoundInput::new(
-            separate::ModelContext::new(prob, &req.ctx.problems.structure),
-            separate::RelaxationState::new(&col_sides, &row_sides, req.primals),
-            scope,
-            round_budget,
-            settings::CutSettings::from_policy(req.cuts_policy),
-        )
-        .with_certified(policy::CertifiedMode::Off)
-        .with_ablation(rt.ablation)
-        .with_lp_footprint(initial_nnz, dyn_rows_nnz);
+            let round_input = round::CutRoundInput::new(
+                separate::ModelContext::new(prob, &req.ctx.problems.structure),
+                separate::RelaxationState::new(col_sides, row_sides, req.primals),
+                scope,
+                round_budget,
+                settings::CutSettings::from_policy(req.cuts_policy),
+            )
+            .with_certified(policy::CertifiedMode::Off)
+            .with_ablation(rt.ablation)
+            .with_lp_footprint(initial_nnz, dyn_rows_nnz);
 
-        let round_out = round::CutRound::new(req.cuts_policy).run_with_controller(
-            round_input,
-            &active_snaps,
-            Some(round::TableauInput {
-                session: lp,
-                mapping: &mapping,
-            }),
-            cut_pool,
-            controller,
-            clock,
-        );
+            (
+                round::CutRound::new(req.cuts_policy).run_with_controller(
+                    round_input,
+                    &active_snaps,
+                    Some(round::TableauInput {
+                        session: lp,
+                        mapping: &mapping,
+                    }),
+                    cut_pool,
+                    controller,
+                    clock,
+                ),
+                pass_nnz_cap,
+            )
+        };
+        let (round_out, pass_nnz_cap) = round_out;
+        scratch.active_entries.clear();
         let sep_delta = clock.spent_sub_ticks().saturating_sub(sep_before);
         metrics_delta.add_phase_sub_ticks(metrics::Phase::TreeCuts, sep_delta);
         stats.sep_work = sep_delta;

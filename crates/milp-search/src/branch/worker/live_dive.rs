@@ -123,13 +123,16 @@ impl super::WorkerState {
                     u64::try_from(scan_ops).unwrap_or(u64::MAX),
                 );
             }
-            let incoming_global = path_cache::collect_valid_global_fixings(req.spec);
-            self.active_path.rewind_to_lca(
+            let mut incoming_global = std::mem::take(&mut self.scratch.incoming_global);
+            path_cache::fill_valid_global_fixings(req.spec, &mut incoming_global);
+            let rewind_res = self.active_path.rewind_to_lca(
                 &mut self.relaxation,
                 req.spec,
                 &incoming_global,
                 req.node,
-            )?;
+            );
+            self.scratch.incoming_global = incoming_global;
+            rewind_res?;
             self.relaxation
                 .propagator
                 .record_pending_work(&mut self.runtime.clock);
@@ -380,13 +383,16 @@ impl super::WorkerState {
 
         let mut backtracks_left = 2_usize;
         let mut found_candidate: Option<state::IncumbentState> = None;
+        let mut choices = std::mem::take(&mut self.scratch.live_dive_choices);
+        let mut batch_decisions = std::mem::take(&mut self.scratch.live_dive_decisions);
+        let mut step_err: Option<branch::BranchError> = None;
 
         for _depth in 0_usize.. {
             if frame.is_expired() || clock::CancelToken::any_cancelled(req.cancel) {
                 break;
             }
 
-            let choices = {
+            {
                 let choice_ctx = LiveDiveChoiceContext {
                     spec: req.spec,
                     branch_trail: &self.relaxation.trail,
@@ -397,12 +403,13 @@ impl super::WorkerState {
                     pc_table: self.policies.branch_selector.table(),
                     arm: req.arm,
                 };
-                live_dive_ops::collect_live_dive_choices(
+                live_dive_ops::fill_live_dive_choices(
                     &choice_ctx,
                     &mut open_int_cols,
                     frame.clock_mut(),
-                )
-            };
+                    &mut choices,
+                );
+            }
 
             if choices.is_empty() {
                 found_candidate = live_dive_ops::verify_live_dive_integral(
@@ -444,7 +451,7 @@ impl super::WorkerState {
                     base_lp_req,
                     cancel: req.cancel,
                 };
-                let mut batch_decisions = Vec::with_capacity(batch_size);
+                batch_decisions.clear();
                 let mut batch_valid = true;
                 for choice in choices.iter().take(batch_size) {
                     let Some(col_spec) = km.columns().get(choice.col) else {
@@ -453,18 +460,25 @@ impl super::WorkerState {
                     };
                     batch_decisions.push((col_spec.id, choice.primary_side, choice.primary_val));
                 }
-                if batch_valid
-                    && let Some(primal) = live_dive_ops::run_speculative_dive_step(
+                if batch_valid {
+                    match live_dive_ops::run_speculative_dive_step(
                         &mut self.relaxation,
                         &mut local_synced_len,
                         &batch_decisions,
                         &step_params,
                         &mut frame,
-                    )?
-                {
-                    cur_primal = primal;
-                    step_ok = true;
-                    break;
+                    ) {
+                        Ok(Some(primal)) => {
+                            cur_primal = primal;
+                            step_ok = true;
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            step_err = Some(err);
+                            break;
+                        }
+                    }
                 }
 
                 if batch_size > 1 {
@@ -486,25 +500,39 @@ impl super::WorkerState {
                 backtracks_left = backtracks_left.saturating_sub(1);
 
                 let alt_decision = [(col_spec.id, top.alt_side, top.alt_val)];
-                if let Some(primal) = live_dive_ops::run_speculative_dive_step(
+                match live_dive_ops::run_speculative_dive_step(
                     &mut self.relaxation,
                     &mut local_synced_len,
                     &alt_decision,
                     &step_params,
                     &mut frame,
-                )? {
-                    cur_primal = primal;
-                    step_ok = true;
+                ) {
+                    Ok(Some(primal)) => {
+                        cur_primal = primal;
+                        step_ok = true;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        step_err = Some(err);
+                    }
                 }
                 break;
             }
 
-            if !step_ok {
+            if step_err.is_some() || !step_ok {
                 break;
             }
         }
 
+        choices.clear();
+        batch_decisions.clear();
+        self.scratch.live_dive_choices = choices;
+        self.scratch.live_dive_decisions = batch_decisions;
+
         let _ = frame.finish();
+        if let Some(err) = step_err {
+            return Err(err);
+        }
         Ok(found_candidate)
     }
 }

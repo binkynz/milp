@@ -23,7 +23,7 @@ pub(crate) fn should_polish_dual_bound(
     let (Some(inc), Some(lb)) = (incumbent, node_lb) else {
         return false;
     };
-    let gap = inc.clone() - lb;
+    let gap = inc - lb;
     if !gap.is_positive() {
         return false;
     }

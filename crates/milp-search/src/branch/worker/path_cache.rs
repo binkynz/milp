@@ -212,18 +212,21 @@ pub(super) fn deltas_match_prefix(
         })
 }
 
-pub(super) fn collect_valid_global_fixings(
+pub(super) fn fill_valid_global_fixings(
     spec: &super::NodeRunSpec<'_>,
-) -> Vec<(column::Id, domain::Side, i64)> {
-    spec.global_fixings
-        .iter()
-        .filter(|fixing| {
-            fixing
-                .validity
-                .reach()
-                .holds_at(spec.ctx.objective.active_level)
-                && fixing.validity.region() == validity::Region::Global
-        })
-        .map(|fixing| (fixing.column, fixing.side, fixing.value))
-        .collect()
+    out: &mut Vec<(column::Id, domain::Side, i64)>,
+) {
+    out.clear();
+    out.extend(
+        spec.global_fixings
+            .iter()
+            .filter(|fixing| {
+                fixing
+                    .validity
+                    .reach()
+                    .holds_at(spec.ctx.objective.active_level)
+                    && fixing.validity.region() == validity::Region::Global
+            })
+            .map(|fixing| (fixing.column, fixing.side, fixing.value)),
+    );
 }

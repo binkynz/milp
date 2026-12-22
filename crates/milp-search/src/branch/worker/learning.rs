@@ -60,7 +60,11 @@ pub(super) fn solve_relax_with_stop(
         emitted_cuts: &mut artifacts.emitted_cuts,
         applied_cut_refs: &mut artifacts.applied_cut_refs,
     };
-    let cut_state = (&mut worker.tree_cuts, &mut worker.policies.cut_scheduler);
+    let cut_state = (
+        &mut worker.tree_cuts,
+        &mut worker.policies.cut_scheduler,
+        &mut worker.scratch.cut_round,
+    );
     if let Some(rem) = lp_stop {
         let mut stop_guard = worker.runtime.clock.push_stop_frame_sub_ticks(rem);
         eval::solve_relaxation_with_tree_cuts_and_basis(

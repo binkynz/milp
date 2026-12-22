@@ -13,7 +13,7 @@ use milp_model::policy;
 use crate::branch::{self, candidate_lazy, state, store, trail, tree_cuts};
 
 pub(crate) mod candidates;
-mod integral;
+pub(crate) mod integral;
 pub(crate) mod polish;
 pub use self::candidates::collect_fractional_candidates;
 pub use self::integral::{
@@ -93,10 +93,11 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
     cut_state: (
         &mut tree_cuts::TreeCutController,
         &mut scheduler::CutSchedulerState,
+        &mut tree_cuts::round::NodeCutScratch,
     ),
     clock: &mut clock::DetClock,
 ) -> Result<(session::LpOutcome, Option<basis::BasisState>), branch::BranchError> {
-    let (tree_cuts, cut_scheduler) = cut_state;
+    let (tree_cuts, cut_scheduler, scratch) = cut_state;
     tree_cuts.sync_reset_if_cleared(cut_scheduler);
     let cert_pol = cert_policy::CertificationPolicy::from_policy(req.mip.cert);
     let rc_raw_cutoff = (!cert_pol.emit_vipr_certificate)
@@ -230,6 +231,7 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
                 clock,
                 rc_raw_cutoff: rc_raw_cutoff.clone(),
                 ablation: Some(&tree_cuts.ablation),
+                scratch,
             };
             let (round_res, round_stats, cut_basis) =
                 tree_cuts::round::run_node_cut_round_with_controller(
@@ -272,48 +274,49 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
     Ok((lp_outcome, pre_cut_basis))
 }
 
-pub(super) fn build_column_sides(
+pub(super) fn fill_column_sides(
     prob: &problem::Problem,
     trail: &trail::BranchTrail,
-) -> Vec<exact::BoundSides> {
-    prob.columns()
-        .iter()
-        .map(|(cid, c)| {
-            if let Some(cb) = trail.box_of(cid)
-                && let Ok(bounds) = domain::Bounds::steered(cb.lower, cb.upper)
-            {
-                let lo_auth =
-                    if trail.origin_of(cid, domain::Side::Lower) == trail::BoxOrigin::Exact {
-                        exact::SideAuthority::Exact
-                    } else {
-                        exact::SideAuthority::Steering
-                    };
-                let hi_auth =
-                    if trail.origin_of(cid, domain::Side::Upper) == trail::BoxOrigin::Exact {
-                        exact::SideAuthority::Exact
-                    } else {
-                        exact::SideAuthority::Steering
-                    };
-                exact::BoundSides::new(bounds, lo_auth, hi_auth)
+    out: &mut Vec<exact::BoundSides>,
+) {
+    out.clear();
+    out.reserve(prob.columns().len());
+    for (cid, c) in prob.columns().iter() {
+        let sides = if let Some(cb) = trail.box_of(cid)
+            && let Ok(bounds) = domain::Bounds::steered(cb.lower, cb.upper)
+        {
+            let lo_auth = if trail.origin_of(cid, domain::Side::Lower) == trail::BoxOrigin::Exact {
+                exact::SideAuthority::Exact
             } else {
-                exact::BoundSides::from_column(c)
-            }
-        })
-        .collect()
+                exact::SideAuthority::Steering
+            };
+            let hi_auth = if trail.origin_of(cid, domain::Side::Upper) == trail::BoxOrigin::Exact {
+                exact::SideAuthority::Exact
+            } else {
+                exact::SideAuthority::Steering
+            };
+            exact::BoundSides::new(bounds, lo_auth, hi_auth)
+        } else {
+            exact::BoundSides::from_column(c)
+        };
+        out.push(sides);
+    }
 }
 
-pub(super) fn build_linear_row_sides(prob: &problem::Problem) -> Vec<exact::BoundSides> {
-    prob.constraints()
-        .iter()
-        .map(|(_, con)| match con.as_linear() {
+pub(super) fn fill_linear_row_sides(prob: &problem::Problem, out: &mut Vec<exact::BoundSides>) {
+    out.clear();
+    out.reserve(prob.constraints().len());
+    for (_, con) in prob.constraints().iter() {
+        let sides = match con.as_linear() {
             Some(lin) => exact::BoundSides::from_linear_constraint(lin),
             None => exact::BoundSides::new(
                 domain::Bounds::ZERO,
                 exact::SideAuthority::Steering,
                 exact::SideAuthority::Steering,
             ),
-        })
-        .collect()
+        };
+        out.push(sides);
+    }
 }
 
 #[cfg(test)]

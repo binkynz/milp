@@ -356,9 +356,13 @@ impl SafeReducedCostTable {
 pub struct ReducedCostFixer;
 
 impl ReducedCostFixer {
-    /// Extracts conservative integer bound tightenings from a verified [`verify::RawReducedCostBundle`].
-    #[must_use]
-    pub fn deduce_fixings_from_raw(
+    /// Extracts conservative integer bound tightenings from a verified [`verify::RawReducedCostBundle`],
+    /// reusing caller-owned `out` buffer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reusable output buffer mirrors the reduced-cost fixing inputs"
+    )]
+    pub(crate) fn deduce_fixings_from_raw_into(
         prob: &problem::Problem,
         trail: &trail::BranchTrail,
         raw_rc: &verify::RawReducedCostBundle,
@@ -366,16 +370,17 @@ impl ReducedCostFixer {
         incumbent_cutoff: &number::Rational,
         scope_validity: validity::Validity,
         clock: &mut clock::DetClock,
-    ) -> Vec<GlobalFixing> {
+        out: &mut Vec<GlobalFixing>,
+    ) {
+        out.clear();
         let Some(safe_gap) = verify::compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
-            return Vec::new();
+            return;
         };
         clock.record(
             clock::CounterFamily::Propagation,
             u64::try_from(raw_rc.entries.len().max(1)).unwrap_or(u64::MAX),
         );
 
-        let mut out = Vec::new();
         for entry in &raw_rc.entries {
             if let Some(fixing) = try_rc_bound_fixing(
                 entry.column,
@@ -389,8 +394,6 @@ impl ReducedCostFixer {
                 out.push(fixing);
             }
         }
-
-        out
     }
 }
 
@@ -1111,7 +1114,8 @@ mod tests {
         let lp_lb = number::Rational::from_value(bundle_all.lp_bound);
         let mut clk_prop_all =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let fix_all = reduced_costs::ReducedCostFixer::deduce_fixings_from_raw(
+        let mut fix_all = Vec::new();
+        reduced_costs::ReducedCostFixer::deduce_fixings_from_raw_into(
             &prob,
             &tr,
             &bundle_all,
@@ -1119,10 +1123,12 @@ mod tests {
             &cutoff,
             structure::global_validity(),
             &mut clk_prop_all,
+            &mut fix_all,
         );
         let mut clk_prop_filt =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-        let fix_filt = reduced_costs::ReducedCostFixer::deduce_fixings_from_raw(
+        let mut fix_filt = Vec::new();
+        reduced_costs::ReducedCostFixer::deduce_fixings_from_raw_into(
             &prob,
             &tr,
             &bundle_filt,
@@ -1130,6 +1136,7 @@ mod tests {
             &cutoff,
             structure::global_validity(),
             &mut clk_prop_filt,
+            &mut fix_filt,
         );
         assert_eq!(fix_filt, fix_all);
         assert!(

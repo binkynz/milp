@@ -552,13 +552,15 @@ fn worker_records_child_lp_pseudocost_observation_and_inference_gains() {
         *slot = 2;
     }
     w.policies.inference_max = w.policies.inference_max.max(2);
-    let mut cands = crate::branch::eval::candidates::collect_fractional_candidates_dense(
+    let mut cands = Vec::new();
+    crate::branch::eval::candidates::fill_fractional_candidates_dense(
         &ctx.problems.problem,
         &w.relaxation.trail,
         &[0.5, 0.5, 0.5],
         &[],
         0.0,
         &[],
+        &mut cands,
     );
     let scan_before = w.runtime.clock.family_count(clock::CounterFamily::Scan);
     super::learning::populate_inference_gains(
@@ -1138,7 +1140,8 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
     // x1 moved down from root (diff = -2.5 < 0) -> smaller score than x0 (diff = +1.5),
     // with primary_side = Upper.
     let rp_a = [0.0_f64, 4.0_f64];
-    let choices_a = super::live_dive_ops::collect_live_dive_choices(
+    let mut choices_a = Vec::new();
+    super::live_dive_ops::fill_live_dive_choices(
         &super::live_dive::LiveDiveChoiceContext {
             spec: &spec,
             branch_trail: &root_trail,
@@ -1151,6 +1154,7 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
         },
         &mut open.clone(),
         &mut clk,
+        &mut choices_a,
     );
     let first_a = choices_a.first().copied().expect("choices_a non-empty");
     assert_eq!(first_a.col, 1);
@@ -1158,7 +1162,8 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
 
     // Reversing the root_point rays flips which column is top-ranked.
     let rp_b = [4.0_f64, 0.0_f64];
-    let choices_b = super::live_dive_ops::collect_live_dive_choices(
+    let mut choices_b = Vec::new();
+    super::live_dive_ops::fill_live_dive_choices(
         &super::live_dive::LiveDiveChoiceContext {
             spec: &spec,
             branch_trail: &root_trail,
@@ -1171,6 +1176,7 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
         },
         &mut open,
         &mut clk,
+        &mut choices_b,
     );
     let first_b = choices_b.first().copied().expect("choices_b non-empty");
     assert_eq!(first_b.col, 0);

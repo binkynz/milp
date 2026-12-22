@@ -50,6 +50,24 @@ pub(crate) fn active_snapshots(entries: &[pool::PoolEntry]) -> Vec<env::ActiveCu
         .collect()
 }
 
+/// Builds borrowed [`env::ActiveCutSnapshot`] views directly from `(DynamicRowId, PoolEntry)`
+/// pairs without cloning the entries into a second vector.
+pub(crate) fn active_snapshots_from_pairs(
+    entries: &[(basis::DynamicRowId, pool::PoolEntry)],
+) -> Vec<env::ActiveCutSnapshot<'_>> {
+    entries
+        .iter()
+        .map(|(_, entry)| {
+            env::ActiveCutSnapshot::new(
+                entry.row_ref(),
+                Some(entry.cut()),
+                Some(entry.cut().proof()),
+                entry.cut().validity(),
+            )
+        })
+        .collect()
+}
+
 /// Builds a [`milp_cuts::TableauRowMapping`] from explicit `(DynamicRowId, PoolEntry)` pairs.
 pub(crate) fn tableau_mapping_from_pairs(
     entries: &[(basis::DynamicRowId, pool::PoolEntry)],
@@ -77,6 +95,9 @@ pub(crate) fn tableau_mapping_by_signature<'a>(
     active_entries: &'a [pool::PoolEntry],
     active_dyn_rows: Vec<session::ActiveDynamicCutRow<'_>>,
 ) -> milp_cuts::TableauRowMapping<'a> {
+    if active_entries.is_empty() || active_dyn_rows.is_empty() {
+        return milp_cuts::TableauRowMapping::new(Vec::new());
+    }
     type CutSignature<'b> = (&'b [(column::Id, i64)], i64);
 
     let mut active_by_sig: BTreeMap<CutSignature<'_>, usize> = BTreeMap::new();
