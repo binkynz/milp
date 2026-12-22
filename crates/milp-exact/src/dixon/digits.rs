@@ -394,16 +394,17 @@ fn eval_slice_leaf<P: modular::PrimeSpec>(digits: &[u64]) -> num_bigint::BigInt 
         if used == 0 && digit == 0 {
             continue;
         }
-        let mut carry = u128::from(digit);
+        // `P < 2^61` and `digit < 2^61`, so `slot * P + carry < 2^125` and `carry >> 64 < 2^61` fits in `u64`.
+        let mut carry = digit;
         for slot in limbs.iter_mut().take(used) {
-            let val = u128::from(*slot) * P::P_U128 + carry;
+            let val = u128::from(*slot) * P::P_U128 + u128::from(carry);
             *slot = val as u64;
-            carry = val >> 64;
+            carry = (val >> 64) as u64;
         }
         if carry != 0
             && let Some(slot) = limbs.get_mut(used)
         {
-            *slot = carry as u64;
+            *slot = carry;
             used += 1;
         }
     }

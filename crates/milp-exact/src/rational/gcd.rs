@@ -20,7 +20,7 @@ use num_traits::{One as _, Zero as _};
 use crate::integer;
 
 const LEHMER_COFACTOR_LIMIT: u128 = 1_u128 << 62;
-const LEHMER_HALF_LIMIT: u64 = 1_u64 << 30;
+const LEHMER_HALF_LIMIT: u64 = (1_u64 << 31) - 1;
 
 /// Reusable limb workspace eliminating per-call heap allocations across repeated
 /// arbitrary-precision GCD reductions (e.g., common-denominator rational vectors).

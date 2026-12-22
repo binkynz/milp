@@ -1,6 +1,7 @@
 //! Multi-limb fused multiply-add/sub kernels for Lehmer GCD and rational reconstruction.
 
 const LEHMER_COFACTOR_LIMIT_U64: u64 = 1_u64 << 62;
+const LEHMER_PAIR_LIMIT_U64: u64 = 1_u64 << 63;
 const LOW_64_MASK: u128 = 0xffff_ffff_ffff_ffff;
 
 #[inline]
@@ -18,6 +19,70 @@ pub(super) fn sub_mul_u128_u64(x: u128, kx: u64, y: u128, ky: u64) -> u128 {
 }
 
 #[inline]
+fn lehmer_quot_u64(
+    u: u64,
+    v: u64,
+    u_lo: u64,
+    v_hi: u64,
+    u_hi: u64,
+    v_lo: u64,
+) -> Option<(u64, u64)> {
+    if u_lo < v_hi {
+        return None;
+    }
+    let u_hi_1 = u_hi - v_lo;
+    if u_hi_1 < v_lo {
+        return Some((1, u - v));
+    }
+    let u_lo_1 = u_lo - v_hi;
+    if u_lo_1 < v_hi {
+        return None;
+    }
+    let u_hi_2 = u_hi_1 - v_lo;
+    if u_hi_2 < v_lo {
+        return Some((2, u - (v << 1)));
+    }
+    let u_lo_2 = u_lo_1 - v_hi;
+    if u_lo_2 < v_hi {
+        return None;
+    }
+    let u_hi_3 = u_hi_2 - v_lo;
+    if u_hi_3 < v_lo {
+        return Some((3, u - v - (v << 1)));
+    }
+    let q = u_lo / v_hi;
+    if q == 0 {
+        return None;
+    }
+    let pv = q.checked_mul(v_lo)?;
+    if pv > u_hi || u_hi - pv >= v_lo {
+        return None;
+    }
+    Some((q, u - q * v))
+}
+
+#[inline]
+fn lehmer_advance_u64(
+    a0: u64,
+    b0: u64,
+    a1: u64,
+    b1: u64,
+    q: u64,
+    limit: u64,
+) -> Option<(u64, u64)> {
+    let (na, nb) = if q <= 3 {
+        // `a0, b0, a1, b1 < 2^31`, so `a0 + 3 * a1 < 2^33` cannot overflow `u64`.
+        (a0 + q * a1, b0 + q * b1)
+    } else {
+        (
+            a0.saturating_add(q.saturating_mul(a1)),
+            b0.saturating_add(q.saturating_mul(b1)),
+        )
+    };
+    (na < limit && nb < limit).then_some((na, nb))
+}
+
+#[inline]
 pub(super) fn lehmer_u64_stage(
     mut u: u64,
     mut v: u64,
@@ -28,78 +93,68 @@ pub(super) fn lehmer_u64_stage(
         return None;
     }
     let (mut a0, mut b0, mut a1, mut b1) = (1_u64, 0_u64, 0_u64, 1_u64);
-    let mut even = true;
     let mut steps = 0_u32;
 
-    loop {
-        let (u_lo, v_hi, u_hi, v_lo) = if symmetric_err {
+    if symmetric_err {
+        loop {
             let e = (a0 + b0) << 1;
             let f = (a1 + b1) << 1;
             if u < e || v <= f {
                 break;
             }
-            (u - e, v + f, u + e, v - f)
-        } else if even {
+            let Some((q, nu)) = lehmer_quot_u64(u, v, u - e, v + f, u + e, v - f) else {
+                break;
+            };
+            let Some((na, nb)) = lehmer_advance_u64(a0, b0, a1, b1, q, limit) else {
+                break;
+            };
+            a0 = a1;
+            b0 = b1;
+            a1 = na;
+            b1 = nb;
+            u = v;
+            v = nu;
+            steps += 1;
+        }
+    } else {
+        // Unroll one even/odd pair per iteration to eliminate parity branches.
+        loop {
+            // Even step: `u_true in [u - b0, u + a0]`, `v_true in [v - a1, v + b1]`.
             if u < b0 || v <= a1 {
                 break;
             }
-            (u - b0, v + b1, u + a0, v - a1)
-        } else {
+            let Some((q, nu)) = lehmer_quot_u64(u, v, u - b0, v + b1, u + a0, v - a1) else {
+                break;
+            };
+            let Some((na, nb)) = lehmer_advance_u64(a0, b0, a1, b1, q, limit) else {
+                break;
+            };
+            a0 = a1;
+            b0 = b1;
+            a1 = na;
+            b1 = nb;
+            u = v;
+            v = nu;
+            steps += 1;
+
+            // Odd step: `u_true in [u - a0, u + b0]`, `v_true in [v - b1, v + a1]`.
             if u < a0 || v <= b1 {
                 break;
             }
-            (u - a0, v + a1, u + b0, v - b1)
-        };
-        if u_lo < v_hi {
-            break;
-        }
-        let u_hi_1 = u_hi - v_lo;
-        let (q, nu) = if u_hi_1 < v_lo {
-            (1_u64, u - v)
-        } else {
-            let u_lo_1 = u_lo - v_hi;
-            if u_lo_1 < v_hi {
+            let Some((q, nu)) = lehmer_quot_u64(u, v, u - a0, v + a1, u + b0, v - b1) else {
                 break;
-            }
-            let u_hi_2 = u_hi_1 - v_lo;
-            if u_hi_2 < v_lo {
-                (2_u64, u - (v << 1))
-            } else {
-                let u_lo_2 = u_lo_1 - v_hi;
-                if u_lo_2 < v_hi {
-                    break;
-                }
-                let u_hi_3 = u_hi_2 - v_lo;
-                if u_hi_3 < v_lo {
-                    (3_u64, u - v - (v << 1))
-                } else {
-                    let q = u_lo / v_hi;
-                    if q == 0 {
-                        break;
-                    }
-                    let Some(pv) = q.checked_mul(v_lo) else {
-                        break;
-                    };
-                    if pv > u_hi || u_hi - pv >= v_lo {
-                        break;
-                    }
-                    (q, u - q * v)
-                }
-            }
-        };
-        let na = a0.saturating_add(q.saturating_mul(a1));
-        let nb = b0.saturating_add(q.saturating_mul(b1));
-        if na >= limit || nb >= limit {
-            break;
+            };
+            let Some((na, nb)) = lehmer_advance_u64(a0, b0, a1, b1, q, limit) else {
+                break;
+            };
+            a0 = a1;
+            b0 = b1;
+            a1 = na;
+            b1 = nb;
+            u = v;
+            v = nu;
+            steps += 1;
         }
-        a0 = a1;
-        b0 = b1;
-        a1 = na;
-        b1 = nb;
-        u = v;
-        v = nu;
-        even = !even;
-        steps += 1;
     }
 
     (steps > 0).then_some(super::LehmerMatrix {
@@ -107,7 +162,7 @@ pub(super) fn lehmer_u64_stage(
         b: b0,
         c: a1,
         d: b1,
-        even,
+        even: (steps & 1) == 0,
     })
 }
 
@@ -128,7 +183,7 @@ pub(super) fn compose_lehmer(
     let d =
         m2.c.checked_mul(m1.b)?
             .checked_add(m2.d.checked_mul(m1.d)?)?;
-    if (a | b | c | d) >= LEHMER_COFACTOR_LIMIT_U64 {
+    if (a | b | c | d) >= LEHMER_PAIR_LIMIT_U64 {
         return None;
     }
     Some(super::LehmerMatrix {
@@ -424,7 +479,7 @@ pub(super) fn lehmer_combine_pair(
     na: &mut Vec<u64>,
     nb: &mut Vec<u64>,
 ) -> (usize, usize) {
-    debug_assert!((m.a | m.b | m.c | m.d) < LEHMER_COFACTOR_LIMIT_U64);
+    debug_assert!((m.a | m.b | m.c | m.d) < LEHMER_PAIR_LIMIT_U64);
     let common = a.len().min(b.len());
     let n = a.len().max(b.len());
     let cap = n.saturating_add(1);

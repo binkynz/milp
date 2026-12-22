@@ -264,17 +264,31 @@ impl Limbs {
     pub(super) fn shift_right_within(limbs: &mut [u64; super::LIMBS], bits: u32, used: usize) {
         let words = (bits / 64) as usize;
         let rest = bits % 64;
-        for index in 0..used {
-            let low = limbs.get(index + words).copied().unwrap_or(0);
-            let high = limbs.get(index + words + 1).copied().unwrap_or(0);
-            let value = if rest == 0 {
-                low
-            } else {
-                (low >> rest) | (high << (64 - rest))
-            };
-            if let Some(limb) = limbs.get_mut(index) {
-                *limb = if index + words < used { value } else { 0 };
+        if words >= used {
+            if let Some(sl) = limbs.get_mut(..used) {
+                sl.fill(0);
             }
+            return;
+        }
+        let rem = used - words;
+        if rest == 0 {
+            limbs.copy_within(words..used, 0);
+        } else {
+            let inv = 64 - rest;
+            for index in 0..rem {
+                let low = limbs.get(index + words).copied().unwrap_or(0);
+                let high = if index + words + 1 < used {
+                    limbs.get(index + words + 1).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Some(limb) = limbs.get_mut(index) {
+                    *limb = (low >> rest) | (high << inv);
+                }
+            }
+        }
+        if let Some(tail) = limbs.get_mut(rem..used) {
+            tail.fill(0);
         }
     }
 
@@ -373,7 +387,13 @@ impl Limbs {
                 1
             } else {
                 let q1 = u1 / v1;
-                if q1 == 0 || q1 != u2 / v2 {
+                if q1 == 0 {
+                    break;
+                }
+                let Some(pv) = q1.checked_mul(v2) else {
+                    break;
+                };
+                if pv > u2 || u2 - pv >= v2 {
                     break;
                 }
                 q1
@@ -396,7 +416,13 @@ impl Limbs {
                 1
             } else {
                 let r1 = x1 / y1;
-                if r1 == 0 || r1 != x2 / y2 {
+                if r1 == 0 {
+                    break;
+                }
+                let Some(py) = r1.checked_mul(y2) else {
+                    break;
+                };
+                if py > x2 || x2 - py >= y2 {
                     break;
                 }
                 r1
@@ -421,13 +447,15 @@ impl Limbs {
         a: &mut [u64; super::LIMBS],
         b: &[u64; super::LIMBS],
         used: usize,
+        b_len: usize,
         shift: u32,
     ) {
         let words = (shift / 64) as usize;
         let rest = shift % 64;
         let mut borrow = false;
         let mut below = 0_u64;
-        if let (Some(a_sl), Some(b_sl)) = (a.get_mut(words..used), b.get(..used - words)) {
+        let span = b_len.min(used.saturating_sub(words));
+        if let (Some(a_sl), Some(b_sl)) = (a.get_mut(words..words + span), b.get(..span)) {
             if rest == 0 {
                 for (slot, &b_limb) in a_sl.iter_mut().zip(b_sl) {
                     let (diff, one) = slot.overflowing_sub(b_limb);
@@ -444,6 +472,20 @@ impl Limbs {
                     let (diff, two) = diff.overflowing_sub(u64::from(borrow));
                     *slot = diff;
                     borrow = one || two;
+                }
+            }
+        }
+        if (below != 0 || borrow)
+            && let Some(tail) = a.get_mut(words + span..used)
+        {
+            for slot in tail {
+                let (diff, one) = slot.overflowing_sub(below);
+                below = 0;
+                let (diff, two) = diff.overflowing_sub(u64::from(borrow));
+                *slot = diff;
+                borrow = one || two;
+                if !borrow {
+                    break;
                 }
             }
         }
@@ -480,7 +522,8 @@ impl Limbs {
                 Ordering::Equal => return Limbs::shift_left_within(&first, used, twos),
                 Ordering::Greater => {}
             }
-            if Limbs::trim(&second, used) == 0 {
+            let len_s = Limbs::trim(&second, used);
+            if len_s == 0 {
                 return Limbs::shift_left_within(&first, used, twos);
             }
             if let Some(co) = Limbs::lehmer_step(&first, &second, used) {
@@ -495,10 +538,10 @@ impl Limbs {
                 continue;
             }
             let bits_first = Limbs::length_within(&first, Limbs::trim(&first, used));
-            let bits_second = Limbs::length_within(&second, Limbs::trim(&second, used));
+            let bits_second = Limbs::length_within(&second, len_s);
             let diff = bits_first.saturating_sub(bits_second);
             if diff > 1 {
-                Limbs::sub_shifted_within(&mut first, &second, used, diff - 1);
+                Limbs::sub_shifted_within(&mut first, &second, used, len_s, diff - 1);
             } else {
                 Limbs::subtract_within(&mut first, &second, used);
             }
