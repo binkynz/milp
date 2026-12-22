@@ -142,6 +142,10 @@ pub(super) fn try_commit_fixing(
             scope.rollback_and_record(ctx.clock);
             Ok(None)
         }
+        propagation::PropagateOutcome::Invariant(err) => {
+            scope.rollback();
+            Err(err)
+        }
         propagation::PropagateOutcome::BudgetExpired { .. } => {
             *ctx.prop_active = false;
             scope.rollback_and_record(ctx.clock);
@@ -217,6 +221,10 @@ pub(super) fn try_commit_interval(
         propagation::PropagateOutcome::Conflict { .. } => {
             scope.rollback_and_record(ctx.clock);
             Ok(false)
+        }
+        propagation::PropagateOutcome::Invariant(err) => {
+            scope.rollback();
+            Err(err)
         }
         propagation::PropagateOutcome::BudgetExpired { .. } => {
             *ctx.prop_active = false;

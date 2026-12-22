@@ -2,6 +2,7 @@
 
 use milp_core::clock;
 use milp_core::domain;
+use milp_core::invariant;
 use milp_core::space::validity;
 
 use crate::kernel::trail;
@@ -26,16 +27,17 @@ impl super::WatchArena {
                     None
                 }
                 Ok(trail::TightenOutcome::Unchanged) => None,
-                Ok(trail::TightenOutcome::Conflict) | Err(_) => {
-                    Some(super::PropagateStop::Conflict {
-                        clause_id,
-                        literals: self
-                            .lits
-                            .get(slice_start..slice_end)
-                            .unwrap_or(&[])
-                            .to_vec(),
-                    })
-                }
+                Ok(trail::TightenOutcome::Conflict) => Some(super::PropagateStop::Conflict {
+                    clause_id,
+                    literals: self
+                        .lits
+                        .get(slice_start..slice_end)
+                        .unwrap_or(&[])
+                        .to_vec(),
+                }),
+                Err(_err) => Some(super::PropagateStop::Invariant(invariant::Error::new(
+                    &"conflict_watch::apply_clause_step",
+                ))),
             },
             super::ClauseStep::Conflict {
                 clause_id,
@@ -56,6 +58,7 @@ impl super::WatchArena {
         &mut self,
         slot: usize,
         boxes: &[trail::ColBox],
+        active: Option<(super::WatchTrigger, usize)>,
         clock: &mut clock::DetClock,
     ) -> super::ClauseStep {
         let Some(hdr) = self.headers.get(slot).copied() else {
@@ -149,7 +152,7 @@ impl super::WatchArena {
             if let Some(h_mut) = self.headers.get_mut(slot) {
                 h_mut.watch0 = u16::try_from(new_w0).unwrap_or(0);
             }
-            self.remove_watch(old0, slot_u32);
+            self.remove_watch_in_place(old0, slot_u32, active);
             self.add_watch(
                 new0,
                 super::WatchEntry {
@@ -162,7 +165,7 @@ impl super::WatchArena {
             if let Some(h_mut) = self.headers.get_mut(slot) {
                 h_mut.watch1 = u16::try_from(new_w1).unwrap_or(1);
             }
-            self.remove_watch(old1, slot_u32);
+            self.remove_watch_in_place(old1, slot_u32, active);
             self.add_watch(
                 new1,
                 super::WatchEntry {
@@ -226,11 +229,24 @@ impl super::WatchArena {
         }
     }
 
-    fn remove_watch(&mut self, lit: trail::Literal, slot: u32) {
+    fn remove_watch_in_place(
+        &mut self,
+        lit: trail::Literal,
+        slot: u32,
+        active: Option<(super::WatchTrigger, usize)>,
+    ) {
         let Some(cw) = self.watches.get_mut(lit.column.slot()) else {
             return;
         };
         let list = cw.side_mut(lit.side);
+        if let Some((trigger, w_idx)) = active
+            && trigger.col_slot == lit.column.slot()
+            && trigger.lit_side == lit.side
+            && list.get(w_idx).is_some_and(|e| e.slot == slot)
+        {
+            list.swap_remove(w_idx);
+            return;
+        }
         if let Some(pos) = list.iter().position(|e| e.slot == slot) {
             list.swap_remove(pos);
         }

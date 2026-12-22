@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, invariant, problem};
 use milp_model::kernel::{model, propagation, pseudocost, structure, trail};
 use milp_model::lp_bridge::session;
 use milp_simplex::bound;
@@ -75,22 +75,23 @@ pub(super) fn propagate_dive_step(
     level_id: problem::objective::LevelId,
     s_clk_rem: u64,
     s_clk: &mut clock::DetClock,
-) -> bool {
+) -> Result<bool, invariant::Error> {
     let step_prop_cap = (s_clk_rem / 16).max(1);
     let mut pframe = s_clk.push_frame_sub_ticks(step_prop_cap);
     let prop_out = prop.propagate(cur_trail, st, level_id, None, pframe.clock_mut());
     let _ = pframe.finish();
     if s_clk.is_frame_expired() {
-        return false;
+        return Ok(false);
     }
 
     match prop_out {
-        propagation::PropagateOutcome::Consistent { .. } => true,
+        propagation::PropagateOutcome::Consistent { .. } => Ok(true),
         propagation::PropagateOutcome::BudgetExpired { .. } => {
             prop.sync_from_trail(cur_trail);
-            true
+            Ok(true)
         }
-        propagation::PropagateOutcome::Conflict { .. } => false,
+        propagation::PropagateOutcome::Conflict { .. } => Ok(false),
+        propagation::PropagateOutcome::Invariant(err) => Err(err),
     }
 }
 
@@ -448,4 +449,62 @@ pub(super) fn collect_branch_candidates(
     );
 
     choices
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::{clock, domain, problem};
+    use milp_model::kernel::{model, propagation, structure, trail};
+
+    #[test]
+    fn propagate_dive_step_returns_err_on_trail_invariant() {
+        let mut mb = problem::builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        let y = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x, 1), (y, 1)],
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km = Arc::new(model::Model::from_problem(&mb.build().unwrap()).unwrap());
+
+        let mut short_mb = problem::builder::Builder::new();
+        let sx = short_mb.add_binary().unwrap();
+        short_mb
+            .add_level(
+                problem::objective::Sense::Minimize,
+                vec![(sx, 1)],
+                0_i64,
+                problem::objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let short_km = model::Model::from_problem(&short_mb.build().unwrap()).unwrap();
+        let mut short_trail = trail::Trail::from_model(&short_km);
+        let _ = short_trail
+            .push_decision(trail::Literal::upper(sx, 0))
+            .unwrap();
+
+        let mut prop = propagation::Propagation::new(km);
+        let st = structure::Structure::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let res = super::propagate_dive_step(
+            &mut prop,
+            &mut short_trail,
+            &st,
+            problem::objective::LevelId::new(0),
+            100_000,
+            &mut clk,
+        );
+        assert!(res.is_err(), "expected Err(invariant::Error), got {res:?}");
+    }
 }

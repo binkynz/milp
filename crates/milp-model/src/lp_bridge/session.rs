@@ -227,6 +227,14 @@ impl LpSession {
         self.simplex.counters()
     }
 
+    /// Returns the level slot corresponding to the currently active minimization objective,
+    /// or `None` if the active objective identifier is not mapped in [`Self::lowered`].
+    #[must_use]
+    pub fn active_objective_slot(&self) -> Option<usize> {
+        let oid = self.simplex.active_objective();
+        self.lowered.objective_ids.iter().position(|&id| id == oid)
+    }
+
     /// Switches active minimization objective to level slot `obj_slot`.
     pub fn activate_objective(&mut self, obj_slot: usize) -> Result<(), SessionError> {
         self.diag.farkas_ray = None;

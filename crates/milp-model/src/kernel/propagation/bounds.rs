@@ -3,6 +3,7 @@
 use num_traits::ToPrimitive as _;
 
 use milp_core::domain;
+use milp_core::invariant;
 use milp_core::problem::{column, constraint};
 use milp_exact::number;
 
@@ -17,6 +18,12 @@ pub(super) enum WatchState {
     Open,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApplyOutcome {
+    Applied(usize),
+    Conflict,
+}
+
 pub(super) enum StepOutcome {
     Ok(usize),
     BudgetExpired(usize),
@@ -24,6 +31,7 @@ pub(super) enum StepOutcome {
         constraint: Option<constraint::Id>,
         witness: Option<super::ConflictWitness>,
     },
+    Invariant(invariant::Error),
 }
 
 impl StepOutcome {

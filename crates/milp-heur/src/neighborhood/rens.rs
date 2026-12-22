@@ -140,6 +140,7 @@ pub(crate) fn run_rens_with_context(
                 propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(submip::SubMipOutcome::default());
                 }
+                propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
                     if !verify::completion_stage::setup_fits_frame(
                         clock,

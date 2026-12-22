@@ -103,6 +103,8 @@ pub struct LoweredModel {
     pub col_map: Vec<simplex_model::column::Id>,
     /// Maps MIP column slot -> column integrality (`Integer` vs `Continuous`).
     pub col_integrality: Vec<problem::column::Integrality>,
+    /// Maps MIP column slot -> built simplex column bounds (including steered endpoints).
+    pub col_bounds: Vec<domain::Bounds>,
     /// Maps MIP linear row slot -> optional simplex row identifier (`None` if empty).
     pub linear_row_map: Vec<Option<simplex_model::row::Id>>,
     /// Maps MIP cardinality slot -> optional simplex row identifier.
@@ -153,6 +155,7 @@ pub fn lower_kernel_model(km: &model::Model) -> Result<LoweredModel, DirectError
     let mut pb = simplex_model::builder::Builder::new();
     let mut col_map = Vec::with_capacity(km.num_cols());
     let mut col_integrality = Vec::with_capacity(km.num_cols());
+    let mut col_bounds = Vec::with_capacity(km.num_cols());
 
     for col_spec in km.columns() {
         let bounds = domain::Bounds::steered(col_spec.lower, col_spec.upper)?;
@@ -162,6 +165,7 @@ pub fn lower_kernel_model(km: &model::Model) -> Result<LoweredModel, DirectError
         let sid = pb.steered(bounds, steering)?;
         col_map.push(sid);
         col_integrality.push(col_spec.integrality);
+        col_bounds.push(bounds);
     }
 
     let mut objective_ids = Vec::with_capacity(km.levels().len().max(1));
@@ -220,6 +224,7 @@ pub fn lower_kernel_model(km: &model::Model) -> Result<LoweredModel, DirectError
         simplex_model: Arc::new(ob.build()),
         col_map,
         col_integrality,
+        col_bounds,
         linear_row_map,
         card_row_map,
         objective_ids,

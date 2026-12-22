@@ -76,8 +76,11 @@ impl super::Propagation {
                     trail::TrailReason::Constraint { id: spec.id },
                     clock,
                 ) {
-                    Ok(n) => added = added.saturating_add(n),
-                    Err(()) => return bounds::StepOutcome::constraint_conflict(spec.id),
+                    Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                    Ok(bounds::ApplyOutcome::Conflict) => {
+                        return bounds::StepOutcome::constraint_conflict(spec.id);
+                    }
+                    Err(err) => return bounds::StepOutcome::Invariant(err),
                 }
             }
             let after = self.sync.boxes_cache.get(term.column.slot()).copied();
@@ -129,8 +132,11 @@ impl super::Propagation {
                 trail::TrailReason::Constraint { id: ind.id },
                 clock,
             ) {
-                Ok(n) => added = added.saturating_add(n),
-                Err(()) => return bounds::StepOutcome::constraint_conflict(ind.id),
+                Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                Ok(bounds::ApplyOutcome::Conflict) => {
+                    return bounds::StepOutcome::constraint_conflict(ind.id);
+                }
+                Err(err) => return bounds::StepOutcome::Invariant(err),
             }
         }
 
@@ -141,8 +147,11 @@ impl super::Propagation {
                 trail::TrailReason::Constraint { id: ind.id },
                 clock,
             ) {
-                Ok(n) => added = added.saturating_add(n),
-                Err(()) => return bounds::StepOutcome::constraint_conflict(ind.id),
+                Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                Ok(bounds::ApplyOutcome::Conflict) => {
+                    return bounds::StepOutcome::constraint_conflict(ind.id);
+                }
+                Err(err) => return bounds::StepOutcome::Invariant(err),
             }
         }
 
@@ -167,8 +176,11 @@ impl super::Propagation {
                         trail::TrailReason::Constraint { id: ind.id },
                         clock,
                     ) {
-                        Ok(n) => added = added.saturating_add(n),
-                        Err(()) => return bounds::StepOutcome::constraint_conflict(ind.id),
+                        Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                        Ok(bounds::ApplyOutcome::Conflict) => {
+                            return bounds::StepOutcome::constraint_conflict(ind.id);
+                        }
+                        Err(err) => return bounds::StepOutcome::Invariant(err),
                     }
                 }
             }
@@ -215,8 +227,11 @@ impl super::Propagation {
                             trail::TrailReason::Constraint { id: ind.id },
                             clock,
                         ) {
-                            Ok(n) => added = added.saturating_add(n),
-                            Err(()) => return bounds::StepOutcome::constraint_conflict(ind.id),
+                            Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                            Ok(bounds::ApplyOutcome::Conflict) => {
+                                return bounds::StepOutcome::constraint_conflict(ind.id);
+                            }
+                            Err(err) => return bounds::StepOutcome::Invariant(err),
                         }
                     }
                 }
@@ -276,8 +291,11 @@ impl super::Propagation {
                         trail::TrailReason::Constraint { id: card.id },
                         clock,
                     ) {
-                        Ok(n) => added = added.saturating_add(n),
-                        Err(()) => return bounds::StepOutcome::constraint_conflict(card.id),
+                        Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                        Ok(bounds::ApplyOutcome::Conflict) => {
+                            return bounds::StepOutcome::constraint_conflict(card.id);
+                        }
+                        Err(err) => return bounds::StepOutcome::Invariant(err),
                     }
                 }
             }
@@ -299,8 +317,11 @@ impl super::Propagation {
                         trail::TrailReason::Constraint { id: card.id },
                         clock,
                     ) {
-                        Ok(n) => added = added.saturating_add(n),
-                        Err(()) => return bounds::StepOutcome::constraint_conflict(card.id),
+                        Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                        Ok(bounds::ApplyOutcome::Conflict) => {
+                            return bounds::StepOutcome::constraint_conflict(card.id);
+                        }
+                        Err(err) => return bounds::StepOutcome::Invariant(err),
                     }
                 }
             }
@@ -341,10 +362,11 @@ impl super::Propagation {
                     trail::TrailReason::Implication { trigger: col },
                     clock,
                 ) {
-                    Ok(n) => added = added.saturating_add(n),
-                    Err(()) => {
+                    Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                    Ok(bounds::ApplyOutcome::Conflict) => {
                         return bounds::StepOutcome::implication_conflict(edge.support, edge_idx);
                     }
+                    Err(err) => return bounds::StepOutcome::Invariant(err),
                 }
             }
         }
@@ -433,13 +455,14 @@ impl super::Propagation {
                             None => trail::TrailReason::Clique { index: clique_idx },
                         };
                         match self.apply_literal(trail, only.to_trail_literal(), reason, clock) {
-                            Ok(n) => added = added.saturating_add(n),
-                            Err(()) => {
+                            Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                            Ok(bounds::ApplyOutcome::Conflict) => {
                                 return bounds::StepOutcome::clique_conflict(
                                     rec.support,
                                     clique_idx,
                                 );
                             }
+                            Err(err) => return bounds::StepOutcome::Invariant(err),
                         }
                     }
                 }
@@ -456,13 +479,16 @@ impl super::Propagation {
                                 None => trail::TrailReason::Clique { index: clique_idx },
                             };
                             match self.apply_literal(trail, neg, reason, clock) {
-                                Ok(n) => added = added.saturating_add(n),
-                                Err(()) => {
+                                Ok(bounds::ApplyOutcome::Applied(n)) => {
+                                    added = added.saturating_add(n)
+                                }
+                                Ok(bounds::ApplyOutcome::Conflict) => {
                                     return bounds::StepOutcome::clique_conflict(
                                         rec.support,
                                         clique_idx,
                                     );
                                 }
+                                Err(err) => return bounds::StepOutcome::Invariant(err),
                             }
                         }
                     }

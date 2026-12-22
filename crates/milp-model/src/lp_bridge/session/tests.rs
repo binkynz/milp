@@ -755,3 +755,88 @@ fn solve_warm_strict_restores_base_policy_after_optimal_and_infeasible_solves() 
     lp.undo(mark).unwrap();
     assert_eq!(lp.policy(), lp_pol);
 }
+
+#[test]
+fn active_objective_slot_tracks_objective_switches() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_integer(0, 5).unwrap();
+    let x1 = mb.add_integer(0, 5).unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtLeast(1),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x1, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let mut lp =
+        session::LpSession::from_problem(&prob, policy::LpBridgePolicy::default()).unwrap();
+    assert_eq!(lp.active_objective_slot(), Some(0));
+    lp.activate_objective(1).unwrap();
+    assert_eq!(lp.active_objective_slot(), Some(1));
+    lp.activate_objective(0).unwrap();
+    assert_eq!(lp.active_objective_slot(), Some(0));
+}
+
+#[test]
+fn append_integer_rows_filters_multiple_unreachable_rows_in_one_refactor() {
+    let mut mb = builder::Builder::new();
+    let x0 = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let x1 = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtLeast(2),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 1), (x1, 2)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let req = session::LpRequest::from_policy(&lp_pol);
+    assert!(matches!(
+        lp.solve(req, None, &mut clk).unwrap(),
+        session::LpOutcome::Optimal { .. }
+    ));
+
+    let refactors_before = lp.counters().rebuilds.routine.cut;
+    let ids = lp
+        .append_integer_rows(&[
+            (&[(x0, 1), (x1, 1)], domain::Range::AtLeast(4)),
+            (&[(x0, 1), (x1, 1)], domain::Range::AtLeast(25)),
+            (&[(x0, 1), (x1, 2)], domain::Range::AtLeast(6)),
+            (&[(x0, 1), (x1, 1)], domain::Range::AtMost(-5)),
+        ])
+        .unwrap();
+    assert_eq!(ids.len(), 4);
+    assert!(ids.first().copied().flatten().is_some());
+    assert!(ids.get(1).copied().flatten().is_none());
+    assert!(ids.get(2).copied().flatten().is_some());
+    assert!(ids.get(3).copied().flatten().is_none());
+    assert_eq!(lp.dynamic_cut_count(), 2);
+    assert_eq!(lp.counters().rebuilds.routine.cut, refactors_before + 1);
+}

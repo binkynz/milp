@@ -168,6 +168,9 @@ pub(super) fn run_dive_with_session(
                 propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(verify::completion_stage::RuleOutcome::None);
                 }
+                propagation::PropagateOutcome::Invariant(err) => {
+                    return Err(err.into());
+                }
             }
         }
         (fresh_prop, fresh_trail)

@@ -354,6 +354,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(verify::completion_stage::RuleOutcome::None);
                 }
+                propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
                     if !verify::completion_stage::setup_fits_frame(
                         clock,

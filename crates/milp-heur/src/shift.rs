@@ -188,6 +188,7 @@ pub(crate) fn run_shift_in_suite(
                 propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(verify::completion_stage::RuleOutcome::None);
                 }
+                propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
             }
         }
         (fresh_prop, fresh_trail, ok)

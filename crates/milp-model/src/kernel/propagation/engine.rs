@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 
 use milp_core::clock;
+use milp_core::invariant;
 use milp_core::problem::{column, objective};
 use milp_core::space::node as space_node;
 use milp_exact::number;
@@ -74,6 +75,9 @@ impl super::Propagation {
                             witness,
                         };
                     }
+                    bounds::StepOutcome::Invariant(err) => {
+                        return super::PropagateOutcome::Invariant(err);
+                    }
                 }
                 continue;
             }
@@ -96,6 +100,9 @@ impl super::Propagation {
                             witness,
                         };
                     }
+                    bounds::StepOutcome::Invariant(err) => {
+                        return super::PropagateOutcome::Invariant(err);
+                    }
                 }
                 continue;
             }
@@ -117,6 +124,9 @@ impl super::Propagation {
                             constraint,
                             witness,
                         };
+                    }
+                    bounds::StepOutcome::Invariant(err) => {
+                        return super::PropagateOutcome::Invariant(err);
                     }
                 }
                 continue;
@@ -142,6 +152,9 @@ impl super::Propagation {
                             constraint,
                             witness,
                         };
+                    }
+                    bounds::StepOutcome::Invariant(err) => {
+                        return super::PropagateOutcome::Invariant(err);
                     }
                 }
             }
@@ -319,7 +332,7 @@ impl super::Propagation {
                 },
                 clock,
             ) {
-                Ok(n) => {
+                Ok(bounds::ApplyOutcome::Applied(n)) => {
                     if n > 0 {
                         applied = applied.saturating_add(n);
                         if let Some(next_act) =
@@ -335,11 +348,14 @@ impl super::Propagation {
                         }
                     }
                 }
-                Err(()) => {
+                Ok(bounds::ApplyOutcome::Conflict) => {
                     return super::PropagateOutcome::Conflict {
                         constraint: None,
                         witness: None,
                     };
+                }
+                Err(err) => {
+                    return super::PropagateOutcome::Invariant(err);
                 }
             }
         }
@@ -517,7 +533,7 @@ impl super::Propagation {
         lit: trail::Literal,
         reason: trail::TrailReason,
         clock: &mut clock::DetClock,
-    ) -> Result<usize, ()> {
+    ) -> Result<bounds::ApplyOutcome, invariant::Error> {
         match trail.propagate(lit, reason) {
             Ok(trail::TightenOutcome::Tightened) => {
                 if let Some(new_box) = trail.box_of(lit.column) {
@@ -528,10 +544,11 @@ impl super::Propagation {
                     }
                 }
                 self.mark_synced(trail);
-                Ok(1)
+                Ok(bounds::ApplyOutcome::Applied(1))
             }
-            Ok(trail::TightenOutcome::Unchanged) => Ok(0),
-            Ok(trail::TightenOutcome::Conflict) | Err(_) => Err(()),
+            Ok(trail::TightenOutcome::Unchanged) => Ok(bounds::ApplyOutcome::Applied(0)),
+            Ok(trail::TightenOutcome::Conflict) => Ok(bounds::ApplyOutcome::Conflict),
+            Err(_err) => Err(invariant::Error::new(&"propagation::apply_literal::trail")),
         }
     }
 }

@@ -17,12 +17,16 @@
 use std::collections::BTreeMap;
 
 use milp_core::clock;
-use milp_core::domain;
-use milp_core::problem::{column, objective};
+use milp_core::invariant;
+use milp_core::problem::objective;
 use milp_core::space::{node as space_node, validity};
 
-use crate::kernel::{conflict_watch, model, trail};
+use crate::kernel::{conflict_watch, trail};
 use crate::policy;
+
+mod resolve;
+
+pub use self::resolve::LearnedClause;
 
 /// Stored single-literal learned clause with explicit [`validity::Validity`].
 #[non_exhaustive]
@@ -61,22 +65,50 @@ pub enum ConflictPropOutcome {
         /// Number of bound literals applied prior to yielding.
         applied: usize,
     },
+    /// Internal trail or propagation invariant failure.
+    Invariant(invariant::Error),
 }
 
-/// Learned clause returned by 1-UIP conflict resolution.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LearnedClause {
-    /// Normalized disjunction (first entry is highest-level; 1-UIP when unique at current depth).
-    pub literals: Vec<trail::Literal>,
-    /// Pivot literal (asserting 1-UIP only when `backtrack_level` is below current depth).
-    pub asserting: trail::Literal,
-    /// Backtrack level (below current depth only when a unique current-level literal remained).
-    pub backtrack_level: u32,
-    /// Literal block distance across trail decision levels.
-    pub lbd: u16,
-    /// Clause identifiers resolved from [`trail::TrailReason::Clause`] premises during 1-UIP.
-    pub resolved_clauses: Vec<trail::ClauseId>,
+/// Incremental trail-synced propagation cursor held by [`ConflictStore`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PropagateSync {
+    valid: bool,
+    units_synced: bool,
+    trail_len: usize,
+    trail_serial: Option<trail::Serial>,
+    level: Option<objective::LevelId>,
+    lineage: Option<space_node::Lineage>,
+}
+
+impl PropagateSync {
+    fn invalidate(&mut self) {
+        self.valid = false;
+        self.units_synced = false;
+        self.trail_len = 0;
+        self.trail_serial = None;
+        self.level = None;
+        self.lineage = None;
+    }
+
+    fn record(
+        &mut self,
+        trail_len: usize,
+        trail: &trail::Trail,
+        level: objective::LevelId,
+        lineage: Option<&space_node::Lineage>,
+        store_has_local: bool,
+    ) {
+        self.valid = true;
+        self.units_synced = true;
+        self.trail_len = trail_len;
+        self.trail_serial = trail_len.checked_sub(1).and_then(|i| trail.serial_at(i));
+        self.level = Some(level);
+        self.lineage = if store_has_local {
+            lineage.cloned()
+        } else {
+            None
+        };
+    }
 }
 
 /// Flat CSR literal-arena and indexed unit store for learned conflict clauses.
@@ -90,6 +122,7 @@ pub struct ConflictStore {
     local_units: usize,
     unit_index: BTreeMap<trail::Literal, usize>,
     arena: conflict_watch::WatchArena,
+    sync: PropagateSync,
 }
 
 impl ConflictStore {
@@ -113,6 +146,7 @@ impl ConflictStore {
             local_units: 0,
             unit_index: BTreeMap::new(),
             arena: conflict_watch::WatchArena::new(),
+            sync: PropagateSync::default(),
         }
     }
 
@@ -135,6 +169,7 @@ impl ConflictStore {
         self.local_units = 0;
         self.unit_index.clear();
         self.arena.clear();
+        self.sync.invalidate();
     }
 
     /// Number of stored unit clauses.
@@ -233,11 +268,13 @@ impl ConflictStore {
             lineage: current_lineage,
         };
 
+        let had_local = self.has_local_clauses();
         if norm.len() == 1 {
             let lit = *norm.first()?;
             if let Some(&existing_idx) = self.unit_index.get(&lit)
                 && let Some(existing) = self.units.get_mut(existing_idx)
             {
+                let old_validity = existing.validity;
                 let was_local = matches!(existing.validity.region(), validity::Region::Below(_));
                 existing.lbd = existing.lbd.min(lbd);
                 existing.age = age;
@@ -248,7 +285,15 @@ impl ConflictStore {
                 } else if !was_local && is_local {
                     self.local_units = self.local_units.saturating_add(1);
                 }
-                return Some(existing.id);
+                let existing_id = existing.id;
+                let validity_changed = existing.validity != old_validity;
+                if validity_changed {
+                    self.sync.units_synced = false;
+                    if !had_local && self.has_local_clauses() {
+                        self.sync.invalidate();
+                    }
+                }
+                return Some(existing_id);
             }
 
             if self.units.len() >= self.max_clauses {
@@ -271,6 +316,10 @@ impl ConflictStore {
                 self.local_units = self.local_units.saturating_add(1);
             }
             self.unit_index.insert(lit, slot);
+            self.sync.units_synced = false;
+            if !had_local && self.has_local_clauses() {
+                self.sync.invalidate();
+            }
             return Some(id);
         }
 
@@ -279,6 +328,9 @@ impl ConflictStore {
         }
 
         if let Some(existing_id) = self.arena.bump_duplicate(&norm, lbd, age, validity) {
+            if !had_local && self.has_local_clauses() {
+                self.sync.invalidate();
+            }
             return Some(existing_id);
         }
 
@@ -291,6 +343,9 @@ impl ConflictStore {
 
         let id = self.allocate_id()?;
         self.arena.push_clause(&norm, id, lbd, age, validity)?;
+        if !had_local && self.has_local_clauses() {
+            self.sync.invalidate();
+        }
 
         Some(id)
     }
@@ -309,6 +364,7 @@ impl ConflictStore {
     pub fn retain_valid(&mut self, mut keep: impl FnMut(validity::Validity) -> bool) {
         self.retain_units(&mut keep);
         self.arena.retain_where(keep);
+        self.sync.invalidate();
     }
 
     fn retain_units(&mut self, mut keep: impl FnMut(validity::Validity) -> bool) {
@@ -330,6 +386,7 @@ impl ConflictStore {
             self.retain_units(|v| v.region() != validity::Region::Below(node_id));
         }
         self.arena.prune_closed_node(node_id);
+        self.sync.invalidate();
     }
 
     /// Drops subtree-local `Below(_)` clauses invalid on `lineage` (or at `level`) without
@@ -360,9 +417,14 @@ impl ConflictStore {
             });
         }
         self.arena.retain_for_open_lineages(level, lineages);
+        self.sync.invalidate();
     }
 
     /// Propagates valid unit and 2-watched clauses over `trail` while charging `clock`.
+    ///
+    /// Tracks the last fully processed trail prefix and scope so repeated calls on an
+    /// extending trail at the same `(level, lineage)` skip already-applied units and resume
+    /// watched-literal scanning from the previous cursor.
     pub fn propagate(
         &mut self,
         trail: &mut trail::Trail,
@@ -372,24 +434,52 @@ impl ConflictStore {
     ) -> ConflictPropOutcome {
         let mut applied = 0_usize;
         let scope = conflict_watch::EvalScope { level, lineage };
+        let has_local = self.has_local_clauses();
+        let scope_matches = self.sync.valid
+            && self.sync.level == Some(level)
+            && (!has_local || self.sync.lineage.as_ref() == lineage);
+        let trail_matches = scope_matches
+            && trail.len() >= self.sync.trail_len
+            && self
+                .sync
+                .trail_len
+                .checked_sub(1)
+                .is_none_or(|idx| trail.serial_at(idx) == self.sync.trail_serial);
+
+        let (run_units, mut cursor) = if trail_matches {
+            (!self.sync.units_synced, self.sync.trail_len)
+        } else {
+            self.sync.invalidate();
+            (true, 0_usize)
+        };
 
         // Pass 1: apply active unit clauses valid at (level, lineage).
-        for unit in &self.units {
-            if clock.is_frame_expired() {
-                return ConflictPropOutcome::BudgetExpired { applied };
-            }
-            clock.record(clock::CounterFamily::Propagation, 1);
-            if !conflict_watch::is_clause_valid(unit.validity, scope) {
-                continue;
-            }
-            match trail.propagate(unit.literal, trail::TrailReason::Clause { id: unit.id }) {
-                Ok(trail::TightenOutcome::Tightened) => applied = applied.saturating_add(1),
-                Ok(trail::TightenOutcome::Unchanged) => {}
-                Ok(trail::TightenOutcome::Conflict) | Err(_) => {
-                    return ConflictPropOutcome::Conflict {
-                        clause_id: unit.id,
-                        literals: vec![unit.literal],
-                    };
+        if run_units {
+            for unit in &self.units {
+                if clock.is_frame_expired() {
+                    self.sync.invalidate();
+                    return ConflictPropOutcome::BudgetExpired { applied };
+                }
+                clock.record(clock::CounterFamily::Propagation, 1);
+                if !conflict_watch::is_clause_valid(unit.validity, scope) {
+                    continue;
+                }
+                match trail.propagate(unit.literal, trail::TrailReason::Clause { id: unit.id }) {
+                    Ok(trail::TightenOutcome::Tightened) => applied = applied.saturating_add(1),
+                    Ok(trail::TightenOutcome::Unchanged) => {}
+                    Ok(trail::TightenOutcome::Conflict) => {
+                        self.sync.invalidate();
+                        return ConflictPropOutcome::Conflict {
+                            clause_id: unit.id,
+                            literals: vec![unit.literal],
+                        };
+                    }
+                    Err(_err) => {
+                        self.sync.invalidate();
+                        return ConflictPropOutcome::Invariant(invariant::Error::new(
+                            &"conflict::propagate::unit",
+                        ));
+                    }
                 }
             }
         }
@@ -399,13 +489,14 @@ impl ConflictStore {
             .arena
             .sync_pending_watches(trail, scope, &mut applied, clock)
         {
+            self.sync.invalidate();
             return map_stop(stop, applied);
         }
 
         // Pass 2b: event-driven 2-watched literal propagation over active trail tightenings.
-        let mut cursor = 0_usize;
         while cursor < trail.len() {
             if clock.is_frame_expired() {
+                self.sync.record(cursor, trail, level, lineage, has_local);
                 return ConflictPropOutcome::BudgetExpired { applied };
             }
             let Some(&entry) = trail.entries().get(cursor) else {
@@ -420,175 +511,14 @@ impl ConflictStore {
                 self.arena
                     .process_watch_list(trigger, trail, scope, &mut applied, clock)
             {
+                self.sync.invalidate();
                 return map_stop(stop, applied);
             }
         }
 
+        self.sync.record(cursor, trail, level, lineage, has_local);
+
         ConflictPropOutcome::Consistent { applied }
-    }
-
-    /// 1-UIP conflict resolution helper operating over the active trail and
-    /// caller-supplied extra premise lookup `extra_reason(column, side, reason)`.
-    ///
-    /// Resolves literals falsified at the current decision level backward along
-    /// [`trail::Trail::entries`] until a single asserting literal remains at the
-    /// current decision depth (or resolves down cleanly at depth 0).
-    ///
-    /// `work_ops` is incremented by the number of elements the resolution touched: input
-    /// conflict literals normalized, trail entries visited, literals merged per resolution
-    /// step, and resolvent literals whose falsification depth was recomputed. The caller
-    /// charges this count to its clock whether or not a clause is returned.
-    pub fn resolve_1uip<F>(
-        &self,
-        conflict_literals: &[trail::Literal],
-        km: &model::Model,
-        trail: &trail::Trail,
-        mut extra_reason: F,
-        work_ops: &mut u64,
-    ) -> Option<LearnedClause>
-    where
-        F: FnMut(column::Id, domain::Side, i64, trail::TrailReason) -> Option<Vec<trail::Literal>>,
-    {
-        let current_depth = trail.depth();
-        *work_ops = work_ops.saturating_add(len_u64(conflict_literals.len()));
-        let mut resolvent = trail::normalize_disjunction(conflict_literals);
-        if resolvent.is_empty() || resolvent.len() > self.max_width {
-            return None;
-        }
-        if current_depth == 0 {
-            let first = *resolvent.first()?;
-            return Some(LearnedClause {
-                literals: resolvent,
-                asserting: first,
-                backtrack_level: 0,
-                lbd: 1,
-                resolved_clauses: Vec::new(),
-            });
-        }
-
-        let mut depths = Vec::with_capacity(resolvent.len());
-        fill_falsified_depths(&resolvent, trail, &mut depths);
-        *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
-        let mut current_level_count = count_at_depth(&depths, current_depth);
-        let mut seen_resolvents: Vec<trail::Literal> = Vec::new();
-        let mut resolved_clauses: Vec<trail::ClauseId> = Vec::new();
-        let mut combined: Vec<trail::Literal> = Vec::new();
-        let mut next_resolvent: Vec<trail::Literal> = Vec::new();
-        for entry in trail.entries().iter().rev() {
-            if entry.depth < current_depth || current_level_count <= 1 {
-                break;
-            }
-            *work_ops = work_ops.saturating_add(1);
-
-            let derived_lit = trail::Literal::new(entry.column, entry.side, entry.applied);
-            if derived_lit.negated_integer(km.columns()).is_none() {
-                continue;
-            }
-            let target_side = entry.side.other();
-            let pos =
-                resolvent.partition_point(|l| (l.column, l.side) < (entry.column, target_side));
-            let Some(&matched_lit) = resolvent.get(pos) else {
-                continue;
-            };
-            if matched_lit.column != entry.column || matched_lit.side != target_side {
-                continue;
-            }
-            // Only resolve at the exact trail step that first falsified `matched_lit`.
-            let falsified_at_entry = match target_side {
-                domain::Side::Upper => {
-                    entry.applied > matched_lit.value
-                        && entry
-                            .previous
-                            .finite()
-                            .is_none_or(|prev| prev <= matched_lit.value)
-                }
-                domain::Side::Lower => {
-                    entry.applied < matched_lit.value
-                        && entry
-                            .previous
-                            .finite()
-                            .is_none_or(|prev| prev >= matched_lit.value)
-                }
-            };
-            if !falsified_at_entry {
-                continue;
-            }
-            match seen_resolvents.binary_search(&matched_lit) {
-                Ok(_) => continue,
-                Err(insert_pos) => seen_resolvents.insert(insert_pos, matched_lit),
-            }
-
-            let (used_clause_id, antecedent) = match entry.reason {
-                trail::TrailReason::Clause { id } => match self.clause_slice(id) {
-                    Some(clause) if !clause.is_empty() => {
-                        (Some(id), Some(Premise::Borrowed(clause)))
-                    }
-                    _ => (
-                        None,
-                        extra_reason(entry.column, entry.side, entry.applied, entry.reason)
-                            .map(Premise::Owned),
-                    ),
-                },
-                other => (
-                    None,
-                    extra_reason(entry.column, entry.side, entry.applied, other)
-                        .map(Premise::Owned),
-                ),
-            };
-            let Some(premise) = antecedent else {
-                continue;
-            };
-
-            combined.clear();
-            for &lit in &resolvent {
-                if lit != matched_lit {
-                    combined.push(lit);
-                }
-            }
-            for &lit in premise.as_slice() {
-                if lit != derived_lit {
-                    combined.push(lit);
-                }
-            }
-            *work_ops = work_ops.saturating_add(len_u64(combined.len()));
-            trail::normalize_disjunction_into(&combined, &mut next_resolvent);
-            if !next_resolvent.is_empty() && next_resolvent.len() <= self.max_width {
-                if let Some(cid) = used_clause_id {
-                    resolved_clauses.push(cid);
-                }
-                std::mem::swap(&mut resolvent, &mut next_resolvent);
-                fill_falsified_depths(&resolvent, trail, &mut depths);
-                *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
-                current_level_count = count_at_depth(&depths, current_depth);
-            }
-        }
-
-        let asserting_pos = depths.iter().position(|&d| d == current_depth).unwrap_or(0);
-        if asserting_pos > 0 && asserting_pos < resolvent.len() {
-            resolvent.swap(0, asserting_pos);
-            depths.swap(0, asserting_pos);
-        }
-        let asserting = *resolvent.first()?;
-
-        let max_other_depth = depths
-            .get(1..)
-            .unwrap_or(&[])
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0);
-        depths.retain(|&d| d > 0);
-        depths.sort_unstable();
-        depths.dedup();
-        let lbd = u16::try_from(depths.len().max(1)).unwrap_or(u16::MAX);
-
-        Some(LearnedClause {
-            literals: resolvent,
-            asserting,
-            backtrack_level: max_other_depth,
-            lbd,
-            resolved_clauses,
-        })
     }
 
     fn evict_expired_or_local_units(
@@ -654,45 +584,8 @@ fn map_stop(stop: conflict_watch::PropagateStop, applied: usize) -> ConflictProp
         conflict_watch::PropagateStop::BudgetExpired => {
             ConflictPropOutcome::BudgetExpired { applied }
         }
+        conflict_watch::PropagateStop::Invariant(err) => ConflictPropOutcome::Invariant(err),
     }
-}
-
-fn literal_falsified_depth(lit: trail::Literal, trail: &trail::Trail) -> u32 {
-    let Some(cbox) = trail.box_of(lit.column) else {
-        return 0;
-    };
-    if !lit.falsified_by(cbox) {
-        return 0;
-    }
-
-    trail.falsified_depth(lit)
-}
-
-enum Premise<'a> {
-    Borrowed(&'a [trail::Literal]),
-    Owned(Vec<trail::Literal>),
-}
-
-impl Premise<'_> {
-    fn as_slice(&self) -> &[trail::Literal] {
-        match self {
-            Self::Borrowed(slice) => slice,
-            Self::Owned(vec) => vec,
-        }
-    }
-}
-
-fn fill_falsified_depths(resolvent: &[trail::Literal], trail: &trail::Trail, out: &mut Vec<u32>) {
-    out.clear();
-    out.extend(resolvent.iter().map(|&l| literal_falsified_depth(l, trail)));
-}
-
-fn len_u64(len: usize) -> u64 {
-    u64::try_from(len).unwrap_or(u64::MAX)
-}
-
-fn count_at_depth(depths: &[u32], depth: u32) -> usize {
-    depths.iter().filter(|&&d| d == depth).count()
 }
 
 #[cfg(test)]
@@ -1598,6 +1491,271 @@ mod tests {
         assert!(store.clause_validity(g3).is_some());
         for lid in local_ids {
             assert!(store.clause_validity(lid).is_none());
+        }
+    }
+
+    #[test]
+    fn propagate_unit_and_watched_clause_return_invariant_on_invalid_column() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km = model::Model::from_problem(&mb.build().unwrap()).unwrap();
+        let level0 = objective::LevelId::new(0);
+        let global = structure::global_validity();
+        let invalid = column::Id::new(99);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        // Unit clause on an out-of-range column must return Invariant(_), not Conflict.
+        let mut unit_store = conflict::ConflictStore::with_limits(8, 8);
+        let _ = unit_store
+            .insert_with_lbd(
+                &[trail::Literal::lower(invalid, 1)],
+                global,
+                1,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let mut tr_unit = trail::Trail::from_model(&km);
+        let unit_out = unit_store.propagate(&mut tr_unit, level0, None, &mut clk);
+        assert!(
+            matches!(unit_out, conflict::ConflictPropOutcome::Invariant(_)),
+            "expected unit Invariant, got {unit_out:?}"
+        );
+
+        // Multi-literal watched clause forcing an out-of-range column must return Invariant(_).
+        let mut watch_store = conflict::ConflictStore::with_limits(8, 8);
+        let _ = watch_store
+            .insert_with_lbd(
+                &[
+                    trail::Literal::upper(x0, 0),
+                    trail::Literal::lower(invalid, 1),
+                ],
+                global,
+                2,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let mut tr_watch = trail::Trail::from_model(&km);
+        let _ = tr_watch
+            .push_decision(trail::Literal::lower(x0, 1))
+            .unwrap();
+        let watch_out = watch_store.propagate(&mut tr_watch, level0, None, &mut clk);
+        assert!(
+            matches!(watch_out, conflict::ConflictPropOutcome::Invariant(_)),
+            "expected watched-clause Invariant, got {watch_out:?}"
+        );
+    }
+
+    #[test]
+    fn incremental_propagate_matches_fresh_across_push_backtrack_unit_and_scope() {
+        let mut mb = builder::Builder::new();
+        let x: Vec<_> = (0..6).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(*x.first().unwrap(), 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(*x.get(1).unwrap(), 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let level0 = objective::LevelId::new(0);
+        let level1 = objective::LevelId::new(1);
+        let level1_validity = objective::View::new(level1, objective::Position::Last).at_cutoff();
+        let global = structure::global_validity();
+        let root = space_node::NodeId::new(0, 1);
+        let child_a = space_node::NodeId::new(0, 2);
+        let child_b = space_node::NodeId::new(0, 3);
+        let lin_a = space_node::Lineage::root(root).child(child_a);
+        let lin_b = space_node::Lineage::root(root).child(child_b);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        let mut inc = conflict::ConflictStore::with_limits(32, 16);
+        let x0 = *x.first().unwrap();
+        let x1 = *x.get(1).unwrap();
+        let x2 = *x.get(2).unwrap();
+        let x3 = *x.get(3).unwrap();
+        let x4 = *x.get(4).unwrap();
+        let x5 = *x.get(5).unwrap();
+
+        // Global chain: x0 => x1 => x2.
+        let _ = inc
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0), trail::Literal::lower(x1, 1)],
+                global,
+                2,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        let _ = inc
+            .insert_with_lbd(
+                &[trail::Literal::upper(x1, 0), trail::Literal::lower(x2, 1)],
+                global,
+                2,
+                level0,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        // Local clause below child_a: x0 => x3.
+        let _ = inc
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0), trail::Literal::lower(x3, 1)],
+                validity::Validity::below(child_a),
+                2,
+                level0,
+                Some(&lin_a),
+                &mut clk,
+            )
+            .unwrap();
+        // Level-1 clause: x0 => x4.
+        let _ = inc
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0), trail::Literal::lower(x4, 1)],
+                level1_validity,
+                2,
+                level1,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+
+        let check_parity = |inc_store: &mut conflict::ConflictStore,
+                            inc_tr: &mut trail::Trail,
+                            lvl: objective::LevelId,
+                            lin: Option<&space_node::Lineage>,
+                            clk: &mut clock::DetClock| {
+            let mut fresh_store = inc_store.clone();
+            fresh_store.sync.invalidate();
+            let mut fresh_tr = inc_tr.clone();
+            let inc_out = inc_store.propagate(inc_tr, lvl, lin, clk);
+            let fresh_out = fresh_store.propagate(&mut fresh_tr, lvl, lin, clk);
+            assert_eq!(inc_out, fresh_out);
+            assert_eq!(inc_tr.boxes(), fresh_tr.boxes());
+        };
+
+        let mut tr = trail::Trail::from_model(&km);
+        // 1. Root + repeated idempotent call on same trail/scope.
+        check_parity(&mut inc, &mut tr, level0, Some(&lin_a), &mut clk);
+        check_parity(&mut inc, &mut tr, level0, Some(&lin_a), &mut clk);
+
+        // 2. Forward push triggers global chain + local child_a clause.
+        let mark = tr.mark();
+        let _ = tr.push_decision(trail::Literal::lower(x0, 1)).unwrap();
+        check_parity(&mut inc, &mut tr, level0, Some(&lin_a), &mut clk);
+        assert_eq!(tr.box_of(x2).unwrap().fixed_value(), Some(1));
+        assert_eq!(tr.box_of(x3).unwrap().fixed_value(), Some(1));
+
+        // 3. Backtrack and switch lineage to child_b, push same-length alternate decision.
+        tr.rollback_to(mark);
+        let _ = tr.push_decision(trail::Literal::lower(x0, 1)).unwrap();
+        check_parity(&mut inc, &mut tr, level0, Some(&lin_b), &mut clk);
+        assert_eq!(tr.box_of(x2).unwrap().fixed_value(), Some(1));
+        assert_eq!(tr.box_of(x3).unwrap().fixed_value(), None);
+
+        // 4. Promote local clause (x0 => x3) to Global while synced on lin_b!
+        let _ = inc
+            .insert_with_lbd(
+                &[trail::Literal::upper(x0, 0), trail::Literal::lower(x3, 1)],
+                global,
+                2,
+                level0,
+                Some(&lin_b),
+                &mut clk,
+            )
+            .unwrap();
+        check_parity(&mut inc, &mut tr, level0, Some(&lin_b), &mut clk);
+        assert_eq!(tr.box_of(x3).unwrap().fixed_value(), Some(1));
+
+        // 5. Switch to level 1 (must activate x0 => x4 without stale sync).
+        check_parity(&mut inc, &mut tr, level1, Some(&lin_b), &mut clk);
+        assert_eq!(tr.box_of(x4).unwrap().fixed_value(), Some(1));
+
+        // 6. Insert a new unit clause while synced on trail (must propagate immediately).
+        let _ = inc
+            .insert_with_lbd(
+                &[trail::Literal::lower(x5, 1)],
+                global,
+                1,
+                level1,
+                Some(&lin_b),
+                &mut clk,
+            )
+            .unwrap();
+        check_parity(&mut inc, &mut tr, level1, Some(&lin_b), &mut clk);
+        assert_eq!(tr.box_of(x5).unwrap().fixed_value(), Some(1));
+    }
+
+    #[test]
+    fn watch_list_in_place_removal_preserves_multiclause_propagation() {
+        let mut mb = builder::Builder::new();
+        let x: Vec<_> = (0..5).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(*x.first().unwrap(), 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km = model::Model::from_problem(&mb.build().unwrap()).unwrap();
+        let level0 = objective::LevelId::new(0);
+        let global = structure::global_validity();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut store = conflict::ConflictStore::with_limits(16, 16);
+
+        let x0 = *x.first().unwrap();
+        let x1 = *x.get(1).unwrap();
+        let x2 = *x.get(2).unwrap();
+        let x3 = *x.get(3).unwrap();
+        let x4 = *x.get(4).unwrap();
+        for other in [x2, x3, x4] {
+            let _ = store
+                .insert_with_lbd(
+                    &[
+                        trail::Literal::upper(x0, 0),
+                        trail::Literal::upper(x1, 0),
+                        trail::Literal::lower(other, 1),
+                    ],
+                    global,
+                    2,
+                    level0,
+                    None,
+                    &mut clk,
+                )
+                .unwrap();
+        }
+        let mut tr = trail::Trail::from_model(&km);
+        let _ = tr.push_decision(trail::Literal::lower(x0, 1)).unwrap();
+        assert!(matches!(
+            store.propagate(&mut tr, level0, None, &mut clk),
+            conflict::ConflictPropOutcome::Consistent { applied: 0 }
+        ));
+        let _ = tr.push_decision(trail::Literal::lower(x1, 1)).unwrap();
+        assert!(matches!(
+            store.propagate(&mut tr, level0, None, &mut clk),
+            conflict::ConflictPropOutcome::Consistent { applied: 3 }
+        ));
+        for other in [x2, x3, x4] {
+            assert_eq!(tr.box_of(other).unwrap().fixed_value(), Some(1));
         }
     }
 }

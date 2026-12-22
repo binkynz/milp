@@ -126,6 +126,7 @@ pub(crate) fn run_rapid_clique_in_suite(
             | propagation::PropagateOutcome::BudgetExpired { .. } => {
                 return Ok(verify::completion_stage::RuleOutcome::None);
             }
+            propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
         }
         (fresh_prop, fresh_trail)
     };

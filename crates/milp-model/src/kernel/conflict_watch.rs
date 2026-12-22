@@ -2,6 +2,7 @@
 
 use milp_core::clock;
 use milp_core::domain;
+use milp_core::invariant;
 use milp_core::problem::objective;
 use milp_core::space::{node as space_node, validity};
 
@@ -78,6 +79,7 @@ pub(super) enum PropagateStop {
         literals: Vec<trail::Literal>,
     },
     BudgetExpired,
+    Invariant(invariant::Error),
 }
 
 pub(super) enum ClauseStep {
@@ -165,6 +167,7 @@ impl WatchArena {
         if let Some(slot) = self.slot_of_id(existing_id)
             && let Some(hdr) = self.headers.get_mut(slot)
         {
+            let old_validity = hdr.validity;
             let was_local = matches!(hdr.validity.region(), validity::Region::Below(_));
             hdr.lbd = hdr.lbd.min(lbd);
             hdr.activity = hdr.activity.saturating_add(1);
@@ -175,6 +178,11 @@ impl WatchArena {
                 self.local_clauses = self.local_clauses.saturating_sub(1);
             } else if !was_local && is_local {
                 self.local_clauses = self.local_clauses.saturating_add(1);
+            }
+            if hdr.validity != old_validity
+                && let Ok(slot_u32) = u32::try_from(slot)
+            {
+                self.pending_sync.push(slot_u32);
             }
         }
 
@@ -329,7 +337,7 @@ impl WatchArena {
                 remaining.push(slot_u32);
                 continue;
             }
-            let step = self.step_clause_watches(slot, trail.boxes(), clock);
+            let step = self.step_clause_watches(slot, trail.boxes(), None, clock);
             if let Some(stop) = self.apply_clause_step(step, trail, applied) {
                 remaining.extend_from_slice(pending.get(idx..).unwrap_or(&[]));
                 self.pending_sync = remaining;
@@ -385,7 +393,7 @@ impl WatchArena {
                 w_idx = w_idx.saturating_add(1);
                 continue;
             }
-            let step = self.step_clause_watches(slot, trail.boxes(), clock);
+            let step = self.step_clause_watches(slot, trail.boxes(), Some((trigger, w_idx)), clock);
             if let Some(stop) = self.apply_clause_step(step, trail, applied) {
                 return Some(stop);
             }

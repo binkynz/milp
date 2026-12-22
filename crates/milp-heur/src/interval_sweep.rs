@@ -295,6 +295,7 @@ pub(crate) fn run_interval_sweep_in_suite(
             propagation::PropagateOutcome::Consistent { .. } => {}
             propagation::PropagateOutcome::Conflict { .. }
             | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
+            propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
         }
         owned_trail = fresh_trail;
         &owned_trail

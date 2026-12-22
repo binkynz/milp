@@ -119,7 +119,7 @@ pub(super) fn run_speculative_dive_step(
                 params.level_id,
                 rem_search,
                 frame.clock_mut(),
-            );
+            )?;
         let mut synced_tight = 0_u64;
         let sync_ok = prop_ok
             && trail::sync_trail_entries_to_lp(
@@ -182,7 +182,7 @@ pub(super) fn propagate_live_dive_step(
     level_id: objective::LevelId,
     rem_sub_ticks: u64,
     clock: &mut clock::DetClock,
-) -> bool {
+) -> Result<bool, branch::BranchError> {
     let prop_cap = (rem_sub_ticks / 8)
         .min(clock::DetClock::work_units_to_sub_ticks(2_048))
         .max(1);
@@ -204,12 +204,13 @@ pub(super) fn propagate_live_dive_step(
         .sync_propagated_entries_from(trail_before, trail::BoxOrigin::Exact);
 
     match prop_out {
-        propagation::PropagateOutcome::Consistent { .. } => true,
+        propagation::PropagateOutcome::Consistent { .. } => Ok(true),
         propagation::PropagateOutcome::BudgetExpired { .. } => {
             relax.propagator.sync_from_trail(relax.trail.kernel());
-            true
+            Ok(true)
         }
-        propagation::PropagateOutcome::Conflict { .. } => false,
+        propagation::PropagateOutcome::Conflict { .. } => Ok(false),
+        propagation::PropagateOutcome::Invariant(err) => Err(branch::BranchError::Invariant(err)),
     }
 }
 
@@ -417,4 +418,76 @@ pub(super) fn verify_live_dive_integral(
     );
 
     res.incumbent
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::{clock, domain, problem};
+    use milp_model::kernel::{model, propagation, structure, trail as kernel_trail};
+    use milp_model::lp_bridge::session;
+    use milp_model::policy;
+
+    use crate::branch::{self, trail, worker};
+
+    #[test]
+    fn propagate_live_dive_step_returns_invariant_on_trail_column_error() {
+        let mut mb = problem::builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        let y = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x, 1), (y, 1)],
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km = Arc::new(model::Model::from_problem(&mb.build().unwrap()).unwrap());
+
+        let mut short_mb = problem::builder::Builder::new();
+        let sx = short_mb.add_binary().unwrap();
+        short_mb
+            .add_level(
+                problem::objective::Sense::Minimize,
+                vec![(sx, 1)],
+                0_i64,
+                problem::objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let short_km = model::Model::from_problem(&short_mb.build().unwrap()).unwrap();
+        let mut short_bt = trail::BranchTrail::from_model(&short_km);
+        let _ = short_bt
+            .push_decision(kernel_trail::Literal::upper(sx, 0), trail::BoxOrigin::Exact)
+            .unwrap();
+
+        let lp =
+            session::LpSession::from_kernel_model(&short_km, policy::LpBridgePolicy::default())
+                .unwrap();
+        let mut relax = worker::WorkerRelaxation {
+            trail: short_bt,
+            lp,
+            propagator: propagation::Propagation::new(km),
+            sym_prop: None,
+        };
+        let st = structure::Structure::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let res = super::propagate_live_dive_step(
+            &mut relax,
+            &st,
+            problem::objective::LevelId::new(0),
+            100_000,
+            &mut clk,
+        );
+        assert!(
+            matches!(res, Err(branch::BranchError::Invariant(_))),
+            "expected BranchError::Invariant, got {res:?}"
+        );
+    }
 }

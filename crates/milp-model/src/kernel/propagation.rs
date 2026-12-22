@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use milp_core::clock;
 use milp_core::domain;
+use milp_core::invariant;
 use milp_core::problem::constraint;
 
 use crate::kernel::{model, trail};
@@ -58,6 +59,8 @@ pub enum PropagateOutcome {
         /// Number of bound tightenings applied before yielding.
         applied: usize,
     },
+    /// Internal trail or propagation invariant failure.
+    Invariant(invariant::Error),
 }
 
 /// Rollback point of a [`Propagation`] cache: its undo-log length and the trail history it
@@ -2455,5 +2458,77 @@ mod tests {
         let cc = cloned_prop.propagate(&mut cloned_trail, &st, lvl, None, &mut clk);
         assert!(matches!(fc, propagation::PropagateOutcome::Conflict { .. }));
         assert_eq!(fc, cc);
+    }
+
+    #[test]
+    fn propagate_returns_invariant_instead_of_conflict_on_trail_column_error() {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        let y = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1), (y, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km = Arc::new(model::Model::from_problem(&mb.build().unwrap()).unwrap());
+
+        let mut short_mb = builder::Builder::new();
+        let sx = short_mb.add_binary().unwrap();
+        short_mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(sx, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let short_km = model::Model::from_problem(&short_mb.build().unwrap()).unwrap();
+        let mut short_trail = trail::Trail::from_model(&short_km);
+        let _ = short_trail
+            .push_decision(trail::Literal::upper(sx, 0))
+            .unwrap();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::default();
+        let mut prop = propagation::Propagation::new(km);
+        let out = prop.propagate(
+            &mut short_trail,
+            &st,
+            objective::LevelId::new(0),
+            None,
+            &mut clk,
+        );
+        assert!(
+            matches!(out, propagation::PropagateOutcome::Invariant(_)),
+            "expected Invariant on out-of-range trail column, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn apply_literal_returns_invariant_on_out_of_range_column() {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km = Arc::new(model::Model::from_problem(&mb.build().unwrap()).unwrap());
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(km);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let invalid = trail::Literal::lower(column::Id::new(99), 1);
+        let res = prop.apply_literal(&mut tr, invalid, trail::TrailReason::Decision, &mut clk);
+        assert!(res.is_err(), "expected Err(invariant::Error), got {res:?}");
     }
 }

@@ -37,8 +37,15 @@ pub(super) fn run_activity_sweep(
     let mut frame = clock.push_frame_sub_ticks(sweep_cap.max(1));
     let outcome = prop.propagate(&mut kt, &st, active_level, None, frame.clock_mut());
     let _ = frame.finish();
-    if matches!(outcome, propagation::PropagateOutcome::Conflict { .. }) {
-        return Ok(SweepOutcome::Infeasible);
+    match outcome {
+        propagation::PropagateOutcome::Consistent { .. }
+        | propagation::PropagateOutcome::BudgetExpired { .. } => {}
+        propagation::PropagateOutcome::Conflict { .. } => {
+            return Ok(SweepOutcome::Infeasible);
+        }
+        propagation::PropagateOutcome::Invariant(err) => {
+            return Err(search::SearchError::Invariant { detail: err });
+        }
     }
 
     let mut cols: Vec<problem::column::Column> = prob.columns().iter().map(|(_, c)| *c).collect();

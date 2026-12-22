@@ -369,40 +369,45 @@ impl BeforeLpGate {
             );
             let _ = frame.finish();
             let mut fixings = Vec::new();
-            if !matches!(out, propagation::PropagateOutcome::Conflict { .. }) {
-                let entries = root_trail.entries();
-                main_clk.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(entries.len()).unwrap_or(u64::MAX),
-                );
-                for entry in entries {
-                    if let Some(col_spec) = km.columns().get(entry.column.slot())
-                        && col_spec.integrality == problem::column::Integrality::Integer
-                    {
-                        fixings.push((entry.column, entry.side, entry.applied));
+            match out {
+                propagation::PropagateOutcome::Consistent { .. }
+                | propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    let entries = root_trail.entries();
+                    main_clk.record(
+                        clock::CounterFamily::Scan,
+                        u64::try_from(entries.len()).unwrap_or(u64::MAX),
+                    );
+                    for entry in entries {
+                        if let Some(col_spec) = km.columns().get(entry.column.slot())
+                            && col_spec.integrality == problem::column::Integrality::Integer
+                        {
+                            fixings.push((entry.column, entry.side, entry.applied));
+                        }
                     }
                 }
+                propagation::PropagateOutcome::Conflict { .. } => {}
+                propagation::PropagateOutcome::Invariant(_) => {}
             }
             delta.record_phase_elapsed(metrics::Phase::PropagationConflict, t0, &main_clk);
             (out, fixings)
         };
         let mut pipeline_spent = main_clk.spent_sub_ticks();
         global_clock.merge_deltas([main_clk.take_delta()]);
-        if matches!(prop_res, propagation::PropagateOutcome::Conflict { .. }) {
-            return Ok(BeforeLpOutcome {
-                proved_infeasible: true,
-                ..BeforeLpOutcome::empty(heur_delta, delta, Vec::new())
-            });
-        }
-
-        let root_prop =
-            matches!(prop_res, propagation::PropagateOutcome::Consistent { .. }).then(|| {
-                Arc::new(heur::RootPropagationSnapshot::new(
-                    root_trail,
-                    prop,
-                    req.ctx.objective.active_slot,
-                ))
-            });
+        let root_prop = match prop_res {
+            propagation::PropagateOutcome::Invariant(err) => {
+                return Err(search::SearchError::Invariant { detail: err });
+            }
+            propagation::PropagateOutcome::Conflict { .. } => {
+                return Ok(BeforeLpOutcome {
+                    proved_infeasible: true,
+                    ..BeforeLpOutcome::empty(heur_delta, delta, Vec::new())
+                });
+            }
+            propagation::PropagateOutcome::Consistent { .. } => Some(Arc::new(
+                heur::RootPropagationSnapshot::new(root_trail, prop, req.ctx.objective.active_slot),
+            )),
+            propagation::PropagateOutcome::BudgetExpired { .. } => None,
+        };
         if mip_policy.heur.enabled.is_off() {
             return Ok(BeforeLpOutcome {
                 root_prop,

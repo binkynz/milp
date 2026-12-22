@@ -286,6 +286,7 @@ fn run_lock_fixing_observed(
                 propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(LockFixingSuiteResult::default());
                 }
+                propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
             }
         };
         (fresh_prop, fresh_trail, ok)

@@ -188,6 +188,7 @@ pub(crate) fn run_rounding_in_suite(
                 propagation::PropagateOutcome::Conflict { .. } => {
                     return Ok(finish_rounding_outcome(best, skeletons));
                 }
+                propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
             }
         };
         (fresh_prop, fresh_trail, ok)
@@ -519,6 +520,10 @@ fn round_mode_columns(
                         scope.rollback_and_record(clock);
                         prop_active = false;
                         break;
+                    }
+                    propagation::PropagateOutcome::Invariant(err) => {
+                        scope.rollback();
+                        return Err(err);
                     }
                 }
             } else {

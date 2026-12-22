@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use milp_core::{domain, problem, row_origin};
-use milp_simplex::{model as simplex_model, session as simplex_session, solve};
+use milp_simplex::{bound, model as simplex_model, session as simplex_session, solve};
 
 pub use self::tableau::{LpTableau, LpTableauBasic, LpTableauPosition, LpTableauRowOrigin};
 use crate::lp_bridge::{basis, direct, session};
@@ -107,6 +107,7 @@ impl session::LpSession {
         }
 
         let mut prepared = Vec::with_capacity(rows.len());
+        let mut kept: Vec<(usize, domain::Range)> = Vec::with_capacity(rows.len());
         for (orig_idx, &(terms, range)) in rows.iter().enumerate() {
             let mapped = terms
                 .iter()
@@ -122,33 +123,70 @@ impl session::LpSession {
                 .collect::<Result<Vec<_>, session::SessionError>>()?;
             let simplex_terms = simplex_model::term::Terms::from_values(mapped)
                 .map_err(direct::DirectError::from)?;
+            if !self.is_cut_activity_reachable(terms, range) {
+                continue;
+            }
+            kept.push((orig_idx, range));
             prepared.push((orig_idx, simplex_terms, range));
         }
 
         let mut out = vec![None; rows.len()];
-        let rids = loop {
-            if prepared.is_empty() {
-                return Ok(out);
-            }
-            match self.simplex.append_rows(
-                prepared
-                    .iter()
-                    .map(|(_, terms, range)| (terms.clone(), *range)),
-                simplex_session::rowset::Charge::Batch,
-            ) {
-                Ok(ids) => break ids,
-                Err(simplex_session::rowset::BatchError::Refused { at, .. }) => {
-                    if at < prepared.len() {
-                        let _ = prepared.remove(at);
-                    } else {
-                        return Err(session::SessionError::CutRejected);
+        if prepared.is_empty() {
+            return Ok(out);
+        }
+
+        // Fast path: move validated terms directly into simplex without cloning.
+        let rids = match self.simplex.append_rows(
+            prepared.into_iter().map(|(_, terms, range)| (terms, range)),
+            simplex_session::rowset::Charge::Batch,
+        ) {
+            Ok(ids) => ids,
+            Err(simplex_session::rowset::BatchError::Refused { at, .. }) => {
+                if at >= kept.len() {
+                    return Err(session::SessionError::CutRejected);
+                }
+                let _ = kept.remove(at);
+                loop {
+                    if kept.is_empty() {
+                        return Ok(out);
+                    }
+                    let retry_terms = kept
+                        .iter()
+                        .map(|&(orig_idx, range)| {
+                            let terms = rows.get(orig_idx).map_or(&[][..], |&(t, _)| t);
+                            let mapped = terms.iter().map(|&(col, coeff)| {
+                                let sid = self.lowered.col_map.get(col.slot()).copied().ok_or(
+                                    session::SessionError::UnknownColumn { slot: col.slot() },
+                                )?;
+                                Ok((sid, coeff))
+                            });
+                            let pairs =
+                                mapped.collect::<Result<Vec<_>, session::SessionError>>()?;
+                            let simplex_terms = simplex_model::term::Terms::from_values(pairs)
+                                .map_err(direct::DirectError::from)?;
+                            Ok::<_, session::SessionError>((simplex_terms, range))
+                        })
+                        .collect::<Result<Vec<_>, session::SessionError>>()?;
+                    match self
+                        .simplex
+                        .append_rows(retry_terms, simplex_session::rowset::Charge::Batch)
+                    {
+                        Ok(ids) => break ids,
+                        Err(simplex_session::rowset::BatchError::Refused { at, .. }) => {
+                            if at < kept.len() {
+                                let _ = kept.remove(at);
+                            } else {
+                                return Err(session::SessionError::CutRejected);
+                            }
+                        }
+                        Err(_) => return Err(session::SessionError::CutRejected),
                     }
                 }
-                Err(_) => return Err(session::SessionError::CutRejected),
             }
+            Err(_) => return Err(session::SessionError::CutRejected),
         };
 
-        for ((orig_idx, _, range), rid) in prepared.into_iter().zip(rids) {
+        for ((orig_idx, range), rid) in kept.into_iter().zip(rids) {
             let terms = rows.get(orig_idx).map_or(&[][..], |&(terms, _)| terms);
             let idx = self.cuts.cuts.len();
             self.cuts.cuts.push(session::DynamicCutRow {
@@ -432,7 +470,11 @@ impl session::LpSession {
                 }
             }
 
-            let _ = fresh.load_basis_or_adapt(&prior_basis);
+            match fresh.load_basis_or_adapt(&prior_basis) {
+                Ok(()) => {}
+                Err(session::SessionError::Basis { error }) if error.is_incompatible() => {}
+                Err(err) => return Err(err),
+            }
             fresh.basis.basis_epoch.advance();
             fresh.basis.structure_epoch.advance();
             fresh.diag.unrecorded_captures = self
@@ -445,6 +487,79 @@ impl session::LpSession {
         }
 
         Ok(())
+    }
+
+    /// Pre-checks exact row activity reachability against built model bounds so known
+    /// unreachable cuts are dropped before calling `append_rows`. Returns `true` (deferring
+    /// to simplex validation) whenever arithmetic overflows or a steering side could reach
+    /// the requested range.
+    fn is_cut_activity_reachable(
+        &self,
+        terms: &[(problem::column::Id, i64)],
+        range: domain::Range,
+    ) -> bool {
+        let model = self.simplex.model();
+        let mut act_lo = 0_i128;
+        let mut act_hi = 0_i128;
+        let mut steer_lo = false;
+        let mut steer_hi = false;
+        for &(col, coeff) in terms {
+            let (Some(&sid), Some(&bounds)) = (
+                self.lowered.col_map.get(col.slot()),
+                self.lowered.col_bounds.get(col.slot()),
+            ) else {
+                return true;
+            };
+            let st = model
+                .steering(bound::Target::Column(sid))
+                .unwrap_or(simplex_model::column::Steering::NONE);
+            let a = i128::from(coeff);
+            let lo = i128::from(bounds.lower());
+            let hi = i128::from(bounds.upper());
+            let (Some(term_lo), Some(term_hi)) = (
+                if a >= 0 {
+                    a.checked_mul(lo)
+                } else {
+                    a.checked_mul(hi)
+                },
+                if a >= 0 {
+                    a.checked_mul(hi)
+                } else {
+                    a.checked_mul(lo)
+                },
+            ) else {
+                return true;
+            };
+            let (Some(next_lo), Some(next_hi)) =
+                (act_lo.checked_add(term_lo), act_hi.checked_add(term_hi))
+            else {
+                return true;
+            };
+            act_lo = next_lo;
+            act_hi = next_hi;
+            if a > 0 {
+                steer_lo |= st.lower.is_steering();
+                steer_hi |= st.upper.is_steering();
+            } else if a < 0 {
+                steer_lo |= st.upper.is_steering();
+                steer_hi |= st.lower.is_steering();
+            }
+        }
+        let (own_lo, own_hi) = range.bounds();
+        if let Some(req_lo) = own_lo
+            && !steer_hi
+            && i128::from(req_lo) > act_hi
+        {
+            return false;
+        }
+        if let Some(req_hi) = own_hi
+            && !steer_lo
+            && i128::from(req_hi) < act_lo
+        {
+            return false;
+        }
+
+        true
     }
 
     /// Number of active dynamic cutting planes appended to this session.

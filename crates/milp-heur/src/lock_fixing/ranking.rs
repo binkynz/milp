@@ -491,6 +491,7 @@ pub(super) fn try_push_and_propagate(
         propagation::PropagateOutcome::Consistent { .. } => super::PushOutcome::Ok,
         propagation::PropagateOutcome::Conflict { .. } => super::PushOutcome::Conflict,
         propagation::PropagateOutcome::BudgetExpired { .. } => super::PushOutcome::BudgetExpired,
+        propagation::PropagateOutcome::Invariant(err) => return Err(err),
     })
 }
 

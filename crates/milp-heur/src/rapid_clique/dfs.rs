@@ -270,13 +270,14 @@ pub(super) fn dfs_clauses(
             let leaf_tmark = state.cur_trail.mark();
             let leaf_pmark = state.prop.mark();
             let leaf_umark = state.tracker.undo_mark();
-            if matches!(
-                state
-                    .prop
-                    .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock),
-                propagation::PropagateOutcome::Consistent { .. }
-            ) {
-                return Ok(true);
+            match state
+                .prop
+                .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock)
+            {
+                propagation::PropagateOutcome::Consistent { .. } => return Ok(true),
+                propagation::PropagateOutcome::Conflict { .. }
+                | propagation::PropagateOutcome::BudgetExpired { .. } => {}
+                propagation::PropagateOutcome::Invariant(err) => return Err(err),
             }
             state.rollback_trail(leaf_tmark);
             state.prop.rollback_to(leaf_pmark);

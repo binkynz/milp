@@ -134,18 +134,25 @@ pub(super) fn finalize_cover_solution(
                 let mut pframe = clock.push_frame_sub_ticks(prop_cap);
                 let prop_out = prop.propagate(&mut t_trail, st, level_id, None, pframe.clock_mut());
                 let _ = pframe.finish();
-                if !matches!(prop_out, propagation::PropagateOutcome::Conflict { .. }) {
-                    for (c, spec) in cols.iter().enumerate() {
-                        if spec.integrality == problem::column::Integrality::Integer
-                            && let Some(bx) = t_trail.box_of(spec.id)
-                            && let Some(t) = full_vals.get_mut(c)
-                        {
-                            *t = verify::clamp_i64_to_box(bx.lower, bx.upper, *t);
+                match prop_out {
+                    propagation::PropagateOutcome::Consistent { .. }
+                    | propagation::PropagateOutcome::BudgetExpired { .. } => {
+                        for (c, spec) in cols.iter().enumerate() {
+                            if spec.integrality == problem::column::Integrality::Integer
+                                && let Some(bx) = t_trail.box_of(spec.id)
+                                && let Some(t) = full_vals.get_mut(c)
+                            {
+                                *t = verify::clamp_i64_to_box(bx.lower, bx.upper, *t);
+                            }
+                        }
+                        sweep_boxes = Some(t_trail.boxes().to_vec());
+                    }
+                    propagation::PropagateOutcome::Conflict { .. } => {
+                        if verify::pure_integer_rows_satisfied(km, &full_vals, clock) {
+                            return Ok(verify::completion_stage::RuleOutcome::None);
                         }
                     }
-                    sweep_boxes = Some(t_trail.boxes().to_vec());
-                } else if verify::pure_integer_rows_satisfied(km, &full_vals, clock) {
-                    return Ok(verify::completion_stage::RuleOutcome::None);
+                    propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
                 }
             }
         }

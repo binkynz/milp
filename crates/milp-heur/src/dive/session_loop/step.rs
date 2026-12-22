@@ -47,7 +47,7 @@ pub(super) fn eval_dive_lp_step(
 ) -> Result<DiveStepOutcome, heur::HeurError> {
     let env = step.env;
     let ok =
-        branch::propagate_dive_step(prop_ref, tr_ref, env.st, env.level_id, step.clk_rem, s_clk)
+        branch::propagate_dive_step(prop_ref, tr_ref, env.st, env.level_id, step.clk_rem, s_clk)?
             && branch::sync_dive_trail_into_lp(tr_ref, step.synced_lp_len, step.lp, s_clk)?;
     if !ok {
         return Ok(DiveStepOutcome::Reject);

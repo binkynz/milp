@@ -193,6 +193,10 @@ pub(super) fn round_propagated(
                             step_scope.rollback_and_record(pframe.clock_mut());
                             break;
                         }
+                        propagation::PropagateOutcome::Invariant(err) => {
+                            step_scope.rollback();
+                            return Err(err);
+                        }
                     }
                 };
             if consistent {
@@ -248,6 +252,10 @@ pub(super) fn round_propagated(
                     propagation::PropagateOutcome::BudgetExpired { .. } => {
                         prop_kept_active = false;
                         false
+                    }
+                    propagation::PropagateOutcome::Invariant(err) => {
+                        alt_scope.rollback();
+                        return Err(err);
                     }
                 }
             };

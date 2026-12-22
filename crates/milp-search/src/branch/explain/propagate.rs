@@ -68,42 +68,48 @@ fn run_kernel_propagation_pass(
         .metrics
         .record_phase_elapsed(metrics::Phase::PropagationConflict, prop_before, clock);
 
-    if let propagation::PropagateOutcome::Conflict {
-        constraint,
-        witness,
-    } = outcome
-    {
-        let learn_before = clock.spent_sub_ticks();
-        if let Some(clauses) = st.engine.clauses.as_deref_mut()
-            && let Some((conf_lits, tainted)) = super::explain_propagation_conflict(
-                &st.ctx.problems.kernel_model,
-                Some(&st.ctx.problems.structure),
-                st.engine.trail,
-                constraint,
-                witness,
-            )
-        {
-            let scope = tainted.then_some(validity::Validity::below(st.node.id));
-            learn::ConflictAnalyzer::record_conflict_with_scope(
-                (st.ctx, st.node, st.bounds.mip),
-                &conf_lits,
-                scope,
-                st.engine.trail,
-                clauses,
-                learn::ConflictRecordingTargets {
-                    metrics: st.output.metrics,
-                    pseudocosts: st.output.pseudocosts,
-                    learned_clauses: st.output.learned_clauses,
-                },
+    match outcome {
+        propagation::PropagateOutcome::Consistent { .. }
+        | propagation::PropagateOutcome::BudgetExpired { .. } => {}
+        propagation::PropagateOutcome::Invariant(err) => {
+            return Err(branch::BranchError::Invariant(err));
+        }
+        propagation::PropagateOutcome::Conflict {
+            constraint,
+            witness,
+        } => {
+            let learn_before = clock.spent_sub_ticks();
+            if let Some(clauses) = st.engine.clauses.as_deref_mut()
+                && let Some((conf_lits, tainted)) = super::explain_propagation_conflict(
+                    &st.ctx.problems.kernel_model,
+                    Some(&st.ctx.problems.structure),
+                    st.engine.trail,
+                    constraint,
+                    witness,
+                )
+            {
+                let scope = tainted.then_some(validity::Validity::below(st.node.id));
+                learn::ConflictAnalyzer::record_conflict_with_scope(
+                    (st.ctx, st.node, st.bounds.mip),
+                    &conf_lits,
+                    scope,
+                    st.engine.trail,
+                    clauses,
+                    learn::ConflictRecordingTargets {
+                        metrics: st.output.metrics,
+                        pseudocosts: st.output.pseudocosts,
+                        learned_clauses: st.output.learned_clauses,
+                    },
+                    clock,
+                );
+            }
+            st.output.metrics.record_phase_elapsed(
+                metrics::Phase::PropagationConflict,
+                learn_before,
                 clock,
             );
+            return Ok(false);
         }
-        st.output.metrics.record_phase_elapsed(
-            metrics::Phase::PropagationConflict,
-            learn_before,
-            clock,
-        );
-        return Ok(false);
     }
 
     trail::sync_trail_entries_to_lp(
@@ -326,6 +332,11 @@ pub fn propagate_remaining_fixpoints(
             {
                 return Ok(false);
             }
+            conflict::ConflictPropOutcome::Invariant(err) => {
+                return Err(branch::BranchError::Invariant(err));
+            }
+            conflict::ConflictPropOutcome::Consistent { .. }
+            | conflict::ConflictPropOutcome::BudgetExpired { .. } => {}
             _ => {}
         }
     }
@@ -379,6 +390,9 @@ pub fn propagate_remaining_fixpoints(
             );
 
             match obj_out {
+                propagation::PropagateOutcome::Invariant(err) => {
+                    return Err(branch::BranchError::Invariant(err));
+                }
                 propagation::PropagateOutcome::Conflict { .. } => return Ok(false),
                 propagation::PropagateOutcome::Consistent { applied }
                 | propagation::PropagateOutcome::BudgetExpired { applied } => {

@@ -18,23 +18,21 @@ pub(super) struct WorkingSolveInput<'a> {
 }
 
 /// Completes fixed integers on `lp`, temporarily switching objective when `km` has multiple
-/// levels and `lp.mark()` changes (as `LpSession` exposes no active-objective getter).
+/// levels and `lp.active_objective_slot()` does not already match `input.active_slot`.
 pub(super) fn run_on_working_lp(
     lp: &mut session::LpSession,
     input: WorkingSolveInput<'_>,
     clk: &mut clock::DetClock,
 ) -> Result<completion_working::WorkingCompletion, heur::HeurError> {
     let mut obj_mark = None;
-    if input.km.levels().len() > 1 {
+    if input.km.levels().len() > 1 && lp.active_objective_slot() != Some(input.active_slot) {
         let mark = lp.mark();
         lp.activate_objective(input.active_slot)?;
-        if lp.mark() != mark {
-            clk.record(
-                clock::CounterFamily::Setup,
-                u64::try_from(input.km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
-            );
-            obj_mark = Some(mark);
-        }
+        clk.record(
+            clock::CounterFamily::Setup,
+            u64::try_from(input.km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
+        );
+        obj_mark = Some(mark);
     }
     let done_res = completion_working::complete_on_working_lp(
         lp,
@@ -169,6 +167,34 @@ mod tests {
         assert!(
             switch_setup >= same_setup.saturating_add(2),
             "expected switch+undo Setup charge (switch={switch_setup}, same={same_setup})"
+        );
+        assert_eq!(lp.active_objective_slot(), Some(0));
+
+        // When slot 1 is already active, run_on_working_lp skips both switch and undo.
+        lp.activate_objective(1).expect("pre-switch");
+        let mut clk_pre =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let pre_res = super::run_on_working_lp(
+            &mut lp,
+            super::WorkingSolveInput {
+                km: &km,
+                active_slot: 1,
+                fixed: &fixed,
+                budget,
+                warm: None,
+                cancel: None,
+            },
+            &mut clk_pre,
+        )
+        .expect("already active slot 1 ok");
+        assert!(matches!(
+            pre_res.status,
+            completion::CompletionStatus::OptimalExact { .. }
+        ));
+        assert_eq!(lp.active_objective_slot(), Some(1));
+        assert_eq!(
+            clk_pre.family_count(clock::CounterFamily::Setup),
+            same_setup
         );
     }
 

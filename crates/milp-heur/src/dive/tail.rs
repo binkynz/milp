@@ -74,6 +74,7 @@ fn try_fix_and_propagate_tail(
             propagation::PropagateOutcome::Consistent { .. } => TailStepOutcome::Consistent,
             propagation::PropagateOutcome::Conflict { .. } => TailStepOutcome::Conflict,
             propagation::PropagateOutcome::BudgetExpired { .. } => TailStepOutcome::BudgetExpired,
+            propagation::PropagateOutcome::Invariant(err) => return Err(err),
         },
     )
 }

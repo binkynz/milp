@@ -119,6 +119,7 @@ fn try_fix_shift_col(
             }
             FixStep::Holds
         }
+        propagation::PropagateOutcome::Invariant(err) => return Err(err),
     })
 }
 
