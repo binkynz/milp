@@ -19,29 +19,15 @@ pub(in crate::control::round) struct SelectedCutsOutcome {
     pub(in crate::control::round) error: Option<separator::CutError>,
 }
 
-pub(in crate::control::round) struct SelectionContext<'a> {
-    pub(in crate::control::round) active_cuts: &'a [separate::ActiveCutSnapshot<'a>],
-    pub(in crate::control::round) round_budget_work_cap: u64,
-}
-
 pub(in crate::control::round) fn select_and_insert_cuts(
     input: &super::super::CutRoundInput<'_>,
-    ctx: SelectionContext<'_>,
+    active_cuts: &[separate::ActiveCutSnapshot<'_>],
     raw_candidates: Vec<cut::Cut>,
     round_clock: &mut clock::DetClock,
     cut_pool: &mut pool::CutPool,
     controller: &scheduler::CutLoopController,
     work_spent: &mut u64,
 ) -> SelectedCutsOutcome {
-    let SelectionContext {
-        active_cuts,
-        round_budget_work_cap,
-    } = ctx;
-    let round_budget = separator::CutPassBudget::new(
-        input.budget.cuts_remaining,
-        input.budget.nnz_remaining,
-        round_budget_work_cap,
-    );
     let mut round_error: Option<separator::CutError> = None;
     let density = controller.density_control();
     let mut sel_settings = input.settings;
@@ -119,7 +105,7 @@ pub(in crate::control::round) fn select_and_insert_cuts(
     let mut pool_budget = separator::CutPassBudget::new(
         input.budget.cuts_remaining,
         input.budget.nnz_remaining,
-        round_budget.work_cap(),
+        input.budget.work_remaining,
     );
     let mut pool_sink =
         separator::PoolCutSink::new(cut_pool, &mut pool_budget, selected.accepted.len());

@@ -22,6 +22,11 @@ impl super::CutLoopController {
             .min(self.ledger.remaining_total_work)
     }
 
+    /// Returns separation work left in the loop ledger, before the running round is charged.
+    pub(super) const fn remaining_ledger_work(&self) -> u64 {
+        self.ledger.remaining_total_work
+    }
+
     /// Attaches a deterministic priority ordering over active cutting-plane families for the next
     /// round, filling any remaining canonical slots in default order.
     #[must_use]

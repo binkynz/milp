@@ -37,6 +37,10 @@ pub const SEPARATION_ORDER: [cut::SeparatorSlot; 9] = [
     cut::SeparatorSlot::Cglp,
 ];
 
+/// Candidates collected per LP cut slot, so every family runs before cross-family selection
+/// ranks the round.
+const CANDIDATE_SURPLUS: usize = 8;
+
 /// Separation pass result detailing accepted cuts, pooled handles, deterministic work, and
 /// per-family diagnostic counts.
 #[non_exhaustive]
@@ -795,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_round_enforces_cross_family_cut_and_nnz_budget() {
+    fn cut_round_caps_admission_while_every_family_offers_candidates() {
         use milp_model::kernel::cut;
 
         let mut b = builder::Builder::new();
@@ -864,11 +868,25 @@ mod tests {
             &mut det,
         );
         let total_generated: usize = out.generated_by_family.iter().copied().flatten().sum();
+        let offering = out
+            .generated_by_family
+            .iter()
+            .copied()
+            .flatten()
+            .filter(|&n| n > 0)
+            .count();
         assert!(
-            total_generated <= 1,
-            "shared round budget must cap total emitted candidates across families to 1, got {total_generated}: {:?}",
+            total_generated <= super::CANDIDATE_SURPLUS,
+            "candidates exceed the round surplus: {:?}",
             out.generated_by_family
         );
-        assert!(out.accepted.len() <= 1);
+        assert!(
+            offering > 1,
+            "one family consumed the whole round: {:?}",
+            out.generated_by_family
+        );
+        let accepted_nnz: usize = out.accepted.iter().map(cut::Cut::support).sum();
+        assert_eq!(out.accepted.len(), 1);
+        assert!(accepted_nnz <= 16);
     }
 }

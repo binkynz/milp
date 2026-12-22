@@ -2,6 +2,7 @@
 //! pool selection phases for [`super::CutRound`].
 
 pub(super) mod classify;
+pub(super) mod families;
 pub(super) mod select;
 
 use milp_core::clock;
