@@ -18,6 +18,7 @@ pub mod select;
 use crate::settings;
 
 mod index;
+mod mutate;
 mod sync;
 
 /// Converts a pool slot index into its canonical [`row_origin::RowRef`].
@@ -296,19 +297,6 @@ impl CutPool {
         self.meta.active_count == 0
     }
 
-    /// Evicts all live entries while preserving configured pool capacity and slot generations.
-    pub fn clear(&mut self) {
-        if self.meta.active_count == 0 {
-            self.residency.dormant_cursor = 0;
-            return;
-        }
-        let live_refs: Vec<row_origin::RowRef> = self.iter().map(|entry| entry.row_ref).collect();
-        for rref in live_refs {
-            let _ = self.remove(rref);
-        }
-        self.residency.dormant_cursor = 0;
-    }
-
     /// Returns the next monotonic generation identifier that will be issued.
     #[must_use]
     pub const fn current_generation(&self) -> u64 {
@@ -325,209 +313,6 @@ impl CutPool {
     #[must_use]
     pub fn total_accepted(&self) -> u64 {
         self.meta.accepted_by_slot.iter().copied().sum()
-    }
-
-    /// Inserts `new_cut` into the pool, deduplicating identical cuts and bumping the slot
-    /// generation counter. Returns `None` if pool capacity is exhausted after purging aged entries.
-    pub fn insert(&mut self, new_cut: cut::Cut) -> Option<StampedRowRef> {
-        self.insert_with_mode(new_cut, InsertAcceptanceMode::Accepted)
-    }
-
-    /// Inserts an unselected valid inequality as [`PoolEntryState::Dormant`] without incrementing
-    /// accepted-family history counters.
-    pub fn insert_dormant(&mut self, new_cut: cut::Cut) -> Option<StampedRowRef> {
-        self.insert_with_mode(new_cut, InsertAcceptanceMode::UnselectedDormant)
-    }
-
-    fn insert_with_mode(
-        &mut self,
-        new_cut: cut::Cut,
-        mode: InsertAcceptanceMode,
-    ) -> Option<StampedRowRef> {
-        let digest = new_cut.hash().digest;
-        if let Some(bucket) = self.digests.by_digest.get(&digest) {
-            for &slot_idx in bucket {
-                let slot_usize = usize::try_from(slot_idx).unwrap_or(usize::MAX);
-                if let Some(slot) = self.slots.get_mut(slot_usize)
-                    && let Some(entry) = &slot.entry
-                    && entry.cut.terms() == new_cut.terms()
-                    && entry.cut.upper() == new_cut.upper()
-                    && entry.cut.validity() == new_cut.validity()
-                {
-                    let stamped = StampedRowRef::new(entry.row_ref, entry.generation);
-                    if mode == InsertAcceptanceMode::Accepted
-                        && slot.acceptance == InsertAcceptanceMode::UnselectedDormant
-                    {
-                        slot.acceptance = InsertAcceptanceMode::Accepted;
-                        let cut_slot_idx =
-                            usize::try_from(new_cut.slot().bit()).unwrap_or(usize::MAX);
-                        if let Some(cell) = self.meta.accepted_by_slot.get_mut(cut_slot_idx) {
-                            *cell = cell.saturating_add(1);
-                        }
-                    }
-                    return Some(stamped);
-                }
-            }
-        }
-
-        if self.meta.active_count >= self.meta.capacity {
-            let _ = self.purge_oldest(1);
-            if self.meta.active_count >= self.meta.capacity {
-                return None;
-            }
-        }
-
-        let slot_gen = self.bump_generation();
-        let slot_u32 = if let Some(reused) = self.free_slots.pop() {
-            reused
-        } else {
-            let next = u32::try_from(self.slots.len()).ok()?;
-            self.slots.push(PoolSlot {
-                entry: None,
-                generation: slot_gen,
-                index_pos: 0,
-                reusable_pos: None,
-                acceptance: mode,
-            });
-            next
-        };
-        let slot_usize = usize::try_from(slot_u32).ok()?;
-        let row_ref = pool_row_ref(slot_u32);
-        let cut_nnz = new_cut.support();
-        if mode == InsertAcceptanceMode::Accepted {
-            let cut_slot_idx = usize::try_from(new_cut.slot().bit()).unwrap_or(usize::MAX);
-            if let Some(cell) = self.meta.accepted_by_slot.get_mut(cut_slot_idx) {
-                *cell = cell.saturating_add(1);
-            }
-        }
-        let dormant_pos = self.residency.dormant_ids.len();
-        self.residency.dormant_ids.push(slot_u32);
-        {
-            let slot_ref = self.slots.get_mut(slot_usize)?;
-            slot_ref.generation = slot_gen;
-            slot_ref.index_pos = dormant_pos;
-            slot_ref.reusable_pos = None;
-            slot_ref.acceptance = mode;
-            slot_ref.entry = Some(PoolEntry {
-                cut: Arc::new(new_cut),
-                row_ref,
-                generation: slot_gen,
-                age: 0,
-                sticky: false,
-                activations: 1,
-                state: PoolEntryState::Dormant,
-            });
-        }
-        self.digests
-            .by_digest
-            .entry(digest)
-            .or_default()
-            .push(slot_u32);
-        self.meta.active_count = self.meta.active_count.saturating_add(1);
-        self.residency.dormant_nnz = self.residency.dormant_nnz.saturating_add(cut_nnz);
-
-        Some(StampedRowRef::new(row_ref, slot_gen))
-    }
-
-    /// Replaces or tightens an existing pool slot in place, bumping its monotonic generation so
-    /// cached worker copies detect the updated inequality cleanly while preserving active/dormant
-    /// index membership.
-    pub fn update_in_place(
-        &mut self,
-        row_ref: row_origin::RowRef,
-        updated: cut::Cut,
-    ) -> Option<StampedRowRef> {
-        let row_origin::RowRef::Pool(pool_ref) = row_ref else {
-            return None;
-        };
-        let slot_u32 = pool_ref.get();
-        let slot_usize = usize::try_from(slot_u32).ok()?;
-        let new_gen = self.bump_generation();
-        let new_digest = updated.hash().digest;
-        let new_nnz = updated.support();
-        let old_digest;
-        let old_nnz;
-        let state;
-        {
-            let slot = self.slots.get_mut(slot_usize)?;
-            let entry = slot.entry.as_mut()?;
-            old_digest = entry.cut.hash().digest;
-            old_nnz = entry.cut.support();
-            state = entry.state;
-            entry.cut = Arc::new(updated);
-            entry.generation = new_gen;
-            entry.age = 0;
-            slot.generation = new_gen;
-        }
-        match state {
-            PoolEntryState::ActiveInLp => {
-                self.residency.active_nnz = self
-                    .residency
-                    .active_nnz
-                    .saturating_sub(old_nnz)
-                    .saturating_add(new_nnz);
-            }
-            PoolEntryState::Dormant => {
-                self.residency.dormant_nnz = self
-                    .residency
-                    .dormant_nnz
-                    .saturating_sub(old_nnz)
-                    .saturating_add(new_nnz);
-            }
-        }
-        index::digest_map_remove(&mut self.digests.by_digest, old_digest, slot_u32);
-        self.digests
-            .by_digest
-            .entry(new_digest)
-            .or_default()
-            .push(slot_u32);
-        if state == PoolEntryState::ActiveInLp {
-            index::digest_map_remove(&mut self.digests.active_by_digest, old_digest, slot_u32);
-            self.digests
-                .active_by_digest
-                .entry(new_digest)
-                .or_default()
-                .push(slot_u32);
-        }
-
-        Some(StampedRowRef::new(row_ref, new_gen))
-    }
-
-    /// Evicts `row_ref` from the pool, leaving its slot generation intact for later reuse detection.
-    pub fn remove(&mut self, row_ref: row_origin::RowRef) -> Option<cut::Cut> {
-        let row_origin::RowRef::Pool(pool_ref) = row_ref else {
-            return None;
-        };
-        let slot_u32 = pool_ref.get();
-        let slot_usize = usize::try_from(slot_u32).ok()?;
-        let (entry, index_pos, reusable_pos) = {
-            let slot = self.slots.get_mut(slot_usize)?;
-            let entry = slot.entry.take()?;
-            let rpos = slot.reusable_pos.take();
-            (entry, slot.index_pos, rpos)
-        };
-        self.detach_index(entry.state, index_pos);
-        if let Some(rpos) = reusable_pos {
-            self.detach_reusable_dormant(rpos);
-        }
-        let nnz = entry.cut.support();
-        match entry.state {
-            PoolEntryState::ActiveInLp => {
-                self.residency.active_nnz = self.residency.active_nnz.saturating_sub(nnz);
-            }
-            PoolEntryState::Dormant => {
-                self.residency.dormant_nnz = self.residency.dormant_nnz.saturating_sub(nnz);
-            }
-        }
-        let digest = entry.cut.hash().digest;
-        index::digest_map_remove(&mut self.digests.by_digest, digest, slot_u32);
-        if entry.state == PoolEntryState::ActiveInLp {
-            index::digest_map_remove(&mut self.digests.active_by_digest, digest, slot_u32);
-        }
-        self.free_slots.push(slot_u32);
-        self.meta.active_count = self.meta.active_count.saturating_sub(1);
-
-        Some(Arc::unwrap_or_clone(entry.cut))
     }
 
     /// Returns the stored [`PoolEntry`] for `row_ref`, if still live.
@@ -807,5 +592,169 @@ mod tests {
                 .len(),
             synced_before.saturating_add(1)
         );
+    }
+
+    #[test]
+    fn clear_resets_all_indices_preserves_generations_and_exact_free_slot_order() {
+        use milp_core::problem::objective;
+
+        let mut cut_pool = pool::CutPool::with_capacity(8);
+        // Clearing an already-empty pool is a no-op and resets dormant_cursor.
+        cut_pool.clear();
+        assert!(cut_pool.is_empty());
+        assert_eq!(cut_pool.total_nnz(), 0);
+        assert_eq!(cut_pool.current_generation(), 1);
+
+        let x0 = column::Id::new(0);
+        let x1 = column::Id::new(1);
+        let x2 = column::Id::new(2);
+        let r0 = cut_pool
+            .insert(dummy_cut(cut::SeparatorSlot::Mir, x0, 1))
+            .expect("r0");
+        let r1 = cut_pool
+            .insert(dummy_cut(cut::SeparatorSlot::Flow, x1, 2))
+            .expect("r1");
+        let r2 = cut_pool
+            .insert(dummy_cut(cut::SeparatorSlot::Knapsack, x2, 3))
+            .expect("r2");
+        let r3 = cut_pool
+            .insert(dummy_cut(cut::SeparatorSlot::Clique, x0, 4))
+            .expect("r3");
+        // Make r0 active, r1 reusable-dormant (activated then marked dormant), r2 removed (in
+        // free_slots before clear), and r3 plain dormant.
+        cut_pool.mark_active(r0.row_ref);
+        cut_pool.mark_active(r1.row_ref);
+        cut_pool.mark_dormant(r1.row_ref);
+        cut_pool.mark_sticky(r1.row_ref);
+        let r1_digest = cut_pool.entry(r1.row_ref).expect("r1").cut().hash().digest;
+        let r0_digest = cut_pool.entry(r0.row_ref).expect("r0").cut().hash().digest;
+        assert!(cut_pool.remove(r2.row_ref).is_some());
+        let _ = cut_pool.probe_violated_budgeted(
+            &[10.0, 10.0, 10.0],
+            objective::LevelId::new(0),
+            None,
+            1e-4,
+            4,
+            1,
+        );
+        let gen_before_clear = cut_pool.current_generation();
+        assert_eq!(cut_pool.len(), 3);
+        assert_eq!(cut_pool.active_len(), 1);
+        assert_eq!(cut_pool.dormant_len(), 2);
+        assert_eq!(cut_pool.reusable_dormant_len(), 1);
+        assert_eq!(cut_pool.total_nnz(), 3);
+
+        // Snapshot expected LIFO free_slots order: pre-existing [slot 2] + cleared live slots in
+        // ascending order [slot 0, slot 1, slot 3], popped LIFO => [3, 1, 0, 2].
+        cut_pool.clear();
+        assert!(cut_pool.is_empty());
+        assert_eq!(cut_pool.len(), 0);
+        assert_eq!(cut_pool.active_len(), 0);
+        assert_eq!(cut_pool.dormant_len(), 0);
+        assert_eq!(cut_pool.reusable_dormant_len(), 0);
+        assert_eq!(cut_pool.active_nnz(), 0);
+        assert_eq!(cut_pool.dormant_nnz(), 0);
+        assert_eq!(cut_pool.total_nnz(), 0);
+        assert_eq!(cut_pool.residency.dormant_cursor, 0);
+        assert!(cut_pool.digests.by_digest.is_empty());
+        assert!(cut_pool.digests.active_by_digest.is_empty());
+        assert_eq!(cut_pool.entries_with_digest(r0_digest).count(), 0);
+        assert_eq!(cut_pool.entries_with_digest(r1_digest).count(), 0);
+        assert_eq!(cut_pool.active_entries_with_digest(r0_digest).count(), 0);
+        assert_eq!(cut_pool.current_generation(), gen_before_clear);
+        assert_eq!(cut_pool.capacity(), 8);
+        assert!(cut_pool.entry(r0.row_ref).is_none());
+        assert!(cut_pool.entry(r1.row_ref).is_none());
+        assert!(cut_pool.entry(r3.row_ref).is_none());
+        assert_eq!(cut_pool.slots.len(), 4);
+        assert!(cut_pool.slots.iter().all(|s| s.reusable_pos.is_none()));
+
+        let reused_order: Vec<_> = [
+            dummy_cut(cut::SeparatorSlot::Mir, x0, 10),
+            dummy_cut(cut::SeparatorSlot::Mir, x0, 11),
+            dummy_cut(cut::SeparatorSlot::Mir, x0, 12),
+            dummy_cut(cut::SeparatorSlot::Mir, x0, 13),
+        ]
+        .into_iter()
+        .map(|c| cut_pool.insert(c).expect("reused insert"))
+        .collect();
+        let expected_refs = [r3.row_ref, r1.row_ref, r0.row_ref, r2.row_ref];
+        let actual_refs: Vec<_> = reused_order.iter().map(|s| s.row_ref).collect();
+        assert_eq!(actual_refs, expected_refs);
+        assert!(
+            reused_order
+                .iter()
+                .all(|s| s.generation >= gen_before_clear)
+        );
+    }
+
+    #[test]
+    fn purge_oldest_handles_zero_single_and_multi_with_sticky_dormant_and_tie_breaking() {
+        let x0 = column::Id::new(0);
+        let x1 = column::Id::new(1);
+        let x2 = column::Id::new(2);
+
+        let build_pool = || {
+            let mut p = pool::CutPool::with_capacity(8);
+            // Slot 0: sticky dormant aged twice (must never be evicted).
+            let s0 = p
+                .insert(dummy_cut(cut::SeparatorSlot::Mir, x0, 1))
+                .expect("s0");
+            p.mark_sticky(s0.row_ref);
+            // Slot 1: active aged twice (dormant must be evicted before active).
+            let s1 = p
+                .insert(dummy_cut(cut::SeparatorSlot::Flow, x1, 2))
+                .expect("s1");
+            p.mark_active(s1.row_ref);
+            assert_eq!(p.age_and_purge(100, |_| true), 0);
+            // Slot 2: dormant aged once (ties with slot 3; lower RowRef evicted first).
+            let s2 = p
+                .insert(dummy_cut(cut::SeparatorSlot::Knapsack, x2, 3))
+                .expect("s2");
+            // Slot 3: dormant aged once (ties with slot 2; higher RowRef).
+            let s3 = p
+                .insert(dummy_cut(cut::SeparatorSlot::Clique, x0, 4))
+                .expect("s3");
+            assert_eq!(p.age_and_purge(100, |_| true), 0);
+            // Slot 4: fresh dormant age 0.
+            let s4 = p
+                .insert(dummy_cut(cut::SeparatorSlot::ZeroHalf, x1, 5))
+                .expect("s4");
+            (p, [s0, s1, s2, s3, s4])
+        };
+
+        // target == 0 removes nothing.
+        let (mut p0, _) = build_pool();
+        assert_eq!(p0.purge_oldest(0), 0);
+        assert_eq!(p0.len(), 5);
+
+        // target == 1 fast path must match target == 2's first victim across sticky exclusion,
+        // dormant-before-active, age ordering, and RowRef tie-breaking.
+        let (mut p1, [s0, s1, s2, s3, s4]) = build_pool();
+        assert_eq!(p1.purge_oldest(1), 1);
+        assert!(p1.entry(s2.row_ref).is_none(), "oldest lowest-slot dormant");
+        assert!(p1.entry(s0.row_ref).is_some(), "sticky kept");
+        assert!(p1.entry(s1.row_ref).is_some(), "active kept over dormant");
+        assert!(p1.entry(s3.row_ref).is_some(), "higher RowRef tie kept");
+        assert!(p1.entry(s4.row_ref).is_some(), "younger dormant kept");
+
+        // Next target == 1 evicts s3, then s4, then active s1, never sticky s0.
+        assert_eq!(p1.purge_oldest(1), 1);
+        assert!(p1.entry(s3.row_ref).is_none());
+        assert_eq!(p1.purge_oldest(1), 1);
+        assert!(p1.entry(s4.row_ref).is_none());
+        assert_eq!(p1.purge_oldest(1), 1);
+        assert!(p1.entry(s1.row_ref).is_none());
+        assert_eq!(p1.purge_oldest(1), 0);
+        assert!(p1.entry(s0.row_ref).is_some());
+
+        // Multi-target purge follows exact same order.
+        let (mut p2, [m0, m1, m2, m3, m4]) = build_pool();
+        assert_eq!(p2.purge_oldest(2), 2);
+        assert!(p2.entry(m2.row_ref).is_none());
+        assert!(p2.entry(m3.row_ref).is_none());
+        assert!(p2.entry(m0.row_ref).is_some());
+        assert!(p2.entry(m1.row_ref).is_some());
+        assert!(p2.entry(m4.row_ref).is_some());
     }
 }

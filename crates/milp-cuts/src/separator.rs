@@ -9,21 +9,19 @@ use std::fmt;
 
 use milp_core::{clock, row_origin};
 use milp_model::ablation;
-use milp_model::kernel::{cut, cut_proof as cp, enum_table};
+use milp_model::kernel::{cut, cut_proof as cp};
 use milp_model::policy;
 
 use crate::control::round;
 use crate::env as separate;
-use crate::families::cglp;
-use crate::families::clique;
-use crate::families::flow;
-use crate::families::gomory;
-use crate::families::implied;
-use crate::families::knapsack;
-use crate::families::mir;
-use crate::families::strong_cg;
-use crate::families::zerohalf;
 use crate::pool;
+
+mod builtins;
+
+pub use self::builtins::{
+    CglpSeparator, CliqueSeparator, FlowSeparator, GomorySeparator, ImpliedSeparator,
+    KnapsackSeparator, MirSeparator, StrongCgSeparator, ZeroHalfSeparator, builtin_separators,
+};
 
 /// Pipeline phase classifying when a cutting-plane separator executes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -429,209 +427,6 @@ pub trait CutSeparator {
         sink: &mut dyn CutSink,
         clock: &mut clock::DetClock,
     ) -> Result<SeparatorOutcome, CutError>;
-}
-
-fn dispatch_separator(
-    budget: &mut CutPassBudget,
-    sink: &mut dyn CutSink,
-    clock: &mut clock::DetClock,
-    run_fn: impl FnOnce() -> separate::SeparationResult,
-) -> Result<SeparatorOutcome, CutError> {
-    if budget.exhausted() {
-        return Ok(SeparatorOutcome {
-            emitted_cuts: 0,
-            emitted_nnz: 0,
-            raw_work: 0,
-            work_sub_ticks: 0,
-            status: separate::SeparationStatus::Completed,
-        });
-    }
-    let frame_cap = budget.work_cap();
-    let mut fam_frame = clock.push_frame_sub_ticks(frame_cap);
-    let res = run_fn();
-    let f_clk = fam_frame.clock_mut();
-    let raw_work = res.work;
-    f_clk.record(clock::CounterFamily::Cut, raw_work);
-    let work_sub_ticks = f_clk
-        .weights()
-        .charge_for(clock::CounterFamily::Cut, raw_work);
-    let _ = fam_frame.finish();
-    budget.consume_work(work_sub_ticks);
-
-    let mut emitted_cuts = 0_usize;
-    let mut emitted_nnz = 0_usize;
-    for candidate in res.cuts {
-        let nnz = candidate.support();
-        if nnz == 0 {
-            return Err(CutError::InvalidCut("separator emitted empty cut"));
-        }
-        if !budget.can_accept_cut(nnz) {
-            continue;
-        }
-        if sink.push_cut(candidate)? {
-            budget.consume_cut(nnz);
-            emitted_cuts = emitted_cuts.saturating_add(1);
-            emitted_nnz = emitted_nnz.saturating_add(nnz);
-        }
-    }
-
-    Ok(SeparatorOutcome {
-        emitted_cuts,
-        emitted_nnz,
-        raw_work,
-        work_sub_ticks,
-        status: res.status,
-    })
-}
-
-macro_rules! define_base_separator {
-    ($name:ident, $doc:literal, $family:expr, $phase:expr, $func:path) => {
-        #[doc = $doc]
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct $name;
-
-        impl CutSeparator for $name {
-            fn family(&self) -> ablation::CutFamily {
-                $family
-            }
-
-            fn phase(&self) -> CutPhase {
-                $phase
-            }
-
-            fn separate(
-                &self,
-                view: &mut SeparatorView<'_, '_, '_, '_>,
-                budget: &mut CutPassBudget,
-                sink: &mut dyn CutSink,
-                clock: &mut clock::DetClock,
-            ) -> Result<SeparatorOutcome, CutError> {
-                let env = view.env;
-                let bases = view.bases;
-                dispatch_separator(budget, sink, clock, || $func(env, bases))
-            }
-        }
-    };
-}
-
-define_base_separator!(
-    KnapsackSeparator,
-    "Lifted 0-1 knapsack cover [`CutSeparator`].",
-    ablation::CutFamily::Knapsack,
-    CutPhase::Structural,
-    knapsack::separate
-);
-define_base_separator!(
-    MirSeparator,
-    "Complemented mixed-integer rounding [`CutSeparator`].",
-    ablation::CutFamily::Mir,
-    CutPhase::Aggregation,
-    mir::separate
-);
-define_base_separator!(
-    CliqueSeparator,
-    "Violated binary clique [`CutSeparator`].",
-    ablation::CutFamily::Clique,
-    CutPhase::Structural,
-    clique::separate
-);
-define_base_separator!(
-    ZeroHalfSeparator,
-    "Mod-2 `{0, 1/2}` Chvatal-Gomory [`CutSeparator`].",
-    ablation::CutFamily::ZeroHalf,
-    CutPhase::Aggregation,
-    zerohalf::separate
-);
-define_base_separator!(
-    FlowSeparator,
-    "Lifted generalized flow cover [`CutSeparator`].",
-    ablation::CutFamily::Flow,
-    CutPhase::Structural,
-    flow::separate
-);
-define_base_separator!(
-    StrongCgSeparator,
-    "Strong Chvatal-Gomory rank-1 [`CutSeparator`].",
-    ablation::CutFamily::StrongCg,
-    CutPhase::Aggregation,
-    strong_cg::separate
-);
-define_base_separator!(
-    ImpliedSeparator,
-    "Implication and GUB-implied variable-bound [`CutSeparator`].",
-    ablation::CutFamily::Implied,
-    CutPhase::Structural,
-    implied::separate
-);
-define_base_separator!(
-    CglpSeparator,
-    "Localized lift-and-project disjunctive CGLP [`CutSeparator`].",
-    ablation::CutFamily::Cglp,
-    CutPhase::Disjunctive,
-    cglp::separate
-);
-
-/// Gomory mixed-integer tableau [`CutSeparator`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GomorySeparator;
-
-impl CutSeparator for GomorySeparator {
-    fn family(&self) -> ablation::CutFamily {
-        ablation::CutFamily::Gomory
-    }
-
-    fn phase(&self) -> CutPhase {
-        CutPhase::Tableau
-    }
-
-    fn separate(
-        &self,
-        view: &mut SeparatorView<'_, '_, '_, '_>,
-        budget: &mut CutPassBudget,
-        sink: &mut dyn CutSink,
-        clock: &mut clock::DetClock,
-    ) -> Result<SeparatorOutcome, CutError> {
-        let env = view.env;
-        let tableau = view.tableau.as_mut();
-        dispatch_separator(budget, sink, clock, || {
-            if let Some(tab) = tableau {
-                gomory::separate_session(tab.session, tab.mapping, env)
-            } else {
-                separate::SeparationResult::completed(Vec::new(), 0)
-            }
-        })
-    }
-}
-
-static KNAPSACK_SEP: KnapsackSeparator = KnapsackSeparator;
-static MIR_SEP: MirSeparator = MirSeparator;
-static CLIQUE_SEP: CliqueSeparator = CliqueSeparator;
-static ZEROHALF_SEP: ZeroHalfSeparator = ZeroHalfSeparator;
-static FLOW_SEP: FlowSeparator = FlowSeparator;
-static STRONG_CG_SEP: StrongCgSeparator = StrongCgSeparator;
-static GOMORY_SEP: GomorySeparator = GomorySeparator;
-static IMPLIED_SEP: ImpliedSeparator = ImpliedSeparator;
-static CGLP_SEP: CglpSeparator = CglpSeparator;
-
-/// Returns the dense [`enum_table::EnumTable`] mapping every [`ablation::CutFamily`] to its
-/// canonical [`CutSeparator`] implementation in index order.
-#[must_use]
-pub const fn builtin_separators() -> enum_table::EnumTable<
-    ablation::CutFamily,
-    &'static dyn CutSeparator,
-    { ablation::CutFamily::COUNT },
-> {
-    enum_table::EnumTable::new([
-        &KNAPSACK_SEP,
-        &MIR_SEP,
-        &CLIQUE_SEP,
-        &ZEROHALF_SEP,
-        &FLOW_SEP,
-        &STRONG_CG_SEP,
-        &GOMORY_SEP,
-        &IMPLIED_SEP,
-        &CGLP_SEP,
-    ])
 }
 
 #[cfg(test)]

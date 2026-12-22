@@ -4,13 +4,14 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use milp_core::domain;
-use milp_core::problem::{column, constraint};
+use milp_core::problem::column;
 use milp_core::space::validity;
 use milp_model::kernel::cut_proof;
 use milp_model::kernel::structure;
 
 use crate::env as separate;
+
+mod build;
 
 #[derive(Clone, Debug)]
 pub(super) struct VarBoundLink {
@@ -25,18 +26,27 @@ pub(super) struct VarBoundLink {
 }
 
 #[derive(Default)]
-pub(super) struct VarBoundsIndex {
-    by_col: BTreeMap<column::Id, Vec<VarBoundLink>>,
+enum SpanIndex {
+    #[default]
+    Empty,
+    Dense(Vec<(usize, usize)>),
+    Sparse(Vec<(column::Id, usize, usize)>),
 }
 
-struct BoundRecord {
+#[derive(Default)]
+pub(super) struct VarBoundsIndex {
+    links: Vec<VarBoundLink>,
+    spans: SpanIndex,
+}
+
+struct BoundRecord<'a> {
     col: column::Id,
     lit: structure::BinaryLiteral,
     lo: i128,
     hi: i128,
     scope: validity::Validity,
-    rows: Vec<(cut_proof::RowPremise, i128)>,
-    cols: Vec<(cut_proof::ColumnPremise, i128)>,
+    rows: &'a [(cut_proof::RowPremise, i128)],
+    cols: &'a mut Vec<(cut_proof::ColumnPremise, i128)>,
 }
 
 impl VarBoundsIndex {
@@ -45,404 +55,34 @@ impl VarBoundsIndex {
         bases: &[separate::BaseInequality],
         work: &mut u64,
     ) -> Option<Self> {
-        let mut raw: BTreeMap<(column::Id, structure::BinaryLiteral), VarBoundLink> =
-            BTreeMap::new();
-        let build_budget = u64::try_from(u128::from(env.control.budget) * 3 / 5)
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let has_struct_imps = !env.model.structure.implications.edges().is_empty();
-        let base_vub_budget = build_budget;
-        let vub_budget = build_budget;
-        let imp_budget = if has_struct_imps {
-            u64::try_from(u128::from(build_budget) * 3 / 5)
-                .unwrap_or(u64::MAX)
-                .max(1)
-        } else {
-            0
-        };
-        let base_lookup =
-            separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases);
-
-        // 1. Structure binary-to-bound implications first (reserving >= 50% of build budget)
-        //    so probing-derived disaggregated VUBs/VLBs are never starved by large base scans.
-        for (idx, edge) in env.model.structure.implications.edges().iter().enumerate() {
-            if env.is_cancelled() {
-                return None;
-            }
-            if *work >= imp_budget {
-                break;
-            }
-            if idx.is_multiple_of(16) {
-                *work = work.saturating_add(1);
-            }
-            if edge.trigger.column == edge.implied.column
-                || !structure::is_valid_at(edge.validity, env.scope.level, env.scope.lineage)
-                || !separate::is_binary_column(
-                    env.model.problem,
-                    env.relaxation.col_sides,
-                    edge.trigger.column,
-                )
-            {
-                continue;
-            }
-            let Some((trig_col, trigger_one)) = separate::edge_implied_binary_trigger(edge) else {
-                continue;
-            };
-            let Some(sides) = env.relaxation.col_sides.get(edge.implied.column.slot()) else {
-                continue;
-            };
-            let mut scope = edge.validity;
-            let mut cols = Vec::new();
-            let imp_lit_pol = if trigger_one {
-                structure::BinaryPolarity::Zero
-            } else {
-                structure::BinaryPolarity::One
-            };
-            if !separate::is_global_binary_column(env.model.problem, trig_col) {
-                let Some(joined) =
-                    separate::join_validity(scope, env.scope.validity, env.scope.lineage)
-                else {
-                    continue;
-                };
-                scope = joined;
-                separate::push_local_binary_premises(
-                    env.model.problem,
-                    trig_col,
-                    trigger_one,
-                    1,
-                    &mut cols,
-                );
-            }
-            match edge.implied.side {
-                domain::Side::Upper => {
-                    if let Some(glob_u) = sides.exact_upper()
-                        && edge.implied.value < glob_u
-                    {
-                        if !separate::column_bound_is_global(
-                            env.model.problem,
-                            edge.implied.column,
-                            domain::Side::Upper,
-                            glob_u,
-                        ) {
-                            let Some(joined) = separate::join_validity(
-                                scope,
-                                env.scope.validity,
-                                env.scope.lineage,
-                            ) else {
-                                continue;
-                            };
-                            scope = joined;
-                        }
-                        cols.push((
-                            cut_proof::ColumnPremise::new(
-                                edge.implied.column,
-                                domain::Side::Upper,
-                                glob_u,
-                            ),
-                            1,
-                        ));
-                        let lit = structure::BinaryLiteral::new(trig_col, imp_lit_pol);
-                        if let Some((rows, joined)) =
-                            resolve_implication_rows(env, &base_lookup, edge.support, lit, scope)
-                        {
-                            record_vub(
-                                &mut raw,
-                                env,
-                                BoundRecord {
-                                    col: edge.implied.column,
-                                    lit,
-                                    lo: i128::from(edge.implied.value),
-                                    hi: i128::from(glob_u),
-                                    scope: joined,
-                                    rows,
-                                    cols,
-                                },
-                            );
-                        }
-                    }
-                }
-                domain::Side::Lower => {
-                    if let Some(glob_l) = sides.exact_lower()
-                        && edge.implied.value > glob_l
-                    {
-                        if !separate::column_bound_is_global(
-                            env.model.problem,
-                            edge.implied.column,
-                            domain::Side::Lower,
-                            glob_l,
-                        ) {
-                            let Some(joined) = separate::join_validity(
-                                scope,
-                                env.scope.validity,
-                                env.scope.lineage,
-                            ) else {
-                                continue;
-                            };
-                            scope = joined;
-                        }
-                        cols.push((
-                            cut_proof::ColumnPremise::new(
-                                edge.implied.column,
-                                domain::Side::Lower,
-                                glob_l,
-                            ),
-                            1,
-                        ));
-                        let lit = structure::BinaryLiteral::new(trig_col, imp_lit_pol.negated());
-                        if let Some((rows, joined)) =
-                            resolve_implication_rows(env, &base_lookup, edge.support, lit, scope)
-                        {
-                            record_vlb(
-                                &mut raw,
-                                env,
-                                BoundRecord {
-                                    col: edge.implied.column,
-                                    lit,
-                                    lo: i128::from(glob_l),
-                                    hi: i128::from(edge.implied.value),
-                                    scope: joined,
-                                    rows,
-                                    cols,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut local_derived: Option<crate::vub::DerivedVubIndex> = None;
-        if env.vlbs().is_none() {
-            let mut built = crate::vub::DerivedVubIndex::from_bases_budgeted(
-                env.model.problem,
-                env.relaxation.col_sides,
-                env.scope,
-                bases,
-                crate::vub::derive::DerivedWorkMeter::new(
-                    base_vub_budget,
-                    work,
-                    env.control.cancel,
-                ),
-            )?;
-            built.merge_vub_table_budgeted(
-                env.model.problem,
-                &env.model.structure.vubs,
-                base_vub_budget,
-                work,
-                env.control.cancel,
-            )?;
-            local_derived = Some(built);
-        }
-        let eff_env = match local_derived.as_ref() {
-            Some(idx) => env.with_derived_vubs(idx),
-            None => *env,
-        };
-        let env = &eff_env;
-
-        // 2. Read pre-indexed derived VLBs from `DerivedVubIndex`.
-        if let Some(vlb_table) = env.vlbs() {
-            let mut vlb_charged = 0_usize;
-            for vlb in crate::vub::iter_all_vubs(env.model.problem, vlb_table) {
-                if env.is_cancelled() {
-                    return None;
-                }
-                if *work >= base_vub_budget {
-                    break;
-                }
-                if !structure::is_valid_at(vlb.validity, env.scope.level, env.scope.lineage)
-                    || !separate::is_binary_column(
-                        env.model.problem,
-                        env.relaxation.col_sides,
-                        vlb.binary,
-                    )
-                {
-                    continue;
-                }
-                let (lit, lo, hi) = if vlb.factor > 0
-                    && let Some(l1) = vlb.offset.checked_add(vlb.factor)
-                {
-                    (
-                        structure::BinaryLiteral::new(vlb.binary, structure::BinaryPolarity::One),
-                        vlb.offset,
-                        l1,
-                    )
-                } else if vlb.factor < 0
-                    && let Some(l0) = vlb.offset.checked_add(vlb.factor)
-                {
-                    (
-                        structure::BinaryLiteral::new(vlb.binary, structure::BinaryPolarity::Zero),
-                        l0,
-                        vlb.offset,
-                    )
-                } else {
-                    continue;
-                };
-                if let Some(existing) = raw.get(&(vlb.variable, lit))
-                    && let Some((prev_0, prev_1)) = existing.vlb
-                    && prev_0 >= lo
-                    && prev_1 >= hi
-                {
-                    continue;
-                }
-                let Some((rows, row_val)) = env.derived_vlb_premise(*vlb) else {
-                    continue;
-                };
-                if rows.is_empty() {
-                    continue;
-                }
-                if vlb_charged.is_multiple_of(16) {
-                    *work = work.saturating_add(1);
-                }
-                vlb_charged = vlb_charged.saturating_add(1);
-                let mut cols = Vec::new();
-                let mut scope = vlb.validity;
-                if !separate::is_global_binary_column(env.model.problem, vlb.binary) {
-                    let Some(joined) =
-                        separate::join_validity(scope, env.scope.validity, env.scope.lineage)
-                    else {
-                        continue;
-                    };
-                    scope = joined;
-                    separate::push_local_binary_premises(
-                        env.model.problem,
-                        vlb.binary,
-                        vlb.factor > 0,
-                        vlb.factor.abs(),
-                        &mut cols,
-                    );
-                }
-                let Some(scope) = separate::join_validity(scope, row_val, env.scope.lineage) else {
-                    continue;
-                };
-                record_vlb(
-                    &mut raw,
-                    env,
-                    BoundRecord {
-                        col: vlb.variable,
-                        lit,
-                        lo,
-                        hi,
-                        scope,
-                        rows,
-                        cols,
-                    },
-                );
-            }
-        }
-
-        // 3. Structure and derived VUB entries (`var <= factor * bin + offset`).
-        for (idx, vub) in crate::vub::iter_all_vubs(env.model.problem, env.vubs()).enumerate() {
-            if env.is_cancelled() {
-                return None;
-            }
-            if *work >= vub_budget {
-                break;
-            }
-            if idx.is_multiple_of(8) {
-                *work = work.saturating_add(1);
-            }
-            if !structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
-                || !separate::is_binary_column(
-                    env.model.problem,
-                    env.relaxation.col_sides,
-                    vub.binary,
-                )
-            {
-                continue;
-            }
-            let (lit, lo, hi) = if vub.factor > 0
-                && let Some(u1) = vub.offset.checked_add(vub.factor)
-            {
-                (
-                    structure::BinaryLiteral::new(vub.binary, structure::BinaryPolarity::One),
-                    vub.offset,
-                    u1,
-                )
-            } else if vub.factor < 0
-                && let Some(u0) = vub.offset.checked_add(vub.factor)
-            {
-                (
-                    structure::BinaryLiteral::new(vub.binary, structure::BinaryPolarity::Zero),
-                    u0,
-                    vub.offset,
-                )
-            } else {
-                continue;
-            };
-            if let Some(existing) = raw.get(&(vub.variable, lit))
-                && let Some((prev_0, prev_1)) = existing.vub
-                && prev_0 <= lo
-                && prev_1 <= hi
-            {
-                continue;
-            }
-            let mut cols = Vec::new();
-            let mut scope = vub.validity;
-            if !separate::is_global_binary_column(env.model.problem, vub.binary) {
-                let Some(joined) =
-                    separate::join_validity(scope, env.scope.validity, env.scope.lineage)
-                else {
-                    continue;
-                };
-                scope = joined;
-                separate::push_local_binary_premises(
-                    env.model.problem,
-                    vub.binary,
-                    vub.factor < 0,
-                    vub.factor.abs(),
-                    &mut cols,
-                );
-            }
-            let found = env.derived_vub_premise(*vub);
-            let (rows, row_val) = match found {
-                Some((rows, row_val)) if !rows.is_empty() => (rows, row_val),
-                _ if !env.is_certified_vipr() => (Vec::new(), scope),
-                _ => continue,
-            };
-            let Some(scope) = separate::join_validity(scope, row_val, env.scope.lineage) else {
-                continue;
-            };
-            record_vub(
-                &mut raw,
-                env,
-                BoundRecord {
-                    col: vub.variable,
-                    lit,
-                    lo,
-                    hi,
-                    scope,
-                    rows,
-                    cols,
-                },
-            );
-        }
-
-        let mut grouped: Vec<(column::Id, Vec<VarBoundLink>)> = Vec::new();
-        for ((col, _), link) in raw {
-            match grouped.last_mut() {
-                Some((last_col, links)) if *last_col == col => links.push(link),
-                _ => grouped.push((col, vec![link])),
-            }
-        }
-
-        Some(Self {
-            by_col: grouped.into_iter().collect(),
-        })
+        Self::build_inner(env, bases, work)
     }
 
     pub(super) fn links(&self, col: column::Id) -> &[VarBoundLink] {
-        self.by_col.get(&col).map_or(&[], Vec::as_slice)
+        match &self.spans {
+            SpanIndex::Empty => &[],
+            SpanIndex::Dense(ranges) => ranges
+                .get(col.slot())
+                .and_then(|&(start, end)| self.links.get(start..end))
+                .unwrap_or(&[]),
+            SpanIndex::Sparse(entries) => entries
+                .binary_search_by_key(&col, |&(c, _, _)| c)
+                .ok()
+                .and_then(|idx| entries.get(idx))
+                .and_then(|&(_, start, end)| self.links.get(start..end))
+                .unwrap_or(&[]),
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.by_col.is_empty()
+        self.links.is_empty()
     }
 }
 
 fn record_vub(
     raw: &mut BTreeMap<(column::Id, structure::BinaryLiteral), VarBoundLink>,
     env: &separate::SeparationEnv<'_>,
-    rec: BoundRecord,
+    rec: BoundRecord<'_>,
 ) {
     if rec.hi <= rec.lo || rec.col == rec.lit.column {
         return;
@@ -460,46 +100,31 @@ fn record_vub(
     let Some(joined) = separate::join_validity(entry.validity, rec.scope, env.scope.lineage) else {
         return;
     };
-    match entry.vub {
+    let replace = match entry.vub {
         Some((prev_0, prev_1)) if prev_0 <= rec.lo && prev_1 <= rec.hi => {
-            if prev_0 == rec.lo
+            prev_0 == rec.lo
                 && prev_1 == rec.hi
                 && entry.vub_rows.is_empty()
                 && !rec.rows.is_empty()
-            {
-                entry.validity = joined;
-                entry.vub_rows = rec.rows;
-                entry.vub_cols = rec.cols;
-            }
         }
-        Some((prev_0, prev_1)) if rec.lo <= prev_0 && rec.hi <= prev_1 => {
-            entry.validity = joined;
-            entry.vub = Some((rec.lo, rec.hi));
-            entry.vub_rows = rec.rows;
-            entry.vub_cols = rec.cols;
-        }
-        Some((prev_0, prev_1)) => {
-            if prefers_incomparable(
-                (prev_0, prev_1),
-                !entry.vub_rows.is_empty(),
-                (rec.lo, rec.hi),
-                !rec.rows.is_empty(),
-                rec.lit,
-                env.relaxation.point,
-                true,
-            ) {
-                entry.validity = joined;
-                entry.vub = Some((rec.lo, rec.hi));
-                entry.vub_rows = rec.rows;
-                entry.vub_cols = rec.cols;
-            }
-        }
-        None => {
-            entry.validity = joined;
-            entry.vub = Some((rec.lo, rec.hi));
-            entry.vub_rows = rec.rows;
-            entry.vub_cols = rec.cols;
-        }
+        Some((prev_0, prev_1)) if rec.lo <= prev_0 && rec.hi <= prev_1 => true,
+        Some((prev_0, prev_1)) => prefers_incomparable(
+            (prev_0, prev_1),
+            !entry.vub_rows.is_empty(),
+            (rec.lo, rec.hi),
+            !rec.rows.is_empty(),
+            rec.lit,
+            env.relaxation.point,
+            true,
+        ),
+        None => true,
+    };
+    if replace {
+        entry.validity = joined;
+        entry.vub = Some((rec.lo, rec.hi));
+        entry.vub_rows.clear();
+        entry.vub_rows.extend_from_slice(rec.rows);
+        std::mem::swap(&mut entry.vub_cols, rec.cols);
     }
 }
 
@@ -551,7 +176,7 @@ fn prefers_incomparable(
 fn record_vlb(
     raw: &mut BTreeMap<(column::Id, structure::BinaryLiteral), VarBoundLink>,
     env: &separate::SeparationEnv<'_>,
-    rec: BoundRecord,
+    rec: BoundRecord<'_>,
 ) {
     if rec.hi <= rec.lo || rec.col == rec.lit.column {
         return;
@@ -569,68 +194,32 @@ fn record_vlb(
     let Some(joined) = separate::join_validity(entry.validity, rec.scope, env.scope.lineage) else {
         return;
     };
-    match entry.vlb {
+    let replace = match entry.vlb {
         Some((prev_0, prev_1)) if prev_0 >= rec.lo && prev_1 >= rec.hi => {
-            if prev_0 == rec.lo
+            prev_0 == rec.lo
                 && prev_1 == rec.hi
                 && entry.vlb_rows.is_empty()
                 && !rec.rows.is_empty()
-            {
-                entry.validity = joined;
-                entry.vlb_rows = rec.rows;
-                entry.vlb_cols = rec.cols;
-            }
         }
-        Some((prev_0, prev_1)) if rec.lo >= prev_0 && rec.hi >= prev_1 => {
-            entry.validity = joined;
-            entry.vlb = Some((rec.lo, rec.hi));
-            entry.vlb_rows = rec.rows;
-            entry.vlb_cols = rec.cols;
-        }
-        Some((prev_0, prev_1)) => {
-            if prefers_incomparable(
-                (prev_0, prev_1),
-                !entry.vlb_rows.is_empty(),
-                (rec.lo, rec.hi),
-                !rec.rows.is_empty(),
-                rec.lit,
-                env.relaxation.point,
-                false,
-            ) {
-                entry.validity = joined;
-                entry.vlb = Some((rec.lo, rec.hi));
-                entry.vlb_rows = rec.rows;
-                entry.vlb_cols = rec.cols;
-            }
-        }
-        None => {
-            entry.validity = joined;
-            entry.vlb = Some((rec.lo, rec.hi));
-            entry.vlb_rows = rec.rows;
-            entry.vlb_cols = rec.cols;
-        }
+        Some((prev_0, prev_1)) if rec.lo >= prev_0 && rec.hi >= prev_1 => true,
+        Some((prev_0, prev_1)) => prefers_incomparable(
+            (prev_0, prev_1),
+            !entry.vlb_rows.is_empty(),
+            (rec.lo, rec.hi),
+            !rec.rows.is_empty(),
+            rec.lit,
+            env.relaxation.point,
+            false,
+        ),
+        None => true,
+    };
+    if replace {
+        entry.validity = joined;
+        entry.vlb = Some((rec.lo, rec.hi));
+        entry.vlb_rows.clear();
+        entry.vlb_rows.extend_from_slice(rec.rows);
+        std::mem::swap(&mut entry.vlb_cols, rec.cols);
     }
-}
-
-fn resolve_implication_rows(
-    env: &separate::SeparationEnv<'_>,
-    base_lookup: &separate::SupportBaseLookup<'_>,
-    support: Option<constraint::Id>,
-    lit: structure::BinaryLiteral,
-    scope: validity::Validity,
-) -> Option<(Vec<(cut_proof::RowPremise, i128)>, validity::Validity)> {
-    if let Some(support_id) = support
-        && let Some((rows, sr_val)) = base_lookup.row_premises_from_support(env, support_id, &[lit])
-        && !rows.is_empty()
-    {
-        let joined = separate::join_validity(scope, sr_val, env.scope.lineage)?;
-        return Some((rows, joined));
-    }
-    if !env.is_certified_vipr() {
-        return Some((Vec::new(), scope));
-    }
-
-    None
 }
 
 #[cfg(test)]
@@ -1217,6 +806,8 @@ mod tests {
                     Box::new(vubs.iter())
                 };
                 for &(lo, hi, r) in vub_iter {
+                    let rows = prem(r);
+                    let mut cols = Vec::new();
                     super::record_vub(
                         &mut raw,
                         &env,
@@ -1226,8 +817,8 @@ mod tests {
                             lo,
                             hi,
                             scope: prob.validity(),
-                            rows: prem(r),
-                            cols: Vec::new(),
+                            rows: &rows,
+                            cols: &mut cols,
                         },
                     );
                 }
@@ -1238,6 +829,8 @@ mod tests {
                     Box::new(vlbs.iter())
                 };
                 for &(lo, hi, r) in vlb_iter {
+                    let rows = prem(r);
+                    let mut cols = Vec::new();
                     super::record_vlb(
                         &mut raw,
                         &env,
@@ -1247,8 +840,8 @@ mod tests {
                             lo,
                             hi,
                             scope: prob.validity(),
-                            rows: prem(r),
-                            cols: Vec::new(),
+                            rows: &rows,
+                            cols: &mut cols,
                         },
                     );
                 }
@@ -1277,6 +870,8 @@ mod tests {
                 Box::new(pair.iter())
             };
             for &(lo, hi, r) in iter {
+                let rows = prem(r);
+                let mut cols = Vec::new();
                 super::record_vub(
                     &mut raw,
                     &tie_env,
@@ -1286,8 +881,8 @@ mod tests {
                         lo,
                         hi,
                         scope: prob.validity(),
-                        rows: prem(r),
-                        cols: Vec::new(),
+                        rows: &rows,
+                        cols: &mut cols,
                     },
                 );
                 super::record_vlb(
@@ -1299,8 +894,8 @@ mod tests {
                         lo,
                         hi,
                         scope: prob.validity(),
-                        rows: prem(r),
-                        cols: Vec::new(),
+                        rows: &rows,
+                        cols: &mut cols,
                     },
                 );
             }
@@ -1313,6 +908,7 @@ mod tests {
 
         // Exact LP evaluation tie prefers non-empty proof premises over empty premises.
         let mut raw_prem = BTreeMap::new();
+        let mut empty_cols = Vec::new();
         super::record_vub(
             &mut raw_prem,
             &tie_env,
@@ -1322,10 +918,11 @@ mod tests {
                 lo: 2,
                 hi: 8,
                 scope: prob.validity(),
-                rows: Vec::new(),
-                cols: Vec::new(),
+                rows: &[],
+                cols: &mut empty_cols,
             },
         );
+        let row_a_prem = prem(row_a);
         super::record_vub(
             &mut raw_prem,
             &tie_env,
@@ -1335,12 +932,100 @@ mod tests {
                 lo: 0,
                 hi: 10,
                 scope: prob.validity(),
-                rows: prem(row_a),
-                cols: Vec::new(),
+                rows: &row_a_prem,
+                cols: &mut empty_cols,
             },
         );
         let entry_prem = raw_prem.get(&(x, lit)).expect("prem tie entry");
         assert_eq!(entry_prem.vub, Some((0, 10)));
         assert_eq!(entry_prem.vub_rows, prem(row_a));
+    }
+
+    #[test]
+    fn flow_vub_sparse_span_index_handles_hits_misses_and_multi_link_order() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        // >256 columns with only 2 linked columns so build_flat_index selects SpanIndex::Sparse.
+        let mut cols = Vec::with_capacity(300);
+        for _ in 0..300_usize {
+            cols.push(b.add_continuous(0, 100).unwrap());
+        }
+        let y0 = b.add_binary().unwrap();
+        let y1 = b.add_binary().unwrap();
+        let c_multi = cols.get(120).copied().expect("c_multi");
+        let c_single = cols.get(250).copied().expect("c_single");
+        let c_miss_before = cols.get(10).copied().expect("miss_before");
+        let c_miss_between = cols.get(180).copied().expect("miss_between");
+        let c_miss_after = cols.get(299).copied().expect("miss_after");
+
+        b.add_linear_domain(
+            vec![(c_multi, 1), (y1, -15)],
+            domain::Range::AtMost(0),
+            tag(0),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(c_multi, 1), (y0, -10)],
+            domain::Range::AtMost(0),
+            tag(1),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(c_single, 1), (y0, -20)],
+            domain::Range::AtMost(0),
+            tag(2),
+        )
+        .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(c_multi, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let derived = crate::vub::DerivedVubIndex::from_bases(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            None,
+            &bases,
+        );
+        let point = vec![0.5_f64; prob.columns().len()];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&derived);
+        let mut work = 0_u64;
+        let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+        assert!(!idx.is_empty());
+        assert!(matches!(idx.spans, super::SpanIndex::Sparse(_)));
+
+        let multi_links = idx.links(c_multi);
+        assert_eq!(multi_links.len(), 2);
+        assert_eq!(
+            multi_links.first().map(|l| (l.literal.column, l.vub)),
+            Some((y0, Some((0, 10))))
+        );
+        assert_eq!(
+            multi_links.get(1).map(|l| (l.literal.column, l.vub)),
+            Some((y1, Some((0, 15))))
+        );
+        let single_links = idx.links(c_single);
+        assert_eq!(single_links.len(), 1);
+        assert_eq!(
+            single_links.first().map(|l| (l.literal.column, l.vub)),
+            Some((y0, Some((0, 20))))
+        );
+        assert!(idx.links(c_miss_before).is_empty());
+        assert!(idx.links(c_miss_between).is_empty());
+        assert!(idx.links(c_miss_after).is_empty());
+        assert!(idx.links(y0).is_empty());
     }
 }

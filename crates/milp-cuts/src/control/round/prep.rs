@@ -70,7 +70,7 @@ pub(super) fn collect_cut_bases_metered(
         let sort_ops = u64::try_from(ranked.len()).unwrap_or(1).div_ceil(4).max(1);
         charge_round_work(clock, clock::CounterFamily::Scan, sort_ops, work_spent);
     }
-    ranked.sort_by(|l, r| {
+    ranked.sort_unstable_by(|l, r| {
         l.0.total_cmp(&r.0)
             .then_with(|| l.1.cmp(&r.1))
             .then_with(|| l.2.cmp(&r.2))
@@ -149,7 +149,7 @@ pub(super) fn prioritize_bases_by_slack(bases: &mut [separate::BaseInequality], 
         })
         .collect();
 
-    ranked.sort_by(|l, r| {
+    ranked.sort_unstable_by(|l, r| {
         l.0.cmp(&r.0)
             .then_with(|| l.1.cmp(&r.1))
             .then_with(|| l.2.total_cmp(&r.2))
@@ -157,9 +157,11 @@ pub(super) fn prioritize_bases_by_slack(bases: &mut [separate::BaseInequality], 
             .then_with(|| l.4.cmp(&r.4))
     });
 
-    let perm: Vec<usize> = ranked.into_iter().map(|entry| entry.4).collect();
+    if ranked.iter().enumerate().all(|(pos, entry)| entry.4 == pos) {
+        return;
+    }
     let mut visited = vec![false; bases.len()];
-    for start in 0..perm.len() {
+    for start in 0..ranked.len() {
         if visited.get(start).copied().unwrap_or(true) {
             continue;
         }
@@ -168,7 +170,7 @@ pub(super) fn prioritize_bases_by_slack(bases: &mut [separate::BaseInequality], 
             if let Some(slot) = visited.get_mut(cur) {
                 *slot = true;
             }
-            let next = perm.get(cur).copied().unwrap_or(cur);
+            let next = ranked.get(cur).map_or(cur, |entry| entry.4);
             if next == start {
                 break;
             }
