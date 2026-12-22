@@ -1,6 +1,4 @@
-//! Metered DP helpers for GUB-partitioned knapsack cover lifting.
-
-use std::collections::BTreeMap;
+//! Metered DP helpers and reusable scratch buffers for GUB-partitioned knapsack cover lifting.
 
 use milp_model::kernel::structure;
 
@@ -14,6 +12,27 @@ pub(super) struct GubLiftWindow {
     pub(super) has_f1: bool,
 }
 
+#[derive(Default)]
+pub(super) struct DpScratch {
+    pub(super) dp: Vec<Option<i128>>,
+    pub(super) alt: Vec<Option<i128>>,
+    pub(super) next: Vec<Option<i128>>,
+}
+
+impl DpScratch {
+    pub(super) fn reset_main(&mut self, dp_len: usize) {
+        reset_dp_table(&mut self.dp, dp_len);
+    }
+}
+
+fn reset_dp_table(table: &mut Vec<Option<i128>>, dp_len: usize) {
+    table.clear();
+    table.resize(dp_len, None);
+    if let Some(zero) = table.first_mut() {
+        *zero = Some(0);
+    }
+}
+
 pub(super) fn dp_scan_ops(len: usize) -> u64 {
     u64::try_from(len.div_ceil(8).max(1)).unwrap_or(u64::MAX)
 }
@@ -24,9 +43,11 @@ pub(super) fn up_lift_group_items(
     items: &[(structure::BinaryLiteral, i128)],
     out: &mut Vec<(structure::BinaryLiteral, i128, i128)>,
 ) -> Option<bool> {
+    let rhs_usize = usize::try_from(window.rhs).ok()?;
+    let dp_prefix = dp.get(..=rhs_usize)?;
     let mut added = false;
     for &(lit, w) in items {
-        let alpha = knapsack::lift::dp_up_lift(dp, window.rhs, window.cap_cur, w)?;
+        let alpha = dp_up_lift_prefix(dp_prefix, window.rhs, window.cap_cur, w)?;
         if window.has_f1 && alpha >= window.dp_len_i128 {
             return None;
         }
@@ -39,51 +60,84 @@ pub(super) fn up_lift_group_items(
     Some(added)
 }
 
-pub(super) fn rebuild_dp_without_group(
+#[inline]
+fn dp_up_lift_prefix(
+    dp_prefix: &[Option<i128>],
+    rhs: i128,
+    cap_cur: i128,
+    weight: i128,
+) -> Option<i128> {
+    if weight > cap_cur {
+        return rhs.checked_add(1);
+    }
+    let rem = cap_cur.checked_sub(weight)?;
+    let k_max = dp_prefix
+        .iter()
+        .rposition(|opt| opt.is_some_and(|dw| dw <= rem))?;
+    let k_i128 = i128::try_from(k_max).ok()?;
+
+    rhs.checked_sub(k_i128)
+}
+
+pub(super) fn rebuild_dp_without_group_into(
     dp_len: usize,
     exclude_g_idx: usize,
-    lifted_map: &BTreeMap<usize, Vec<(structure::BinaryLiteral, i128, i128)>>,
+    lifted_by_group: &[Vec<(structure::BinaryLiteral, i128, i128)>],
     f1_lifted: &[(structure::BinaryLiteral, i128, i128)],
+    out: &mut Vec<Option<i128>>,
+    next_scratch: &mut Vec<Option<i128>>,
     work: &mut u64,
-) -> Vec<Option<i128>> {
-    let mut dp_without_g: Vec<Option<i128>> = vec![None; dp_len];
-    if let Some(zero) = dp_without_g.first_mut() {
-        *zero = Some(0);
-    }
-    for (&h_idx, entries) in lifted_map {
-        if h_idx != exclude_g_idx {
-            gub_dp_insert(&mut dp_without_g, entries, work);
+) {
+    reset_dp_table(out, dp_len);
+    for (h_idx, entries) in lifted_by_group.iter().enumerate() {
+        if h_idx != exclude_g_idx && !entries.is_empty() {
+            gub_dp_insert_with_scratch(out, entries, next_scratch, work);
         }
     }
     for &(_, beta, weight) in f1_lifted {
         if let Ok(step) = usize::try_from(beta) {
-            knapsack::lift::dp_insert(&mut dp_without_g, step, weight);
+            knapsack::lift::dp_insert(out, step, weight);
             *work = work.saturating_add(dp_scan_ops(dp_len));
         }
     }
-
-    dp_without_g
 }
 
-pub(super) fn gub_dp_insert(
+pub(super) fn gub_dp_insert_with_scratch(
     dp: &mut [Option<i128>],
     group_entries: &[(structure::BinaryLiteral, i128, i128)],
+    next: &mut Vec<Option<i128>>,
     work: &mut u64,
 ) {
-    let mut next = dp.to_vec();
+    let dp_len = dp.len();
+    if let &[(_, alpha, weight)] = group_entries {
+        let Ok(step) = usize::try_from(alpha) else {
+            return;
+        };
+        if step == 0 || step >= dp_len {
+            return;
+        }
+        *work = work.saturating_add(dp_scan_ops(dp_len - step));
+        knapsack::lift::dp_insert(dp, step, weight);
+        return;
+    }
+
+    next.clear();
+    next.extend_from_slice(dp);
     let mut changed = false;
     for &(_, alpha, weight) in group_entries {
         let Ok(step) = usize::try_from(alpha) else {
             continue;
         };
-        if step == 0 || step >= dp.len() {
+        if step == 0 || step >= dp_len {
             continue;
         }
-        *work = work.saturating_add(dp_scan_ops(dp.len() - step));
-        for k in step..dp.len() {
-            if let Some(prev) = dp.get(k - step).copied().flatten()
+        *work = work.saturating_add(dp_scan_ops(dp_len - step));
+        let Some((_, next_tail)) = next.split_at_mut_checked(step) else {
+            continue;
+        };
+        for (&prev_opt, slot) in dp.iter().zip(next_tail.iter_mut()) {
+            if let Some(prev) = prev_opt
                 && let Some(cand_w) = prev.checked_add(weight)
-                && let Some(slot) = next.get_mut(k)
                 && slot.is_none_or(|old| cand_w < old)
             {
                 *slot = Some(cand_w);
@@ -92,6 +146,6 @@ pub(super) fn gub_dp_insert(
         }
     }
     if changed {
-        dp.copy_from_slice(&next);
+        dp.copy_from_slice(next);
     }
 }

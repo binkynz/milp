@@ -11,12 +11,12 @@
 //! - Arie M. C. A. Koster, Adrian Zymolka, Manuel Kutschka (2009). Algorithms to separate
 //!   `{0, 1/2}`-Chvátal-Gomory cuts. Algorithmica 55(2):375-391.
 
+mod elim;
+mod emit;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use milp_core::domain;
 use milp_core::problem::column;
-use milp_model::kernel::structure;
-use milp_model::kernel::{cut, cut_proof};
 
 use crate::env as separate;
 use crate::exact;
@@ -36,104 +36,6 @@ struct ParityRow {
     base_count: usize,
     rhs_odd: bool,
     slack: f64,
-}
-
-impl ParityRow {
-    #[inline]
-    fn has_col_bit(&self, word: usize, bit: u64) -> bool {
-        self.col_words.get(word).is_some_and(|&w| (w & bit) != 0)
-    }
-
-    #[inline]
-    fn cols_empty(&self) -> bool {
-        self.col_words.iter().all(|&w| w == 0)
-    }
-
-    fn try_xor_with(
-        &mut self,
-        pivot: &Self,
-        init_slacks: &[f64],
-        scratch_base_words: &mut Vec<u64>,
-    ) -> bool {
-        let mut overlaps = false;
-        let mut base_count = 0_usize;
-        scratch_base_words.clear();
-        if self.base_words.len() == pivot.base_words.len() {
-            scratch_base_words.reserve(self.base_words.len());
-            for (&w1, &w2) in self.base_words.iter().zip(pivot.base_words.iter()) {
-                overlaps |= (w1 & w2) != 0;
-                let xored = w1 ^ w2;
-                base_count =
-                    base_count.saturating_add(usize::try_from(xored.count_ones()).unwrap_or(0));
-                scratch_base_words.push(xored);
-            }
-        } else {
-            let words_len = self.base_words.len().max(pivot.base_words.len());
-            scratch_base_words.reserve(words_len);
-            for w_idx in 0..words_len {
-                let w1 = self.base_words.get(w_idx).copied().unwrap_or(0);
-                let w2 = pivot.base_words.get(w_idx).copied().unwrap_or(0);
-                overlaps |= (w1 & w2) != 0;
-                let xored = w1 ^ w2;
-                base_count =
-                    base_count.saturating_add(usize::try_from(xored.count_ones()).unwrap_or(0));
-                scratch_base_words.push(xored);
-            }
-        }
-        if base_count == 0 {
-            return false;
-        }
-        // When base subsets overlap, XOR cancels shared rows so exact combined slack must sum over
-        // surviving `1`-bits in `init_slacks` rather than summing previous row slacks twice.
-        let new_slack = if overlaps {
-            xor_base_slack(scratch_base_words, init_slacks)
-        } else {
-            self.slack + pivot.slack
-        };
-        if !new_slack.is_finite() || new_slack >= SLACK_PRUNE_TOL {
-            return false;
-        }
-
-        for (dst, src) in self.col_words.iter_mut().zip(pivot.col_words.iter()) {
-            *dst ^= *src;
-        }
-        std::mem::swap(&mut self.base_words, scratch_base_words);
-        self.base_count = base_count;
-        self.rhs_odd ^= pivot.rhs_odd;
-        self.slack = new_slack;
-
-        true
-    }
-
-    fn extract_base_set_into(&self, out: &mut Vec<usize>) {
-        out.clear();
-        out.reserve(self.base_count);
-        for (w_idx, &word_val) in self.base_words.iter().enumerate() {
-            let mut w = word_val;
-            while w != 0 {
-                let tz = w.trailing_zeros() as usize;
-                out.push(w_idx.saturating_mul(64).saturating_add(tz));
-                w &= w - 1;
-            }
-        }
-    }
-}
-
-fn xor_base_slack(base_words: &[u64], init_slacks: &[f64]) -> f64 {
-    let mut sum = 0.0_f64;
-    for (w_idx, &word) in base_words.iter().enumerate() {
-        let mut rem = word;
-        while rem != 0 {
-            let bit = rem.trailing_zeros() as usize;
-            let row_idx = w_idx.saturating_mul(64).saturating_add(bit);
-            if let Some(&s) = init_slacks.get(row_idx) {
-                sum += s;
-            }
-            rem &= rem - 1;
-        }
-    }
-
-    sum
 }
 
 struct ScreenedBase<'a> {
@@ -168,7 +70,7 @@ pub fn separate(
             continue;
         }
         work = work.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(0));
-        if let Some(sb) = screen_base_for_mod2(env, base, &mut shifts) {
+        if let Some(sb) = emit::screen_base_for_mod2(env, base, &mut shifts) {
             screened.push(sb);
         }
         if work >= env.control.budget {
@@ -206,6 +108,7 @@ pub fn separate(
 
     let mut selected_bases: Vec<ScreenedBase<'_>> = Vec::new();
     let mut active_odd: BTreeSet<column::Id> = BTreeSet::new();
+    let mut odd_cols_buf: Vec<column::Id> = Vec::new();
     for (sb_idx, sb) in screened.into_iter().enumerate() {
         if env.is_cancelled()
             || work >= env.control.budget
@@ -216,6 +119,7 @@ pub fn separate(
         if sb_idx.is_multiple_of(8) {
             work = work.saturating_add(1);
         }
+        odd_cols_buf.clear();
         let mut new_cols = 0_usize;
         let mut has_unabsorbable_odd = false;
         for (col, coeff) in sb.base.derivation.terms() {
@@ -228,11 +132,11 @@ pub fn separate(
                 has_unabsorbable_odd = true;
                 break;
             }
-            if !active_odd.contains(&col)
-                && deg >= MIN_ODD_DEGREE
-                && shift_opt.is_none_or(|(_, dist)| dist > SHIFT_DIST_TOL)
-            {
-                new_cols = new_cols.saturating_add(1);
+            if deg >= MIN_ODD_DEGREE && shift_opt.is_none_or(|(_, dist)| dist > SHIFT_DIST_TOL) {
+                if !active_odd.contains(&col) {
+                    new_cols = new_cols.saturating_add(1);
+                }
+                odd_cols_buf.push(col);
             }
         }
         if has_unabsorbable_odd {
@@ -255,17 +159,8 @@ pub fn separate(
             }
             continue;
         }
-        for (col, coeff) in sb.base.derivation.terms() {
-            if coeff.rem_euclid(2) != 0 && is_integer_col(env, col) {
-                let deg = odd_deg.get(&col).copied().unwrap_or(0);
-                if deg >= MIN_ODD_DEGREE
-                    && shifts
-                        .get(&col)
-                        .is_none_or(|&(_, dist)| dist > SHIFT_DIST_TOL)
-                {
-                    active_odd.insert(col);
-                }
-            }
+        for &col in &odd_cols_buf {
+            active_odd.insert(col);
         }
         selected_bases.push(sb);
     }
@@ -275,11 +170,6 @@ pub fn separate(
     }
 
     let odd_cols: Vec<column::Id> = active_odd.into_iter().collect();
-    let col_slots: BTreeMap<column::Id, usize> = odd_cols
-        .iter()
-        .enumerate()
-        .map(|(idx, &col)| (col, idx))
-        .collect();
     let col_words_len = odd_cols.len().div_ceil(64);
     let base_words_len = selected_bases.len().div_ceil(64).max(1);
 
@@ -300,7 +190,7 @@ pub fn separate(
             if coeff.rem_euclid(2) == 0 || !is_integer_col(env, col) {
                 continue;
             }
-            if let Some(&slot) = col_slots.get(&col) {
+            if let Ok(slot) = odd_cols.binary_search(&col) {
                 if let Some(word) = col_words.get_mut(slot / 64) {
                     *word |= 1_u64 << (slot & 63);
                 }
@@ -347,86 +237,23 @@ pub fn separate(
     }
 
     // Min-slack GF(2) column-pivot elimination collecting violated combinations under DetClock.
-    let mut candidate_sets: Vec<(f64, Vec<usize>)> = Vec::new();
-    let mut seen_sets: BTreeSet<Vec<usize>> = BTreeSet::new();
-    let mut active_rows = parity_rows;
-    let mut scratch_base_words = Vec::with_capacity(base_words_len);
-    let mut scratch_set = Vec::new();
-
-    for (r_idx, row) in active_rows.iter().enumerate() {
-        if env.is_cancelled() || work >= env.control.budget {
-            break;
-        }
-        if r_idx.is_multiple_of(8) {
-            work = work.saturating_add(1);
-        }
-        if row.cols_empty() && row.rhs_odd && row.slack < SLACK_PRUNE_TOL {
-            row.extract_base_set_into(&mut scratch_set);
-            if !seen_sets.contains(scratch_set.as_slice()) {
-                let set = scratch_set.clone();
-                seen_sets.insert(set.clone());
-                candidate_sets.push((row.slack, set));
-            }
-        }
-    }
-
-    for col_slot in 0..odd_cols.len() {
-        if env.is_cancelled() || work >= env.control.budget {
-            break;
-        }
-        let col_word = col_slot / 64;
-        let col_bit = 1_u64 << (col_slot & 63);
-        let pivot_pos = active_rows
-            .iter()
-            .enumerate()
-            .filter(|&(_, r)| r.has_col_bit(col_word, col_bit))
-            .min_by(|(_, l), (_, r)| {
-                l.slack
-                    .total_cmp(&r.slack)
-                    .then_with(|| l.base_count.cmp(&r.base_count))
-                    .then_with(|| l.base_words.cmp(&r.base_words))
-            })
-            .map(|(idx, _)| idx);
-        let Some(pivot_pos) = pivot_pos else {
-            continue;
-        };
-        let pivot = active_rows.swap_remove(pivot_pos);
-        for row in &mut active_rows {
-            if env.is_cancelled() || work >= env.control.budget {
-                break;
-            }
-            if !row.has_col_bit(col_word, col_bit) {
-                continue;
-            }
-            let xor_ops = u64::try_from(
-                row.col_words
-                    .len()
-                    .saturating_add(row.base_words.len())
-                    .max(1),
-            )
-            .unwrap_or(1);
-            work = work.saturating_add(xor_ops);
-            if !row.try_xor_with(&pivot, &init_slacks, &mut scratch_base_words) {
-                continue;
-            }
-            if row.cols_empty() && row.rhs_odd {
-                row.extract_base_set_into(&mut scratch_set);
-                if !seen_sets.contains(scratch_set.as_slice()) {
-                    let set = scratch_set.clone();
-                    seen_sets.insert(set.clone());
-                    candidate_sets.push((row.slack, set));
-                }
-            }
-        }
-    }
-
-    candidate_sets.sort_by(|l, r| {
-        l.0.total_cmp(&r.0)
-            .then_with(|| l.1.len().cmp(&r.1.len()))
-            .then_with(|| l.1.cmp(&r.1))
-    });
+    let candidate_sets = elim::eliminate_mod2(
+        env,
+        parity_rows,
+        &init_slacks,
+        odd_cols.len(),
+        base_words_len,
+        &mut work,
+    );
 
     let mut cuts = Vec::new();
+    let mut emit_scratch = emit::EmitScratch::default();
+    let emit_ctx = emit::EmitContext {
+        all_bases: bases,
+        usable_bases: &usable_bases,
+        shifts: &shifts,
+        min_eff,
+    };
     for (_, set) in candidate_sets {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
@@ -435,7 +262,7 @@ pub fn separate(
             break;
         }
         if let Some(cut_obj) =
-            emit_combined_half_cut(env, bases, &usable_bases, &shifts, &set, min_eff, &mut work)
+            emit::emit_combined_half_cut(env, &emit_ctx, &set, &mut emit_scratch, &mut work)
         {
             cuts.push(cut_obj);
         }
@@ -454,190 +281,6 @@ fn is_integer_col(env: &separate::SeparationEnv<'_>, col: column::Id) -> bool {
         .columns()
         .get(col)
         .is_some_and(|c| c.integrality() == column::Integrality::Integer)
-}
-
-fn screen_base_for_mod2<'a>(
-    env: &separate::SeparationEnv<'_>,
-    base: &'a separate::BaseInequality,
-    shifts: &mut BTreeMap<column::Id, (exact::Shift, f64)>,
-) -> Option<ScreenedBase<'a>> {
-    if !structure::is_valid_at(base.validity, env.scope.level, env.scope.lineage) {
-        return None;
-    }
-    let _ = separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
-
-    let mut activity = 0.0_f64;
-    let mut adj_rhs = base.derivation.upper();
-
-    for (col, coeff) in base.derivation.terms() {
-        let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
-        activity += (coeff as f64) * val;
-
-        let cdef = env.model.problem.columns().get(col)?;
-        let sides = env.relaxation.col_sides.get(col.slot())?;
-
-        if cdef.integrality() == column::Integrality::Continuous {
-            // Eliminate continuous variables cleanly when sitting at exact lower or upper bounds.
-            if coeff > 0
-                && let Some(lo) = sides.exact_lower()
-                && (val - (lo as f64)).abs() <= INT_BOUND_TOL
-            {
-                adj_rhs = adj_rhs.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
-            } else if coeff < 0
-                && let Some(hi) = sides.exact_upper()
-                && ((hi as f64) - val).abs() <= INT_BOUND_TOL
-            {
-                let abs_c = coeff.checked_neg()?;
-                adj_rhs = adj_rhs.checked_add(abs_c.checked_mul(i128::from(hi))?)?;
-            } else {
-                return None;
-            }
-            continue;
-        }
-
-        if let std::collections::btree_map::Entry::Vacant(slot) = shifts.entry(col) {
-            let shift_opt = match (sides.exact_lower(), sides.exact_upper()) {
-                (Some(lo), Some(hi)) => Some(exact::Shift::nearer(lo, hi, val)),
-                (Some(lo), None) => Some(exact::Shift::Lower(lo)),
-                (None, Some(hi)) => Some(exact::Shift::Upper(hi)),
-                (None, None) => None,
-            };
-            if let Some(shift) = shift_opt {
-                let dist = match shift {
-                    exact::Shift::Lower(lo) => (val - (lo as f64)).max(0.0),
-                    exact::Shift::Upper(hi) => ((hi as f64) - val).max(0.0),
-                };
-                slot.insert((shift, dist));
-            }
-        }
-    }
-
-    let slack = ((base.derivation.upper() as f64) - activity).max(0.0);
-    if !slack.is_finite() || slack >= SLACK_PRUNE_TOL {
-        return None;
-    }
-
-    Some(ScreenedBase {
-        base,
-        slack,
-        adj_rhs,
-    })
-}
-
-fn emit_combined_half_cut(
-    env: &separate::SeparationEnv<'_>,
-    all_bases: &[separate::BaseInequality],
-    usable_bases: &[&separate::BaseInequality],
-    shifts: &BTreeMap<column::Id, (exact::Shift, f64)>,
-    set: &[usize],
-    min_eff: f64,
-    work: &mut u64,
-) -> Option<cut::Cut> {
-    if set.is_empty() {
-        return None;
-    }
-    let mut sum_terms: BTreeMap<column::Id, i128> = BTreeMap::new();
-    let mut sum_rhs = 0_i128;
-    let mut row_premises: Vec<(cut_proof::RowPremise, i128)> = Vec::new();
-    let mut col_premises: Vec<(cut_proof::ColumnPremise, i128)> = Vec::new();
-    let mut validity = env.scope.validity;
-
-    for &r_idx in set {
-        let base = usable_bases.get(r_idx)?;
-        validity = separate::join_validity(validity, base.validity, env.scope.lineage)?;
-        *work = work.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(0));
-        for &(rp, w) in &base.rows {
-            if env.is_certified_vipr() && matches!(rp, cut_proof::RowPremise::Cut { .. }) {
-                return None;
-            }
-            row_premises.push((rp, w));
-        }
-        sum_rhs = sum_rhs.checked_add(base.derivation.upper())?;
-        for (col, coeff) in base.derivation.terms() {
-            let entry = sum_terms.entry(col).or_insert(0);
-            *entry = entry.checked_add(coeff)?;
-        }
-    }
-
-    if row_premises.is_empty() {
-        return None;
-    }
-
-    // Relax any surviving continuous or odd-integer residues using exact nearest bound shifts.
-    let mut final_terms: Vec<(column::Id, i128)> = Vec::with_capacity(sum_terms.len());
-    let mut final_rhs = sum_rhs;
-    for (col, coeff) in sum_terms {
-        if coeff == 0 {
-            continue;
-        }
-        let cdef = env.model.problem.columns().get(col)?;
-        let sides = env.relaxation.col_sides.get(col.slot())?;
-        if cdef.integrality() == column::Integrality::Continuous {
-            if coeff > 0 {
-                let lo = sides.exact_lower()?;
-                final_rhs = final_rhs.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
-                col_premises.push((
-                    cut_proof::ColumnPremise::new(col, domain::Side::Lower, lo),
-                    coeff,
-                ));
-            } else {
-                let hi = sides.exact_upper()?;
-                let abs_c = coeff.checked_neg()?;
-                final_rhs = final_rhs.checked_add(abs_c.checked_mul(i128::from(hi))?)?;
-                col_premises.push((
-                    cut_proof::ColumnPremise::new(col, domain::Side::Upper, hi),
-                    abs_c,
-                ));
-            }
-            continue;
-        }
-
-        if coeff.rem_euclid(2) != 0 {
-            let &(shift, _) = shifts.get(&col)?;
-            let (adj_coeff, adj_rhs) = match shift {
-                exact::Shift::Lower(lo) => {
-                    coeff.checked_sub(1).zip(i128::from(lo).checked_neg())?
-                }
-                exact::Shift::Upper(hi) => coeff.checked_add(1).zip(Some(i128::from(hi)))?,
-            };
-            final_rhs = final_rhs.checked_add(adj_rhs)?;
-            col_premises.push((shift.premise(col), 1_i128));
-            if adj_coeff != 0 {
-                final_terms.push((col, adj_coeff / 2));
-            }
-            continue;
-        }
-
-        final_terms.push((col, coeff / 2));
-    }
-
-    if final_terms.is_empty() || final_rhs.rem_euclid(2) == 0 {
-        return None;
-    }
-
-    let rounded_rhs = final_rhs.div_euclid(2);
-    let deriv = exact::Derivation::raw_exact(final_terms, rounded_rhs)?;
-    let proof = cut_proof::CutProof::combined(
-        validity,
-        cut_proof::CombinedProof::new(
-            row_premises,
-            col_premises,
-            2,
-            cut_proof::RoundMode::IntegerRounded,
-        ),
-    );
-    let cut_obj = separate::finalize_cut_with_fallback(
-        &deriv,
-        cut::SeparatorSlot::ZeroHalf,
-        env,
-        all_bases,
-        proof,
-    )?;
-
-    let ok_dyn = cut_obj.dynamism().is_some_and(|d| d <= MAX_DYNAMISM);
-    let eff = cut_obj.efficacy(env.relaxation.point);
-
-    (ok_dyn && eff.is_finite() && eff >= min_eff).then_some(cut_obj)
 }
 
 #[cfg(test)]
