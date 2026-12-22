@@ -301,113 +301,14 @@ impl Selection {
         rows: &scoring::Rows<'_>,
         excluded: &impl Fn(slot::Position) -> bool,
     ) -> Result<Option<scoring::Choice>, session::InvariantError> {
-        let Some(floor) = self.shortlist.floor else {
-            return Ok(None);
+        let (strict, tol) = rows.allowance_parts();
+        let (choice, checked) = if strict {
+            self.shortlist.evaluate::<true>(rows, tol, excluded)?
+        } else {
+            self.shortlist.evaluate::<false>(rows, tol, excluded)?
         };
-        let mut entries = std::mem::take(&mut self.shortlist.work_entries);
-        entries.clear();
-        std::mem::swap(&mut entries, &mut self.shortlist.entries);
-        let mut dirty = std::mem::take(&mut self.shortlist.work_dirty);
-        dirty.clear();
-        std::mem::swap(&mut dirty, &mut self.shortlist.dirty);
-        let mut kept = std::mem::take(&mut self.shortlist.kept);
-        kept.clear();
-        let mut best: Option<scoring::Choice> = None;
-        let mut checked = 0_u64;
-        let mut failed = false;
-
-        for &pos in &entries {
-            if let Some(flag) = self.shortlist.in_entries.get_mut(pos) {
-                *flag = false;
-            }
-        }
-        for &pos in &dirty {
-            if let Some(flag) = self.shortlist.in_dirty.get_mut(pos) {
-                *flag = false;
-            }
-        }
-
-        for &position in &entries {
-            checked = checked.saturating_add(1);
-            let (var, infeasibility) = rows.row_infeasibility(position)?;
-            if infeasibility.is_nan() {
-                failed = true;
-                break;
-            }
-            if infeasibility == 0.0 {
-                continue;
-            }
-            let weight = rows.weight(position)?;
-            let score = scoring::Choice::score(infeasibility, weight);
-            if floor.admits(score, var) {
-                if let Some(flag) = self.shortlist.in_entries.get_mut(position)
-                    && !*flag
-                {
-                    *flag = true;
-                    kept.push(position);
-                }
-                if !excluded(position) {
-                    best = scoring::Choice::better(best, position, var, (infeasibility, weight));
-                }
-            }
-        }
-
-        if !failed {
-            for &position in &dirty {
-                checked = checked.saturating_add(1);
-                let (var, infeasibility) = rows.row_infeasibility(position)?;
-                if infeasibility.is_nan() {
-                    failed = true;
-                    break;
-                }
-                if infeasibility == 0.0 {
-                    continue;
-                }
-                let weight = rows.weight(position)?;
-                let score = scoring::Choice::score(infeasibility, weight);
-                if floor.admits(score, var) {
-                    let mut fresh = true;
-                    if let Some(flag) = self.shortlist.in_entries.get_mut(position) {
-                        fresh = !*flag;
-                        if fresh {
-                            *flag = true;
-                            kept.push(position);
-                        }
-                    }
-                    if fresh && !excluded(position) {
-                        best =
-                            scoring::Choice::better(best, position, var, (infeasibility, weight));
-                    }
-                }
-            }
-        }
-
-        entries.clear();
-        dirty.clear();
-        self.shortlist.work_entries = entries;
-        self.shortlist.work_dirty = dirty;
         self.examined = self.examined.saturating_add(checked);
-
-        if failed || kept.len() > shortlist::Shortlist::MAX_ENTRIES {
-            for &pos in &kept {
-                if let Some(flag) = self.shortlist.in_entries.get_mut(pos) {
-                    *flag = false;
-                }
-            }
-            kept.clear();
-            self.shortlist.kept = kept;
-            self.shortlist.floor = None;
-            return Ok(None);
-        }
-
-        self.shortlist.kept = std::mem::replace(&mut self.shortlist.entries, kept);
-        match best {
-            Some(top) if floor.admits(top.score, top.leaving.var) => Ok(Some(top)),
-            _ => {
-                self.shortlist.clear();
-                Ok(None)
-            }
-        }
+        Ok(choice)
     }
 
     // Every listed row looked at in list order, the feasible ones dropped.
@@ -428,98 +329,51 @@ impl Selection {
         }
 
         self.shortlist.clear();
-        let mut best: Option<scoring::Choice> = None;
-        let mut cross_best: Option<scoring::CrossBest> = None;
-        let mut ordered = scoring::Order::Free;
         let collect_shortlist = examined >= shortlist::Shortlist::MIN_LISTED;
-        let mut saw_excluded = false;
         let mut top_k = std::mem::take(&mut self.shortlist.top_k);
         top_k.clear();
-        let mut kth_floor = (0.0_f64, slot::Var::from_slot(u32::MAX));
         let mut dropped_floor = shortlist::ShortlistFloor::zero();
+        let (strict, tol) = rows.allowance_parts();
 
-        let retain_res = self.candidates.retain(|position| {
-            let (var, infeasibility) = rows.row_infeasibility(position)?;
-            if infeasibility == 0.0 {
-                return Ok(false);
+        let scan_res = match (collect_shortlist, strict) {
+            (true, true) => self.listed_scan::<true, true>(
+                &rows,
+                tol,
+                &excluded,
+                &mut top_k,
+                &mut dropped_floor,
+            ),
+            (true, false) => self.listed_scan::<true, false>(
+                &rows,
+                tol,
+                &excluded,
+                &mut top_k,
+                &mut dropped_floor,
+            ),
+            (false, true) => self.listed_scan::<false, true>(
+                &rows,
+                tol,
+                &excluded,
+                &mut top_k,
+                &mut dropped_floor,
+            ),
+            (false, false) => self.listed_scan::<false, false>(
+                &rows,
+                tol,
+                &excluded,
+                &mut top_k,
+                &mut dropped_floor,
+            ),
+        };
+        let (best, ordered, saw_excluded) = match scan_res {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                top_k.clear();
+                self.shortlist.top_k = top_k;
+                return Err(err);
             }
-            if excluded(position) {
-                saw_excluded = true;
-                return Ok(true);
-            }
-            if infeasibility.is_nan() {
-                ordered = scoring::Order::Positions;
-            }
-            let weight = rows.weight(position)?;
-            let sq = infeasibility * infeasibility;
-
-            if collect_shortlist {
-                let skip_bound = if top_k.len() == shortlist::Shortlist::LIMIT
-                    && kth_floor.0.is_finite()
-                    && kth_floor.0 >= shortlist::Shortlist::SCORE_MIN
-                {
-                    shortlist::Shortlist::SKIP_FACTOR * kth_floor.0
-                } else {
-                    0.0
-                };
-                if skip_bound > 0.0 && sq < skip_bound * weight {
-                    dropped_floor.raise(shortlist::Shortlist::EVICT_SAFETY * kth_floor.0, None);
-                } else {
-                    let score = scoring::Choice::score(infeasibility, weight);
-                    if score.is_finite() {
-                        let beats = |&(s, v, _): &(f64, slot::Var, slot::Position)| -> bool {
-                            s > score || (s == score && v < var)
-                        };
-                        if top_k.len() < shortlist::Shortlist::LIMIT {
-                            let at = top_k.partition_point(beats);
-                            top_k.insert(at, (score, var, position));
-                            if top_k.len() == shortlist::Shortlist::LIMIT
-                                && let Some(&(s, v, _)) = top_k.last()
-                            {
-                                kth_floor = (s, v);
-                            }
-                        } else if score > kth_floor.0 || (score == kth_floor.0 && var < kth_floor.1)
-                        {
-                            if let Some((ev_score, ev_var, _)) = top_k.pop() {
-                                dropped_floor.raise(ev_score, Some(ev_var));
-                            }
-                            let at = top_k.partition_point(beats);
-                            top_k.insert(at, (score, var, position));
-                            if let Some(&(s, v, _)) = top_k.last() {
-                                kth_floor = (s, v);
-                            }
-                        } else {
-                            dropped_floor.raise(score, Some(var));
-                        }
-                    } else {
-                        dropped_floor = shortlist::ShortlistFloor {
-                            score: f64::INFINITY,
-                            var: None,
-                        };
-                    }
-                    best = scoring::Choice::better(best, position, var, (infeasibility, weight));
-                }
-                return Ok(true);
-            }
-
-            // For un-shortlisted lists (including `rows <= 200`), use bounded division-free
-            // cross-multiplication within `[1e-75, 1e75]`, falling back to exact `scoring::Choice::score`
-            // division only on near-ties or out-of-range magnitudes.
-            cross_best = Some(match cross_best {
-                None => scoring::CrossBest::first(position, var, infeasibility, weight, sq),
-                Some(current) => current.consider(position, var, infeasibility, weight, sq),
-            });
-            Ok(true)
-        });
-        if let Err(err) = retain_res {
-            top_k.clear();
-            self.shortlist.top_k = top_k;
-            return Err(err);
-        }
+        };
         self.examined = self.examined.saturating_add(examined);
-        if !collect_shortlist && best.is_none() {
-            best = cross_best.map(scoring::CrossBest::into_choice);
-        }
 
         let chosen = match ordered {
             scoring::Order::Free => {
@@ -557,6 +411,70 @@ impl Selection {
         top_k.clear();
         self.shortlist.top_k = top_k;
         Ok(chosen)
+    }
+
+    fn listed_scan<const COLLECT: bool, const STRICT: bool>(
+        &mut self,
+        rows: &scoring::Rows<'_>,
+        tol: f64,
+        excluded: &impl Fn(slot::Position) -> bool,
+        top_k: &mut Vec<(f64, slot::Var, slot::Position)>,
+        dropped_floor: &mut shortlist::ShortlistFloor,
+    ) -> Result<(Option<scoring::Choice>, scoring::Order, bool), session::InvariantError> {
+        let mut best: Option<scoring::Choice> = None;
+        let mut cross_best: Option<scoring::CrossBest> = None;
+        let mut ordered = scoring::Order::Free;
+        let mut saw_excluded = false;
+        let mut kth_floor = (0.0_f64, slot::Var::from_slot(u32::MAX));
+        let mut skip_bound = 0.0_f64;
+        let mut evict_floor = 0.0_f64;
+
+        self.candidates.retain(|position| {
+            let (var, infeasibility) = rows.row_infeasibility_with::<STRICT>(position, tol)?;
+            if infeasibility == 0.0 {
+                return Ok(false);
+            }
+            if excluded(position) {
+                saw_excluded = true;
+                return Ok(true);
+            }
+            if infeasibility.is_nan() {
+                ordered = scoring::Order::Positions;
+            }
+            let weight = rows.weight(position)?;
+            let sq = infeasibility * infeasibility;
+
+            if COLLECT {
+                if skip_bound > 0.0 && sq < skip_bound * weight {
+                    dropped_floor.raise(evict_floor, None);
+                } else {
+                    let score = scoring::Choice::score(infeasibility, weight);
+                    shortlist::Shortlist::push_top_k(
+                        top_k,
+                        (score, var, position),
+                        &mut kth_floor,
+                        &mut skip_bound,
+                        &mut evict_floor,
+                        dropped_floor,
+                    );
+                    best = scoring::Choice::better(best, position, var, (infeasibility, weight));
+                }
+                return Ok(true);
+            }
+
+            cross_best = Some(match cross_best {
+                None => scoring::CrossBest::first(position, var, infeasibility, weight, sq),
+                Some(current) => current.consider(position, var, infeasibility, weight, sq),
+            });
+            Ok(true)
+        })?;
+
+        let final_best = if !COLLECT && best.is_none() {
+            cross_best.map(scoring::CrossBest::into_choice)
+        } else {
+            best
+        };
+        Ok((final_best, ordered, saw_excluded))
     }
 
     // The rows whose δ or weight changed keyed again, then the heap's top.

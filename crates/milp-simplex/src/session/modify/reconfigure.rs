@@ -1,0 +1,339 @@
+//! Session policy reconfiguration, primal refinement, and polish ladder transitions.
+
+use std::sync::Arc;
+
+use milp_core::clock;
+
+use crate::basis as shared_basis;
+use crate::bound::proof;
+use crate::session::{self, driver, engine, snapshot};
+use crate::{policy, state};
+
+impl session::Session {
+    /// Updates the perturbation [`policy::Raise`] rule for subsequent solves and any
+    /// engines rebuilt from this one.
+    ///
+    /// Setting the already-active rule is a no-op; changing it resets any budget-stopped
+    /// continuation to fresh.
+    pub fn set_raise(&mut self, raise: policy::Raise) {
+        if self.spec.settings.perturbation.raise == raise {
+            return;
+        }
+
+        self.spec.settings = policy::SimplexPolicy {
+            perturbation: policy::PerturbationPolicy {
+                raise,
+                ..self.spec.settings.perturbation
+            },
+            ..self.spec.settings
+        };
+        self.engines.dual_mut().set_raise(raise);
+        self.history.continuation = driver::Continuation::Fresh;
+    }
+
+    /// Updates the perturbation seed for subsequent solves on this session.
+    ///
+    /// Setting the already-active seed is a no-op; changing it resets any budget-stopped
+    /// continuation to fresh.
+    pub fn set_perturbation_seed(&mut self, seed: u64) {
+        if self.spec.settings.perturbation.seed == seed {
+            return;
+        }
+        self.spec.settings = policy::SimplexPolicy {
+            perturbation: policy::PerturbationPolicy {
+                seed,
+                ..self.spec.settings.perturbation
+            },
+            ..self.spec.settings
+        };
+        self.basis.set_tolerances(self.spec.settings);
+        if let Some(primal) = &mut self.engines.primal {
+            primal.set_perturbation(self.spec.settings.perturbation);
+        }
+        self.history.hot.forget();
+        self.history.continuation = driver::Continuation::Fresh;
+    }
+
+    /// Updates the matrix [`policy::Scaling`] mode for subsequent solves on this session.
+    ///
+    /// Setting the already-active scaling mode is a no-op. On a cold untouched session (zero
+    /// solves, fresh continuation, unfactored basis), rebuilds with the configured crash basis;
+    /// otherwise preserves active bounds, rows, and the current basis partition without weights.
+    pub fn set_scaling(&mut self, mode: policy::Scaling) -> Result<(), snapshot::Error> {
+        if self.spec.problem.mode == mode && self.spec.settings.scaling.mode == mode {
+            return Ok(());
+        }
+        let next = policy::SimplexPolicy {
+            scaling: policy::ScalingPolicy {
+                mode,
+                ..self.spec.settings.scaling
+            },
+            ..self.spec.settings
+        };
+        let cold = self.stats.counters.solves == 0
+            && self.history.continuation == driver::Continuation::Fresh
+            && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored;
+        let saved_snap = (!cold).then(|| self.basis(snapshot::Weights::Drop));
+        self.spec.problem = session::Problem::new(
+            Arc::clone(&self.spec.problem.model),
+            mode,
+            next.scaling.equilibration,
+        );
+        let crash_mode = if cold {
+            next.dispatch.crash
+        } else {
+            policy::Crash::Off
+        };
+        self.rebuild_polish_session(next, crash_mode, true)?;
+        if let Some(snap) = saved_snap {
+            self.load(&snap)?;
+        }
+        Ok(())
+    }
+
+    /// Refines basic primal values `x_B` in place on the current factored basis via compensated
+    /// residual FTRAN steps, recording touched linear-algebra operations onto `clock`.
+    pub fn refine_primals_with_clock(
+        &mut self,
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, session::InvariantError> {
+        if self.basis.inverse().status() != shared_basis::inverse::Status::Factored {
+            return Ok(false);
+        }
+        self.basis
+            .refine_primals(self.spec.problem.scaling(), &mut self.state)?;
+        self.engines.dual_mut().invalidate_pricing();
+        self.flush_basis_touched_to_clock(clock);
+        Ok(true)
+    }
+
+    fn flush_basis_touched_to_clock(&mut self, clock: &mut clock::DetClock) {
+        let touched = self.basis.take_touched();
+        let ops = touched.solves().saturating_add(touched.passes.recomputed);
+        if ops > 0 {
+            clock.record(clock::CounterFamily::Engine, ops);
+        }
+        self.stats.counters.touched.absorb(touched);
+    }
+
+    /// Captures the pre-polish policy and basis snapshot (with carried weights) before running
+    /// [`policy::Polish::LADDER`].
+    pub fn begin_polish(&self) -> super::PolishBackup {
+        super::PolishBackup {
+            base_policy: self.spec.settings,
+            saved_problem: None,
+            init_snap: self.basis(snapshot::Weights::Keep),
+        }
+    }
+
+    /// Applies one [`policy::Polish`] rung onto this session in place, restoring `backup`'s
+    /// pre-polish basis when `source == PolishBasisSource::RestoreInitial` and charging all
+    /// setup/rebuild work via `owe_copied` onto the next solve.
+    pub fn apply_polish_step(
+        &mut self,
+        polish: policy::Polish,
+        backup: &mut super::PolishBackup,
+        source: super::PolishBasisSource,
+    ) -> Result<(), snapshot::Error> {
+        let next = polish.apply(backup.base_policy);
+        let scaling_changed = next.scaling.mode != self.spec.problem.mode;
+        let cold = polish.start() == policy::PolishStart::Cold;
+
+        if !cold && !scaling_changed {
+            if source == super::PolishBasisSource::RestoreInitial {
+                if self.state.costs().altered() {
+                    self.state.restore_costs();
+                }
+                self.load(&backup.init_snap)?;
+            } else if self.state.costs().altered()
+                && next.perturbation.mode == policy::Perturbation::Off
+            {
+                self.state.restore_costs();
+                self.engines.dual_mut().reprice(
+                    &mut self.basis,
+                    &mut self.state,
+                    self.spec.problem.scaling(),
+                )?;
+                self.basis.distrust_for_load();
+            } else {
+                self.basis.distrust_for_load();
+            }
+            self.spec.settings = next;
+            self.basis.set_tolerances(next);
+            self.engines.apply_policy(self.spec.problem.scaling(), next);
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
+            return Ok(());
+        }
+
+        let new_scaling_built = if scaling_changed {
+            if backup
+                .saved_problem
+                .as_ref()
+                .is_some_and(|p| p.mode == next.scaling.mode)
+            {
+                if let Some(orig) = backup.saved_problem.take() {
+                    self.spec.problem = orig;
+                }
+                false
+            } else {
+                let next_problem = session::Problem::new(
+                    Arc::clone(&self.spec.problem.model),
+                    next.scaling.mode,
+                    next.scaling.equilibration,
+                );
+                let prev = std::mem::replace(&mut self.spec.problem, next_problem);
+                if backup.saved_problem.is_none() {
+                    backup.saved_problem = Some(prev);
+                }
+                true
+            }
+        } else {
+            false
+        };
+
+        let crash_mode = if cold {
+            next.dispatch.crash
+        } else {
+            policy::Crash::Off
+        };
+        self.rebuild_polish_session(next, crash_mode, new_scaling_built)?;
+        if !cold {
+            if scaling_changed {
+                self.load(&backup.init_snap.without_weights())?;
+            } else {
+                self.load(&backup.init_snap)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores the pre-polish policy, problem scaling, and either `optimal_snap` (when polishing
+    /// succeeded) or `backup`'s initial pre-polish basis (when all rungs failed), settling any
+    /// rebuild copy debt onto `clock`.
+    pub fn finish_polish(
+        &mut self,
+        mut backup: super::PolishBackup,
+        optimal_snap: Option<&snapshot::Snapshot>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), snapshot::Error> {
+        let base = backup.base_policy;
+        if let Some(orig) = backup.saved_problem.take() {
+            self.spec.problem = orig;
+            self.rebuild_polish_session(base, policy::Crash::Off, false)?;
+            match optimal_snap {
+                Some(snap) => self.load(&snap.without_weights())?,
+                None => self.load(&backup.init_snap)?,
+            }
+            self.settle_copies(clock);
+            return Ok(());
+        }
+
+        let target_matches_live = optimal_snap.is_some_and(|snap| {
+            self.basis.inverse().status() == shared_basis::inverse::Status::Factored
+                && self.basis(snapshot::Weights::Drop).statuses_match(snap)
+        });
+        if optimal_snap.is_some() && target_matches_live {
+            if self.state.costs().altered() {
+                self.state.restore_costs();
+                self.engines.dual_mut().reprice(
+                    &mut self.basis,
+                    &mut self.state,
+                    self.spec.problem.scaling(),
+                )?;
+                self.flush_basis_touched_to_clock(clock);
+            }
+            self.spec.settings = base;
+            self.basis.set_tolerances(base);
+            self.engines.apply_policy(self.spec.problem.scaling(), base);
+            self.basis.distrust_for_load();
+            self.history.continuation = driver::Continuation::Fresh;
+            self.conclude(shared_basis::Optimum::Lost);
+            self.settle_copies(clock);
+            return Ok(());
+        }
+
+        if self.state.costs().altered() {
+            self.state.restore_costs();
+        }
+        self.spec.settings = base;
+        self.basis.set_tolerances(base);
+        self.engines.apply_policy(self.spec.problem.scaling(), base);
+        self.load(optimal_snap.unwrap_or(&backup.init_snap))?;
+        self.settle_copies(clock);
+        Ok(())
+    }
+
+    fn rebuild_polish_session(
+        &mut self,
+        next: policy::SimplexPolicy,
+        crash: policy::Crash,
+        include_matrix_scan: bool,
+    ) -> Result<(), session::InvariantError> {
+        self.tally();
+        let prev_copied = self.basis.pending_copied();
+        self.spec.settings = next;
+        let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
+        let (mut renewed, crashed) =
+            state::State::renewed_with_crash(model, scaling, &self.state, crash)?;
+        if matches!(
+            next.dispatch.method,
+            policy::Method::Primal | policy::Method::Sifting
+        ) && !crashed
+        {
+            renewed.reposition_for_primal_cold(model)?;
+        }
+        self.proofs.proof.forget(&mut self.stats.counters);
+        let path = self.stats.diagnostics.trace.path;
+        self.stats.diagnostics.absorb(&self.proofs.proof.tallied());
+        self.stats.diagnostics.trace.path = path;
+        self.state = renewed;
+        self.basis = shared_basis::Basis::new(scaling, next);
+        self.engines = engine::EngineBank::new(scaling, next);
+        if crashed {
+            self.engines.dual_mut().mark_unweighed();
+            self.basis.mark_crashed();
+        }
+        self.last_engine = session::ActiveEngine::default();
+        *self.proofs.proof = proof::Proof::new();
+        self.history.hot.forget();
+        self.history.continuation = driver::Continuation::Fresh;
+        self.history.warm_loaded = false;
+        self.conclude(shared_basis::Optimum::Lost);
+        let setup_cost = self.polish_setup_footprint(include_matrix_scan || crashed);
+        self.basis
+            .owe_copied(prev_copied.saturating_add(setup_cost));
+        Ok(())
+    }
+
+    fn polish_setup_footprint(&self, include_matrix_scan: bool) -> u64 {
+        let common = self
+            .state
+            .footprint()
+            .saturating_add(self.basis.footprint());
+        let engine_fp = match self.spec.settings.dispatch.method {
+            policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
+            policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
+            policy::Method::Sifting => common
+                .saturating_add(self.engines.dual().footprint())
+                .saturating_add(self.engines.primal_footprint()),
+            policy::Method::Auto => {
+                if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
+                    common.saturating_add(self.engines.dual().footprint())
+                } else {
+                    common
+                        .saturating_add(self.engines.dual().footprint())
+                        .saturating_add(self.engines.primal_footprint())
+                }
+            }
+        };
+        if include_matrix_scan {
+            let scaling = self.spec.problem.scaling();
+            let vars = u64::from(scaling.structurals()).saturating_add(u64::from(scaling.rows()));
+            let nnz = u64::try_from(scaling.by_column().nonzeros()).unwrap_or(u64::MAX);
+            engine_fp.saturating_add(vars).saturating_add(nnz)
+        } else {
+            engine_fp
+        }
+    }
+}

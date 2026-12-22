@@ -2,6 +2,8 @@
 
 use milp_core::index;
 
+use super::scoring;
+use crate::session;
 use crate::sparse::scattered;
 use crate::{counter, slot};
 
@@ -172,6 +174,223 @@ impl Shortlist {
             for &position in vector.keys_slice() {
                 self.mark(position);
             }
+        }
+    }
+
+    pub(super) fn clear_flags(
+        flags: &mut index::Vec<slot::Position, bool>,
+        slice: &[slot::Position],
+    ) {
+        for &pos in slice {
+            if let Some(flag) = flags.get_mut(pos) {
+                *flag = false;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn evaluate<const STRICT: bool>(
+        &mut self,
+        rows: &scoring::Rows<'_>,
+        tol: f64,
+        excluded: &impl Fn(slot::Position) -> bool,
+    ) -> Result<(Option<scoring::Choice>, u64), session::InvariantError> {
+        let Some(floor) = self.floor else {
+            return Ok((None, 0));
+        };
+        let mut entries = std::mem::take(&mut self.work_entries);
+        entries.clear();
+        std::mem::swap(&mut entries, &mut self.entries);
+        let mut dirty = std::mem::take(&mut self.work_dirty);
+        dirty.clear();
+        std::mem::swap(&mut dirty, &mut self.dirty);
+        let mut kept = std::mem::take(&mut self.kept);
+        kept.clear();
+        let mut best: Option<scoring::Choice> = None;
+        let mut checked = 0_u64;
+        let mut failed = false;
+        let mut error = None;
+
+        for (idx, &position) in entries.iter().enumerate() {
+            checked = checked.saturating_add(1);
+            let (var, infeasibility) = match rows.row_infeasibility_with::<STRICT>(position, tol) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    Shortlist::clear_flags(
+                        &mut self.in_entries,
+                        entries.get(idx..).unwrap_or_default(),
+                    );
+                    error = Some(err);
+                    failed = true;
+                    break;
+                }
+            };
+            if infeasibility.is_nan() {
+                Shortlist::clear_flags(
+                    &mut self.in_entries,
+                    entries.get(idx..).unwrap_or_default(),
+                );
+                failed = true;
+                break;
+            }
+            if infeasibility == 0.0 {
+                Shortlist::clear_flags(&mut self.in_entries, &[position]);
+                continue;
+            }
+            let weight = match rows.weight(position) {
+                Ok(w) => w,
+                Err(err) => {
+                    Shortlist::clear_flags(
+                        &mut self.in_entries,
+                        entries.get(idx..).unwrap_or_default(),
+                    );
+                    error = Some(err);
+                    failed = true;
+                    break;
+                }
+            };
+            let score = scoring::Choice::score(infeasibility, weight);
+            if floor.admits(score, var) {
+                kept.push(position);
+                if !excluded(position) {
+                    best = scoring::Choice::better(best, position, var, (infeasibility, weight));
+                }
+            } else {
+                Shortlist::clear_flags(&mut self.in_entries, &[position]);
+            }
+        }
+
+        if failed {
+            Shortlist::clear_flags(&mut self.in_dirty, &dirty);
+        } else {
+            for (idx, &position) in dirty.iter().enumerate() {
+                Shortlist::clear_flags(&mut self.in_dirty, &[position]);
+                checked = checked.saturating_add(1);
+                let (var, infeasibility) =
+                    match rows.row_infeasibility_with::<STRICT>(position, tol) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            Shortlist::clear_flags(
+                                &mut self.in_dirty,
+                                dirty.get(idx.saturating_add(1)..).unwrap_or_default(),
+                            );
+                            error = Some(err);
+                            failed = true;
+                            break;
+                        }
+                    };
+                if infeasibility.is_nan() {
+                    Shortlist::clear_flags(
+                        &mut self.in_dirty,
+                        dirty.get(idx.saturating_add(1)..).unwrap_or_default(),
+                    );
+                    failed = true;
+                    break;
+                }
+                if infeasibility == 0.0 {
+                    continue;
+                }
+                let weight = match rows.weight(position) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        Shortlist::clear_flags(
+                            &mut self.in_dirty,
+                            dirty.get(idx.saturating_add(1)..).unwrap_or_default(),
+                        );
+                        error = Some(err);
+                        failed = true;
+                        break;
+                    }
+                };
+                let score = scoring::Choice::score(infeasibility, weight);
+                if floor.admits(score, var) {
+                    let mut fresh = true;
+                    if let Some(flag) = self.in_entries.get_mut(position) {
+                        fresh = !*flag;
+                        if fresh {
+                            *flag = true;
+                            kept.push(position);
+                        }
+                    }
+                    if fresh && !excluded(position) {
+                        best =
+                            scoring::Choice::better(best, position, var, (infeasibility, weight));
+                    }
+                }
+            }
+        }
+
+        entries.clear();
+        dirty.clear();
+        self.work_entries = entries;
+        self.work_dirty = dirty;
+
+        if failed || kept.len() > Shortlist::MAX_ENTRIES {
+            Shortlist::clear_flags(&mut self.in_entries, &kept);
+            kept.clear();
+            self.kept = kept;
+            self.floor = None;
+            return error.map_or(Ok((None, checked)), Err);
+        }
+
+        self.kept = std::mem::replace(&mut self.entries, kept);
+        match best {
+            Some(top) if floor.admits(top.score, top.leaving.var) => Ok((Some(top), checked)),
+            _ => {
+                self.clear();
+                Ok((None, checked))
+            }
+        }
+    }
+
+    pub(super) fn push_top_k(
+        top_k: &mut Vec<(f64, slot::Var, slot::Position)>,
+        (score, var, position): (f64, slot::Var, slot::Position),
+        kth_floor: &mut (f64, slot::Var),
+        skip_bound: &mut f64,
+        evict_floor: &mut f64,
+        dropped_floor: &mut ShortlistFloor,
+    ) {
+        if !score.is_finite() {
+            *dropped_floor = ShortlistFloor {
+                score: f64::INFINITY,
+                var: None,
+            };
+            return;
+        }
+        let beats = |&(s, v, _): &(f64, slot::Var, slot::Position)| -> bool {
+            s > score || (s == score && v < var)
+        };
+        let update_bounds = |top_k: &[(f64, slot::Var, slot::Position)],
+                             kth_floor: &mut (f64, slot::Var),
+                             skip_bound: &mut f64,
+                             evict_floor: &mut f64| {
+            if let Some(&(s, v, _)) = top_k.last() {
+                *kth_floor = (s, v);
+                if s.is_finite() && s >= Shortlist::SCORE_MIN {
+                    *skip_bound = Shortlist::SKIP_FACTOR * s;
+                    *evict_floor = Shortlist::EVICT_SAFETY * s;
+                } else {
+                    *skip_bound = 0.0;
+                    *evict_floor = 0.0;
+                }
+            }
+        };
+        if top_k.len() < Shortlist::LIMIT {
+            let at = top_k.partition_point(beats);
+            top_k.insert(at, (score, var, position));
+            if top_k.len() == Shortlist::LIMIT {
+                update_bounds(top_k, kth_floor, skip_bound, evict_floor);
+            }
+        } else if score > kth_floor.0 || (score == kth_floor.0 && var < kth_floor.1) {
+            if let Some((ev_score, ev_var, _)) = top_k.pop() {
+                dropped_floor.raise(ev_score, Some(ev_var));
+            }
+            let at = top_k.partition_point(beats);
+            top_k.insert(at, (score, var, position));
+            update_bounds(top_k, kth_floor, skip_bound, evict_floor);
+        } else {
+            dropped_floor.raise(score, Some(var));
         }
     }
 }

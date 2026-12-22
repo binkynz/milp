@@ -339,20 +339,27 @@ fn find_entering(
     let sides = partition.side_slice();
     let reduced = state.price().reduced_slice();
     let (fixed, fixed_count) = state.domain().fixed_bitmap();
+    let has_fixed = fixed_count > 0;
     let total = partition.vars();
+    let total_usize = total as usize;
+    let sides = sides.get(..total_usize).ok_or(missing)?;
+    let reduced = reduced.get(..total_usize).ok_or(missing)?;
 
     let mut best: Option<(Entering, f64)> = None;
-    for slot in 0..total {
-        let side = *sides.get(slot as usize).ok_or(missing)?;
+    for (slot, (&side, &d)) in (0_u32..).zip(sides.iter().zip(reduced)) {
         if side == 0 {
             continue;
         }
-        if fixed_count > 0 && fixed.contains(slot) {
+        if has_fixed && fixed.contains(slot) {
             continue;
         }
-        let d = *reduced.get(slot as usize).ok_or(missing)?;
         if !d.is_finite() {
             return Err(missing);
+        }
+        let direction = f64::from(side);
+        let violation = -direction * d;
+        if violation <= dual_tol {
+            continue;
         }
         let var = slot::Var::from_slot(slot);
         let status = partition.status(var)?;
@@ -360,11 +367,6 @@ fn find_entering(
             return Err(missing);
         };
         if !rest.is_finite() {
-            continue;
-        }
-        let direction = f64::from(side);
-        let violation = -direction * d;
-        if violation <= dual_tol {
             continue;
         }
 

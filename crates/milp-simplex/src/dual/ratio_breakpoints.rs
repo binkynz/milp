@@ -117,7 +117,7 @@ impl Breakpoints {
                 if reach > limit || reach.is_nan() {
                     return NextWithin::ExceedsLimit;
                 }
-                NextWithin::Group(self.pass(start))
+                NextWithin::Group(self.pass_with_reach(start, reach))
             }
             Sorting::Sorted { from } => {
                 let reach = self
@@ -142,10 +142,14 @@ impl Breakpoints {
     // the gain keep, the group is put in order and its drop summed in that order.
     pub(crate) fn cross(&mut self, group: Range<usize>, slope: f64) -> Crossing {
         if self.cursor.loose.as_ref() == Some(&group) {
-            let members = self.candidates.get(group.clone()).unwrap_or_default();
-            let drop: f64 = members.iter().map(Candidate::lowering).sum();
-            if Breakpoints::clear_of(slope, drop, members.len()) && slope - drop <= 0.0 {
-                return Crossing::Turns;
+            if group.len() <= 1 {
+                self.cursor.loose = None;
+            } else {
+                let members = self.candidates.get(group.clone()).unwrap_or_default();
+                let drop: f64 = members.iter().map(Candidate::lowering).sum();
+                if Breakpoints::clear_of(slope, drop, members.len()) && slope - drop <= 0.0 {
+                    return Crossing::Turns;
+                }
             }
         }
         self.settle();
@@ -204,11 +208,16 @@ impl Breakpoints {
 
     fn pass(&mut self, start: usize) -> usize {
         self.settle();
-        self.cursor.passes += 1;
-        let remaining = self.candidates.get_mut(start..).unwrap_or_default();
+        let remaining = self.candidates.get(start..).unwrap_or_default();
         let reach = remaining.iter().fold(f64::INFINITY, |lowest, candidate| {
             lowest.min(candidate.relaxed())
         });
+        self.pass_with_reach(start, reach)
+    }
+
+    fn pass_with_reach(&mut self, start: usize, reach: f64) -> usize {
+        self.cursor.passes += 1;
+        let remaining = self.candidates.get_mut(start..).unwrap_or_default();
 
         let cutoff = reach.max(0.0);
         let mut length = 0;
@@ -323,9 +332,7 @@ impl Breakpoints {
                 .copied(),
         );
         if let Some(range) = self.candidates.get_mut(start..end) {
-            for (slot, candidate) in range.iter_mut().zip(&self.scratch.arranged) {
-                *slot = *candidate;
-            }
+            range.copy_from_slice(&self.scratch.arranged);
         }
         self.scratch.keys.clear();
         self.scratch.arranged.clear();

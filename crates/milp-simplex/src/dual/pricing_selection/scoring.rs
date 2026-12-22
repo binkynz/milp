@@ -39,6 +39,35 @@ impl<'a> Rows<'a> {
     }
 
     #[inline]
+    pub(super) fn row_infeasibility_with<const STRICT: bool>(
+        &self,
+        position: slot::Position,
+        tol: f64,
+    ) -> Result<(slot::Var, f64), session::InvariantError> {
+        let var = *self.basics.get(position.slot()).ok_or(self.missing)?;
+        let slot = var.slot();
+        let value = *self.primal.get(slot).ok_or(self.missing)?;
+        let bounds = *self.scaled.get(slot).ok_or(self.missing)?;
+        let tolerance = if STRICT {
+            tol * *self.strict.get(slot).ok_or(self.missing)?
+        } else {
+            tol
+        };
+        Ok((
+            var,
+            domain::Domain::violation_with(bounds, value, tolerance),
+        ))
+    }
+
+    #[inline]
+    pub(super) fn allowance_parts(&self) -> (bool, f64) {
+        match self.allowance {
+            domain::Allowance::Loose(tol) => (false, tol),
+            domain::Allowance::Strict(tol) => (true, tol),
+        }
+    }
+
+    #[inline]
     pub(super) fn row_infeasibility(
         &self,
         position: slot::Position,

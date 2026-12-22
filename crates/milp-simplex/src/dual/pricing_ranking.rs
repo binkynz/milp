@@ -140,22 +140,30 @@ impl Ranking {
     ) -> (Option<(Entry, pivot::Tie)>, u64) {
         let mut work: u64 = 0;
         self.frontier.clear();
-        if self.heap.get(0).is_some() {
-            self.frontier.push(0);
-        }
-        let mut best = None;
-        while let Some(at) = self.frontier_best() {
-            let slot = self.frontier.swap_remove(at);
-            work = work.saturating_add(1);
-            let Some(&entry) = self.heap.get(slot) else {
-                continue;
-            };
-            if !excluded(entry.position()) {
-                best = Some((slot, entry));
-                break;
+        let best = if let Some(&root) = self.heap.get(0) {
+            work = 1;
+            if !excluded(root.position()) {
+                Some((0_usize, root))
+            } else {
+                self.children(0);
+                let mut found = None;
+                while let Some(at) = self.frontier_best() {
+                    let slot = self.frontier.swap_remove(at);
+                    work = work.saturating_add(1);
+                    let Some(&entry) = self.heap.get(slot) else {
+                        continue;
+                    };
+                    if !excluded(entry.position()) {
+                        found = Some((slot, entry));
+                        break;
+                    }
+                    self.children(slot);
+                }
+                found
             }
-            self.children(slot);
-        }
+        } else {
+            None
+        };
         let Some((chosen, best)) = best else {
             self.frontier.clear();
             return (None, work);
@@ -295,12 +303,9 @@ impl Entry {
     }
 
     // The larger score, ties to the smaller variable: the row `Choice::better` prefers.
+    #[inline]
     fn above(&self, other: &Entry) -> bool {
-        match self.compare(other) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => self.var < other.var,
-        }
+        self.score > other.score || (self.score == other.score && self.var < other.var)
     }
 
     // How the scores compare, in the total order `above` uses.
@@ -427,22 +432,24 @@ impl Heap {
         let missing = session::InvariantError {
             at: "heap::sift_up",
         };
-        let moved = *self.entries.get(slot).ok_or(missing)?;
+        let _ = Heap::index(slot)?;
+        let entries = self.entries.as_mut_slice();
+        let moved = *entries.get(slot).ok_or(missing)?;
         let mut steps: u64 = 0;
         while slot > 0 {
             let parent = (slot - 1) / 2;
-            let parent_entry = *self.entries.get(parent).ok_or(missing)?;
+            let parent_entry = *entries.get(parent).ok_or(missing)?;
             if !moved.above(&parent_entry) {
                 break;
             }
-            *self.entries.get_mut(slot).ok_or(missing)? = parent_entry;
-            *self.slots.get_mut(parent_entry.position()).ok_or(missing)? = Some(Heap::index(slot)?);
+            *entries.get_mut(slot).ok_or(missing)? = parent_entry;
+            *self.slots.get_mut(parent_entry.position()).ok_or(missing)? = Some(slot as u32);
             slot = parent;
             steps = steps.saturating_add(1);
         }
         if steps > 0 {
-            *self.entries.get_mut(slot).ok_or(missing)? = moved;
-            *self.slots.get_mut(moved.position()).ok_or(missing)? = Some(Heap::index(slot)?);
+            *entries.get_mut(slot).ok_or(missing)? = moved;
+            *self.slots.get_mut(moved.position()).ok_or(missing)? = Some(slot as u32);
         }
         Ok((slot, steps))
     }
@@ -452,30 +459,36 @@ impl Heap {
             at: "heap::sift_down",
         };
         let len = self.entries.len();
-        let moved = *self.entries.get(slot).ok_or(missing)?;
+        let _ = Heap::index(len)?;
+        let entries = self.entries.as_mut_slice();
+        let moved = *entries.get(slot).ok_or(missing)?;
         let mut steps: u64 = 0;
         loop {
             let left = 2 * slot + 1;
             if left >= len {
                 break;
             }
-            let right = left + 1;
-            let left_entry = *self.entries.get(left).ok_or(missing)?;
-            let (child, child_entry) = match self.entries.get(right) {
-                Some(&right_entry) if right_entry.above(&left_entry) => (right, right_entry),
-                _ => (left, left_entry),
+            let (child, child_entry) = match entries.get(left..left + 2) {
+                Some(&[left_entry, right_entry]) => {
+                    if right_entry.above(&left_entry) {
+                        (left + 1, right_entry)
+                    } else {
+                        (left, left_entry)
+                    }
+                }
+                _ => (left, *entries.get(left).ok_or(missing)?),
             };
             if !child_entry.above(&moved) {
                 break;
             }
-            *self.entries.get_mut(slot).ok_or(missing)? = child_entry;
-            *self.slots.get_mut(child_entry.position()).ok_or(missing)? = Some(Heap::index(slot)?);
+            *entries.get_mut(slot).ok_or(missing)? = child_entry;
+            *self.slots.get_mut(child_entry.position()).ok_or(missing)? = Some(slot as u32);
             slot = child;
             steps = steps.saturating_add(1);
         }
         if steps > 0 {
-            *self.entries.get_mut(slot).ok_or(missing)? = moved;
-            *self.slots.get_mut(moved.position()).ok_or(missing)? = Some(Heap::index(slot)?);
+            *entries.get_mut(slot).ok_or(missing)? = moved;
+            *self.slots.get_mut(moved.position()).ok_or(missing)? = Some(slot as u32);
         }
         Ok((slot, steps))
     }
