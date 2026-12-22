@@ -2008,3 +2008,115 @@ fn pure_int_disable_clean_clique_row_contradiction_replay_sound() {
     ));
     assert_pure_int_contract(&prob, &spec, &ov, "disable:clean");
 }
+
+#[test]
+fn mixed_disable_clean_duplicate_term_row_contradiction_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_mixed".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            },
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 3,
+                kind: problem::column::Integrality::Continuous,
+            },
+        ],
+        rows: vec![
+            oracle::RowSpec {
+                terms: vec![(0, 1)],
+                range: domain::Range::AtMost(0),
+            },
+            oracle::RowSpec {
+                terms: vec![(0, -2), (0, 3)],
+                range: domain::Range::Equal(1),
+            },
+        ],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 0,
+            active_on: problem::constraint::ActiveOn::One,
+            mode: problem::constraint::IndicatorMode::If,
+            terms: vec![(1, -1)],
+            range: domain::Range::AtLeast(1),
+        }],
+        cardinalities: vec![oracle::CardinalitySpec {
+            vars: vec![0, 1],
+            sense: problem::constraint::CardinalitySense::AtMost,
+            rhs: 1,
+        }],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid mixed spec");
+    let mut ov = ablation::AblationOverrides::default();
+    ov.disable(ablation::ComponentId::Presolve(
+        ablation::PresolveRuleId::Clean,
+    ));
+    assert_mixed_replay_and_ablation(&prob, &ov, "mixed:disable:clean");
+    assert_mixed_replay_and_ablation(&prob, &ablation::AblationOverrides::default(), "mixed:full");
+}
+
+#[test]
+fn pure_int_iff_indicator_and_cardinalities_replay_sound() {
+    let spec = oracle::SmallMilp {
+        name: "contract_pure_int".to_owned(),
+        columns: vec![
+            oracle::ColumnSpec {
+                lower: 0,
+                upper: 1,
+                kind: problem::column::Integrality::Integer,
+            };
+            3
+        ],
+        rows: vec![oracle::RowSpec {
+            terms: vec![(0, -1)],
+            range: domain::Range::AtLeast(0),
+        }],
+        indicators: vec![oracle::IndicatorSpec {
+            literal: 2,
+            active_on: problem::constraint::ActiveOn::One,
+            mode: problem::constraint::IndicatorMode::Iff,
+            terms: vec![(1, -2)],
+            range: domain::Range::AtLeast(0),
+        }],
+        cardinalities: vec![
+            oracle::CardinalitySpec {
+                vars: vec![1, 2],
+                sense: problem::constraint::CardinalitySense::Equal,
+                rhs: 1,
+            },
+            oracle::CardinalitySpec {
+                vars: vec![0, 2],
+                sense: problem::constraint::CardinalitySense::AtLeast,
+                rhs: 0,
+            },
+        ],
+        objectives: vec![oracle::ObjectiveSpec {
+            sense: problem::objective::Sense::Minimize,
+            terms: Vec::new(),
+            offset: 0,
+            hold: oracle::HoldSpec::Exact,
+        }],
+        ties: Vec::new(),
+    };
+    let prob = spec.to_problem().expect("valid pure int spec");
+    assert_pure_int_contract(
+        &prob,
+        &spec,
+        &ablation::AblationOverrides::default(),
+        "full",
+    );
+}

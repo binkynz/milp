@@ -170,6 +170,15 @@ fn probe_fold_and_merge_row(
     row: record::RowRef,
     clock: &mut clock::DetClock,
 ) -> bool {
+    {
+        let mut unfolded = clone_working(ws);
+        if matches!(
+            reduce::parallel_rows::merge_parallel_rows(&mut unfolded, None, clock),
+            Err(record::Contradiction::Row { row: d_row, .. }) if d_row == row
+        ) {
+            return true;
+        }
+    }
     let mut snap = clone_working(ws);
     let live_rows = snap.form.rows.len();
     for r_idx in 0..live_rows {

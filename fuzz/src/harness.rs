@@ -12,8 +12,11 @@ use thiserror::Error;
 use milp::{certificate, check, exec, lp, model, mps, options, outcome};
 use milp_core::problem::{column as core_column, objective as core_objective};
 use milp_core::{clock, domain, space};
+use milp_cuts::control as scheduler;
+use milp_cuts::control::round;
+use milp_cuts::env as separate;
+use milp_cuts::{pool, settings};
 use milp_format::mps as format_mps;
-use milp_cuts::cuts::{gomory, pool, round, scheduler, separate, settings};
 use milp_model::kernel::{model as kernel_model, structure};
 use milp_model::lp_bridge::session as mip_lp_session;
 use milp_model::policy;
@@ -796,8 +799,8 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
     cut_pol.enabled = policy::Switch::On;
     cut_pol.strategy = policy::CutStrategy::Aggressive;
     let st = structure::Structure::extract_from_model(&km, &mut clk);
-    let col_sides = milp_cuts::cuts::exact::read_col_bound_sides(&problem);
-    let row_sides = milp_cuts::cuts::exact::read_row_bound_sides(&problem);
+    let col_sides = milp_cuts::exact::read_col_bound_sides(&problem);
+    let row_sides = milp_cuts::exact::read_row_bound_sides(&problem);
     let lvl = core_objective::LevelId::new(0);
     let val = structure::global_validity();
     let mut cut_pool = pool::CutPool::with_capacity(128);
@@ -813,7 +816,7 @@ pub fn verify_cut_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
         let scope = separate::SeparationScope::root(val, lvl);
         let budget = scheduler::RoundBudget::new(64, 2_048, 1_000_000);
         let input = round::CutRoundInput::new(model_ctx, relax_state, scope, budget, cut_settings);
-        let mapping = gomory::TableauRowMapping::empty();
+        let mapping = milp_cuts::TableauRowMapping::empty();
         let tab = round::TableauInput {
             session: &mut lp_sess,
             mapping: &mapping,
@@ -1110,7 +1113,7 @@ pub fn verify_presolve_replay_spec(spec: &FuzzMilp) -> Result<(), FuzzFailure> {
                 }
             }
         }
-        presolve::record::Outcome::Unchanged { .. } | presolve::record::Outcome::Stopped(_) | _ => {}
+        presolve::record::Outcome::Unchanged { .. } | presolve::record::Outcome::Stopped(_) => {}
     }
 
     Ok(())

@@ -196,14 +196,13 @@ pub(super) fn run(
     let mut subsumption_modified = false;
 
     for r_idx in retired_rows {
-        // Only retire pure `AtMostOne` linear rows (open lower bound, open guard):
+        // Only retire pure `AtMostOne` linear rows (open lower bound, open guard, non-shadow):
         // a kept superset clique (`>=` length) already enforces every conflict inside it.
-        if ws
-            .form
-            .rows
-            .get(r_idx)
-            .is_some_and(|row| row.live && matches!(row.guard, working::Guard::Open))
-        {
+        if ws.form.rows.get(r_idx).is_some_and(|row| {
+            row.live
+                && matches!(row.guard, working::Guard::Open)
+                && row.shadow_of_indicator.is_none()
+        }) {
             let orig_id = ws.form.rows.get(r_idx).and_then(|row| row.orig_id);
             if ws.retire_row(r_idx) {
                 ws.log.counts.rows_removed = ws.log.counts.rows_removed.saturating_add(1);
