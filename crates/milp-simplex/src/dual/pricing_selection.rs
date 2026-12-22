@@ -457,7 +457,13 @@ impl Selection {
                         &mut evict_floor,
                         dropped_floor,
                     );
-                    best = scoring::Choice::better(best, position, var, (infeasibility, weight));
+                    best = scoring::Choice::better_with_score(
+                        best,
+                        position,
+                        var,
+                        infeasibility,
+                        score,
+                    );
                 }
                 return Ok(true);
             }

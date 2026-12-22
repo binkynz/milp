@@ -225,7 +225,7 @@ impl<'b> DualBasis<'b> {
         self.shared.test_factor(state, scaling)
     }
 
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(debug_assertions)]
     pub(crate) fn audit(
         &mut self,
         state: &state::State,

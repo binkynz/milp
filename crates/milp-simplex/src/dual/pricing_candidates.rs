@@ -67,7 +67,8 @@ impl Candidates {
         self.ranking.mark(position)
     }
 
-    // Returns the positions listed or listed again.
+    // Returns the positions listed or listed again, or `0` on the early-return
+    // fast paths (stale list, or unranked heap with every row already listed).
     pub(crate) fn touch(
         &mut self,
         moved: &[&scattered::Scattered<slot::Position>],
@@ -75,11 +76,19 @@ impl Candidates {
         if self.freshness == Freshness::Stale {
             return Ok(0);
         }
+        let kept = self.ranking.is_kept();
+        if !kept && self.listed == self.listing.count() {
+            return Ok(0);
+        }
 
         let mut touched: u64 = 0;
         for &vector in moved {
             for &position in vector.keys_slice() {
-                self.list(position)?;
+                if kept {
+                    self.list(position)?;
+                } else {
+                    self.list_unranked(position)?;
+                }
                 touched = touched.saturating_add(1);
             }
         }
@@ -190,8 +199,9 @@ impl Candidates {
                     Err(error) => failure = Err(error),
                 }
             }
-            if let (Some(slot), Some(listing)) =
-                (list.get_mut(kept as usize), self.listing.get_mut(position))
+            if kept as usize != read
+                && let (Some(slot), Some(listing)) =
+                    (list.get_mut(kept as usize), self.listing.get_mut(position))
             {
                 *slot = position;
                 *listing = Listing::Listed(kept);
@@ -265,6 +275,12 @@ impl Candidates {
     }
 
     fn list(&mut self, position: slot::Position) -> Result<(), session::InvariantError> {
+        self.list_unranked(position)?;
+        self.ranking.mark(position)
+    }
+
+    #[inline]
+    fn list_unranked(&mut self, position: slot::Position) -> Result<(), session::InvariantError> {
         let listing = self
             .listing
             .get_mut(position)
@@ -281,7 +297,7 @@ impl Candidates {
             self.list.push(position);
             self.listed = self.listed.saturating_add(1);
         }
-        self.ranking.mark(position)
+        Ok(())
     }
 
     // Returns the work of taking its entry out of the heap.

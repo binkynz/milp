@@ -111,6 +111,7 @@ pub(crate) struct Choice {
 
 impl Choice {
     // The larger score, ties to the smaller basic variable.
+    #[inline]
     pub(crate) fn better(
         current: Option<Choice>,
         position: slot::Position,
@@ -118,6 +119,18 @@ impl Choice {
         (infeasibility, weight): (f64, f64),
     ) -> Option<Choice> {
         let score = Choice::score(infeasibility, weight);
+        Choice::better_with_score(current, position, var, infeasibility, score)
+    }
+
+    // Same ordering as `better` reusing an already-computed `score = δ²/w`.
+    #[inline]
+    pub(crate) fn better_with_score(
+        current: Option<Choice>,
+        position: slot::Position,
+        var: slot::Var,
+        infeasibility: f64,
+        score: f64,
+    ) -> Option<Choice> {
         let replaces = match &current {
             None => true,
             Some(top) => score > top.score || (score == top.score && var < top.leaving.var),

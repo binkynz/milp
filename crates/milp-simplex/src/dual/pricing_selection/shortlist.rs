@@ -253,7 +253,13 @@ impl Shortlist {
             if floor.admits(score, var) {
                 kept.push(position);
                 if !excluded(position) {
-                    best = scoring::Choice::better(best, position, var, (infeasibility, weight));
+                    best = scoring::Choice::better_with_score(
+                        best,
+                        position,
+                        var,
+                        infeasibility,
+                        score,
+                    );
                 }
             } else {
                 Shortlist::clear_flags(&mut self.in_entries, &[position]);
@@ -313,8 +319,13 @@ impl Shortlist {
                         }
                     }
                     if fresh && !excluded(position) {
-                        best =
-                            scoring::Choice::better(best, position, var, (infeasibility, weight));
+                        best = scoring::Choice::better_with_score(
+                            best,
+                            position,
+                            var,
+                            infeasibility,
+                            score,
+                        );
                     }
                 }
             }

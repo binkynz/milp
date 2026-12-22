@@ -364,22 +364,34 @@ impl Heap {
     fn set(&mut self, entry: Entry) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError { at: "heap::set" };
         let position = entry.position();
-        let slot = match *self.slots.get(position).ok_or(missing)? {
+        let (slot, direction) = match *self.slots.get(position).ok_or(missing)? {
             Some(slot) => {
                 let slot = slot as usize;
-                *self.entries.get_mut(slot).ok_or(missing)? = entry;
-                slot
+                let dst = self.entries.get_mut(slot).ok_or(missing)?;
+                let prev = *dst;
+                *dst = entry;
+                let direction = if entry.above(&prev) {
+                    Move::Up
+                } else if prev.above(&entry) {
+                    Move::Down
+                } else {
+                    Move::Stay
+                };
+                (slot, direction)
             }
             None => {
                 self.entries.push(entry);
                 let slot = self.entries.len().saturating_sub(1);
                 *self.slots.get_mut(position).ok_or(missing)? = Some(Heap::index(slot)?);
-                slot
+                (slot, Move::Up)
             }
         };
-        let (slot, up) = self.sift_up(slot)?;
-        let down = if up == 0 { self.sift_down(slot)?.1 } else { 0 };
-        Ok(up.saturating_add(down).saturating_add(1))
+        let steps = match direction {
+            Move::Up => self.sift_up(slot)?.1,
+            Move::Down => self.sift_down(slot)?.1,
+            Move::Stay => 0,
+        };
+        Ok(steps.saturating_add(1))
     }
 
     // Takes a position's entry out, if it has one.
@@ -507,6 +519,14 @@ impl Clone for Heap {
         self.entries.clone_from(&source.entries);
         self.slots.clone_from(&source.slots);
     }
+}
+
+// Direction an updated heap entry can violate the heap property against its previous key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Move {
+    Up,
+    Down,
+    Stay,
 }
 
 // Whether the heap holds the current key of every listed row whose score is a number, or is to be
