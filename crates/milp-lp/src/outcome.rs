@@ -133,6 +133,19 @@ impl LpMethod {
     }
 }
 
+/// Whether an optimal [`LpSolution`] reports dual multipliers and reduced costs.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LpDuals {
+    /// Report exact dual multipliers and reduced costs whenever the direct solve proves them
+    /// (default).
+    #[default]
+    Report,
+    /// Still verify dual feasibility exactly, but leave both vectors empty, saving their reduction
+    /// to lowest terms.
+    Skip,
+}
+
 /// Deterministic controls passed to [`crate::ExactLpRelaxation::solve`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
@@ -153,6 +166,8 @@ pub struct LpOptions {
     pub scaling: LpScaling,
     /// Perturbation seed override (`0` keeps default seed).
     pub seed: u64,
+    /// Whether to report dual multipliers and reduced costs.
+    pub duals: LpDuals,
 }
 
 impl LpOptions {
@@ -208,6 +223,13 @@ impl LpOptions {
     #[must_use]
     pub const fn with_scaling(mut self, scaling: LpScaling) -> Self {
         self.scaling = scaling;
+        self
+    }
+
+    /// Selects whether to report dual multipliers and reduced costs.
+    #[must_use]
+    pub const fn with_duals(mut self, duals: LpDuals) -> Self {
+        self.duals = duals;
         self
     }
 

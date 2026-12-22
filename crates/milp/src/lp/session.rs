@@ -6,7 +6,7 @@ use milp_core::{clock, scale};
 use milp_exact::number;
 use milp_lp::ExactLpRelaxation;
 
-use crate::{exact, lp, model};
+use crate::{exact, exec, lp, model};
 
 /// Incremental warm-started exact LP solver backed by [`milp_lp::ExactLpSession`].
 pub struct LpSolver {
@@ -108,6 +108,12 @@ impl LpSolver {
             pair.upper.map(exact::Rational::from_number),
         )
         .ok()
+    }
+
+    /// Sets how the two engines racing on a cold solve run: side by side given two or more
+    /// workers, otherwise in turn (default). Solutions, work and pivots are the same either way.
+    pub fn set_execution(&mut self, execution: &exec::Execution) {
+        self.session.set_execution(execution.to_core());
     }
 
     /// Solves the active LP from the current basis in exact arithmetic.
@@ -281,7 +287,12 @@ fn dispatch_restore<L: ExactLpRelaxation>(
 
 #[cfg(test)]
 mod tests {
-    use crate::{exact, lp, model};
+    use std::collections::BTreeMap;
+
+    use milp_exact::number;
+    use milp_simplex::policy as simplex_policy;
+
+    use crate::{exact, exec, lp, model};
 
     #[test]
     fn facade_dispatches_both_scaling_modes_and_preserves_exact_optimum() {
@@ -360,5 +371,82 @@ mod tests {
         // Crossed bounds rejected.
         let mut bad = lp::LpModel::new();
         assert!(bad.real_var(5.0..=1.0).is_err());
+    }
+
+    // Equality rows over a sliding window of columns, met by a planted point, under a policy that
+    // has both engines of the race at work from the start.
+    fn racing_solver() -> lp::LpSolver {
+        let mut state = 12_345_u64;
+        let mut draw = move |below: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32 % below
+        };
+        let int = |value: u32| number::Rational::from(i128::from(value));
+        let point: Vec<u32> = (0..100).map(|_| draw(21)).collect();
+        let rows: Vec<milp_lp::session::RationalRowSpec> = (0..60)
+            .map(|row| {
+                let picked: BTreeMap<u32, u32> = (0..12)
+                    .map(|_| ((row * 100 / 60 + draw(40)) % 100, 1 + draw(9)))
+                    .collect();
+                let sum = picked
+                    .iter()
+                    .map(|(&at, &c)| c * point.get(at as usize).expect("planted"))
+                    .sum();
+                let terms = picked
+                    .iter()
+                    .map(|(&at, &c)| (milp_lp::Var::from_slot(at), int(c)));
+                (terms.collect(), Some(int(sum)), Some(int(sum)))
+            })
+            .collect();
+        let cost: Vec<_> = (0..100)
+            .map(|at| (milp_lp::Var::from_slot(at), int(10 + draw(90))))
+            .collect();
+        let policy = simplex_policy::SimplexPolicy {
+            race: simplex_policy::RacePolicy::Auto(simplex_policy::RaceBudget {
+                solo_work: 4_000,
+                solo_passes: 0,
+                analysis_share: 1.0,
+                steps: 1,
+                ..simplex_policy::RaceBudget::default()
+            }),
+            ..simplex_policy::SimplexPolicy::default()
+        };
+        let session = milp_lp::ExactLpSession::from_rational(
+            &vec![(Some(int(0)), Some(int(20))); 100],
+            &rows,
+            milp_lp::LpSense::Minimize,
+            &cost,
+            &int(0),
+            policy,
+        )
+        .expect("session");
+        lp::LpSolver::from_session(session, 100, 60)
+    }
+
+    #[test]
+    fn a_race_runs_on_the_callers_execution_with_the_same_result() {
+        let workers = |count| exec::WorkerCount::new(count).expect("workers");
+        let solve = |execution: &exec::Execution| {
+            let mut solver = racing_solver();
+            solver.set_execution(execution);
+            solver
+                .solve_with(&lp::LpOptions::new().with_method(lp::LpMethod::Auto))
+                .expect("solve")
+        };
+        let inline = solve(&exec::Execution::Inline);
+        assert_eq!(inline.status(), lp::Status::Optimal);
+        assert_eq!(solve(&exec::Execution::Dedicated(workers(2))), inline);
+
+        let pool = exec::ThreadPool::new(workers(2)).expect("pool");
+        let unused = pool.as_core().next_solve_id().get() + 1;
+        let shared = exec::Execution::Pool {
+            pool: pool.clone(),
+            workers: workers(2),
+        };
+        assert_eq!(solve(&shared), inline);
+        // Every epoch that advances both engines at once draws one id.
+        assert!(pool.as_core().next_solve_id().get() > unused);
     }
 }

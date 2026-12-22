@@ -29,7 +29,7 @@ use milp_exact::number;
 use milp_simplex::{session as simplex_session, solve as simplex_solve};
 
 pub use self::outcome::{
-    FarkasProof, LpMethod, LpOptions, LpPresolve, LpRay, LpScaling, LpSolution,
+    FarkasProof, LpDuals, LpMethod, LpOptions, LpPresolve, LpRay, LpScaling, LpSolution,
 };
 pub use self::scale::ScalingError;
 pub use self::session::ExactLpSession;

@@ -143,17 +143,37 @@ pub(crate) fn verify_or_polish_optimal(
     cancel: Option<&clock::CancelToken>,
     work_clock: &mut clock::DetClock,
 ) -> Result<VerifiedBasis, crate::LpError> {
-    let init_snap = sess.basis(simplex_session::snapshot::Weights::Drop);
-    if let Some(reconstructed) =
-        reconstruct::reconstruct_basis_deferred(&ctx.target, sess, &init_snap, cancel)
-    {
-        return Ok(VerifiedBasis::Optimal {
-            reconstructed: Box::new(reconstructed),
-            basis_snap: init_snap,
-            extra_pivots: 0,
-        });
+    match verify_optimal(&ctx.target, sess, cancel) {
+        Some(verified) => Ok(verified),
+        None => polish_optimal(ctx, sess, cancel, work_clock),
     }
+}
 
+/// Verifies the standing optimal basis in exact arithmetic without touching the session.
+#[must_use]
+pub(crate) fn verify_optimal(
+    target: &reconstruct::VerifyTarget<'_>,
+    sess: &simplex_session::Session,
+    cancel: Option<&clock::CancelToken>,
+) -> Option<VerifiedBasis> {
+    let basis_snap = sess.basis(simplex_session::snapshot::Weights::Drop);
+    let reconstructed = reconstruct::reconstruct_basis_deferred(target, sess, &basis_snap, cancel)?;
+
+    Some(VerifiedBasis::Optimal {
+        reconstructed: Box::new(reconstructed),
+        basis_snap,
+        extra_pivots: 0,
+    })
+}
+
+/// Escalates an optimal basis that failed [`verify_optimal`] through
+/// [`simplex_policy::Polish::LADDER`] until exact verification succeeds or budget expires.
+pub(crate) fn polish_optimal(
+    ctx: &PolishContext<'_>,
+    sess: &mut simplex_session::Session,
+    cancel: Option<&clock::CancelToken>,
+    work_clock: &mut clock::DetClock,
+) -> Result<VerifiedBasis, crate::LpError> {
     if clock::CancelToken::any_cancelled(cancel) {
         return Ok(VerifiedBasis::Unsolved {
             reason: crate::StopReason::Cancelled,

@@ -7,6 +7,7 @@ use milp_simplex::policy as simplex_policy;
 use crate::ExactLpRelaxation as _;
 
 mod execution;
+mod reporting;
 
 fn rat(n: i128, d: i128) -> number::Rational {
     number::Rational::new(n, d).expect("valid rational")

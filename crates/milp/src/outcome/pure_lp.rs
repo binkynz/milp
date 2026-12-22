@@ -50,11 +50,12 @@ impl PureLpRoute {
     }
 }
 
-/// Solves pure-LP `built` under `route`, observing `cancel`; `timed_out` reports whether a
-/// cancellation came from the wall-clock limit.
+/// Solves pure-LP `built` under `route` on `execution`, observing `cancel`; `timed_out` reports
+/// whether a cancellation came from the wall-clock limit.
 pub(crate) fn solve(
     built: &model::BuiltModel,
     route: PureLpRoute,
+    execution: &exec::Execution,
     cancel: &exec::CancelToken,
     timed_out: impl Fn() -> bool,
     observer: Option<&mut dyn outcome::Observer>,
@@ -63,8 +64,10 @@ pub(crate) fn solve(
         detail: e.to_string(),
     };
     let mut solver = lp::LpSolver::from_built(built).map_err(lp_err)?;
+    solver.set_execution(execution);
     let mut lp_opts = lp::LpOptions::new()
         .with_presolve(route.presolve)
+        .with_duals(lp::LpDuals::Skip)
         .with_cancel(cancel.clone());
     lp_opts.work_limit = route.work_limit;
     lp_opts.seed = route.seed;

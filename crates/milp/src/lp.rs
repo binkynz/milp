@@ -19,7 +19,9 @@ pub use self::build::LpModel;
 pub use self::expr::{LpExpr, LpRowSpec};
 pub use self::session::LpSolver;
 use crate::{exact, exec, model, options, outcome};
-pub use milp_lp::{BasisStatus, LpMethod, LpPresolve, LpScaling, Mark, Side, Status, Tightened};
+pub use milp_lp::{
+    BasisStatus, LpDuals, LpMethod, LpPresolve, LpScaling, Mark, Side, Status, Tightened,
+};
 
 /// Opaque variable handle minted by [`LpModel`] or mapped via [`LpSolver::var_for`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -152,6 +154,8 @@ pub struct LpOptions {
     pub scaling: LpScaling,
     /// Perturbation seed override.
     pub seed: u64,
+    /// Whether to report dual multipliers and reduced costs.
+    pub duals: LpDuals,
 }
 
 impl LpOptions {
@@ -212,12 +216,21 @@ impl LpOptions {
         self
     }
 
+    /// Selects whether to report dual multipliers and reduced costs ([`LpDuals::Report`] or
+    /// [`LpDuals::Skip`]).
+    #[must_use]
+    pub const fn with_duals(mut self, duals: LpDuals) -> Self {
+        self.duals = duals;
+        self
+    }
+
     pub(crate) fn to_lp(&self) -> milp_lp::LpOptions {
         let mut out = milp_lp::LpOptions::new()
             .with_presolve(self.presolve)
             .with_method(self.method)
             .with_scaling(self.scaling)
-            .with_seed(self.seed);
+            .with_seed(self.seed)
+            .with_duals(self.duals);
         if let Some(pivots) = self.pivot_limit {
             out = out.with_pivot_limit(pivots);
         }

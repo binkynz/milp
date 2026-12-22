@@ -238,6 +238,7 @@ fn run_solve(
         return pure_lp::solve(
             input.built,
             route,
+            input.execution,
             &lp_cancel,
             || {
                 !external_tokens.iter().any(clock::CancelToken::is_cancelled)

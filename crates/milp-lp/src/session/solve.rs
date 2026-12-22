@@ -2,10 +2,10 @@
 
 use num_traits::ToPrimitive as _;
 
-use milp_core::clock;
+use milp_core::{clock, scale as core_scale};
 use milp_exact::number;
 use milp_simplex::{
-    cert as simplex_cert, model as simplex_model, policy as simplex_policy,
+    bound as simplex_bound, cert as simplex_cert, model as simplex_model, policy as simplex_policy,
     session as simplex_session, solve as simplex_solve,
 };
 
@@ -135,6 +135,7 @@ impl super::ExactLpSession {
         }
 
         let pivots_before = self.session.counters().pivots;
+        let anchor = self.session.mark();
         let step_start = clk.spent_sub_ticks();
         let outcome_raw = self
             .session
@@ -145,17 +146,11 @@ impl super::ExactLpSession {
         let post = match outcome_raw {
             simplex_solve::Outcome::Optimal(view) => {
                 let vertex_confirmation = view.vertex_confirmation();
-                let safe_dual_bound = view
-                    .safe()
-                    .map_err(crate::map_simplex_invariant_err)?
-                    .map(|s| {
-                        self.model
-                            .objective()
-                            .rescale
-                            .unscale(&number::Rational::from_value(s.value()))
-                    })
-                    .transpose()
-                    .map_err(|_| crate::LpError::Overflow)?;
+                // A verified basis proves the exact optimum, so its safe bound is only worth
+                // evaluating once verification has failed.
+                let standing = view
+                    .defer(anchor)
+                    .map_err(crate::map_simplex_invariant_err)?;
                 let has_steered_side = self
                     .model
                     .prime_bounds()
@@ -212,6 +207,11 @@ impl super::ExactLpSession {
                 };
                 if let Some(reason) = recession_stop {
                     self.record_elapsed(clk, call_start_sub);
+                    let safe_dual_bound = standing_bound(
+                        &mut self.session,
+                        &standing,
+                        &self.model.objective().rescale,
+                    )?;
                     return Ok(crate::LpSolution::unsolved_with_stop(
                         reason,
                         safe_dual_bound,
@@ -245,7 +245,7 @@ impl super::ExactLpSession {
                         PostOptimal::Surrogate(ray)
                     }
                 } else {
-                    PostOptimal::Finish(safe_dual_bound)
+                    PostOptimal::Finish(Box::new(standing))
                 }
             }
             simplex_solve::Outcome::Infeasible(farkas) => {
@@ -337,8 +337,12 @@ impl super::ExactLpSession {
             PostOptimal::Surrogate(ray) => {
                 self.settle_surrogate_ray(ray, call_budget, cancel, clk)?
             }
-            PostOptimal::Finish(safe_dual_bound) => {
-                self.finish_optimal(call_budget, safe_dual_bound, cancel, clk)?
+            PostOptimal::Finish(standing) => {
+                let need_duals = match opts.duals {
+                    crate::LpDuals::Report => verify::NeedDuals::Yes,
+                    crate::LpDuals::Skip => verify::NeedDuals::ScaledOnly,
+                };
+                self.finish_optimal(call_budget, &standing, need_duals, cancel, clk)?
             }
         };
         self.record_elapsed(clk, call_start_sub);
@@ -351,10 +355,11 @@ impl super::ExactLpSession {
         self.work_sub_ticks = self.work_sub_ticks.saturating_add(elapsed);
     }
 
-    fn finish_optimal(
+    pub(super) fn finish_optimal(
         &mut self,
         call_budget: CallBudget,
-        fallback_safe_bound: Option<number::Rational>,
+        standing: &simplex_bound::deferred::Deferred,
+        need_duals: verify::NeedDuals,
         cancel: Option<&clock::CancelToken>,
         clk: &mut clock::DetClock,
     ) -> Result<crate::LpSolution, crate::LpError> {
@@ -367,7 +372,7 @@ impl super::ExactLpSession {
                 col_ids: self.model.col_ids(),
                 row_ids: self.model.row_ids(),
                 costs_min: &costs_min,
-                need_duals: verify::NeedDuals::Yes,
+                need_duals,
             },
             mirror: Some(&mirror),
             budget: Some(
@@ -376,8 +381,21 @@ impl super::ExactLpSession {
                     .unwrap_or(polish::ZERO_BUDGET),
             ),
         };
-        let verified =
-            polish::verify_or_polish_optimal(&polish_ctx, &mut self.session, cancel, clk)?;
+        let (verified, fallback_safe_bound) =
+            match polish::verify_optimal(&polish_ctx.target, &self.session, cancel) {
+                Some(verified) => (verified, None),
+                None => {
+                    // Polishing moves the engine off the optimum this bound belongs to.
+                    let bound = standing_bound(
+                        &mut self.session,
+                        standing,
+                        &self.model.objective().rescale,
+                    )?;
+                    let polished =
+                        polish::polish_optimal(&polish_ctx, &mut self.session, cancel, clk)?;
+                    (polished, bound)
+                }
+            };
         let (reconstructed, basis_snap) = match verified {
             polish::VerifiedBasis::Unbounded { ray } => return Ok(self.unbounded_solution(ray)),
             polish::VerifiedBasis::Unsolved { reason } => {
@@ -490,7 +508,21 @@ impl super::ExactLpSession {
 enum PostOptimal {
     Unbounded(crate::LpRay),
     Surrogate(crate::LpRay),
-    Finish(Option<number::Rational>),
+    Finish(Box<simplex_bound::deferred::Deferred>),
+}
+
+// The exact safe bound of the optimum `standing` was captured at, in original objective units.
+fn standing_bound(
+    session: &mut simplex_session::Session,
+    standing: &simplex_bound::deferred::Deferred,
+    rescale: &core_scale::ObjectiveRescale,
+) -> Result<Option<number::Rational>, crate::LpError> {
+    session
+        .evaluate_deferred(standing)
+        .map_err(crate::map_simplex_solve_err)?
+        .map(|safe| rescale.unscale(&number::Rational::from_value(safe.value())))
+        .transpose()
+        .map_err(|_| crate::LpError::Overflow)
 }
 
 #[derive(Clone, Copy)]
@@ -502,7 +534,7 @@ pub(super) struct CallBudget {
 }
 
 impl CallBudget {
-    fn from_options(opts: &crate::LpOptions) -> Self {
+    pub(super) fn from_options(opts: &crate::LpOptions) -> Self {
         Self {
             work_cap_sub: opts
                 .work_limit
