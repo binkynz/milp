@@ -83,6 +83,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 See [ARCHITECTURE.md](https://github.com/binkynz/milp/blob/main/ARCHITECTURE.md) for crate boundaries, `DetClock` invariants, and `bench/` suites.
 
+## Benchmarks
+
+Published checkpoint baselines (deterministic `status`, `verdict`, `work`, `nodes`, `pivots`,
+`rel_gap`, and integrals; zero `.mps` fixtures committed) live under
+[bench/baselines](https://github.com/binkynz/milp/tree/main/bench/baselines) — see
+[bench/README.md](https://github.com/binkynz/milp/blob/main/bench/README.md) for reproduction
+commands, hardware notes, and phase breakdowns. At commit `aa2712a2`: **109/109 exact** on Netlib
++ Kennington (`29.14 s`), **185** MIPLIB 2017 (`--budget 16`: `6 proven`, `125 inc`, `180 bnd`,
+`gap_integral=0.8042`, `primal_integral=0.7010`, including a **134-instance untouched holdout
+slice**: `94 inc`, `129 bnd`), **22/22** generated multilevel models (`9 proven`, `42 levels_done`),
+and **0 wrong verdicts** across all suites.
+
 ## Examples & Verification
 
 Run curated examples under [crates/milp/examples](https://github.com/binkynz/milp/tree/main/crates/milp/examples):
