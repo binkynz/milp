@@ -119,7 +119,7 @@ impl DenseBump {
                 };
 
                 self.swap_lines(step, best_r, best_c, bounds, missing)?;
-                if !self.finalize_row(step, k, growth_cap, &mut growth_escalated, missing)? {
+                if !self.finalize_row(step, jb, k, growth_cap, &mut growth_escalated, missing)? {
                     return Ok((elimination::Completion::Stuck, scanned));
                 }
 
@@ -194,38 +194,68 @@ impl DenseBump {
         }
 
         let col_base = c * k;
-        for p in from..target {
-            let u_pc = *self.matrix.get(col_base + p).ok_or(missing)?;
-            if u_pc == 0.0 {
-                continue;
-            }
-            let p_base = p * k;
-            let (l_part, c_part) = if p < c {
-                let (head, tail) = self.matrix.split_at_mut(col_base);
-                (
-                    head.get(p_base + target..p_base + k).ok_or(missing)?,
-                    tail.get_mut(target..k).ok_or(missing)?,
-                )
-            } else {
-                let (head, tail) = self.matrix.split_at_mut(p_base);
-                (
-                    tail.get(target..k).ok_or(missing)?,
-                    head.get_mut(col_base + target..col_base + k)
-                        .ok_or(missing)?,
-                )
-            };
-            for (dst, &l_val) in c_part.iter_mut().zip(l_part) {
-                if l_val != 0.0 {
-                    let next = *dst - l_val * u_pc;
-                    if !next.is_finite() {
-                        return Ok(false);
+        let mut escalated = false;
+        if target <= c {
+            let (head, tail) = self.matrix.split_at_mut(col_base);
+            let (u_head, c_tail) = tail.split_at_mut(target);
+            let u_slice = u_head.get(from..target).ok_or(missing)?;
+            let c_part = c_tail.get_mut(..k - target).ok_or(missing)?;
+            for (p_off, &u_pc) in u_slice.iter().enumerate() {
+                if u_pc == 0.0 {
+                    continue;
+                }
+                let p_base = (from + p_off) * k;
+                let l_part = head.get(p_base + target..p_base + k).ok_or(missing)?;
+                for (dst, &l_val) in c_part.iter_mut().zip(l_part) {
+                    if l_val != 0.0 {
+                        let next = *dst - l_val * u_pc;
+                        if !next.is_finite() {
+                            return Ok(false);
+                        }
+                        if next.abs() > growth_cap {
+                            escalated = true;
+                        }
+                        *dst = next;
                     }
-                    if next.abs() > growth_cap {
-                        *growth_escalated = true;
-                    }
-                    *dst = next;
                 }
             }
+        } else {
+            for p in from..target {
+                let u_pc = *self.matrix.get(col_base + p).ok_or(missing)?;
+                if u_pc == 0.0 {
+                    continue;
+                }
+                let p_base = p * k;
+                let (l_part, c_part) = if p < c {
+                    let (head, tail) = self.matrix.split_at_mut(col_base);
+                    (
+                        head.get(p_base + target..p_base + k).ok_or(missing)?,
+                        tail.get_mut(target..k).ok_or(missing)?,
+                    )
+                } else {
+                    let (head, tail) = self.matrix.split_at_mut(p_base);
+                    (
+                        tail.get(target..k).ok_or(missing)?,
+                        head.get_mut(col_base + target..col_base + k)
+                            .ok_or(missing)?,
+                    )
+                };
+                for (dst, &l_val) in c_part.iter_mut().zip(l_part) {
+                    if l_val != 0.0 {
+                        let next = *dst - l_val * u_pc;
+                        if !next.is_finite() {
+                            return Ok(false);
+                        }
+                        if next.abs() > growth_cap {
+                            escalated = true;
+                        }
+                        *dst = next;
+                    }
+                }
+            }
+        }
+        if escalated {
+            *growth_escalated = true;
         }
         *self.col_done.get_mut(c).ok_or(missing)? = target;
         Ok(true)
@@ -241,23 +271,23 @@ impl DenseBump {
         missing: session::InvariantError,
     ) -> Result<Option<f64>, session::InvariantError> {
         let depth = step - jb;
-        for (q_idx, q) in (jb..step).enumerate() {
-            let l_val = *self.matrix.get(q * k + best_r).ok_or(missing)?;
-            if let Some(slot) = self.l_row.get_mut(q_idx) {
-                *slot = l_val;
-            }
+        let l_row = self.l_row.get_mut(..depth).ok_or(missing)?;
+        let panel_cols = self.matrix.get(jb * k..step * k).ok_or(missing)?;
+        for (slot, col) in l_row.iter_mut().zip(panel_cols.chunks_exact(k)) {
+            *slot = *col.get(best_r).ok_or(missing)?;
         }
 
         let mut row_max = 0.0_f64;
-        for c in step..k {
-            let from = *self.col_done.get(c).ok_or(missing)?;
-            let col_base = c * k;
-            let mut val = *self.matrix.get(col_base + best_r).ok_or(missing)?;
+        let done_tail = self.col_done.get(step..k).ok_or(missing)?;
+        let trail_cols = self.matrix.get(step * k..k * k).ok_or(missing)?;
+        for (&from, col) in done_tail.iter().zip(trail_cols.chunks_exact(k)) {
+            let mut val = *col.get(best_r).ok_or(missing)?;
             if from < step && depth > 0 {
-                for q in from..step {
-                    let l_val = *self.l_row.get(q - jb).ok_or(missing)?;
+                let l_off = from.checked_sub(jb).ok_or(missing)?;
+                let l_slice = l_row.get(l_off..depth).ok_or(missing)?;
+                let u_slice = col.get(from..step).ok_or(missing)?;
+                for (&l_val, &u_qc) in l_slice.iter().zip(u_slice) {
                     if l_val != 0.0 {
-                        let u_qc = *self.matrix.get(col_base + q).ok_or(missing)?;
                         val -= l_val * u_qc;
                     }
                 }
@@ -295,28 +325,28 @@ impl DenseBump {
                 return Ok((None, scanned));
             }
             let col_slice = self.matrix.get(c * k + step..c * k + k).ok_or(missing)?;
+            let row_ids = self.row_ids.get(step..k).ok_or(missing)?;
             let mut best: Option<(f64, slot::Row, usize)> = None;
-            for (offset, &raw) in col_slice.iter().enumerate() {
-                let r = step + offset;
+            let mut best_val = policy::LU_PIVOT_ABSOLUTE;
+            for (offset, (&raw, &row_id)) in col_slice.iter().zip(row_ids).enumerate() {
                 let abs_val = raw.abs();
-                scanned = scanned.saturating_add(1);
                 if !abs_val.is_finite() {
+                    scanned = scanned.saturating_add(offset as u64 + 1);
                     return Ok((None, scanned));
                 }
-                if abs_val < policy::LU_PIVOT_ABSOLUTE {
+                if abs_val < best_val {
                     continue;
                 }
-                let row_id = *self.row_ids.get(r).ok_or(missing)?;
                 let better = match best {
                     None => true,
-                    Some((best_val, best_row, _)) => {
-                        abs_val > best_val || (abs_val == best_val && row_id < best_row)
-                    }
+                    Some((_, best_row, _)) => abs_val > best_val || row_id < best_row,
                 };
                 if better {
-                    best = Some((abs_val, row_id, r));
+                    best_val = abs_val;
+                    best = Some((abs_val, row_id, step + offset));
                 }
             }
+            scanned = scanned.saturating_add(col_slice.len() as u64);
 
             let Some((col_max, best_row_id, best_r)) = best else {
                 continue;
@@ -366,25 +396,18 @@ impl DenseBump {
         let k = bounds.k;
         let jb = bounds.jb;
         if best_r != step {
-            for c in jb..k {
-                let base = c * k;
-                let (lo, hi) = if step < best_r {
-                    (step, best_r)
-                } else {
-                    (best_r, step)
-                };
-                let (head, tail) = self.matrix.split_at_mut(base + hi);
-                if let (Some(a), Some(b)) = (head.get_mut(base + lo), tail.first_mut()) {
-                    std::mem::swap(a, b);
-                } else {
-                    return Err(missing);
-                }
-            }
             let (lo, hi) = if step < best_r {
                 (step, best_r)
             } else {
                 (best_r, step)
             };
+            if hi >= k {
+                return Err(missing);
+            }
+            let cols = self.matrix.get_mut(jb * k..k * k).ok_or(missing)?;
+            for col in cols.chunks_exact_mut(k) {
+                col.swap(lo, hi);
+            }
             let (r_head, r_tail) = self.row_ids.split_at_mut(hi);
             if let (Some(a), Some(b)) = (r_head.get_mut(lo), r_tail.first_mut()) {
                 std::mem::swap(a, b);
@@ -417,22 +440,34 @@ impl DenseBump {
     fn finalize_row(
         &mut self,
         step: usize,
+        jb: usize,
         k: usize,
         growth_cap: f64,
         growth_escalated: &mut bool,
         missing: session::InvariantError,
     ) -> Result<bool, session::InvariantError> {
-        for c in step + 1..k {
-            let from = *self.col_done.get(c).ok_or(missing)?;
+        let depth = step - jb;
+        if depth > 0 {
+            let l_row = self.l_row.get_mut(..depth).ok_or(missing)?;
+            let panel_cols = self.matrix.get(jb * k..step * k).ok_or(missing)?;
+            for (slot, col) in l_row.iter_mut().zip(panel_cols.chunks_exact(k)) {
+                *slot = *col.get(step).ok_or(missing)?;
+            }
+        }
+        let l_row = self.l_row.get(..depth).ok_or(missing)?;
+        let mut escalated = false;
+        let done_tail = self.col_done.get(step + 1..k).ok_or(missing)?;
+        let trail_cols = self.matrix.get_mut((step + 1) * k..k * k).ok_or(missing)?;
+        for (&from, col) in done_tail.iter().zip(trail_cols.chunks_exact_mut(k)) {
             if from >= step {
                 continue;
             }
-            let col_base = c * k;
-            let mut val = *self.matrix.get(col_base + step).ok_or(missing)?;
-            for q in from..step {
-                let l_val = *self.matrix.get(q * k + step).ok_or(missing)?;
+            let mut val = *col.get(step).ok_or(missing)?;
+            let l_off = from.checked_sub(jb).ok_or(missing)?;
+            let l_slice = l_row.get(l_off..depth).ok_or(missing)?;
+            let u_slice = col.get(from..step).ok_or(missing)?;
+            for (&l_val, &u_qc) in l_slice.iter().zip(u_slice) {
                 if l_val != 0.0 {
-                    let u_qc = *self.matrix.get(col_base + q).ok_or(missing)?;
                     val -= l_val * u_qc;
                 }
             }
@@ -440,9 +475,12 @@ impl DenseBump {
                 return Ok(false);
             }
             if val.abs() > growth_cap {
-                *growth_escalated = true;
+                escalated = true;
             }
-            *self.matrix.get_mut(col_base + step).ok_or(missing)? = val;
+            *col.get_mut(step).ok_or(missing)? = val;
+        }
+        if escalated {
+            *growth_escalated = true;
         }
         Ok(true)
     }
@@ -455,10 +493,11 @@ impl DenseBump {
         upper: &mut upper::Upper,
         missing: session::InvariantError,
     ) -> Result<(), session::InvariantError> {
-        for c in step + 1..k {
-            let val = *self.matrix.get(c * k + step).ok_or(missing)?;
+        let cols = self.matrix.get((step + 1) * k..k * k).ok_or(missing)?;
+        let positions = self.col_pos.get(step + 1..k).ok_or(missing)?;
+        for (col, &col_pos) in cols.chunks_exact(k).zip(positions) {
+            let val = *col.get(step).ok_or(missing)?;
             if val.abs() >= policy::ZERO {
-                let col_pos = *self.col_pos.get(c).ok_or(missing)?;
                 upper.push(piv_row_id, col_pos, val)?;
             }
         }
@@ -475,8 +514,12 @@ impl DenseBump {
         missing: session::InvariantError,
     ) -> Result<bool, session::InvariantError> {
         let base = step * k;
-        for r in step + 1..k {
-            let slot = self.matrix.get_mut(base + r).ok_or(missing)?;
+        let col_tail = self
+            .matrix
+            .get_mut(base + step + 1..base + k)
+            .ok_or(missing)?;
+        let row_tail = self.row_ids.get(step + 1..k).ok_or(missing)?;
+        for (slot, &row_id) in col_tail.iter_mut().zip(row_tail) {
             let entry = *slot;
             if entry.abs() < policy::ZERO {
                 *slot = 0.0;
@@ -487,7 +530,6 @@ impl DenseBump {
                 return Ok(false);
             }
             *slot = mult;
-            let row_id = *self.row_ids.get(r).ok_or(missing)?;
             lower.push(row_id, mult);
         }
         lower.finish(piv_row_id)?;
@@ -513,73 +555,116 @@ impl DenseBump {
             }
         }
 
+        let mut escalated = false;
+        let k2 = k * 2;
+        let k3 = k * 3;
+        let k4 = k * 4;
         for rb in (pb..k).step_by(PANEL_TILE) {
             let r_end = (rb + PANEL_TILE).min(k);
+            let r_len = r_end - rb;
             for cb in (pb..k).step_by(PANEL_TILE) {
                 let c_end = (cb + PANEL_TILE).min(k);
-                for c in cb..c_end {
-                    let from = *self.col_done.get(c).ok_or(missing)?;
+                let done_slice = self.col_done.get(cb..c_end).ok_or(missing)?;
+                for (c_off, &from) in done_slice.iter().enumerate() {
                     if from != jb {
                         continue;
                     }
+                    let c = cb + c_off;
                     let c_base = c * k;
                     let (head, tail) = self.matrix.split_at_mut(c_base);
                     let (u_head, dst_tail) = tail.split_at_mut(pb);
                     let dst_tile = dst_tail.get_mut(rb - pb..r_end - pb).ok_or(missing)?;
                     let u_col = u_head.get(jb..pb).ok_or(missing)?;
 
-                    let mut p_off = 0_usize;
-                    while p_off + 4 <= u_col.len() {
-                        let u0 = *u_col.get(p_off).ok_or(missing)?;
-                        let u1 = *u_col.get(p_off + 1).ok_or(missing)?;
-                        let u2 = *u_col.get(p_off + 2).ok_or(missing)?;
-                        let u3 = *u_col.get(p_off + 3).ok_or(missing)?;
-                        let p0 = (jb + p_off) * k;
-                        let p1 = (jb + p_off + 1) * k;
-                        let p2 = (jb + p_off + 2) * k;
-                        let p3 = (jb + p_off + 3) * k;
-                        let l0 = head.get(p0 + rb..p0 + r_end).ok_or(missing)?;
-                        let l1 = head.get(p1 + rb..p1 + r_end).ok_or(missing)?;
-                        let l2 = head.get(p2 + rb..p2 + r_end).ok_or(missing)?;
-                        let l3 = head.get(p3 + rb..p3 + r_end).ok_or(missing)?;
-                        for (dst, (((&a0, &a1), &a2), &a3)) in dst_tile
-                            .iter_mut()
-                            .zip(l0.iter().zip(l1.iter()).zip(l2.iter()).zip(l3.iter()))
-                        {
-                            let mut next = *dst - a0 * u0;
-                            next -= a1 * u1;
-                            next -= a2 * u2;
-                            next -= a3 * u3;
-                            if !next.is_finite() {
+                    let mut u_chunks = u_col.chunks_exact(4);
+                    let mut p_base = jb * k;
+                    for u4 in &mut u_chunks {
+                        let &[u0, u1, u2, u3] = u4 else {
+                            return Err(missing);
+                        };
+                        let l0 = head.get(p_base + rb..p_base + rb + r_len).ok_or(missing)?;
+                        let l1 = head
+                            .get(p_base + k + rb..p_base + k + rb + r_len)
+                            .ok_or(missing)?;
+                        let l2 = head
+                            .get(p_base + k2 + rb..p_base + k2 + rb + r_len)
+                            .ok_or(missing)?;
+                        let l3 = head
+                            .get(p_base + k3 + rb..p_base + k3 + rb + r_len)
+                            .ok_or(missing)?;
+                        if let (Ok(dst_arr), Ok(a0_arr), Ok(a1_arr), Ok(a2_arr), Ok(a3_arr)) = (
+                            <&mut [f64; PANEL_TILE]>::try_from(&mut *dst_tile),
+                            <&[f64; PANEL_TILE]>::try_from(l0),
+                            <&[f64; PANEL_TILE]>::try_from(l1),
+                            <&[f64; PANEL_TILE]>::try_from(l2),
+                            <&[f64; PANEL_TILE]>::try_from(l3),
+                        ) {
+                            for (dst, (((&a0, &a1), &a2), &a3)) in dst_arr.iter_mut().zip(
+                                a0_arr
+                                    .iter()
+                                    .zip(a1_arr.iter())
+                                    .zip(a2_arr.iter())
+                                    .zip(a3_arr.iter()),
+                            ) {
+                                let mut next = *dst - a0 * u0;
+                                next -= a1 * u1;
+                                next -= a2 * u2;
+                                next -= a3 * u3;
+                                *dst = next;
+                            }
+                            let mut non_finite = false;
+                            for &val in dst_arr.iter() {
+                                non_finite |= !val.is_finite();
+                                escalated |= val.abs() > growth_cap;
+                            }
+                            if non_finite {
                                 return Ok(false);
                             }
-                            if next.abs() > growth_cap {
-                                *growth_escalated = true;
+                        } else {
+                            for (dst, (((&a0, &a1), &a2), &a3)) in dst_tile
+                                .iter_mut()
+                                .zip(l0.iter().zip(l1.iter()).zip(l2.iter()).zip(l3.iter()))
+                            {
+                                let mut next = *dst - a0 * u0;
+                                next -= a1 * u1;
+                                next -= a2 * u2;
+                                next -= a3 * u3;
+                                *dst = next;
                             }
-                            *dst = next;
+                            let mut non_finite = false;
+                            for &val in dst_tile.iter() {
+                                non_finite |= !val.is_finite();
+                                escalated |= val.abs() > growth_cap;
+                            }
+                            if non_finite {
+                                return Ok(false);
+                            }
                         }
-                        p_off += 4;
+                        p_base += k4;
                     }
-                    for rel_p in p_off..u_col.len() {
-                        let u_val = *u_col.get(rel_p).ok_or(missing)?;
-                        if u_val == 0.0 {
-                            continue;
-                        }
-                        let p_base = (jb + rel_p) * k;
-                        let l_slice = head.get(p_base + rb..p_base + r_end).ok_or(missing)?;
-                        for (dst, &l_val) in dst_tile.iter_mut().zip(l_slice) {
-                            let next = *dst - l_val * u_val;
-                            if !next.is_finite() {
+                    for &u_val in u_chunks.remainder() {
+                        if u_val != 0.0 {
+                            let l_slice =
+                                head.get(p_base + rb..p_base + rb + r_len).ok_or(missing)?;
+                            for (dst, &l_val) in dst_tile.iter_mut().zip(l_slice) {
+                                *dst -= l_val * u_val;
+                            }
+                            let mut non_finite = false;
+                            for &val in dst_tile.iter() {
+                                non_finite |= !val.is_finite();
+                                escalated |= val.abs() > growth_cap;
+                            }
+                            if non_finite {
                                 return Ok(false);
                             }
-                            if next.abs() > growth_cap {
-                                *growth_escalated = true;
-                            }
-                            *dst = next;
                         }
+                        p_base += k;
                     }
                 }
             }
+        }
+        if escalated {
+            *growth_escalated = true;
         }
 
         if let Some(done) = self.col_done.get_mut(pb..k) {

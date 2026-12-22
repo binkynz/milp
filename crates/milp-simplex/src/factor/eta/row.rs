@@ -38,8 +38,12 @@ impl super::Etas {
                 }
                 self.sync_row_index(x.values().len(), missing)?;
                 let words = self.pivot.len().div_ceil(64);
-                self.row_index.active_words.resize(words, 0);
-                self.row_index.active_words.fill(0);
+                if self.row_index.active_words.len() < words {
+                    self.row_index.active_words.resize(words, 0);
+                }
+                if let Some(active) = self.row_index.active_words.get_mut(..words) {
+                    active.fill(0);
+                }
                 let row_head = &self.row_index.row_head;
                 let row_links = &self.row_index.row_links;
                 let active_words = &mut self.row_index.active_words;
@@ -57,21 +61,18 @@ impl super::Etas {
                 let (x_values, x_member, x_index) = x.sparse_parts_mut();
                 for word_idx in 0..words {
                     let word_base = word_idx << 6;
-                    loop {
-                        let bits = active_words.get(word_idx).copied().unwrap_or(0);
+                    while let Some(bit_idx) = active_words.get_mut(word_idx).and_then(|word| {
+                        let bits = *word;
                         if bits == 0 {
-                            break;
+                            return None;
                         }
-                        let bit_idx = bits.trailing_zeros();
-                        if let Some(slot) = active_words.get_mut(word_idx) {
-                            *slot = bits & (bits - 1);
-                        }
-                        let k = word_base + usize::try_from(bit_idx).map_err(|_| missing)?;
+                        *word = bits & (bits - 1);
+                        Some(bits.trailing_zeros())
+                    }) {
+                        let k = word_base + bit_idx as usize;
                         let pivot = *self.pivot.get(k).ok_or(missing)?;
-                        let begin = usize::try_from(*self.start.get(k).ok_or(missing)?)
-                            .map_err(|_| missing)?;
-                        let end = usize::try_from(*self.start.get(k + 1).ok_or(missing)?)
-                            .map_err(|_| missing)?;
+                        let begin = *self.start.get(k).ok_or(missing)? as usize;
+                        let end = *self.start.get(k + 1).ok_or(missing)? as usize;
                         let rows = self.index.get(begin..end).ok_or(missing)?;
                         let multipliers = self.value.get(begin..end).ok_or(missing)?;
                         let mut sum = 0.0;
@@ -192,8 +193,12 @@ impl super::Etas {
                 }
                 self.sync_row_index(x.values().len(), missing)?;
                 let words = self.pivot.len().div_ceil(64);
-                self.row_index.active_words.resize(words, 0);
-                self.row_index.active_words.fill(0);
+                if self.row_index.active_words.len() < words {
+                    self.row_index.active_words.resize(words, 0);
+                }
+                if let Some(active) = self.row_index.active_words.get_mut(..words) {
+                    active.fill(0);
+                }
                 let pivot_head = &self.row_index.pivot_head;
                 let pivot_links = &self.row_index.pivot_links;
                 let active_words = &mut self.row_index.active_words;
@@ -211,24 +216,22 @@ impl super::Etas {
                 let (x_values, x_member, x_index) = x.sparse_parts_mut();
                 for word_idx in (0..words).rev() {
                     let word_base = word_idx << 6;
-                    loop {
-                        let bits = active_words.get(word_idx).copied().unwrap_or(0);
+                    while let Some(bit_idx) = active_words.get_mut(word_idx).and_then(|word| {
+                        let bits = *word;
                         if bits == 0 {
-                            break;
+                            return None;
                         }
-                        let bit_idx = 63 - bits.leading_zeros();
-                        if let Some(slot) = active_words.get_mut(word_idx) {
-                            *slot = bits & !(1_u64 << bit_idx);
-                        }
-                        let k = word_base + usize::try_from(bit_idx).map_err(|_| missing)?;
+                        let bit = 63 - bits.leading_zeros();
+                        *word = bits & !(1_u64 << bit);
+                        Some(bit)
+                    }) {
+                        let k = word_base + bit_idx as usize;
                         let pivot = *self.pivot.get(k).ok_or(missing)?;
                         let value = *x_values.get(pivot.slot()).ok_or(missing)?;
                         touched += 1;
                         if value != 0.0 {
-                            let begin = usize::try_from(*self.start.get(k).ok_or(missing)?)
-                                .map_err(|_| missing)?;
-                            let end = usize::try_from(*self.start.get(k + 1).ok_or(missing)?)
-                                .map_err(|_| missing)?;
+                            let begin = *self.start.get(k).ok_or(missing)? as usize;
+                            let end = *self.start.get(k + 1).ok_or(missing)? as usize;
                             let rows = self.index.get(begin..end).ok_or(missing)?;
                             let multipliers = self.value.get(begin..end).ok_or(missing)?;
                             let neg_value = -value;

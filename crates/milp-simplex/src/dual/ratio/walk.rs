@@ -185,15 +185,17 @@ impl super::Ratio {
                 return WalkWithin::Found(self.turn(group, cursor.strongest, excluded));
             };
 
-            let largest = Selection::largest(
-                members
-                    .iter()
-                    .filter(|candidate| !excluded(candidate.var())),
-            );
-            cursor.strongest = Strongest::keep(cursor.strongest, largest, group, self.flips.len());
-
-            self.flips
-                .extend(members.iter().map(breakpoint::Candidate::var));
+            let flips_before = self.flips.len();
+            self.flips.reserve(members.len());
+            let mut largest = 0.0_f64;
+            for candidate in members {
+                let var = candidate.var();
+                self.flips.push(var);
+                if !excluded(var) {
+                    largest = largest.max(candidate.alpha().abs());
+                }
+            }
+            cursor.strongest = Strongest::keep(cursor.strongest, largest, group, flips_before);
             cursor.passed_groups = cursor.passed_groups.saturating_add(1);
             cursor.slope -= drop;
             cursor.start += length;
@@ -243,15 +245,17 @@ impl super::Ratio {
                 return self.turn(group, strongest, excluded);
             };
 
-            let largest = Selection::largest(
-                members
-                    .iter()
-                    .filter(|candidate| !excluded(candidate.var())),
-            );
-            strongest = Strongest::keep(strongest, largest, group, self.flips.len());
-
-            self.flips
-                .extend(members.iter().map(breakpoint::Candidate::var));
+            let flips_before = self.flips.len();
+            self.flips.reserve(members.len());
+            let mut largest = 0.0_f64;
+            for candidate in members {
+                let var = candidate.var();
+                self.flips.push(var);
+                if !excluded(var) {
+                    largest = largest.max(candidate.alpha().abs());
+                }
+            }
+            strongest = Strongest::keep(strongest, largest, group, flips_before);
             self.tally.passed();
             slope -= drop;
             start += length;
@@ -299,19 +303,23 @@ impl super::Ratio {
         strongest: Option<Strongest>,
         excluded: &impl Fn(slot::Var) -> bool,
     ) -> super::Choice {
-        let members = self
-            .breakpoints
-            .candidates()
-            .get(group.clone())
-            .unwrap_or_default();
-        let largest = Selection::largest(
-            members
-                .iter()
-                .filter(|candidate| !excluded(candidate.var())),
-        );
         let (group, flips) = match strongest {
-            Some(strongest) if largest == 0.0 => (strongest.group(), strongest.flips()),
-            _ => (group, self.flips.len()),
+            Some(strongest) => {
+                let members = self
+                    .breakpoints
+                    .candidates()
+                    .get(group.clone())
+                    .unwrap_or_default();
+                let has_eligible = members
+                    .iter()
+                    .any(|candidate| !excluded(candidate.var()) && candidate.alpha().abs() > 0.0);
+                if !has_eligible {
+                    (strongest.group(), strongest.flips())
+                } else {
+                    (group, self.flips.len())
+                }
+            }
+            None => (group, self.flips.len()),
         };
         self.back_to(group, flips, excluded)
     }
@@ -333,18 +341,9 @@ impl super::Ratio {
         excluded: &impl Fn(slot::Var) -> bool,
     ) -> super::Choice {
         let group = self.breakpoints.candidates().get(group).unwrap_or_default();
-        let Some(&chosen) = Selection::chosen(group, excluded) else {
+        let Some((&chosen, tie)) = Selection::chosen_and_tie(group, excluded) else {
             self.flips.clear();
             return super::Choice::Blocked;
-        };
-        let tie = if group.iter().any(|candidate| {
-            candidate.var() != chosen.var()
-                && !excluded(candidate.var())
-                && candidate.alpha().abs() == chosen.alpha().abs()
-        }) {
-            pivot::Tie::Tied
-        } else {
-            pivot::Tie::Alone
         };
         self.tally.entered(chosen.alpha().abs(), tie);
 
@@ -363,24 +362,65 @@ impl super::Ratio {
 struct Selection;
 
 impl Selection {
-    fn chosen<'c>(
+    fn chosen_and_tie<'c>(
         group: &'c [breakpoint::Candidate],
         excluded: &impl Fn(slot::Var) -> bool,
-    ) -> Option<&'c breakpoint::Candidate> {
-        group
-            .iter()
-            .filter(|candidate| !excluded(candidate.var()))
-            .fold(None, |best, candidate| match best {
-                Some(best) if best.stronger(candidate) => Some(best),
-                _ => Some(candidate),
-            })
-    }
-
-    // The largest |α_rj| of the members given.
-    fn largest<'c>(members: impl Iterator<Item = &'c breakpoint::Candidate>) -> f64 {
-        members.fold(0.0, |largest: f64, candidate| {
-            largest.max(candidate.alpha().abs())
-        })
+    ) -> Option<(&'c breakpoint::Candidate, pivot::Tie)> {
+        let mut best: Option<&'c breakpoint::Candidate> = None;
+        let mut best_abs = 0.0_f64;
+        let mut tied = false;
+        let mut saw_nan = false;
+        for candidate in group {
+            let var = candidate.var();
+            if excluded(var) {
+                continue;
+            }
+            let abs = candidate.alpha().abs();
+            if abs.is_nan() {
+                saw_nan = true;
+            }
+            match best {
+                None => {
+                    best = Some(candidate);
+                    best_abs = abs;
+                }
+                Some(prev) => {
+                    if abs > best_abs {
+                        best = Some(candidate);
+                        best_abs = abs;
+                        tied = false;
+                    } else if abs == best_abs {
+                        if var != prev.var() {
+                            tied = true;
+                            if var < prev.var() {
+                                best = Some(candidate);
+                            }
+                        }
+                    } else if !prev.stronger(candidate) {
+                        best = Some(candidate);
+                        best_abs = abs;
+                        tied = false;
+                    }
+                }
+            }
+        }
+        let chosen = best?;
+        let tie = if saw_nan {
+            if group.iter().any(|candidate| {
+                candidate.var() != chosen.var()
+                    && !excluded(candidate.var())
+                    && candidate.alpha().abs() == chosen.alpha().abs()
+            }) {
+                pivot::Tie::Tied
+            } else {
+                pivot::Tie::Alone
+            }
+        } else if tied {
+            pivot::Tie::Tied
+        } else {
+            pivot::Tie::Alone
+        };
+        Some((chosen, tie))
     }
 }
 
