@@ -201,28 +201,32 @@ impl working::Working {
             let Some(r_u32) = only_row else {
                 continue;
             };
-            let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
-                continue;
-            };
-            let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
-                continue;
-            };
-            if !row.status.is_alive() || rhs != rhs_hi {
-                continue;
-            }
-            let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
-                continue;
-            };
-            if a_col == 0 {
-                continue;
-            }
-            let implied_free =
-                if col.steering.lower.is_steering() && col.steering.upper.is_steering() {
+            let (rhs, a_col, implied_free) = {
+                let Some(row) = self.rows.get(r_u32 as usize) else {
+                    continue;
+                };
+                let (Some(rhs), Some(rhs_hi)) = (row.lower, row.upper) else {
+                    continue;
+                };
+                if !row.status.is_alive() || rhs != rhs_hi {
+                    continue;
+                }
+                let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
+                    continue;
+                };
+                if a_col == 0 {
+                    continue;
+                }
+                let implied_free = if col.steering.lower.is_steering()
+                    && col.steering.upper.is_steering()
+                {
                     true
                 } else {
                     RowActivitySummary::of(&row.entries, &self.cols)
                         .is_some_and(|summary| summary.is_col_implied_free_in_eq(col, a_col, rhs))
                 };
+                (rhs, a_col, implied_free)
+            };
             if !implied_free {
                 continue;
             }
@@ -268,23 +272,34 @@ impl working::Working {
             let Some(r_u32) = only_row else {
                 continue;
             };
-            let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
-                continue;
-            };
-            if !row.status.is_alive() || row.lower == row.upper {
-                continue;
-            }
-            let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
-                continue;
-            };
-            if a_col == 0 {
-                continue;
-            }
-            let Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom)) =
-                RowActivitySummary::of(&row.entries, &self.cols)
-                    .and_then(|summary| summary.rest_for(col, a_col))
-            else {
-                continue;
+            let (row_lower, row_upper, a_col, rest_min, rest_max, rest_lo_freedom, rest_hi_freedom) = {
+                let Some(row) = self.rows.get(r_u32 as usize) else {
+                    continue;
+                };
+                if !row.status.is_alive() || row.lower == row.upper {
+                    continue;
+                }
+                let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
+                    continue;
+                };
+                if a_col == 0 {
+                    continue;
+                }
+                let Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom)) =
+                    RowActivitySummary::of(&row.entries, &self.cols)
+                        .and_then(|summary| summary.rest_for(col, a_col))
+                else {
+                    continue;
+                };
+                (
+                    row.lower,
+                    row.upper,
+                    a_col,
+                    rest_min,
+                    rest_max,
+                    rest_lo_freedom,
+                    rest_hi_freedom,
+                )
             };
             let a_i128 = i128::from(a_col);
 
@@ -292,7 +307,7 @@ impl working::Working {
             if col.cost >= 0 {
                 let (target_rhs, row_side) = if a_col > 0 {
                     (
-                        row.lower.filter(|&rhs| {
+                        row_lower.filter(|&rhs| {
                             let lo_implied = col.steering.lower.is_steering()
                                 || (rest_hi_freedom.is_bounded()
                                     && i128::from(rhs)
@@ -311,7 +326,7 @@ impl working::Working {
                     )
                 } else {
                     (
-                        row.upper.filter(|&rhs| {
+                        row_upper.filter(|&rhs| {
                             let lo_implied = col.steering.lower.is_steering()
                                 || (rest_lo_freedom.is_bounded()
                                     && i128::from(rhs)
@@ -347,7 +362,7 @@ impl working::Working {
             if !applied && col.cost <= 0 {
                 let (target_rhs, row_side) = if a_col > 0 {
                     (
-                        row.upper.filter(|&rhs| {
+                        row_upper.filter(|&rhs| {
                             let hi_implied = col.steering.upper.is_steering()
                                 || (rest_lo_freedom.is_bounded()
                                     && i128::from(rhs)
@@ -366,7 +381,7 @@ impl working::Working {
                     )
                 } else {
                     (
-                        row.lower.filter(|&rhs| {
+                        row_lower.filter(|&rhs| {
                             let hi_implied = col.steering.upper.is_steering()
                                 || (rest_hi_freedom.is_bounded()
                                     && i128::from(rhs)

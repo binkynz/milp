@@ -49,19 +49,6 @@ impl working::Working {
             {
                 continue;
             }
-            let mut divided = Vec::with_capacity(row.entries.len());
-            let mut ok = true;
-            for &(col, coeff) in &row.entries {
-                if let Ok(q) = i64::try_from(i128::from(coeff) / g_i128) {
-                    divided.push((col, q));
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
             let new_lo = match row.lower {
                 Some(lo) => {
                     let Ok(q) = i64::try_from(i128::from(lo) / g_i128) else {
@@ -80,9 +67,20 @@ impl working::Working {
                 }
                 None => None,
             };
+            let all_fit = row
+                .entries
+                .iter()
+                .all(|&(_, coeff)| i64::try_from(i128::from(coeff) / g_i128).is_ok());
+            if !all_fit {
+                continue;
+            }
+            for &mut (_, ref mut coeff) in &mut row.entries {
+                if let Ok(q) = i64::try_from(i128::from(*coeff) / g_i128) {
+                    *coeff = q;
+                }
+            }
             row.lower = new_lo;
             row.upper = new_hi;
-            row.entries = divided;
             self.stats.scaling.gcd_scaled_rows =
                 self.stats.scaling.gcd_scaled_rows.saturating_add(1);
         }

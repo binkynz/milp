@@ -60,7 +60,7 @@ impl working::Working {
         let mut candidates: Vec<ParallelCandidate> = raw_sigs
             .into_iter()
             .enumerate()
-            .filter_map(|(c_idx, sig)| {
+            .filter_map(|(c_idx, mut sig)| {
                 let first = sig.first()?.1;
                 let g = sig.iter().fold(0_u64, |acc, &(_, v)| {
                     integer::gcd_u64(acc, v.unsigned_abs())
@@ -70,15 +70,14 @@ impl working::Working {
                 }
                 let sign: i64 = if first < 0 { -1 } else { 1 };
                 let g_i128 = i128::from(g);
-                let mut terms = Vec::with_capacity(sig.len());
-                for (r, v) in sig {
-                    let norm = (i128::from(v) / g_i128).checked_mul(i128::from(sign))?;
-                    terms.push((r, i64::try_from(norm).ok()?));
+                for &mut (_, ref mut v) in &mut sig {
+                    let norm = (i128::from(*v) / g_i128).checked_mul(i128::from(sign))?;
+                    *v = i64::try_from(norm).ok()?;
                 }
                 let c_u32 = u32::try_from(c_idx).ok()?;
                 Some(ParallelCandidate {
                     sig: NormalizedSig {
-                        terms,
+                        terms: sig,
                         sign: if sign < 0 { -1 } else { 1 },
                     },
                     gcd: g,
@@ -305,14 +304,13 @@ impl working::Working {
             let sigma: i8 = if first < 0 { -1 } else { 1 };
             let g_i128 = i128::from(g);
             let s_i128 = i128::from(sigma);
-            let mut sig = Vec::with_capacity(terms.len());
             let mut ok = true;
-            for (c, a) in terms {
-                if let Some(norm) = (i128::from(a) / g_i128)
+            for &mut (_, ref mut a) in &mut terms {
+                if let Some(norm) = (i128::from(*a) / g_i128)
                     .checked_mul(s_i128)
                     .and_then(|v| i64::try_from(v).ok())
                 {
-                    sig.push((c, norm));
+                    *a = norm;
                 } else {
                     ok = false;
                     break;
@@ -321,7 +319,7 @@ impl working::Working {
             if !ok {
                 continue;
             }
-            buckets.entry(sig).or_default().push(ParallelRowEntry {
+            buckets.entry(terms).or_default().push(ParallelRowEntry {
                 gcd: g,
                 sign: sigma,
                 row_idx: r_u32,
@@ -356,15 +354,19 @@ impl working::Working {
                     return working::WorkingStatus::Ready;
                 }
                 let other_idx = other.row_idx as usize;
-                let (Some(keeper), Some(other_row)) = (
-                    self.rows.get(keeper_idx).cloned(),
-                    self.rows.get(other_idx).cloned(),
-                ) else {
+                let (Some(keeper), Some(other_row)) =
+                    (self.rows.get(keeper_idx), self.rows.get(other_idx))
+                else {
                     continue;
                 };
                 if !keeper.status.is_alive() || !other_row.status.is_alive() {
                     continue;
                 }
+                let keeper_lo = keeper.lower;
+                let keeper_hi = keeper.upper;
+                let other_lo = other_row.lower;
+                let other_hi = other_row.upper;
+                let other_len = other_row.entries.len();
                 let g = integer::gcd_u64(keeper_gcd, other.gcd);
                 if g == 0 {
                     continue;
@@ -375,39 +377,35 @@ impl working::Working {
                 let mut new_keeper_gcd = keeper_gcd;
                 let mut scaled_keeper_entries = Vec::new();
                 let (l1_p, u1_p, l2_p, u2_p) = if m_1 == 1 {
-                    let l2 = match scale_row_bound(other_row.lower, 1, m_2) {
+                    let l2 = match scale_row_bound(other_lo, 1, m_2) {
                         working::BoundUpdate::Unbounded => None,
                         working::BoundUpdate::Finite(v) => Some(v),
                         working::BoundUpdate::Rejected => continue,
                     };
-                    let u2 = match scale_row_bound(other_row.upper, 1, m_2) {
+                    let u2 = match scale_row_bound(other_hi, 1, m_2) {
                         working::BoundUpdate::Unbounded => None,
                         working::BoundUpdate::Finite(v) => Some(v),
                         working::BoundUpdate::Rejected => continue,
                     };
-                    (keeper.lower, keeper.upper, l2, u2)
-                } else if other_row
-                    .lower
-                    .is_none_or(|v| i128::from(v) % i128::from(m_1) == 0)
-                    && other_row
-                        .upper
-                        .is_none_or(|v| i128::from(v) % i128::from(m_1) == 0)
+                    (keeper_lo, keeper_hi, l2, u2)
+                } else if other_lo.is_none_or(|v| i128::from(v) % i128::from(m_1) == 0)
+                    && other_hi.is_none_or(|v| i128::from(v) % i128::from(m_1) == 0)
                     && let working::BoundUpdate::Unbounded | working::BoundUpdate::Finite(_) =
-                        scale_row_bound(other_row.lower, m_1, m_2)
+                        scale_row_bound(other_lo, m_1, m_2)
                     && let working::BoundUpdate::Unbounded | working::BoundUpdate::Finite(_) =
-                        scale_row_bound(other_row.upper, m_1, m_2)
+                        scale_row_bound(other_hi, m_1, m_2)
                 {
-                    let l2 = match scale_row_bound(other_row.lower, m_1, m_2) {
+                    let l2 = match scale_row_bound(other_lo, m_1, m_2) {
                         working::BoundUpdate::Unbounded => None,
                         working::BoundUpdate::Finite(v) => Some(v),
                         working::BoundUpdate::Rejected => continue,
                     };
-                    let u2 = match scale_row_bound(other_row.upper, m_1, m_2) {
+                    let u2 = match scale_row_bound(other_hi, m_1, m_2) {
                         working::BoundUpdate::Unbounded => None,
                         working::BoundUpdate::Finite(v) => Some(v),
                         working::BoundUpdate::Rejected => continue,
                     };
-                    (keeper.lower, keeper.upper, l2, u2)
+                    (keeper_lo, keeper_hi, l2, u2)
                 } else {
                     let Some(next_gcd) = keeper_gcd.checked_mul(m_1) else {
                         continue;
@@ -435,22 +433,22 @@ impl working::Working {
                     if !entries_ok {
                         continue;
                     }
-                    let l1 = match scale_row_bound(keeper.lower, 1, m_1) {
+                    let l1 = match scale_row_bound(keeper_lo, 1, m_1) {
                         working::BoundUpdate::Unbounded => None,
                         working::BoundUpdate::Finite(v) => Some(v),
                         working::BoundUpdate::Rejected => continue,
                     };
-                    let u1 = match scale_row_bound(keeper.upper, 1, m_1) {
+                    let u1 = match scale_row_bound(keeper_hi, 1, m_1) {
                         working::BoundUpdate::Unbounded => None,
                         working::BoundUpdate::Finite(v) => Some(v),
                         working::BoundUpdate::Rejected => continue,
                     };
-                    let l2 = match scale_row_bound(other_row.lower, 1, m_2) {
+                    let l2 = match scale_row_bound(other_lo, 1, m_2) {
                         working::BoundUpdate::Unbounded => None,
                         working::BoundUpdate::Finite(v) => Some(v),
                         working::BoundUpdate::Rejected => continue,
                     };
-                    let u2 = match scale_row_bound(other_row.upper, 1, m_2) {
+                    let u2 = match scale_row_bound(other_hi, 1, m_2) {
                         working::BoundUpdate::Unbounded => None,
                         working::BoundUpdate::Finite(v) => Some(v),
                         working::BoundUpdate::Rejected => continue,
@@ -497,7 +495,7 @@ impl working::Working {
                 let keeper_owns_upper = !(u1_p.is_none() && u2_f.is_some()
                     || matches!((u1_p, u2_f), (Some(a), Some(b)) if b < a));
 
-                let prop_work = u64::try_from(other_row.entries.len().max(1)).unwrap_or(1);
+                let prop_work = u64::try_from(other_len.max(1)).unwrap_or(1);
                 if let Some(keeper_mut) = self.rows.get_mut(keeper_idx) {
                     if new_keeper_gcd != keeper_gcd {
                         keeper_mut.entries = scaled_keeper_entries;

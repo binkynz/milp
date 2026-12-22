@@ -8,10 +8,12 @@ use crate::presolve::{aggregate, working};
 impl working::Working {
     pub(in crate::presolve) fn process_rows(&mut self) -> (working::WorkingStatus, u64) {
         let mut scanned = 0_u64;
+        let mut forcing_scratch: Vec<(u32, i64)> = Vec::new();
         for r_idx in 0..self.rows.len() {
             scanned = scanned.saturating_add(1);
-            let alive_and_pruned = {
-                let Some(row) = self.rows.get_mut(r_idx) else {
+            let (row_lo, row_hi, entry_len, singleton, activity) = {
+                let working::Working { rows, cols, .. } = self;
+                let Some(row) = rows.get_mut(r_idx) else {
                     continue;
                 };
                 if !row.status.is_alive() {
@@ -20,17 +22,25 @@ impl working::Working {
                 scanned =
                     scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
                 row.entries.retain(|&(c, _)| {
-                    self.cols
-                        .get(c as usize)
+                    cols.get(c as usize)
                         .is_some_and(|col| col.status.is_alive())
                 });
-                row.clone()
+                let len = row.entries.len();
+                let singleton = if len == 1 {
+                    row.entries.first().copied()
+                } else {
+                    None
+                };
+                let activity = if len > 1 && (row.lower.is_some() || row.upper.is_some()) {
+                    row_activity_from_cols(cols, &row.entries)
+                } else {
+                    None
+                };
+                (row.lower, row.upper, len, singleton, activity)
             };
 
-            if alive_and_pruned.entries.is_empty() {
-                if alive_and_pruned.lower.is_some_and(|lo| lo > 0)
-                    || alive_and_pruned.upper.is_some_and(|hi| hi < 0)
-                {
+            if entry_len == 0 {
+                if row_lo.is_some_and(|lo| lo > 0) || row_hi.is_some_and(|hi| hi < 0) {
                     return (working::WorkingStatus::Infeasible, scanned);
                 }
                 if let Some(row) = self.rows.get_mut(r_idx) {
@@ -40,23 +50,23 @@ impl working::Working {
                 continue;
             }
 
-            if let (Some(lo), Some(hi)) = (alive_and_pruned.lower, alive_and_pruned.upper)
+            if let (Some(lo), Some(hi)) = (row_lo, row_hi)
                 && lo > hi
             {
                 return (working::WorkingStatus::Infeasible, scanned);
             }
 
-            if alive_and_pruned.lower.is_none() && alive_and_pruned.upper.is_none() {
+            if row_lo.is_none() && row_hi.is_none() {
                 self.eliminate_row(r_idx);
                 self.stats.rows.redundant_rows = self.stats.rows.redundant_rows.saturating_add(1);
                 continue;
             }
 
-            if alive_and_pruned.entries.len() == 1 {
-                if let Some(&(col_idx, coeff)) = alive_and_pruned.entries.first()
+            if entry_len == 1 {
+                if let Some((col_idx, coeff)) = singleton
                     && coeff != 0
                 {
-                    match self.try_singleton_row(r_idx, col_idx, coeff, &alive_and_pruned) {
+                    match self.try_singleton_row(r_idx, col_idx, coeff, row_lo, row_hi) {
                         working::SingletonOutcome::Infeasible => {
                             return (working::WorkingStatus::Infeasible, scanned);
                         }
@@ -67,23 +77,17 @@ impl working::Working {
                 continue;
             }
 
-            if let Some(act) = self.row_activity(&alive_and_pruned.entries) {
+            if let Some(act) = activity {
                 if act.upper_freedom.is_bounded()
-                    && alive_and_pruned
-                        .lower
-                        .is_some_and(|lo| act.max < i128::from(lo))
+                    && row_lo.is_some_and(|lo| act.max < i128::from(lo))
                     || act.lower_freedom.is_bounded()
-                        && alive_and_pruned
-                            .upper
-                            .is_some_and(|hi| act.min > i128::from(hi))
+                        && row_hi.is_some_and(|hi| act.min > i128::from(hi))
                 {
                     return (working::WorkingStatus::Infeasible, scanned);
                 }
-                let lo_redundant = alive_and_pruned
-                    .lower
+                let lo_redundant = row_lo
                     .is_none_or(|lo| act.lower_freedom.is_bounded() && act.min >= i128::from(lo));
-                let hi_redundant = alive_and_pruned
-                    .upper
+                let hi_redundant = row_hi
                     .is_none_or(|hi| act.upper_freedom.is_bounded() && act.max <= i128::from(hi));
                 if lo_redundant && hi_redundant {
                     self.eliminate_row(r_idx);
@@ -92,16 +96,16 @@ impl working::Working {
                     continue;
                 }
                 let forced_max = act.upper_freedom.is_bounded()
-                    && alive_and_pruned
-                        .lower
-                        .is_some_and(|lo| act.max == i128::from(lo));
+                    && row_lo.is_some_and(|lo| act.max == i128::from(lo));
                 let forced_min = act.lower_freedom.is_bounded()
-                    && alive_and_pruned
-                        .upper
-                        .is_some_and(|hi| act.min == i128::from(hi));
+                    && row_hi.is_some_and(|hi| act.min == i128::from(hi));
                 if forced_max || forced_min {
+                    forcing_scratch.clear();
+                    if let Some(row) = self.rows.get(r_idx) {
+                        forcing_scratch.extend_from_slice(&row.entries);
+                    }
                     let mut all_fixed = true;
-                    for &(c_u32, a) in &alive_and_pruned.entries {
+                    for &(c_u32, a) in &forcing_scratch {
                         let Some(col) = self.cols.get(c_u32 as usize).copied() else {
                             all_fixed = false;
                             continue;
@@ -128,7 +132,8 @@ impl working::Working {
         r_idx: usize,
         col_idx: u32,
         coeff: i64,
-        row: &working::RowState,
+        row_lo: Option<i64>,
+        row_hi: Option<i64>,
     ) -> working::SingletonOutcome {
         let a = i128::from(coeff);
         let div_exact = |side: i64| -> working::BoundUpdate<i64> {
@@ -146,9 +151,9 @@ impl working::Working {
             }
         };
         let (raw_lo, raw_hi) = if a > 0 {
-            (row.lower, row.upper)
+            (row_lo, row_hi)
         } else {
-            (row.upper, row.lower)
+            (row_hi, row_lo)
         };
         let cand_lo = match raw_lo {
             Some(side) => match div_exact(side) {
@@ -227,6 +232,7 @@ impl working::Working {
             Some(if r > 0 { q.checked_add(1)? } else { q })
         };
 
+        let mut entries_scratch: Vec<(u32, i64)> = Vec::new();
         for _pass in 0..max_passes {
             if working::cancel_state(cancel) == working::CancelState::Cancelled {
                 return working::WorkingStatus::Cancelled;
@@ -237,7 +243,16 @@ impl working::Working {
             let mut changed = false;
             let mut pass_scan = 0_u64;
             for r_idx in 0..self.rows.len() {
-                let (row_lo, row_hi, entries) = {
+                let (
+                    row_lo,
+                    row_hi,
+                    free_lo_count,
+                    free_hi_count,
+                    sum_lo,
+                    sum_hi,
+                    overflow_lo,
+                    overflow_hi,
+                ) = {
                     let Some(row) = self.rows.get(r_idx) else {
                         continue;
                     };
@@ -247,70 +262,89 @@ impl working::Working {
                     {
                         continue;
                     }
-                    (row.lower, row.upper, row.entries.clone())
+                    pass_scan = pass_scan
+                        .saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
+
+                    let mut free_lo_count = 0_u32;
+                    let mut free_hi_count = 0_u32;
+                    let mut sum_lo = 0_i128;
+                    let mut sum_hi = 0_i128;
+                    let mut overflow_lo = false;
+                    let mut overflow_hi = false;
+
+                    for &(c_u32, a) in &row.entries {
+                        let Some(col) = self.cols.get(c_u32 as usize).copied() else {
+                            overflow_lo = true;
+                            overflow_hi = true;
+                            break;
+                        };
+                        if !col.status.is_alive() || a == 0 {
+                            continue;
+                        }
+                        let a_i128 = i128::from(a);
+                        let (lo_side, lo_val, hi_side, hi_val) = if a > 0 {
+                            (
+                                col.steering.lower.is_steering(),
+                                col.lower,
+                                col.steering.upper.is_steering(),
+                                col.upper,
+                            )
+                        } else {
+                            (
+                                col.steering.upper.is_steering(),
+                                col.upper,
+                                col.steering.lower.is_steering(),
+                                col.lower,
+                            )
+                        };
+                        if lo_side {
+                            free_lo_count = free_lo_count.saturating_add(1);
+                        } else if !overflow_lo {
+                            match a_i128
+                                .checked_mul(i128::from(lo_val))
+                                .and_then(|term| sum_lo.checked_add(term))
+                            {
+                                Some(next) => sum_lo = next,
+                                None => overflow_lo = true,
+                            }
+                        }
+                        if hi_side {
+                            free_hi_count = free_hi_count.saturating_add(1);
+                        } else if !overflow_hi {
+                            match a_i128
+                                .checked_mul(i128::from(hi_val))
+                                .and_then(|term| sum_hi.checked_add(term))
+                            {
+                                Some(next) => sum_hi = next,
+                                None => overflow_hi = true,
+                            }
+                        }
+                    }
+                    (
+                        row.lower,
+                        row.upper,
+                        free_lo_count,
+                        free_hi_count,
+                        sum_lo,
+                        sum_hi,
+                        overflow_lo,
+                        overflow_hi,
+                    )
                 };
-                pass_scan =
-                    pass_scan.saturating_add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
 
-                let mut free_lo_count = 0_u32;
-                let mut free_hi_count = 0_u32;
-                let mut sum_lo = 0_i128;
-                let mut sum_hi = 0_i128;
-                let mut overflow_lo = false;
-                let mut overflow_hi = false;
-
-                for &(c_u32, a) in &entries {
-                    let Some(col) = self.cols.get(c_u32 as usize).copied() else {
-                        overflow_lo = true;
-                        overflow_hi = true;
-                        break;
-                    };
-                    if !col.status.is_alive() || a == 0 {
-                        continue;
-                    }
-                    let a_i128 = i128::from(a);
-                    let (lo_side, lo_val, hi_side, hi_val) = if a > 0 {
-                        (
-                            col.steering.lower.is_steering(),
-                            col.lower,
-                            col.steering.upper.is_steering(),
-                            col.upper,
-                        )
-                    } else {
-                        (
-                            col.steering.upper.is_steering(),
-                            col.upper,
-                            col.steering.lower.is_steering(),
-                            col.lower,
-                        )
-                    };
-                    if lo_side {
-                        free_lo_count = free_lo_count.saturating_add(1);
-                    } else if !overflow_lo {
-                        match a_i128
-                            .checked_mul(i128::from(lo_val))
-                            .and_then(|term| sum_lo.checked_add(term))
-                        {
-                            Some(next) => sum_lo = next,
-                            None => overflow_lo = true,
-                        }
-                    }
-                    if hi_side {
-                        free_hi_count = free_hi_count.saturating_add(1);
-                    } else if !overflow_hi {
-                        match a_i128
-                            .checked_mul(i128::from(hi_val))
-                            .and_then(|term| sum_hi.checked_add(term))
-                        {
-                            Some(next) => sum_hi = next,
-                            None => overflow_hi = true,
-                        }
-                    }
+                let do_lo = row_lo.is_some() && !overflow_hi && free_hi_count <= 1;
+                let do_hi = row_hi.is_some() && !overflow_lo && free_lo_count <= 1;
+                if !do_lo && !do_hi {
+                    continue;
+                }
+                entries_scratch.clear();
+                if let Some(row) = self.rows.get(r_idx) {
+                    entries_scratch.extend_from_slice(&row.entries);
                 }
 
-                if row_lo.is_some() && !overflow_hi && free_hi_count <= 1 {
+                if do_lo {
                     let lo_rhs = i128::from(row_lo.unwrap_or(0));
-                    for &(c_u32, a) in &entries {
+                    for &(c_u32, a) in &entries_scratch {
                         if a == 0 {
                             continue;
                         }
@@ -414,9 +448,9 @@ impl working::Working {
                     }
                 }
 
-                if row_hi.is_some() && !overflow_lo && free_lo_count <= 1 {
+                if do_hi {
                     let hi_rhs = i128::from(row_hi.unwrap_or(0));
-                    for &(c_u32, a) in &entries {
+                    for &(c_u32, a) in &entries_scratch {
                         if a == 0 {
                             continue;
                         }
@@ -529,4 +563,34 @@ impl working::Working {
         }
         working::WorkingStatus::Ready
     }
+}
+
+fn row_activity_from_cols(
+    cols: &[working::ColState],
+    entries: &[(u32, i64)],
+) -> Option<working::Activity> {
+    let mut min = 0_i128;
+    let mut max = 0_i128;
+    let mut lower_freedom = working::SideFreedom::Bounded;
+    let mut upper_freedom = working::SideFreedom::Bounded;
+    for &(c_u32, a) in entries {
+        let col = cols.get(c_u32 as usize)?;
+        if a > 0 {
+            lower_freedom = lower_freedom.join(col.steering.lower);
+            upper_freedom = upper_freedom.join(col.steering.upper);
+            min = min.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
+            max = max.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
+        } else if a < 0 {
+            lower_freedom = lower_freedom.join(col.steering.upper);
+            upper_freedom = upper_freedom.join(col.steering.lower);
+            min = min.checked_add(i128::from(a).checked_mul(i128::from(col.upper))?)?;
+            max = max.checked_add(i128::from(a).checked_mul(i128::from(col.lower))?)?;
+        }
+    }
+    Some(working::Activity {
+        min,
+        max,
+        lower_freedom,
+        upper_freedom,
+    })
 }

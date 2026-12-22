@@ -77,13 +77,14 @@ impl super::Scaling {
         }
 
         let mut row_exp = vec![0_i32; rows];
+        let mut col_bounds: Vec<Option<(i32, i32)>> = vec![None; cols];
         let max_passes = config.max_passes.max(config.min_passes);
         let mut prev_spread = max_spread;
         for pass in 0..max_passes {
-            for r in 0..row_count {
+            for (r, row_slot) in (0_u32..).zip(row_exp.iter_mut()) {
                 let mut bounds: Option<(i32, i32)> = None;
-                if let Some(entries) = by_row.line(r) {
-                    for (var, coeff) in entries {
+                if let Some((vars, coeffs)) = by_row.line_slices(r) {
+                    for (&var, &coeff) in vars.iter().zip(coeffs) {
                         if coeff == 0 {
                             continue;
                         }
@@ -93,16 +94,15 @@ impl super::Scaling {
                             Some(bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
                     }
                 }
-                if let (Some((lo, hi)), Some(slot)) = (bounds, row_exp.get_mut(r as usize)) {
-                    *slot = (lo + hi + 1).div_euclid(2);
+                if let Some((lo, hi)) = bounds {
+                    *row_slot = (lo + hi + 1).div_euclid(2);
                 }
             }
 
-            let mut col_bounds: Vec<Option<(i32, i32)>> = vec![None; cols];
-            for r in 0..row_count {
-                let r_e = row_exp.get(r as usize).copied().unwrap_or(0);
-                if let Some(entries) = by_row.line(r) {
-                    for (var, coeff) in entries {
+            col_bounds.fill(None);
+            for (r, &r_e) in (0_u32..).zip(row_exp.iter()) {
+                if let Some((vars, coeffs)) = by_row.line_slices(r) {
+                    for (&var, &coeff) in vars.iter().zip(coeffs) {
                         if coeff == 0 {
                             continue;
                         }
@@ -117,12 +117,10 @@ impl super::Scaling {
             }
 
             let mut changed = false;
-            for c in 0..cols {
-                if let (Some((lo, hi)), Some(floor), Some(slot)) = (
-                    col_bounds.get(c).copied().flatten(),
-                    min_k.get(c).copied(),
-                    col_exp.get_mut(c),
-                ) {
+            for ((bound, &floor), slot) in
+                col_bounds.iter().zip(min_k.iter()).zip(col_exp.iter_mut())
+            {
+                if let Some((lo, hi)) = *bound {
                     let next = (-(lo + hi + 1).div_euclid(2)).clamp(floor, limit);
                     if next != *slot {
                         *slot = next;
@@ -144,18 +142,21 @@ impl super::Scaling {
 
         // Keep `max(row_exp) - least <= max_row_least_span` so exact bound shifts fit `i128` and
         // `Evaluation::LARGEST_SHIFT` even across lowered-exponent retries.
-        let tentative = super::Columns {
-            exponents: col_exp
-                .iter()
-                .copied()
-                .fold(index::Vec::new(), |mut all, exponent| {
-                    all.push(exponent);
-                    all
-                }),
-        };
         let max_row_exp = (0..row_count)
-            .map(|row| {
-                super::Scaling::row_exponents(&tentative, by_row.line(row).into_iter().flatten()).0
+            .map(|r| {
+                let mut bounds: Option<(i32, i32)> = None;
+                if let Some((vars, coeffs)) = by_row.line_slices(r) {
+                    for (&var, &coeff) in vars.iter().zip(coeffs) {
+                        if coeff == 0 {
+                            continue;
+                        }
+                        let col_k = col_exp.get(var.slot()).copied().unwrap_or(0);
+                        let mag = super::Scaling::floor_log2(coeff.unsigned_abs()) + col_k;
+                        bounds =
+                            Some(bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
+                    }
+                }
+                bounds.map_or(0, |(lo, hi)| (lo + hi + 1).div_euclid(2))
             })
             .max()
             .unwrap_or(0);
@@ -177,12 +178,10 @@ impl super::Scaling {
             initial_width
         };
 
-        let exponents = col_exp
-            .into_iter()
-            .fold(index::Vec::new(), |mut all, exponent| {
-                all.push(exponent);
-                all
-            });
+        let mut exponents = index::Vec::with_capacity(col_exp.len());
+        for exponent in col_exp {
+            exponents.push(exponent);
+        }
 
         super::Scaling::assemble(model, width, super::Columns { exponents })
     }
@@ -195,8 +194,8 @@ impl super::Scaling {
         let mut max_spread = 0_i32;
         for r in 0..row_count {
             let mut row_bounds: Option<(i32, i32)> = None;
-            if let Some(entries) = by_row.line(r) {
-                for (var, coeff) in entries {
+            if let Some((vars, coeffs)) = by_row.line_slices(r) {
+                for (&var, &coeff) in vars.iter().zip(coeffs) {
                     if coeff == 0 {
                         continue;
                     }

@@ -75,21 +75,16 @@ impl Scaling {
 
     pub(super) fn assemble(model: &model::Model, width: Width, columns: Columns) -> Scaling {
         let rows = model.by_row();
-        let (exponents, raw): (Vec<i32>, Vec<i32>) = (0..rows.count())
-            .map(|row| Scaling::row_exponents(&columns, rows.line(row).into_iter().flatten()))
-            .unzip();
-        let exponents = exponents
-            .into_iter()
-            .fold(index::Vec::new(), |mut all, exponent| {
-                all.push(exponent);
-                all
-            });
-        let raw = raw
-            .into_iter()
-            .fold(index::Vec::new(), |mut all, exponent| {
-                all.push(exponent);
-                all
-            });
+        let row_count = rows.count() as usize;
+        let mut exponents = index::Vec::with_capacity(row_count);
+        let mut raw = index::Vec::with_capacity(row_count);
+        let mut least = columns.least();
+        for row in 0..rows.count() {
+            let (exp, r) = Scaling::row_exponents(&columns, rows.line(row).into_iter().flatten());
+            least = least.min(exp);
+            exponents.push(exp);
+            raw.push(r);
+        }
 
         let by_row = sparse::Lines::from_lines((0..rows.count()).map(|row| {
             let exponent = exponents
@@ -99,14 +94,14 @@ impl Scaling {
             Scaling::scaled(&columns, exponent, rows.line(row).into_iter().flatten())
         }));
         let by_column = by_row.transposed(model.columns());
-        let largest = (0..by_row.count())
-            .flat_map(|row| by_row.line(row).into_iter().flatten())
-            .fold(1.0, |largest: f64, (_, value)| largest.max(value.abs()));
-        let least = exponents
-            .values()
-            .iter()
-            .copied()
-            .fold(columns.least(), i32::min);
+        let mut largest = 1.0_f64;
+        for row in 0..by_row.count() {
+            if let Some((_, vals)) = by_row.line_slices(row) {
+                for &value in vals {
+                    largest = largest.max(value.abs());
+                }
+            }
+        }
 
         Scaling {
             structurals: model.columns(),
@@ -473,7 +468,7 @@ impl Columns {
             Width::Narrow | Width::Scaled => policy::COLUMN_SCALE_LIMIT,
             Width::Wide => policy::WIDE_COLUMN_SCALE_LIMIT,
         };
-        let mut exponents = index::Vec::new();
+        let mut exponents = index::Vec::with_capacity(model.boxes().len());
         for (_, bounds) in model.boxes().iter() {
             let largest = bounds
                 .lower()

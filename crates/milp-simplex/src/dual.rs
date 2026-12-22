@@ -28,9 +28,12 @@ pub(crate) mod session;
 pub(crate) mod tally;
 pub(crate) mod trace;
 
+mod start;
+mod telemetry;
+
 use milp_core::clock;
 
-use crate::basis::{self as shared_basis, inverse, maintenance, unscaled, verification};
+use crate::basis::{self as shared_basis, inverse, unscaled, verification};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::session::rowset;
 use crate::{policy, scale, solve, state};
@@ -45,14 +48,6 @@ pub(crate) enum StartOutcome {
     Started,
     Budget,
     Cancelled,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BudgetTrust {
-    /// Standard Dual behavior: distrust the basis whenever `start()` stops on frame expiry.
-    DistrustOnExpiry,
-    /// Resumable sifting-polish behavior: preserve `Standing::Priced` across fine chunk yields.
-    PreservePricedOnExpiry,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -238,176 +233,6 @@ impl Dual {
             .retarget(verification::Retry::scaled_cutoff(state, cutoff));
     }
 
-    pub(crate) fn start(
-        &mut self,
-        basis: &mut shared_basis::Basis,
-        state: &mut state::State,
-        scaling: &scale::Scaling,
-        counters: &mut counter::Counters,
-        cancel: Option<&clock::CancelToken>,
-        clock: &mut clock::DetClock,
-    ) -> Result<StartOutcome, crate::session::InvariantError> {
-        self.start_inner(
-            (basis, state),
-            (scaling, counters),
-            cancel,
-            clock,
-            BudgetTrust::DistrustOnExpiry,
-        )
-    }
-
-    /// Starts dual simplex while preserving completed pricing standing across fine chunk yields
-    /// (used by [`sifting::Sifting`](crate::sifting::Sifting) direct dual polish).
-    pub(crate) fn start_resumable(
-        &mut self,
-        basis: &mut shared_basis::Basis,
-        state: &mut state::State,
-        scaling: &scale::Scaling,
-        counters: &mut counter::Counters,
-        cancel: Option<&clock::CancelToken>,
-        clock: &mut clock::DetClock,
-    ) -> Result<StartOutcome, crate::session::InvariantError> {
-        self.start_inner(
-            (basis, state),
-            (scaling, counters),
-            cancel,
-            clock,
-            BudgetTrust::PreservePricedOnExpiry,
-        )
-    }
-
-    fn start_inner(
-        &mut self,
-        (basis, state): (&mut shared_basis::Basis, &mut state::State),
-        (scaling, counters): (&scale::Scaling, &mut counter::Counters),
-        cancel: Option<&clock::CancelToken>,
-        clock: &mut clock::DetClock,
-        budget_trust: BudgetTrust,
-    ) -> Result<StartOutcome, crate::session::InvariantError> {
-        basis.settle_copied(clock);
-        if cancelled(cancel) {
-            return Ok(StartOutcome::Cancelled);
-        }
-        let _ = self.step.budget.poll_clock(clock);
-        if clock.is_frame_expired() {
-            return Ok(StartOutcome::Budget);
-        }
-        let tolerances = basis.tolerances();
-        if basis.inverse().status() == inverse::Status::Unfactored {
-            let Some(work) = self
-                .dual_basis(basis)
-                .refactor_start(state, scaling, counters, cancel)?
-            else {
-                return Ok(StartOutcome::Cancelled);
-            };
-            self.step.budget.charge(work);
-            self.flush_touched_to_clock(basis, clock);
-            let _ = self.step.budget.poll_clock(clock);
-            if clock.is_frame_expired() {
-                basis.distrust();
-                return Ok(StartOutcome::Budget);
-            }
-        }
-        if basis.recovery().blocked() || basis.recovery().forbidden() {
-            self.pricing.clear_shortlist();
-        }
-        basis.recovery_mut().begin(state.partition());
-
-        let check = basis.trust().check();
-        let tolerance = tolerances.numerical.feasibility.dual;
-        let crossed = state.crossed(tolerance)?;
-        let priced = if check == maintenance::Check::Guarded && !crossed {
-            if !state.costs().altered() {
-                true
-            } else if basis.trust().accept() == maintenance::Accept::Carry {
-                basis.restore_carried(state, scaling)? == shared_basis::verify::Restored::Carried
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        let fresh_objective = check == maintenance::Check::Every
-            && basis.trust().standing() == maintenance::Standing::Priced
-            && !state.costs().altered()
-            && !crossed;
-        if !priced && !fresh_objective {
-            state.restore_costs();
-            basis.reprice(state, scaling)?;
-            if budget_trust == BudgetTrust::PreservePricedOnExpiry {
-                basis.priced();
-            }
-            self.flush_touched_to_clock(basis, clock);
-            let _ = self.step.budget.poll_clock(clock);
-            if clock.is_frame_expired() {
-                if budget_trust == BudgetTrust::DistrustOnExpiry
-                    || check != maintenance::Check::Every
-                    || state.costs().altered()
-                {
-                    basis.distrust();
-                }
-                return Ok(StartOutcome::Budget);
-            }
-        }
-        if self.warm_probe == WarmProbeMode::FastProbe || check == maintenance::Check::Guarded {
-            self.step.perturbation.defer();
-        } else {
-            let pass = self
-                .step
-                .perturbation
-                .apply(state, scaling, tolerances.perturbation)?;
-            if pass.count() > 0 {
-                clock.record(clock::CounterFamily::Engine, pass.count());
-                state.lose_moved();
-            }
-            counters.passed(pass);
-            let _ = self.step.budget.poll_clock(clock);
-            if clock.is_frame_expired() {
-                basis.distrust();
-                return Ok(StartOutcome::Budget);
-            }
-        }
-
-        if !priced && !fresh_objective {
-            let pass =
-                state
-                    .price()
-                    .ensure_feasible(state.partition(), state.domain(), tolerance)?;
-            if pass.count() > 0 {
-                clock.record(clock::CounterFamily::Engine, pass.count());
-            }
-            counters.passed(pass);
-            let _ = self.step.budget.poll_clock(clock);
-            if clock.is_frame_expired() {
-                basis.distrust();
-                return Ok(StartOutcome::Budget);
-            }
-        }
-        self.dual_basis(basis).primal(state, scaling)?;
-
-        #[cfg(debug_assertions)]
-        if priced || fresh_objective {
-            let _ = state
-                .price()
-                .ensure_feasible(state.partition(), state.domain(), tolerance)?;
-            if priced && basis.trust().accept() == maintenance::Accept::Carry {
-                basis.audit(state, scaling)?;
-            }
-        }
-        self.flush_touched_to_clock(basis, clock);
-        let _ = self.step.budget.poll_clock(clock);
-        if clock.is_frame_expired() {
-            if budget_trust == BudgetTrust::DistrustOnExpiry
-                || check != maintenance::Check::Every
-                || state.costs().altered()
-            {
-                basis.distrust();
-            }
-            return Ok(StartOutcome::Budget);
-        }
-        Ok(StartOutcome::Started)
-    }
-
     pub(crate) fn load(
         &mut self,
         basis: &mut shared_basis::Basis,
@@ -468,89 +293,6 @@ impl Dual {
         basis.reprice(state, scaling)?;
         basis.priced();
         Ok(())
-    }
-
-    fn take_clock_work_deltas(
-        &mut self,
-        basis: &mut shared_basis::Basis,
-    ) -> counter::touched::ClockWorkDeltas {
-        let mut deltas = basis.take_clock_work_deltas();
-        let (dse_update, refresh, devex) = self.pricing.take_clock_work_deltas();
-        deltas.dse_update = dse_update;
-        deltas.refresh = refresh;
-        deltas.devex = devex;
-        deltas.chuzc = self.step.ratio.take_clock_work_deltas();
-        let (primal_update, dual_update) = self.telemetry.trace.take_clock_work_deltas();
-        deltas.primal_update = primal_update;
-        deltas.dual_update = dual_update;
-        deltas
-    }
-
-    fn drain_cycle_diagnostics(
-        &mut self,
-        basis: &mut shared_basis::Basis,
-    ) -> counter_diag::Diagnostics {
-        let mut diagnostics = counter_diag::Diagnostics::default();
-        basis.drain_into(&mut diagnostics);
-        self.pricing.drain_into(&mut diagnostics);
-        self.step.ratio.drain_into(&mut diagnostics);
-        self.telemetry.trace.drain_into(&mut diagnostics);
-        self.telemetry.tally.drain_into(&mut diagnostics);
-        self.telemetry.sample.drain_into(&mut diagnostics);
-        self.telemetry.unscaled.drain_into(&mut diagnostics);
-        diagnostics
-    }
-
-    pub(crate) fn flush_touched_to_clock(
-        &mut self,
-        basis: &mut shared_basis::Basis,
-        clock: &mut clock::DetClock,
-    ) {
-        basis.settle_copied(clock);
-        let mut raw = basis.take_touched();
-        raw.linear.chuzr = self.pricing.take_examined();
-        let deltas = self.take_clock_work_deltas(basis);
-        self.clocked_touched.absorb(raw);
-        self.clocked_work.absorb(deltas);
-
-        let engine_ops = raw
-            .solves()
-            .saturating_add(raw.linear.chuzr)
-            .saturating_add(raw.linear.kernel)
-            .saturating_add(raw.passes.recomputed);
-        if engine_ops > 0 {
-            clock.record(clock::CounterFamily::Engine, engine_ops);
-        }
-
-        let factor_ops = deltas.factor_ops();
-        if factor_ops > 0 {
-            clock.record(clock::CounterFamily::Factorisation, factor_ops);
-        }
-
-        let update_ops = deltas.update_ops();
-        if update_ops > 0 {
-            clock.record(clock::CounterFamily::Update, update_ops);
-        }
-    }
-
-    pub(crate) fn take_touched(&mut self, basis: &mut shared_basis::Basis) -> counter::Touched {
-        let mut out = std::mem::take(&mut self.clocked_touched);
-        let mut raw = basis.take_touched();
-        raw.linear.chuzr = self.pricing.take_examined();
-        out.absorb(raw);
-        out
-    }
-
-    pub(crate) fn take_diagnostics(
-        &mut self,
-        basis: &mut shared_basis::Basis,
-    ) -> counter_diag::Diagnostics {
-        let work = std::mem::take(&mut self.clocked_work);
-        let mut diagnostics = self.drain_cycle_diagnostics(basis);
-        work.apply_to_diagnostics(&mut diagnostics);
-        diagnostics.retried = self.telemetry.retried;
-        self.telemetry.retried = counter_diag::Retried::default();
-        diagnostics
     }
 
     pub(crate) fn pricing(&self) -> &pricing::Pricing {
