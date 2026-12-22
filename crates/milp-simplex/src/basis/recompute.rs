@@ -8,26 +8,13 @@ mod carried;
 mod primal;
 
 use milp_core::index::Key as _;
+use milp_core::util;
 
 use crate::basis::{self, inverse, maintenance};
 use crate::factor::route;
 use crate::sparse::scattered;
 use crate::state::{self, partition};
 use crate::{counter, policy, scale, session, slot};
-
-/// Neumaier pairwise-compensated accumulation step so wide `±2^53` nonbasic terms never mask small
-/// unit-scale entries on the same row.
-#[inline]
-pub(crate) fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
-    let next = *sum + term;
-    let delta = if sum.abs() >= term.abs() {
-        (*sum - next) + term
-    } else {
-        (term - next) + *sum
-    };
-    *comp += delta;
-    *sum = next;
-}
 
 /// Recomputes `x`, `y` and `d` from scratch on the factored basis and measures how far the result
 /// is from solving the system it claims to. Every check folds with a comparison that a NaN fails,
@@ -450,7 +437,7 @@ pub(super) fn dot_col_y(
     let mut comp = 0.0_f64;
     for (&r, &a) in col_rows.iter().zip(col_vals) {
         let yv = *y_slice.get(r.slot()).ok_or(missing)?;
-        neumaier_add(&mut sum, &mut comp, a * yv);
+        util::neumaier_add(&mut sum, &mut comp, a * yv);
     }
     Ok(sum + comp)
 }
@@ -458,6 +445,7 @@ pub(super) fn dot_col_y(
 #[cfg(test)]
 mod tests {
     use milp_core::index::Key as _;
+    use milp_core::util;
 
     use super as recompute;
     use crate::basis::{inverse, maintenance};
@@ -524,7 +512,7 @@ mod tests {
             for (&r, &entry) in col_rows.iter().zip(col_vals) {
                 let s = r.slot();
                 if compensated {
-                    recompute::neumaier_add(
+                    util::neumaier_add(
                         rhs.get_mut(s).unwrap(),
                         comp.get_mut(s).unwrap(),
                         entry * times,
@@ -543,11 +531,7 @@ mod tests {
             if val != 0.0 {
                 let term = (-1.0) * (-val);
                 if compensated {
-                    recompute::neumaier_add(
-                        rhs.get_mut(row).unwrap(),
-                        comp.get_mut(row).unwrap(),
-                        term,
-                    );
+                    util::neumaier_add(rhs.get_mut(row).unwrap(), comp.get_mut(row).unwrap(), term);
                 } else {
                     *rhs.get_mut(row).unwrap() += term;
                 }
@@ -557,7 +541,7 @@ mod tests {
             for (row, &shift) in shifts.iter().take(rows).enumerate() {
                 if shift != 0.0 {
                     if compensated {
-                        recompute::neumaier_add(
+                        util::neumaier_add(
                             rhs.get_mut(row).unwrap(),
                             comp.get_mut(row).unwrap(),
                             shift,
@@ -682,7 +666,7 @@ mod tests {
                         touched += col_rows.len() as u64;
                         for (&r, &entry) in col_rows.iter().zip(col_vals) {
                             if compensated {
-                                recompute::neumaier_add(
+                                util::neumaier_add(
                                     ref_res.get_mut(r.slot()).unwrap(),
                                     ref_comp.get_mut(r.slot()).unwrap(),
                                     -(entry * val),
@@ -695,7 +679,7 @@ mod tests {
                         let r = slot - cols as usize;
                         touched += 1;
                         if compensated {
-                            recompute::neumaier_add(
+                            util::neumaier_add(
                                 ref_res.get_mut(r).unwrap(),
                                 ref_comp.get_mut(r).unwrap(),
                                 val,

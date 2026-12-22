@@ -1,6 +1,7 @@
 //! Primal recomputation and residual checks for [`super::Recompute`].
 
 use milp_core::index::Key as _;
+use milp_core::util;
 
 use crate::basis::{inverse, maintenance};
 use crate::factor::route;
@@ -151,7 +152,7 @@ impl super::Recompute {
                     if let (Some(sum), Some(comp)) =
                         (row_values.get_mut(slot), self.comp.get_mut(slot))
                     {
-                        super::neumaier_add(sum, comp, entry * times);
+                        util::neumaier_add(sum, comp, entry * times);
                     }
                 }
             } else {
@@ -167,7 +168,7 @@ impl super::Recompute {
             {
                 if side != 0 && value != 0.0 {
                     let term = (-1.0) * (-value);
-                    super::neumaier_add(sum, comp, term);
+                    util::neumaier_add(sum, comp, term);
                 }
             }
         } else {
@@ -188,7 +189,7 @@ impl super::Recompute {
                     .zip(self.comp.iter_mut())
                 {
                     if shift != 0.0 {
-                        super::neumaier_add(sum, comp, shift);
+                        util::neumaier_add(sum, comp, shift);
                     }
                 }
             } else {
@@ -336,7 +337,7 @@ impl super::Recompute {
                         let slot = row.slot();
                         let sum = row_values.get_mut(slot).ok_or(missing)?;
                         let comp = self.comp.get_mut(slot).ok_or(missing)?;
-                        super::neumaier_add(sum, comp, sign * entry * value);
+                        util::neumaier_add(sum, comp, sign * entry * value);
                     }
                 } else {
                     for (&row, &entry) in col_rows.iter().zip(col_vals) {
@@ -352,7 +353,7 @@ impl super::Recompute {
                 if compensated {
                     let sum = row_values.get_mut(row).ok_or(missing)?;
                     let comp = self.comp.get_mut(row).ok_or(missing)?;
-                    super::neumaier_add(sum, comp, -sign * value);
+                    util::neumaier_add(sum, comp, -sign * value);
                 } else {
                     *row_values.get_mut(row).ok_or(missing)? += -value;
                 }
@@ -413,7 +414,7 @@ impl super::Recompute {
                             if let (Some(sum), Some(comp)) =
                                 (row_values.get_mut(row_slot), self.comp.get_mut(row_slot))
                             {
-                                super::neumaier_add(sum, comp, -(entry * value));
+                                util::neumaier_add(sum, comp, -(entry * value));
                             }
                         }
                     } else {
@@ -432,7 +433,7 @@ impl super::Recompute {
                         if let (Some(sum), Some(comp)) =
                             (row_values.get_mut(row_slot), self.comp.get_mut(row_slot))
                         {
-                            super::neumaier_add(sum, comp, value);
+                            util::neumaier_add(sum, comp, value);
                         }
                     } else if let Some(dst) = row_values.get_mut(row_slot) {
                         *dst += value;

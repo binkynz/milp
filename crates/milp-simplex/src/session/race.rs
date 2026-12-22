@@ -3,9 +3,11 @@
 //! The simplex works alone until it has spent enough to pay for analysing the normal equations,
 //! and on until it has spent what the analysis expects of the barrier. Then the barrier starts,
 //! catches up, and both arms advance to a shared horizon, one epoch at a time, each on a clock of
-//! its own. The first to finish by its own count wins, ties going to the simplex; a finish beyond
-//! the horizon waits until the horizon passes it, so the winner does not depend on the order or
-//! the threads the arms ran on.
+//! its own. If the pace of its pivots says that the simplex has much more than that ahead of it,
+//! the barrier starts at once, and the simplex works on more slowly while the barrier catches up.
+//! The first arm to finish by the horizon wins, ties going to the simplex; a finish beyond the
+//! horizon waits until the horizon passes it, so the winner does not depend on the order or the
+//! threads the arms ran on.
 //!
 //! Nothing here reads what the caller has left to spend: a stop ends the race where it stands,
 //! and the next solve goes on from there while the session is unchanged. Whichever arm wins, the
@@ -106,10 +108,12 @@ enum Stage {
         until: u64,
         plan: Option<Box<stepper::Plan>>,
     },
-    // The barrier is priced and starts once the simplex has worked this much.
+    // The barrier is priced and starts once the simplex has worked this much. With a pace, the
+    // simplex works on while the barrier catches up.
     Priced {
         analysed: Box<stepper::Analysed>,
         until: u64,
+        pace: Option<u32>,
     },
     Racing(Box<epoch::Heat>),
 }
@@ -139,6 +143,8 @@ enum Verdict {
 pub(super) struct Race {
     stage: Stage,
     budget: policy::RaceBudget,
+    // Pivots the session had made before the race.
+    pivots: u64,
     // Sub-ticks spent posing and analysing the normal equations.
     analysis: u64,
     // Where the simplex arm goes on from after a pause.
@@ -185,6 +191,7 @@ impl Race {
                     plan: None,
                 },
                 budget,
+                pivots: session.stats.counters.pivots,
                 analysis: 0,
                 simplex: driver::Continuation::Fresh,
                 report: Report {
@@ -301,7 +308,9 @@ impl Race {
                     }
                 }
                 Stage::Solo { until, plan } => self.price(session, until, plan, frame)?,
-                Stage::Priced { analysed, .. } => self.start(session, *analysed, frame)?,
+                Stage::Priced { analysed, pace, .. } => {
+                    self.start(session, *analysed, pace, frame)?
+                }
                 Stage::Racing(heat) => {
                     let (before, _) = heat.spent();
                     let (heat, standing) = heat.advance(session, rest, cancel, frame)?;
@@ -344,6 +353,7 @@ impl Race {
         &self,
         session: &session::Session,
         analysed: stepper::Analysed,
+        pace: Option<u32>,
         frame: &mut clock::ClockFrame<'_>,
     ) -> Result<Stage, solve::Error> {
         let clock = frame.clock_mut();
@@ -356,6 +366,7 @@ impl Race {
                 return Ok(Stage::Priced {
                     analysed,
                     until: self.report.simplex_sub_ticks.saturating_add(lost),
+                    pace,
                 });
             }
         };
@@ -363,74 +374,130 @@ impl Race {
         let barrier = arm::Arm::new(stepper, step, (model, session.spec.settings));
         let expected = step.saturating_mul(u64::from(self.budget.steps));
         let quantum = expected / u64::from(self.budget.epochs.max(1));
-        let simplex = self.report.simplex_sub_ticks;
+        let course = epoch::Course::new(self.report.simplex_sub_ticks, pace);
 
         Ok(Stage::Racing(Box::new(epoch::Heat::new(
-            simplex,
+            course,
             barrier,
             quantum.max(1),
         ))))
     }
 
+    // What a start before its time is worth if the pivots of the simplex go on costing what they
+    // have.
+    fn forecast(&self, session: &session::Session, early: policy::EarlyStart) -> Grant {
+        let model = session.model();
+        let made = session.stats.counters.pivots.saturating_sub(self.pivots);
+        let expected =
+            u64::from(model.rows().min(model.columns())).saturating_mul(u64::from(early.pivots));
+        let spent = self.report.simplex_sub_ticks;
+        let whole = spent
+            .checked_div(made)
+            .map_or(0, |each| each.saturating_mul(expected));
+
+        Grant {
+            step: whole.saturating_sub(spent) / u64::from(early.steps.max(1)),
+            analysis: (early.analysis_share * whole as f64) as u64,
+        }
+    }
+
     // Prices a barrier solve within what the analysis may still take, or lets the simplex double
     // its work first and goes on from there. The analysis also waits as soon as the barrier could
-    // not start before the simplex has doubled its work. The caller's stop leaves `until` as it
-    // is, but what an analysis it cut short took still counts toward the share.
+    // neither start on the forecast nor before the simplex has doubled its work, which passes over
+    // the matrix may tell before anything is posed. The caller's stop leaves `until` as it is, but
+    // what an analysis it cut short took still counts toward the share.
     fn price(
         &mut self,
         session: &session::Session,
         until: u64,
-        plan: Option<Box<stepper::Plan>>,
+        mut plan: Option<Box<stepper::Plan>>,
         frame: &mut clock::ClockFrame<'_>,
     ) -> Result<Stage, solve::Error> {
-        let share = (self.budget.analysis_share * self.report.simplex_sub_ticks as f64) as u64;
-        let allowance = share.saturating_sub(self.analysis);
         let doubled = until.saturating_mul(2).max(1);
-        let again = |spent: u64| if spent < allowance { until } else { doubled };
-        if allowance == 0 || frame.is_expired() {
-            return Ok(Stage::Solo {
-                until: again(0),
-                plan,
-            });
-        }
-        let mut inner = frame.push_stop_frame_sub_ticks(allowance);
-        let clock = inner.clock_mut();
-        let plan = match plan {
-            Some(plan) => *plan,
-            None => {
-                let policy = barrier::BarrierPolicy::default();
-                stepper::Plan::pose(session.model(), session.active_objective(), &policy, clock)
-                    .map_err(broken)?
-            }
+        let weights = frame.clock_mut().weights();
+        let passes = stepper::passes_sub_ticks(session.model(), weights);
+        let due = Grant {
+            step: doubled / u64::from(self.budget.steps.max(1)),
+            analysis: (self.budget.analysis_share * self.report.simplex_sub_ticks as f64) as u64,
         };
-        let most = doubled / u64::from(self.budget.steps.max(1));
-        let analysis = plan.analyse(most, clock)?;
-        let weights = clock.weights();
-        let spent = inner.finish();
-        self.analysis = self.analysis.saturating_add(spent);
-
-        Ok(match analysis {
-            stepper::Analysis::Counted(analysed) => {
-                self.report.factor_operations = Some(analysed.factor_operations());
-                let until = analysed
-                    .step_sub_ticks(weights)
-                    .saturating_mul(u64::from(self.budget.steps));
-
-                Stage::Priced {
-                    analysed: Box::new(analysed),
-                    until,
-                }
+        let early = self
+            .budget
+            .early
+            .map(|early| (self.forecast(session, early), early.pace));
+        let grants = [Some(due), early.map(|(grant, _)| grant)];
+        for grant in grants.into_iter().flatten() {
+            let allowance = grant.analysis.saturating_sub(self.analysis);
+            if allowance == 0 || passes > grant.step {
+                continue;
             }
-            stepper::Analysis::Expired(plan) => Stage::Solo {
-                until: again(spent),
-                plan: Some(Box::new(plan)),
-            },
-            stepper::Analysis::Heavy(plan) => Stage::Solo {
-                until: doubled,
-                plan: Some(Box::new(plan)),
-            },
+            if frame.is_expired() {
+                return Ok(Stage::Solo { until, plan });
+            }
+            let mut inner = frame.push_stop_frame_sub_ticks(allowance);
+            let analysis = analyse(session, plan.take(), grant.step, inner.clock_mut())?;
+            let spent = inner.finish();
+            self.analysis = self.analysis.saturating_add(spent);
+
+            match analysis {
+                stepper::Analysis::Counted(analysed) => {
+                    self.report.factor_operations = Some(analysed.factor_operations());
+                    let step = analysed.step_sub_ticks(weights);
+                    let due = step.saturating_mul(u64::from(self.budget.steps));
+                    // Once the simplex has worked as long as the barrier may take, it stands still.
+                    let pace = early
+                        .filter(|(grant, _)| {
+                            step <= grant.step && self.report.simplex_sub_ticks < due
+                        })
+                        .map(|(_, pace)| pace);
+
+                    return Ok(Stage::Priced {
+                        analysed: Box::new(analysed),
+                        until: if pace.is_some() { until } else { due },
+                        pace,
+                    });
+                }
+                stepper::Analysis::Expired(rest) => {
+                    plan = Some(Box::new(rest));
+                    if spent < allowance {
+                        return Ok(Stage::Solo { until, plan });
+                    }
+                }
+                stepper::Analysis::Heavy(rest) => plan = Some(Box::new(rest)),
+            }
+        }
+
+        Ok(Stage::Solo {
+            until: doubled,
+            plan,
         })
     }
+}
+
+// What justifies a start of the barrier: the sub-ticks one of its steps may take, and those that
+// finding out may take in all.
+#[derive(Clone, Copy, Debug)]
+struct Grant {
+    step: u64,
+    analysis: u64,
+}
+
+// Goes on with the analysis of `plan`, or poses the model first.
+fn analyse(
+    session: &session::Session,
+    plan: Option<Box<stepper::Plan>>,
+    most: u64,
+    clock: &mut clock::DetClock,
+) -> Result<stepper::Analysis, solve::Error> {
+    let plan = match plan {
+        Some(plan) => *plan,
+        None => {
+            let policy = barrier::BarrierPolicy::default();
+            stepper::Plan::pose(session.model(), session.active_objective(), &policy, clock)
+                .map_err(broken)?
+        }
+    };
+
+    Ok(plan.analyse(most, clock)?)
 }
 
 // Whether `session` solves its model as built, which is all the barrier reads. The trail does not

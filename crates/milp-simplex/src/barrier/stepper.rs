@@ -9,6 +9,14 @@ use super::{form, graph, hsd, kernel, kkt, problem};
 use crate::model::{self, objective};
 use crate::{barrier, session};
 
+/// Upper bound on the sub-ticks one step for `model` takes on passes over the matrix alone,
+/// exact when posing keeps every column and row.
+pub(crate) fn passes_sub_ticks(model: &model::Model, weights: clock::FamilyWeights) -> u64 {
+    let count = kkt::passes(model.nonzeros());
+
+    weights.charge_for(clock::CounterFamily::Factorisation, count)
+}
+
 /// A model posed for the normal equations.
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {

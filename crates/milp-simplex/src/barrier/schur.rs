@@ -85,7 +85,10 @@ impl Border {
             factor.forward(symbolic, reduced)?;
             kernel::Step::Solve.charge(
                 clock,
-                kernel::ops(symbolic.entries() + symbolic.dimension()),
+                symbolic::sweep(
+                    symbolic.entries(),
+                    symbolic.panels().len().saturating_sub(1),
+                ),
             );
             if clock.is_frame_expired() {
                 return Ok(numeric::Ended::Expired);
@@ -168,7 +171,9 @@ impl Border {
 
 /// Steps of `count` inner products over `dimension` rows and of eliminating as many columns.
 pub(super) fn products(count: usize, dimension: usize) -> u64 {
-    kernel::ops(count) * kernel::ops(dimension.div_ceil(dense::WIDTH) + count)
+    let each = kernel::ops(dimension.div_ceil(dense::WIDTH)).saturating_add(kernel::ops(count));
+
+    kernel::ops(count).saturating_mul(each)
 }
 
 fn divided(values: &[f64], pivots: &[f64]) -> Vec<f64> {

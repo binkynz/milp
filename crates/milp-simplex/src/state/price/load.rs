@@ -1,8 +1,8 @@
 //! Dual loading and reduced-cost recomputation with plain or compensated dot products.
 
 use milp_core::index::Key as _;
+use milp_core::util;
 
-use crate::basis::recompute;
 use crate::sparse::scattered;
 use crate::state::{cost, partition};
 use crate::{scale, session, slot};
@@ -53,7 +53,7 @@ impl super::Price {
                     if let (Some(sum), Some(comp)) =
                         (sums.get_mut(row.slot()), comps.get_mut(row.slot()))
                     {
-                        recompute::neumaier_add(sum, comp, entry * value);
+                        util::neumaier_add(sum, comp, entry * value);
                     }
                 }
             },
@@ -124,7 +124,7 @@ impl super::Price {
                 for (&row, &value) in col_rows.iter().zip(col_values) {
                     if let Some(&y) = y_values.get(row.slot()) {
                         let prod = value * y;
-                        recompute::neumaier_add(&mut sum, &mut comp, prod);
+                        util::neumaier_add(&mut sum, &mut comp, prod);
                         abs_sum += prod.abs();
                     }
                 }

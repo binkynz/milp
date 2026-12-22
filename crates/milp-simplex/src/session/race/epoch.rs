@@ -1,8 +1,8 @@
 //! Epochs of a race: both arms advance to a shared horizon, in turn or side by side.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
-use milp_core::{clock, exec};
+use milp_core::{clock, exec, util};
 
 use crate::barrier::arm;
 use crate::model::{self, builder, term};
@@ -70,10 +70,48 @@ pub(super) enum Standing {
     Barrier(Box<session::Session>, u64),
 }
 
-/// The two arms of a race and the horizon both have reached, counted from the start of each. The
-/// simplex arm works on the caller's session.
+/// How far the simplex goes for every horizon, which counts the work of the barrier.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Course {
+    // What the simplex had worked when the barrier started.
+    start: u64,
+    // Work of the barrier for each of the simplex until the barrier has caught up; without one,
+    // the simplex waits.
+    pace: Option<u64>,
+}
+
+impl Course {
+    pub(super) fn new(start: u64, pace: Option<u32>) -> Course {
+        Course {
+            start,
+            pace: pace.map(|pace| u64::from(pace.max(1))),
+        }
+    }
+
+    // The simplex count that goes with `horizon`.
+    fn simplex(self, horizon: u64) -> u64 {
+        let walked = self.pace.map_or(0, |pace| horizon / pace);
+
+        self.start.saturating_add(walked).max(horizon)
+    }
+
+    // The first horizon the simplex count of which reaches `count`.
+    fn horizon(self, count: u64) -> u64 {
+        let ahead = count.saturating_sub(self.start);
+        if ahead == 0 {
+            return 0;
+        }
+
+        self.pace
+            .map_or(count, |pace| ahead.saturating_mul(pace).min(count))
+    }
+}
+
+/// The two arms of a race, what each has worked from its start and the horizon both have reached.
+/// The simplex arm works on the caller's session.
 #[derive(Debug)]
 pub(super) struct Heat {
+    course: Course,
     simplex: u64,
     // How the simplex arm ended, possibly beyond the horizon.
     ended: Option<driver::Ended>,
@@ -83,10 +121,11 @@ pub(super) struct Heat {
 }
 
 impl Heat {
-    /// `simplex` is what the simplex arm has worked already; the barrier has yet to catch up.
-    pub(super) fn new(simplex: u64, barrier: arm::Arm, quantum: u64) -> Heat {
+    /// The simplex arm stands at the start of `course`; the barrier has yet to catch up.
+    pub(super) fn new(course: Course, barrier: arm::Arm, quantum: u64) -> Heat {
         Heat {
-            simplex,
+            course,
+            simplex: course.start,
             ended: None,
             barrier,
             horizon: 0,
@@ -122,7 +161,7 @@ impl Heat {
         let remaining = frame.stop_remaining_sub_ticks();
         let share = match self.ended {
             Some(_) => 0,
-            None => target.saturating_sub(self.simplex),
+            None => self.course.simplex(target).saturating_sub(self.simplex),
         };
         let order = Order {
             request,
@@ -162,21 +201,17 @@ impl Heat {
         Ok((self, standing))
     }
 
-    // The count the simplex settled the solve at. Giving up is no finish: the barrier goes on.
+    // The horizon the simplex settled the solve at. Giving up is no finish: the barrier goes on.
     fn finished(&self) -> Option<u64> {
         match self.ended {
             None | Some(driver::Ended::Unsolved(_)) => None,
-            Some(_) => Some(self.simplex),
+            Some(_) => Some(self.course.horizon(self.simplex)),
         }
     }
 
     fn judge(&mut self, target: u64) -> Standing {
-        let reached = |ended: bool, at: u64| ended || at >= target;
-        if !reached(self.ended.is_some(), self.simplex)
-            || !reached(
-                self.barrier.settled() || self.barrier.retired(),
-                self.barrier.spent(),
-            )
+        if !(self.ended.is_some() || self.simplex >= self.course.simplex(target))
+            || !(self.barrier.settled() || self.barrier.retired() || self.barrier.spent() >= target)
         {
             return Standing::Paused;
         }
@@ -288,12 +323,12 @@ impl Order {
             let shared = Arc::clone(&shared);
             move |worker: clock::WorkerId| match worker.index() {
                 0 => {
-                    let mut side = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut side = util::lock_unpoisoned(&shared.0);
                     let (own, done) = &mut *side;
                     *done = own.as_mut().map(|own| self.simplex(own));
                 }
                 1 => {
-                    let mut side = shared.1.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut side = util::lock_unpoisoned(&shared.1);
                     let (arm, done) = &mut *side;
                     *done = arm.as_mut().map(|arm| self.barrier(arm));
                 }
@@ -303,11 +338,11 @@ impl Order {
         let ran = execution.execute_epoch(solve, cancel.as_ref(), task);
 
         let (own, simplex) = {
-            let mut side = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut side = util::lock_unpoisoned(&shared.0);
             (side.0.take(), side.1.take())
         };
         let (arm, barrier) = {
-            let mut side = shared.1.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut side = util::lock_unpoisoned(&shared.1);
             (side.0.take(), side.1.take())
         };
         *session = own.ok_or_else(super::invariant)?;
@@ -352,6 +387,30 @@ mod tests {
     use super::*;
     use crate::barrier::{self, fixture, stepper};
 
+    // The barrier wins at `horizon` just when the simplex goes no further for it than it did.
+    #[test]
+    fn a_count_is_reached_at_its_horizon_and_not_before() {
+        for start in [0, 1, 5, 40] {
+            for pace in [None, Some(0), Some(1), Some(2), Some(7), Some(u32::MAX)] {
+                let course = Course::new(start, pace);
+                assert_eq!(course.simplex(0), start);
+                for count in 0..200 {
+                    let due = course.horizon(count);
+
+                    assert!(course.simplex(due) >= count, "{course:?} {count}");
+                    assert!(
+                        due == 0 || course.simplex(due - 1) < count,
+                        "{course:?} {count}"
+                    );
+                }
+                for horizon in 1..200 {
+                    assert!(course.simplex(horizon) >= course.simplex(horizon - 1));
+                    assert!(course.simplex(horizon) >= horizon);
+                }
+            }
+        }
+    }
+
     // The count the simplex gave up at must not hold the horizon back.
     #[test]
     fn the_barrier_finishes_after_the_simplex_gave_up() {
@@ -376,7 +435,7 @@ mod tests {
             panic!("no frame is active");
         };
         let barrier = arm::Arm::new(stepper, step, (Arc::clone(&model), settings));
-        let mut heat = Heat::new(1, barrier, step);
+        let mut heat = Heat::new(Course::new(1, None), barrier, step);
         heat.ended = Some(driver::Ended::Unsolved(solve::Unsolved {
             cause: solve::Cause::Numerical(solve::Trouble::Vertex),
             bound: None,

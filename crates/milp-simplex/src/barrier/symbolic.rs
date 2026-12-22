@@ -139,7 +139,9 @@ impl Profile {
         let mut total = 0_usize;
         start.push(0);
         for &count in &self.counts {
-            total += count;
+            total = total
+                .checked_add(count)
+                .ok_or(session::InvariantError { at: SITE })?;
             start.push(total);
         }
 
@@ -253,6 +255,14 @@ impl Shape {
             steps: dense::elimination_steps(end - begin, below),
         }
     }
+}
+
+/// Steps of going one way through a factor with `entries` entries in `panels` panels. Beginning a
+/// panel takes as long as a run of its entries.
+pub(super) fn sweep(entries: usize, panels: usize) -> u64 {
+    const START: u64 = 16;
+
+    kernel::ops(entries).saturating_add(START.saturating_mul(kernel::ops(panels)))
 }
 
 // A column first joins the panel before it when that ends in its child and has only one more row,

@@ -20,7 +20,7 @@ pub use self::numerical::{
     Perturbation, PerturbationPolicy, Pivoting, Raise, RefactorPolicy, RefactorTrigger, Schedule,
     Step, Window,
 };
-pub use self::race::{RaceBudget, RacePolicy};
+pub use self::race::{EarlyStart, RaceBudget, RacePolicy};
 
 /// Exhaustive solver configuration passed when constructing a [`crate::session::Session`].
 ///

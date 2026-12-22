@@ -201,8 +201,9 @@ impl Factor {
         }
 
         let (rows, targets) = (kernel::ops(reach), kernel::ops(inside));
-        let above = targets * targets.saturating_sub(1) / 2;
-        Ok(dense::steps(count, targets, rows * targets - above))
+        let above = targets.saturating_mul(targets.saturating_sub(1)) / 2;
+        let covered = rows.saturating_mul(targets).saturating_sub(above);
+        Ok(dense::steps(count, targets, covered))
     }
 
     // Eliminates the open block and stores its columns; `false` if a pivot is not finite.

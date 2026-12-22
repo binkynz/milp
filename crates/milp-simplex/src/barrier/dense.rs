@@ -20,7 +20,9 @@ const START: u64 = 40;
 /// Steps of subtracting `columns` source columns from `targets` targets that cover `rows` rows in
 /// all. Work is counted by pass, not by column in it.
 pub(super) fn steps(columns: usize, targets: u64, rows: u64) -> u64 {
-    kernel::ops(columns.div_ceil(WIDTH)) * (rows + START * targets)
+    let pass = rows.saturating_add(START.saturating_mul(targets));
+
+    kernel::ops(columns.div_ceil(WIDTH)).saturating_mul(pass)
 }
 
 /// Charged operations of a factorization that makes `operations` multiply-adds, at the least.
@@ -32,14 +34,16 @@ pub(super) fn least_price(operations: u64) -> u64 {
 /// products from every column those rows name.
 pub(super) fn elimination_steps(width: usize, below: usize) -> u64 {
     let (columns, rows) = (kernel::ops(width), kernel::ops(below));
-    let own: u64 = (0..width)
-        .map(|at| {
-            let height = columns + rows - kernel::ops(at);
-            steps(at, 1, height) + height
-        })
-        .sum();
+    let own = (0..width).fold(0_u64, |total, at| {
+        let height = columns.saturating_add(rows).saturating_sub(kernel::ops(at));
 
-    own.saturating_add(steps(width, rows, rows.saturating_mul(rows + 1) / 2))
+        total
+            .saturating_add(steps(at, 1, height))
+            .saturating_add(height)
+    });
+    let pairs = rows.saturating_mul(rows.saturating_add(1)) / 2;
+
+    own.saturating_add(steps(width, rows, pairs))
 }
 
 /// Subtracts from `into` the weighted sum of `sources`, each read from its own entry `from` on.
@@ -63,7 +67,8 @@ pub(super) fn subtract(
 }
 
 // The sources of one pass from entry `from` on, each `length` long. Missing columns of a short
-// group reuse its first one with weight zero.
+// group reuse its first one with weight zero. That is no more than zero unless the first column
+// is not finite, and then its own term has spoilt the same entries already.
 #[inline]
 fn tails<'a, const COUNT: usize>(
     group: &[Weighted<'a>],
@@ -117,6 +122,7 @@ fn half(into: &mut [f64], sources: [Weighted<'_>; WIDTH / 2]) {
 
 /// Inner product summed in [`WIDTH`] interleaved lanes.
 pub(super) fn dot(left: &[f64], right: &[f64]) -> f64 {
+    debug_assert_eq!(left.len(), right.len());
     let (heads, tail) = left.as_chunks::<WIDTH>();
     let (others, rest) = right.as_chunks::<WIDTH>();
     let mut lanes = [0.0; WIDTH];
@@ -181,6 +187,33 @@ mod tests {
             assert!(steps < dense::elimination_steps(width, below + 1));
             // At best a pass does the work of all its columns at once.
             assert!(steps * dense::WIDTH as u64 >= (width * below * (below + 1) / 2) as u64);
+        }
+    }
+
+    #[test]
+    fn steps_too_many_to_count_saturate() {
+        assert_eq!(dense::steps(usize::MAX, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(dense::elimination_steps(9, usize::MAX), u64::MAX);
+    }
+
+    // What fills up a short pass must neither hide such an entry nor spread it to other rows.
+    #[test]
+    fn an_entry_that_is_not_finite_spoils_its_own_row_and_no_other() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for count in 1..=dense::WIDTH {
+                for at in 0..count {
+                    let mut columns = columns(count, 3);
+                    *columns.get_mut(at).unwrap().get_mut(1).unwrap() = bad;
+                    let sources: Vec<dense::Weighted<'_>> = columns
+                        .iter()
+                        .map(|column| (column.as_slice(), 0.5))
+                        .collect();
+                    let mut into = [1.0; 3];
+                    dense::subtract(&mut into, &sources, 0, false).unwrap();
+
+                    assert_eq!(into.map(f64::is_finite), [true, false, true]);
+                }
+            }
         }
     }
 

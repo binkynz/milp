@@ -8,7 +8,8 @@
 pub enum RacePolicy {
     /// The selected simplex engine always solves alone.
     Off,
-    /// The barrier joins once the simplex has worked as long as the barrier is expected to.
+    /// The barrier joins once the simplex has worked as long as the barrier is expected to, or is
+    /// expected to have much more than that ahead of it.
     Auto(RaceBudget),
 }
 
@@ -36,6 +37,35 @@ pub struct RaceBudget {
     pub steps: u32,
     /// Epochs the expected barrier work is cut into; `0` counts as `1`.
     pub epochs: u32,
+    /// When the barrier may join sooner than [`RaceBudget::steps`] says, or `None` for never.
+    pub early: Option<EarlyStart>,
+}
+
+/// A start of the barrier on the forecast that the simplex has a long way to go.
+///
+/// The forecast multiplies what a pivot has taken so far by the pivots a solve typically makes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EarlyStart {
+    /// Pivots the simplex is expected to make per row or per column, whichever are fewer.
+    pub pivots: u32,
+    /// Estimated barrier steps the simplex must be expected to have left.
+    pub steps: u32,
+    /// Largest share of the forecast that posing and analysing may take in all.
+    pub analysis_share: f64,
+    /// How many times as fast as the simplex the barrier works until it has caught up, so that a
+    /// wrong forecast costs little when the simplex ends soon; `0` counts as `1`.
+    pub pace: u32,
+}
+
+impl Default for EarlyStart {
+    fn default() -> EarlyStart {
+        EarlyStart {
+            pivots: 2,
+            steps: 48,
+            analysis_share: 0.075,
+            pace: 2,
+        }
+    }
 }
 
 impl Default for RaceBudget {
@@ -46,6 +76,7 @@ impl Default for RaceBudget {
             analysis_share: 0.05,
             steps: 64,
             epochs: 16,
+            early: None,
         }
     }
 }

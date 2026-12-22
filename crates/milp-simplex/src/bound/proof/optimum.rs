@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::{OnceLock, PoisonError};
 
-use milp_core::clock;
+use milp_core::{clock, util};
 
 use crate::bound::{effort, evaluation};
 use crate::counter::{self, diagnostics as counter_diag};
@@ -70,7 +70,7 @@ impl super::Optimum {
         };
 
         let evaluated = settled.get_or_init(|| {
-            let spare = super::lock_unpoisoned(&self.spare).take();
+            let spare = util::lock_unpoisoned(&self.spare).take();
             let mut evaluated =
                 spare.unwrap_or_else(|| super::Evaluated::new(model.rows(), model.columns()));
             evaluated.evaluate_with(model, scaling, state, correction)?;

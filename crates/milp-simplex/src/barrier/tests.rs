@@ -150,7 +150,7 @@ fn steps_past_the_tolerance_are_taken_while_they_gain_and_cost_no_verdict() {
     }
     // Rounding ends a few of them early.
     let runs = SEEDS as usize * POSES.len();
-    assert!(4 * gained > 3 * runs, "{gained} of {runs}");
+    assert!(100 * gained > 85 * runs, "{gained} of {runs}");
 }
 
 #[test]

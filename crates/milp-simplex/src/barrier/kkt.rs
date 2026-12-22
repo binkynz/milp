@@ -74,13 +74,13 @@ pub(super) enum Drafted {
     Counted(Box<Analysis>),
     /// The clock frame expired.
     Expired,
-    /// One factorization takes more than the caller allows.
+    /// One step takes more than the caller allows.
     Heavy,
 }
 
 impl Draft {
-    /// Orders and counts the normal equations over the `kept` columns, unless one factorization
-    /// turns out to take more than `most` charged operations first.
+    /// Orders and counts the normal equations over the `kept` columns, unless one step turns out to
+    /// take more than `most` charged operations first.
     pub(super) fn advance(
         &mut self,
         form: &form::Form,
@@ -95,11 +95,20 @@ impl Draft {
                 None => return Ok(Drafted::Expired),
             },
         };
+        // The factor has no fewer entries than the graph has edges.
+        let through = CONJUGATE_STEPS.saturating_mul(substitution(graph.edges(), 0));
+        let known = passes(kernel::ops(form.by_column.nonzeros()))
+            .saturating_add(kernel::Step::Solve.price(through));
+        if known > most {
+            self.graph = Some(graph);
+            return Ok(Drafted::Heavy);
+        }
         let mut ordering = match self.ordering.take() {
             Some(ordering) => ordering,
             None => order::Ordering::new(&graph, clock)?,
         };
-        let progress = ordering.advance(|least| dense::least_price(least) > most, clock)?;
+        let heavy = |least| dense::least_price(least).saturating_add(known) > most;
+        let progress = ordering.advance(heavy, clock)?;
         let ended = match progress {
             order::Progress::Expired => Drafted::Expired,
             order::Progress::Heavy => Drafted::Heavy,
@@ -132,20 +141,20 @@ impl Analysis {
     pub(super) fn step(&self, form: &form::Form) -> u64 {
         let width = self.kept.iter().filter(|&&kept| !kept).count();
         let dimension = form.equations();
-        let products: u64 = (1..=width)
-            .map(|count| schur::products(count, dimension))
-            .sum();
+        let products = (1..=width).fold(0_u64, |total, count| {
+            total.saturating_add(schur::products(count, dimension))
+        });
         let through = substitution(self.profile.entries(), self.profile.panels());
-        let border = kernel::ops(2 * width * dimension);
-        let solves = (kernel::ops(width) * through / 2)
-            .saturating_add(CONJUGATE_STEPS.saturating_mul(through + border));
-        let passes =
-            kernel::ops(form.by_column.nonzeros()).saturating_mul(4 * SWEEPS + 2 * CONJUGATE_STEPS);
+        let border = kernel::ops(width)
+            .saturating_mul(kernel::ops(dimension))
+            .saturating_mul(2);
+        let solves = (kernel::ops(width).saturating_mul(through) / 2)
+            .saturating_add(CONJUGATE_STEPS.saturating_mul(through.saturating_add(border)));
 
         kernel::Step::Factor
             .price(self.profile.steps().saturating_add(products))
             .saturating_add(kernel::Step::Solve.price(solves))
-            .saturating_add(kernel::Step::Pass.price(passes))
+            .saturating_add(passes(kernel::ops(form.by_column.nonzeros())))
     }
 
     /// Stores the factor's pattern, or returns `None` once the clock frame expires.
@@ -170,12 +179,14 @@ impl Analysis {
     }
 }
 
-// Steps of going forward and backward through a factor. Beginning a panel takes as long as a run
-// of its entries.
-fn substitution(entries: usize, panels: usize) -> u64 {
-    const START: usize = 16;
+/// Charged operations a typical interior-point step spends on passes over `nonzeros` entries.
+pub(super) fn passes(nonzeros: u64) -> u64 {
+    kernel::Step::Pass.price(nonzeros.saturating_mul(4 * SWEEPS + 2 * CONJUGATE_STEPS))
+}
 
-    kernel::ops(2 * (entries + START * panels))
+// Steps of going forward and backward through a factor.
+fn substitution(entries: usize, panels: usize) -> u64 {
+    symbolic::sweep(entries, panels).saturating_mul(2)
 }
 
 fn solve_operations(form: &form::Form, entries: usize, border: usize) -> u64 {
@@ -367,13 +378,17 @@ impl Solver {
             self.border.correct(&self.factor, &mut inner)?;
         }
         self.factor.backward(&self.symbolic, &mut inner)?;
-        let border = 2 * self.border.width() * inner.len();
+        let border = kernel::ops(self.border.width())
+            .saturating_mul(kernel::ops(inner.len()))
+            .saturating_mul(2);
         kernel::Step::Solve.charge(
             clock,
             substitution(
                 self.symbolic.entries(),
                 self.symbolic.panels().len().saturating_sub(1),
-            ) + kernel::ops(inner.len() + border),
+            )
+            .saturating_add(kernel::ops(inner.len()))
+            .saturating_add(border),
         );
         self.symbolic
             .position()

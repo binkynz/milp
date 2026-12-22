@@ -27,6 +27,13 @@ const PLANTED: fixture::Planted = fixture::Planted {
     seed: 3,
 };
 
+// Its columns fill the normal equations.
+const SCATTERED: fixture::Planted = fixture::Planted {
+    rows: 500,
+    columns: 520,
+    ..PLANTED
+};
+
 // Races as soon as the analysis is done with, and expects a solve to take `steps`.
 fn racing(steps: u32) -> policy::RacePolicy {
     policy::RacePolicy::Auto(policy::RaceBudget {
@@ -35,6 +42,25 @@ fn racing(steps: u32) -> policy::RacePolicy {
         analysis_share: 1.0,
         steps,
         epochs: 16,
+        early: None,
+    })
+}
+
+// Races on the forecast alone, as soon as the analysis is done with.
+fn forecast(pace: u32) -> policy::RacePolicy {
+    let policy::RacePolicy::Auto(budget) = racing(1 << 20) else {
+        unreachable!();
+    };
+
+    policy::RacePolicy::Auto(policy::RaceBudget {
+        early: Some(policy::EarlyStart {
+            pivots: 1_000,
+            steps: 1,
+            analysis_share: 1.0,
+            pace,
+        }),
+        epochs: 1 << 18,
+        ..budget
     })
 }
 
@@ -113,16 +139,20 @@ fn executions() -> [exec::Execution; 3] {
 #[test]
 fn a_race_ends_the_same_on_any_number_of_threads() {
     let mut winners = Vec::new();
-    for (program, steps) in [
-        (PLANTED.program(), 1),
-        (PLANTED.banded(4), 1),
-        (PLANTED.banded(12), 64),
-        (fixture::transport(20, 20, 7), 1),
+    for (program, race) in [
+        (PLANTED.program(), racing(1)),
+        (PLANTED.banded(4), racing(1)),
+        (PLANTED.banded(12), racing(64)),
+        (fixture::transport(20, 20, 7), racing(1)),
+        (PLANTED.program(), forecast(2)),
+        (PLANTED.banded(12), forecast(1)),
+        (PLANTED.banded(12), forecast(2)),
+        (fixture::transport(20, 20, 7), forecast(3)),
     ] {
         let optimum = program.optimum;
         let model = Arc::new(program.model);
         let runs = executions().map(|execution| {
-            let mut session = session(&model, racing(steps));
+            let mut session = session(&model, race);
             session.set_execution(execution);
             seen(&mut session, u64::MAX)
         });
@@ -141,8 +171,14 @@ fn a_race_ends_the_same_on_any_number_of_threads() {
 // What the caller has left may cut a race short, never change what it did up to there.
 #[test]
 fn a_stop_cuts_a_race_short_without_steering_it() {
+    for race in [racing(8), forecast(2)] {
+        cut_short(race);
+    }
+}
+
+fn cut_short(race: policy::RacePolicy) {
     let model = Arc::new(PLANTED.banded(12).model);
-    let whole = seen(&mut session(&model, racing(8)), u64::MAX);
+    let whole = seen(&mut session(&model, race), u64::MAX);
     let total = whole.work.sub_ticks();
     let ended = whole.report.unwrap();
     assert!(ended.barrier_sub_ticks > 0, "{ended:?}");
@@ -155,7 +191,7 @@ fn a_stop_cuts_a_race_short_without_steering_it() {
     };
     for part in 1..=24 {
         let stop = total * part / 24;
-        let cut = seen(&mut session(&model, racing(8)), stop);
+        let cut = seen(&mut session(&model, race), stop);
         if cut.optimum.is_some() {
             assert_eq!(cut, whole, "stopped at {stop} of {total}");
             continue;
@@ -172,7 +208,7 @@ fn a_stop_cuts_a_race_short_without_steering_it() {
         }
         before = report;
     }
-    let roomy = seen(&mut session(&model, racing(8)), total);
+    let roomy = seen(&mut session(&model, race), total);
     assert_eq!(roomy, whole, "a stop just past the end");
 }
 
@@ -221,16 +257,10 @@ fn a_race_stopped_again_and_again_still_reaches_the_optimum() {
     }
 }
 
-// Scattered columns fill the normal equations of the first program, those of the second hardly
-// fill.
+// The normal equations of the second program hardly fill.
 #[test]
 fn heavy_fill_keeps_the_barrier_out_before_anything_is_factored() {
-    let scattered = fixture::Planted {
-        rows: 500,
-        columns: 520,
-        ..PLANTED
-    };
-    let [filled, banded] = [scattered.program(), PLANTED.banded(12)].map(|program| {
+    let [filled, banded] = [SCATTERED.program(), PLANTED.banded(12)].map(|program| {
         let mut session = session(&Arc::new(program.model), racing(24));
         let run = seen(&mut session, u64::MAX);
 
@@ -248,6 +278,52 @@ fn heavy_fill_keeps_the_barrier_out_before_anything_is_factored() {
         matches!(banded.finish, Some((race::Arm::Barrier, _))),
         "{banded:?}"
     );
+}
+
+#[test]
+fn a_forecast_starts_the_barrier_while_the_simplex_works_on() {
+    let program = PLANTED.banded(12);
+    let model = Arc::new(program.model);
+    let alone = seen(&mut session(&model, racing(1 << 20)), u64::MAX);
+    assert_eq!(alone.report.unwrap().barrier_sub_ticks, 0);
+
+    let [still, level] = [u32::MAX, 1].map(|pace| {
+        let run = seen(&mut session(&model, forecast(pace)), u64::MAX);
+        assert!(close(f64::from_bits(run.optimum.unwrap()), program.optimum));
+        run.report.unwrap()
+    });
+    assert!(
+        matches!(still.finish, Some((race::Arm::Barrier, _))),
+        "{still:?}"
+    );
+    assert!(level.barrier_sub_ticks > 0, "{level:?}");
+    assert!(
+        level.simplex_sub_ticks > still.simplex_sub_ticks,
+        "{level:?} {still:?}"
+    );
+}
+
+// Neither pivots nor passes that promise too little let the analysis begin before its time.
+#[test]
+fn a_short_forecast_changes_nothing() {
+    let model = Arc::new(PLANTED.banded(12).model);
+    let policy::RacePolicy::Auto(budget) = racing(24) else {
+        unreachable!();
+    };
+    let without = seen(&mut session(&model, racing(24)), u64::MAX);
+    for (pivots, steps) in [(0, 1), (2, u32::MAX)] {
+        let early = policy::EarlyStart {
+            pivots,
+            steps,
+            ..policy::EarlyStart::default()
+        };
+        let race = policy::RacePolicy::Auto(policy::RaceBudget {
+            early: Some(early),
+            ..budget
+        });
+
+        assert_eq!(seen(&mut session(&model, race), u64::MAX), without);
+    }
 }
 
 #[test]
@@ -640,23 +716,38 @@ fn only_an_analysis_beyond_its_share_waits_for_the_simplex_to_double() {
     assert_eq!(spent, 0);
 }
 
-// Steps this dear cannot start before the simplex has doubled its work, whatever the share.
+// Steps this dear cannot start before the simplex has doubled its work, whatever the share. If
+// passes over the matrix say so, nothing is posed; if only the fill does, its ordering is kept.
 #[test]
 fn a_barrier_too_heavy_for_the_simplex_work_waits_with_its_ordering() {
-    let model = Arc::new(PLANTED.banded(12).model);
+    let scattered = fixture::Planted {
+        rows: 1_000,
+        columns: 1_040,
+        ..PLANTED
+    };
+    let model = Arc::new(scattered.program().model);
     let mut session = session(&model, racing(8));
     let mut race = race_at(&mut session, 1 << 40);
     let (_, whole) = price(&mut race, &session, (1 << 40, u64::MAX), None);
+    // Twice this is worth eight steps of nothing but passes.
+    let passes = 4 * stepper::passes_sub_ticks(&model, fixture::clock().weights());
 
     let mut race = race_at(&mut session, 1 << 40);
-    let (stage, spent) = price(&mut race, &session, (100, u64::MAX), None);
+    let (stage, spent) = price(&mut race, &session, (passes - 1, u64::MAX), None);
+    let race::Stage::Solo { until, plan: None } = stage else {
+        panic!("{stage:?}");
+    };
+    assert_eq!((until, spent), (2 * (passes - 1), 0));
+
+    let (stage, spent) = price(&mut race, &session, (passes, u64::MAX), None);
     let race::Stage::Solo {
-        until: 200,
+        until,
         plan: Some(plan),
     } = stage
     else {
         panic!("{stage:?}");
     };
+    assert_eq!(until, 2 * passes);
     assert_eq!(race.report.factor_operations, None);
 
     let (stage, rest) = price(&mut race, &session, (1 << 40, u64::MAX), Some(plan));
@@ -674,9 +765,14 @@ fn a_start_the_caller_stops_keeps_its_analysis() {
 
     let mut clock = fixture::clock();
     let mut frame = clock.push_stop_frame_sub_ticks(1);
-    let stage = race.start(&session, analysed, &mut frame).unwrap();
+    let stage = race.start(&session, analysed, Some(3), &mut frame).unwrap();
     let lost = frame.finish();
-    let race::Stage::Priced { analysed, until } = stage else {
+    let race::Stage::Priced {
+        analysed,
+        until,
+        pace: Some(3),
+    } = stage
+    else {
         panic!("{stage:?}");
     };
     assert_eq!(analysed.factor_operations(), operations);
@@ -684,7 +780,9 @@ fn a_start_the_caller_stops_keeps_its_analysis() {
     assert_eq!(until, 1_000 + lost);
 
     let mut frame = clock.push_stop_frame_sub_ticks(u64::MAX);
-    let stage = race.start(&session, *analysed, &mut frame).unwrap();
+    let stage = race
+        .start(&session, *analysed, Some(3), &mut frame)
+        .unwrap();
     assert!(matches!(stage, race::Stage::Racing(_)));
 }
 
@@ -736,7 +834,7 @@ fn an_epoch_cancelled_before_it_runs_hands_both_arms_back() {
         let mut session = session(&model, racing(8));
         session.set_execution(execution);
         let (arm, step) = arm(&model);
-        let heat = race::epoch::Heat::new(0, arm, step);
+        let heat = race::epoch::Heat::new(race::epoch::Course::new(0, None), arm, step);
         let mut clock = fixture::clock();
         let mut frame = clock.push_stop_frame_sub_ticks(u64::MAX);
         let (heat, standing) = heat

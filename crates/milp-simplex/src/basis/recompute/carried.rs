@@ -1,5 +1,7 @@
 //! Repricing a carried iterate and measuring its residuals in the same walk over the matrix.
 
+use milp_core::util;
+
 use crate::basis::{inverse, maintenance, recompute};
 use crate::{policy, scale, session, state};
 
@@ -40,7 +42,7 @@ impl recompute::Recompute {
         }
         for ((&sum, &comp), &value) in self.rows.values().iter().zip(&self.comp).zip(logical) {
             let (mut sum, mut comp) = (sum, comp);
-            recompute::neumaier_add(&mut sum, &mut comp, -value);
+            util::neumaier_add(&mut sum, &mut comp, -value);
             widest = recompute::Recompute::larger(widest, value);
             primal = recompute::Recompute::larger(primal, sum + comp);
         }

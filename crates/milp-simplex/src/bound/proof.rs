@@ -3,10 +3,9 @@
 //! Defer exact optimum-bound evaluation until a view asks for it, reusing scratch buffers across evaluations so unrequested optima pay nothing.
 
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
-use milp_core::clock;
-use milp_core::index;
+use milp_core::{clock, index, util};
 use milp_exact::value;
 
 mod evaluated;
@@ -72,12 +71,6 @@ pub(crate) struct Ray<'a> {
 // A certificate proved again from its own multipliers over the boxes as they stand, on scratch
 // of its own, so nothing the solve left behind is trusted.
 pub(crate) struct Verification;
-
-// The slots locked here hold buffers every evaluation overwrites, so one a panic left behind is as
-// good as any.
-fn lock_unpoisoned<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 impl Proof {
     pub(crate) fn new() -> Proof {
@@ -243,12 +236,13 @@ impl Proof {
         state: &state::State,
         counters: &mut counter::Counters,
     ) -> Result<Option<value::Value>, session::InvariantError> {
-        let mut evaluated = lock_unpoisoned(&self.leaving_scratch)
+        // Every evaluation overwrites these buffers, so what a panic left behind is as good as any.
+        let mut evaluated = util::lock_unpoisoned(&self.leaving_scratch)
             .take()
             .unwrap_or_else(|| Evaluated::new(model.rows(), model.columns()));
         let reading = evaluated.evaluate(model, scaling, state);
         counters.corrected(evaluated.effort());
-        *lock_unpoisoned(&self.leaving_scratch) = Some(evaluated);
+        *util::lock_unpoisoned(&self.leaving_scratch) = Some(evaluated);
         Ok(reading?.value())
     }
 
