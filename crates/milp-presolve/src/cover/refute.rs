@@ -1,12 +1,52 @@
 //! Generalized conditional cardinality-covering refutation and switch fixing pass.
 
+mod probe;
+mod verify;
+
 use milp_core::{clock, domain, problem};
 use milp_model::{kernel, policy};
 
 use super::margins;
 use super::margins_cached;
 use super::prober;
-use crate::{disjunctive, record, working};
+use crate::{record, working};
+
+/// Independently re-verifies a [`record::Contradiction::DisjunctiveCover`] witness
+/// against the live working state and implication table.
+pub(crate) fn verify_disjunctive_cover(
+    ws: &working::Working,
+    implications: &kernel::structure::ImplicationTable,
+    target_row: problem::constraint::Id,
+    budget_k: u32,
+    clock: &mut clock::DetClock,
+) -> bool {
+    verify::verify_disjunctive_cover(ws, implications, target_row, budget_k, clock)
+}
+
+fn fix_probed_column(
+    ws: &mut working::Working,
+    col: u32,
+    val: i64,
+    witness: Option<problem::constraint::Id>,
+) -> Result<bool, record::Contradiction> {
+    match ws.fix_column(col, val, record::Fixing::Probed, witness) {
+        working::BoundUpdate::Infeasible => {
+            Err(ws
+                .log
+                .contradiction
+                .clone()
+                .unwrap_or(record::Contradiction::Column {
+                    column: problem::column::Id::new(col),
+                    row: witness,
+                }))
+        }
+        working::BoundUpdate::Updated => {
+            ws.log.counts.probing_fixings = ws.log.counts.probing_fixings.saturating_add(1);
+            Ok(true)
+        }
+        working::BoundUpdate::Unchanged => Ok(false),
+    }
+}
 
 /// Evaluates generalized conditional cardinality covering refutations (`sum y_s <= K`, `K >= 1`)
 /// in exact `i128` `O(k log k)` across arbitrary row lengths!
@@ -76,53 +116,45 @@ pub(crate) fn run_cardinality_covering_refutations(
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return Ok(progress);
             }
-            if !ws.is_binary(col) {
-                if group.sense == super::GroupSense::ExactlyOne {
-                    match ws.fixed_value(col) {
-                        Some(v) if v == trig => {
-                            if budget == 0 {
-                                let c = record::Contradiction::Column {
-                                    column: problem::column::Id::new(col),
-                                    row: group.source,
-                                };
-                                ws.record_contradiction(c.clone());
-                                return Err(c);
-                            }
-                            budget -= 1;
-                        }
-                        Some(v) if v == 1 - trig => {}
-                        _ => {
-                            complete = false;
-                        }
-                    }
+            if ws.is_binary(col) {
+                // The refutation needs every switch; abandon a group that cannot finish.
+                if !cost.fits(k.saturating_sub(s_idx), clock) {
+                    complete = false;
+                    break;
                 }
-                continue;
+                switches_probed = switches_probed.saturating_add(1);
             }
-            // The refutation needs every switch; abandon a group that cannot finish.
-            if !cost.fits(k.saturating_sub(s_idx), clock) {
-                complete = false;
-                break;
-            }
-            switches_probed = switches_probed.saturating_add(1);
-            let off_val = 1 - trig;
-            let switch_start = clock.spent_sub_ticks();
-            let off_res = prober.probe_branch(ws, implications, col, off_val, cancel, clock);
-            let on_res = prober.probe_branch(ws, implications, col, trig, cancel, clock);
-            if !matches!(off_res, disjunctive::BranchOutcome::Interrupted)
-                && !matches!(on_res, disjunctive::BranchOutcome::Interrupted)
-            {
-                cost.record(clock.spent_sub_ticks().saturating_sub(switch_start));
+            let target = probe::SwitchProbeTarget {
+                col,
+                trig,
+                sense: group.sense,
+                track_non_group: true,
+            };
+            let (outcome, elapsed) =
+                probe::probe_switch_entry(ws, implications, &mut prober, target, cancel, clock);
+            if let Some(sub_ticks) = elapsed {
+                cost.record(sub_ticks);
             }
 
-            match (off_res, on_res) {
-                (disjunctive::BranchOutcome::Interrupted, _)
-                | (_, disjunctive::BranchOutcome::Interrupted) => {
-                    return Ok(progress);
+            match outcome {
+                probe::SwitchOutcome::Interrupted => return Ok(progress),
+                probe::SwitchOutcome::Skip => continue,
+                probe::SwitchOutcome::Incomplete => {
+                    complete = false;
+                    continue;
                 }
-                (
-                    disjunctive::BranchOutcome::Infeasible { witness },
-                    disjunctive::BranchOutcome::Infeasible { .. },
-                ) => {
+                probe::SwitchOutcome::NonBinaryActive { col } => {
+                    if budget == 0 {
+                        let c = record::Contradiction::Column {
+                            column: problem::column::Id::new(col),
+                            row: group.source,
+                        };
+                        ws.record_contradiction(c.clone());
+                        return Err(c);
+                    }
+                    budget -= 1;
+                }
+                probe::SwitchOutcome::BothInfeasible { col, witness } => {
                     let c = record::Contradiction::ProbeBothInfeasible {
                         column: problem::column::Id::new(col),
                         low_witness: witness,
@@ -131,10 +163,12 @@ pub(crate) fn run_cardinality_covering_refutations(
                     ws.record_contradiction(c.clone());
                     return Err(c);
                 }
-                (
-                    disjunctive::BranchOutcome::Infeasible { witness },
-                    disjunctive::BranchOutcome::Feasible { changes: c_on },
-                ) => {
+                probe::SwitchOutcome::OffInfeasible {
+                    col,
+                    trig,
+                    witness,
+                    on_changes,
+                } => {
                     if budget == 0 {
                         let c = record::Contradiction::Column {
                             column: problem::column::Id::new(col),
@@ -144,30 +178,17 @@ pub(crate) fn run_cardinality_covering_refutations(
                         return Err(c);
                     }
                     budget -= 1;
-                    match ws.fix_column(col, trig, record::Fixing::Probed, witness) {
-                        working::BoundUpdate::Infeasible => {
-                            return Err(ws.log.contradiction.clone().unwrap_or(
-                                record::Contradiction::Column {
-                                    column: problem::column::Id::new(col),
-                                    row: witness,
-                                },
-                            ));
-                        }
-                        working::BoundUpdate::Updated => {
-                            ws.log.counts.probing_fixings =
-                                ws.log.counts.probing_fixings.saturating_add(1);
-                            progress = true;
-                            prober.invalidate_base_spans(ws);
-                        }
-                        working::BoundUpdate::Unchanged => {}
+                    if fix_probed_column(ws, col, trig, witness)? {
+                        progress = true;
+                        prober.invalidate_base_spans(ws);
                     }
-                    if group.sense == super::GroupSense::ExactlyOne && !c_on.is_empty() {
+                    if group.sense == super::GroupSense::ExactlyOne && !on_changes.is_empty() {
                         clock.record(
                             clock::CounterFamily::Propagation,
-                            u64::try_from(c_on.len().div_ceil(8).max(1)).unwrap_or(1),
+                            u64::try_from(on_changes.len().div_ceil(8).max(1)).unwrap_or(1),
                         );
                         let mut applied = false;
-                        for ch in c_on {
+                        for ch in on_changes {
                             if ch.col == col {
                                 continue;
                             }
@@ -186,49 +207,22 @@ pub(crate) fn run_cardinality_covering_refutations(
                             prober.invalidate_base_spans(ws);
                         }
                     }
-                    continue;
                 }
-                (
-                    disjunctive::BranchOutcome::Feasible { .. },
-                    disjunctive::BranchOutcome::Infeasible { witness },
-                ) => {
-                    match ws.fix_column(col, off_val, record::Fixing::Probed, witness) {
-                        working::BoundUpdate::Infeasible => {
-                            return Err(ws.log.contradiction.clone().unwrap_or(
-                                record::Contradiction::Column {
-                                    column: problem::column::Id::new(col),
-                                    row: witness,
-                                },
-                            ));
-                        }
-                        working::BoundUpdate::Updated => {
-                            ws.log.counts.probing_fixings =
-                                ws.log.counts.probing_fixings.saturating_add(1);
-                            progress = true;
-                            prober.invalidate_base_spans(ws);
-                        }
-                        working::BoundUpdate::Unchanged => {}
+                probe::SwitchOutcome::OnInfeasible {
+                    col,
+                    off_val,
+                    witness,
+                } => {
+                    if fix_probed_column(ws, col, off_val, witness)? {
+                        progress = true;
+                        prober.invalidate_base_spans(ws);
                     }
-                    continue;
                 }
-                (
-                    disjunctive::BranchOutcome::Feasible { changes: c_off },
-                    disjunctive::BranchOutcome::Feasible { changes: c_on },
-                ) => {
-                    let map_off = super::sorted_bounds_from_iter(
-                        c_off.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
-                    );
-                    let mut non_group_on = 0_usize;
-                    if group.sense == super::GroupSense::ExactlyOne {
-                        for ch in &c_on {
-                            if !prober.is_group_col(ch.col) {
-                                non_group_on = non_group_on.saturating_add(1);
-                            }
-                        }
-                    }
-                    let map_on = super::sorted_bounds_from_iter(
-                        c_on.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
-                    );
+                probe::SwitchOutcome::BothFeasible {
+                    map_off,
+                    map_on,
+                    non_group_on,
+                } => {
                     if let Some(dst) = off_maps.get_mut(s_idx) {
                         *dst = map_off;
                     }
@@ -255,24 +249,11 @@ pub(crate) fn run_cardinality_covering_refutations(
                 ws.record_contradiction(c.clone());
                 return Err(c);
             }
-            if let [(_, sole_col, sole_trig)] = active_switches.as_slice() {
-                match ws.fix_column(*sole_col, *sole_trig, record::Fixing::Probed, group.source) {
-                    working::BoundUpdate::Infeasible => {
-                        return Err(ws.log.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(*sole_col),
-                                row: group.source,
-                            },
-                        ));
-                    }
-                    working::BoundUpdate::Updated => {
-                        ws.log.counts.probing_fixings =
-                            ws.log.counts.probing_fixings.saturating_add(1);
-                        progress = true;
-                        prober.invalidate_base_spans(ws);
-                    }
-                    working::BoundUpdate::Unchanged => {}
-                }
+            if let [(_, sole_col, sole_trig)] = active_switches.as_slice()
+                && fix_probed_column(ws, *sole_col, *sole_trig, group.source)?
+            {
+                progress = true;
+                prober.invalidate_base_spans(ws);
             }
             if harvest_exactly_one_bounds(
                 ws,
@@ -460,229 +441,4 @@ pub(super) fn tighten_column_interval(
     }
 
     Ok(updated)
-}
-
-fn card_directly_violated(ws: &working::Working, card: &working::WorkingCardinality) -> bool {
-    let mut fixed_ones = 0_u32;
-    let mut max_ones = 0_u32;
-    for &s in &card.columns {
-        match ws.fixed_value(s) {
-            Some(1) => {
-                fixed_ones = fixed_ones.saturating_add(1);
-                max_ones = max_ones.saturating_add(1);
-            }
-            Some(0) => {}
-            Some(_) => return true,
-            None => max_ones = max_ones.saturating_add(1),
-        }
-    }
-    match card.sense {
-        problem::constraint::CardinalitySense::AtMost => fixed_ones > card.rhs,
-        problem::constraint::CardinalitySense::AtLeast => max_ones < card.rhs,
-        problem::constraint::CardinalitySense::Equal => {
-            fixed_ones > card.rhs || max_ones < card.rhs
-        }
-    }
-}
-
-/// Independently re-verifies a [`record::Contradiction::DisjunctiveCover`] witness
-/// against the live working state and implication table.
-pub(crate) fn verify_disjunctive_cover(
-    ws: &working::Working,
-    implications: &kernel::structure::ImplicationTable,
-    target_row: problem::constraint::Id,
-    budget_k: u32,
-    clock: &mut clock::DetClock,
-) -> bool {
-    if budget_k == 0 {
-        return false;
-    }
-    if ws.form.cardinalities.iter().any(|card| {
-        card.live && card.orig_id == Some(target_row) && card_directly_violated(ws, card)
-    }) {
-        return true;
-    }
-    if budget_k == 1
-        && ws.form.rows.iter().any(|rw| {
-            rw.live
-                && rw.orig_id == Some(target_row)
-                && rw.lower == Some(1)
-                && rw.upper == Some(1)
-                && super::math::Span::over(&rw.terms, &ws.cols.boxes, &ws.cols.opens)
-                    .is_some_and(|sp| sp.is_infeasible(rw.lower, rw.upper))
-        })
-    {
-        return true;
-    }
-
-    let groups = super::extract::extract_covering_groups(ws);
-    if groups.is_empty() {
-        return false;
-    }
-    let mut sp = prober::SwitchProber::new(ws);
-    for group in groups {
-        if clock.is_frame_expired() {
-            return false;
-        }
-        if group.budget_k < budget_k {
-            continue;
-        }
-        let k = group.literals.len();
-        let mut budget = group.budget_k as usize;
-        if k < 2 || budget == 0 || budget >= k {
-            continue;
-        }
-        if group.sense == super::GroupSense::ExactlyOne {
-            sp.begin_group(&group.literals);
-        }
-        let mut off_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
-        let mut on_maps: Vec<super::SortedBounds> = vec![Vec::new(); k];
-        let mut active_switches = Vec::with_capacity(k);
-        let mut complete = true;
-
-        for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
-            if clock.is_frame_expired() {
-                return false;
-            }
-            if !ws.is_binary(col) {
-                if group.sense == super::GroupSense::ExactlyOne {
-                    match ws.fixed_value(col) {
-                        Some(v) if v == trig => {
-                            if budget == 0 {
-                                if group.source == Some(target_row) {
-                                    return true;
-                                }
-                                complete = false;
-                                break;
-                            }
-                            budget -= 1;
-                        }
-                        Some(v) if v == 1 - trig => {}
-                        _ => {
-                            complete = false;
-                        }
-                    }
-                }
-                continue;
-            }
-            let off_val = 1 - trig;
-            let off_res = sp.probe_branch(ws, implications, col, off_val, None, clock);
-            let on_res = sp.probe_branch(ws, implications, col, trig, None, clock);
-            match (off_res, on_res) {
-                (disjunctive::BranchOutcome::Interrupted, _)
-                | (_, disjunctive::BranchOutcome::Interrupted) => return false,
-                (
-                    disjunctive::BranchOutcome::Infeasible { .. },
-                    disjunctive::BranchOutcome::Infeasible { .. },
-                ) => {
-                    if group.source == Some(target_row) {
-                        return true;
-                    }
-                    complete = false;
-                    break;
-                }
-                (
-                    disjunctive::BranchOutcome::Infeasible { .. },
-                    disjunctive::BranchOutcome::Feasible { .. },
-                ) => {
-                    if budget == 0 {
-                        if group.source == Some(target_row) {
-                            return true;
-                        }
-                        complete = false;
-                        break;
-                    }
-                    budget -= 1;
-                }
-                (
-                    disjunctive::BranchOutcome::Feasible { .. },
-                    disjunctive::BranchOutcome::Infeasible { .. },
-                ) => {}
-                (
-                    disjunctive::BranchOutcome::Feasible { changes: c_off },
-                    disjunctive::BranchOutcome::Feasible { changes: c_on },
-                ) => {
-                    let map_off = super::sorted_bounds_from_iter(
-                        c_off.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
-                    );
-                    let map_on = super::sorted_bounds_from_iter(
-                        c_on.into_iter().map(|ch| (ch.col, (ch.lower, ch.upper))),
-                    );
-                    if let Some(dst) = off_maps.get_mut(s_idx) {
-                        *dst = map_off;
-                    }
-                    if let Some(dst) = on_maps.get_mut(s_idx) {
-                        *dst = map_on;
-                    }
-                    active_switches.push((s_idx, col, trig));
-                }
-            }
-        }
-
-        if complete
-            && group.sense == super::GroupSense::ExactlyOne
-            && budget == 1
-            && active_switches.is_empty()
-            && group.source == Some(target_row)
-        {
-            return true;
-        }
-        if !complete
-            || budget == 0
-            || active_switches.len() <= budget
-            || budget != budget_k as usize
-        {
-            continue;
-        }
-        let candidate_rows =
-            margins_cached::collect_candidate_rows(ws, &active_switches, &off_maps, &on_maps);
-        let switch_table = margins::CoverSwitchTable {
-            budget_k: budget,
-            active_switches: &active_switches,
-            off_maps: &off_maps,
-            on_maps: &on_maps,
-            cover_source: group.source,
-        };
-        for r_idx in candidate_rows {
-            if clock.is_frame_expired() {
-                return false;
-            }
-            let Some(row) = ws.form.rows.get(r_idx) else {
-                continue;
-            };
-            if !row.live || row.orig_id.or(group.source) != Some(target_row) {
-                continue;
-            }
-            if let Some(lo_target) = row.lower
-                && margins::compute_cover_margins(
-                    ws,
-                    row,
-                    &switch_table,
-                    None,
-                    margins::SideGoal::AtLeast(lo_target),
-                )
-                .is_some_and(|s| {
-                    margins::is_violated(s.overall_reachable, margins::SideGoal::AtLeast(lo_target))
-                })
-            {
-                return true;
-            }
-            if let Some(hi_target) = row.upper
-                && margins::compute_cover_margins(
-                    ws,
-                    row,
-                    &switch_table,
-                    None,
-                    margins::SideGoal::AtMost(hi_target),
-                )
-                .is_some_and(|s| {
-                    margins::is_violated(s.overall_reachable, margins::SideGoal::AtMost(hi_target))
-                })
-            {
-                return true;
-            }
-        }
-    }
-
-    false
 }

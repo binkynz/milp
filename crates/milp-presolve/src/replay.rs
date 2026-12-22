@@ -15,12 +15,13 @@ mod cardinality;
 mod contradiction;
 mod indicator;
 pub(super) mod ops;
+mod steps;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, problem};
 use milp_model::policy;
 
 pub use self::ops::extract_dependency;
-use super::{clean, record, working};
+use super::{record, working};
 
 /// Configuration options governing replay verification.
 #[non_exhaustive]
@@ -169,7 +170,7 @@ fn verify_replay_with_config_inner(
                 fixing,
                 witness,
             } => {
-                if let Some(report) = replay_fix_column_step(
+                if let Some(report) = steps::replay_fix_column_step(
                     &mut ws,
                     *column,
                     *value,
@@ -193,47 +194,14 @@ fn verify_replay_with_config_inner(
                 upper,
                 fixing,
             } => {
-                let slot = parse_admitted_column_slot(&ws, *column, idx)?;
-                if lower.is_none() && upper.is_none() {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-                if lower.is_some_and(|lo| !domain::Bounds::admits(i128::from(lo)))
-                    || upper.is_some_and(|hi| !domain::Bounds::admits(i128::from(hi)))
-                {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-                if let (Some(lo), Some(hi)) = (*lower, *upper)
-                    && lo > hi
-                {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-                let lo_infeasible = lower.is_some_and(|lo| {
-                    ws.tighten_bound(slot, domain::Side::Lower, lo, *fixing, None)
-                        == working::BoundUpdate::Infeasible
-                });
-                let hi_infeasible = !lo_infeasible
-                    && upper.is_some_and(|hi| {
-                        ws.tighten_bound(slot, domain::Side::Upper, hi, *fixing, None)
-                            == working::BoundUpdate::Infeasible
-                    });
-                if lo_infeasible || hi_infeasible {
-                    if let Some(c) = contradiction
-                        && contradiction::is_same_contradiction_column(c, *column)
-                    {
-                        return Ok(ReplayReport {
-                            records_checked: idx.saturating_add(1),
-                            minimal_dependency: extract_dependency(
-                                records,
-                                idx.saturating_add(1),
-                                c,
-                            ),
-                            contradiction_confirmed: true,
-                        });
-                    }
-                    return Err(ReplayError::InconsistentBound {
-                        index: idx,
-                        column: slot,
-                    });
+                if let Some(report) = steps::replay_bound_tightened_step(
+                    &mut ws,
+                    (*column, *lower, *upper, *fixing),
+                    records,
+                    idx,
+                    contradiction,
+                )? {
+                    return Ok(report);
                 }
             }
             record::Record::RowScaled { row, gcd } => {
@@ -245,7 +213,7 @@ fn verify_replay_with_config_inner(
                 at_zero,
                 at_one,
             } => {
-                if let Some(report) = replay_probing_aggregated_step(
+                if let Some(report) = steps::replay_probing_aggregated_step(
                     &mut ws,
                     (*column, *binary, *at_zero, *at_one),
                     records,
@@ -257,32 +225,9 @@ fn verify_replay_with_config_inner(
                 }
             }
             record::Record::CoefficientTightened { row, column, coeff } => {
-                let Ok(col_slot) = u32::try_from(column.slot()) else {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                };
-                if let Some(&r_idx) = ws
-                    .form
-                    .orig_row_map
-                    .get(row.slot())
-                    .and_then(|o| o.as_ref())
-                {
-                    if !ops::replay_coefficient_tightened(&mut ws, r_idx, col_slot, *coeff, clock) {
-                        return Err(ReplayError::InvalidRecord { index: idx });
-                    }
-                } else if let Some(i_idx) = ws
-                    .form
-                    .indicators
-                    .iter()
-                    .position(|ind| ind.live && ind.orig_id == Some(*row))
-                {
-                    if !ops::replay_indicator_coefficient_tightened(
-                        &mut ws, i_idx, col_slot, *coeff,
-                    ) {
-                        return Err(ReplayError::InvalidRecord { index: idx });
-                    }
-                } else {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
+                steps::replay_coefficient_tightened_step(
+                    &mut ws, *row, *column, *coeff, idx, clock,
+                )?;
             }
             record::Record::ColumnsMerged { into, absorbed } => {
                 ops::merge::replay_columns_merged(&mut ws, *into, *absorbed, idx)?;
@@ -357,50 +302,20 @@ fn verify_replay_with_config_inner(
                 synthetic_row,
                 kind,
             } => {
-                let Some(r_idx) = ws
-                    .form
-                    .synthetic_row_map
-                    .get(*synthetic_row as usize)
-                    .copied()
-                else {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                };
-                match *kind {
-                    record::SyntheticSubstitutionKind::Equality => {
-                        ops::replay_equality_substitution_at_row(
-                            &mut ws,
-                            *column,
-                            r_idx,
-                            Some(1),
-                            clock,
-                            idx,
-                        )?;
-                    }
-                    record::SyntheticSubstitutionKind::ScaledEquality { denom } => {
-                        if denom <= 1 {
-                            return Err(ReplayError::InvalidRecord { index: idx });
-                        }
-                        ops::replay_equality_substitution_at_row(
-                            &mut ws,
-                            *column,
-                            r_idx,
-                            Some(denom),
-                            clock,
-                            idx,
-                        )?;
-                    }
-                    record::SyntheticSubstitutionKind::SlackFold => {
-                        ops::replay_slack_fold_at_row(&mut ws, *column, r_idx, clock, idx)?;
-                    }
-                    record::SyntheticSubstitutionKind::BoundSingleton => {
-                        ops::replay_bound_substituted_at_row(&mut ws, *column, r_idx, clock, idx)?;
-                    }
-                }
+                steps::replay_synthetic_substituted_step(
+                    &mut ws,
+                    *column,
+                    *synthetic_row,
+                    *kind,
+                    idx,
+                    clock,
+                )?;
             }
             record::Record::SyntheticRowMerged { into, absorbed } => {
-                let (Some(k_idx), Some(o_idx)) =
-                    (resolve_row_ref(&ws, *into), resolve_row_ref(&ws, *absorbed))
-                else {
+                let (Some(k_idx), Some(o_idx)) = (
+                    steps::resolve_row_ref(&ws, *into),
+                    steps::resolve_row_ref(&ws, *absorbed),
+                ) else {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 };
                 if k_idx == o_idx {
@@ -422,38 +337,10 @@ fn verify_replay_with_config_inner(
                 source,
                 relation,
             } => {
-                let t_slot = parse_admitted_column_slot(&ws, *target, idx)?;
-                let s_slot = parse_admitted_column_slot(&ws, *source, idx)?;
-                if t_slot == s_slot
-                    || !ws.is_binary(t_slot)
-                    || !ws.is_binary(s_slot)
-                    || ws.cols.eliminated.get(t_slot as usize).copied() != Some(false)
-                    || ws.cols.eliminated.get(s_slot as usize).copied() != Some(false)
-                {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-                let (src_coeff, rhs_val) = match relation {
-                    record::Relation::Equal => (-1_i64, 0_i128),
-                    record::Relation::Complement => (1_i64, 1_i128),
-                };
-                let terms = if t_slot < s_slot {
-                    vec![(t_slot, 1), (s_slot, src_coeff)]
-                } else {
-                    vec![(s_slot, src_coeff), (t_slot, 1)]
-                };
-                ws.push_linear_row(working::WorkingRow {
-                    terms,
-                    lower: Some(rhs_val),
-                    upper: Some(rhs_val),
-                    live: true,
-                    guard: working::Guard::Open,
-                    origin: problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
-                    orig_id: None,
-                    shadow_of_indicator: None,
-                });
+                steps::replay_binary_equivalent_step(&mut ws, *target, *source, *relation, idx)?;
             }
             record::Record::ColumnDominated { column, value } => {
-                if let Some(report) = replay_fix_column_step(
+                if let Some(report) = steps::replay_fix_column_step(
                     &mut ws,
                     *column,
                     *value,
@@ -466,35 +353,7 @@ fn verify_replay_with_config_inner(
                 }
             }
             record::Record::ImpliedInteger { column } => {
-                let slot = parse_admitted_column_slot(&ws, *column, idx)?;
-                let col_idx = slot as usize;
-                if ws.cols.eliminated.get(col_idx).copied() != Some(false)
-                    || !matches!(
-                        ws.cols.kinds.get(col_idx),
-                        Some(problem::column::Integrality::Continuous)
-                    )
-                    || !ws.inc.row_inc.get(col_idx).is_some_and(|inc| {
-                        inc.iter().any(|&r_idx| {
-                            ws.form.rows.get(r_idx).is_some_and(|row| {
-                                clean::implied_integer_candidate(&ws, row) == Some(slot)
-                            })
-                        })
-                    })
-                {
-                    return Err(ReplayError::InvalidRecord { index: idx });
-                }
-                if let Some(kind) = ws.cols.kinds.get_mut(col_idx) {
-                    *kind = problem::column::Integrality::Integer;
-                    if let (Some(&b), Some(&o)) =
-                        (ws.cols.boxes.get(col_idx), ws.cols.opens.get(col_idx))
-                        && o.both_bounded()
-                        && b.lower() >= 0
-                        && b.upper() <= 1
-                    {
-                        ws.dirty.binary_dirty = true;
-                    }
-                    ws.mark_col_rows_dirty(slot);
-                }
+                steps::replay_implied_integer_step(&mut ws, *column, idx)?;
             }
             record::Record::IndicatorReduced { constraint } => {
                 indicator::replay_indicator_reduced_step(
@@ -547,145 +406,6 @@ fn verify_replay_with_config_inner(
         minimal_dependency,
         contradiction_confirmed,
     })
-}
-
-fn parse_admitted_column_slot(
-    ws: &working::Working,
-    column: problem::column::Id,
-    idx: usize,
-) -> Result<u32, ReplayError> {
-    let Ok(slot) = u32::try_from(column.slot()) else {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    };
-    if (slot as usize) >= ws.cols.boxes.len() {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    }
-    Ok(slot)
-}
-
-fn replay_probing_aggregated_step(
-    ws: &mut working::Working,
-    (column, binary, at_zero, at_one): (problem::column::Id, problem::column::Id, i64, i64),
-    records: &[record::Record],
-    idx: usize,
-    contradiction: Option<&record::Contradiction>,
-    clock: &mut clock::DetClock,
-) -> Result<Option<ReplayReport>, ReplayError> {
-    let slot = parse_admitted_column_slot(ws, column, idx)?;
-    let rep_slot = parse_admitted_column_slot(ws, binary, idx)?;
-    if slot == rep_slot
-        || !ws.is_binary(rep_slot)
-        || ws.cols.eliminated.get(rep_slot as usize).copied() != Some(false)
-        || at_zero == at_one
-        || !domain::Bounds::admits(i128::from(at_zero))
-        || !domain::Bounds::admits(i128::from(at_one))
-        || !ops::is_open_pivot_column(ws, slot as usize)
-    {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    }
-    let Some(delta) = at_one.checked_sub(at_zero) else {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    };
-    if !domain::Coefficient::admits(i128::from(delta)) {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    }
-    let lo = at_zero.min(at_one);
-    let hi = at_zero.max(at_one);
-    let (Some(&col_box), Some(&col_open)) = (
-        ws.cols.boxes.get(slot as usize),
-        ws.cols.opens.get(slot as usize),
-    ) else {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    };
-    if (!col_open.lower_open && lo < col_box.lower())
-        || (!col_open.upper_open && hi > col_box.upper())
-    {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    }
-    if (!col_open.upper_open && lo > col_box.upper())
-        || (!col_open.lower_open && hi < col_box.lower())
-        || (!col_open.lower_open && !col_open.upper_open && col_box.lower() > col_box.upper())
-    {
-        if let Some(c) = contradiction
-            && contradiction::is_same_contradiction_column(c, column)
-        {
-            return Ok(Some(ReplayReport {
-                records_checked: idx.saturating_add(1),
-                minimal_dependency: extract_dependency(records, idx.saturating_add(1), c),
-                contradiction_confirmed: true,
-            }));
-        }
-        return Err(ReplayError::InconsistentBound {
-            index: idx,
-            column: slot,
-        });
-    }
-    if !ws.substitute_affine_column_with_objectives(
-        slot,
-        rep_slot,
-        at_zero,
-        delta,
-        working::OpenGuardPolicy::EnforceOpen,
-        clock,
-    ) {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    }
-    if ws.tighten_bound(slot, domain::Side::Lower, lo, record::Fixing::Probed, None)
-        == working::BoundUpdate::Infeasible
-        || ws.tighten_bound(slot, domain::Side::Upper, hi, record::Fixing::Probed, None)
-            == working::BoundUpdate::Infeasible
-    {
-        return Err(ReplayError::InconsistentBound {
-            index: idx,
-            column: slot,
-        });
-    }
-    if let Some(elim) = ws.cols.eliminated.get_mut(slot as usize) {
-        *elim = true;
-    }
-    Ok(None)
-}
-
-fn replay_fix_column_step(
-    ws: &mut working::Working,
-    column: problem::column::Id,
-    value: i64,
-    (fixing, witness): (record::Fixing, Option<problem::constraint::Id>),
-    records: &[record::Record],
-    idx: usize,
-    contradiction: Option<&record::Contradiction>,
-) -> Result<Option<ReplayReport>, ReplayError> {
-    let slot = parse_admitted_column_slot(ws, column, idx)?;
-    if !domain::Bounds::admits(i128::from(value)) {
-        return Err(ReplayError::InvalidRecord { index: idx });
-    }
-    match ws.fix_column(slot, value, fixing, witness) {
-        working::BoundUpdate::Infeasible => {
-            if let Some(c) = contradiction
-                && contradiction::is_same_contradiction_column(c, column)
-            {
-                return Ok(Some(ReplayReport {
-                    records_checked: idx.saturating_add(1),
-                    minimal_dependency: extract_dependency(records, idx.saturating_add(1), c),
-                    contradiction_confirmed: true,
-                }));
-            }
-            Err(ReplayError::InconsistentBound {
-                index: idx,
-                column: slot,
-            })
-        }
-        working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => Ok(None),
-    }
-}
-
-fn resolve_row_ref(ws: &working::Working, r: record::RowRef) -> Option<usize> {
-    match r {
-        record::RowRef::Original(id) => ws.form.orig_row_map.get(id.slot()).and_then(|o| *o),
-        record::RowRef::Synthetic(syn_id) => {
-            ws.form.synthetic_row_map.get(syn_id as usize).copied()
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1988,7 +1708,14 @@ mod tests {
         let mut clk = test_clock();
         let mut ws = crate::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
         assert!(matches!(
-            super::replay_probing_aggregated_step(&mut ws, (x, z, 2, 4), &recs, 0, None, &mut clk),
+            super::steps::replay_probing_aggregated_step(
+                &mut ws,
+                (x, z, 2, 4),
+                &recs,
+                0,
+                None,
+                &mut clk,
+            ),
             Err(super::ReplayError::InvalidRecord { index: 0 })
         ));
         let col_box = ws.cols.boxes.get(x.slot()).copied().expect("x box");
