@@ -1,6 +1,6 @@
 //! Chronological backtracking propagation loop for a single lock-fixing order.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, invariant, problem};
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 
 use super::LockFixingObserver;
@@ -45,7 +45,7 @@ pub(super) fn run_fixing_order_loop(
     obs: &mut impl LockFixingObserver,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> OrderLoopResult {
+) -> Result<OrderLoopResult, invariant::Error> {
     let OrderLoopEnv {
         km,
         st,
@@ -191,7 +191,7 @@ pub(super) fn run_fixing_order_loop(
                 prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
                 clock: o_clk,
             };
-            let outcome = ranking::try_push_and_propagate(&mut step_ctx, lit, extra_lit);
+            let outcome = ranking::try_push_and_propagate(&mut step_ctx, lit, extra_lit)?;
             if in_backtrack_revisit {
                 backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
                     .saturating_add(prop_spent_sub_ticks.saturating_sub(prop_before_step));
@@ -231,57 +231,56 @@ pub(super) fn run_fixing_order_loop(
                 super::PushOutcome::Conflict => {
                     scope.rollback_and_record(o_clk);
 
-                    let cur_flipped = can_complement
-                        && ranking::complement_literal(spec.id, side, val).is_some_and(
-                            |comp_lit| {
-                                let mut flip_scope =
-                                    trail_scope::PropagationScope::new(state.cur_trail, state.prop);
-                                let prop_before_flip = prop_spent_sub_ticks;
-                                let (tr_ref, prop_ref) = flip_scope.parts();
-                                let mut flip_ctx = ranking::PropStepCtx {
-                                    cur_trail: tr_ref,
-                                    prop: prop_ref,
-                                    st,
-                                    level_id,
-                                    prop_budget_sub_ticks,
-                                    prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
-                                    clock: o_clk,
-                                };
-                                let flip_out =
-                                    ranking::try_push_and_propagate(&mut flip_ctx, comp_lit, None);
-                                if in_backtrack_revisit {
-                                    backtrack_spent_sub_ticks = backtrack_spent_sub_ticks
-                                        .saturating_add(
-                                            prop_spent_sub_ticks.saturating_sub(prop_before_flip),
-                                        );
-                                    obs.on_revisit_flip_step();
-                                }
-                                match flip_out {
-                                    super::PushOutcome::Ok => {
-                                        cur_fixed =
-                                            cur_fixed.saturating_add(ranking::count_new_fixes(
-                                                flip_scope.trail(),
-                                                trail_len,
-                                                state.pos_of_col,
-                                                state.fix_counter,
-                                                o_clk,
-                                            ));
-                                        flip_scope.commit();
-                                        deepest_fixed = deepest_fixed.max(cur_fixed);
-                                        true
-                                    }
-                                    super::PushOutcome::BudgetExpired => {
-                                        flip_scope.rollback_and_record(o_clk);
-                                        prop_active = false;
-                                        false
-                                    }
-                                    super::PushOutcome::Conflict => {
-                                        flip_scope.rollback_and_record(o_clk);
-                                        false
-                                    }
-                                }
-                            },
-                        );
+                    let cur_flipped = if can_complement
+                        && let Some(comp_lit) = ranking::complement_literal(spec.id, side, val)
+                    {
+                        let mut flip_scope =
+                            trail_scope::PropagationScope::new(state.cur_trail, state.prop);
+                        let prop_before_flip = prop_spent_sub_ticks;
+                        let (tr_ref, prop_ref) = flip_scope.parts();
+                        let mut flip_ctx = ranking::PropStepCtx {
+                            cur_trail: tr_ref,
+                            prop: prop_ref,
+                            st,
+                            level_id,
+                            prop_budget_sub_ticks,
+                            prop_spent_sub_ticks: &mut prop_spent_sub_ticks,
+                            clock: o_clk,
+                        };
+                        let flip_out =
+                            ranking::try_push_and_propagate(&mut flip_ctx, comp_lit, None)?;
+                        if in_backtrack_revisit {
+                            backtrack_spent_sub_ticks = backtrack_spent_sub_ticks.saturating_add(
+                                prop_spent_sub_ticks.saturating_sub(prop_before_flip),
+                            );
+                            obs.on_revisit_flip_step();
+                        }
+                        match flip_out {
+                            super::PushOutcome::Ok => {
+                                cur_fixed = cur_fixed.saturating_add(ranking::count_new_fixes(
+                                    flip_scope.trail(),
+                                    trail_len,
+                                    state.pos_of_col,
+                                    state.fix_counter,
+                                    o_clk,
+                                ));
+                                flip_scope.commit();
+                                deepest_fixed = deepest_fixed.max(cur_fixed);
+                                true
+                            }
+                            super::PushOutcome::BudgetExpired => {
+                                flip_scope.rollback_and_record(o_clk);
+                                prop_active = false;
+                                false
+                            }
+                            super::PushOutcome::Conflict => {
+                                flip_scope.rollback_and_record(o_clk);
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
 
                     if cur_flipped {
                         continue;
@@ -344,7 +343,7 @@ pub(super) fn run_fixing_order_loop(
                                 clock: o_clk,
                             };
                             let unwind_out =
-                                ranking::try_push_and_propagate(&mut unwind_ctx, comp_lit, None);
+                                ranking::try_push_and_propagate(&mut unwind_ctx, comp_lit, None)?;
                             backtrack_spent_sub_ticks = backtrack_spent_sub_ticks.saturating_add(
                                 prop_spent_sub_ticks.saturating_sub(prop_before_unwind),
                             );
@@ -407,12 +406,12 @@ pub(super) fn run_fixing_order_loop(
     let _ = prop_active;
     let use_deepest = deepest_boxes.is_some() && pos <= deepest_pos && cur_fixed <= deepest_fixed;
 
-    OrderLoopResult {
+    Ok(OrderLoopResult {
         deepest_boxes,
         use_deepest,
         backtracks,
         backtrack_spent_sub_ticks,
         deepest_pos,
         pos,
-    }
+    })
 }

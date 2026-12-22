@@ -346,7 +346,9 @@ pub(super) fn run_walk_sat_pass_with_completion(
                 {
                     scoring::charge_dense_scan(&mut frame, ncols);
                     let skel_hash = verify::check::hash_int_columns(km, &state.vals);
-                    if !memo.tried_int_hashes.contains(&skel_hash) {
+                    if !memo.tried_int_hashes.contains(&skel_hash)
+                        && !memo.deferred_int_hashes.contains(&skel_hash)
+                    {
                         if frame.is_expired() {
                             break;
                         }
@@ -364,7 +366,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
                         )
                         .with_work_cap_sub_ticks(Some(skel_sub));
                         let mut cframe = frame.push_frame_sub_ticks(skel_sub);
-                        let lp_res = verify_then_complete(
+                        let lp_res = verify_then_complete_outcome(
                             km,
                             &state.vals,
                             comp.lp_policy,
@@ -373,13 +375,26 @@ pub(super) fn run_walk_sat_pass_with_completion(
                             cframe.clock_mut(),
                         );
                         let cframe_expired = cframe.is_expired();
+                        let cframe_cancelled = clock::CancelToken::any_cancelled(cancel);
                         completion_work = completion_work.saturating_add(cframe.finish());
                         match lp_res? {
-                            Some(cand) => {
+                            verify::CompletionOutcome::Candidate(cand) => {
                                 let _ = frame.finish();
                                 return Ok(WalkPassOutcome::Candidate(cand));
                             }
-                            None => {
+                            verify::CompletionOutcome::Infeasible
+                                if !cframe_expired && !cframe_cancelled =>
+                            {
+                                memo.tried_int_hashes.insert(skel_hash);
+                            }
+                            verify::CompletionOutcome::Infeasible
+                            | verify::CompletionOutcome::Undecided => {
+                                guard::record_deferred(
+                                    &mut memo.deferred_int_hashes,
+                                    &mut memo.deferred_skeletons,
+                                    skel_hash,
+                                    state.vals.clone(),
+                                );
                                 if frame.is_expired()
                                     && cframe_expired
                                     && ctx.has_completion_reserve
@@ -387,7 +402,6 @@ pub(super) fn run_walk_sat_pass_with_completion(
                                     let _ = frame.finish();
                                     return Ok(WalkPassOutcome::Skeleton(state.vals));
                                 }
-                                memo.tried_int_hashes.insert(skel_hash);
                             }
                         }
                     }
@@ -513,56 +527,117 @@ pub(super) fn run_walk_sat_pass_with_completion(
 
 /// Certifies the full walk point first; the LP completion then only improves the objective,
 /// so a capped completion cannot discard a feasible point.
-pub(super) fn verify_then_complete(
+pub(super) fn verify_then_complete_outcome(
     km: &model::Model,
     vals: &[i64],
     lp_policy: &policy::LpBridgePolicy,
     target: verify::completion_stage::CompletionTarget,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+) -> Result<verify::CompletionOutcome, heur::HeurError> {
     let direct = verify::check::verify_full_i64_point_at(km, vals, target, clock)?;
-    if direct.is_some() && clock.is_frame_expired() {
-        return Ok(direct);
+    if let Some(d) = direct.as_ref()
+        && clock.is_frame_expired()
+    {
+        return Ok(verify::CompletionOutcome::Candidate(d.clone()));
     }
-    let completed = verify::complete_and_verify_target(km, vals, lp_policy, target, cancel, clock)?;
+    let completed =
+        verify::complete_and_verify_outcome(km, vals, lp_policy, target, cancel, clock)?;
 
     Ok(match (direct, completed) {
-        (Some(d), Some(c)) => Some(if c.objective < d.objective { c } else { d }),
-        (Some(d), None) => Some(d),
-        (None, c) => c,
+        (Some(d), verify::CompletionOutcome::Candidate(c)) => {
+            verify::CompletionOutcome::Candidate(if c.objective < d.objective { c } else { d })
+        }
+        (Some(d), verify::CompletionOutcome::Infeasible | verify::CompletionOutcome::Undecided) => {
+            verify::CompletionOutcome::Candidate(d)
+        }
+        (None, outcome) => outcome,
     })
 }
 
-/// Completes or defers a walk skeleton (see [`verify_then_complete`]).
-pub(super) fn complete_walk_skeleton(
+/// Completes or defers a walk skeleton (see [`verify_then_complete_outcome`]).
+pub(super) fn complete_walk_skeleton_outcome(
     km: &model::Model,
     vals: &[i64],
     lp_policy: &policy::LpBridgePolicy,
     target: verify::completion_stage::CompletionTarget,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
+) -> Result<(verify::completion_stage::RuleOutcome, bool), heur::HeurError> {
     if !verify::has_continuous_columns(km) {
-        return verify::completion_stage::complete_or_defer_i64(
-            km, vals, lp_policy, target, cancel, clock,
-        );
+        return Ok((
+            verify::completion_stage::complete_or_defer_i64(
+                km, vals, lp_policy, target, cancel, clock,
+            )?,
+            false,
+        ));
     }
     if target.defer_completion {
         if let Some(direct) = verify::check::verify_full_i64_point_at(km, vals, target, clock)? {
-            return Ok(verify::completion_stage::RuleOutcome::Candidate(direct));
+            return Ok((
+                verify::completion_stage::RuleOutcome::Candidate(direct),
+                false,
+            ));
         }
-        return verify::completion_stage::complete_or_defer_i64(
-            km, vals, lp_policy, target, cancel, clock,
-        );
+        return Ok((
+            verify::completion_stage::complete_or_defer_i64(
+                km, vals, lp_policy, target, cancel, clock,
+            )?,
+            false,
+        ));
     }
 
     Ok(
-        match verify_then_complete(km, vals, lp_policy, target, cancel, clock)? {
-            Some(cand) => verify::completion_stage::RuleOutcome::Candidate(cand),
-            None => verify::completion_stage::RuleOutcome::None,
+        match verify_then_complete_outcome(km, vals, lp_policy, target, cancel, clock)? {
+            verify::CompletionOutcome::Candidate(cand) => (
+                verify::completion_stage::RuleOutcome::Candidate(cand),
+                false,
+            ),
+            verify::CompletionOutcome::Infeasible => {
+                (verify::completion_stage::RuleOutcome::None, false)
+            }
+            verify::CompletionOutcome::Undecided => {
+                (verify::completion_stage::RuleOutcome::None, true)
+            }
         },
     )
+}
+
+pub(super) fn record_skeleton_outcome(
+    km: &model::Model,
+    vals: Vec<i64>,
+    target: verify::completion_stage::CompletionTarget,
+    (out, undecided): (verify::completion_stage::RuleOutcome, bool),
+    memo: &mut guard::RunMemo,
+    pending_skeletons: &mut Vec<verify::PendingSkeleton>,
+    clock: &mut clock::DetClock,
+) -> Option<heur::PrimalCandidate> {
+    match out {
+        verify::completion_stage::RuleOutcome::Candidate(cand) => Some(cand),
+        verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
+            for skel in list {
+                verify::completion_stage::push_unique_skeleton(pending_skeletons, skel, clock);
+            }
+            None
+        }
+        verify::completion_stage::RuleOutcome::None if undecided => {
+            let skel_hash = verify::check::hash_int_columns(km, &vals);
+            memo.tried_int_hashes.remove(&skel_hash);
+            memo.deferred_int_hashes.insert(skel_hash);
+            verify::completion_stage::push_unique_skeleton(
+                pending_skeletons,
+                verify::PendingSkeleton {
+                    values: vals,
+                    source: target.source,
+                    rule: target.rule,
+                    active_slot: target.active_slot,
+                },
+                clock,
+            );
+            None
+        }
+        verify::completion_stage::RuleOutcome::None => None,
+    }
 }
 
 pub(super) fn walk_sat_completion_cap_sub(

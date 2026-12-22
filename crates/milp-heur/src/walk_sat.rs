@@ -508,20 +508,19 @@ pub(super) fn run_walk_sat_inner(
             pass::WalkPassOutcome::Skeleton(vals)
                 if first_try(km, &vals, &mut memo.tried_int_hashes, clock) =>
             {
-                match pass::complete_walk_skeleton(km, &vals, lp_policy, target, cancel, clock)? {
-                    verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                        return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
-                    }
-                    verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                        for skel in list {
-                            verify::completion_stage::push_unique_skeleton(
-                                &mut pending_skeletons,
-                                skel,
-                                clock,
-                            );
-                        }
-                    }
-                    verify::completion_stage::RuleOutcome::None => {}
+                let res = pass::complete_walk_skeleton_outcome(
+                    km, &vals, lp_policy, target, cancel, clock,
+                )?;
+                if let Some(cand) = pass::record_skeleton_outcome(
+                    km,
+                    vals,
+                    target,
+                    res,
+                    &mut memo,
+                    &mut pending_skeletons,
+                    clock,
+                ) {
+                    return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
                 }
             }
             pass::WalkPassOutcome::Skeleton(_) | pass::WalkPassOutcome::None => {}
@@ -563,20 +562,36 @@ pub(super) fn run_walk_sat_inner(
         }
         && first_try(km, &repaired, &mut memo.tried_int_hashes, clock)
     {
-        match pass::complete_walk_skeleton(km, &repaired, lp_policy, target, cancel, clock)? {
-            verify::completion_stage::RuleOutcome::Candidate(cand) => {
-                return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
+        let res =
+            pass::complete_walk_skeleton_outcome(km, &repaired, lp_policy, target, cancel, clock)?;
+        if let Some(cand) = pass::record_skeleton_outcome(
+            km,
+            repaired,
+            target,
+            res,
+            &mut memo,
+            &mut pending_skeletons,
+            clock,
+        ) {
+            return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
+        }
+    }
+
+    if pending_skeletons.is_empty() && !memo.deferred_skeletons.is_empty() {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(memo.deferred_skeletons.len()).unwrap_or(1),
+        );
+        // `deferred_skeletons` is already bounded and hash-deduplicated on insertion.
+        for (skel_hash, vals) in memo.deferred_skeletons.drain(..) {
+            if !memo.tried_int_hashes.contains(&skel_hash) {
+                pending_skeletons.push(verify::PendingSkeleton {
+                    values: vals,
+                    source: target.source,
+                    rule: target.rule,
+                    active_slot: opts.active_slot,
+                });
             }
-            verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-                for skel in list {
-                    verify::completion_stage::push_unique_skeleton(
-                        &mut pending_skeletons,
-                        skel,
-                        clock,
-                    );
-                }
-            }
-            verify::completion_stage::RuleOutcome::None => {}
         }
     }
 

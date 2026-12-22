@@ -1,6 +1,6 @@
 //! Propagation-guided rounding and interval-sweep tail completion for dives.
 
-use milp_core::{clock, problem};
+use milp_core::{clock, invariant, problem};
 use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
@@ -49,52 +49,59 @@ fn try_fix_and_propagate_tail(
     col_id: problem::column::Id,
     val: i64,
     frame: &mut clock::ClockFrame<'_>,
-) -> TailStepOutcome {
-    if ctx
-        .work_trail
-        .push_decision(trail::Literal::lower(col_id, val))
-        == Ok(trail::TightenOutcome::Conflict)
-        || ctx.work_trail.propagate(
-            trail::Literal::upper(col_id, val),
-            trail::TrailReason::Decision,
-        ) == Ok(trail::TightenOutcome::Conflict)
-    {
-        return TailStepOutcome::Conflict;
+) -> Result<TailStepOutcome, invariant::Error> {
+    if !verify::push_decision_checked(
+        ctx.work_trail,
+        trail::Literal::lower(col_id, val),
+        &"dive_tail::push_decision::lower",
+    )? || !verify::propagate_literal_checked(
+        ctx.work_trail,
+        trail::Literal::upper(col_id, val),
+        trail::TrailReason::Decision,
+        &"dive_tail::propagate::upper",
+    )? {
+        return Ok(TailStepOutcome::Conflict);
     }
 
-    match ctx.prop.propagate(
-        ctx.work_trail,
-        ctx.st,
-        ctx.level_id,
-        None,
-        frame.clock_mut(),
-    ) {
-        propagation::PropagateOutcome::Consistent { .. } => TailStepOutcome::Consistent,
-        propagation::PropagateOutcome::Conflict { .. } => TailStepOutcome::Conflict,
-        propagation::PropagateOutcome::BudgetExpired { .. } => TailStepOutcome::BudgetExpired,
-    }
+    Ok(
+        match ctx.prop.propagate(
+            ctx.work_trail,
+            ctx.st,
+            ctx.level_id,
+            None,
+            frame.clock_mut(),
+        ) {
+            propagation::PropagateOutcome::Consistent { .. } => TailStepOutcome::Consistent,
+            propagation::PropagateOutcome::Conflict { .. } => TailStepOutcome::Conflict,
+            propagation::PropagateOutcome::BudgetExpired { .. } => TailStepOutcome::BudgetExpired,
+        },
+    )
 }
 
 fn backtrack_tail_decisions(
     ctx: &mut TailPropCtx<'_>,
     decisions: &mut Vec<TailDecision>,
     pframe: &mut clock::ClockFrame<'_>,
-) -> Option<usize> {
+) -> Result<Option<usize>, invariant::Error> {
     while !pframe.is_expired() {
-        let prev = decisions.pop()?;
+        let Some(prev) = decisions.pop() else {
+            return Ok(None);
+        };
         ctx.work_trail.rollback_to(prev.t_mark);
         ctx.prop.rollback_to(prev.p_mark);
-        let prev_spec = ctx.km.columns().get(prev.col)?;
+        let Some(prev_spec) = ctx.km.columns().get(prev.col) else {
+            return Ok(None);
+        };
         let rec_t_mark = ctx.work_trail.mark();
         let rec_p_mark = ctx.prop.mark();
-        match try_fix_and_propagate_tail(ctx, prev_spec.id, prev.alt_val, pframe) {
+        match try_fix_and_propagate_tail(ctx, prev_spec.id, prev.alt_val, pframe)? {
             TailStepOutcome::Consistent => {
-                return Some(prev.order_idx.saturating_add(1));
+                return Ok(Some(prev.order_idx.saturating_add(1)));
             }
             TailStepOutcome::BudgetExpired => {
                 ctx.work_trail.rollback_to(rec_t_mark);
                 ctx.prop.rollback_to(rec_p_mark);
-                return None;
+                return Ok(None);
             }
             TailStepOutcome::Conflict => {
                 ctx.work_trail.rollback_to(rec_t_mark);
@@ -103,7 +110,7 @@ fn backtrack_tail_decisions(
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn tail_propagated_round(
@@ -112,7 +119,7 @@ fn tail_propagated_round(
     avail_sub_ticks: u64,
     cancel: Option<&clock::CancelToken>,
     frame: &mut clock::ClockFrame<'_>,
-) {
+) -> Result<(), invariant::Error> {
     let ncols = ctx.km.num_cols();
     let mut order: Vec<(f64, usize)> = Vec::new();
     for (c, spec) in ctx.km.columns().iter().enumerate() {
@@ -141,7 +148,7 @@ fn tail_propagated_round(
         u64::try_from(ncols.saturating_add(order.len()).max(1)).unwrap_or(u64::MAX),
     );
     if order.is_empty() {
-        return;
+        return Ok(());
     }
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     // Comparison sort: `len * ceil(log2 len)` comparisons.
@@ -178,7 +185,7 @@ fn tail_propagated_round(
         };
         let (lo, hi) = verify::box_bounds_i64(&cbox);
         if lo > hi {
-            if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe) {
+            if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe)? {
                 idx = next_idx;
                 continue;
             }
@@ -210,7 +217,7 @@ fn tail_propagated_round(
 
         let t_mark = ctx.work_trail.mark();
         let p_mark = ctx.prop.mark();
-        match try_fix_and_propagate_tail(ctx, spec.id, primary, &mut pframe) {
+        match try_fix_and_propagate_tail(ctx, spec.id, primary, &mut pframe)? {
             TailStepOutcome::Consistent => {
                 if alt != primary {
                     decisions.push(TailDecision {
@@ -237,7 +244,7 @@ fn tail_propagated_round(
                 if alt != primary {
                     let alt_t_mark = ctx.work_trail.mark();
                     let alt_p_mark = ctx.prop.mark();
-                    match try_fix_and_propagate_tail(ctx, spec.id, alt, &mut pframe) {
+                    match try_fix_and_propagate_tail(ctx, spec.id, alt, &mut pframe)? {
                         TailStepOutcome::Consistent => {
                             idx = idx.saturating_add(1);
                             continue;
@@ -253,7 +260,8 @@ fn tail_propagated_round(
                         }
                     }
                 }
-                if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe) {
+                if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe)?
+                {
                     idx = next_idx;
                     continue;
                 }
@@ -263,6 +271,7 @@ fn tail_propagated_round(
     }
 
     let _ = pframe.finish();
+    Ok(())
 }
 
 fn round_values_from_trail(
@@ -312,7 +321,7 @@ pub(super) fn tail_complete(
         let avail_sub_ticks = inp
             .sweep_cap
             .unwrap_or_else(|| inp.lp_policy.node_work_cap.sub_ticks());
-        tail_propagated_round(
+        let round_res = tail_propagated_round(
             &mut prop_ctx,
             inp.primal,
             avail_sub_ticks,
@@ -321,6 +330,7 @@ pub(super) fn tail_complete(
         );
         inp.prop.rollback_to(base_prop);
         inp.prop.record_pending_work(frame.clock_mut());
+        round_res?;
         let mut rounded =
             round_values_from_trail(inp.km, &work_trail, inp.primal, frame.clock_mut());
         if !frame.is_expired()
@@ -484,5 +494,44 @@ mod tests {
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
         inp.prop.record_pending_work(&mut probe_clk);
         assert_eq!(probe_clk.spent_sub_ticks(), 0);
+    }
+
+    #[test]
+    fn try_fix_and_propagate_tail_propagates_invalid_column_error() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let mut work_trail = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(std::sync::Arc::new(km.clone()));
+        let before = work_trail.entries().len();
+        let mut ctx = super::TailPropCtx {
+            km: &km,
+            st: &st,
+            level_id: problem::objective::LevelId::new(0),
+            work_trail: &mut work_trail,
+            prop: &mut prop,
+        };
+        let mut frame = clk.push_frame_sub_ticks(10_000);
+        assert!(
+            super::try_fix_and_propagate_tail(
+                &mut ctx,
+                problem::column::Id::new(99),
+                1,
+                &mut frame
+            )
+            .is_err()
+        );
+        let _ = frame.finish();
+        assert_eq!(ctx.work_trail.entries().len(), before);
     }
 }

@@ -241,7 +241,7 @@ fn run_lock_fixing_observed(
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(LockFixingSuiteResult::default());
         };
@@ -270,7 +270,7 @@ fn run_lock_fixing_observed(
                         return Ok(LockFixingSuiteResult::default());
                     }
                     let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
                     else {
                         return Ok(LockFixingSuiteResult::default());
                     };
@@ -409,7 +409,7 @@ fn run_lock_fixing_observed(
             fix_counter: &mut fix_counter,
         };
         let loop_res =
-            order_loop::run_fixing_order_loop(&loop_env, &mut loop_state, obs, cancel, clock);
+            order_loop::run_fixing_order_loop(&loop_env, &mut loop_state, obs, cancel, clock)?;
 
         let frame_stopped = clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
         obs.on_order_finish(

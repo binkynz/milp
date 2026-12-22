@@ -1,5 +1,7 @@
 //! Sub-MIP column/row projection, activity classification, and cutoff tightening.
 
+mod indicator;
+
 use milp_core::{clock, domain, problem};
 use milp_exact::number;
 use milp_model::kernel::model;
@@ -320,6 +322,16 @@ pub(super) fn build_sub_model(
 
     let mut tag_counter: u32 = 0;
     let mut emitted_terms = 0_usize;
+    let mut emit_ctx = indicator::EmitCtx {
+        builder: &mut b,
+        fixed_dense: &fixed_dense,
+        lower_dense: &mut lower_dense,
+        upper_dense: &mut upper_dense,
+        old_to_new: &old_to_new,
+        new_to_old: &new_to_old,
+        tag_counter: &mut tag_counter,
+        emitted_terms: &mut emitted_terms,
+    };
 
     for (r, row) in km.linear_rows().iter().enumerate() {
         if frame.is_expired() {
@@ -333,8 +345,8 @@ pub(super) fn build_sub_model(
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             raw_terms.iter().map(|t| (t.column.slot(), t.coeff)),
             row.range,
-            &fixed_dense,
-            &old_to_new,
+            emit_ctx.fixed_dense,
+            emit_ctx.old_to_new,
         ) else {
             return Ok(None);
         };
@@ -344,18 +356,9 @@ pub(super) fn build_sub_model(
             }
             continue;
         }
-        match classify_linear_row(&lower_dense, &upper_dense, &new_to_old, &mapped, shifted) {
-            RowActivityStatus::Infeasible => return Ok(None),
-            RowActivityStatus::Redundant => continue,
-            RowActivityStatus::Active => {}
-        }
-        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_counter));
-        tag_counter = tag_counter.saturating_add(1);
-        emitted_terms = emitted_terms.saturating_add(mapped.len());
-        if b.add_linear_domain(mapped, shifted, origin).is_err() {
+        if !emit_ctx.emit_linear_if_active(mapped, shifted, frame) {
             return Ok(None);
         }
-        frame.record(clock::CounterFamily::Setup, 1);
     }
 
     for extra in &spec.extra_rows {
@@ -369,8 +372,8 @@ pub(super) fn build_sub_model(
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             extra.terms.iter().map(|&(c, w)| (c.slot(), w)),
             extra.range,
-            &fixed_dense,
-            &old_to_new,
+            emit_ctx.fixed_dense,
+            emit_ctx.old_to_new,
         ) else {
             return Ok(None);
         };
@@ -380,76 +383,17 @@ pub(super) fn build_sub_model(
             }
             continue;
         }
-        match classify_linear_row(&lower_dense, &upper_dense, &new_to_old, &mapped, shifted) {
-            RowActivityStatus::Infeasible => return Ok(None),
-            RowActivityStatus::Redundant => continue,
-            RowActivityStatus::Active => {}
-        }
-        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_counter));
-        tag_counter = tag_counter.saturating_add(1);
-        emitted_terms = emitted_terms.saturating_add(mapped.len());
-        if b.add_linear_domain(mapped, shifted, origin).is_err() {
+        if !emit_ctx.emit_linear_if_active(mapped, shifted, frame) {
             return Ok(None);
         }
-        frame.record(clock::CounterFamily::Setup, 1);
     }
 
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
         if frame.is_expired() {
             return Ok(None);
         }
-        let payload = km.indicator_terms(ind_slot);
-        frame.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(payload.len().saturating_add(1)).unwrap_or(u64::MAX),
-        );
-        let Some((mapped, shifted)) = shift_linear_terms_and_range(
-            payload.iter().map(|t| (t.column.slot(), t.coeff)),
-            ind.range,
-            &fixed_dense,
-            &old_to_new,
-        ) else {
+        if !indicator::project_indicator(km, ind_slot, ind, &mut emit_ctx, frame) {
             return Ok(None);
-        };
-        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_counter));
-        tag_counter = tag_counter.saturating_add(1);
-
-        if let Some(fixed_lit) = fixed_dense.get(ind.literal.slot()).copied().flatten() {
-            let active = ind.active_on.matches_i64(fixed_lit);
-            if active && ind.mode.includes_if() {
-                if mapped.is_empty() {
-                    if !shifted.contains(0) {
-                        return Ok(None);
-                    }
-                } else {
-                    match classify_linear_row(
-                        &lower_dense,
-                        &upper_dense,
-                        &new_to_old,
-                        &mapped,
-                        shifted,
-                    ) {
-                        RowActivityStatus::Infeasible => return Ok(None),
-                        RowActivityStatus::Redundant => continue,
-                        RowActivityStatus::Active => {}
-                    }
-                    emitted_terms = emitted_terms.saturating_add(mapped.len());
-                    if b.add_linear_domain(mapped, shifted, origin).is_err() {
-                        return Ok(None);
-                    }
-                    frame.record(clock::CounterFamily::Setup, 1);
-                }
-            }
-        } else if let Some(new_lit) = old_to_new.get(ind.literal.slot()).copied().flatten()
-            && !mapped.is_empty()
-        {
-            emitted_terms = emitted_terms.saturating_add(mapped.len().saturating_add(1));
-            if b.add_indicator_domain(new_lit, ind.active_on, ind.mode, mapped, shifted, origin)
-                .is_err()
-            {
-                return Ok(None);
-            }
-            frame.record(clock::CounterFamily::Setup, 1);
         }
     }
 

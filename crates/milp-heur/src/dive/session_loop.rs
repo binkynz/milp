@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use milp_core::{clock, problem};
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
-use milp_model::lp_bridge::{basis, session};
+use milp_model::lp_bridge::session;
 use milp_model::policy;
-use milp_simplex::session::snapshot as simplex_snapshot;
 
 use super::branch;
 use super::tail;
 use crate as heur;
 use crate::{adapter_budget, dive_hints, verify};
+
+mod step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DiveLpOwnership {
@@ -53,7 +54,7 @@ pub(super) fn run_dive_with_session(
         && let Some(basis_state) = req.warm_basis
         && let Err(err) = lp.load_basis_or_adapt(basis_state)
     {
-        ignore_non_invariant_basis_error(err)?;
+        step::ignore_non_invariant_basis_error(err)?;
     }
     let dive_pivots = u32::try_from(ncols).unwrap_or(u32::MAX).max(512);
     let pivots_cap = lp_policy.max_node_pivots.get().min(dive_pivots);
@@ -122,7 +123,7 @@ pub(super) fn run_dive_with_session(
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -152,7 +153,7 @@ pub(super) fn run_dive_with_session(
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     }
                     let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
                     else {
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     };
@@ -334,112 +335,90 @@ pub(super) fn run_dive_with_session(
                     break;
                 }
 
+                let step_env = step::DiveLpStepEnv {
+                    km,
+                    st,
+                    level_id,
+                    req_template,
+                    obj_coeffs: &obj_coeffs,
+                    obj_i64: &obj_i64,
+                    lp_policy,
+                    target,
+                    lp_cost_hint_sub_ticks: cfg.lp_cost_hint_sub_ticks,
+                    lp_cutoff,
+                    cancel,
+                };
                 let lp_mark = lp.mark();
                 let prev_synced = synced_lp_len;
                 let mut scope = trail_scope::PropagationScope::new(&mut cur_trail, &mut prop);
-
-                let mut push_ok = true;
                 let mut batch_prev = Vec::with_capacity(cur_batch);
-                for choice in choices.iter().take(cur_batch) {
-                    let Some(spec) = km.columns().get(choice.col) else {
-                        push_ok = false;
-                        break;
-                    };
-                    let outcome = scope.trail_mut().push_decision(trail::Literal {
-                        column: spec.id,
-                        side: choice.primary_side,
-                        value: choice.primary_val,
-                    });
-                    if outcome == Ok(trail::TightenOutcome::Conflict) {
-                        push_ok = false;
-                        break;
+                let trial_res = (|| -> Result<step::DiveStepOutcome, heur::HeurError> {
+                    for choice in choices.iter().take(cur_batch) {
+                        let Some(spec) = km.columns().get(choice.col) else {
+                            return Ok(step::DiveStepOutcome::Reject);
+                        };
+                        if !verify::push_decision_checked(
+                            scope.trail_mut(),
+                            trail::Literal {
+                                column: spec.id,
+                                side: choice.primary_side,
+                                value: choice.primary_val,
+                            },
+                            &"dive::push_decision::primary",
+                        )? {
+                            return Ok(step::DiveStepOutcome::Reject);
+                        }
+                        let prev_x = cur_primal.get(choice.col).copied().unwrap_or(0.0);
+                        batch_prev.push((
+                            choice.col,
+                            choice.primary_side,
+                            choice.primary_val,
+                            prev_x,
+                        ));
                     }
-                    let prev_x = cur_primal.get(choice.col).copied().unwrap_or(0.0);
-                    batch_prev.push((choice.col, choice.primary_side, choice.primary_val, prev_x));
-                }
-
-                let s_clk_rem = search_budget_cap
-                    .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
-                let prop_and_sync_ok = if push_ok {
+                    let rem = search_budget_cap
+                        .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
                     let (tr_ref, prop_ref) = scope.parts();
-                    branch::propagate_dive_step(prop_ref, tr_ref, st, level_id, s_clk_rem, s_clk)
-                        && branch::sync_dive_trail_into_lp(tr_ref, &mut synced_lp_len, lp, s_clk)?
-                } else {
-                    false
-                };
-                if prop_and_sync_ok {
-                    match lp.solve(req_template, cancel, s_clk)? {
-                        session::LpOutcome::Optimal {
-                            objective_approx,
-                            primal,
-                            ..
-                        } => {
-                            let next_obj = if objective_approx.is_finite() {
-                                objective_approx
-                            } else {
-                                s_clk.record(
-                                    clock::CounterFamily::Scan,
-                                    u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
-                                );
-                                branch::obj_dot(&obj_coeffs, &primal)
-                            };
-                            if lp_cutoff.is_none_or(|cut| next_obj <= (cut as f64) + 1e-6) {
-                                let delta_obj = (next_obj - cur_obj).max(0.0);
-                                let per_var_gain = delta_obj / (batch_prev.len().max(1) as f64);
-                                for &(col, side, branch_val, prev_x) in &batch_prev {
-                                    branch::update_dive_pseudocost(
-                                        col,
-                                        side,
-                                        branch_val,
-                                        prev_x,
-                                        per_var_gain,
-                                        &mut up_pseudocosts,
-                                        &mut down_pseudocosts,
-                                    );
-                                }
-                                cur_obj = next_obj;
-                                cur_primal = primal;
-                                let max_batch = ncols.max(1);
-                                if cur_batch == batch_cap && batch_cap < max_batch {
-                                    batch_cap = batch_cap.saturating_add(1).min(max_batch);
-                                }
-                                scope.commit();
-                                step_ok = true;
-                                break;
-                            }
-                        }
-                        session::LpOutcome::Unsolved { .. } => {
-                            let (tr_ref, prop_ref) = scope.parts();
-                            let mut tail_ctx = tail::TailCompleteInput {
-                                km,
-                                st,
-                                level_id,
-                                cur_trail: tr_ref,
-                                prop: prop_ref,
-                                primal: &cur_primal,
-                                obj_i64: &obj_i64,
-                                lp_policy,
-                                target,
-                                sweep_cap: None,
-                                cancel,
-                            };
-                            if let Some(found) = tail::try_unsolved_step_tail(
-                                &mut tail_ctx,
-                                cfg.lp_cost_hint_sub_ticks,
-                                lp_cutoff,
-                                cur_obj,
-                                s_clk,
-                            )? {
-                                early_outcome = Some(found);
-                            }
-                        }
-                        session::LpOutcome::Infeasible { .. }
-                        | session::LpOutcome::Cutoff { .. } => {}
-                    }
-                }
+                    let mut step_ctx = step::DiveLpStepCtx {
+                        env: &step_env,
+                        cur_obj,
+                        cur_primal: &cur_primal,
+                        lp,
+                        synced_lp_len: &mut synced_lp_len,
+                        clk_rem: rem,
+                    };
+                    step::eval_dive_lp_step(&mut step_ctx, tr_ref, prop_ref, s_clk)
+                })();
 
-                scope.rollback_and_record(s_clk);
-                lp.undo(lp_mark)?;
+                match step::finish_dive_lp_step(lp, lp_mark, scope, s_clk, trial_res)? {
+                    step::DiveStepOutcome::Accept(next_obj, primal) => {
+                        let delta_obj = (next_obj - cur_obj).max(0.0);
+                        let per_var_gain = delta_obj / (batch_prev.len().max(1) as f64);
+                        for &(col, side, branch_val, prev_x) in &batch_prev {
+                            branch::update_dive_pseudocost(
+                                col,
+                                side,
+                                branch_val,
+                                prev_x,
+                                per_var_gain,
+                                &mut up_pseudocosts,
+                                &mut down_pseudocosts,
+                            );
+                        }
+                        cur_obj = next_obj;
+                        cur_primal = primal;
+                        let max_batch = ncols.max(1);
+                        if cur_batch == batch_cap && batch_cap < max_batch {
+                            batch_cap = batch_cap.saturating_add(1).min(max_batch);
+                        }
+                        step_ok = true;
+                        break;
+                    }
+                    step::DiveStepOutcome::Early(found) => {
+                        early_outcome = Some(found);
+                    }
+                    step::DiveStepOutcome::Reject => {}
+                }
                 synced_lp_len = prev_synced.min(cur_trail.entries().len());
                 if early_outcome.is_some() {
                     break;
@@ -470,89 +449,54 @@ pub(super) fn run_dive_with_session(
                 let alt_prev_synced = synced_lp_len;
                 let prev_x = cur_primal.get(top.col).copied().unwrap_or(0.0);
                 let mut alt_scope = trail_scope::PropagationScope::new(&mut cur_trail, &mut prop);
-
-                let alt_res = alt_scope.trail_mut().push_decision(trail::Literal {
-                    column: spec.id,
-                    side: top.alt_side,
-                    value: top.alt_val,
-                });
-                let alt_push_ok = alt_res != Ok(trail::TightenOutcome::Conflict);
-
-                let alt_clk_rem = search_budget_cap
-                    .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
-                let alt_prop_and_sync_ok = if alt_push_ok {
-                    let (tr_ref, prop_ref) = alt_scope.parts();
-                    branch::propagate_dive_step(prop_ref, tr_ref, st, level_id, alt_clk_rem, s_clk)
-                        && branch::sync_dive_trail_into_lp(tr_ref, &mut synced_lp_len, lp, s_clk)?
-                } else {
-                    false
-                };
-                if alt_prop_and_sync_ok {
-                    match lp.solve(req_template, cancel, s_clk)? {
-                        session::LpOutcome::Optimal {
-                            objective_approx,
-                            primal,
-                            ..
-                        } => {
-                            let next_obj = if objective_approx.is_finite() {
-                                objective_approx
-                            } else {
-                                s_clk.record(
-                                    clock::CounterFamily::Scan,
-                                    u64::try_from(obj_coeffs.len().div_ceil(8).max(1)).unwrap_or(1),
-                                );
-                                branch::obj_dot(&obj_coeffs, &primal)
-                            };
-                            if lp_cutoff.is_none_or(|cut| next_obj <= (cut as f64) + 1e-6) {
-                                let delta_obj = (next_obj - cur_obj).max(0.0);
-                                branch::update_dive_pseudocost(
-                                    top.col,
-                                    top.alt_side,
-                                    top.alt_val,
-                                    prev_x,
-                                    delta_obj,
-                                    &mut up_pseudocosts,
-                                    &mut down_pseudocosts,
-                                );
-                                cur_obj = next_obj;
-                                cur_primal = primal;
-                                alt_scope.commit();
-                                step_ok = true;
-                                break;
-                            }
-                        }
-                        session::LpOutcome::Unsolved { .. } => {
-                            let (tr_ref, prop_ref) = alt_scope.parts();
-                            let mut tail_ctx = tail::TailCompleteInput {
-                                km,
-                                st,
-                                level_id,
-                                cur_trail: tr_ref,
-                                prop: prop_ref,
-                                primal: &cur_primal,
-                                obj_i64: &obj_i64,
-                                lp_policy,
-                                target,
-                                sweep_cap: None,
-                                cancel,
-                            };
-                            if let Some(found) = tail::try_unsolved_step_tail(
-                                &mut tail_ctx,
-                                cfg.lp_cost_hint_sub_ticks,
-                                lp_cutoff,
-                                cur_obj,
-                                s_clk,
-                            )? {
-                                early_outcome = Some(found);
-                            }
-                        }
-                        session::LpOutcome::Infeasible { .. }
-                        | session::LpOutcome::Cutoff { .. } => {}
+                let alt_trial_res = (|| -> Result<step::DiveStepOutcome, heur::HeurError> {
+                    if !verify::push_decision_checked(
+                        alt_scope.trail_mut(),
+                        trail::Literal {
+                            column: spec.id,
+                            side: top.alt_side,
+                            value: top.alt_val,
+                        },
+                        &"dive::push_decision::alt",
+                    )? {
+                        return Ok(step::DiveStepOutcome::Reject);
                     }
-                }
+                    let rem = search_budget_cap
+                        .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
+                    let (tr_ref, prop_ref) = alt_scope.parts();
+                    let mut step_ctx = step::DiveLpStepCtx {
+                        env: &step_env,
+                        cur_obj,
+                        cur_primal: &cur_primal,
+                        lp,
+                        synced_lp_len: &mut synced_lp_len,
+                        clk_rem: rem,
+                    };
+                    step::eval_dive_lp_step(&mut step_ctx, tr_ref, prop_ref, s_clk)
+                })();
 
-                alt_scope.rollback_and_record(s_clk);
-                lp.undo(alt_lp_mark)?;
+                match step::finish_dive_lp_step(lp, alt_lp_mark, alt_scope, s_clk, alt_trial_res)? {
+                    step::DiveStepOutcome::Accept(next_obj, primal) => {
+                        let delta_obj = (next_obj - cur_obj).max(0.0);
+                        branch::update_dive_pseudocost(
+                            top.col,
+                            top.alt_side,
+                            top.alt_val,
+                            prev_x,
+                            delta_obj,
+                            &mut up_pseudocosts,
+                            &mut down_pseudocosts,
+                        );
+                        cur_obj = next_obj;
+                        cur_primal = primal;
+                        step_ok = true;
+                        break;
+                    }
+                    step::DiveStepOutcome::Early(found) => {
+                        early_outcome = Some(found);
+                    }
+                    step::DiveStepOutcome::Reject => {}
+                }
                 synced_lp_len = alt_prev_synced.min(cur_trail.entries().len());
                 backtrack_work_used = backtrack_work_used
                     .saturating_add(s_clk.spent_sub_ticks().saturating_sub(bt_start_sub));
@@ -603,51 +547,4 @@ pub(super) fn run_dive_with_session(
     }
 
     Ok(outcome)
-}
-
-fn ignore_non_invariant_basis_error(err: session::SessionError) -> Result<(), heur::HeurError> {
-    match err {
-        session::SessionError::Basis {
-            error:
-                basis::BridgeBasisError::RestoreFailed {
-                    error:
-                        simplex_snapshot::Error::Foreign
-                        | simplex_snapshot::Error::Rows { .. }
-                        | simplex_snapshot::Error::Statuses { .. }
-                        | simplex_snapshot::Error::Basics { .. }
-                        | simplex_snapshot::Error::Weights { .. }
-                        | simplex_snapshot::Error::Weight { .. },
-                },
-        } => Ok(()),
-        other => Err(other.into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use milp_model::lp_bridge::{basis, session};
-    use milp_simplex::session::snapshot as simplex_snapshot;
-
-    #[test]
-    fn ignore_non_invariant_basis_error_allowlists_compat_variants_only() {
-        for snap_err in [
-            simplex_snapshot::Error::Foreign,
-            simplex_snapshot::Error::Rows {
-                snapshot: 2,
-                engine: 1,
-            },
-            simplex_snapshot::Error::Statuses { given: 1, model: 2 },
-            simplex_snapshot::Error::Basics { basic: 1, rows: 2 },
-            simplex_snapshot::Error::Weights { given: 1, rows: 2 },
-            simplex_snapshot::Error::Weight { at: 0 },
-        ] {
-            let err = session::SessionError::Basis {
-                error: basis::BridgeBasisError::RestoreFailed { error: snap_err },
-            };
-            super::ignore_non_invariant_basis_error(err).expect("compat variant ignored");
-        }
-
-        let other = session::SessionError::UnknownColumn { slot: 3 };
-        assert!(super::ignore_non_invariant_basis_error(other).is_err());
-    }
 }

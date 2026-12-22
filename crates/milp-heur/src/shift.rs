@@ -142,7 +142,7 @@ pub(crate) fn run_shift_in_suite(
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -172,7 +172,7 @@ pub(crate) fn run_shift_in_suite(
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     }
                     let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
                     else {
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     };
@@ -325,7 +325,7 @@ pub(crate) fn run_shift_in_suite(
                 &mut vals,
                 cancel,
                 &mut frame,
-            );
+            )?;
         }
         let eval_boxes = base_trail.boxes();
 

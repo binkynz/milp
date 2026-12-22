@@ -297,12 +297,77 @@ mod tests {
             clock: &mut clk,
         };
 
-        let committed = prop::try_commit_fixing(&mut ctx, x0, 1);
+        let committed = prop::try_commit_fixing(&mut ctx, x0, 1).expect("commit ok");
         assert_eq!(committed, Some(true));
         assert_eq!(
             ctx.trial_trail.box_of(x0).and_then(|bx| bx.fixed_value()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn trial_prop_propagates_push_decision_error_without_committing() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let km_arc = std::sync::Arc::new(km.clone());
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let st = milp_model::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+        let mut prop = milp_model::kernel::propagation::Propagation::new(km_arc);
+        let mut trial_trail = milp_model::kernel::trail::Trail::from_model(&km);
+        let mut prop_active = true;
+        let mut prop_spent = 0_u64;
+        let before_entries = trial_trail.entries().len();
+        let bogus_col = problem::column::Id::new(99);
+        let mut ctx = prop::TrialPropCtx {
+            trial_trail: &mut trial_trail,
+            prop: &mut prop,
+            st: &st,
+            level_id: problem::objective::LevelId::new(0),
+            prop_active: &mut prop_active,
+            prop_budget: 1_000,
+            prop_spent: &mut prop_spent,
+            clock: &mut clk,
+        };
+
+        assert!(prop::try_commit_interval(&mut ctx, bogus_col, Some(1), None).is_err());
+        assert_eq!(ctx.trial_trail.entries().len(), before_entries);
+        assert!(
+            crate::verify::push_decision_checked(
+                ctx.trial_trail,
+                milp_model::kernel::trail::Literal::lower(bogus_col, 1),
+                &"test::bogus_push",
+            )
+            .is_err()
+        );
+        assert_eq!(ctx.trial_trail.entries().len(), before_entries);
+        assert!(
+            crate::verify::propagate_literal_checked(
+                ctx.trial_trail,
+                milp_model::kernel::trail::Literal::upper(bogus_col, 0),
+                milp_model::kernel::trail::TrailReason::Decision,
+                &"test::bogus_prop",
+            )
+            .is_err()
+        );
+        assert_eq!(ctx.trial_trail.entries().len(), before_entries);
     }
 
     #[test]

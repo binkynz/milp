@@ -108,7 +108,7 @@ pub(crate) fn run_rapid_clique_in_suite(
             return Ok(verify::completion_stage::RuleOutcome::None);
         }
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -179,7 +179,7 @@ pub(crate) fn run_rapid_clique_in_suite(
             let mut dfs_frame = clock.push_frame_sub_ticks(per_pass_cap_sub);
             let ok = dfs::dfs_clauses(&dfs_ctx, &mut state, dfs_frame.clock_mut());
             let _ = dfs_frame.finish();
-            ok
+            ok?
         };
 
         let cand_outcome = if let Some(cand) = leaf_cand {

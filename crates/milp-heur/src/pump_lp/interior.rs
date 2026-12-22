@@ -288,3 +288,31 @@ pub(super) fn build_interior_session(
         built_at_epoch: base.bound_epoch,
     })))
 }
+
+/// Runs `f` against `interior_slot`, always rewinding `interior.simplex` back to its entry mark.
+///
+/// If rewinding fails, `interior_slot` is cleared so leaked per-call target bounds cannot persist.
+pub(super) fn run_with_interior_mark<F>(
+    interior_slot: &mut Option<Box<InteriorSession>>,
+    f: F,
+) -> Result<Option<Vec<f64>>, heur::HeurError>
+where
+    F: FnOnce(&mut InteriorSession) -> Result<Option<Vec<f64>>, direct::DirectError>,
+{
+    let Some(interior) = interior_slot.as_mut() else {
+        return Ok(None);
+    };
+    let mark = interior.simplex.mark();
+    let run = f(interior);
+    let undo_res = super::undo_simplex(&mut interior.simplex, mark);
+    if undo_res.is_err() {
+        *interior_slot = None;
+    }
+    match run {
+        Ok(res) => {
+            undo_res?;
+            Ok(res)
+        }
+        Err(err) => Err(super::resolve_interior_unwind(err, undo_res)),
+    }
+}

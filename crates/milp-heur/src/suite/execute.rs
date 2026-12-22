@@ -425,23 +425,15 @@ impl super::HeurSuite {
                 cand = Some(sub_cand);
             }
 
-            let prev_best_obj = self.pool.best().map(|e| e.candidate.objective.clone());
             let mut improved_best = false;
             let mut gap_closed_frac = 0.0_f64;
             let outcome = if let Some(c) = cand {
-                let inserted = self.pool.insert(req.model, c.clone());
+                let (inserted, improved, frac) = self.insert_and_score_candidate(&req, c.clone());
                 if inserted {
-                    improved_best = prev_best_obj
-                        .as_ref()
-                        .is_none_or(|prev| c.objective < *prev);
-                    discovered.push(c.clone());
+                    discovered.push(c);
+                    improved_best = improved;
+                    gap_closed_frac = frac;
                     if improved_best {
-                        gap_closed_frac = scheduler::compute_improvement_frac_and_ppm(
-                            prev_best_obj.as_ref(),
-                            &c.objective,
-                            self.lp_ctx.dual_bound,
-                        )
-                        .0;
                         scheduler::IncumbentOutcome::FoundIncumbent
                     } else {
                         scheduler::IncumbentOutcome::NoImprovement

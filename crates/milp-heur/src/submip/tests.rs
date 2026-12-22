@@ -573,3 +573,372 @@ fn compute_cutoff_bound_uses_strict_int_minus_one_only_on_pure_int_last_level() 
     );
     assert!(!cproj.is_cutoff_exact_strict(&ckm, &espec));
 }
+
+#[test]
+fn build_sub_model_handles_fixed_inactive_only_if_and_iff_indicators() {
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mk_spec = |fixed| super::SubMipSpec {
+        fixed_integers: fixed,
+        tightened_bounds: Vec::new(),
+        extra_rows: Vec::new(),
+        override_objective: None,
+        cutoff_objective_upper: None,
+        source: heur::CandidateSource::Rins,
+        rule: Some(heur::RuleFamily::Rins),
+        active_slot: 0,
+        stop_mode: super::SubMipStopMode::ContinueImproving,
+    };
+
+    // (a) Fixed-inactive OnlyIf with empty payload satisfying shifted range => infeasible.
+    let mut b = problem::builder::Builder::new();
+    let z = b.add_binary().expect("z");
+    let x = b.add_integer(0_i64, 5_i64).expect("x");
+    let y = b.add_binary().expect("y");
+    b.add_indicator_domain(
+        z,
+        problem::constraint::ActiveOn::One,
+        problem::constraint::IndicatorMode::OnlyIf,
+        vec![(x, 1)],
+        domain::Range::AtLeast(2),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("ind");
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        [(y, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let res =
+        build::build_sub_model(&km, &mk_spec(vec![(z, 0), (x, 3)]), &[], &mut frame).expect("ok");
+    let _ = frame.finish();
+    assert!(res.is_none());
+
+    let has_single_term_row = |proj: &super::ProjectedSubModel, old_slot: usize, range| {
+        proj.sub_prob().constraints().iter().any(|(_, c)| {
+            matches!(
+                c.kind(),
+                problem::constraint::ConstraintKind::Linear(lin)
+                    if lin.range() == range
+                        && matches!(
+                            lin.terms(),
+                            &[(col, 1_i64)]
+                                if proj.new_to_old.get(col.slot()).copied() == Some(old_slot)
+                        )
+            )
+        })
+    };
+    let has_no_indicators = |proj: &super::ProjectedSubModel| {
+        proj.sub_prob()
+            .constraints()
+            .iter()
+            .all(|(_, c)| !matches!(c.kind(), problem::constraint::ConstraintKind::Indicator(_)))
+    };
+
+    // (b) Fixed-inactive OnlyIf with non-empty integer AtLeast(2) emits negated AtMost(1).
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let proj = build::build_sub_model(&km, &mk_spec(vec![(z, 0)]), &[], &mut frame)
+        .expect("ok")
+        .expect("feasible negated row");
+    let _ = frame.finish();
+    assert!(has_no_indicators(&proj));
+    assert!(has_single_term_row(
+        &proj,
+        x.slot(),
+        domain::Range::AtMost(1)
+    ));
+
+    // (c) Fixed-inactive Iff with non-empty integer AtMost(2) emits negated AtLeast(3).
+    let mut b_iff = problem::builder::Builder::new();
+    let z = b_iff.add_binary().expect("z");
+    let x = b_iff.add_integer(0_i64, 5_i64).expect("x");
+    b_iff
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::Iff,
+            vec![(x, 1)],
+            domain::Range::AtMost(2),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("iff");
+    b_iff
+        .add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+    let km_iff = model::Model::from_problem(&b_iff.build().expect("prob")).expect("km");
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let proj_iff = build::build_sub_model(&km_iff, &mk_spec(vec![(z, 0)]), &[], &mut frame)
+        .expect("ok")
+        .expect("feasible negated iff row");
+    let _ = frame.finish();
+    assert!(has_no_indicators(&proj_iff));
+    assert!(has_single_term_row(
+        &proj_iff,
+        x.slot(),
+        domain::Range::AtLeast(3)
+    ));
+
+    // (d) Fixed-inactive Iff with empty payload violating shifted range is tautological.
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let mut b_taut = problem::builder::Builder::new();
+    let z = b_taut.add_binary().expect("z");
+    let x = b_taut.add_integer(0_i64, 5_i64).expect("x");
+    let y = b_taut.add_binary().expect("y");
+    b_taut
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::Iff,
+            vec![(x, 1)],
+            domain::Range::AtMost(2),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("iff");
+    b_taut
+        .add_level(
+            problem::objective::Sense::Minimize,
+            [(y, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+    let km_taut = model::Model::from_problem(&b_taut.build().expect("prob")).expect("km");
+    let res_taut =
+        build::build_sub_model(&km_taut, &mk_spec(vec![(z, 0), (x, 4)]), &[], &mut frame)
+            .expect("ok")
+            .expect("tautological fixed-inactive iff");
+    let _ = frame.finish();
+    assert!(has_no_indicators(&res_taut));
+    assert!(res_taut.sub_prob().constraints().is_empty());
+
+    // (e) Fixed-inactive OnlyIf with Equal payload cannot be negated to one linear row => bail.
+    let mut b_eq = problem::builder::Builder::new();
+    let z = b_eq.add_binary().expect("z");
+    let x = b_eq.add_integer(0_i64, 5_i64).expect("x");
+    b_eq.add_indicator_domain(
+        z,
+        problem::constraint::ActiveOn::One,
+        problem::constraint::IndicatorMode::OnlyIf,
+        vec![(x, 1)],
+        domain::Range::Equal(2),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("eq ind");
+    b_eq.add_level(
+        problem::objective::Sense::Minimize,
+        [(x, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let km_eq = model::Model::from_problem(&b_eq.build().expect("prob")).expect("km");
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let res_eq =
+        build::build_sub_model(&km_eq, &mk_spec(vec![(z, 0)]), &[], &mut frame).expect("ok");
+    let _ = frame.finish();
+    assert!(res_eq.is_none());
+
+    // (f) Fixed-inactive OnlyIf with continuous payload cannot be negated to closed row => bail.
+    let mut b_cont = problem::builder::Builder::new();
+    let z = b_cont.add_binary().expect("z");
+    let c = b_cont.add_continuous(0_i64, 5_i64).expect("c");
+    b_cont
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::OnlyIf,
+            vec![(c, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cont ind");
+    b_cont
+        .add_level(
+            problem::objective::Sense::Minimize,
+            [(c, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+    let km_cont = model::Model::from_problem(&b_cont.build().expect("prob")).expect("km");
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let res_cont =
+        build::build_sub_model(&km_cont, &mk_spec(vec![(z, 0)]), &[], &mut frame).expect("ok");
+    let _ = frame.finish();
+    assert!(res_cont.is_none());
+}
+
+#[test]
+fn build_sub_model_enforces_forced_literal_for_empty_payload_indicators() {
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mk_spec = |fixed| super::SubMipSpec {
+        fixed_integers: fixed,
+        tightened_bounds: Vec::new(),
+        extra_rows: Vec::new(),
+        override_objective: None,
+        cutoff_objective_upper: None,
+        source: heur::CandidateSource::Rins,
+        rule: Some(heur::RuleFamily::Rins),
+        active_slot: 0,
+        stop_mode: super::SubMipStopMode::ContinueImproving,
+    };
+
+    let has_forced_lit_row = |proj: &super::ProjectedSubModel, lit_slot: usize, val: i64| {
+        proj.sub_prob().constraints().iter().any(|(_, c)| {
+            matches!(
+                c.kind(),
+                problem::constraint::ConstraintKind::Linear(lin)
+                    if lin.range() == domain::Range::Equal(val)
+                        && matches!(
+                            lin.terms(),
+                            &[(col, 1_i64)]
+                                if proj.new_to_old.get(col.slot()).copied() == Some(lit_slot)
+                        )
+            )
+        })
+    };
+    let has_no_indicators = |proj: &super::ProjectedSubModel| {
+        proj.sub_prob()
+            .constraints()
+            .iter()
+            .all(|(_, c)| !matches!(c.kind(), problem::constraint::ConstraintKind::Indicator(_)))
+    };
+
+    // (a) Unfixed If indicator with empty violated payload forces z == 0.
+    let mut b_if = problem::builder::Builder::new();
+    let z = b_if.add_binary().expect("z");
+    let x = b_if.add_integer(0_i64, 5_i64).expect("x");
+    b_if.add_indicator_domain(
+        z,
+        problem::constraint::ActiveOn::One,
+        problem::constraint::IndicatorMode::If,
+        vec![(x, 1)],
+        domain::Range::AtLeast(3),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("if ind");
+    b_if.add_level(
+        problem::objective::Sense::Minimize,
+        [(z, 1_i64)],
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let km_if = model::Model::from_problem(&b_if.build().expect("prob")).expect("km");
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let proj_if = build::build_sub_model(&km_if, &mk_spec(vec![(x, 1)]), &[], &mut frame)
+        .expect("ok")
+        .expect("forced z=0");
+    let _ = frame.finish();
+    assert!(has_no_indicators(&proj_if));
+    assert!(has_forced_lit_row(&proj_if, z.slot(), 0));
+
+    // (b) Unfixed OnlyIf indicator with empty satisfied payload forces z == 1.
+    let mut b_only = problem::builder::Builder::new();
+    let z = b_only.add_binary().expect("z");
+    let x = b_only.add_integer(0_i64, 5_i64).expect("x");
+    b_only
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::OnlyIf,
+            vec![(x, 1)],
+            domain::Range::AtLeast(3),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("only_if ind");
+    b_only
+        .add_level(
+            problem::objective::Sense::Minimize,
+            [(z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+    let km_only = model::Model::from_problem(&b_only.build().expect("prob")).expect("km");
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let proj_only = build::build_sub_model(&km_only, &mk_spec(vec![(x, 4)]), &[], &mut frame)
+        .expect("ok")
+        .expect("forced z=1");
+    let _ = frame.finish();
+    assert!(has_no_indicators(&proj_only));
+    assert!(has_forced_lit_row(&proj_only, z.slot(), 1));
+
+    // (c) Contradictory empty-payload indicators forcing z == 0 and z == 1 => infeasible.
+    let mut b_contra = problem::builder::Builder::new();
+    let z = b_contra.add_binary().expect("z");
+    let x = b_contra.add_integer(0_i64, 5_i64).expect("x");
+    b_contra
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x, 1)],
+            domain::Range::AtLeast(5),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("force 0");
+    b_contra
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::OnlyIf,
+            vec![(x, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("force 1");
+    b_contra
+        .add_level(
+            problem::objective::Sense::Minimize,
+            [(z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+    let km_contra = model::Model::from_problem(&b_contra.build().expect("prob")).expect("km");
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let res_contra =
+        build::build_sub_model(&km_contra, &mk_spec(vec![(x, 2)]), &[], &mut frame).expect("ok");
+    let _ = frame.finish();
+    assert!(res_contra.is_none());
+
+    // (d) Unfixed Iff with ActiveOn::Zero and empty violated payload forces z == 1.
+    let mut b_iff = problem::builder::Builder::new();
+    let z = b_iff.add_binary().expect("z");
+    let x = b_iff.add_integer(0_i64, 5_i64).expect("x");
+    b_iff
+        .add_indicator_domain(
+            z,
+            problem::constraint::ActiveOn::Zero,
+            problem::constraint::IndicatorMode::Iff,
+            vec![(x, 1)],
+            domain::Range::AtLeast(5),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("iff ind");
+    b_iff
+        .add_level(
+            problem::objective::Sense::Minimize,
+            [(z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+    let km_iff = model::Model::from_problem(&b_iff.build().expect("prob")).expect("km");
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+    let proj_iff = build::build_sub_model(&km_iff, &mk_spec(vec![(x, 1)]), &[], &mut frame)
+        .expect("ok")
+        .expect("forced z=1");
+    let _ = frame.finish();
+    assert!(has_no_indicators(&proj_iff));
+    assert!(has_forced_lit_row(&proj_iff, z.slot(), 1));
+}

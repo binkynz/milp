@@ -1,6 +1,6 @@
 //! Propagated rounding, LP projection dispatch, cycle perturbation, and seed perturbation.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, invariant, problem};
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 
 use crate as heur;
@@ -110,7 +110,7 @@ pub(super) fn round_propagated(
     ctx: &mut PropagatedRoundCtx<'_>,
     target: &mut [i64],
     clock: &mut clock::DetClock,
-) -> bool {
+) -> Result<bool, invariant::Error> {
     let mut order: Vec<(f64, usize)> = Vec::new();
     for (c, spec) in ctx.km.columns().iter().enumerate() {
         if spec.integrality != problem::column::Integrality::Integer
@@ -133,7 +133,7 @@ pub(super) fn round_propagated(
         u64::try_from(ctx.km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
     );
     if order.is_empty() {
-        return true;
+        return Ok(true);
     }
 
     let log_n = usize::try_from(order.len().ilog2().max(1)).unwrap_or(1);
@@ -171,15 +171,18 @@ pub(super) fn round_propagated(
         {
             let (tr_ref, prop_ref) = round_scope.parts();
             let mut step_scope = trail_scope::PropagationScope::new(tr_ref, prop_ref);
-            let lo_res = step_scope
-                .trail_mut()
-                .push_decision(trail::Literal::lower(spec.id, cand_val));
-            let hi_res = step_scope.trail_mut().propagate(
-                trail::Literal::upper(spec.id, cand_val),
-                trail::TrailReason::Decision,
-            );
-            let consistent = lo_res != Ok(trail::TightenOutcome::Conflict)
-                && hi_res != Ok(trail::TightenOutcome::Conflict)
+            let lo_ok = verify::push_decision_checked(
+                step_scope.trail_mut(),
+                trail::Literal::lower(spec.id, cand_val),
+                &"pump::round_propagated::lower",
+            )?;
+            let consistent = lo_ok
+                && verify::propagate_literal_checked(
+                    step_scope.trail_mut(),
+                    trail::Literal::upper(spec.id, cand_val),
+                    trail::TrailReason::Decision,
+                    &"pump::round_propagated::upper",
+                )?
                 && {
                     let (s_tr, s_prop) = step_scope.parts();
                     match s_prop.propagate(s_tr, ctx.st, ctx.level_id, None, pframe.clock_mut()) {
@@ -225,15 +228,18 @@ pub(super) fn round_propagated(
 
         let (tr_ref, prop_ref) = round_scope.parts();
         let mut alt_scope = trail_scope::PropagationScope::new(tr_ref, prop_ref);
-        let alt_lo = alt_scope
-            .trail_mut()
-            .push_decision(trail::Literal::lower(spec.id, alt_val));
-        let alt_hi = alt_scope.trail_mut().propagate(
-            trail::Literal::upper(spec.id, alt_val),
-            trail::TrailReason::Decision,
-        );
-        let alt_ok = alt_lo != Ok(trail::TightenOutcome::Conflict)
-            && alt_hi != Ok(trail::TightenOutcome::Conflict)
+        let alt_lo = verify::push_decision_checked(
+            alt_scope.trail_mut(),
+            trail::Literal::lower(spec.id, alt_val),
+            &"pump::round_propagated::alt_lower",
+        )?;
+        let alt_ok = alt_lo
+            && verify::propagate_literal_checked(
+                alt_scope.trail_mut(),
+                trail::Literal::upper(spec.id, alt_val),
+                trail::TrailReason::Decision,
+                &"pump::round_propagated::alt_upper",
+            )?
             && {
                 let (a_tr, a_prop) = alt_scope.parts();
                 match a_prop.propagate(a_tr, ctx.st, ctx.level_id, None, pframe.clock_mut()) {
@@ -279,7 +285,7 @@ pub(super) fn round_propagated(
     let _ = pframe.finish();
     round_scope.rollback_and_record(clock);
 
-    prop_kept_active
+    Ok(prop_kept_active)
 }
 
 pub(super) struct ProjectionStep<'a> {

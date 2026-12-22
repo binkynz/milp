@@ -146,7 +146,7 @@ pub(super) fn run_pump_stage(
                     active_mask: &active_mask,
                     prop_round_cap: budget.prop_round_cap,
                 };
-                let _ = round::round_propagated(&mut rp_ctx, &mut target, clock);
+                let _ = round::round_propagated(&mut rp_ctx, &mut target, clock)?;
             }
 
             let mut need_perturb = false;

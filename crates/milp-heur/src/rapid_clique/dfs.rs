@@ -1,7 +1,7 @@
 //! Iterative clause DFS search and incremental partial-assignment snapshot for
 //! [`super::run_rapid_clique_in_suite`].
 
-use milp_core::{clock, problem};
+use milp_core::{clock, invariant, problem};
 use milp_model::kernel::{model, propagation, structure, trail};
 
 use super::tracker;
@@ -133,39 +133,52 @@ struct BranchLitKey {
     redirect_hub: Option<(usize, i64)>,
 }
 
+type BranchMarks = (
+    trail::TrailMark,
+    (usize, usize, usize),
+    propagation::Checkpoint,
+);
+
 fn try_push_branch(
     ctx: &DfsContext<'_>,
     state: &mut DfsState<'_>,
     col_idx: usize,
     val: i64,
     clock: &mut clock::DetClock,
-) -> Option<(
-    trail::TrailMark,
-    (usize, usize, usize),
-    propagation::Checkpoint,
-)> {
-    let _ = ctx.km.columns().get(col_idx)?;
+) -> Result<Option<BranchMarks>, invariant::Error> {
+    if ctx.km.columns().get(col_idx).is_none() {
+        return Ok(None);
+    }
     let trail_mark = state.cur_trail.mark();
     let undo_mark = state.tracker.undo_mark();
     let prop_mark = state.prop.mark();
     let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-    let ok = state
+    let res = state
         .tracker
         .assign_and_propagate(ctx.km, col_idx, val, state.cur_trail, &mut frame);
     let _ = frame.finish();
-    if ok {
-        return Some((trail_mark, undo_mark, prop_mark));
+    match res {
+        Ok(true) => Ok(Some((trail_mark, undo_mark, prop_mark))),
+        Ok(false) => {
+            state.rollback_trail(trail_mark);
+            state.prop.rollback_to(prop_mark);
+            state.prop.record_pending_work(clock);
+            state
+                .tracker
+                .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
+            state.backtracks_left = state.backtracks_left.saturating_sub(1);
+            Ok(None)
+        }
+        Err(err) => {
+            state.rollback_trail(trail_mark);
+            state.prop.rollback_to(prop_mark);
+            state.prop.record_pending_work(clock);
+            state
+                .tracker
+                .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
+            Err(err)
+        }
     }
-
-    state.rollback_trail(trail_mark);
-    state.prop.rollback_to(prop_mark);
-    state.prop.record_pending_work(clock);
-    state
-        .tracker
-        .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
-    state.backtracks_left = state.backtracks_left.saturating_sub(1);
-
-    None
 }
 
 fn rollback_frame(
@@ -188,12 +201,12 @@ pub(super) fn dfs_clauses(
     ctx: &DfsContext<'_>,
     state: &mut DfsState<'_>,
     clock: &mut clock::DetClock,
-) -> bool {
+) -> Result<bool, invariant::Error> {
     let mut stack: Vec<DfsFrame> = Vec::new();
 
     'dfs: loop {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(ctx.cancel) {
-            return false;
+            return Ok(false);
         }
 
         let fixed_here = state.cur_trail.entries().len();
@@ -251,7 +264,7 @@ pub(super) fn dfs_clauses(
                     )
                 {
                     *state.leaf_cand = Some(cand);
-                    return true;
+                    return Ok(true);
                 }
             }
             let leaf_tmark = state.cur_trail.mark();
@@ -263,7 +276,7 @@ pub(super) fn dfs_clauses(
                     .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock),
                 propagation::PropagateOutcome::Consistent { .. }
             ) {
-                return true;
+                return Ok(true);
             }
             state.rollback_trail(leaf_tmark);
             state.prop.rollback_to(leaf_pmark);
@@ -276,10 +289,10 @@ pub(super) fn dfs_clauses(
 
         if let Some((u_col, u_val)) = unit_nogood {
             if state.backtracks_left == 0 || clock.is_frame_expired() {
-                return false;
+                return Ok(false);
             }
             if let Some((trail_mark, undo_mark, prop_mark)) =
-                try_push_branch(ctx, state, u_col, u_val, clock)
+                try_push_branch(ctx, state, u_col, u_val, clock)?
             {
                 stack.push(DfsFrame {
                     trail_mark,
@@ -292,7 +305,7 @@ pub(super) fn dfs_clauses(
             }
         } else if synced && let Some(cid) = next_cid {
             let Some(cl) = state.tracker.graph.clauses.get(cid) else {
-                return true;
+                return Ok(true);
             };
             let at_max = cl.true_count >= cl.max_true;
             let below_min = cl.true_count < cl.min_true;
@@ -455,7 +468,7 @@ pub(super) fn dfs_clauses(
 
             if branch_lits.is_empty() {
                 if clause_valid_now {
-                    return true;
+                    return Ok(true);
                 }
             } else {
                 branch_lits.sort_unstable();
@@ -509,10 +522,10 @@ pub(super) fn dfs_clauses(
                         continue;
                     };
                     if state.backtracks_left == 0 || clock.is_frame_expired() {
-                        return false;
+                        return Ok(false);
                     }
                     if let Some((trail_mark, undo_mark, prop_mark)) =
-                        try_push_branch(ctx, state, col_idx, val, clock)
+                        try_push_branch(ctx, state, col_idx, val, clock)?
                     {
                         let alt = if pos == 0 { second } else { None };
                         stack.push(DfsFrame {
@@ -551,10 +564,10 @@ pub(super) fn dfs_clauses(
             }
             if let Some((alt_col, alt_val)) = frame.alt {
                 if state.backtracks_left == 0 || clock.is_frame_expired() {
-                    return false;
+                    return Ok(false);
                 }
                 if let Some((trail_mark, undo_mark, prop_mark)) =
-                    try_push_branch(ctx, state, alt_col, alt_val, clock)
+                    try_push_branch(ctx, state, alt_col, alt_val, clock)?
                 {
                     stack.push(DfsFrame {
                         trail_mark,
@@ -570,6 +583,6 @@ pub(super) fn dfs_clauses(
             }
         }
 
-        return false;
+        return Ok(false);
     }
 }

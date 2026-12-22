@@ -1,6 +1,6 @@
 //! Depth-bounded discrepancy propagation-fixing pass for shift-and-propagate.
 
-use milp_core::{clock, problem};
+use milp_core::{clock, invariant, problem};
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 
 use crate::verify;
@@ -76,19 +76,24 @@ fn try_fix_shift_col(
     cur_trail: &mut trail::Trail,
     prop: &mut propagation::Propagation,
     walk: &mut FixWalk<'_, '_>,
-) -> FixStep {
+) -> Result<FixStep, invariant::Error> {
     let prev_entries = cur_trail.entries().len();
-    apply_shift_val(walk.work_vals, &mut walk.undo_log, col_slot, val);
-    let ok_lo = cur_trail.push_decision(trail::Literal::lower(col_id, val))
-        != Ok(trail::TightenOutcome::Conflict);
+    let ok_lo = verify::push_decision_checked(
+        cur_trail,
+        trail::Literal::lower(col_id, val),
+        &"shift::push_decision::lower",
+    )?;
     let ok_hi = ok_lo
-        && cur_trail.propagate(
+        && verify::propagate_literal_checked(
+            cur_trail,
             trail::Literal::upper(col_id, val),
             trail::TrailReason::Decision,
-        ) != Ok(trail::TightenOutcome::Conflict);
+            &"shift::propagate::upper",
+        )?;
     if !ok_hi {
-        return FixStep::Conflict;
+        return Ok(FixStep::Conflict);
     }
+    apply_shift_val(walk.work_vals, &mut walk.undo_log, col_slot, val);
     let out = prop.propagate(
         cur_trail,
         ctx.st,
@@ -96,7 +101,7 @@ fn try_fix_shift_col(
         None,
         walk.frame.clock_mut(),
     );
-    match out {
+    Ok(match out {
         propagation::PropagateOutcome::Conflict { .. } => FixStep::Conflict,
         propagation::PropagateOutcome::BudgetExpired { .. } if walk.frame.is_expired() => {
             FixStep::Expired
@@ -114,7 +119,7 @@ fn try_fix_shift_col(
             }
             FixStep::Holds
         }
-    }
+    })
 }
 
 /// Candidate values for `col` ordered by distance from the current value, then objective
@@ -237,10 +242,10 @@ pub(super) fn run_prop_fixing_pass(
     work_vals: &mut Vec<i64>,
     cancel: Option<&clock::CancelToken>,
     frame: &mut clock::ClockFrame<'_>,
-) -> bool {
+) -> Result<bool, invariant::Error> {
     let col_order = fixing_order(ctx, cur_trail, frame);
     if col_order.is_empty() {
-        return true;
+        return Ok(true);
     }
     let base_trail = cur_trail.mark();
     let base_prop = prop.mark();
@@ -262,7 +267,7 @@ pub(super) fn run_prop_fixing_pass(
             &mut walk,
             (&mut deepest_pos, &mut deepest_vals),
             cancel,
-        );
+        )?;
         match descent {
             Descent::Complete => {
                 complete = true;
@@ -279,13 +284,13 @@ pub(super) fn run_prop_fixing_pass(
         }
     }
     if complete {
-        return true;
+        return Ok(true);
     }
     if deepest_pos > 0 && !deepest_vals.is_empty() {
         *walk.work_vals = deepest_vals;
     }
 
-    false
+    Ok(false)
 }
 
 fn run_fixing_descent(
@@ -296,14 +301,14 @@ fn run_fixing_descent(
     walk: &mut FixWalk<'_, '_>,
     (deepest_pos, deepest_vals): (&mut usize, &mut Vec<i64>),
     cancel: Option<&clock::CancelToken>,
-) -> Descent {
+) -> Result<Descent, invariant::Error> {
     let mut stack: Vec<ShiftBacktrackFrame> = Vec::new();
     let mut candidates: Vec<i64> = Vec::with_capacity(8);
     let mut deeper = false;
     let mut pos = 0_usize;
     while pos < col_order.len() {
         if walk.frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            return Descent::Stopped;
+            return Ok(Descent::Stopped);
         }
         let Some(&col) = col_order.get(pos) else {
             break;
@@ -319,7 +324,7 @@ fn run_fixing_descent(
         };
         let (lo, hi) = verify::box_bounds_i64(&cbox);
         if lo > hi {
-            return Descent::Stopped;
+            return Ok(Descent::Stopped);
         }
         if lo == hi {
             apply_shift_val(walk.work_vals, &mut walk.undo_log, col, lo);
@@ -338,7 +343,7 @@ fn run_fixing_descent(
             let p_mark = scope.prop_mark();
             let undo_len = walk.undo_log.len();
             let (tr_ref, prop_ref) = scope.parts();
-            match try_fix_shift_col(ctx, (spec.id, col, val), tr_ref, prop_ref, walk) {
+            match try_fix_shift_col(ctx, (spec.id, col, val), tr_ref, prop_ref, walk)? {
                 FixStep::Holds => {
                     scope.commit();
                     if idx < candidates.len() {
@@ -366,7 +371,7 @@ fn run_fixing_descent(
                 FixStep::Expired => {
                     scope.rollback_and_record(walk.frame.clock_mut());
                     rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
-                    return Descent::Stopped;
+                    return Ok(Descent::Stopped);
                 }
             }
         }
@@ -386,7 +391,7 @@ fn run_fixing_descent(
         let mut resumed = false;
         while let Some(top) = stack.pop() {
             if walk.frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                return Descent::Stopped;
+                return Ok(Descent::Stopped);
             }
             cur_trail.rollback_to(top.trail_mark);
             prop.rollback_to(top.prop_mark);
@@ -405,7 +410,7 @@ fn run_fixing_descent(
                     tr_ref,
                     prop_ref,
                     walk,
-                ) {
+                )? {
                     FixStep::Holds => {
                         scope.commit();
                         let tail: Vec<i64> = rest.collect();
@@ -431,7 +436,7 @@ fn run_fixing_descent(
                     FixStep::Expired => {
                         scope.rollback_and_record(walk.frame.clock_mut());
                         rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
-                        return Descent::Stopped;
+                        return Ok(Descent::Stopped);
                     }
                 }
             }
@@ -440,9 +445,9 @@ fn run_fixing_descent(
             }
         }
         if !resumed {
-            return Descent::Exhausted { deeper };
+            return Ok(Descent::Exhausted { deeper });
         }
     }
 
-    Descent::Complete
+    Ok(Descent::Complete)
 }

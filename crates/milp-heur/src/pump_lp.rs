@@ -178,6 +178,8 @@ impl ProjectionLp {
     /// Rewinds simplex column bounds back to `mark`, keeping the interior session synchronized.
     pub fn undo(&mut self, mark: ProjectionMark) -> Result<(), session::SessionError> {
         if let Err(err) = undo_simplex(&mut self.simplex, mark.base) {
+            // Only an invariant failure may have partially mutated `self.simplex`;
+            // `Stale` and `Foreign` marks are rejected before touching the trail.
             if matches!(
                 err,
                 session::SessionError::Trail {
@@ -369,104 +371,95 @@ impl ProjectionLp {
             )?;
         }
 
-        if has_active_bounded_non_bin && let Some(ref mut interior) = self.interior {
-            let mark = interior.simplex.mark();
-            let mut terms: Vec<(simplex_model::column::Id, i64)> =
-                Vec::with_capacity(interior.orig_col_map.len().saturating_mul(2));
+        if has_active_bounded_non_bin && self.interior.is_some() {
+            let base_simplex = &self.simplex;
+            let base_col_map = &self.lowered.col_map;
+            let lp_policy = self.lp_policy;
+            let proj_work_cap = self.projection_work_cap;
+            return interior::run_with_interior_mark(&mut self.interior, |interior| {
+                let mut terms: Vec<(simplex_model::column::Id, i64)> =
+                    Vec::with_capacity(interior.orig_col_map.len().saturating_mul(2));
 
-            for (col_slot, spec) in proj.km.columns().iter().enumerate() {
-                let Some(&sid) = interior.orig_col_map.get(col_slot) else {
-                    continue;
-                };
-                let (live_lo, live_hi) =
-                    live_col_bounds(&self.simplex, &self.lowered.col_map, col_slot, spec);
-                let orig_c = proj.obj_coeffs.get(col_slot).copied().unwrap_or(0.0);
-                let mut coeff_f = alpha * (orig_c / safe_norm) * PROJ_WEIGHT_SCALE;
-                let active = proj.active_mask.get(col_slot).copied().unwrap_or(false);
-                let is_active_int = is_l1_active_int(spec, active, proj.locks, dist_w);
-                let t_v = verify::clamp_i64_to_box(
-                    live_lo,
-                    live_hi,
-                    proj.target.get(col_slot).copied().unwrap_or(0),
-                );
+                for (col_slot, spec) in proj.km.columns().iter().enumerate() {
+                    let Some(&sid) = interior.orig_col_map.get(col_slot) else {
+                        continue;
+                    };
+                    let (live_lo, live_hi) =
+                        live_col_bounds(base_simplex, base_col_map, col_slot, spec);
+                    let orig_c = proj.obj_coeffs.get(col_slot).copied().unwrap_or(0.0);
+                    let mut coeff_f = alpha * (orig_c / safe_norm) * PROJ_WEIGHT_SCALE;
+                    let active = proj.active_mask.get(col_slot).copied().unwrap_or(false);
+                    let is_active_int = is_l1_active_int(spec, active, proj.locks, dist_w);
+                    let t_v = verify::clamp_i64_to_box(
+                        live_lo,
+                        live_hi,
+                        proj.target.get(col_slot).copied().unwrap_or(0),
+                    );
 
-                if let Some(pair) = interior.pairs.get(col_slot).copied().flatten() {
-                    if interior
-                        .simplex
-                        .tighten(pair.target_col, domain::Side::Lower, t_v)
-                        .is_err()
-                        || interior
+                    if let Some(pair) = interior.pairs.get(col_slot).copied().flatten() {
+                        if interior
                             .simplex
-                            .tighten(pair.target_col, domain::Side::Upper, t_v)
+                            .tighten(pair.target_col, domain::Side::Lower, t_v)
                             .is_err()
-                    {
-                        undo_simplex(&mut interior.simplex, mark)?;
-                        return Ok(None);
-                    }
-                    if is_active_int {
-                        match (live_lo.finite(), live_hi.finite()) {
-                            (Some(lo), Some(hi)) if lo >= hi => {}
-                            (Some(lo), _) if t_v <= lo => {
-                                coeff_f += dist_w * PROJ_WEIGHT_SCALE;
-                            }
-                            (_, Some(hi)) if t_v >= hi => {
-                                coeff_f -= dist_w * PROJ_WEIGHT_SCALE;
-                            }
-                            _ => {
-                                let d_coeff = verify::round_f64_in_box(
-                                    obj_lo,
-                                    obj_hi,
-                                    dist_w * PROJ_WEIGHT_SCALE,
-                                );
-                                if d_coeff != 0 {
-                                    terms.push((pair.dist_col, d_coeff));
+                            || interior
+                                .simplex
+                                .tighten(pair.target_col, domain::Side::Upper, t_v)
+                                .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        if is_active_int {
+                            match (live_lo.finite(), live_hi.finite()) {
+                                (Some(lo), Some(hi)) if lo >= hi => {}
+                                (Some(lo), _) if t_v <= lo => {
+                                    coeff_f += dist_w * PROJ_WEIGHT_SCALE;
+                                }
+                                (_, Some(hi)) if t_v >= hi => {
+                                    coeff_f -= dist_w * PROJ_WEIGHT_SCALE;
+                                }
+                                _ => {
+                                    let d_coeff = verify::round_f64_in_box(
+                                        obj_lo,
+                                        obj_hi,
+                                        dist_w * PROJ_WEIGHT_SCALE,
+                                    );
+                                    if d_coeff != 0 {
+                                        terms.push((pair.dist_col, d_coeff));
+                                    }
                                 }
                             }
                         }
+                    } else if is_active_int {
+                        coeff_f += dist_w
+                            * linear_orientation(
+                                live_lo,
+                                live_hi,
+                                t_v,
+                                proj.prev_lp.get(col_slot).copied(),
+                            )
+                            * PROJ_WEIGHT_SCALE;
                     }
-                } else if is_active_int {
-                    coeff_f += dist_w
-                        * linear_orientation(
-                            live_lo,
-                            live_hi,
-                            t_v,
-                            proj.prev_lp.get(col_slot).copied(),
-                        )
-                        * PROJ_WEIGHT_SCALE;
+
+                    let clamped = verify::round_f64_in_box(obj_lo, obj_hi, coeff_f);
+                    if clamped != 0 {
+                        terms.push((sid, clamped));
+                    }
                 }
 
-                let clamped = verify::round_f64_in_box(obj_lo, obj_hi, coeff_f);
-                if clamped != 0 {
-                    terms.push((sid, clamped));
+                let simplex_terms = simplex_model::term::Terms::from_values(terms)?;
+                if interior.simplex.replace_objective(simplex_terms).is_err() {
+                    return Ok(None);
                 }
-            }
 
-            let simplex_terms = simplex_model::term::Terms::from_values(terms)
-                .map_err(direct::DirectError::from)?;
-            if interior.simplex.replace_objective(simplex_terms).is_err() {
-                undo_simplex(&mut interior.simplex, mark)?;
-                return Ok(None);
-            }
-
-            let req =
-                projection_solve_request(max_pivots, self.lp_policy, self.projection_work_cap);
-            let out_res = interior
-                .simplex
-                .solve_with_clock(req, cancel, clock)
-                .map_err(direct::DirectError::from);
-            let out = match out_res {
-                Ok(out) => out,
-                Err(err) => {
-                    return Err(resolve_interior_unwind(
-                        err,
-                        undo_simplex(&mut interior.simplex, mark),
-                    ));
-                }
-            };
-            let action = classify_outcome(&interior.orig_col_map, out);
-            let res = finish_primal_extract(&interior.orig_col_map, &interior.simplex, action);
-            undo_simplex(&mut interior.simplex, mark)?;
-            return Ok(res);
+                let req = projection_solve_request(max_pivots, lp_policy, proj_work_cap);
+                let out = interior.simplex.solve_with_clock(req, cancel, clock)?;
+                let action = classify_outcome(&interior.orig_col_map, out);
+                Ok(finish_primal_extract(
+                    &interior.orig_col_map,
+                    &interior.simplex,
+                    action,
+                ))
+            });
         }
 
         let mut terms: Vec<(simplex_model::column::Id, i64)> =
@@ -1463,7 +1456,7 @@ mod tests {
         assert!(lp1.interior.is_some());
         assert!(lp2.interior.is_some());
 
-        // A foreign base mark must leave lp1 and its interior session untouched.
+        // A foreign base mark is rejected before mutating `self.simplex`, so interior stays live.
         let foreign = lp2.mark();
         let err_base = lp1.undo(foreign).expect_err("foreign base");
         assert!(matches!(
@@ -1613,5 +1606,107 @@ mod tests {
                 .bounds(milp_simplex::bound::Target::Column(int_x0_sid)),
             Some(milp_core::domain::Bounds::new(0, 8).expect("pre-call interior"))
         );
+    }
+
+    #[test]
+    fn undo_keeps_interior_on_stale_base_mark_and_unwinds_on_early_error() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(4_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 5_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut lp = super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp");
+        let proj_obj = super::ProjectionObjective {
+            km: &km,
+            target: &[5, 5],
+            prev_lp: &[5.0, 5.0],
+            active_mask: &[true, true],
+            locks: None,
+            alpha_ppm: 0,
+            obj_coeffs: &[5.0, 1.0],
+            obj_norm: 5.1,
+        };
+        let _ = lp
+            .solve_projection(proj_obj, 128, None, &mut clk)
+            .expect("proj");
+        assert!(lp.interior.is_some());
+
+        // Early error inside `run_with_interior_mark` must unwind tightened target_col bounds.
+        let (target_col, orig_sid) = {
+            let int = lp.interior.as_ref().expect("int");
+            let pair = int
+                .pairs
+                .first()
+                .copied()
+                .flatten()
+                .expect("pair for bounded non-binary x0");
+            let sid = int.orig_col_map.first().copied().expect("x0 sid");
+            (pair.target_col, sid)
+        };
+        let root_target_bounds = lp
+            .interior
+            .as_ref()
+            .expect("int")
+            .simplex
+            .bounds(milp_simplex::bound::Target::Column(target_col))
+            .expect("target bounds");
+        let err = super::interior::run_with_interior_mark(&mut lp.interior, |interior| {
+            let _ = interior
+                .simplex
+                .tighten(target_col, milp_core::domain::Side::Lower, 5)
+                .expect("lo");
+            let _ = interior
+                .simplex
+                .tighten(target_col, milp_core::domain::Side::Upper, 5)
+                .expect("hi");
+            let _ = milp_simplex::model::term::Terms::from_values(vec![
+                (orig_sid, 1_i64),
+                (orig_sid, 2_i64),
+            ])?;
+            Ok(None)
+        })
+        .expect_err("duplicate term must fail");
+        assert!(matches!(err, heur::HeurError::LpDirect(_)));
+        assert_eq!(
+            lp.interior
+                .as_ref()
+                .expect("int")
+                .simplex
+                .bounds(milp_simplex::bound::Target::Column(target_col)),
+            Some(root_target_bounds),
+            "target_col bounds leaked across early error"
+        );
+
+        // Stale base mark is rejected before mutating `self.simplex`, so interior stays live.
+        let m0 = lp.mark();
+        lp.tighten_column_bounds(
+            x0,
+            milp_core::domain::Endpoint::Finite(3),
+            milp_core::domain::Endpoint::Finite(7),
+        )
+        .expect("tighten");
+        let stale = lp.mark();
+        lp.undo(m0).expect("rewind to m0");
+        let _ = lp
+            .solve_projection(proj_obj, 128, None, &mut clk)
+            .expect("rebuild interior");
+        assert!(lp.interior.is_some());
+        let stale_err = lp.undo(stale).expect_err("stale mark must fail");
+        assert!(super::is_fatal_trail_error(&stale_err));
+        assert!(lp.interior.is_some());
     }
 }

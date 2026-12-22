@@ -2242,4 +2242,79 @@ mod tests {
             fresh_clk.spent_sub_ticks()
         );
     }
+
+    #[test]
+    fn insert_and_score_candidate_compares_lexicographic_rank_across_level_transitions() {
+        use milp_exact::number;
+
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0_i64, 20_i64).expect("x");
+        let y = b.add_integer(0_i64, 20_i64).expect("y");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(y, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl1");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let m = metrics::Metrics::default();
+        let mut suite = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        let mk_req = |slot| super::SuiteStageRequest {
+            stage: heur::ExecutionStage::Root,
+            model: &km,
+            relaxation: None,
+            structure: None,
+            regime: regime::SearchRegime::default(),
+            metrics: &m,
+            stage_budget_sub_ticks: None,
+            cancel: None,
+            selected_rules: None,
+            active_slot: slot,
+            sub_presolver: None,
+            sub_solver: None,
+        };
+        let mk_cand = |xv: i64, yv: i64, obj: i64| heur::PrimalCandidate {
+            values: vec![number::Rational::from(xv), number::Rational::from(yv)],
+            objective: number::Rational::from(obj),
+            source: heur::CandidateSource::Rounding,
+            rule: Some(heur::RuleFamily::Rounding),
+        };
+
+        // First incumbent scores 1.0 even when `active_slot >= rank_objectives.len()`.
+        let (ins0, imp0, frac0) = suite.insert_and_score_candidate(&mk_req(9), mk_cand(10, 5, 10));
+        assert!(ins0 && imp0);
+        assert_eq!(frac0, 1.0);
+
+        // Insert (12, 1) while active_slot = 1 (candidate.objective = 1 < 10, but lex worse).
+        suite.set_dual_bound(Some(2.0));
+        let (ins1, imp1, frac1) = suite.insert_and_score_candidate(&mk_req(1), mk_cand(12, 1, 1));
+        assert!(ins1);
+        assert!(!imp1);
+        assert_eq!(frac1, 0.0);
+
+        // Insert (10, 3) while active_slot = 1 (ties level 0, improves level 1 from 5 -> 3):
+        // first differing level matches active_slot = 1, so dual_bound = 2.0 applies -> 2 / 3.
+        let (ins2, imp2, frac2) = suite.insert_and_score_candidate(&mk_req(1), mk_cand(10, 3, 3));
+        assert!(ins2);
+        assert!(imp2);
+        assert!((frac2 - (2.0 / 3.0)).abs() < 1e-9);
+
+        // Insert (8, 4) while active_slot = 1 (improves level 0 from 10 -> 8, worsens level 1):
+        // first differing level is 0 != active_slot, so active_slot dual_bound is ignored -> 0.2.
+        let (ins3, imp3, frac3) = suite.insert_and_score_candidate(&mk_req(1), mk_cand(8, 4, 4));
+        assert!(ins3);
+        assert!(imp3);
+        assert!((frac3 - 0.2).abs() < 1e-9);
+    }
 }

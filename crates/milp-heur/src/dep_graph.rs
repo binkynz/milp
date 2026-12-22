@@ -433,7 +433,7 @@ pub(crate) fn run_dep_graph_in_suite(
             return Ok(verify::completion_stage::RuleOutcome::None);
         }
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };

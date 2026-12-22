@@ -1300,7 +1300,8 @@ fn order_loop_flushes_pending_rollback_work_on_budget_expired_and_unwind_exits()
         fix_counter: &mut fix_counter,
     };
     let mut obs = TestObserver::default();
-    let _ = super::order_loop::run_fixing_order_loop(&env, &mut state, &mut obs, None, &mut clk);
+    let _ = super::order_loop::run_fixing_order_loop(&env, &mut state, &mut obs, None, &mut clk)
+        .expect("order loop ok");
     let prop_after = clk.family_count(clock::CounterFamily::Propagation);
     let scan_after = clk.family_count(clock::CounterFamily::Scan);
     prop.record_pending_work(&mut clk);
@@ -1371,7 +1372,8 @@ fn order_loop_flushes_pending_rollback_work_on_budget_expired_and_unwind_exits()
     };
     let mut obs2 = TestObserver::default();
     let res2 =
-        super::order_loop::run_fixing_order_loop(&env2, &mut state2, &mut obs2, None, &mut clk2);
+        super::order_loop::run_fixing_order_loop(&env2, &mut state2, &mut obs2, None, &mut clk2)
+            .expect("order loop ok");
     assert!(
         res2.backtracks >= 1,
         "expected at least one stack unwind, got {}",

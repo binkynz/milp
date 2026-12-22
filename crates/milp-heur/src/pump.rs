@@ -129,7 +129,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
     let mut trial_trail = if opts.local_boxes.is_some() {
         let Some(fresh) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -312,7 +312,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             Some(t) => t,
             None => {
                 let Some(fresh) =
-                    verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                    verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
                 else {
                     return Ok(verify::completion_stage::RuleOutcome::None);
                 };
@@ -366,7 +366,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     }
                     let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
                     else {
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     };

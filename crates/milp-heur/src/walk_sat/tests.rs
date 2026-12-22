@@ -1773,9 +1773,19 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let improved = pass::verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
-            .expect("ok")
-            .expect("feasible point");
+        let improved = match pass::verify_then_complete_outcome(
+            &km,
+            &vals,
+            &lp_pol,
+            target,
+            None,
+            f.clock_mut(),
+        )
+        .expect("ok")
+        {
+            crate::verify::CompletionOutcome::Candidate(c) => c,
+            other => panic!("expected feasible point, got {other:?}"),
+        };
         let _ = f.finish();
         assert_eq!(
             improved.objective,
@@ -1786,9 +1796,19 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame_sub_ticks(1);
-        let direct = pass::verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
-            .expect("ok")
-            .expect("certified without completion");
+        let direct = match pass::verify_then_complete_outcome(
+            &km,
+            &vals,
+            &lp_pol,
+            target,
+            None,
+            f.clock_mut(),
+        )
+        .expect("ok")
+        {
+            crate::verify::CompletionOutcome::Candidate(c) => c,
+            other => panic!("expected certified without completion, got {other:?}"),
+        };
         let _ = f.finish();
         assert_eq!(direct.objective, milp_exact::number::Rational::from(5_i64));
         assert_eq!(clk.family_count(clock::CounterFamily::Engine), 0, "n={n}");
@@ -1801,10 +1821,19 @@ fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-        let completed =
-            pass::verify_then_complete(&km, &short, &lp_pol, target, None, f.clock_mut())
-                .expect("ok")
-                .expect("LP completion repairs the continuous part");
+        let completed = match pass::verify_then_complete_outcome(
+            &km,
+            &short,
+            &lp_pol,
+            target,
+            None,
+            f.clock_mut(),
+        )
+        .expect("ok")
+        {
+            crate::verify::CompletionOutcome::Candidate(c) => c,
+            other => panic!("expected LP completion repair, got {other:?}"),
+        };
         let _ = f.finish();
         assert_eq!(
             completed.objective,
@@ -2041,6 +2070,105 @@ fn failed_completion_policy_ends_or_continues_the_pass_across_ladder() {
         // The memo records failed completions only: the zero seed, then the success.
         assert_eq!(run(pass::FailedCompletion::Perturb), (true, 1), "n={n}");
     }
+}
+
+#[test]
+fn budget_expired_mixed_integer_skeleton_is_not_blacklisted() {
+    let n = 64_usize;
+    let mut b = problem::builder::Builder::new();
+    let y = b.add_binary().expect("y");
+    let cs: Vec<_> = (0..n)
+        .map(|_| b.add_continuous(0_i64, 1_000_i64).expect("c"))
+        .collect();
+    // Coupled continuous chain anchored by y=1 so the reduced LP requires simplex pivots.
+    for i in 0..n {
+        if let (Some(&ci), Some(&cn)) = (cs.get(i), cs.get((i + 1) % n)) {
+            let rhs = if i + 1 == n { -((n as i64) - 1) } else { 1_i64 };
+            b.add_linear(
+                [(ci, 1_i64), (cn, -1_i64), (y, -rhs)],
+                problem::scalar::LinearRange::ge(0_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(i).unwrap_or(0),
+                )),
+            )
+            .expect("chain");
+        }
+    }
+    if let Some(&last) = cs.last() {
+        b.add_linear(
+            [(last, 1_i64), (y, -1_i64)],
+            problem::scalar::LinearRange::ge(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1_000)),
+        )
+        .expect("anchor");
+    }
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        cs.iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1))),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let boxes = model_boxes(&km);
+    let obj = vec![0_i64; km.num_cols()];
+    // y = 1, all continuous columns = 0: pure-integer rows hold, full point is infeasible,
+    // and completing the continuous chain requires far more than 1 tick.
+    let mut seed = vec![0_i64; km.num_cols()];
+    if let Some(y0) = seed.first_mut() {
+        *y0 = 1;
+    }
+    let mut tight_lp_pol = policy::LpBridgePolicy::default();
+    tight_lp_pol.node_work_cap = policy::DetBudget::from_ticks(1);
+    tight_lp_pol.max_node_pivots =
+        policy::PositiveCount::new(1, "max_node_pivots").expect("1 pivot");
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let st = structure::Structure::extract_from_model(&km, &mut clk);
+    let ctx = pass::WalkPassContext {
+        km: &km,
+        st: &st,
+        active_slot: 0,
+        boxes: &boxes,
+        obj_coeffs: &obj,
+        cfg: super::WalkSatConfig::default(),
+        row_mode: row_eval::RowFilterMode::WidenedContinuous,
+        pass_cap_sub_ticks: clock::DetClock::work_units_to_sub_ticks(1_048_576),
+        has_completion_reserve: true,
+        rng_salt: 0,
+        on_failed_completion: pass::FailedCompletion::EndPass,
+    };
+    let completion = pass::InLoopCompletion {
+        lp_policy: &tight_lp_pol,
+        source: crate::CandidateSource::Rounding,
+        rule: Some(crate::RuleFamily::FeasibilityJump),
+        active_slot: 0,
+    };
+    let mut memo = guard::RunMemo::default();
+    let outcome = pass::run_walk_sat_pass_with_completion(
+        &ctx,
+        seed.clone(),
+        Some(completion),
+        &mut memo,
+        None,
+        &mut clk,
+    )
+    .expect("pass ok");
+    let skel_hash = crate::verify::check::hash_int_columns(&km, &seed);
+    assert!(
+        !memo.tried_int_hashes.contains(&skel_hash),
+        "budget-expired skeleton must not be blacklisted in tried_int_hashes"
+    );
+    assert!(memo.deferred_int_hashes.contains(&skel_hash));
+    assert_eq!(memo.deferred_skeletons.len(), 1);
+    assert!(matches!(outcome, pass::WalkPassOutcome::Skeleton(_)));
+    assert!(super::first_try(
+        &km,
+        &seed,
+        &mut memo.tried_int_hashes,
+        &mut clk
+    ));
 }
 
 #[test]
@@ -2499,4 +2627,220 @@ fn choose_best_seed_and_lp_free_pass_respect_local_boxes() {
     );
     let _ = f4.finish();
     assert_eq!(lp_free_dup, None);
+}
+
+#[test]
+fn run_memo_caps_and_deduplicates_deferred_skeletons() {
+    let mut memo = guard::RunMemo::default();
+    let total = guard::MAX_DEFERRED_SKELETONS.saturating_add(10);
+    for i in 0..total {
+        let h = u64::try_from(i).unwrap_or(0);
+        assert!(guard::record_deferred(
+            &mut memo.deferred_int_hashes,
+            &mut memo.deferred_skeletons,
+            h,
+            vec![i64::try_from(i).unwrap_or(0)],
+        ));
+        assert!(!guard::record_deferred(
+            &mut memo.deferred_int_hashes,
+            &mut memo.deferred_skeletons,
+            h,
+            vec![-1],
+        ));
+    }
+    assert_eq!(memo.deferred_int_hashes.len(), total);
+    assert_eq!(memo.deferred_skeletons.len(), guard::MAX_DEFERRED_SKELETONS);
+    assert_eq!(memo.deferred_skeletons.first(), Some(&(0, vec![0])));
+    let last_idx = guard::MAX_DEFERRED_SKELETONS.saturating_sub(1);
+    assert_eq!(
+        memo.deferred_skeletons.last(),
+        Some(&(
+            u64::try_from(last_idx).unwrap_or(0),
+            vec![i64::try_from(last_idx).unwrap_or(0)],
+        ))
+    );
+}
+
+#[test]
+fn record_skeleton_outcome_removes_undecided_hash_from_tried_set() {
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().expect("x0");
+    let c0 = b.add_continuous(0_i64, 10_i64).expect("c0");
+    b.add_linear(
+        [(x0, 1_i64), (c0, -1_i64)],
+        problem::scalar::LinearRange::le(0_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .expect("r0");
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let vals = vec![1_i64, 0_i64];
+    let skel_hash = verify::check::hash_int_columns(&km, &vals);
+    let mut memo = guard::RunMemo::default();
+    memo.tried_int_hashes.insert(skel_hash);
+    let mut pending = Vec::new();
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let target = verify::completion_stage::CompletionTarget::new(
+        crate::CandidateSource::Rounding,
+        Some(crate::RuleFamily::FeasibilityJump),
+        false,
+        0,
+    );
+
+    let cand = pass::record_skeleton_outcome(
+        &km,
+        vals.clone(),
+        target,
+        (verify::completion_stage::RuleOutcome::None, true),
+        &mut memo,
+        &mut pending,
+        &mut clk,
+    );
+    assert!(cand.is_none());
+    assert!(!memo.tried_int_hashes.contains(&skel_hash));
+    assert!(memo.deferred_int_hashes.contains(&skel_hash));
+    assert!(memo.deferred_skeletons.is_empty());
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending.first().map(|s| s.values.as_slice()),
+        Some(&vals[..])
+    );
+
+    // Repeating the same undecided hash must not duplicate the pending skeleton entry.
+    let dup = pass::record_skeleton_outcome(
+        &km,
+        vals,
+        target,
+        (verify::completion_stage::RuleOutcome::None, true),
+        &mut memo,
+        &mut pending,
+        &mut clk,
+    );
+    assert!(dup.is_none());
+    assert_eq!(memo.deferred_int_hashes.len(), 1);
+    assert!(memo.deferred_skeletons.is_empty());
+    assert_eq!(pending.len(), 1);
+}
+
+#[test]
+fn run_walk_sat_inner_promotes_deferred_skeletons_when_pass_ends_idle() {
+    let n = 64_usize;
+    let mut b = problem::builder::Builder::new();
+    let y0 = b.add_binary().expect("y0");
+    let y1 = b.add_binary().expect("y1");
+    let cs: Vec<_> = (0..n)
+        .map(|_| b.add_continuous(0_i64, 1_000_i64).expect("c"))
+        .collect();
+    b.add_linear(
+        [(y0, 1_i64), (y1, 1_i64)],
+        problem::scalar::LinearRange::eq(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(999)),
+    )
+    .expect("eq");
+    // Coupled continuous chain anchored by y0 + y1 so every integer-feasible (y0, y1)
+    // requires many simplex pivots and expires under a 1-tick LP completion cap.
+    for i in 0..n {
+        if let (Some(&ci), Some(&cn)) = (cs.get(i), cs.get((i + 1) % n)) {
+            let rhs = if i + 1 == n { -((n as i64) - 1) } else { 1_i64 };
+            b.add_linear(
+                [(ci, 1_i64), (cn, -1_i64), (y0, -rhs), (y1, -rhs)],
+                problem::scalar::LinearRange::ge(0_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(i).unwrap_or(0),
+                )),
+            )
+            .expect("chain");
+        }
+    }
+    if let Some(&last) = cs.last() {
+        b.add_linear(
+            [(last, 1_i64), (y0, -1_i64), (y1, -1_i64)],
+            problem::scalar::LinearRange::ge(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1_000)),
+        )
+        .expect("anchor");
+    }
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        cs.iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1))),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .expect("obj");
+    let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+    let mut seed = vec![0_i64; km.num_cols()];
+    if let Some(slot) = seed.first_mut() {
+        *slot = 1;
+    }
+    let mut tight_lp_pol = policy::LpBridgePolicy::default();
+    tight_lp_pol.node_work_cap = policy::DetBudget::from_ticks(1);
+    tight_lp_pol.max_node_pivots =
+        policy::PositiveCount::new(1, "max_node_pivots").expect("1 pivot");
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let opts = super::WalkSatSuiteOpts {
+        cfg: super::WalkSatConfig {
+            mode: super::WalkSatMode::Cutoff {
+                target_objective: 1_000_000,
+            },
+            ..Default::default()
+        },
+        local_boxes: None,
+        defer_completion: false,
+        active_slot: 0,
+        pre_lp_seed: None,
+    };
+    let out = super::run_walk_sat_inner(
+        &km,
+        None,
+        super::WalkSatSeed::Explicit(seed.clone()),
+        &tight_lp_pol,
+        opts,
+        None,
+        &mut clk,
+    )
+    .expect("run_walk_sat_inner ok");
+    let verify::completion_stage::RuleOutcome::PendingSkeletons(skels) = out else {
+        panic!("expected promoted PendingSkeletons from deferred_skeletons, got {out:?}");
+    };
+    assert!(!skels.is_empty());
+    assert!(skels.len() <= guard::MAX_DEFERRED_SKELETONS);
+    let mut seen_hashes = std::collections::BTreeSet::new();
+    for s in &skels {
+        assert_eq!(s.values.len(), km.num_cols());
+        assert_eq!(s.active_slot, 0);
+        assert_eq!(
+            s.values.first().copied().unwrap_or(0) + s.values.get(1).copied().unwrap_or(0),
+            1
+        );
+        assert!(seen_hashes.insert(verify::check::hash_int_columns(&km, &s.values)));
+    }
+
+    // Replaying with the same seed and clock yields identical promoted skeletons.
+    let mut clk2 = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let out2 = super::run_walk_sat_inner(
+        &km,
+        None,
+        super::WalkSatSeed::Explicit(seed),
+        &tight_lp_pol,
+        super::WalkSatSuiteOpts {
+            cfg: super::WalkSatConfig {
+                mode: super::WalkSatMode::Cutoff {
+                    target_objective: 1_000_000,
+                },
+                ..Default::default()
+            },
+            local_boxes: None,
+            defer_completion: false,
+            active_slot: 0,
+            pre_lp_seed: None,
+        },
+        None,
+        &mut clk2,
+    )
+    .expect("replay ok");
+    let verify::completion_stage::RuleOutcome::PendingSkeletons(skels2) = out2 else {
+        panic!("expected identical PendingSkeletons on replay, got {out2:?}");
+    };
+    assert_eq!(skels2, skels);
 }

@@ -98,6 +98,7 @@ impl super::HeurSuite {
             let comp_mark = crate::adapter::context::HeurClockMark::start(clock);
             let mut comp_frame = clock.push_frame_sub_ticks(comp_cap);
             let mut best_comp: Option<heur::PrimalCandidate> = None;
+            let mut best_comp_rank = None;
             let mut live_lp = live_lp;
             for (skel, warm, invested) in attempts {
                 let overhead = verify::completion_stage::completion_overhead_sub_ticks(
@@ -151,15 +152,14 @@ impl super::HeurSuite {
                         invested_sub_ticks: invested.saturating_add(attempt_spent),
                     });
                 }
-                let skel_res = attempt.candidate;
-                if let Some(c) = skel_res
-                    && best_comp
-                        .as_ref()
-                        .is_none_or(|prev| c.objective < prev.objective)
-                {
-                    best_comp = Some(c);
-                    if !cfg.had_incumbent {
-                        break;
+                if let Some(c) = attempt.candidate {
+                    let cand_rank = verify::evaluate_all_objectives(req.model, &c.values);
+                    if best_comp_rank.as_ref().is_none_or(|prev| cand_rank < *prev) {
+                        best_comp = Some(c);
+                        best_comp_rank = Some(cand_rank);
+                        if !cfg.had_incumbent {
+                            break;
+                        }
                     }
                 }
             }
@@ -364,18 +364,9 @@ impl super::HeurSuite {
             heur::HeurOutcome::Multiple(mut list) => list.pop(),
             heur::HeurOutcome::NoCandidate => None,
         };
-        let jump_prev_best = self.pool.best().map(|e| e.candidate.objective.clone());
         let (jump_outcome, jump_frac) = if let Some(jc) = jump_cand {
-            let jump_improved = jump_prev_best
-                .as_ref()
-                .is_none_or(|prev| jc.objective < *prev);
-            if self.pool.insert(req.model, jc.clone()) && jump_improved {
-                let frac = scheduler::compute_improvement_frac_and_ppm(
-                    jump_prev_best.as_ref(),
-                    &jc.objective,
-                    self.lp_ctx.dual_bound,
-                )
-                .0;
+            let (inserted, jump_improved, frac) = self.insert_and_score_candidate(req, jc.clone());
+            if inserted && jump_improved {
                 discovered.push(jc);
                 (scheduler::IncumbentOutcome::FoundIncumbent, frac)
             } else {
@@ -400,5 +391,50 @@ impl super::HeurSuite {
         }
 
         Ok(())
+    }
+
+    /// Inserts `cand` into the pool and reports `(inserted, improved_best, gap_closed_frac)`
+    /// using full lexicographic `rank_objectives` comparisons across active objective levels.
+    pub(super) fn insert_and_score_candidate(
+        &mut self,
+        req: &super::SuiteStageRequest<'_>,
+        cand: heur::PrimalCandidate,
+    ) -> (bool, bool, f64) {
+        let prev_best_rank = self.pool.best().map(|e| e.rank_objectives.clone());
+        let inserted = self.pool.insert(req.model, cand);
+        if !inserted {
+            return (false, false, 0.0);
+        }
+        let Some(new_best) = self.pool.best() else {
+            return (true, false, 0.0);
+        };
+        let improved_best = prev_best_rank
+            .as_ref()
+            .is_none_or(|prev| new_best.rank_objectives < *prev);
+        let gap_closed_frac = if !improved_best {
+            0.0
+        } else if let Some(prev) = prev_best_rank.as_ref() {
+            let first_diff = prev
+                .iter()
+                .zip(new_best.rank_objectives.iter())
+                .enumerate()
+                .find_map(|(slot, (old_v, new_v))| {
+                    (new_v != old_v).then_some((slot, old_v, new_v))
+                });
+            match first_diff {
+                Some((slot, old_v, new_v)) => {
+                    // Only apply the LP dual bound when the improved lex level matches `active_slot`.
+                    let dual = (slot == req.active_slot)
+                        .then_some(self.lp_ctx.dual_bound)
+                        .flatten();
+                    scheduler::compute_improvement_frac_and_ppm(Some(old_v), new_v, dual).0
+                }
+                None => 0.0,
+            }
+        } else {
+            1.0
+        };
+
+        (true, improved_best, gap_closed_frac)
     }
 }

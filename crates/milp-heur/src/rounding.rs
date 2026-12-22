@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, domain, invariant, problem, space};
 use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
 
@@ -147,7 +147,7 @@ pub(crate) fn run_rounding_in_suite(
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(finish_rounding_outcome(best, skeletons));
         };
@@ -172,7 +172,7 @@ pub(crate) fn run_rounding_in_suite(
                 propagation::PropagateOutcome::Consistent { .. } => true,
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
                     let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)
+                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
                     else {
                         return Ok(finish_rounding_outcome(best, skeletons));
                     };
@@ -279,7 +279,7 @@ pub(crate) fn run_rounding_in_suite(
             &mut vals,
             cancel,
             mode_clk,
-        );
+        )?;
         total_prop_spent_sub_ticks = total_prop_spent_sub_ticks.saturating_add(
             mode_clk
                 .view()
@@ -395,7 +395,7 @@ fn round_mode_columns(
     vals: &mut [i64],
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> bool {
+) -> Result<bool, invariant::Error> {
     let mut prop_spent_sub_ticks = 0_u64;
     let mut prop_active = ctx.initial_prop_ok;
     clock.record(
@@ -404,7 +404,7 @@ fn round_mode_columns(
     );
     for (order_idx, &(_, col)) in ctx.order.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) {
-            return false;
+            return Ok(false);
         }
         if clock.is_frame_expired() {
             for &(_, rem_col) in ctx.order.get(order_idx..).unwrap_or(&[]) {
@@ -423,7 +423,7 @@ fn round_mode_columns(
                     *target = pick_rounding_target(&cbox, rx, obj_c, locks, ctx.mode);
                 }
             }
-            return true;
+            return Ok(true);
         }
 
         let Some(spec) = ctx.km.columns().get(col) else {
@@ -472,18 +472,26 @@ fn round_mode_columns(
             }
             let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
             let ok_lo = try_val == lo
-                || scope.trail_mut().push_decision(trail::Literal {
-                    column: spec.id,
-                    side: domain::Side::Lower,
-                    value: try_val,
-                }) != Ok(trail::TightenOutcome::Conflict);
+                || verify::push_decision_checked(
+                    scope.trail_mut(),
+                    trail::Literal {
+                        column: spec.id,
+                        side: domain::Side::Lower,
+                        value: try_val,
+                    },
+                    &"rounding::push_decision::lower",
+                )?;
             let ok_hi = ok_lo
                 && (try_val == hi
-                    || scope.trail_mut().push_decision(trail::Literal {
-                        column: spec.id,
-                        side: domain::Side::Upper,
-                        value: try_val,
-                    }) != Ok(trail::TightenOutcome::Conflict));
+                    || verify::push_decision_checked(
+                        scope.trail_mut(),
+                        trail::Literal {
+                            column: spec.id,
+                            side: domain::Side::Upper,
+                            value: try_val,
+                        },
+                        &"rounding::push_decision::upper",
+                    )?);
 
             if ok_hi {
                 let rem_prop = ctx
@@ -522,7 +530,7 @@ fn round_mode_columns(
         }
     }
 
-    true
+    Ok(true)
 }
 
 fn rounding_prop_budget_sub_ticks(
@@ -828,7 +836,8 @@ mod tests {
             &mut vals,
             None,
             frame.clock_mut(),
-        );
+        )
+        .expect("round_mode_columns ok");
         assert!(completed);
         assert_eq!(vals.get(0..3), Some(&[1_i64, 1_i64, 0_i64][..]));
 
@@ -1132,7 +1141,8 @@ mod tests {
             &mut vals,
             None,
             frame.clock_mut(),
-        );
+        )
+        .expect("round_mode_columns ok");
         assert!(completed);
 
         let prop_after = frame

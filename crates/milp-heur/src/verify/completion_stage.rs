@@ -1,10 +1,12 @@
 //! Pending integer skeleton staging, setup work accounting, and budgeted LP completion.
 
+mod working;
+
 use std::sync::Arc;
 
 use num_traits::Zero as _;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, invariant, problem};
 use milp_model::kernel::{model, propagation, trail};
 use milp_model::lp_bridge::{completion, session};
 use milp_model::policy;
@@ -201,35 +203,38 @@ pub(crate) fn try_clone_root_propagation(
 }
 
 /// Initializes a [`trail::Trail`] from `km`, tightening bounds from `local_boxes`
-/// when supplied (returning `None` if local bounds cross).
-#[must_use]
+/// when supplied (returning `Ok(None)` if local bounds cross, or `Err` on trail error).
 pub(crate) fn trail_from_model_and_boxes(
     km: &model::Model,
     local_boxes: Option<&[trail::ColBox]>,
-) -> Option<trail::Trail> {
+) -> Result<Option<trail::Trail>, invariant::Error> {
     let mut t = trail::Trail::from_model(km);
     if let Some(boxes) = local_boxes {
         for (spec, cbox) in km.columns().iter().zip(boxes.iter()) {
             if let Some(lo) = cbox.lower.finite()
-                && t.propagate(
+                && !super::propagate_literal_checked(
+                    &mut t,
                     trail::Literal::lower(spec.id, lo),
                     trail::TrailReason::Decision,
-                ) == Ok(trail::TightenOutcome::Conflict)
+                    &"verify::trail_from_model_and_boxes::lower",
+                )?
             {
-                return None;
+                return Ok(None);
             }
             if let Some(hi) = cbox.upper.finite()
-                && t.propagate(
+                && !super::propagate_literal_checked(
+                    &mut t,
                     trail::Literal::upper(spec.id, hi),
                     trail::TrailReason::Decision,
-                ) == Ok(trail::TightenOutcome::Conflict)
+                    &"verify::trail_from_model_and_boxes::upper",
+                )?
             {
-                return None;
+                return Ok(None);
             }
         }
     }
 
-    Some(t)
+    Ok(Some(t))
 }
 
 /// Elements touched by `trail_from_model_and_boxes`: one per column for the dense
@@ -590,17 +595,20 @@ pub(crate) fn complete_pending_skeleton(
     let live_lp = ctx.live_lp.filter(|_| cold_warm.is_none());
     let warm_status = match live_lp {
         Some(lp) => {
-            let done = milp_model::lp_bridge::completion_working::complete_on_working_lp(
+            let done = working::run_on_working_lp(
                 lp,
-                km,
-                &fixed,
-                policy::DetBudget::from_sub_ticks(
-                    attempt
-                        .budget_remaining_sub_ticks()
-                        .unwrap_or(eff_work.sub_ticks()),
-                ),
-                working_warm,
-                cancel,
+                working::WorkingSolveInput {
+                    km,
+                    active_slot: skeleton.active_slot,
+                    fixed: &fixed,
+                    budget: policy::DetBudget::from_sub_ticks(
+                        attempt
+                            .budget_remaining_sub_ticks()
+                            .unwrap_or(eff_work.sub_ticks()),
+                    ),
+                    warm: working_warm,
+                    cancel,
+                },
                 attempt.clock_mut(),
             )?;
             resume_basis = done.resume_basis.map(super::CompletionBasis::Working);

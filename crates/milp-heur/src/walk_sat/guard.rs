@@ -27,13 +27,52 @@ impl GuardGraph {
     }
 }
 
+/// Maximum number of unique budget-expired skeleton payloads retained per run for
+/// deferred retry or sibling completion.
+///
+/// Once this cap is reached, additional unique expired hashes are still inserted into
+/// [`RunMemo::deferred_int_hashes`] (preventing redundant inline retries within the
+/// same run), while their coordinate payloads are dropped without evicting earlier
+/// entries so memory stays bounded and promotion order remains prefix-deterministic.
+pub(super) const MAX_DEFERRED_SKELETONS: usize = 32;
+
 /// State shared by the passes of one walk run.
 #[derive(Default)]
 pub(super) struct RunMemo {
-    /// Integer assignments already sent to completion.
+    /// Integer assignments definitively settled by completion (or proven infeasible).
     pub(super) tried_int_hashes: BTreeSet<u64>,
+    /// All unique integer assignments whose inline completion expired or stopped undecided,
+    /// including any discovered after [`MAX_DEFERRED_SKELETONS`] payloads were retained.
+    pub(super) deferred_int_hashes: BTreeSet<u64>,
+    /// First [`MAX_DEFERRED_SKELETONS`] unique budget-expired integer skeletons held for
+    /// retry or deferred sibling completion as `(skel_hash, values)` in deterministic
+    /// discovery order; later unique entries keep only their hash in `deferred_int_hashes`.
+    pub(super) deferred_skeletons: Vec<(u64, Vec<i64>)>,
     /// Guard graphs by movable mask (integer columns, all columns), fixed for a run.
     pub(super) guards: [Option<GuardGraph>; 2],
+}
+
+/// Records `skel_hash` as deferred and retains up to [`MAX_DEFERRED_SKELETONS`] unique
+/// skeleton payloads in deterministic discovery order.
+///
+/// Returns `true` only the first time `skel_hash` is recorded in `deferred_int_hashes`.
+/// Past [`MAX_DEFERRED_SKELETONS`], new unique hashes are still tracked in
+/// `deferred_int_hashes` while `vals` is dropped so earlier retained entries stay intact.
+///
+/// Takes the deferred fields separately so callers may keep `memo.guards` borrowed.
+pub(super) fn record_deferred(
+    deferred_int_hashes: &mut BTreeSet<u64>,
+    deferred_skeletons: &mut Vec<(u64, Vec<i64>)>,
+    skel_hash: u64,
+    vals: Vec<i64>,
+) -> bool {
+    if !deferred_int_hashes.insert(skel_hash) {
+        return false;
+    }
+    if deferred_skeletons.len() < MAX_DEFERRED_SKELETONS {
+        deferred_skeletons.push((skel_hash, vals));
+    }
+    true
 }
 
 pub(super) fn build_guard_graph_and_prios(

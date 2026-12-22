@@ -83,7 +83,7 @@ pub(super) fn finalize_cover_solution(
 
     if has_non_cover_int || !verify::pure_integer_rows_satisfied(km, &full_vals, clock) {
         let Some(base_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -110,13 +110,16 @@ pub(super) fn finalize_cover_solution(
                     continue;
                 };
                 let bit = i64::from(selected.get(local).copied().unwrap_or(false));
-                if t_trail.push_decision(trail::Literal::lower(spec.id, bit))
-                    == Ok(trail::TightenOutcome::Conflict)
-                    || t_trail.propagate(
-                        trail::Literal::upper(spec.id, bit),
-                        trail::TrailReason::Decision,
-                    ) == Ok(trail::TightenOutcome::Conflict)
-                {
+                if !verify::push_decision_checked(
+                    &mut t_trail,
+                    trail::Literal::lower(spec.id, bit),
+                    &"set_cover::push_decision::lower",
+                )? || !verify::propagate_literal_checked(
+                    &mut t_trail,
+                    trail::Literal::upper(spec.id, bit),
+                    trail::TrailReason::Decision,
+                    &"set_cover::propagate::upper",
+                )? {
                     conflict = true;
                     break;
                 }

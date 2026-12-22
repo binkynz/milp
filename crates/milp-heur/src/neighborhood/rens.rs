@@ -122,7 +122,7 @@ pub(crate) fn run_rens_with_context(
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)
+            verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)?
         else {
             return Ok(submip::SubMipOutcome::default());
         };
@@ -152,7 +152,7 @@ pub(crate) fn run_rens_with_context(
                         return Ok(submip::SubMipOutcome::default());
                     }
                     let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)
+                        verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)?
                     else {
                         return Ok(submip::SubMipOutcome::default());
                     };
@@ -218,7 +218,7 @@ pub(crate) fn run_rens_with_context(
             scan_ops = 0;
         }
         let prev_entries = prop_ctx.trial_trail.entries().len();
-        if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, val) {
+        if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, val)? {
             if committed {
                 fixed.push((col_id, val));
                 if !has_cost {
@@ -252,7 +252,7 @@ pub(crate) fn run_rens_with_context(
                 break;
             }
             let prev_entries = prop_ctx.trial_trail.entries().len();
-            if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, rounded_val) {
+            if let Some(committed) = prop::try_commit_fixing(&mut prop_ctx, col_id, rounded_val)? {
                 if committed {
                     fixed.push((col_id, rounded_val));
                 }
@@ -280,7 +280,7 @@ pub(crate) fn run_rens_with_context(
             continue;
         }
         let prev_entries = prop_ctx.trial_trail.entries().len();
-        if prop::try_commit_interval(&mut prop_ctx, col_id, new_lower, new_upper) {
+        if prop::try_commit_interval(&mut prop_ctx, col_id, new_lower, new_upper)? {
             if let Some(lo) = new_lower {
                 tightened_bounds.push((col_id, domain::Side::Lower, lo));
             }

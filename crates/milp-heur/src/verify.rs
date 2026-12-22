@@ -5,9 +5,9 @@
 //! integrality, linear rows, indicators, and cardinalities in arbitrary-precision
 //! exact arithmetic before entering the incumbent pool.
 
-use milp_core::{clock, problem};
+use milp_core::{clock, invariant, problem};
 use milp_exact::number;
-use milp_model::kernel::model;
+use milp_model::kernel::{model, trail};
 use milp_model::lp_bridge::{basis, completion};
 use milp_model::policy;
 
@@ -152,6 +152,46 @@ pub fn complete_and_verify_i64(
     )
 }
 
+/// Applies `literal` as a trail decision, returning `Ok(true)` if consistent,
+/// `Ok(false)` on conflict, or a loud [`invariant::Error`] on trail errors.
+pub(crate) fn push_decision_checked(
+    tr: &mut trail::Trail,
+    literal: trail::Literal,
+    site: &'static &'static str,
+) -> Result<bool, invariant::Error> {
+    match tr.push_decision(literal) {
+        Ok(trail::TightenOutcome::Conflict) => Ok(false),
+        Ok(trail::TightenOutcome::Tightened | trail::TightenOutcome::Unchanged) => Ok(true),
+        Err(_) => Err(invariant::Error::new(site)),
+    }
+}
+
+/// Applies `literal` as a trail propagation, returning `Ok(true)` if consistent,
+/// `Ok(false)` on conflict, or a loud [`invariant::Error`] on trail errors.
+pub(crate) fn propagate_literal_checked(
+    tr: &mut trail::Trail,
+    literal: trail::Literal,
+    reason: trail::TrailReason,
+    site: &'static &'static str,
+) -> Result<bool, invariant::Error> {
+    match tr.propagate(literal, reason) {
+        Ok(trail::TightenOutcome::Conflict) => Ok(false),
+        Ok(trail::TightenOutcome::Tightened | trail::TightenOutcome::Unchanged) => Ok(true),
+        Err(_) => Err(invariant::Error::new(site)),
+    }
+}
+
+/// Outcome of attempting exact LP completion on an integer skeleton.
+#[derive(Debug)]
+pub(crate) enum CompletionOutcome {
+    /// Verified primal feasible candidate.
+    Candidate(heur::PrimalCandidate),
+    /// Completion proved the fixed integer skeleton infeasible.
+    Infeasible,
+    /// Completion stopped without proving infeasibility (budget, pivot cap, or cancel).
+    Undecided,
+}
+
 pub(crate) fn complete_and_verify_target(
     km: &model::Model,
     vals: &[i64],
@@ -160,22 +200,43 @@ pub(crate) fn complete_and_verify_target(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    Ok(
+        match complete_and_verify_outcome(km, vals, lp_policy, target, cancel, clock)? {
+            CompletionOutcome::Candidate(cand) => Some(cand),
+            CompletionOutcome::Infeasible | CompletionOutcome::Undecided => None,
+        },
+    )
+}
+
+pub(crate) fn complete_and_verify_outcome(
+    km: &model::Model,
+    vals: &[i64],
+    lp_policy: &policy::LpBridgePolicy,
+    target: completion_stage::CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<CompletionOutcome, heur::HeurError> {
     if vals.len() != km.num_cols() {
-        return Ok(None);
+        return Ok(CompletionOutcome::Infeasible);
     }
 
     if !pure_integer_rows_satisfied(km, vals, clock) {
-        return Ok(None);
+        return Ok(CompletionOutcome::Infeasible);
     }
 
     if !has_continuous_columns(km) {
-        return check::verify_integer_values_at(
-            km,
-            vals,
-            target.active_slot,
-            target.source,
-            target.rule,
-            clock,
+        return Ok(
+            match check::verify_integer_values_at(
+                km,
+                vals,
+                target.active_slot,
+                target.source,
+                target.rule,
+                clock,
+            )? {
+                Some(cand) => CompletionOutcome::Candidate(cand),
+                None => CompletionOutcome::Infeasible,
+            },
         );
     }
 
@@ -202,7 +263,7 @@ pub(crate) fn complete_and_verify_target(
 
     match status {
         completion::CompletionStatus::OptimalExact { values } => {
-            check::verify_rational_candidate_at(
+            match check::verify_rational_candidate_at(
                 km,
                 None,
                 values,
@@ -213,11 +274,16 @@ pub(crate) fn complete_and_verify_target(
                     target.active_slot,
                 ),
                 clock,
-            )
+            )? {
+                Some(cand) => Ok(CompletionOutcome::Candidate(cand)),
+                // The exact LP completion already solved the fixed-integer subproblem to
+                // optimality in rational arithmetic; if exact verification rejects that
+                // candidate, retrying the same integer skeleton cannot produce a valid point.
+                None => Ok(CompletionOutcome::Infeasible),
+            }
         }
-        completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => {
-            Ok(None)
-        }
+        completion::CompletionStatus::Infeasible => Ok(CompletionOutcome::Infeasible),
+        completion::CompletionStatus::Undecided => Ok(CompletionOutcome::Undecided),
     }
 }
 
@@ -590,6 +656,81 @@ mod tests {
         let _ = frame.finish();
         // At [0, 1, 3], level-1 objective is 10*0 + 2*1 + 1*3 = 5.
         assert_eq!(cand.objective, number::Rational::from(5_i64));
+    }
+
+    #[test]
+    fn warm_completion_activates_skeleton_objective_slot_and_restores_session() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_continuous(0_i64, 10_i64).expect("y");
+        // Level 0 minimizes +y (optimal y = 0).
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64), (y, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl0");
+        // Level 1 minimizes -y (optimal y = 10).
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64), (y, -1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl1");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = milp_model::lp_bridge::session::LpSession::from_kernel_model(&km, lp_pol)
+            .expect("lp session");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let req = milp_model::lp_bridge::session::LpRequest::from_policy(&lp_pol);
+        // Solve initially on level 0.
+        let out0 = lp.solve(req, None, &mut clk).expect("solve lvl0");
+        assert!(matches!(
+            out0,
+            milp_model::lp_bridge::session::LpOutcome::Optimal { .. }
+        ));
+
+        let skel = super::PendingSkeleton {
+            values: vec![0, 0],
+            source: heur::CandidateSource::Rounding,
+            rule: Some(heur::RuleFamily::Rounding),
+            active_slot: 1,
+        };
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+        let cand = super::completion_stage::complete_pending_skeleton(
+            &km,
+            &skel,
+            super::completion_stage::SkeletonCompletionCtx {
+                lp_policy: &lp_pol,
+                live_lp: Some(&mut lp),
+                warm: None,
+                work_cap: clock::QuantizedCap::from_ticks(50_000),
+                cancel: None,
+            },
+            frame.clock_mut(),
+        )
+        .expect("ok")
+        .candidate
+        .expect("completed on slot 1");
+        let _ = frame.finish();
+        // Level 1 minimizes -y, so warm completion must pick y = 10 (obj = -10), not y = 0.
+        assert_eq!(cand.values.get(1), Some(&number::Rational::from(10_i64)));
+        assert_eq!(cand.objective, number::Rational::from(-10_i64));
+
+        // Subsequent solve on live_lp must still use level 0 (+y => optimal objective 0).
+        let out_after = lp.solve(req, None, &mut clk).expect("solve restored lvl0");
+        match out_after {
+            milp_model::lp_bridge::session::LpOutcome::Optimal {
+                objective_approx, ..
+            } => {
+                assert!(objective_approx.abs() < 1e-6);
+            }
+            other => panic!("expected restored level-0 optimal, got {other:?}"),
+        }
     }
 
     #[test]

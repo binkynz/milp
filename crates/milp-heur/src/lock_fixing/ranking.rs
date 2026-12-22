@@ -1,6 +1,6 @@
 //! Column ordering metrics and partial-assignment repair helpers for lock fixing.
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, invariant, problem};
 use milp_model::kernel::{model, propagation, structure, trail};
 
 use crate::verify;
@@ -458,21 +458,25 @@ pub(super) fn try_push_and_propagate(
     ctx: &mut PropStepCtx<'_>,
     lit: trail::Literal,
     extra_lit: Option<trail::Literal>,
-) -> super::PushOutcome {
-    if ctx.cur_trail.push_decision(lit) == Ok(trail::TightenOutcome::Conflict) {
-        return super::PushOutcome::Conflict;
+) -> Result<super::PushOutcome, invariant::Error> {
+    if !verify::push_decision_checked(ctx.cur_trail, lit, &"lock_fixing::push_decision")? {
+        return Ok(super::PushOutcome::Conflict);
     }
     if let Some(extra) = extra_lit
-        && ctx.cur_trail.propagate(extra, trail::TrailReason::Decision)
-            == Ok(trail::TightenOutcome::Conflict)
+        && !verify::propagate_literal_checked(
+            ctx.cur_trail,
+            extra,
+            trail::TrailReason::Decision,
+            &"lock_fixing::propagate",
+        )?
     {
-        return super::PushOutcome::Conflict;
+        return Ok(super::PushOutcome::Conflict);
     }
     let rem_prop = ctx
         .prop_budget_sub_ticks
         .saturating_sub(*ctx.prop_spent_sub_ticks);
     if rem_prop == 0 {
-        return super::PushOutcome::BudgetExpired;
+        return Ok(super::PushOutcome::BudgetExpired);
     }
     let mut pframe = ctx.clock.push_frame_sub_ticks(rem_prop);
     let prop_out = ctx.prop.propagate(
@@ -483,11 +487,11 @@ pub(super) fn try_push_and_propagate(
         pframe.clock_mut(),
     );
     *ctx.prop_spent_sub_ticks = ctx.prop_spent_sub_ticks.saturating_add(pframe.finish());
-    match prop_out {
+    Ok(match prop_out {
         propagation::PropagateOutcome::Consistent { .. } => super::PushOutcome::Ok,
         propagation::PropagateOutcome::Conflict { .. } => super::PushOutcome::Conflict,
         propagation::PropagateOutcome::BudgetExpired { .. } => super::PushOutcome::BudgetExpired,
-    }
+    })
 }
 
 /// Per-column stamps of the last [`count_new_fixes`] call that counted the column.

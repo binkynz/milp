@@ -4,8 +4,10 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, invariant};
 use milp_model::kernel::{model, trail};
+
+use crate::verify;
 
 /// Heap pops charged at once by [`ClauseTracker::next_open_clause`] between frame expiry checks.
 pub(super) const POP_CHARGE_CHUNK: u64 = 256;
@@ -277,7 +279,7 @@ impl ClauseTracker {
         val: i64,
         cur_trail: &mut trail::Trail,
         frame: &mut clock::ClockFrame<'_>,
-    ) -> bool {
+    ) -> Result<bool, invariant::Error> {
         let mut queue: Vec<(usize, i64)> = vec![(col, val)];
         let mut touched_cids: Vec<usize> = Vec::new();
         let mut ops = 0_usize;
@@ -297,7 +299,7 @@ impl ClauseTracker {
                     clock::CounterFamily::Polish,
                     u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                 );
-                return false;
+                return Ok(false);
             }
             if let Some(prev) = self.trail.lit_state.get(c).copied().flatten() {
                 if prev == v {
@@ -307,7 +309,7 @@ impl ClauseTracker {
                     clock::CounterFamily::Polish,
                     u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                 );
-                return false;
+                return Ok(false);
             }
             let Some(col_spec) = km.columns().get(c) else {
                 continue;
@@ -322,12 +324,14 @@ impl ClauseTracker {
                 side,
                 value: v,
             };
-            if cur_trail.push_decision(lit) == Ok(trail::TightenOutcome::Conflict) {
+            let pushed =
+                verify::push_decision_checked(cur_trail, lit, &"rapid_clique::push_decision");
+            if !matches!(pushed, Ok(true)) {
                 frame.record(
                     clock::CounterFamily::Polish,
                     u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                 );
-                return false;
+                return pushed;
             }
             if let Some(slot) = self.trail.lit_state.get_mut(c) {
                 *slot = Some(v);
@@ -372,7 +376,7 @@ impl ClauseTracker {
                         clock::CounterFamily::Polish,
                         u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                     );
-                    return false;
+                    return Ok(false);
                 }
                 if cl.open_count > 0 && cl.true_count == cl.max_true {
                     ops = ops.saturating_add(cl.lits.len());
@@ -425,7 +429,7 @@ impl ClauseTracker {
                                 clock::CounterFamily::Polish,
                                 u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
                             );
-                            return false;
+                            return Ok(false);
                         }
                         if ng.true_count == 0 && ng.open_count == 1 {
                             for &other_lit in &ng.lits {
@@ -473,7 +477,7 @@ impl ClauseTracker {
             u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
         );
 
-        true
+        Ok(true)
     }
 
     pub(super) fn assign_col(&mut self, col: usize, val: i64) -> bool {
