@@ -340,7 +340,7 @@ impl CutRound {
         let mut work_by_family = [None; cut::SeparatorSlot::ALL.len()];
         let mut status = separate::SeparationStatus::Completed;
         let mut tableau_opt = tableau;
-        let classified = phases::classify_round_families(
+        let classified = phases::classify::classify_round_families(
             &input,
             bases,
             derived_vubs_ref,
@@ -358,11 +358,11 @@ impl CutRound {
             input.budget.work_remaining,
             int_ratio_ppm,
         );
-        let bases_with_conservation = phases::collect_conservation_bases(
+        let bases_with_conservation = phases::classify::collect_conservation_bases(
             &input,
             bases,
             derived_vubs_ref,
-            phases::ConservationConfig {
+            phases::classify::ConservationConfig {
                 eff_families,
                 has_non_binary_unfixed,
                 can_cache,
@@ -556,9 +556,9 @@ impl CutRound {
         }
         let raw_candidates = cand_sink.into_cuts();
 
-        let selected = phases::select_and_insert_cuts(
+        let selected = phases::select::select_and_insert_cuts(
             &input,
-            phases::SelectionContext {
+            phases::select::SelectionContext {
                 active_cuts,
                 round_budget_work_cap: round_budget.work_cap(),
             },

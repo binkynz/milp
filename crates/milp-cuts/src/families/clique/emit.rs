@@ -12,7 +12,7 @@ use crate::{env as separate, exact};
 pub(super) fn separate_odd_cycles(
     env: &separate::SeparationEnv<'_>,
     graph: &graph::ConflictAdj,
-    candidates: &[(structure::BinaryLiteral, f64)],
+    candidates: &[(structure::BinaryLiteral, f64, &[u32])],
     min_viol: f64,
     min_eff: f64,
     seen_cuts: &mut BTreeMap<i128, BTreeSet<Vec<structure::BinaryLiteral>>>,
@@ -21,9 +21,15 @@ pub(super) fn separate_odd_cycles(
     let mut cuts = Vec::new();
     let frac_seeds: Vec<structure::BinaryLiteral> = candidates
         .iter()
-        .filter(|&&(_, v)| v > 0.1 && v < 0.9)
-        .map(|&(lit, _)| lit)
+        .filter(|&&(_, v, _)| v > 0.1 && v < 0.9)
+        .map(|&(lit, _, _)| lit)
         .collect();
+
+    let mut parent: BTreeMap<(structure::BinaryLiteral, u8), (structure::BinaryLiteral, u8)> =
+        BTreeMap::new();
+    let mut depth_map: BTreeMap<(structure::BinaryLiteral, u8), usize> = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    let mut visited_nbrs: BTreeSet<structure::BinaryLiteral> = BTreeSet::new();
 
     for start in frac_seeds {
         if env.is_cancelled() || *work >= env.control.budget {
@@ -31,10 +37,9 @@ pub(super) fn separate_odd_cycles(
         }
         // Bipartite double-cover BFS for shortest odd cycle starting and ending at `start`:
         // state = (literal, parity: 0 = even distance from start, 1 = odd distance from start).
-        let mut parent: BTreeMap<(structure::BinaryLiteral, u8), (structure::BinaryLiteral, u8)> =
-            BTreeMap::new();
-        let mut depth_map: BTreeMap<(structure::BinaryLiteral, u8), usize> = BTreeMap::new();
-        let mut queue = VecDeque::new();
+        parent.clear();
+        depth_map.clear();
+        queue.clear();
         depth_map.insert((start, 0), 0);
         queue.push_back((start, 0_u8));
 
@@ -49,7 +54,7 @@ pub(super) fn separate_odd_cycles(
                 continue;
             };
             let curr_val = separate::literal_value(curr, env.relaxation.point);
-            let mut visited_nbrs: BTreeSet<structure::BinaryLiteral> = BTreeSet::new();
+            visited_nbrs.clear();
             for &c_idx in clique_ids {
                 if *work >= env.control.budget || env.is_cancelled() {
                     break;

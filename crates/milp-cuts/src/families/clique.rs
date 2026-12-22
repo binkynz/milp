@@ -92,30 +92,36 @@ pub fn separate(
     }
 
     // Pass 2: greedily grow maximal cliques from highest fractional literal pairs via clique incidence.
-    let mut candidates: Vec<(structure::BinaryLiteral, f64)> = graph
-        .literals()
-        .map(|lit| (lit, separate::literal_value(lit, env.relaxation.point)))
-        .filter(|&(_, v)| v > min_viol)
+    let mut cand_entries: Vec<(structure::BinaryLiteral, f64, &[u32])> = graph
+        .lit_to_cliques
+        .iter()
+        .filter_map(|(&lit, c_ids)| {
+            let v = separate::literal_value(lit, env.relaxation.point);
+            (v > min_viol).then_some((lit, v, c_ids.as_slice()))
+        })
         .collect();
-    candidates.sort_by(|l, r| r.1.total_cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
+    cand_entries.sort_by(|l, r| r.1.total_cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
 
-    let cand_vals: BTreeMap<structure::BinaryLiteral, f64> = candidates.iter().copied().collect();
-    let mut seed_edges: Vec<(
-        f64,
-        structure::BinaryLiteral,
-        structure::BinaryLiteral,
-        validity::Validity,
-    )> = Vec::new();
+    let cand_vals: BTreeMap<structure::BinaryLiteral, (f64, &[u32])> = cand_entries
+        .iter()
+        .map(|&(lit, v, c_ids)| (lit, (v, c_ids)))
+        .collect();
+    struct SeedEdge<'a> {
+        weight: f64,
+        u: structure::BinaryLiteral,
+        u_cliques: &'a [u32],
+        v: structure::BinaryLiteral,
+        v_cliques: &'a [u32],
+        scope: validity::Validity,
+    }
+    let mut seed_edges: Vec<SeedEdge<'_>> = Vec::new();
     let mut seen_pairs: BTreeSet<(structure::BinaryLiteral, structure::BinaryLiteral)> =
         BTreeSet::new();
-    for &(u, val_u) in &candidates {
+    for &(u, val_u, u_cliques) in &cand_entries {
         if env.is_cancelled() || work >= env.control.budget {
             break;
         }
-        let Some(clique_ids) = graph.lit_to_cliques.get(&u) else {
-            continue;
-        };
-        for &c_idx in clique_ids {
+        for &c_idx in u_cliques {
             if env.is_cancelled() || work >= env.control.budget {
                 break;
             }
@@ -137,33 +143,56 @@ pub fn separate(
                 if v <= u || v.column == u.column {
                     continue;
                 }
-                if let Some(&val_v) = cand_vals.get(&v)
+                if let Some(&(val_v, v_cliques)) = cand_vals.get(&v)
                     && seen_pairs.insert((u, v))
                 {
-                    seed_edges.push((val_u + val_v, u, v, joined));
+                    seed_edges.push(SeedEdge {
+                        weight: val_u + val_v,
+                        u,
+                        u_cliques,
+                        v,
+                        v_cliques,
+                        scope: joined,
+                    });
                 }
             }
         }
     }
     seed_edges.sort_by(|l, r| {
-        r.0.total_cmp(&l.0)
-            .then_with(|| l.1.cmp(&r.1))
-            .then_with(|| l.2.cmp(&r.2))
+        r.weight
+            .total_cmp(&l.weight)
+            .then_with(|| l.u.cmp(&r.u))
+            .then_with(|| l.v.cmp(&r.v))
     });
 
-    for (_, u, v, start_scope) in seed_edges {
+    let mut clique = Vec::new();
+    let mut clique_cliques: Vec<&[u32]> = Vec::new();
+    for edge in seed_edges {
+        let SeedEdge {
+            weight: _,
+            u,
+            u_cliques,
+            v,
+            v_cliques,
+            scope: start_scope,
+        } = edge;
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
         if work >= env.control.budget {
             break;
         }
-        let mut clique = vec![u, v];
+        clique.clear();
+        clique.push(u);
+        clique.push(v);
+        clique_cliques.clear();
+        clique_cliques.push(u_cliques);
+        clique_cliques.push(v_cliques);
         let mut scope = start_scope;
         let mut sum = separate::literal_value(u, env.relaxation.point)
             + separate::literal_value(v, env.relaxation.point);
 
-        for &(cand, cand_val) in &candidates {
+        for &(cand, cand_val, cand_cliques) in &cand_entries {
             if env.is_cancelled() || work >= env.control.budget {
                 break;
             }
@@ -172,20 +201,24 @@ pub fn separate(
             }
             work = work.saturating_add(u64::try_from(clique.len()).unwrap_or(1));
             let mut next_scope = scope;
-            let fits = clique.iter().all(|&member| {
-                if member.column != cand.column
-                    && let Some(edge) = graph.edge_between(member, cand)
-                    && let Some(joined) =
-                        separate::join_validity(next_scope, edge.validity, env.scope.lineage)
-                {
-                    next_scope = joined;
-                    true
-                } else {
-                    false
-                }
-            });
+            let fits = clique
+                .iter()
+                .zip(clique_cliques.iter())
+                .all(|(&member, &m_cliques)| {
+                    if member.column != cand.column
+                        && let Some(edge) = graph.edge_between_slices(m_cliques, cand_cliques)
+                        && let Some(joined) =
+                            separate::join_validity(next_scope, edge.validity, env.scope.lineage)
+                    {
+                        next_scope = joined;
+                        true
+                    } else {
+                        false
+                    }
+                });
             if fits {
                 clique.push(cand);
+                clique_cliques.push(cand_cliques);
                 scope = next_scope;
                 sum += cand_val;
             }
@@ -235,7 +268,7 @@ pub fn separate(
                 {
                     cuts.push(cut_obj);
                 }
-                seen_cuts.entry(1).or_default().insert(clique);
+                seen_cuts.entry(1).or_default().insert(clique.clone());
             }
         }
     }
@@ -245,7 +278,7 @@ pub fn separate(
         let odd_cuts = emit::separate_odd_cycles(
             env,
             &graph,
-            &candidates,
+            &cand_entries,
             min_viol,
             min_eff,
             &mut seen_cuts,

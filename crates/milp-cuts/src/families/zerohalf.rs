@@ -39,31 +39,46 @@ struct ParityRow {
 }
 
 impl ParityRow {
-    fn has_col(&self, col_slot: usize) -> bool {
-        let word = col_slot / 64;
-        let bit = 1_u64 << (col_slot & 63);
+    #[inline]
+    fn has_col_bit(&self, word: usize, bit: u64) -> bool {
         self.col_words.get(word).is_some_and(|&w| (w & bit) != 0)
     }
 
+    #[inline]
     fn cols_empty(&self) -> bool {
         self.col_words.iter().all(|&w| w == 0)
     }
 
-    fn try_xor_with(&mut self, pivot: &Self, init_slacks: &[f64]) -> bool {
-        let words_len = self.base_words.len().max(pivot.base_words.len());
-        let mut new_base_words = Vec::with_capacity(words_len);
+    fn try_xor_with(
+        &mut self,
+        pivot: &Self,
+        init_slacks: &[f64],
+        scratch_base_words: &mut Vec<u64>,
+    ) -> bool {
         let mut overlaps = false;
         let mut base_count = 0_usize;
-        for w_idx in 0..words_len {
-            let w1 = self.base_words.get(w_idx).copied().unwrap_or(0);
-            let w2 = pivot.base_words.get(w_idx).copied().unwrap_or(0);
-            if (w1 & w2) != 0 {
-                overlaps = true;
+        scratch_base_words.clear();
+        if self.base_words.len() == pivot.base_words.len() {
+            scratch_base_words.reserve(self.base_words.len());
+            for (&w1, &w2) in self.base_words.iter().zip(pivot.base_words.iter()) {
+                overlaps |= (w1 & w2) != 0;
+                let xored = w1 ^ w2;
+                base_count =
+                    base_count.saturating_add(usize::try_from(xored.count_ones()).unwrap_or(0));
+                scratch_base_words.push(xored);
             }
-            let xored = w1 ^ w2;
-            base_count =
-                base_count.saturating_add(usize::try_from(xored.count_ones()).unwrap_or(0));
-            new_base_words.push(xored);
+        } else {
+            let words_len = self.base_words.len().max(pivot.base_words.len());
+            scratch_base_words.reserve(words_len);
+            for w_idx in 0..words_len {
+                let w1 = self.base_words.get(w_idx).copied().unwrap_or(0);
+                let w2 = pivot.base_words.get(w_idx).copied().unwrap_or(0);
+                overlaps |= (w1 & w2) != 0;
+                let xored = w1 ^ w2;
+                base_count =
+                    base_count.saturating_add(usize::try_from(xored.count_ones()).unwrap_or(0));
+                scratch_base_words.push(xored);
+            }
         }
         if base_count == 0 {
             return false;
@@ -71,7 +86,7 @@ impl ParityRow {
         // When base subsets overlap, XOR cancels shared rows so exact combined slack must sum over
         // surviving `1`-bits in `init_slacks` rather than summing previous row slacks twice.
         let new_slack = if overlaps {
-            xor_base_slack(&new_base_words, init_slacks)
+            xor_base_slack(scratch_base_words, init_slacks)
         } else {
             self.slack + pivot.slack
         };
@@ -82,7 +97,7 @@ impl ParityRow {
         for (dst, src) in self.col_words.iter_mut().zip(pivot.col_words.iter()) {
             *dst ^= *src;
         }
-        self.base_words = new_base_words;
+        std::mem::swap(&mut self.base_words, scratch_base_words);
         self.base_count = base_count;
         self.rhs_odd ^= pivot.rhs_odd;
         self.slack = new_slack;
@@ -90,8 +105,9 @@ impl ParityRow {
         true
     }
 
-    fn extract_base_set(&self) -> Vec<usize> {
-        let mut out = Vec::with_capacity(self.base_count);
+    fn extract_base_set_into(&self, out: &mut Vec<usize>) {
+        out.clear();
+        out.reserve(self.base_count);
         for (w_idx, &word_val) in self.base_words.iter().enumerate() {
             let mut w = word_val;
             while w != 0 {
@@ -100,7 +116,6 @@ impl ParityRow {
                 w &= w - 1;
             }
         }
-        out
     }
 }
 
@@ -335,6 +350,8 @@ pub fn separate(
     let mut candidate_sets: Vec<(f64, Vec<usize>)> = Vec::new();
     let mut seen_sets: BTreeSet<Vec<usize>> = BTreeSet::new();
     let mut active_rows = parity_rows;
+    let mut scratch_base_words = Vec::with_capacity(base_words_len);
+    let mut scratch_set = Vec::new();
 
     for (r_idx, row) in active_rows.iter().enumerate() {
         if env.is_cancelled() || work >= env.control.budget {
@@ -344,8 +361,10 @@ pub fn separate(
             work = work.saturating_add(1);
         }
         if row.cols_empty() && row.rhs_odd && row.slack < SLACK_PRUNE_TOL {
-            let set = row.extract_base_set();
-            if seen_sets.insert(set.clone()) {
+            row.extract_base_set_into(&mut scratch_set);
+            if !seen_sets.contains(scratch_set.as_slice()) {
+                let set = scratch_set.clone();
+                seen_sets.insert(set.clone());
                 candidate_sets.push((row.slack, set));
             }
         }
@@ -355,10 +374,12 @@ pub fn separate(
         if env.is_cancelled() || work >= env.control.budget {
             break;
         }
+        let col_word = col_slot / 64;
+        let col_bit = 1_u64 << (col_slot & 63);
         let pivot_pos = active_rows
             .iter()
             .enumerate()
-            .filter(|&(_, r)| r.has_col(col_slot))
+            .filter(|&(_, r)| r.has_col_bit(col_word, col_bit))
             .min_by(|(_, l), (_, r)| {
                 l.slack
                     .total_cmp(&r.slack)
@@ -374,7 +395,7 @@ pub fn separate(
             if env.is_cancelled() || work >= env.control.budget {
                 break;
             }
-            if !row.has_col(col_slot) {
+            if !row.has_col_bit(col_word, col_bit) {
                 continue;
             }
             let xor_ops = u64::try_from(
@@ -385,12 +406,14 @@ pub fn separate(
             )
             .unwrap_or(1);
             work = work.saturating_add(xor_ops);
-            if !row.try_xor_with(&pivot, &init_slacks) {
+            if !row.try_xor_with(&pivot, &init_slacks, &mut scratch_base_words) {
                 continue;
             }
             if row.cols_empty() && row.rhs_odd {
-                let set = row.extract_base_set();
-                if seen_sets.insert(set.clone()) {
+                row.extract_base_set_into(&mut scratch_set);
+                if !seen_sets.contains(scratch_set.as_slice()) {
+                    let set = scratch_set.clone();
+                    seen_sets.insert(set.clone());
                     candidate_sets.push((row.slack, set));
                 }
             }

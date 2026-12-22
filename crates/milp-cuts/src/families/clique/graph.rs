@@ -253,6 +253,11 @@ impl ConflictAdj {
         }
         let cu = self.lit_to_cliques.get(&u)?;
         let cv = self.lit_to_cliques.get(&v)?;
+
+        self.edge_between_slices(cu, cv)
+    }
+
+    pub(super) fn edge_between_slices(&self, cu: &[u32], cv: &[u32]) -> Option<ConflictEdge> {
         let mut i = 0_usize;
         let mut j = 0_usize;
         let mut fallback: Option<u32> = None;
@@ -284,10 +289,6 @@ impl ConflictAdj {
                 validity: clique.validity,
             })
         })
-    }
-
-    pub(super) fn literals(&self) -> impl Iterator<Item = structure::BinaryLiteral> + '_ {
-        self.lit_to_cliques.keys().copied()
     }
 }
 

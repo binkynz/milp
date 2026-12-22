@@ -443,10 +443,22 @@ fn fractional_binary_cols(
     out
 }
 
+fn has_common_col(left: &[column::Id], right: &[column::Id]) -> bool {
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    while let (Some(&l), Some(&r)) = (left.get(i), right.get(j)) {
+        match l.cmp(&r) {
+            Ordering::Less => i = i.saturating_add(1),
+            Ordering::Greater => j = j.saturating_add(1),
+            Ordering::Equal => return true,
+        }
+    }
+
+    false
+}
+
 fn shares_frac_binary(a: &[column::Id], b: &[column::Id], c: &[column::Id]) -> bool {
-    let in_b = |col: &column::Id| b.binary_search(col).is_ok();
-    let in_c = |col: &column::Id| c.binary_search(col).is_ok();
-    a.iter().any(|col| in_b(col) || in_c(col)) || b.iter().any(in_c)
+    has_common_col(a, b) || has_common_col(a, c) || has_common_col(b, c)
 }
 
 fn coeff_of(deriv: &exact::Derivation, col: column::Id) -> i128 {
