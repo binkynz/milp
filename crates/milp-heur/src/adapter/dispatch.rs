@@ -31,6 +31,56 @@ pub(super) struct DispatchOutput {
     pub(super) submip_reach: submip::SubMipReach,
 }
 
+/// Share of a discovery `Rens` budget that first dives on the warm relaxation LP: a sub-MIP pays
+/// for a cold root LP before it can find a point, the dive only for warm re-solves.
+const PLUNGE_PER_MILLE: u64 = 750;
+
+struct DiveRuleSpec<'a> {
+    arm: milp_model::kernel::dive::DiveArm,
+    st: &'a structure::Structure,
+    lp_policy: &'a policy::LpBridgePolicy,
+    incumbent_f64: Option<&'a [f64]>,
+    frame_budget: Option<u64>,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+fn run_dive_rule(
+    input: &heur::HeurRunInput<'_>,
+    spec: DiveRuleSpec<'_>,
+    artifacts: context::SharedLpArtifacts<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
+    dive::run_dive_with_live_lp(
+        input.model,
+        Some(spec.st),
+        dive::DiveRequest {
+            arm: spec.arm,
+            relaxation: input.relaxation,
+            incumbent_f64: spec.incumbent_f64,
+            heur_policy: input.policy,
+            lp_policy: spec.lp_policy,
+            warm_basis: artifacts.lp.warm_basis,
+            lowered: artifacts.lp.lowered,
+            cfg: dive::DiveConfig::default()
+                .with_frame_budget(spec.frame_budget)
+                .with_lp_cost_hint(artifacts.hints.lp_cost_hint_sub_ticks),
+        },
+        dive::DiveSuiteOpts {
+            shared_model: artifacts.lp.shared_model,
+            root_prop: artifacts.lp.root_prop,
+            hints: dive::DiveHints::new()
+                .with_root_point(artifacts.lp.root_point)
+                .with_pseudocosts(artifacts.lp.pseudocosts),
+            local_boxes: artifacts.hints.local_boxes,
+            defer_completion: artifacts.defer_completion,
+            active_slot: artifacts.active_slot,
+        },
+        artifacts.live_lp,
+        spec.cancel,
+        clock,
+    )
+}
+
 fn unpack_rule_outcome(
     outcome: verify::completion_stage::RuleOutcome,
     skeletons: &mut Vec<verify::PendingSkeleton>,
@@ -320,39 +370,54 @@ pub(super) fn dispatch_rule(
             &mut skeletons,
         ),
         heur::RuleFamily::Dive(arm) => unpack_rule_outcome(
-            dive::run_dive_with_live_lp(
-                input.model,
-                Some(st),
-                dive::DiveRequest {
+            run_dive_rule(
+                input,
+                DiveRuleSpec {
                     arm,
-                    relaxation: input.relaxation,
-                    incumbent_f64: inc_f64,
-                    heur_policy: input.policy,
+                    st,
                     lp_policy,
-                    warm_basis: artifacts.lp.warm_basis,
-                    lowered: artifacts.lp.lowered,
-                    cfg: dive::DiveConfig::default()
-                        .with_frame_budget(frame_budget)
-                        .with_lp_cost_hint(artifacts.hints.lp_cost_hint_sub_ticks),
+                    incumbent_f64: inc_f64,
+                    frame_budget,
+                    cancel,
                 },
-                dive::DiveSuiteOpts {
-                    shared_model: artifacts.lp.shared_model,
-                    root_prop: artifacts.lp.root_prop,
-                    hints: dive::DiveHints::new()
-                        .with_root_point(artifacts.lp.root_point)
-                        .with_pseudocosts(artifacts.lp.pseudocosts),
-                    local_boxes: artifacts.hints.local_boxes,
-                    defer_completion: artifacts.defer_completion,
-                    active_slot: artifacts.active_slot,
-                },
-                artifacts.live_lp,
-                cancel,
+                artifacts,
                 clock,
             )?,
             &mut skeletons,
         ),
         heur::RuleFamily::Rens => match input.relaxation {
             Some(rel) => {
+                let plunge_cap = frame_budget
+                    .filter(|_| artifacts.incumbent_state.is_absent())
+                    .map_or(0, |b| b.saturating_mul(PLUNGE_PER_MILLE) / 1_000);
+                if plunge_cap > 0 {
+                    let mut plunge = clock.push_frame_sub_ticks(plunge_cap);
+                    let outcome = run_dive_rule(
+                        input,
+                        DiveRuleSpec {
+                            arm: milp_model::kernel::dive::DiveArm::Coefficient,
+                            st,
+                            lp_policy,
+                            incumbent_f64: None,
+                            frame_budget: Some(plunge_cap),
+                            cancel,
+                        },
+                        context::SharedLpArtifacts {
+                            live_lp: None,
+                            ..artifacts
+                        },
+                        plunge.clock_mut(),
+                    )?;
+                    let _ = plunge.finish();
+                    if let Some(found) = unpack_rule_outcome(outcome, &mut skeletons) {
+                        return Ok(DispatchOutput {
+                            candidate: Some(found),
+                            skeletons,
+                            lock_fixing_partial,
+                            submip_reach,
+                        });
+                    }
+                }
                 neighborhood::rens::run_rens_with_context(input.model, rel, sub_ctx, cancel, clock)?
                     .into_parts(&mut submip_reach)
             }

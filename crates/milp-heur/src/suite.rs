@@ -1169,6 +1169,66 @@ mod tests {
     }
 
     #[test]
+    fn discovery_rens_dives_on_the_warm_relaxation_before_its_submip() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        for n in [5_usize, 21, 61] {
+            // Odd-cycle cover: the relaxation is half-integral on every column.
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            for (i, (&u, &v)) in cols.iter().zip(cols.iter().cycle().skip(1)).enumerate() {
+                b.add_linear(
+                    [(u, 1_i64), (v, 1_i64)],
+                    problem::scalar::LinearRange::ge(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                        u32::try_from(i).expect("tag"),
+                    )),
+                )
+                .expect("edge");
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                cols.iter().map(|&c| (c, 1_i64)),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let rel = space::Relaxed::new(vec![0.5_f64; n]);
+            let mut suite = super::HeurSuite::new(
+                policy::HeurPolicy::default(),
+                policy::LpBridgePolicy::default(),
+            );
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let found = suite
+                .run_stage(
+                    super::SuiteStageRequest {
+                        stage: heur::ExecutionStage::Root,
+                        model: &km,
+                        relaxation: Some(&rel),
+                        structure: None,
+                        regime: regime::SearchRegime::default(),
+                        metrics: &metrics::Metrics::default(),
+                        stage_budget_sub_ticks: Some(wu(3_000_000)),
+                        cancel: None,
+                        selected_rules: Some(&[heur::RuleFamily::Rens]),
+                        active_slot: 0,
+                        sub_presolver: None,
+                        sub_solver: None,
+                    },
+                    &mut clk,
+                )
+                .expect("discovery rens ok");
+            assert!(
+                found
+                    .iter()
+                    .any(|c| c.source == heur::CandidateSource::Diving),
+                "n={n} found={found:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pre_lp_fixing_submip_budget_scales_smoothly_with_nnz() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let sub_pol = policy::SubMipPolicy::default();

@@ -417,7 +417,7 @@ impl ProjectionLp {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, problem};
+    use milp_core::{clock, domain, problem};
     use milp_model::kernel::model;
     use milp_model::lp_bridge::{basis, direct, session};
     use milp_model::policy;
@@ -877,11 +877,7 @@ mod tests {
         let mut lp = super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp");
 
         let err = lp
-            .tighten_column_bounds(
-                x0,
-                milp_core::domain::Endpoint::Finite(2),
-                milp_core::domain::Endpoint::Finite(2),
-            )
+            .tighten_column_bounds(x0, domain::Endpoint::Finite(2), domain::Endpoint::Finite(2))
             .expect_err("fixing binary column outside [0, 1] must return Bound error");
         assert!(
             matches!(err, session::SessionError::Bound { .. }),
@@ -958,18 +954,10 @@ mod tests {
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
 
         // Apply non-fixed tightening [3, 7] on x0 and fixing [2, 2] on x1 before interior exists.
-        lp.tighten_column_bounds(
-            x0,
-            milp_core::domain::Endpoint::Finite(3),
-            milp_core::domain::Endpoint::Finite(7),
-        )
-        .expect("tighten x0");
-        lp.tighten_column_bounds(
-            x1,
-            milp_core::domain::Endpoint::Finite(2),
-            milp_core::domain::Endpoint::Finite(2),
-        )
-        .expect("fix x1");
+        lp.tighten_column_bounds(x0, domain::Endpoint::Finite(3), domain::Endpoint::Finite(7))
+            .expect("tighten x0");
+        lp.tighten_column_bounds(x1, domain::Endpoint::Finite(2), domain::Endpoint::Finite(2))
+            .expect("fix x1");
 
         // Target [5, 2] is strictly interior for tightened x0 in [3, 7].
         let proj = lp
@@ -1021,12 +1009,8 @@ mod tests {
 
         // Paired mark/undo must rewind both base simplex and interior simplex.
         let m1 = lp.mark();
-        lp.tighten_column_bounds(
-            x0,
-            milp_core::domain::Endpoint::Finite(4),
-            milp_core::domain::Endpoint::Finite(4),
-        )
-        .expect("fix x0 inside mark");
+        lp.tighten_column_bounds(x0, domain::Endpoint::Finite(4), domain::Endpoint::Finite(4))
+            .expect("fix x0 inside mark");
         let base_x0_sid = lp.lowered.col_map.first().copied().expect("base x0 sid");
         assert_eq!(
             lp.simplex
@@ -1060,12 +1044,8 @@ mod tests {
         let mut lp2 =
             super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp2 init");
         let m0 = lp2.mark();
-        lp2.tighten_column_bounds(
-            x1,
-            milp_core::domain::Endpoint::Finite(3),
-            milp_core::domain::Endpoint::Finite(3),
-        )
-        .expect("fix x1");
+        lp2.tighten_column_bounds(x1, domain::Endpoint::Finite(3), domain::Endpoint::Finite(3))
+            .expect("fix x1");
         let _ = lp2
             .solve_projection(
                 super::ProjectionObjective {
@@ -1120,12 +1100,8 @@ mod tests {
             lp3.interior.as_ref().expect("int3").built_at_epoch,
             m3.bound_epoch
         );
-        lp3.tighten_column_bounds(
-            x1,
-            milp_core::domain::Endpoint::Finite(3),
-            milp_core::domain::Endpoint::Finite(3),
-        )
-        .expect("tighten x1 after build");
+        lp3.tighten_column_bounds(x1, domain::Endpoint::Finite(3), domain::Endpoint::Finite(3))
+            .expect("tighten x1 after build");
         lp3.undo(m3).expect("undo drops tightened interior");
         assert!(lp3.interior.is_none());
         let base3_x1_sid = lp3.lowered.col_map.get(1).copied().expect("base3 x1 sid");
@@ -1161,12 +1137,8 @@ mod tests {
             super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp1");
         let mut lp2 =
             super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp2");
-        lp1.tighten_column_bounds(
-            x0,
-            milp_core::domain::Endpoint::Finite(3),
-            milp_core::domain::Endpoint::Finite(7),
-        )
-        .expect("tighten x0");
+        lp1.tighten_column_bounds(x0, domain::Endpoint::Finite(3), domain::Endpoint::Finite(7))
+            .expect("tighten x0");
         let proj_obj = super::ProjectionObjective {
             km: &km,
             target: &[5, 5],
@@ -1200,12 +1172,8 @@ mod tests {
         // A valid base mark paired with a foreign interior mark rewinds base, restores
         // bound_epoch, and drops the desynchronized interior session.
         let m1 = lp1.mark();
-        lp1.tighten_column_bounds(
-            x0,
-            milp_core::domain::Endpoint::Finite(4),
-            milp_core::domain::Endpoint::Finite(4),
-        )
-        .expect("fix x0");
+        lp1.tighten_column_bounds(x0, domain::Endpoint::Finite(4), domain::Endpoint::Finite(4))
+            .expect("fix x0");
         assert_ne!(lp1.bound_epoch, m1.bound_epoch);
         let bad = super::ProjectionMark {
             base: m1.base,
@@ -1284,8 +1252,8 @@ mod tests {
         let err1 = lp
             .tighten_column_bounds(
                 x0,
-                milp_core::domain::Endpoint::Finite(5),
-                milp_core::domain::Endpoint::Finite(12),
+                domain::Endpoint::Finite(5),
+                domain::Endpoint::Finite(12),
             )
             .expect_err("widening upper bound must fail");
         assert!(matches!(err1, session::SessionError::Bound { .. }));
@@ -1314,11 +1282,7 @@ mod tests {
             .tighten(int_x0_sid, milp_core::domain::Side::Upper, 8)
             .expect("narrow interior");
         let err2 = lp
-            .tighten_column_bounds(
-                x0,
-                milp_core::domain::Endpoint::Finite(2),
-                milp_core::domain::Endpoint::Finite(9),
-            )
+            .tighten_column_bounds(x0, domain::Endpoint::Finite(2), domain::Endpoint::Finite(9))
             .expect_err("interior widen must fail");
         assert!(matches!(err2, session::SessionError::Bound { .. }));
         assert_eq!(
@@ -1423,12 +1387,8 @@ mod tests {
 
         // Stale base mark is rejected before mutating `self.simplex`, so interior stays live.
         let m0 = lp.mark();
-        lp.tighten_column_bounds(
-            x0,
-            milp_core::domain::Endpoint::Finite(3),
-            milp_core::domain::Endpoint::Finite(7),
-        )
-        .expect("tighten");
+        lp.tighten_column_bounds(x0, domain::Endpoint::Finite(3), domain::Endpoint::Finite(7))
+            .expect("tighten");
         let stale = lp.mark();
         lp.undo(m0).expect("rewind to m0");
         let _ = lp
@@ -1438,5 +1398,86 @@ mod tests {
         let stale_err = lp.undo(stale).expect_err("stale mark must fail");
         assert!(super::is_fatal_trail_error(&stale_err));
         assert!(lp.interior.is_some());
+    }
+
+    #[test]
+    fn resolving_after_tightened_boxes_keeps_pivot_capped_projections_feasible() {
+        for n in [60_usize, 120, 240] {
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            for (i, window) in cols.windows(3).enumerate() {
+                b.add_linear(
+                    window.iter().map(|&c| (c, 1_i64)),
+                    problem::scalar::LinearRange::ge(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                        u32::try_from(i).expect("tag"),
+                    )),
+                )
+                .expect("cover");
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, if i % 3 == 0 { 1_i64 } else { 5 })),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            // Largest row shortfall of a one-pivot projection from the pre-tightening basis.
+            let mut shortfall = |resolve: bool| {
+                let mut lp =
+                    super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp");
+                assert!(
+                    lp.solve_original(10_000, None, &mut clk)
+                        .expect("root")
+                        .is_some()
+                );
+                for &c in cols.iter().step_by(3) {
+                    lp.tighten_column_bounds(
+                        c,
+                        domain::Endpoint::Free,
+                        domain::Endpoint::Finite(0),
+                    )
+                    .expect("tighten");
+                }
+                if resolve {
+                    assert!(
+                        lp.solve_original(10_000, None, &mut clk)
+                            .expect("resolve")
+                            .is_some()
+                    );
+                }
+                let x = lp
+                    .solve_projection(
+                        super::ProjectionObjective {
+                            km: &km,
+                            target: &vec![0; n],
+                            prev_lp: &vec![0.0; n],
+                            active_mask: &vec![true; n],
+                            locks: None,
+                            obj_coeffs: &vec![0.0; n],
+                            alpha_ppm: 0,
+                            obj_norm: 1.0,
+                        },
+                        1,
+                        None,
+                        &mut clk,
+                    )
+                    .expect("projection")
+                    .expect("iterate");
+                x.windows(3)
+                    .map(|w| 1.0 - w.iter().sum::<f64>())
+                    .fold(0.0_f64, f64::max)
+            };
+            assert!(shortfall(true) <= 1e-6, "n={n}");
+            assert!(
+                shortfall(false) > 0.5,
+                "n={n}: the stale basis is infeasible"
+            );
+        }
     }
 }

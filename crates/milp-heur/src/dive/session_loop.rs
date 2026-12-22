@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use milp_core::{clock, problem};
-use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
+use milp_model::kernel::{model, propagation, structure, trail_scope};
 use milp_model::lp_bridge::session;
 use milp_model::policy;
 
@@ -12,6 +12,8 @@ use super::tail;
 use crate as heur;
 use crate::{adapter_budget, dive_hints, verify};
 
+mod backjump;
+mod batch;
 mod step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,12 +257,10 @@ pub(super) fn run_dive_with_session(
             |total| total.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start)),
         )
     });
-    let lp_step_est = cfg
-        .lp_cost_hint_sub_ticks
-        .unwrap_or_else(|| {
+    let mut step_cost =
+        batch::StepCost::from_prior(cfg.lp_cost_hint_sub_ticks.unwrap_or_else(|| {
             (dive_work_cap.sub_ticks() / 8).max(clock::DetClock::work_units_to_sub_ticks(4_096))
-        })
-        .max(1);
+        }));
     let mut early_outcome: Option<verify::completion_stage::RuleOutcome> = None;
     let target = verify::completion_stage::CompletionTarget::new(
         heur::CandidateSource::Diving,
@@ -280,6 +280,9 @@ pub(super) fn run_dive_with_session(
         let mut search_frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
         let s_clk = search_frame.clock_mut();
         let mut open_cols = branch::open_integer_columns(km, &cur_trail, s_clk);
+        let mut path = backjump::StepStack::default();
+        let mut last_conflict: Option<usize> = None;
+        let mut forced: Option<branch::BranchChoice> = None;
 
         for depth in 0_usize.. {
             if let Some(limit) = explicit_max_depth
@@ -313,27 +316,29 @@ pub(super) fn run_dive_with_session(
             }
 
             let frac_count = choices.len();
+            path.observe(frac_count);
             let rem_search_sub = search_budget_cap
                 .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
-            let rem_lp_steps =
-                usize::try_from((rem_search_sub / lp_step_est).max(1)).unwrap_or(policy_depth);
-            let min_steps = super::MIN_USEFUL_LP_STEPS.min(policy_depth.max(1));
-            let target_steps = rem_lp_steps.clamp(min_steps, policy_depth.max(1));
-            let sqrt_cap = ((frac_count as f64).sqrt().round().max(0.0) as usize)
-                .saturating_mul(2)
-                .max(1);
-            let batch_div = if incumbent_f64.is_none() {
-                target_steps.min(16)
-            } else {
-                target_steps.min(32)
-            }
-            .max(4);
-            let depth_scaled = (frac_count / target_steps).max(1);
-            let mut cur_batch = (frac_count / batch_div)
-                .max(depth_scaled)
-                .min(sqrt_cap)
+            let prior_steps = super::MIN_USEFUL_LP_STEPS.min(policy_depth.max(1));
+            let step_limit = if incumbent_f64.is_none() { 16 } else { 32 };
+            let target_steps = step_cost
+                .affordable_steps(rem_search_sub, prior_steps)
+                .min(step_limit)
+                .min(policy_depth.max(1));
+            // The steps left share the open fractional columns, so the last one reaches a leaf.
+            let mut cur_batch = frac_count
+                .div_ceil(target_steps)
                 .clamp(1, batch_cap.min(frac_count).max(1));
             branch::order_top_choices(&mut choices, cur_batch);
+            if let Some(flip) = forced.take() {
+                choices = vec![flip];
+                cur_batch = 1;
+            } else if let Some(at) =
+                last_conflict.and_then(|col| choices.iter().position(|c| c.col == col))
+                && let Some(prefix) = choices.get_mut(..=at)
+            {
+                prefix.rotate_right(1);
+            }
 
             let mut step_ok = false;
             loop {
@@ -357,33 +362,24 @@ pub(super) fn run_dive_with_session(
                 let lp_mark = lp.mark();
                 let prev_synced = synced_lp_len;
                 let mut scope = trail_scope::PropagationScope::new(&mut cur_trail, &mut prop);
-                let mut batch_prev = Vec::with_capacity(cur_batch);
+                let (trail_mark, prop_mark) = (scope.mark(), scope.prop_mark());
+                let mut decisions = Vec::new();
+                let step_t0 = s_clk.spent_sub_ticks();
+                let rem = search_budget_cap.saturating_sub(step_t0.saturating_sub(search_start));
+                let batch_ctx = batch::BatchCtx {
+                    km,
+                    st,
+                    level_id,
+                    primal: &cur_primal,
+                    prop_cap: rem / 8,
+                };
                 let trial_res = (|| -> Result<step::DiveStepOutcome, heur::HeurError> {
-                    for choice in choices.iter().take(cur_batch) {
-                        let Some(spec) = km.columns().get(choice.col) else {
-                            return Ok(step::DiveStepOutcome::Reject);
-                        };
-                        if !verify::push_decision_checked(
-                            scope.trail_mut(),
-                            trail::Literal {
-                                column: spec.id,
-                                side: choice.primary_side,
-                                value: choice.primary_val,
-                            },
-                            &"dive::push_decision::primary",
-                        )? {
-                            return Ok(step::DiveStepOutcome::Reject);
-                        }
-                        let prev_x = cur_primal.get(choice.col).copied().unwrap_or(0.0);
-                        batch_prev.push((
-                            choice.col,
-                            choice.primary_side,
-                            choice.primary_val,
-                            prev_x,
-                        ));
-                    }
-                    let rem = search_budget_cap
-                        .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
+                    let picked = choices.get(..cur_batch).unwrap_or(&choices);
+                    let Some(fixed) = batch::fix_batch(&batch_ctx, picked, &mut scope, s_clk)?
+                    else {
+                        return Ok(step::DiveStepOutcome::Reject);
+                    };
+                    decisions = fixed;
                     let (tr_ref, prop_ref) = scope.parts();
                     let mut step_ctx = step::DiveLpStepCtx {
                         env: &step_env,
@@ -391,7 +387,6 @@ pub(super) fn run_dive_with_session(
                         cur_primal: &cur_primal,
                         lp,
                         synced_lp_len: &mut synced_lp_len,
-                        clk_rem: rem,
                     };
                     step::eval_dive_lp_step(&mut step_ctx, tr_ref, prop_ref, s_clk)
                 })();
@@ -399,23 +394,39 @@ pub(super) fn run_dive_with_session(
                 match step::finish_dive_lp_step(lp, lp_mark, scope, s_clk, trial_res)? {
                     step::DiveStepOutcome::Accept(next_obj, primal) => {
                         let delta_obj = (next_obj - cur_obj).max(0.0);
-                        let per_var_gain = delta_obj / (batch_prev.len().max(1) as f64);
-                        for &(col, side, branch_val, prev_x) in &batch_prev {
+                        let per_var_gain = delta_obj / (decisions.len().max(1) as f64);
+                        for decision in &decisions {
                             branch::update_dive_pseudocost(
-                                col,
-                                side,
-                                branch_val,
-                                prev_x,
+                                decision.col,
+                                decision.side,
+                                decision.value,
+                                decision.prev_x,
                                 per_var_gain,
                                 &mut up_pseudocosts,
                                 &mut down_pseudocosts,
                             );
                         }
-                        cur_obj = next_obj;
-                        cur_primal = primal;
-                        let max_batch = ncols.max(1);
-                        if cur_batch == batch_cap && batch_cap < max_batch {
-                            batch_cap = batch_cap.saturating_add(1).min(max_batch);
+                        let retry = match (cur_batch, choices.first()) {
+                            (2.., _) => backjump::Retry::Smaller(cur_batch / 2),
+                            (_, Some(lead)) if !lead.is_settled_by(&decisions) => {
+                                backjump::Retry::Flip(lead.flipped())
+                            }
+                            _ => backjump::Retry::Exhausted,
+                        };
+                        path.push(backjump::StepRecord {
+                            lp_mark,
+                            trail_mark,
+                            prop_mark,
+                            synced_lp_len: prev_synced,
+                            primal: std::mem::replace(&mut cur_primal, primal),
+                            obj: std::mem::replace(&mut cur_obj, next_obj),
+                            begun_sub_ticks: step_t0,
+                            retry,
+                        });
+                        last_conflict = None;
+                        step_cost.record(s_clk.spent_sub_ticks().saturating_sub(step_t0));
+                        if cur_batch == batch_cap {
+                            batch_cap = batch_cap.saturating_mul(2).min(ncols.max(1));
                         }
                         step_ok = true;
                         break;
@@ -443,32 +454,23 @@ pub(super) fn run_dive_with_session(
                 let Some(top) = choices.first().copied() else {
                     break;
                 };
-                if top.alt_side == top.primary_side && top.alt_val == top.primary_val {
+                // A decision that propagation flipped, or a forced flip, has no side left.
+                if top.is_settled_by(&decisions) {
                     break;
                 }
-                let Some(spec) = km.columns().get(top.col) else {
-                    break;
-                };
+                let alternate = top.flipped();
 
                 let bt_start_sub = s_clk.spent_sub_ticks();
                 let alt_lp_mark = lp.mark();
                 let alt_prev_synced = synced_lp_len;
                 let prev_x = cur_primal.get(top.col).copied().unwrap_or(0.0);
                 let mut alt_scope = trail_scope::PropagationScope::new(&mut cur_trail, &mut prop);
+                let (trail_mark, prop_mark) = (alt_scope.mark(), alt_scope.prop_mark());
                 let alt_trial_res = (|| -> Result<step::DiveStepOutcome, heur::HeurError> {
-                    if !verify::push_decision_checked(
-                        alt_scope.trail_mut(),
-                        trail::Literal {
-                            column: spec.id,
-                            side: top.alt_side,
-                            value: top.alt_val,
-                        },
-                        &"dive::push_decision::alt",
-                    )? {
+                    if batch::fix_batch(&batch_ctx, &[alternate], &mut alt_scope, s_clk)?.is_none()
+                    {
                         return Ok(step::DiveStepOutcome::Reject);
                     }
-                    let rem = search_budget_cap
-                        .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
                     let (tr_ref, prop_ref) = alt_scope.parts();
                     let mut step_ctx = step::DiveLpStepCtx {
                         env: &step_env,
@@ -476,7 +478,6 @@ pub(super) fn run_dive_with_session(
                         cur_primal: &cur_primal,
                         lp,
                         synced_lp_len: &mut synced_lp_len,
-                        clk_rem: rem,
                     };
                     step::eval_dive_lp_step(&mut step_ctx, tr_ref, prop_ref, s_clk)
                 })();
@@ -493,8 +494,17 @@ pub(super) fn run_dive_with_session(
                             &mut up_pseudocosts,
                             &mut down_pseudocosts,
                         );
-                        cur_obj = next_obj;
-                        cur_primal = primal;
+                        path.push(backjump::StepRecord {
+                            lp_mark: alt_lp_mark,
+                            trail_mark,
+                            prop_mark,
+                            synced_lp_len: alt_prev_synced,
+                            primal: std::mem::replace(&mut cur_primal, primal),
+                            obj: std::mem::replace(&mut cur_obj, next_obj),
+                            begun_sub_ticks: bt_start_sub,
+                            retry: backjump::Retry::Exhausted,
+                        });
+                        last_conflict = None;
                         step_ok = true;
                         break;
                     }
@@ -509,8 +519,38 @@ pub(super) fn run_dive_with_session(
                 break;
             }
 
-            if early_outcome.is_some() || !step_ok {
+            if step_ok {
+                continue;
+            }
+            if early_outcome.is_some()
+                || backtrack_work_used >= backtrack_work_cap
+                || s_clk.is_frame_expired()
+            {
                 break;
+            }
+            last_conflict = choices.first().map(|c| c.col).or(last_conflict);
+            let state = backjump::DiveState {
+                lp: &mut *lp,
+                trail: &mut cur_trail,
+                prop: &mut prop,
+                synced_lp_len: &mut synced_lp_len,
+            };
+            let Some(landed) = path.backjump(state, s_clk)? else {
+                break;
+            };
+            // Work below the abandoned step is spent backtracking budget.
+            backtrack_work_used = backtrack_work_used.saturating_add(
+                s_clk
+                    .spent_sub_ticks()
+                    .saturating_sub(landed.begun_sub_ticks),
+            );
+            cur_primal = landed.primal;
+            cur_obj = landed.obj;
+            open_cols = branch::open_integer_columns(km, &cur_trail, s_clk);
+            match landed.retry {
+                backjump::Retry::Smaller(cap) => batch_cap = cap.max(1),
+                backjump::Retry::Flip(choice) => forced = Some(choice),
+                backjump::Retry::Exhausted => {}
             }
         }
 

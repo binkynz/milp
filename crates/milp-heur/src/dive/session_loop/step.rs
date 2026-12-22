@@ -36,7 +36,6 @@ pub(super) struct DiveLpStepCtx<'a> {
     pub(super) cur_primal: &'a [f64],
     pub(super) lp: &'a mut session::LpSession,
     pub(super) synced_lp_len: &'a mut usize,
-    pub(super) clk_rem: u64,
 }
 
 pub(super) fn eval_dive_lp_step(
@@ -46,9 +45,7 @@ pub(super) fn eval_dive_lp_step(
     s_clk: &mut clock::DetClock,
 ) -> Result<DiveStepOutcome, heur::HeurError> {
     let env = step.env;
-    let ok =
-        branch::propagate_dive_step(prop_ref, tr_ref, env.st, env.level_id, step.clk_rem, s_clk)?
-            && branch::sync_dive_trail_into_lp(tr_ref, step.synced_lp_len, step.lp, s_clk)?;
+    let ok = branch::sync_dive_trail_into_lp(tr_ref, step.synced_lp_len, step.lp, s_clk)?;
     if !ok {
         return Ok(DiveStepOutcome::Reject);
     }

@@ -175,6 +175,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     if let Some(basis_state) = req.warm_basis.or(live_basis.as_ref()) {
         lp_engine.load_basis_or_adapt(basis_state)?;
     }
+    let mut tightened = false;
     if opts.local_boxes.is_some()
         && let Some(ref cur_trail) = trial_trail
     {
@@ -189,6 +190,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     .finite()
                     .filter(|&v| spec.upper.finite().is_none_or(|s| v < s));
                 if lo.is_some() || hi.is_some() {
+                    tightened = true;
                     lp_engine.tighten_column_bounds(
                         spec.id,
                         lo.map_or(domain::Endpoint::Free, domain::Endpoint::Finite),
@@ -231,6 +233,16 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         })
         .flatten();
 
+    // The loaded basis is dual feasible for the original objective only, and tightened boxes leave
+    // it primal infeasible: restore primal feasibility before the distance objective replaces it.
+    if tightened
+        && relaxation.is_some()
+        && lp_engine
+            .solve_original(pivots_cap, cancel, clock)?
+            .is_none()
+    {
+        return Ok(verify::completion_stage::RuleOutcome::None);
+    }
     let initial_lp = if let Some(rel) = relaxation {
         let seeded: Vec<f64> = km
             .columns()
@@ -571,8 +583,8 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, problem};
-    use milp_model::kernel::{model, structure};
+    use milp_core::{clock, domain, problem};
+    use milp_model::kernel::{model, structure, trail};
     use milp_model::policy;
 
     use super::repair;
@@ -1131,5 +1143,99 @@ mod tests {
             crate::verify::completion_stage::RuleOutcome::Candidate(_)
         ));
         assert_eq!(live_lp.primal_iterate(), Some(orig_primal));
+    }
+
+    #[test]
+    fn pump_lands_inside_tightened_local_boxes_from_a_live_basis() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        for n in [6_usize, 24, 60] {
+            // Sliding covers whose relaxation optimum violates every tightened box.
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            for (i, window) in cols.windows(3).enumerate() {
+                b.add_linear(
+                    window.iter().map(|&c| (c, 2_i64)),
+                    problem::scalar::LinearRange::ge(3_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                        u32::try_from(i).expect("tag"),
+                    )),
+                )
+                .expect("cover");
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, if i % 3 == 0 { 1_i64 } else { 5 })),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let lp_pol = policy::LpBridgePolicy::default();
+            let heur_pol = policy::HeurPolicy::default();
+            let mut live =
+                milp_model::lp_bridge::session::LpSession::from_kernel_model(&km, lp_pol)
+                    .expect("live");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let root_req = milp_model::lp_bridge::session::LpRequest::from_policy(&lp_pol)
+                .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+            let _ = live.solve(root_req, None, &mut clk).expect("root solve");
+            let rel = milp_core::space::Relaxed::new(live.primal_iterate().expect("primal"));
+            let mut run = |zeroed: &dyn Fn(usize) -> bool, clk: &mut clock::DetClock| {
+                let boxes: Vec<_> = km
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, spec)| trail::ColBox {
+                        lower: spec.lower,
+                        upper: if zeroed(i) {
+                            domain::Endpoint::Finite(0)
+                        } else {
+                            spec.upper
+                        },
+                        integrality: spec.integrality,
+                    })
+                    .collect();
+                super::run_feasibility_pump_with_live_lp(
+                    &km,
+                    None,
+                    super::PumpRequest {
+                        relaxation: Some(&rel),
+                        heur_policy: &heur_pol,
+                        lp_policy: &lp_pol,
+                        warm_basis: None,
+                        lowered: None,
+                        cfg: super::PumpConfig::default().with_frame_budget(Some(wu(262_144))),
+                    },
+                    super::PumpSuiteOpts {
+                        shared_model: None,
+                        root_prop: None,
+                        local_boxes: Some(&boxes),
+                        defer_completion: false,
+                        active_slot: 0,
+                    },
+                    Some(&mut live),
+                    None,
+                    clk,
+                )
+                .expect("pump ok")
+            };
+            let found = run(&|i| i % 3 == 0, &mut clk);
+            let crate::verify::completion_stage::RuleOutcome::Candidate(cand) = found else {
+                panic!("n={n}: no point inside the tightened boxes: {found:?}");
+            };
+            for value in cand.values.iter().step_by(3) {
+                assert_eq!(*value, milp_exact::number::Rational::from(0_i64), "n={n}");
+            }
+            assert!(
+                matches!(
+                    run(&|_| true, &mut clk),
+                    crate::verify::completion_stage::RuleOutcome::None
+                ),
+                "n={n}: empty local domain"
+            );
+        }
     }
 }
