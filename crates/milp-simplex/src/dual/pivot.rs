@@ -13,6 +13,15 @@ use crate::factor::policy as factor_policy;
 use crate::state::{self, partition};
 use crate::{counter, policy, scale, session, slot};
 
+const LARGE_JUMP_FACTOR: f64 = 1.0e4;
+
+#[inline]
+fn has_large_step(before: f64, after: f64) -> bool {
+    let delta = (after - before).abs();
+    let limit = LARGE_JUMP_FACTOR * (1.0 + before.abs().min(after.abs()));
+    !delta.is_finite() || !limit.is_finite() || delta > limit
+}
+
 // One basis change as the ratio test chose it: the leaving row, the entering variable, the dual
 // step length and the pivot element α_rq as the pivot row priced it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,14 +83,21 @@ impl Pivot {
             ratio.group(),
             counters,
         )?;
-        self.step_primals(state, basis.workspace(), ratio.flips(), counters)?;
+        let large_jump = self.step_primals(state, basis.workspace(), ratio.flips(), counters)?;
         state.settle_crossed(tolerance)?;
 
-        basis.pivoting().exchange(
+        let reason = basis.pivoting().exchange(
             self.leaving.position,
             self.leaving.var,
             (self.entering, ratio.gain()),
-        )
+        )?;
+        if large_jump {
+            // A huge primal step (e.g. from a wide finite bound canceling down to unit scale) can
+            // inject residual proportional to `|step| * ||B*col - a||` even on a well-conditioned
+            // factor, invalidating carried-iterate trust for subsequent acceptances.
+            basis.distrust_from_trouble();
+        }
+        Ok(reason)
     }
 
     // y and d after the step θ = s·t, with s = +1 when the leaving variable is above its upper
@@ -119,19 +135,30 @@ impl Pivot {
     }
 
     // x after the flips and the primal step; the leaving variable ends exactly on the bound it
-    // violated, nonbasic on that side.
+    // violated, nonbasic on that side. Returns whether the entering step or any bound flip crossed
+    // the large-jump cancellation threshold.
     fn step_primals(
         &self,
         state: &mut state::State,
         workspace: &workspace::Workspace,
         flips: &[slot::Var],
         counters: &mut counter::Counters,
-    ) -> Result<(), session::InvariantError> {
+    ) -> Result<bool, session::InvariantError> {
         let side = if self.leaving.direction() > 0.0 {
             partition::Status::Upper
         } else {
             partition::Status::Lower
         };
+
+        let mut large_jump = false;
+        let ent_before = state.primal().value(self.entering)?;
+        for &var in flips {
+            let before = state.primal().value(var)?;
+            let delta = state.flip_delta(var)?;
+            if has_large_step(before, before + delta) {
+                large_jump = true;
+            }
+        }
 
         let flipped = state.placement().flip(flips, workspace.flip())?;
         counters.flipped(flipped);
@@ -141,7 +168,10 @@ impl Pivot {
             self.entering,
             workspace.column(),
             side,
-        )
+        )?;
+        let ent_after = state.primal().value(self.entering)?;
+        large_jump |= has_large_step(ent_before, ent_after);
+        Ok(large_jump)
     }
 }
 
@@ -189,5 +219,18 @@ impl Tie {
             Tie::Alone => 0,
             Tie::Tied => 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn has_large_step_flags_huge_cancellation_and_non_finite_steps() {
+        assert!(!super::has_large_step(0.0, 5.0));
+        assert!(!super::has_large_step(1.0e8, 2.0e8));
+        assert!(super::has_large_step(1.099_511_627_776e12, 95.765));
+        assert!(super::has_large_step(0.0, 32_768.0));
+        assert!(super::has_large_step(1.0, f64::INFINITY));
+        assert!(super::has_large_step(0.0, f64::NAN));
     }
 }
