@@ -18,8 +18,8 @@ pub mod round;
 pub mod tree_policy;
 mod types;
 
-use milp_core::clock;
 use milp_core::space::validity;
+use milp_core::{clock, util};
 use milp_exact::number;
 use milp_model::ablation;
 use milp_model::kernel::{cut, enum_table};
@@ -456,7 +456,10 @@ impl CutLoopController {
     #[must_use]
     pub fn density_control(&self) -> DensityControl {
         let baseline = self.ledger.lp_work_initial.max(TINY_WORK_FLOOR);
-        let growth_milli = self.ledger.lp_work_rolling.saturating_mul(1_000) / baseline;
+        let growth_milli = u64::from(util::ratio_per_mille_u64(
+            self.ledger.lp_work_rolling,
+            baseline,
+        ));
         let work_pressure_milli = if growth_milli <= GROWTH_LOW_MILLI {
             0
         } else if growth_milli >= GROWTH_HIGH_MILLI {

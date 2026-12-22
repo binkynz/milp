@@ -83,7 +83,6 @@ impl CoverModel {
     ) -> Option<Self> {
         let ncols = km.num_cols();
         let cols = km.columns();
-        let raw_costs = verify::objective_coeffs_f64_at(km, active_slot);
         let mut is_unfixed_bin = vec![false; ncols];
         let mut fixed_val: Vec<Option<i64>> = vec![None; ncols];
         let mut free_bins = 0_usize;
@@ -418,6 +417,7 @@ impl CoverModel {
                 *dst = Some(local);
             }
         }
+        let raw_costs = verify::objective_coeffs_f64_at(km, active_slot);
         let costs: Vec<f64> = cover_cols
             .iter()
             .map(|&orig| raw_costs.get(orig).copied().unwrap_or(0.0))
