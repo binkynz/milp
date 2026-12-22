@@ -584,7 +584,8 @@ pub(super) fn select_and_insert_cuts(
     .with_cut_pool(Some(cut_pool))
     .with_pool_dedup_scope(pool_select::PoolDedupScope::ActiveOnly)
     .with_certified(input.certified)
-    .with_lineage(input.scope.lineage);
+    .with_lineage(input.scope.lineage)
+    .with_node_validity(Some(input.scope.validity));
     if input.orig_nnz > 0 || input.active_lp_nnz > 0 {
         sel_req = sel_req.with_active_lp_footprint(input.orig_nnz, input.active_lp_nnz);
     }

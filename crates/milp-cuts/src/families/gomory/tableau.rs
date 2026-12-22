@@ -487,26 +487,22 @@ pub(super) fn push_net_row_premises(
         }
         match origin {
             TableauRowOrigin::Problem(cid) => {
-                let premise = if net_mult >= 0 {
-                    act.exact_upper
-                        .map(|val| (domain::Side::Upper, val))
-                        .or_else(|| act.exact_lower.map(|val| (domain::Side::Lower, val)))
+                let (side, val) = if net_mult >= 0 {
+                    (domain::Side::Upper, act.exact_upper?)
                 } else {
-                    act.exact_lower
-                        .map(|val| (domain::Side::Lower, val))
-                        .or_else(|| act.exact_upper.map(|val| (domain::Side::Upper, val)))
+                    (domain::Side::Lower, act.exact_lower?)
                 };
-                if let Some((side, val)) = premise {
-                    out.push((
-                        cut_proof::RowPremise::problem(cid, side, act.divisor, val),
-                        net_mult.abs(),
-                    ));
-                }
+                out.push((
+                    cut_proof::RowPremise::problem(cid, side, act.divisor, val),
+                    net_mult.abs(),
+                ));
             }
             TableauRowOrigin::Cut(rref) => {
-                if let Some(val) = act.exact_upper {
-                    out.push((cut_proof::RowPremise::cut(rref, val), net_mult.abs()));
+                if net_mult <= 0 {
+                    return None;
                 }
+                let val = act.exact_upper?;
+                out.push((cut_proof::RowPremise::cut(rref, val), net_mult));
             }
         }
     }
@@ -1097,5 +1093,64 @@ mod tests {
             bound_shift,
             Some(gomory_tableau::VarShift::Bound(exact::Shift::Lower(0)))
         ));
+    }
+
+    #[test]
+    fn push_net_row_premises_returns_none_when_required_side_absent() {
+        let cid = constraint::Id::new(0);
+        let origin = gomory_tableau::TableauRowOrigin::Problem(cid);
+        let lower_only = gomory_tableau::RowActivityInfo {
+            terms: Vec::new(),
+            divisor: 1,
+            integrality: milp_core::problem::column::Integrality::Integer,
+            exact_lower: Some(5),
+            exact_upper: None,
+            validity: structure::global_validity(),
+        };
+        let mut activities = BTreeMap::new();
+        activities.insert(origin, lower_only);
+        let mut out = Vec::new();
+        assert!(
+            gomory_tableau::push_net_row_premises(
+                &activities,
+                &[(origin, 1)],
+                &BTreeMap::new(),
+                gomory_tableau::RowPremiseScale {
+                    sign: 1,
+                    k: 1,
+                    rem_comp: 1,
+                    divisor: 1,
+                },
+                &mut out,
+            )
+            .is_none()
+        );
+        assert!(out.is_empty());
+
+        let upper_only = gomory_tableau::RowActivityInfo {
+            terms: Vec::new(),
+            divisor: 1,
+            integrality: milp_core::problem::column::Integrality::Integer,
+            exact_lower: None,
+            exact_upper: Some(5),
+            validity: structure::global_validity(),
+        };
+        activities.insert(origin, upper_only);
+        assert!(
+            gomory_tableau::push_net_row_premises(
+                &activities,
+                &[(origin, -1)],
+                &BTreeMap::new(),
+                gomory_tableau::RowPremiseScale {
+                    sign: 1,
+                    k: 1,
+                    rem_comp: 1,
+                    divisor: 1,
+                },
+                &mut out,
+            )
+            .is_none()
+        );
+        assert!(out.is_empty());
     }
 }

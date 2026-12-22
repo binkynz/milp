@@ -144,7 +144,7 @@ impl DerivedVubIndex {
                 if !is_divisible && !env::is_global_binary_column(problem, bin) {
                     continue;
                 }
-                let Some(scaled_rows) = super::scale_vub_rows_ceil(&base.rows, abs_var) else {
+                let Some(scaled_rows) = super::scale_vub_rows_unscaled(&base.rows, abs_var) else {
                     continue;
                 };
                 // One ordered-map probe or insert plus the scaled premise rows copied into it;
@@ -343,18 +343,12 @@ impl DerivedVubIndex {
                         && ab == expected_ab
                         && i128::from(hi) == expected_hi
                         && let Ok(div_i64) = i64::try_from(ax)
-                        && let Ok(val_i64) = i64::try_from(vub.offset)
                     {
                         self.premises.insert(
                             key,
                             (
                                 vec![(
-                                    cp::RowPremise::problem(
-                                        cid,
-                                        domain::Side::Upper,
-                                        div_i64,
-                                        val_i64,
-                                    ),
+                                    cp::RowPremise::problem(cid, domain::Side::Upper, div_i64, hi),
                                     1,
                                 )],
                                 prob_val,
@@ -367,20 +361,13 @@ impl DerivedVubIndex {
                         && let Some(expected_lo) = ax.checked_mul(vub.offset)
                         && ab == expected_ab
                         && i128::from(lo) == expected_lo
-                        && let Some(neg_offset) = vub.offset.checked_neg()
                         && let Ok(div_i64) = i64::try_from(neg_ax)
-                        && let Ok(val_i64) = i64::try_from(neg_offset)
                     {
                         self.premises.insert(
                             key,
                             (
                                 vec![(
-                                    cp::RowPremise::problem(
-                                        cid,
-                                        domain::Side::Lower,
-                                        div_i64,
-                                        val_i64,
-                                    ),
+                                    cp::RowPremise::problem(cid, domain::Side::Lower, div_i64, lo),
                                     1,
                                 )],
                                 prob_val,
@@ -755,5 +742,171 @@ mod tests {
         assert!(vub::find_vub_row_premise(&sep_env, &bases, vub_x).is_some());
         let vlb_x = *derived.vlb_table.entries_of(x).first().expect("vlb_x");
         assert!(sep_env.derived_vlb_premise(vlb_x).is_some());
+    }
+
+    #[test]
+    fn scale_vub_rows_unscaled_preserves_axiom_rhs_for_lower_and_upper() {
+        use milp_model::kernel::cut_proof as cp;
+
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        let x = b.add_continuous(0, 10).expect("x");
+        let r_lo = b
+            .add_linear_domain(
+                vec![(x, 2), (y, 3)],
+                domain::Range::AtLeast(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r_lo");
+        let r_hi = b
+            .add_linear_domain(
+                vec![(x, 2), (y, -3)],
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r_hi");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let bases = vec![
+            env::BaseInequality {
+                derivation: exact::Derivation::raw_exact(vec![(x, -2), (y, -3)], -3).expect("d_lo"),
+                rows: vec![(cp::RowPremise::problem(r_lo, domain::Side::Lower, 1, 3), 1)],
+                validity: prob.validity(),
+            },
+            env::BaseInequality {
+                derivation: exact::Derivation::raw_exact(vec![(x, 2), (y, -3)], 1).expect("d_hi"),
+                rows: vec![(cp::RowPremise::problem(r_hi, domain::Side::Upper, 1, 1), 1)],
+                validity: prob.validity(),
+            },
+        ];
+        let derived =
+            vub::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+
+        let vlb = *derived.vlb_table.entries_of(x).first().expect("vlb");
+        let (vlb_rows, _) = derived.lookup_vlb(vlb).expect("vlb rows");
+        assert_eq!(
+            vlb_rows,
+            &[(cp::RowPremise::problem(r_lo, domain::Side::Lower, 2, 3), 1)]
+        );
+        let vlb_comb =
+            cp::CombinedProof::new(vlb_rows.to_vec(), Vec::new(), 1, cp::RoundMode::Exact);
+        assert!(exact::coarsen::is_combined_proof_certifiable(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            &[(x, -1), (y, -1)],
+            -1,
+            &vlb_comb,
+        ));
+
+        let vub_entry = *derived.table.entries_of(x).first().expect("vub");
+        let (vub_rows, _) = derived.lookup(vub_entry).expect("vub rows");
+        assert_eq!(
+            vub_rows,
+            &[(cp::RowPremise::problem(r_hi, domain::Side::Upper, 2, 1), 1)]
+        );
+        let vub_comb =
+            cp::CombinedProof::new(vub_rows.to_vec(), Vec::new(), 1, cp::RoundMode::Exact);
+        assert!(exact::coarsen::is_combined_proof_certifiable(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            &[(x, 1), (y, -1)],
+            1,
+            &vub_comb,
+        ));
+    }
+
+    #[test]
+    fn merge_vub_table_budgeted_preserves_unscaled_axiom_rhs() {
+        use milp_model::kernel::cut_proof as cp;
+
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        let x = b.add_continuous(0, 100).expect("x");
+        let r_hi = b
+            .add_linear_domain(
+                vec![(x, 2), (y, -6)],
+                domain::Range::AtMost(4),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r_hi");
+        let r_lo = b
+            .add_linear_domain(
+                vec![(x, -2), (y, 10)],
+                domain::Range::AtLeast(-20),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r_lo");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let col_sides = exact::read_col_bound_sides(&prob);
+
+        let vub_hi = structure::VubEntry {
+            variable: x,
+            binary: y,
+            factor: 3,
+            offset: 2,
+            validity: prob.validity(),
+        };
+        let vub_lo = structure::VubEntry {
+            variable: x,
+            binary: y,
+            factor: 5,
+            offset: 10,
+            validity: prob.validity(),
+        };
+        let mut st = structure::Structure::new();
+        st.vubs.insert(vub_hi);
+        st.vubs.insert(vub_lo);
+        let mut derived = vub::DerivedVubIndex::default();
+        let mut work = 0_u64;
+        derived
+            .merge_vub_table_budgeted(&prob, &st.vubs, u64::MAX, &mut work, None)
+            .expect("merge");
+
+        let (hi_rows, _) = derived.lookup(vub_hi).expect("hi_rows");
+        assert_eq!(
+            hi_rows,
+            &[(cp::RowPremise::problem(r_hi, domain::Side::Upper, 2, 4), 1)]
+        );
+        assert!(exact::coarsen::is_combined_proof_certifiable(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            &[(x, 1), (y, -3)],
+            2,
+            &cp::CombinedProof::new(hi_rows.to_vec(), Vec::new(), 1, cp::RoundMode::Exact),
+        ));
+
+        let (lo_rows, _) = derived.lookup(vub_lo).expect("lo_rows");
+        assert_eq!(
+            lo_rows,
+            &[(
+                cp::RowPremise::problem(r_lo, domain::Side::Lower, 2, -20),
+                1
+            )]
+        );
+        assert!(exact::coarsen::is_combined_proof_certifiable(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            &[(x, 1), (y, -5)],
+            10,
+            &cp::CombinedProof::new(lo_rows.to_vec(), Vec::new(), 1, cp::RoundMode::Exact),
+        ));
     }
 }

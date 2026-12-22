@@ -189,6 +189,7 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         let mut x_terms: Vec<(column::Id, i128)> = Vec::new();
         let mut col_premises: Vec<(cut_proof::ColumnPremise, i128)> = Vec::new();
         let mut local_row_premises = Vec::with_capacity(multipliers.len());
+        let mut mir_vub_row_premises: Vec<(cut_proof::RowPremise, i128)> = Vec::new();
         let mut row_restored: BTreeMap<gomory_tableau::TableauRowOrigin, i128> = BTreeMap::new();
         let mut ok = true;
 
@@ -353,6 +354,29 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                     break;
                 }
             } else {
+                let Some(r0) = divisor.checked_sub(rem_comp) else {
+                    ok = false;
+                    break;
+                };
+                let Some(vub_weight) = vs
+                    .signed_coeff
+                    .checked_mul(k)
+                    .and_then(i128::checked_abs)
+                    .and_then(|a| r0.checked_mul(a))
+                else {
+                    ok = false;
+                    break;
+                };
+                for &(rp, w) in &vs.row_premises {
+                    let Some(rw) = vub_weight.checked_mul(w) else {
+                        ok = false;
+                        break;
+                    };
+                    mir_vub_row_premises.push((rp, rw));
+                }
+                if !ok {
+                    break;
+                }
                 let Some(by) = rounded_s.checked_mul(vs.vub.factor) else {
                     ok = false;
                     break;
@@ -393,6 +417,9 @@ pub(super) fn derive_gmi_cut_from_multipliers(
                 continue;
             }
         }
+        // MIR slack rows already carry their `(divisor - rem_comp)` factor, so append them
+        // after scaling the dropped-slack row premises by `rem_comp`.
+        local_row_premises.extend(mir_vub_row_premises);
         if gomory_tableau::push_net_row_premises(
             &activities,
             &multipliers,
@@ -433,20 +460,28 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         };
         let finalize_ops = u64::try_from(deriv.len()).unwrap_or(u64::MAX);
         *work = work.saturating_add(finalize_ops);
-        let round_mode = if deriv.all_integer(ctx.env.model.problem) {
-            cut_proof::RoundMode::IntegerRounded
+        let all_int = deriv.all_integer(ctx.env.model.problem);
+        if ctx.env.is_certified_vipr() && !all_int && divisor > 1 {
+            continue;
+        }
+        let proof = if all_int || divisor == 1 {
+            let round_mode = if all_int {
+                cut_proof::RoundMode::IntegerRounded
+            } else {
+                cut_proof::RoundMode::Exact
+            };
+            cut_proof::CutProof::combined(
+                joined_validity,
+                cut_proof::CombinedProof::new(
+                    local_row_premises.clone(),
+                    col_premises.clone(),
+                    divisor,
+                    round_mode,
+                ),
+            )
         } else {
-            cut_proof::RoundMode::Exact
+            cut_proof::CutProof::uncertified(joined_validity)
         };
-        let proof = cut_proof::CutProof::combined(
-            joined_validity,
-            cut_proof::CombinedProof::new(
-                local_row_premises.clone(),
-                col_premises.clone(),
-                divisor,
-                round_mode,
-            ),
-        );
         let mut cut_opt = separate::finalize_cut_with_fallback(
             &deriv,
             cut::SeparatorSlot::Gomory,
@@ -457,24 +492,42 @@ pub(super) fn derive_gmi_cut_from_multipliers(
         if cut_opt
             .as_ref()
             .is_some_and(|c| c.dynamism().is_none_or(|d| d > ctx.limits.max_range))
-            && let Some(repaired) = separate::finalize_repaired(
-                &deriv,
-                cut::SeparatorSlot::Gomory,
-                ctx.env,
-                separate::RepairContext {
-                    bound_sides,
-                    bases: &[],
-                    max_dynamism: ctx.limits.max_range,
-                    validity: joined_validity,
-                    row_premises: local_row_premises,
-                    col_premises,
-                    divisor,
-                    round_mode,
-                },
-                work,
-            )
         {
-            cut_opt = Some(repaired);
+            let repaired_opt = if all_int || divisor == 1 {
+                separate::finalize_repaired(
+                    &deriv,
+                    cut::SeparatorSlot::Gomory,
+                    ctx.env,
+                    separate::RepairContext {
+                        bound_sides,
+                        bases: &[],
+                        max_dynamism: ctx.limits.max_range,
+                        validity: joined_validity,
+                        row_premises: local_row_premises,
+                        col_premises,
+                        divisor,
+                        round_mode: if all_int {
+                            cut_proof::RoundMode::IntegerRounded
+                        } else {
+                            cut_proof::RoundMode::Exact
+                        },
+                    },
+                    work,
+                )
+            } else {
+                separate::finalize_repaired_uncertified(
+                    &deriv,
+                    cut::SeparatorSlot::Gomory,
+                    ctx.env,
+                    bound_sides,
+                    ctx.limits.max_range,
+                    joined_validity,
+                    work,
+                )
+            };
+            if let Some(repaired) = repaired_opt {
+                cut_opt = Some(repaired);
+            }
         }
         if cut_opt
             .as_ref()
@@ -749,5 +802,378 @@ mod tests {
             comb.columns
                 .contains(&(cut_proof::ColumnPremise::new(x1, domain::Side::Lower, 1), 1))
         );
+    }
+
+    #[test]
+    fn gomory_mixed_integer_vub_is_uncertified_and_skipped_under_vipr() {
+        // x continuous [0, 10], y binary, z integer [0, 10].
+        // r_vub:  x - 3*y <= 0 (x <= 3*y).
+        // r_main: x + 3*z <= 4.
+        // With z basic (z != y), divisor = 3, k = 1, upper = 4 => q0 = 1, r0 = 1, rem_comp = 2.
+        // Substituting x = 3*y - s_vub gives 3*y + 3*z - s_vub <= 4, scaled_s = -1, rounded_s = -1 != 0.
+        // Expected cut: x - y + 2*z <= 2 (mixed integer, divisor = 3 > 1).
+        // In non-VIPR mode it must NOT emit CombinedProof { round: Exact, divisor > 1 }.
+        // In VIPR mode it must return None.
+        let mut b = builder::Builder::new();
+        let x = b.add_continuous(0, 10).expect("x");
+        let y = b.add_binary().expect("y");
+        let z = b.add_integer(0, 10).expect("z");
+        let _r_vub = b
+            .add_linear_domain(
+                vec![(x, 1), (y, -3)],
+                domain::Range::AtMost(0),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r_vub");
+        let r_main = b
+            .add_linear_domain(
+                vec![(x, 1), (z, 3)],
+                domain::Range::AtMost(4),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r_main");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x, 1), (y, 1), (z, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [1.5_f64, 0.5_f64, 5.0 / 6.0];
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Basic),
+        ];
+        let row_statuses = [
+            Some(basis::BasisStatus::Upper),
+            Some(basis::BasisStatus::Upper),
+        ];
+        let active_cuts = BTreeMap::new();
+
+        let off_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let off_ctx = gomory_tableau::GomoryContext {
+            env: &off_env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 0.01,
+                min_eff: 0.0,
+                max_support: 10,
+                max_range: 100,
+            },
+        };
+        let cand = gomory::CandidateRow {
+            position_slot: 0,
+            var: gomory_tableau::TableauVar::Column(z),
+            score: 1.0 / 6.0,
+        };
+        let mut work = 0_u64;
+        let cut = super::derive_gmi_cut_from_multipliers(
+            &off_ctx,
+            cand,
+            vec![(gomory_tableau::TableauRowOrigin::Problem(r_main), 1)],
+            &col_sides,
+            &mut work,
+        )
+        .expect("mixed-integer GMI cut");
+        assert!(matches!(
+            &cut.proof().evidence,
+            cut_proof::ProofEvidence::Uncertified
+        ));
+        assert!(
+            !matches!(
+                &cut.proof().evidence,
+                cut_proof::ProofEvidence::Combined(comb)
+                    if comb.round == cut_proof::RoundMode::Exact && comb.divisor > 1
+            ),
+            "mixed-integer GMI cut must not claim RoundMode::Exact with divisor > 1: {:?}",
+            cut.proof().evidence
+        );
+
+        let vipr_env = off_env.with_certified(policy::CertifiedMode::Vipr);
+        let vipr_ctx = gomory_tableau::GomoryContext {
+            env: &vipr_env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 0.01,
+                min_eff: 0.0,
+                max_support: 10,
+                max_range: 100,
+            },
+        };
+        let mut vipr_work = 0_u64;
+        assert!(
+            super::derive_gmi_cut_from_multipliers(
+                &vipr_ctx,
+                cand,
+                vec![(gomory_tableau::TableauRowOrigin::Problem(r_main), 1)],
+                &col_sides,
+                &mut vipr_work,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn gomory_nonzero_rounded_s_records_vub_row_premise_scaled_by_r0() {
+        // x continuous [0, 10], y binary, z integer [0, 10].
+        // r_vub:    x - 3*y <= 0   (x <= 3*y).
+        // r_cancel: x + 3*z >= 4   (Lower bound).
+        // With z basic, divisor = 3, mult = 1, sign = 1, k = 1, upper = 4 => q0 = 1, r0 = 1, rem_comp = 2.
+        // x is VUB-substituted (x = 3*y - s_vub) with rounded_s = -1 != 0.
+        // s_row (Shift::Lower(4)) also gets rounded = -1, restoring -x - 3*z so continuous x cancels!
+        // Final cut: -y - z <= -2 (y + z >= 2) with exact CombinedProof:
+        //   1 * (r_cancel: Lower, 4) + 1 * (r_vub: Upper, 0), divisor = 3, IntegerRounded.
+        let mut b = builder::Builder::new();
+        let x = b.add_continuous(0, 10).expect("x");
+        let y = b.add_binary().expect("y");
+        let z = b.add_integer(0, 10).expect("z");
+        let r_vub = b
+            .add_linear_domain(
+                vec![(x, 1), (y, -3)],
+                domain::Range::AtMost(0),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r_vub");
+        let r_cancel = b
+            .add_linear_domain(
+                vec![(x, 1), (z, 3)],
+                domain::Range::AtLeast(4),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r_cancel");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y, 1), (z, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let derived = crate::vub::DerivedVubIndex::from_bases(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            None,
+            &bases,
+        );
+        let st = structure::Structure::new();
+        let point = [1.5_f64, 0.5_f64, 5.0 / 6.0];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&derived)
+        .with_certified(policy::CertifiedMode::Vipr);
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Basic),
+        ];
+        let row_statuses = [
+            Some(basis::BasisStatus::Upper),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let active_cuts = BTreeMap::new();
+        let ctx = gomory_tableau::GomoryContext {
+            env: &env,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 0.01,
+                min_eff: 0.0,
+                max_support: 10,
+                max_range: 100,
+            },
+        };
+        let cand = gomory::CandidateRow {
+            position_slot: 0,
+            var: gomory_tableau::TableauVar::Column(z),
+            score: 1.0 / 6.0,
+        };
+        let mut work = 0_u64;
+        let cut = super::derive_gmi_cut_from_multipliers(
+            &ctx,
+            cand,
+            vec![(gomory_tableau::TableauRowOrigin::Problem(r_cancel), 1)],
+            &col_sides,
+            &mut work,
+        )
+        .expect("GMI cut with cancelled continuous x and VIPR proof");
+        assert_eq!(cut.terms(), &[(y, -1), (z, -1)]);
+        assert_eq!(cut.upper(), -2);
+        let cut_proof::ProofEvidence::Combined(comb) = &cut.proof().evidence else {
+            panic!("expected Combined proof, got {:?}", cut.proof().evidence);
+        };
+        assert_eq!(comb.divisor, 3);
+        assert_eq!(comb.round, cut_proof::RoundMode::IntegerRounded);
+        assert!(
+            comb.rows.contains(&(
+                cut_proof::RowPremise::problem(r_vub, domain::Side::Upper, 1, 0),
+                1
+            )),
+            "expected r_vub with weight r0 = (3 - 2) * 1 = 1, got {:?}",
+            comb.rows
+        );
+        assert!(
+            comb.rows.contains(&(
+                cut_proof::RowPremise::problem(r_cancel, domain::Side::Lower, 1, 4),
+                1
+            )),
+            "expected r_cancel with weight 1, got {:?}",
+            comb.rows
+        );
+        let terms_i128: Vec<(column::Id, i128)> = cut
+            .terms()
+            .iter()
+            .map(|&(c, v)| (c, i128::from(v)))
+            .collect();
+        assert!(exact::coarsen::is_combined_proof_certifiable(
+            &prob,
+            &col_sides,
+            cut.proof().validity,
+            &terms_i128,
+            i128::from(cut.upper()),
+            comb,
+        ));
+
+        // Case 2: r0 = 2 > 1 (rem_comp = 1 != r0).
+        // r_cancel2: x + 3*z >= 5 => divisor = 3, k = 1, upper = 5 => q0 = 1, r0 = 2, rem_comp = 1.
+        // MIR VUB premise weight must be r0 = 2 (not rem_comp = 1), giving:
+        //   2 * (r_cancel2: Lower, 5) + 2 * (r_vub: Upper, 0), divisor = 6, IntegerRounded.
+        let mut b2 = builder::Builder::new();
+        let x2 = b2.add_continuous(0, 10).expect("x2");
+        let y2 = b2.add_binary().expect("y2");
+        let z2 = b2.add_integer(0, 10).expect("z2");
+        let r_vub2 = b2
+            .add_linear_domain(
+                vec![(x2, 1), (y2, -3)],
+                domain::Range::AtMost(0),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r_vub2");
+        let r_cancel2 = b2
+            .add_linear_domain(
+                vec![(x2, 1), (z2, 3)],
+                domain::Range::AtLeast(5),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r_cancel2");
+        b2.add_level(
+            objective::Sense::Minimize,
+            [(y2, 1), (z2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj2");
+        let prob2 = b2.build().expect("prob2");
+        let col_sides2 = exact::read_col_bound_sides(&prob2);
+        let row_sides2 = exact::read_row_bound_sides(&prob2);
+        let bases2 = separate::collect_base_inequalities(&prob2, &row_sides2, prob2.validity());
+        let derived2 = crate::vub::DerivedVubIndex::from_bases(
+            &prob2,
+            &col_sides2,
+            prob2.validity(),
+            None,
+            &bases2,
+        );
+        let st2 = structure::Structure::new();
+        let point2 = [1.5_f64, 0.5_f64, 7.0 / 6.0];
+        let env2 = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob2, &st2),
+            separate::RelaxationState::new(&col_sides2, &row_sides2, &point2),
+            separate::SeparationScope::root(prob2.validity(), objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&derived2)
+        .with_certified(policy::CertifiedMode::Vipr);
+        let ctx2 = gomory_tableau::GomoryContext {
+            env: &env2,
+            statuses: gomory_tableau::TableauStatuses {
+                active_cuts: &active_cuts,
+                col_statuses: &col_statuses,
+                row_statuses: &row_statuses,
+            },
+            limits: gomory_tableau::GomoryLimits {
+                away_rhs: 0.01,
+                min_eff: 0.0,
+                max_support: 10,
+                max_range: 100,
+            },
+        };
+        let cand2 = gomory::CandidateRow {
+            position_slot: 0,
+            var: gomory_tableau::TableauVar::Column(z2),
+            score: 1.0 / 6.0,
+        };
+        let mut work2 = 0_u64;
+        let cut2 = super::derive_gmi_cut_from_multipliers(
+            &ctx2,
+            cand2,
+            vec![(gomory_tableau::TableauRowOrigin::Problem(r_cancel2), 1)],
+            &col_sides2,
+            &mut work2,
+        )
+        .expect("GMI cut with r0 = 2 > 1 and VIPR proof");
+        assert_eq!(cut2.terms(), &[(y2, -1), (z2, -1)]);
+        assert_eq!(cut2.upper(), -2);
+        let cut_proof::ProofEvidence::Combined(comb2) = &cut2.proof().evidence else {
+            panic!("expected Combined proof, got {:?}", cut2.proof().evidence);
+        };
+        assert_eq!(comb2.divisor, 6);
+        assert_eq!(comb2.round, cut_proof::RoundMode::IntegerRounded);
+        assert!(
+            comb2.rows.contains(&(
+                cut_proof::RowPremise::problem(r_vub2, domain::Side::Upper, 1, 0),
+                2
+            )),
+            "expected r_vub2 with weight r0 = 2 (not rem_comp = 1), got {:?}",
+            comb2.rows
+        );
+        assert!(
+            comb2.rows.contains(&(
+                cut_proof::RowPremise::problem(r_cancel2, domain::Side::Lower, 1, 5),
+                2
+            )),
+            "expected r_cancel2 with weight 2, got {:?}",
+            comb2.rows
+        );
+        let terms2_i128: Vec<(column::Id, i128)> = cut2
+            .terms()
+            .iter()
+            .map(|&(c, v)| (c, i128::from(v)))
+            .collect();
+        assert!(exact::coarsen::is_combined_proof_certifiable(
+            &prob2,
+            &col_sides2,
+            cut2.proof().validity,
+            &terms2_i128,
+            i128::from(cut2.upper()),
+            comb2,
+        ));
     }
 }

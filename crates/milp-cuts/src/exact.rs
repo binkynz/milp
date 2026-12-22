@@ -30,12 +30,13 @@ pub use self::bounds::{
 };
 pub use self::mir::MirRounding;
 
-/// Exact problem, bound-side, lineage, and certification context for fallback cut finalization.
+/// Exact problem, bound-side, lineage, validity, and certification context for fallback cut finalization.
 #[derive(Clone, Copy)]
 pub(crate) struct FallbackContext<'a> {
     pub(crate) problem: &'a problem::Problem,
     pub(crate) bound_sides: &'a [BoundSides],
     pub(crate) lineage: Option<&'a space_node::Lineage>,
+    pub(crate) node_validity: Option<validity::Validity>,
     pub(crate) certified: policy::CertifiedMode,
 }
 
@@ -366,6 +367,7 @@ impl Derivation {
                 problem,
                 bound_sides: col_sides,
                 lineage: None,
+                node_validity: None,
                 certified: policy::CertifiedMode::Off,
             },
             proof,
@@ -685,6 +687,7 @@ mod tests {
                 problem: &prob,
                 bound_sides: &col_sides,
                 lineage: None,
+                node_validity: None,
                 certified: milp_model::policy::CertifiedMode::Vipr,
             },
             proof,

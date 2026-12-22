@@ -5,6 +5,7 @@
 //! across all cutting-plane families.
 
 mod bases;
+pub(crate) mod remainder;
 
 use std::collections::BTreeMap;
 
@@ -412,10 +413,11 @@ pub fn finalize_cut_with_fallback(
             problem: env.model.problem,
             bound_sides: env.relaxation.col_sides,
             lineage: env.scope.lineage,
+            node_validity: Some(env.scope.validity),
             certified: env.certified,
         },
         proof,
-        |col, side| lookup_remainder_sub(env, bases, col, side),
+        |col, side| remainder::lookup_remainder_sub(env, bases, col, side),
     )
 }
 
@@ -458,12 +460,23 @@ pub fn finalize_repaired(
         .saturating_add(u64::try_from(repaired_deriv.len()).unwrap_or(u64::MAX));
     let mut repaired_cols = repair.col_premises;
     repaired_cols.reserve(extra_col_premises.len());
+    let mut validity = repair.validity;
     for (col_prem, weight) in extra_col_premises {
+        if weight != 0
+            && !column_bound_is_global(
+                env.model.problem,
+                col_prem.column,
+                col_prem.side,
+                col_prem.value,
+            )
+        {
+            validity = join_validity(validity, env.scope.validity, env.scope.lineage)?;
+        }
         let scaled = weight.checked_mul(repair.divisor)?;
         repaired_cols.push((col_prem, scaled));
     }
     let repaired_proof = cp::CutProof::combined(
-        repair.validity,
+        validity,
         cp::CombinedProof::new(
             repair.row_premises,
             repaired_cols,
@@ -472,6 +485,38 @@ pub fn finalize_repaired(
         ),
     );
     finalize_cut_with_fallback(&repaired_deriv, slot, env, repair.bases, repaired_proof)
+}
+
+/// Attempts exact tiny-term relaxation under `max_dynamism` for a non-VIPR derivation without a
+/// combined proof, joining `env.scope.validity` whenever any relaxed column bound is non-global.
+#[must_use]
+pub(crate) fn finalize_repaired_uncertified(
+    deriv: &exact::Derivation,
+    slot: cut::SeparatorSlot,
+    env: &SeparationEnv<'_>,
+    bound_sides: &[exact::BoundSides],
+    max_dynamism: u128,
+    mut validity: validity::Validity,
+    work: &mut u64,
+) -> Option<cut::Cut> {
+    let (repaired_deriv, extra_col_premises) = deriv.relax_tiny_terms(bound_sides, max_dynamism)?;
+    *work = work
+        .saturating_add(exact::merge_ops(repaired_deriv.len()))
+        .saturating_add(u64::try_from(repaired_deriv.len()).unwrap_or(u64::MAX));
+    for (col_prem, weight) in extra_col_premises {
+        if weight != 0
+            && !column_bound_is_global(
+                env.model.problem,
+                col_prem.column,
+                col_prem.side,
+                col_prem.value,
+            )
+        {
+            validity = join_validity(validity, env.scope.validity, env.scope.lineage)?;
+        }
+    }
+    let repaired_proof = cp::CutProof::uncertified(validity);
+    finalize_cut_with_fallback(&repaired_deriv, slot, env, &[], repaired_proof)
 }
 
 /// Converts [`exact::Derivation`] into [`cut::Cut`] bounded by `max_dynamism`, using exact VUB/VLB
@@ -491,156 +536,13 @@ pub fn finalize_cut_bounded_dynamism_with_fallback(
             problem: env.model.problem,
             bound_sides: env.relaxation.col_sides,
             lineage: env.scope.lineage,
+            node_validity: Some(env.scope.validity),
             certified: env.certified,
         },
         proof,
         max_dynamism,
-        |col, side| lookup_remainder_sub(env, bases, col, side),
+        |col, side| remainder::lookup_remainder_sub(env, bases, col, side),
     )
-}
-
-pub(crate) fn lookup_remainder_sub(
-    env: &SeparationEnv<'_>,
-    bases: &[BaseInequality],
-    col: column::Id,
-    side: domain::Side,
-) -> Option<exact::RemainderSub> {
-    if side == domain::Side::Upper {
-        for &vub in env.vubs().entries_of(col) {
-            if vub.factor == 0
-                || !structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
-                || !is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)
-            {
-                continue;
-            }
-            let Some((rows, row_val)) = vub::find_vub_row_premise(env, bases, vub) else {
-                continue;
-            };
-            let Some(val) = join_validity(vub.validity, row_val, env.scope.lineage) else {
-                continue;
-            };
-            let Some(vub_mag) = vub.factor.checked_abs() else {
-                continue;
-            };
-            let mut col_premises = Vec::new();
-            push_local_binary_premises(
-                env.model.problem,
-                vub.binary,
-                vub.factor < 0,
-                vub_mag,
-                &mut col_premises,
-            );
-            return Some(exact::RemainderSub {
-                side: domain::Side::Upper,
-                binary: vub.binary,
-                factor: vub.factor,
-                offset: vub.offset,
-                row_premises: rows,
-                col_premises,
-                validity: val,
-            });
-        }
-    } else if let Some(vlbs) = env.vlbs() {
-        for &vlb in vlbs.entries_of(col) {
-            if vlb.factor == 0
-                || !structure::is_valid_at(vlb.validity, env.scope.level, env.scope.lineage)
-                || !is_binary_column(env.model.problem, env.relaxation.col_sides, vlb.binary)
-            {
-                continue;
-            }
-            let Some((rows, row_val)) = env.derived_vlb_premise(vlb) else {
-                continue;
-            };
-            let Some(val) = join_validity(vlb.validity, row_val, env.scope.lineage) else {
-                continue;
-            };
-            let Some(vlb_mag) = vlb.factor.checked_abs() else {
-                continue;
-            };
-            let mut col_premises = Vec::new();
-            push_local_binary_premises(
-                env.model.problem,
-                vlb.binary,
-                vlb.factor < 0,
-                vlb_mag,
-                &mut col_premises,
-            );
-            return Some(exact::RemainderSub {
-                side: domain::Side::Lower,
-                binary: vlb.binary,
-                factor: vlb.factor,
-                offset: vlb.offset,
-                row_premises: rows,
-                col_premises,
-                validity: val,
-            });
-        }
-    }
-
-    for base in bases {
-        let mut iter = base.derivation.terms();
-        let (Some((c0, a0)), Some((c1, a1)), None) = (iter.next(), iter.next(), iter.next()) else {
-            continue;
-        };
-        let (a_var, bin, a_bin) = if c0 == col {
-            (a0, c1, a1)
-        } else if c1 == col {
-            (a1, c0, a0)
-        } else {
-            continue;
-        };
-        if !is_binary_column(env.model.problem, env.relaxation.col_sides, bin) {
-            continue;
-        }
-        let mut col_premises = Vec::new();
-        match (side, a_var) {
-            (domain::Side::Upper, 1) => {
-                // `col + a_bin * bin <= upper` => `col <= (-a_bin) * bin + upper`.
-                let factor = a_bin.checked_neg()?;
-                let mag = factor.checked_abs()?;
-                push_local_binary_premises(
-                    env.model.problem,
-                    bin,
-                    factor < 0,
-                    mag,
-                    &mut col_premises,
-                );
-                return Some(exact::RemainderSub {
-                    side: domain::Side::Upper,
-                    binary: bin,
-                    factor,
-                    offset: base.derivation.upper(),
-                    row_premises: base.rows.clone(),
-                    col_premises,
-                    validity: base.validity,
-                });
-            }
-            (domain::Side::Lower, -1) => {
-                // `-col + a_bin * bin <= upper` => `col >= a_bin * bin - upper`.
-                let offset = base.derivation.upper().checked_neg()?;
-                let mag = a_bin.checked_abs()?;
-                push_local_binary_premises(
-                    env.model.problem,
-                    bin,
-                    a_bin < 0,
-                    mag,
-                    &mut col_premises,
-                );
-                return Some(exact::RemainderSub {
-                    side: domain::Side::Lower,
-                    binary: bin,
-                    factor: a_bin,
-                    offset,
-                    row_premises: base.rows.clone(),
-                    col_premises,
-                    validity: base.validity,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    None
 }
 
 /// Re-exports [`cut::join_validity`] cleanly inside `separate` so downstream families share one
@@ -781,5 +683,293 @@ mod tests {
             &mut work,
         );
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn finalize_repaired_joins_local_validity_when_relaxing_tiny_terms() {
+        use milp_core::space::{node as space_node, validity};
+
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let _r0 = b
+            .add_linear_domain(
+                vec![(x0, 1000), (x1, 3)],
+                domain::Range::AtMost(1006),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Maximize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let mut local_sides = exact::read_col_bound_sides(&prob);
+        if let Some(slot) = local_sides.get_mut(x1.slot()) {
+            *slot = exact::BoundSides::new(
+                domain::Bounds::new(1, 10).expect("local x1"),
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            );
+        }
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [1.0_f64, 1.0_f64];
+        let deriv = exact::Derivation::raw_exact(vec![(x0, 1000), (x1, 3)], 1006).expect("deriv");
+
+        // Subtree scope downgrades repair.validity from Global to local_val.
+        let root_id = space_node::NodeId::new(0, 0);
+        let child_id = space_node::NodeId::new(0, 1);
+        let local_val = validity::Validity::below(child_id);
+        let root_lin = space_node::Lineage::root(root_id);
+        let lineage = space_node::Lineage::below(&root_lin, child_id);
+        let local_env = super::SeparationEnv::new(
+            super::ModelContext::new(&prob, &st),
+            super::RelaxationState::new(&local_sides, &row_sides, &point),
+            super::SeparationScope::root(local_val, objective::LevelId::new(0))
+                .with_lineage(Some(&lineage)),
+        );
+        let mut work = 0_u64;
+        let repaired = super::finalize_repaired(
+            &deriv,
+            cut::SeparatorSlot::Mir,
+            &local_env,
+            super::RepairContext {
+                bound_sides: &local_sides,
+                bases: &[],
+                max_dynamism: 100,
+                validity: prob.validity(),
+                row_premises: Vec::new(),
+                col_premises: Vec::new(),
+                divisor: 1,
+                round_mode: cp::RoundMode::Exact,
+            },
+            &mut work,
+        )
+        .expect("repaired local cut");
+        assert_eq!(repaired.validity(), local_val);
+        assert_ne!(repaired.validity().region(), validity::Region::Global);
+
+        // Root scope with level-scoped validity narrows an AllLevels proof to the root's Reach
+        // (preserving Region::Global because root-tightened bounds hold across the entire tree
+        // at that level/cutoff).
+        let root_level_val =
+            objective::View::new(objective::LevelId::new(0), objective::Position::Last).at_cutoff();
+        let root_env = super::SeparationEnv::new(
+            super::ModelContext::new(&prob, &st),
+            super::RelaxationState::new(&local_sides, &row_sides, &point),
+            super::SeparationScope::root(root_level_val, objective::LevelId::new(0)),
+        );
+        let mut g_work = 0_u64;
+        let root_repaired = super::finalize_repaired(
+            &deriv,
+            cut::SeparatorSlot::Mir,
+            &root_env,
+            super::RepairContext {
+                bound_sides: &local_sides,
+                bases: &[],
+                max_dynamism: 100,
+                validity: prob.validity(),
+                row_premises: Vec::new(),
+                col_premises: Vec::new(),
+                divisor: 1,
+                round_mode: cp::RoundMode::Exact,
+            },
+            &mut g_work,
+        )
+        .expect("root-level bound repair should narrow reach");
+        assert_eq!(root_repaired.validity(), root_level_val);
+    }
+
+    #[test]
+    fn lookup_remainder_sub_joins_local_validity_in_all_three_branches() {
+        use milp_core::problem::column;
+        use milp_core::space::{node as space_node, validity};
+
+        let mut b = builder::Builder::new();
+        let x_free = b
+            .add_column(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .expect("x_free"),
+            )
+            .expect("x_free_col");
+        // Globally [0, 5], NOT binary; locally restricted to [0, 1].
+        let b_loc = b.add_integer(0, 5).expect("b_loc");
+        let r_vub = b
+            .add_linear_domain(
+                vec![(x_free, 1), (b_loc, -5)],
+                domain::Range::AtMost(0),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r_vub");
+        let r_vlb = b
+            .add_linear_domain(
+                vec![(x_free, -1), (b_loc, 2)],
+                domain::Range::AtMost(0),
+                constraint::Origin::Model(constraint::Tag::new(1)),
+            )
+            .expect("r_vlb");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(b_loc, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut local_sides = exact::read_col_bound_sides(&prob);
+        if let Some(slot) = local_sides.get_mut(b_loc.slot()) {
+            *slot = exact::BoundSides::new(
+                domain::Bounds::new(0, 1).expect("local binary"),
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            );
+        }
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let bases = super::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let root_id = space_node::NodeId::new(0, 0);
+        let child_id = space_node::NodeId::new(0, 1);
+        let sibling_id = space_node::NodeId::new(0, 2);
+        let local_val = validity::Validity::below(child_id);
+        let sibling_val = validity::Validity::below(sibling_id);
+        let root_lin = space_node::Lineage::root(root_id);
+        let lineage = space_node::Lineage::below(&root_lin, child_id);
+        let point = [1.0_f64, 0.5_f64];
+
+        let mut st = structure::Structure::new();
+        st.vubs.insert(structure::VubEntry {
+            variable: x_free,
+            binary: b_loc,
+            factor: 5,
+            offset: 0,
+            validity: prob.validity(),
+        });
+        let derived = crate::vub::DerivedVubIndex::from_bases(
+            &prob,
+            &local_sides,
+            local_val,
+            Some(&lineage),
+            &bases,
+        );
+
+        let local_env = super::SeparationEnv::new(
+            super::ModelContext::new(&prob, &st),
+            super::RelaxationState::new(&local_sides, &row_sides, &point),
+            super::SeparationScope::root(local_val, objective::LevelId::new(0))
+                .with_lineage(Some(&lineage)),
+        )
+        .with_derived_vubs(&derived);
+
+        // Branch 1: VUB path joins local scope validity.
+        let vub_sub =
+            super::remainder::lookup_remainder_sub(&local_env, &[], x_free, domain::Side::Upper)
+                .expect("vub sub");
+        assert_eq!(vub_sub.validity, local_val);
+
+        // Branch 2: VLB path joins local scope validity.
+        let vlb_sub =
+            super::remainder::lookup_remainder_sub(&local_env, &[], x_free, domain::Side::Lower)
+                .expect("vlb sub");
+        assert_eq!(vlb_sub.validity, local_val);
+
+        // Branch 3: `bases` fallback joins local scope validity and skips sibling bases.
+        let empty_st = structure::Structure::new();
+        let fallback_env = super::SeparationEnv::new(
+            super::ModelContext::new(&prob, &empty_st),
+            super::RelaxationState::new(&local_sides, &row_sides, &point),
+            super::SeparationScope::root(local_val, objective::LevelId::new(0))
+                .with_lineage(Some(&lineage)),
+        );
+        let sibling_base = super::BaseInequality {
+            derivation: exact::Derivation::raw_exact(vec![(x_free, 1), (b_loc, -3)], 0)
+                .expect("sib deriv"),
+            rows: vec![(cp::RowPremise::problem(r_vub, domain::Side::Upper, 1, 0), 1)],
+            validity: sibling_val,
+        };
+        let global_base = super::BaseInequality {
+            derivation: exact::Derivation::raw_exact(vec![(x_free, 1), (b_loc, -5)], 0)
+                .expect("glob deriv"),
+            rows: vec![(cp::RowPremise::problem(r_vub, domain::Side::Upper, 1, 0), 1)],
+            validity: prob.validity(),
+        };
+        let global_vlb_base = super::BaseInequality {
+            derivation: exact::Derivation::raw_exact(vec![(x_free, -1), (b_loc, 2)], 0)
+                .expect("glob vlb deriv"),
+            rows: vec![(cp::RowPremise::problem(r_vlb, domain::Side::Upper, 1, 0), 1)],
+            validity: prob.validity(),
+        };
+        let fb_up = super::remainder::lookup_remainder_sub(
+            &fallback_env,
+            &[sibling_base, global_base.clone()],
+            x_free,
+            domain::Side::Upper,
+        )
+        .expect("fallback upper");
+        assert_eq!(fb_up.factor, 5);
+        assert_eq!(fb_up.validity, local_val);
+
+        let fb_lo = super::remainder::lookup_remainder_sub(
+            &fallback_env,
+            &[global_vlb_base],
+            x_free,
+            domain::Side::Lower,
+        )
+        .expect("fallback lower");
+        assert_eq!(fb_lo.factor, 2);
+        assert_eq!(fb_lo.validity, local_val);
+
+        // Under root-level scoped validity, all three branches narrow AllLevels to root's Reach
+        // while preserving Region::Global.
+        let root_level_val =
+            objective::View::new(objective::LevelId::new(0), objective::Position::Last).at_cutoff();
+        let root_derived = crate::vub::DerivedVubIndex::from_bases(
+            &prob,
+            &local_sides,
+            root_level_val,
+            None,
+            &bases,
+        );
+        let root_env = super::SeparationEnv::new(
+            super::ModelContext::new(&prob, &st),
+            super::RelaxationState::new(&local_sides, &row_sides, &point),
+            super::SeparationScope::root(root_level_val, objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&root_derived);
+        assert_eq!(
+            super::remainder::lookup_remainder_sub(&root_env, &[], x_free, domain::Side::Upper)
+                .expect("root vub sub")
+                .validity,
+            root_level_val
+        );
+        assert_eq!(
+            super::remainder::lookup_remainder_sub(&root_env, &[], x_free, domain::Side::Lower)
+                .expect("root vlb sub")
+                .validity,
+            root_level_val
+        );
+        let root_fb_env = super::SeparationEnv::new(
+            super::ModelContext::new(&prob, &empty_st),
+            super::RelaxationState::new(&local_sides, &row_sides, &point),
+            super::SeparationScope::root(root_level_val, objective::LevelId::new(0)),
+        );
+        assert_eq!(
+            super::remainder::lookup_remainder_sub(
+                &root_fb_env,
+                &[global_base],
+                x_free,
+                domain::Side::Upper
+            )
+            .expect("root fallback sub")
+            .validity,
+            root_level_val
+        );
     }
 }

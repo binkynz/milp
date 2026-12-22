@@ -210,11 +210,10 @@ pub(crate) fn find_vub_row_premise(
             && ab == expected_ab
             && i128::from(hi) == expected_hi
             && let Ok(div_i64) = i64::try_from(ax)
-            && let Ok(val_i64) = i64::try_from(vub.offset)
         {
             return Some((
                 vec![(
-                    cp::RowPremise::problem(cid, domain::Side::Upper, div_i64, val_i64),
+                    cp::RowPremise::problem(cid, domain::Side::Upper, div_i64, hi),
                     1,
                 )],
                 env.model.problem.validity(),
@@ -227,13 +226,11 @@ pub(crate) fn find_vub_row_premise(
             && let Some(expected_lo) = ax.checked_mul(vub.offset)
             && ab == expected_ab
             && i128::from(lo) == expected_lo
-            && let Some(neg_offset) = vub.offset.checked_neg()
             && let Ok(div_i64) = i64::try_from(neg_ax)
-            && let Ok(val_i64) = i64::try_from(neg_offset)
         {
             return Some((
                 vec![(
-                    cp::RowPremise::problem(cid, domain::Side::Lower, div_i64, val_i64),
+                    cp::RowPremise::problem(cid, domain::Side::Lower, div_i64, lo),
                     1,
                 )],
                 env.model.problem.validity(),
@@ -251,7 +248,7 @@ pub(super) fn ceil_div_i128(num: i128, den: i128) -> Option<i128> {
     util::ceil_div_i128(num, den)
 }
 
-fn scale_vub_rows_ceil(
+fn scale_vub_rows_unscaled(
     rows: &[(cp::RowPremise, i128)],
     divisor: i128,
 ) -> Option<Vec<(cp::RowPremise, i128)>> {
@@ -272,21 +269,21 @@ fn scale_vub_rows_ceil(
             1,
         ),
     ] = rows
+        && let Ok(div_i64) = i64::try_from(divisor)
     {
-        let rhs128 = i128::from(*value);
-        let scaled = ceil_div_i128(rhs128, divisor)?;
-        if let (Ok(div_i64), Ok(val_i64)) = (i64::try_from(divisor), i64::try_from(scaled)) {
-            return Some(vec![(
-                cp::RowPremise::problem(*constraint, *side, div_i64, val_i64),
-                1,
-            )]);
-        }
+        // Preserve the unscaled axiom RHS alongside `divisor` so every consumer reads
+        // `RowPremise::Problem` consistently with `derive_cut` and `coarsen`.
+        return Some(vec![(
+            cp::RowPremise::problem(*constraint, *side, div_i64, *value),
+            1,
+        )]);
     }
 
     None
 }
 
-/// Divides exact single-row VUB premise weights by integer variable coefficient `divisor > 1`.
+/// Divides exact single-row VUB premise weights by integer variable coefficient `divisor > 1`,
+/// preserving the unscaled axiom RHS alongside `divisor`.
 #[must_use]
 fn scale_vub_rows(
     rows: &[(cp::RowPremise, i128)],
@@ -312,11 +309,10 @@ fn scale_vub_rows(
     {
         let rhs128 = i128::from(*value);
         if rhs128 % divisor == 0
-            && let (Ok(div_i64), Ok(val_i64)) =
-                (i64::try_from(divisor), i64::try_from(rhs128 / divisor))
+            && let Ok(div_i64) = i64::try_from(divisor)
         {
             return Some(vec![(
-                cp::RowPremise::problem(*constraint, *side, div_i64, val_i64),
+                cp::RowPremise::problem(*constraint, *side, div_i64, *value),
                 1,
             )]);
         }
@@ -425,12 +421,26 @@ mod tests {
         assert_eq!(
             premises,
             vec![(
-                milp_model::kernel::cut_proof::RowPremise::problem(r0, domain::Side::Lower, 2, -10),
+                milp_model::kernel::cut_proof::RowPremise::problem(r0, domain::Side::Lower, 2, -20),
                 1
             )]
         );
+        let comb = milp_model::kernel::cut_proof::CombinedProof::new(
+            premises,
+            Vec::new(),
+            1,
+            milp_model::kernel::cut_proof::RoundMode::Exact,
+        );
+        assert!(exact::coarsen::is_combined_proof_certifiable(
+            &prob,
+            &col_sides,
+            prob.validity(),
+            &[(x_free, 1), (bin, -5)],
+            10,
+            &comb,
+        ));
 
-        let sub = env::lookup_remainder_sub(&sep_env, &[], x_free, domain::Side::Upper)
+        let sub = env::remainder::lookup_remainder_sub(&sep_env, &[], x_free, domain::Side::Upper)
             .expect("remainder sub");
         assert_eq!(sub.binary, bin);
         assert_eq!(sub.factor, 5);
@@ -444,7 +454,7 @@ mod tests {
                         r0,
                         domain::Side::Lower,
                         2,
-                        -10,
+                        -20,
                     ),
                     1,
                 )],

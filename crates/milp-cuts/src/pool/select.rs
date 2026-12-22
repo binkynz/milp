@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::problem::{self, column, objective};
 use milp_core::row_origin;
-use milp_core::space::node as space_node;
+use milp_core::space::{node as space_node, validity};
 use milp_model::kernel::cut;
 use milp_model::policy;
 
@@ -138,6 +138,8 @@ pub struct SelectionRelaxation<'a> {
     pub level: Option<objective::LevelId>,
     /// Optional search-tree ancestry lineage governing validity joins during tightening.
     pub lineage: Option<&'a space_node::Lineage>,
+    /// Optional search-tree node validity governing cuts tightened using non-global bounds.
+    pub node_validity: Option<validity::Validity>,
 }
 
 /// Cut count, nonzero, and active-LP footprint budgets governing selection.
@@ -192,6 +194,7 @@ impl<'a> SelectionRequest<'a> {
                 incumbent,
                 level: None,
                 lineage: None,
+                node_validity: None,
             },
             settings,
             budgets: SelectionBudgets {
@@ -217,6 +220,14 @@ impl<'a> SelectionRequest<'a> {
     #[must_use]
     pub const fn with_lineage(mut self, lineage: Option<&'a space_node::Lineage>) -> Self {
         self.relaxation.lineage = lineage;
+        self
+    }
+
+    /// Attaches node scope validity enforced when post-selection tightening consumes non-global
+    /// column bounds.
+    #[must_use]
+    pub const fn with_node_validity(mut self, node_validity: Option<validity::Validity>) -> Self {
+        self.relaxation.node_validity = node_validity;
         self
     }
 
@@ -363,6 +374,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
                         problem,
                         bound_sides: col_sides,
                         lineage: req.relaxation.lineage,
+                        node_validity: req.relaxation.node_validity,
                         certified: req.certified,
                     },
                     proof,
@@ -1350,5 +1362,121 @@ mod tests {
             sel.replaced_pool_refs.first().map(|(r, _)| *r),
             Some(dormant_entry.row_ref)
         );
+    }
+
+    #[test]
+    fn select_cuts_tightening_with_local_bound_never_leaks_global_validity() {
+        use milp_core::space::{node as space_node, validity};
+        use milp_model::kernel::cut_proof;
+
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x1, 65_536), (x0, 1)],
+                domain::Range::AtMost(65_536),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        // Node-local bound tightens x0 from global [0, 10] to local [1, 10].
+        let mut local_sides = exact::read_col_bound_sides(&prob);
+        if let Some(slot) = local_sides.get_mut(x0.slot()) {
+            *slot = exact::BoundSides::new(
+                domain::Bounds::new(1, 10).expect("local x0 bounds"),
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            );
+        }
+        let root_id = space_node::NodeId::new(0, 0);
+        let child_id = space_node::NodeId::new(0, 1);
+        let local_val = validity::Validity::below(child_id);
+        let root_lin = space_node::Lineage::root(root_id);
+        let lineage = space_node::Lineage::below(&root_lin, child_id);
+
+        let mut cfg = settings::CutSettings::default();
+        cfg.policy.numeric.tighten_pass_trigger_coeff = policy::PositiveU64::const_new(1_000);
+        cfg.policy.numeric.wide_dynamism_guard = policy::PositiveU64::const_new(16);
+        let proof = cut_proof::CutProof::combined(
+            prob.validity(),
+            cut_proof::CombinedProof::new(
+                vec![(
+                    cut_proof::RowPremise::problem(r0, domain::Side::Upper, 1, 65_536),
+                    1,
+                )],
+                Vec::new(),
+                1,
+                cut_proof::RoundMode::Exact,
+            ),
+        );
+        // Global cut: 65_536*x1 + x0 <= 65_536 (dynamism = 65_536 > 16).
+        // With local x0 >= 1, power-of-two coarsening eliminates x0 and rounds the RHS down,
+        // yielding an inequality that cuts off the globally feasible point (x0 = 0, x1 = 1).
+        let wide_cut = cut::Cut::new(
+            cut::SeparatorSlot::Mir,
+            vec![(x1, 65_536), (x0, 1)],
+            65_536,
+            proof,
+        )
+        .expect("wide cut");
+        let eval_at_global_feasible = |c: &cut::Cut| -> i128 {
+            c.terms()
+                .iter()
+                .map(|&(col, coeff)| {
+                    let val = if col == x1 { 1_i128 } else { 0_i128 };
+                    i128::from(coeff) * val
+                })
+                .sum()
+        };
+        assert!(eval_at_global_feasible(&wide_cut) <= i128::from(wide_cut.upper()));
+        let point = [1.0_f64, 2.0_f64];
+
+        // (a) With node_validity = Some(local_val), tightened cut is downgraded to local_val
+        // and genuinely cuts off the globally feasible point (x0 = 0, x1 = 1).
+        let local_req =
+            pool_select::SelectionRequest::new(&prob, &local_sides, &point, None, &cfg, 8, 1_024)
+                .with_lineage(Some(&lineage))
+                .with_node_validity(Some(local_val));
+        let local_sel = pool_select::select_cuts(&local_req, vec![wide_cut.clone()]);
+        assert_eq!(local_sel.accepted.len(), 1);
+        let tightened = local_sel.accepted.first().expect("tightened");
+        assert_eq!(tightened.validity(), local_val);
+        assert_ne!(tightened.validity().region(), validity::Region::Global);
+        assert!(
+            eval_at_global_feasible(tightened) > i128::from(tightened.upper()),
+            "tightened cut must cut off globally feasible point (x0=0, x1=1)"
+        );
+
+        // (b) Without node_validity, tightening refuses to use local x0 >= 1 on a Global cut
+        // and leaves the candidate untouched (still globally valid).
+        let no_val_req =
+            pool_select::SelectionRequest::new(&prob, &local_sides, &point, None, &cfg, 8, 1_024);
+        let no_val_sel = pool_select::select_cuts(&no_val_req, vec![wide_cut.clone()]);
+        assert_eq!(no_val_sel.accepted.len(), 1);
+        let kept = no_val_sel.accepted.first().expect("kept untightened");
+        assert_eq!(kept.terms(), wide_cut.terms());
+        assert_eq!(kept.upper(), wide_cut.upper());
+        assert_eq!(kept.validity(), prob.validity());
+
+        // (c) With root-level scoped validity (e.g. root reduced-cost / level fixings), tightening
+        // narrows an AllLevels proof to the root's Reach while preserving Region::Global.
+        let root_level_val =
+            objective::View::new(objective::LevelId::new(0), objective::Position::Last).at_cutoff();
+        let root_val_req =
+            pool_select::SelectionRequest::new(&prob, &local_sides, &point, None, &cfg, 8, 1_024)
+                .with_node_validity(Some(root_level_val));
+        let root_val_sel = pool_select::select_cuts(&root_val_req, vec![wide_cut]);
+        assert_eq!(root_val_sel.accepted.len(), 1);
+        let tightened_root = root_val_sel.accepted.first().expect("tightened root");
+        assert_eq!(tightened_root.validity(), root_level_val);
     }
 }

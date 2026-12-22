@@ -28,6 +28,7 @@ impl super::Derivation {
                 problem,
                 bound_sides: col_sides,
                 lineage: None,
+                node_validity: None,
                 certified: policy::CertifiedMode::Off,
             },
             proof,
@@ -243,6 +244,25 @@ impl super::Derivation {
             if let Some(val) = sub_res.validity {
                 step_proof.validity = val;
             }
+            let uses_local_bound = extra_cols.iter().any(|&(col_prem, weight)| {
+                weight != 0
+                    && !crate::env::column_bound_is_global(
+                        ctx.problem,
+                        col_prem.column,
+                        col_prem.side,
+                        col_prem.value,
+                    )
+            });
+            if uses_local_bound {
+                let Some(node_val) = ctx.node_validity else {
+                    continue;
+                };
+                let Some(joined) = cut::join_validity(step_proof.validity, node_val, ctx.lineage)
+                else {
+                    continue;
+                };
+                step_proof.validity = joined;
+            }
             let Some(updated_proof) = coarsen::update_proof_for_coarsening(
                 &step_proof,
                 div,
@@ -374,5 +394,121 @@ impl super::Derivation {
             extra_cols,
             validity: Some(joined_validity),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::space::{node as space_node, validity};
+    use milp_model::kernel::{cut, cut_proof as pf};
+    use milp_model::policy;
+
+    use crate::exact;
+
+    #[test]
+    fn build_cut_with_fallback_refuses_global_leak_on_local_coarsening() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x1, 1), (x0, 1)],
+                domain::Range::AtMost(10),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut local_sides = exact::read_col_bound_sides(&prob);
+        if let Some(slot) = local_sides.get_mut(x0.slot()) {
+            *slot = exact::BoundSides::new(
+                domain::Bounds::new(1, 10).expect("local x0"),
+                exact::SideAuthority::Exact,
+                exact::SideAuthority::Exact,
+            );
+        }
+        let root_id = space_node::NodeId::new(0, 0);
+        let child_id = space_node::NodeId::new(0, 1);
+        let local_val = validity::Validity::below(child_id);
+        let root_lin = space_node::Lineage::root(root_id);
+        let lineage = space_node::Lineage::below(&root_lin, child_id);
+
+        let huge_coeff = (1_i128 << 41) + 1;
+        let deriv =
+            exact::Derivation::raw_exact(vec![(x1, huge_coeff), (x0, 1)], huge_coeff).expect("d");
+        let global_proof = pf::CutProof::combined(
+            prob.validity(),
+            pf::CombinedProof::new(
+                vec![(pf::RowPremise::problem(r0, domain::Side::Upper, 1, 10), 1)],
+                Vec::new(),
+                1,
+                pf::RoundMode::Exact,
+            ),
+        );
+
+        // Without node_validity, coarsening refuses to consume local x0 >= 1 for a Global cut.
+        assert!(
+            deriv
+                .build_cut_with_fallback(
+                    cut::SeparatorSlot::Mir,
+                    exact::FallbackContext {
+                        problem: &prob,
+                        bound_sides: &local_sides,
+                        lineage: None,
+                        node_validity: None,
+                        certified: policy::CertifiedMode::Off,
+                    },
+                    global_proof.clone(),
+                    |_, _| None,
+                )
+                .is_none()
+        );
+
+        // With root-level scoped validity, coarsening narrows AllLevels to the root's Reach
+        // while preserving Region::Global.
+        let root_level_val =
+            objective::View::new(objective::LevelId::new(0), objective::Position::Last).at_cutoff();
+        let root_cut = deriv
+            .build_cut_with_fallback(
+                cut::SeparatorSlot::Mir,
+                exact::FallbackContext {
+                    problem: &prob,
+                    bound_sides: &local_sides,
+                    lineage: Some(&lineage),
+                    node_validity: Some(root_level_val),
+                    certified: policy::CertifiedMode::Off,
+                },
+                global_proof.clone(),
+                |_, _| None,
+            )
+            .expect("root-level coarsened cut");
+        assert_eq!(root_cut.validity(), root_level_val);
+
+        // With node_validity = Some(local_val), coarsening succeeds and downgrades validity.
+        let cut = deriv
+            .build_cut_with_fallback(
+                cut::SeparatorSlot::Mir,
+                exact::FallbackContext {
+                    problem: &prob,
+                    bound_sides: &local_sides,
+                    lineage: Some(&lineage),
+                    node_validity: Some(local_val),
+                    certified: policy::CertifiedMode::Off,
+                },
+                global_proof,
+                |_, _| None,
+            )
+            .expect("coarsened local cut");
+        assert_eq!(cut.validity(), local_val);
+        assert_ne!(cut.validity().region(), validity::Region::Global);
     }
 }
