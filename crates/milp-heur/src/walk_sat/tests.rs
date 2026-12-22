@@ -2909,50 +2909,60 @@ fn add_score_known_landing_tracks_sign_crossings_and_saturation() {
         s.good_pos.get(c).copied().flatten().is_some() && s.good_cols.contains(&c)
     };
 
+    let add_score = |s: &mut rows::JumpScores, c: usize, delta: i128| {
+        rows::JumpScores::add_score_fields(
+            &mut s.scores,
+            &mut s.good_cols,
+            &mut s.good_pos,
+            c,
+            delta,
+        );
+    };
+
     // 0 -> -
-    scores.add_score_known_landing(0, -5);
+    add_score(&mut scores, 0, -5);
     assert_eq!(scores.scores.first().copied(), Some(-5));
     assert!(!in_pool(&scores, 0));
 
     // - -> -
-    scores.add_score_known_landing(0, -2);
+    add_score(&mut scores, 0, -2);
     assert_eq!(scores.scores.first().copied(), Some(-7));
     assert!(!in_pool(&scores, 0));
 
     // - -> +
-    scores.add_score_known_landing(0, 10);
+    add_score(&mut scores, 0, 10);
     assert_eq!(scores.scores.first().copied(), Some(3));
     assert!(in_pool(&scores, 0));
 
     // + -> + (also add second col so swap_remove exercises moving slot)
-    scores.add_score_known_landing(0, 4);
-    scores.add_score_known_landing(1, 9);
+    add_score(&mut scores, 0, 4);
+    add_score(&mut scores, 1, 9);
     assert_eq!(scores.scores.first().copied(), Some(7));
     assert!(in_pool(&scores, 0));
     assert!(in_pool(&scores, 1));
 
     // + -> 0
-    scores.add_score_known_landing(0, -7);
+    add_score(&mut scores, 0, -7);
     assert_eq!(scores.scores.first().copied(), Some(0));
     assert!(!in_pool(&scores, 0));
     assert!(in_pool(&scores, 1));
 
     // 0 -> + and + -> -
-    scores.add_score_known_landing(0, 2);
+    add_score(&mut scores, 0, 2);
     assert!(in_pool(&scores, 0));
-    scores.add_score_known_landing(0, -5);
+    add_score(&mut scores, 0, -5);
     assert!(!in_pool(&scores, 0));
 
     // Saturation near i128::MAX / i128::MIN
     scores.set_score(0, Some(1), i128::MAX - 1);
     assert!(in_pool(&scores, 0));
-    scores.add_score_known_landing(0, 10);
+    add_score(&mut scores, 0, 10);
     assert_eq!(scores.scores.first().copied(), Some(i128::MAX));
     assert!(in_pool(&scores, 0));
 
     scores.set_score(1, Some(-1), i128::MIN + 1);
     assert!(!in_pool(&scores, 1));
-    scores.add_score_known_landing(1, -10);
+    add_score(&mut scores, 1, -10);
     assert_eq!(scores.scores.get(1).copied(), Some(i128::MIN));
     assert!(!in_pool(&scores, 1));
 }
@@ -3361,4 +3371,562 @@ fn cutoff_move_i64_safe_matches_i128_fallback() {
         }
     }
     let _ = frame.finish();
+}
+
+#[test]
+fn linear_delta_mode_matches_reference_across_senses_and_fallbacks() {
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+
+    let ranges: [(Option<i128>, Option<i128>); 5] = [
+        (Some(5), None),
+        (None, Some(5)),
+        (Some(5), Some(5)),
+        (Some(2), Some(8)),
+        (Some(10), Some(3)), // inverted => General fallback
+    ];
+    let big_act = 1_i128 << 62;
+    let weights = [1_u64, 7_u64, (1_u64 << 63) + 5];
+    let coeffs = [0_i64, 1, -3, 1_i64 << 40];
+    let shifts = [1_i128, -1, 4, -(1_i128 << 25)];
+
+    for &range in &ranges {
+        for &w in &weights {
+            for &(before, after) in &[(0_i128, 3_i128), (5, 2), (9, 6), (big_act, big_act + 1)] {
+                let bc = scoring::RowSavingCache::new(range, w, before);
+                let ac = scoring::RowSavingCache::new(range, w, after);
+                for &coeff in &coeffs {
+                    for &shift in &shifts {
+                        let expected = if !bc.is_valid() && !ac.is_valid() {
+                            0
+                        } else {
+                            let d = scoring::term_delta_sat(coeff, shift);
+                            ac.saving_for_delta(d)
+                                .saturating_sub(bc.saving_for_delta(d))
+                        };
+                        let mut b = problem::builder::Builder::new();
+                        let x0 = b.add_integer(0, 100).unwrap();
+                        let x1 = b.add_integer(0, 100).unwrap();
+                        b.add_linear(
+                            [(x0, 1_i64), (x1, coeff)],
+                            problem::scalar::LinearRange::ge(0_i64),
+                            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                        )
+                        .unwrap();
+                        let km = model::Model::from_problem(&b.build().unwrap()).unwrap();
+                        let boxes = vec![
+                            milp_model::kernel::trail::ColBox {
+                                lower: domain::Endpoint::Finite(0),
+                                upper: domain::Endpoint::Finite(100),
+                                integrality: problem::column::Integrality::Integer,
+                            };
+                            2
+                        ];
+                        let obj_coeffs = [0_i64; 2];
+                        let guard = guard::GuardGraph::empty(2);
+                        let mut inc =
+                            row_eval::IncrementalRows::from_model(&km, &[0, 0], &mut frame)
+                                .expect("inc");
+                        if let Some(a) = inc.linear.acts.first_mut() {
+                            *a = before;
+                        }
+                        if let Some(r) = inc.linear.ranges.first_mut() {
+                            *r = range;
+                        }
+                        let scores = rows::JumpScores {
+                            movable: vec![true, true],
+                            movable_count: 2,
+                            touches_ind_or_card: vec![false, false],
+                            landings: vec![Some(1), Some(shift)],
+                            scores: vec![0, 10],
+                            good_cols: vec![1],
+                            good_pos: vec![None, Some(0)],
+                            scratch: rows::JumpScratch::default(),
+                        };
+                        let delta_val = (after - before) as i64;
+                        let mut state = super::WalkSatState {
+                            prob: super::WalkProblem {
+                                km: &km,
+                                active_slot: 0,
+                                boxes: &boxes,
+                                obj_coeffs: &obj_coeffs,
+                                guard: &guard,
+                            },
+                            vals: vec![0, 0],
+                            inc,
+                            penalty: super::WalkPenalty {
+                                lin_weights: vec![w],
+                                cutoff: None,
+                                scores,
+                            },
+                            scratch: super::WalkScratch {
+                                eq_zeros: None,
+                                hub_cover: rows::HubCover::new(2),
+                                visited: rows::StampSet::new(2),
+                                skipped_ind_card: Vec::new(),
+                                skipped_cut: Vec::new(),
+                                ind_card_neighbors: Vec::new(),
+                            },
+                        };
+                        assert!(state.apply_value_move(0, 0, delta_val, &mut frame));
+                        assert_eq!(
+                            state.penalty.scores.scores.get(1).copied(),
+                            Some(10_i128.saturating_add(expected)),
+                            "range={range:?} w={w} before={before} after={after} coeff={coeff} shift={shift}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let _ = frame.finish();
+}
+
+#[test]
+fn apply_cutoff_deltas_same_sign_margin_boundaries_match_reference() {
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+
+    // Exercise exact margin boundary (|d64| == margin), margin + 1, opposite signs crossing 0,
+    // both positive/negative bands, and i64_safe == false (target > 2^61).
+    let cases: [(i128, i128, [i64; 3], i128, u64); 7] = [
+        (0, 10, [2, -10, 11], 1, 1), // b_gap=10, a_gap=12, margin=10: -10 hits exact boundary, +11 crosses
+        (0, 10, [2, 10, -11], 1, 3), // positive band, exact boundary & crossing
+        (0, -10, [-2, 10, -11], 1, 1), // negative band (both < 0), margin=10
+        (0, 1, [-2, 1, 2], 1, 5),    // crosses zero (b_gap=+1, a_gap=-1, margin=0)
+        (0, 0, [5, -5, 6], 1, 2),    // starts on boundary
+        (1_i128 << 62, (1_i128 << 62) + 10, [3, -10, 12], 1, 1), // i64_safe == false fallback
+        (0, 10, [2, -10, 11], 1, (1_u64 << 63) + 7), // w > 2^63 fallback
+    ];
+
+    for (target, act_offset, obj_c, shift_b, cut_w) in cases {
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..3).map(|_| b.add_integer(0, 100).unwrap()).collect();
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            cols.iter().copied().zip(obj_c.iter().copied()),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let km = model::Model::from_problem(&b.build().unwrap()).unwrap();
+        let norm_obj_c = verify::objective_coeffs_i64_at(&km, 0);
+        let boxes = vec![
+            milp_model::kernel::trail::ColBox {
+                lower: domain::Endpoint::Finite(0),
+                upper: domain::Endpoint::Finite(100),
+                integrality: problem::column::Integrality::Integer,
+            };
+            3
+        ];
+        let cut = rows::CutoffRow {
+            target,
+            act: act_offset,
+            weight: cut_w,
+        };
+        let after_cut = rows::CutoffRow {
+            act: act_offset.saturating_add(i128::from(norm_obj_c.first().copied().unwrap_or(0))),
+            ..cut
+        };
+        let expected: Vec<i128> = (1..3)
+            .map(|c| {
+                let oc = norm_obj_c.get(c).copied().unwrap_or(0);
+                let s_b = cut.saving_for_move(oc, shift_b);
+                let s_a = after_cut.saving_for_move(oc, shift_b);
+                s_a.saturating_sub(s_b)
+            })
+            .collect();
+        let inc = row_eval::IncrementalRows::from_model(&km, &[0, 0, 0], &mut frame).expect("inc");
+        let guard = guard::GuardGraph::empty(3);
+        let mut state = super::WalkSatState {
+            prob: super::WalkProblem {
+                km: &km,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &norm_obj_c,
+                guard: &guard,
+            },
+            vals: vec![0, 0, 0],
+            inc,
+            penalty: super::WalkPenalty {
+                lin_weights: Vec::new(),
+                cutoff: Some(cut),
+                scores: rows::JumpScores {
+                    movable: vec![true, true, true],
+                    movable_count: 3,
+                    touches_ind_or_card: vec![false; 3],
+                    landings: vec![Some(1), Some(shift_b), Some(shift_b)],
+                    scores: vec![0; 3],
+                    good_cols: Vec::new(),
+                    good_pos: vec![None; 3],
+                    scratch: rows::JumpScratch::default(),
+                },
+            },
+            scratch: super::WalkScratch {
+                eq_zeros: None,
+                hub_cover: rows::HubCover::new(3),
+                visited: rows::StampSet::new(3),
+                skipped_ind_card: Vec::new(),
+                skipped_cut: Vec::new(),
+                ind_card_neighbors: Vec::new(),
+            },
+        };
+        assert!(state.apply_value_move(0, 0, 1, &mut frame));
+        for (i, &exp) in expected.iter().enumerate() {
+            assert_eq!(
+                state.penalty.scores.scores.get(i + 1).copied(),
+                Some(exp),
+                "target={target} act={act_offset} obj_c={obj_c:?} cut_w={cut_w} col={}",
+                i + 1
+            );
+        }
+    }
+    let _ = frame.finish();
+}
+
+#[test]
+fn apply_unit_row_bump_matches_reference_and_skips_invalid_cache() {
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+
+    let make_model = |range: problem::scalar::LinearRange<i64>, coeffs: [i64; 3]| {
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..3).map(|_| b.add_integer(0, 100).unwrap()).collect();
+        b.add_linear(
+            cols.iter().copied().zip(coeffs.iter().copied()),
+            range,
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        model::Model::from_problem(&b.build().unwrap()).unwrap()
+    };
+
+    for (range, act, coeffs) in [
+        (problem::scalar::LinearRange::ge(5), 2_i128, [0_i64, 3, -2]),
+        (problem::scalar::LinearRange::le(5), 9_i128, [0_i64, -4, 3]),
+        (problem::scalar::LinearRange::eq(5), 9_i128, [2_i64, -4, 3]),
+        (
+            problem::scalar::LinearRange::ge(0),
+            -(1_i128 << 55), // invalid RowSavingCache (> JUMP_LARGEST_VIOL)
+            [1_i64, 2, 3],
+        ),
+    ] {
+        let km = make_model(range, coeffs);
+        let boxes = vec![
+            milp_model::kernel::trail::ColBox {
+                lower: domain::Endpoint::Finite(0),
+                upper: domain::Endpoint::Finite(100),
+                integrality: problem::column::Integrality::Integer,
+            };
+            3
+        ];
+        let obj_coeffs = [0_i64; 3];
+        let guard = guard::GuardGraph::empty(3);
+        let mut inc = row_eval::IncrementalRows::from_model(&km, &[0, 0, 0], &mut frame).unwrap();
+        if let Some(a) = inc.linear.acts.first_mut() {
+            *a = act;
+        }
+        inc.linear.violated.insert(0);
+        let eff_range = inc.linear_range(0);
+        let cache = scoring::RowSavingCache::new(eff_range, 1, act);
+        let shifts = [1_i128, 2, -1];
+        let expected: Vec<i128> = coeffs
+            .iter()
+            .zip(shifts.iter())
+            .map(|(&c, &s)| cache.saving_for_delta(scoring::term_delta_sat(c, s)))
+            .collect();
+        let mut state = super::WalkSatState {
+            prob: super::WalkProblem {
+                km: &km,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &obj_coeffs,
+                guard: &guard,
+            },
+            vals: vec![0; 3],
+            inc,
+            penalty: super::WalkPenalty {
+                lin_weights: vec![1],
+                cutoff: None,
+                scores: rows::JumpScores {
+                    movable: vec![true; 3],
+                    movable_count: 3,
+                    touches_ind_or_card: vec![false; 3],
+                    landings: shifts.into_iter().map(Some).collect(),
+                    scores: vec![0; 3],
+                    good_cols: Vec::new(),
+                    good_pos: vec![None; 3],
+                    scratch: rows::JumpScratch::default(),
+                },
+            },
+            scratch: super::WalkScratch {
+                eq_zeros: None,
+                hub_cover: rows::HubCover::new(3),
+                visited: rows::StampSet::new(3),
+                skipped_ind_card: Vec::new(),
+                skipped_cut: Vec::new(),
+                ind_card_neighbors: Vec::new(),
+            },
+        };
+        let before_spent = frame.elapsed_sub_ticks();
+        state.bump_violated_weights(&mut frame);
+        assert!(frame.elapsed_sub_ticks() > before_spent);
+        assert_eq!(state.penalty.scores.scores, expected);
+    }
+    let _ = frame.finish();
+}
+
+#[test]
+fn eval_unit_shift_row_falls_back_on_inverted_range_and_gap_limit() {
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+    let mut b = problem::builder::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    b.add_linear(
+        [(x0, 3_i64)],
+        problem::scalar::LinearRange::ge(1_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .unwrap();
+    let km = model::Model::from_problem(&b.build().unwrap()).unwrap();
+    let cbox = milp_model::kernel::trail::ColBox {
+        lower: domain::Endpoint::Finite(0),
+        upper: domain::Endpoint::Finite(1),
+        integrality: problem::column::Integrality::Integer,
+    };
+    let weights = [1_u64];
+    let obj_coeffs = [0_i64];
+    let mut scratch = rows::JumpScratch::default();
+    let base_work = 4_u64;
+    let fallback_work = base_work + scoring::column_touches(&km, 0) + 1;
+
+    // Inverted range (lo > hi) must fall back to exact evaluation.
+    let mut inc_inv = row_eval::IncrementalRows::from_model(&km, &[0], &mut frame).unwrap();
+    if let Some(r) = inc_inv.linear.ranges.first_mut() {
+        *r = (Some(10), Some(2));
+    }
+    let view_inv = rows::ScoreView {
+        km: &km,
+        inc: &inc_inv,
+        lin_weights: &weights,
+        obj_coeffs: &obj_coeffs,
+        cutoff: None,
+    };
+    let (sh_inv, sc_inv, wk_inv) =
+        scoring::compute_best_jump_with_flag(&view_inv, 0, 0, &cbox, false, &mut scratch);
+    assert_eq!(sh_inv, Some(1));
+    assert_eq!(sc_inv, 3); // violation drops from 10 to 7
+    assert_eq!(wk_inv, fallback_work);
+
+    // Gap exceeding JUMP_LARGEST_VIOL must fall back to exact evaluation.
+    let mut inc_gap = row_eval::IncrementalRows::from_model(&km, &[0], &mut frame).unwrap();
+    if let Some(r) = inc_gap.linear.ranges.first_mut() {
+        *r = (Some(super::JUMP_LARGEST_VIOL + 10), None);
+    }
+    let view_gap = rows::ScoreView {
+        km: &km,
+        inc: &inc_gap,
+        lin_weights: &weights,
+        obj_coeffs: &obj_coeffs,
+        cutoff: None,
+    };
+    let (sh_gap, sc_gap, wk_gap) =
+        scoring::compute_best_jump_with_flag(&view_gap, 0, 0, &cbox, false, &mut scratch);
+    assert_eq!(sh_gap, Some(1));
+    assert_eq!(sc_gap, 3);
+    assert_eq!(wk_gap, fallback_work);
+    let _ = frame.finish();
+}
+
+#[test]
+fn partial_chunk_carries_work_into_ind_card_relands_without_early_expiry() {
+    // 100 linear terms = 200 Polish ops (< 1_024 flush threshold).
+    // With Polish weight=1 and frame budget = 150 sub-ticks:
+    // - Flushing the partial chunk before the reland loop would expire the frame immediately and
+    //   skip `reland_col(ind_col)`.
+    // - Carrying `chunk_work = 200` into the reland loop preserves original semantics: `reland_col`
+    //   still executes before the combined flush expires the frame.
+    let mut b = problem::builder::Builder::new();
+    let ncols = 100_usize;
+    let cols: Vec<_> = (0..ncols).map(|_| b.add_binary().unwrap()).collect();
+    b.add_linear(
+        cols.iter().map(|&c| (c, 1_i64)),
+        problem::scalar::LinearRange::ge(5_i64),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .unwrap();
+    if let Some(&ind_lit) = cols.get(1)
+        && let Some(&ind_pay) = cols.get(2)
+    {
+        b.add_indicator(
+            ind_lit,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            [(ind_pay, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .unwrap();
+    }
+    let km = model::Model::from_problem(&b.build().unwrap()).unwrap();
+    let boxes = vec![
+        milp_model::kernel::trail::ColBox {
+            lower: domain::Endpoint::Finite(0),
+            upper: domain::Endpoint::Finite(1),
+            integrality: problem::column::Integrality::Integer,
+        };
+        ncols
+    ];
+    let obj_coeffs = vec![0_i64; ncols];
+    let guard = guard::GuardGraph::empty(ncols);
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut setup_frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+    let vals = vec![0_i64; ncols];
+    let inc = row_eval::IncrementalRows::from_model(&km, &vals, &mut setup_frame).unwrap();
+    let _ = setup_frame.finish();
+
+    let mut touches = vec![false; ncols];
+    if let Some(t) = touches.get_mut(1) {
+        *t = true;
+    }
+    let mut scores = rows::JumpScores {
+        movable: vec![true; ncols],
+        movable_count: ncols,
+        touches_ind_or_card: touches,
+        landings: vec![Some(1); ncols],
+        scores: vec![0; ncols],
+        good_cols: Vec::new(),
+        good_pos: vec![None; ncols],
+        scratch: rows::JumpScratch::default(),
+    };
+    // Deliberately stale sentinel score on indicator column 1 so we observe whether `reland_col(1)` ran.
+    if let Some(s) = scores.scores.get_mut(1) {
+        *s = -999;
+    }
+    let mut state = super::WalkSatState {
+        prob: super::WalkProblem {
+            km: &km,
+            active_slot: 0,
+            boxes: &boxes,
+            obj_coeffs: &obj_coeffs,
+            guard: &guard,
+        },
+        vals,
+        inc,
+        penalty: super::WalkPenalty {
+            lin_weights: vec![1],
+            cutoff: None,
+            scores,
+        },
+        scratch: super::WalkScratch {
+            eq_zeros: None,
+            hub_cover: rows::HubCover::new(ncols),
+            visited: rows::StampSet::new(ncols),
+            skipped_ind_card: Vec::new(),
+            skipped_cut: Vec::new(),
+            ind_card_neighbors: Vec::new(),
+        },
+    };
+    // 150 sub-ticks < 200 (the 100-term partial chunk work).
+    let mut tight_frame = clk.push_frame_sub_ticks(150);
+    assert!(state.apply_value_move(0, 0, 1, &mut tight_frame));
+    let _ = tight_frame.finish();
+    assert_ne!(
+        state.penalty.scores.scores.get(1).copied(),
+        Some(-999),
+        "partial chunk work must carry into skipped_ind_card reland loop before flushing"
+    );
+
+    // Same parity check for cutoff partial chunk (< 1_024 objective terms = 100 ops < 150? Use 150 obj cols and 100 sub-tick budget).
+    let mut bc = problem::builder::Builder::new();
+    let o_ncols = 150_usize;
+    let o_cols: Vec<_> = (0..o_ncols).map(|_| bc.add_binary().unwrap()).collect();
+    if let Some(&ind_lit) = o_cols.get(1)
+        && let Some(&ind_pay) = o_cols.get(2)
+    {
+        bc.add_indicator(
+            ind_lit,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            [(ind_pay, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+    }
+    let o_coeffs: Vec<i64> = vec![1_i64; o_ncols];
+    bc.add_level(
+        problem::objective::Sense::Minimize,
+        o_cols.iter().copied().zip(o_coeffs.iter().copied()),
+        0_i64,
+        problem::objective::HoldRule::Exact,
+    )
+    .unwrap();
+    let o_km = model::Model::from_problem(&bc.build().unwrap()).unwrap();
+    let o_boxes = vec![
+        milp_model::kernel::trail::ColBox {
+            lower: domain::Endpoint::Finite(0),
+            upper: domain::Endpoint::Finite(1),
+            integrality: problem::column::Integrality::Integer,
+        };
+        o_ncols
+    ];
+    let o_guard = guard::GuardGraph::empty(o_ncols);
+    let mut o_setup = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+    let o_vals = vec![0_i64; o_ncols];
+    let o_inc = row_eval::IncrementalRows::from_model(&o_km, &o_vals, &mut o_setup).unwrap();
+    let _ = o_setup.finish();
+    let mut o_touches = vec![false; o_ncols];
+    if let Some(t) = o_touches.get_mut(1) {
+        *t = true;
+    }
+    let mut o_scores = rows::JumpScores {
+        movable: vec![true; o_ncols],
+        movable_count: o_ncols,
+        touches_ind_or_card: o_touches,
+        landings: vec![Some(1); o_ncols],
+        scores: vec![0; o_ncols],
+        good_cols: Vec::new(),
+        good_pos: vec![None; o_ncols],
+        scratch: rows::JumpScratch::default(),
+    };
+    if let Some(s) = o_scores.scores.get_mut(1) {
+        *s = -777;
+    }
+    let mut o_state = super::WalkSatState {
+        prob: super::WalkProblem {
+            km: &o_km,
+            active_slot: 0,
+            boxes: &o_boxes,
+            obj_coeffs: &o_coeffs,
+            guard: &o_guard,
+        },
+        vals: o_vals,
+        inc: o_inc,
+        penalty: super::WalkPenalty {
+            lin_weights: Vec::new(),
+            cutoff: Some(rows::CutoffRow {
+                target: 0,
+                act: 0,
+                weight: 1,
+            }),
+            scores: o_scores,
+        },
+        scratch: super::WalkScratch {
+            eq_zeros: None,
+            hub_cover: rows::HubCover::new(o_ncols),
+            visited: rows::StampSet::new(o_ncols),
+            skipped_ind_card: Vec::new(),
+            skipped_cut: Vec::new(),
+            ind_card_neighbors: Vec::new(),
+        },
+    };
+    let mut o_tight = clk.push_frame_sub_ticks(100);
+    assert!(o_state.apply_value_move(0, 0, 1, &mut o_tight));
+    let _ = o_tight.finish();
+    assert_ne!(
+        o_state.penalty.scores.scores.get(1).copied(),
+        Some(-777),
+        "partial cutoff chunk work must carry into skipped_cut reland loop before flushing"
+    );
 }

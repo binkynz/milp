@@ -504,7 +504,7 @@ impl RuleAdapter {
                 }
             }
             heur::RuleFamily::Dins => match input.relaxation {
-                Some(rel) => neighborhood::incumbent::run_dins_with_context(
+                Some(rel) => neighborhood::incumbent::sphere::run_dins_with_context(
                     input.model,
                     rel,
                     pool,
@@ -516,10 +516,12 @@ impl RuleAdapter {
                 None => None,
             },
             heur::RuleFamily::LocalBranching => match input.incumbent {
-                Some(inc) => neighborhood::incumbent::run_local_branching_with_context(
+                Some(inc) => neighborhood::incumbent::sphere::run_local_branching_with_context(
                     input.model,
                     inc,
-                    neighborhood::incumbent::LocalBranchingRadius::PolicyAuto(input.relaxation),
+                    neighborhood::incumbent::sphere::LocalBranchingRadius::PolicyAuto(
+                        input.relaxation,
+                    ),
                     sub_ctx,
                     cancel,
                     frame.clock_mut(),
@@ -528,7 +530,7 @@ impl RuleAdapter {
                 None => None,
             },
             heur::RuleFamily::Proximity => match input.incumbent {
-                Some(inc) => neighborhood::incumbent::run_proximity_with_context(
+                Some(inc) => neighborhood::incumbent::sphere::run_proximity_with_context(
                     input.model,
                     inc,
                     sub_ctx,

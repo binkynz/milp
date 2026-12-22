@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, problem, space};
 use milp_exact::number;
 use milp_model::kernel::{model, propagation, structure};
 use milp_model::policy;
@@ -11,9 +11,10 @@ use milp_model::policy;
 use super::prop;
 use crate as heur;
 use crate::neighborhood_util;
-use crate::pool;
 use crate::submip;
 use crate::verify;
+
+pub(crate) mod sphere;
 
 pub(crate) fn run_rins_with_context(
     km: &model::Model,
@@ -35,12 +36,16 @@ pub(crate) fn run_rins_with_context(
     let mut agreed = Vec::new();
     let mut soft_pool: Vec<(f64, problem::column::Id, i64)> = Vec::new();
     let mut total_ints = 0_usize;
+    let cols = km.columns();
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
     );
 
-    for (c, spec) in km.columns().iter().enumerate() {
+    let common = cols.len().min(incumbent.len());
+    let (head_cols, tail_cols) = cols.split_at(common);
+    let head_inc = incumbent.get(..common).unwrap_or(&[]);
+    for (spec, inc_r) in head_cols.iter().zip(head_inc.iter()) {
         if spec.integrality != problem::column::Integrality::Integer {
             continue;
         }
@@ -48,11 +53,7 @@ pub(crate) fn run_rins_with_context(
             continue;
         }
         total_ints = total_ints.saturating_add(1);
-        let Some(inc_val) = incumbent
-            .get(c)
-            .and_then(|r| r.as_i128())
-            .and_then(|v| i64::try_from(v).ok())
-        else {
+        let Some(inc_val) = inc_r.as_i128().and_then(|v| i64::try_from(v).ok()) else {
             continue;
         };
         let Some(rx) = relaxation.value(spec.id) else {
@@ -66,6 +67,13 @@ pub(crate) fn run_rins_with_context(
             agreed.push((spec.id, inc_val));
         } else {
             soft_pool.push((diff, spec.id, inc_val));
+        }
+    }
+    for spec in tail_cols {
+        if spec.integrality == problem::column::Integrality::Integer
+            && !matches!((spec.lower.finite(), spec.upper.finite()), (Some(l), Some(h)) if l == h)
+        {
+            total_ints = total_ints.saturating_add(1);
         }
     }
 
@@ -304,34 +312,41 @@ pub(crate) fn run_crossover_with_context(
 
     let mut agreed_cands: Vec<(bool, u32, u64, problem::column::Id, i64)> = Vec::new();
     let mut total_ints = 0_usize;
+    let cols = km.columns();
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
     );
 
-    for (c, spec) in km.columns().iter().enumerate() {
+    let common = cols.len().min(best.len()).min(partner.len());
+    let (head_cols, tail_cols) = cols.split_at(common);
+    let head_best = best.get(..common).unwrap_or(&[]);
+    let head_partner = partner.get(..common).unwrap_or(&[]);
+    let mut cost_iter = abs_costs.iter();
+    for ((spec, r1), r2) in head_cols
+        .iter()
+        .zip(head_best.iter())
+        .zip(head_partner.iter())
+    {
+        let cost = cost_iter.next().copied().unwrap_or(0);
         if spec.integrality != problem::column::Integrality::Integer {
             continue;
         }
         total_ints = total_ints.saturating_add(1);
-        let Some(v1) = best
-            .get(c)
-            .and_then(|r| r.as_i128())
-            .and_then(|v| i64::try_from(v).ok())
-        else {
+        let Some(v1) = r1.as_i128().and_then(|v| i64::try_from(v).ok()) else {
             continue;
         };
-        let Some(v2) = partner
-            .get(c)
-            .and_then(|r| r.as_i128())
-            .and_then(|v| i64::try_from(v).ok())
-        else {
+        let Some(v2) = r2.as_i128().and_then(|v| i64::try_from(v).ok()) else {
             continue;
         };
         if v1 == v2 {
-            let cost = abs_costs.get(c).copied().unwrap_or(0);
             let locks = super::restricting_locks(spec, v1, st.locks.get(spec.id));
             agreed_cands.push((cost > 0, locks, cost, spec.id, v1));
+        }
+    }
+    for spec in tail_cols {
+        if spec.integrality == problem::column::Integrality::Integer {
+            total_ints = total_ints.saturating_add(1);
         }
     }
 
@@ -389,263 +404,6 @@ pub(crate) fn run_crossover_with_context(
             hard_fixed_len,
             zero_cost_hard_len: zero_cost_len,
         },
-        cancel,
-        clock,
-    )
-}
-
-pub(crate) fn run_dins_with_context(
-    km: &model::Model,
-    relaxation: &space::Relaxed,
-    pool: &pool::CandidatePool,
-    ctx: super::SubMipContext<'_>,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<submip::SubMipOutcome, heur::HeurError> {
-    let heur_policy = ctx.heur_policy;
-    let lp_policy = ctx.lp_policy;
-    if clock.is_frame_expired() || heur_policy.submip.dins_enabled == policy::Switch::Off {
-        return Ok(submip::SubMipOutcome::default());
-    }
-    let Some(best_entry) = pool.best() else {
-        return Ok(submip::SubMipOutcome::default());
-    };
-    let partner_vals = pool
-        .diverse_partner(km)
-        .map(|p| p.candidate.values.as_slice());
-
-    let mut fixed = Vec::new();
-    let mut hamming_binaries = Vec::new();
-    let mut total_ints = 0_usize;
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
-    );
-
-    for (c, spec) in km.columns().iter().enumerate() {
-        if spec.integrality != problem::column::Integrality::Integer {
-            continue;
-        }
-        total_ints = total_ints.saturating_add(1);
-        let Some(v_best) = best_entry
-            .candidate
-            .values
-            .get(c)
-            .and_then(|r| r.as_i128())
-            .and_then(|v| i64::try_from(v).ok())
-        else {
-            continue;
-        };
-        let rx = relaxation.value(spec.id).unwrap_or(v_best as f64);
-        let pool_agrees = partner_vals
-            .and_then(|pv| pv.get(c))
-            .and_then(|r| r.as_i128())
-            .is_none_or(|v| v == i128::from(v_best));
-
-        if (rx - (v_best as f64)).abs() <= 0.35 && pool_agrees {
-            fixed.push((spec.id, v_best));
-        } else if spec.binary && (v_best == 0 || v_best == 1) {
-            hamming_binaries.push((spec.id, v_best));
-        }
-    }
-
-    if !prop::meets_fixing_ratio(
-        total_ints,
-        fixed.len(),
-        heur_policy.submip.min_fixing_ratio_per_mille,
-    ) && hamming_binaries.is_empty()
-    {
-        return Ok(submip::SubMipOutcome::default());
-    }
-
-    let mut extra_rows = Vec::new();
-    if hamming_binaries.len() > 2 {
-        let radius = (hamming_binaries.len() / 3).max(2);
-        if let Some(hrow) = prop::build_binary_hamming_row(&hamming_binaries, radius) {
-            extra_rows.push(hrow);
-        }
-    }
-
-    let mut tightened_bounds = Vec::new();
-    super::append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
-    let best_obj =
-        verify::evaluate_level_objective_exact(km, ctx.active_slot, &best_entry.candidate.values);
-
-    let spec = submip::SubMipSpec {
-        fixed_integers: fixed,
-        tightened_bounds,
-        extra_rows,
-        override_objective: None,
-        cutoff_objective_upper: Some(best_obj),
-        source: heur::CandidateSource::Dins,
-        rule: Some(heur::RuleFamily::Dins),
-        active_slot: ctx.active_slot,
-        stop_mode: submip::SubMipStopMode::ContinueImproving,
-    };
-
-    submip::run_submip_with_extras(
-        km,
-        &spec,
-        ctx.extras(&[], submip::SubMipSearchMode::Optimality),
-        heur_policy,
-        lp_policy,
-        cancel,
-        clock,
-    )
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum LocalBranchingRadius<'a> {
-    PolicyAuto(Option<&'a space::Relaxed>),
-}
-
-pub(crate) fn run_local_branching_with_context(
-    km: &model::Model,
-    incumbent: &[number::Rational],
-    radius: LocalBranchingRadius<'_>,
-    ctx: super::SubMipContext<'_>,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<submip::SubMipOutcome, heur::HeurError> {
-    let heur_policy = ctx.heur_policy;
-    let lp_policy = ctx.lp_policy;
-    if clock.is_frame_expired() || heur_policy.submip.local_branching_enabled == policy::Switch::Off
-    {
-        return Ok(submip::SubMipOutcome::default());
-    }
-
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
-    );
-    let Some(dist) = prop::collect_distance_slacks(km, ctx.local_boxes, incumbent) else {
-        return Ok(submip::SubMipOutcome::default());
-    };
-    if dist.tracked_vars == 0 || dist.terms.is_empty() {
-        return Ok(submip::SubMipOutcome::default());
-    }
-
-    let inc_obj = verify::evaluate_level_objective_exact(km, ctx.active_slot, incumbent);
-    let mut extra_rows = dist.extra_rows;
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(dist.tracked_vars.div_ceil(8).max(1)).unwrap_or(1),
-    );
-    let raw_radius = match radius {
-        LocalBranchingRadius::PolicyAuto(rel) => prop::derive_local_branching_radius(
-            km,
-            ctx.local_boxes,
-            incumbent,
-            rel,
-            dist.tracked_vars,
-            &heur_policy.submip,
-            clock,
-        ),
-    };
-    let effective_k = raw_radius.max(2).min(dist.tracked_vars);
-    let Some(ones_i64) = i64::try_from(dist.ones).ok() else {
-        return Ok(submip::SubMipOutcome::default());
-    };
-    let Some(k_i64) = i64::try_from(effective_k).ok() else {
-        return Ok(submip::SubMipOutcome::default());
-    };
-    let Some(rhs) = k_i64.checked_sub(ones_i64) else {
-        return Ok(submip::SubMipOutcome::default());
-    };
-    extra_rows.push(submip::SubMipExtraRow {
-        terms: dist.terms,
-        range: domain::Range::AtMost(rhs),
-    });
-
-    let mut tightened_bounds = Vec::new();
-    super::append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
-
-    let spec = submip::SubMipSpec {
-        fixed_integers: Vec::new(),
-        tightened_bounds,
-        extra_rows,
-        override_objective: None,
-        cutoff_objective_upper: Some(inc_obj),
-        source: heur::CandidateSource::LocalBranching,
-        rule: Some(heur::RuleFamily::LocalBranching),
-        active_slot: ctx.active_slot,
-        stop_mode: submip::SubMipStopMode::ContinueImproving,
-    };
-
-    submip::run_submip_with_extras(
-        km,
-        &spec,
-        ctx.extras(&dist.extra_cols, submip::SubMipSearchMode::Optimality),
-        heur_policy,
-        lp_policy,
-        cancel,
-        clock,
-    )
-}
-
-pub(crate) fn run_proximity_with_context(
-    km: &model::Model,
-    incumbent: &[number::Rational],
-    ctx: super::SubMipContext<'_>,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<submip::SubMipOutcome, heur::HeurError> {
-    let heur_policy = ctx.heur_policy;
-    let lp_policy = ctx.lp_policy;
-    if clock.is_frame_expired() || heur_policy.submip.local_branching_enabled == policy::Switch::Off
-    {
-        return Ok(submip::SubMipOutcome::default());
-    }
-
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
-    );
-    let Some(mut dist) = prop::collect_distance_slacks(km, ctx.local_boxes, incumbent) else {
-        return Ok(submip::SubMipOutcome::default());
-    };
-    if dist.terms.is_empty() {
-        return Ok(submip::SubMipOutcome::default());
-    }
-
-    let inc_obj = verify::evaluate_level_objective_exact(km, ctx.active_slot, incumbent);
-    let mut extra_rows = prop::build_strict_cutoff_rows(km, ctx.active_slot, &inc_obj);
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(
-            dist.tracked_vars
-                .saturating_add(km.level_terms(ctx.active_slot).len())
-                .div_ceil(8)
-                .max(1),
-        )
-        .unwrap_or(1),
-    );
-    if extra_rows.is_empty() {
-        return Ok(submip::SubMipOutcome::default());
-    }
-    extra_rows.append(&mut dist.extra_rows);
-
-    let mut tightened_bounds = Vec::new();
-    super::append_local_box_tightenings(km, ctx.local_boxes, &mut tightened_bounds);
-
-    let spec = submip::SubMipSpec {
-        fixed_integers: Vec::new(),
-        tightened_bounds,
-        extra_rows,
-        override_objective: Some(dist.terms),
-        cutoff_objective_upper: Some(inc_obj),
-        source: heur::CandidateSource::LocalBranching,
-        rule: Some(heur::RuleFamily::Proximity),
-        active_slot: ctx.active_slot,
-        stop_mode: submip::SubMipStopMode::StopOnFirst,
-    };
-
-    submip::run_submip_with_extras(
-        km,
-        &spec,
-        ctx.extras(&dist.extra_cols, submip::SubMipSearchMode::Optimality),
-        heur_policy,
-        lp_policy,
         cancel,
         clock,
     )

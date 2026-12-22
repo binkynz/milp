@@ -205,46 +205,60 @@ impl JumpScores {
         self.sync_good(slot, is_good);
     }
 
-    /// Adds `delta` to `slot`'s score when the caller already verified `slot` is movable
-    /// and currently holds a landing (`landings[slot].is_some()`).
+    pub(super) fn sync_good(&mut self, slot: usize, is_good: bool) {
+        Self::sync_good_fields(&mut self.good_cols, &mut self.good_pos, slot, is_good);
+    }
+
     #[inline]
-    pub(super) fn add_score_known_landing(&mut self, slot: usize, delta: i128) {
-        let Some(s) = self.scores.get_mut(slot) else {
+    fn sync_good_fields(
+        good_cols: &mut Vec<usize>,
+        good_pos: &mut [Option<usize>],
+        slot: usize,
+        is_good: bool,
+    ) {
+        let cur_pos = good_pos.get(slot).copied().flatten();
+        match (cur_pos, is_good) {
+            (None, true) => {
+                let idx = good_cols.len();
+                good_cols.push(slot);
+                if let Some(p) = good_pos.get_mut(slot) {
+                    *p = Some(idx);
+                }
+            }
+            (Some(idx), false) => {
+                let last_idx = good_cols.len().saturating_sub(1);
+                let swapped = good_cols.get(last_idx).copied();
+                good_cols.swap_remove(idx);
+                if idx != last_idx
+                    && let Some(moved_slot) = swapped
+                    && let Some(mp) = good_pos.get_mut(moved_slot)
+                {
+                    *mp = Some(idx);
+                }
+                if let Some(p) = good_pos.get_mut(slot) {
+                    *p = None;
+                }
+            }
+            (Some(_), true) | (None, false) => {}
+        }
+    }
+
+    #[inline]
+    pub(super) fn add_score_fields(
+        scores: &mut [i128],
+        good_cols: &mut Vec<usize>,
+        good_pos: &mut [Option<usize>],
+        slot: usize,
+        delta: i128,
+    ) {
+        let Some(s) = scores.get_mut(slot) else {
             return;
         };
         let prev = *s;
         let next = prev.saturating_add(delta);
         *s = next;
         if (prev > 0) != (next > 0) {
-            self.sync_good(slot, next > 0);
-        }
-    }
-
-    pub(super) fn sync_good(&mut self, slot: usize, is_good: bool) {
-        let cur_pos = self.good_pos.get(slot).copied().flatten();
-        match (cur_pos, is_good) {
-            (None, true) => {
-                let idx = self.good_cols.len();
-                self.good_cols.push(slot);
-                if let Some(p) = self.good_pos.get_mut(slot) {
-                    *p = Some(idx);
-                }
-            }
-            (Some(idx), false) => {
-                let last_idx = self.good_cols.len().saturating_sub(1);
-                let swapped = self.good_cols.get(last_idx).copied();
-                self.good_cols.swap_remove(idx);
-                if idx != last_idx
-                    && let Some(moved_slot) = swapped
-                    && let Some(mp) = self.good_pos.get_mut(moved_slot)
-                {
-                    *mp = Some(idx);
-                }
-                if let Some(p) = self.good_pos.get_mut(slot) {
-                    *p = None;
-                }
-            }
-            (Some(_), true) | (None, false) => {}
+            Self::sync_good_fields(good_cols, good_pos, slot, next > 0);
         }
     }
 

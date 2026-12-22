@@ -1,10 +1,15 @@
 //! Exact piecewise-linear jump scoring, interval events, and deterministic scan pricing.
 
+mod jump;
+
 use milp_core::clock;
 use milp_model::kernel::{model, trail};
 
 use super::rows;
 use crate::{row_eval, verify};
+
+const MAX_VIOL_U128: u128 = super::JUMP_LARGEST_VIOL as u128;
+const MAX_COEFF_U64: u64 = super::JUMP_LARGEST_COEFF as u64;
 
 #[inline]
 pub(super) fn exact_interval_floor(num: i128, pos_den: i128) -> Option<i128> {
@@ -81,10 +86,9 @@ impl RowSavingCache {
     #[inline]
     pub(super) fn new(range: (Option<i128>, Option<i128>), weight: u64, act: i128) -> Self {
         let now = row_eval::range_exact_violation_i128(range, act);
-        let valid = now <= super::JUMP_LARGEST_VIOL as u128;
+        let valid = now <= MAX_VIOL_U128;
         let w_now = if valid {
-            let now_s = i128::try_from(now).unwrap_or(i128::MAX / 4);
-            mul_weight_i128(weight, now_s)
+            mul_weight_i128(weight, now as i128)
         } else {
             0
         };
@@ -113,6 +117,16 @@ impl RowSavingCache {
 
         self.w_now
             .saturating_sub(mul_weight_i128(self.weight, after_s))
+    }
+
+    #[inline]
+    pub(super) const fn range(self) -> (Option<i128>, Option<i128>) {
+        self.range
+    }
+
+    #[inline]
+    pub(super) const fn act(self) -> i128 {
+        self.act
     }
 }
 
@@ -235,53 +249,6 @@ pub(super) struct SweepAccum<'a> {
     pub(super) candidates: &'a mut Vec<i128>,
 }
 
-#[inline]
-fn gaps_within_limit(range: (Option<i128>, Option<i128>), act: i128, coeff_pos: bool) -> bool {
-    let limit = super::JUMP_LARGEST_VIOL as u128;
-    let (r_lo, r_hi) = range;
-    if coeff_pos {
-        let lo_ok = r_lo.is_none_or(|lo| {
-            lo.checked_sub(act)
-                .is_some_and(|g| g.unsigned_abs() <= limit)
-        });
-        let hi_ok = r_hi.is_none_or(|hi| {
-            hi.checked_sub(act)
-                .is_some_and(|g| g.unsigned_abs() <= limit)
-        });
-        lo_ok && hi_ok
-    } else {
-        let hi_ok = r_hi.is_none_or(|hi| {
-            act.checked_sub(hi)
-                .is_some_and(|g| g.unsigned_abs() <= limit)
-        });
-        let lo_ok = r_lo.is_none_or(|lo| {
-            act.checked_sub(lo)
-                .is_some_and(|g| g.unsigned_abs() <= limit)
-        });
-        hi_ok && lo_ok
-    }
-}
-
-#[inline]
-fn unit_shift_violation(
-    range: (Option<i128>, Option<i128>),
-    act: i128,
-    delta: i128,
-) -> Option<i128> {
-    if let Some(act1) = act.checked_add(delta) {
-        return Some(row_eval::range_exact_violation_i128(range, act1) as i128);
-    }
-    let lo_v = match range.0 {
-        Some(lo) => lo.checked_sub(act)?.checked_sub(delta)?.max(0),
-        None => 0,
-    };
-    let hi_v = match range.1 {
-        Some(hi) => delta.checked_sub(hi.checked_sub(act)?)?.max(0),
-        None => 0,
-    };
-    lo_v.checked_add(hi_v)
-}
-
 pub(super) fn compute_best_jump_with_flag(
     ctx: &rows::ScoreView<'_>,
     col: usize,
@@ -309,13 +276,6 @@ pub(super) fn compute_best_jump_with_flag(
         .saturating_mul(3)
         .saturating_add(1);
 
-    let filter_active = ctx.inc.mode() == row_eval::RowFilterMode::PureIntegerRows;
-    let active_linear = ctx.inc.linear.active.as_slice();
-    let overflowed = ctx.inc.linear.overflowed.as_slice();
-    let acts = ctx.inc.linear.acts.as_slice();
-    let ranges = ctx.inc.linear.ranges.as_slice();
-    let lin_weights = ctx.lin_weights;
-
     // Binary variables have exactly one non-zero shift in [least, most].
     let unit_shift = if least == 0 && most == 1 {
         Some(1_i128)
@@ -326,112 +286,30 @@ pub(super) fn compute_best_jump_with_flag(
     };
 
     if let Some(shift) = unit_shift {
-        if !touches_ind_card {
-            let mut cur_viol_sum = 0_i128;
-            let mut next_viol_sum = 0_i128;
-            let mut any_inverted_or_skipped = false;
-            for entry in entries {
-                if entry.coeff == 0 {
-                    continue;
-                }
-                let coeff = i128::from(entry.coeff);
-                if coeff.abs() > super::JUMP_LARGEST_COEFF {
-                    any_inverted_or_skipped = true;
-                    continue;
-                }
-                let r = entry.row_slot;
-                let active = if filter_active {
-                    active_linear.get(r).copied().unwrap_or(false)
-                } else {
-                    r < acts.len()
-                };
-                if !active {
-                    continue;
-                }
-                if overflowed.get(r).copied().unwrap_or(true) {
-                    any_inverted_or_skipped = true;
-                    continue;
-                }
-                let Some(&act) = acts.get(r) else {
-                    any_inverted_or_skipped = true;
-                    continue;
-                };
-                let range = ranges.get(r).copied().unwrap_or((None, None));
-                if let (Some(lo), Some(hi)) = range
-                    && lo > hi
-                {
-                    any_inverted_or_skipped = true;
-                }
-                let v0 = row_eval::range_exact_violation_i128(range, act);
-                if v0 > super::JUMP_LARGEST_VIOL as u128 {
-                    any_inverted_or_skipped = true;
-                    continue;
-                }
-                let w = lin_weights.get(r).copied().unwrap_or(1);
-                cur_viol_sum = cur_viol_sum.saturating_add(mul_weight_i128(w, v0 as i128));
-                if !gaps_within_limit(range, act, coeff > 0) {
-                    any_inverted_or_skipped = true;
-                } else if !any_inverted_or_skipped {
-                    let delta = if shift > 0 { coeff } else { -coeff };
-                    if let Some(v1) = unit_shift_violation(range, act, delta) {
-                        next_viol_sum = next_viol_sum.saturating_add(mul_weight_i128(w, v1));
-                    } else {
-                        any_inverted_or_skipped = true;
-                    }
-                }
-            }
-            if let Some(cut) = ctx.cutoff
-                && col_oc != 0
-                && i128::from(col_oc).abs() <= super::JUMP_LARGEST_COEFF
-            {
-                let v0 = cut.violation_at(cut.act);
-                if v0 <= super::JUMP_LARGEST_VIOL as u128 {
-                    let range = (None, Some(cut.target));
-                    cur_viol_sum =
-                        cur_viol_sum.saturating_add(mul_weight_i128(cut.weight, v0 as i128));
-                    if !gaps_within_limit(range, cut.act, col_oc > 0) {
-                        any_inverted_or_skipped = true;
-                    } else if !any_inverted_or_skipped {
-                        let oc = i128::from(col_oc);
-                        let delta = if shift > 0 { oc } else { -oc };
-                        if let Some(v1) = unit_shift_violation(range, cut.act, delta) {
-                            next_viol_sum =
-                                next_viol_sum.saturating_add(mul_weight_i128(cut.weight, v1));
-                        } else {
-                            any_inverted_or_skipped = true;
-                        }
-                    }
-                } else {
-                    any_inverted_or_skipped = true;
-                }
-            }
-            if !any_inverted_or_skipped {
-                let saving = cur_viol_sum.saturating_sub(next_viol_sum);
-                return (Some(shift), saving, sweep_work);
-            }
+        if !touches_ind_card
+            && let Some(saving) = jump::try_binary_unit_shift(ctx, entries, col_oc, shift)
+        {
+            return (Some(shift), saving, sweep_work);
         }
 
         // Fallback for binary variables touching indicators/cards or skipped rows.
-        let exact_work = sweep_work.saturating_add(column_touches(ctx.km, col).saturating_add(1));
-        let Some(s_i64) = i64::try_from(shift).ok() else {
-            return (None, 0, exact_work);
-        };
-        let next_v =
-            verify::clamp_i64_to_box(cbox.lower, cbox.upper, cur_val.saturating_add(s_i64));
-        if next_v == cur_val {
-            return (None, 0, exact_work);
-        }
-        let exact_shift = i128::from(next_v) - i128::from(cur_val);
-        let mut saving =
-            -ctx.inc
-                .delta_weighted_violation(ctx.km, col, cur_val, next_v, ctx.lin_weights);
-        if let Some(cut) = ctx.cutoff
-            && col_oc != 0
-        {
-            saving = saving.saturating_add(cut.saving_for_move(col_oc, exact_shift));
-        }
-        return (Some(exact_shift), saving, exact_work);
+        return jump::eval_fallback_candidates(
+            ctx,
+            col,
+            cur_val,
+            cbox,
+            col_oc,
+            &[shift],
+            sweep_work,
+        );
     }
+
+    let filter_active = ctx.inc.mode() == row_eval::RowFilterMode::PureIntegerRows;
+    let active_linear = ctx.inc.linear.active.as_slice();
+    let overflowed = ctx.inc.linear.overflowed.as_slice();
+    let acts = ctx.inc.linear.acts.as_slice();
+    let ranges = ctx.inc.linear.ranges.as_slice();
+    let lin_weights = ctx.lin_weights;
 
     let events = &mut scratch.events;
     events.clear();
@@ -454,8 +332,7 @@ pub(super) fn compute_best_jump_with_flag(
         if entry.coeff == 0 {
             continue;
         }
-        let coeff = i128::from(entry.coeff);
-        if coeff.abs() > super::JUMP_LARGEST_COEFF {
+        if entry.coeff.unsigned_abs() > MAX_COEFF_U64 {
             any_inverted_or_skipped = true;
             continue;
         }
@@ -483,22 +360,29 @@ pub(super) fn compute_best_jump_with_flag(
             any_inverted_or_skipped = true;
         }
         let v0 = row_eval::range_exact_violation_i128(range, act);
-        if v0 > super::JUMP_LARGEST_VIOL as u128 {
+        if v0 > MAX_VIOL_U128 {
             any_inverted_or_skipped = true;
             continue;
         }
         let w = lin_weights.get(r).copied().unwrap_or(1);
         cur_viol_sum = cur_viol_sum.saturating_add(mul_weight_i128(w, v0 as i128));
-        any_inverted_or_skipped |=
-            push_linear_interval_events(range, act, coeff, i128::from(w), least, most, &mut accum);
+        any_inverted_or_skipped |= push_linear_interval_events(
+            range,
+            act,
+            i128::from(entry.coeff),
+            i128::from(w),
+            least,
+            most,
+            &mut accum,
+        );
     }
 
     if let Some(cut) = ctx.cutoff
         && col_oc != 0
-        && i128::from(col_oc).abs() <= super::JUMP_LARGEST_COEFF
+        && col_oc.unsigned_abs() <= MAX_COEFF_U64
     {
         let v0 = cut.violation_at(cut.act);
-        if v0 <= super::JUMP_LARGEST_VIOL as u128 {
+        if v0 <= MAX_VIOL_U128 {
             cur_viol_sum = cur_viol_sum.saturating_add(mul_weight_i128(cut.weight, v0 as i128));
             any_inverted_or_skipped |= push_linear_interval_events(
                 (None, Some(cut.target)),
@@ -514,7 +398,7 @@ pub(super) fn compute_best_jump_with_flag(
         }
     }
 
-    let (mut start, mut slope) = (accum.start, accum.slope);
+    let (start, slope) = (accum.start, accum.slope);
 
     if candidates.len() > 1 {
         candidates.sort_unstable();
@@ -525,76 +409,12 @@ pub(super) fn compute_best_jump_with_flag(
     }
 
     if touches_ind_card || any_inverted_or_skipped {
-        let exact_work = u64::try_from(candidates.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(column_touches(ctx.km, col).saturating_add(1));
-        let work = sweep_work.saturating_add(exact_work);
-        let mut best: Option<(i128, i128)> = None;
-        for &s in candidates.iter() {
-            let Some(s_i64) = i64::try_from(s).ok() else {
-                continue;
-            };
-            let next_v =
-                verify::clamp_i64_to_box(cbox.lower, cbox.upper, cur_val.saturating_add(s_i64));
-            if next_v == cur_val {
-                continue;
-            }
-            let exact_shift = i128::from(next_v) - i128::from(cur_val);
-            let mut saving =
-                -ctx.inc
-                    .delta_weighted_violation(ctx.km, col, cur_val, next_v, ctx.lin_weights);
-            if let Some(cut) = ctx.cutoff
-                && col_oc != 0
-            {
-                saving = saving.saturating_add(cut.saving_for_move(col_oc, exact_shift));
-            }
-            if best.is_none_or(|(bs, bt)| {
-                saving > bs
-                    || (saving == bs
-                        && (exact_shift.abs() < bt.abs()
-                            || (exact_shift.abs() == bt.abs() && exact_shift < bt)))
-            }) {
-                best = Some((saving, exact_shift));
-            }
-        }
-        return match best {
-            Some((score, shift)) => (Some(shift), score, work),
-            None => (None, 0, work),
-        };
+        return jump::eval_fallback_candidates(
+            ctx, col, cur_val, cbox, col_oc, candidates, sweep_work,
+        );
     }
 
-    if events.len() > 1 {
-        events.sort_unstable();
-    }
-    let mut next_idx = 0_usize;
-    let mut best: Option<(i128, i128)> = None;
-
-    for &shift in candidates.iter() {
-        while let Some(&(at, d_start, d_slope)) = events.get(next_idx) {
-            if at > shift {
-                break;
-            }
-            start = start.saturating_add(d_start);
-            slope = slope.saturating_add(d_slope);
-            next_idx += 1;
-        }
-        let summed = start.saturating_add(slope.saturating_mul(shift));
-        if best.is_none_or(|(held, at)| {
-            summed < held
-                || (summed == held
-                    && (shift.abs() < at.abs() || (shift.abs() == at.abs() && shift < at)))
-        }) {
-            best = Some((summed, shift));
-        }
-    }
-
-    match best {
-        Some((best_summed, shift)) => {
-            let saving = cur_viol_sum.saturating_sub(best_summed);
-            (Some(shift), saving, sweep_work)
-        }
-        None => (None, 0, sweep_work),
-    }
+    jump::sweep_events_best(start, slope, cur_viol_sum, events, candidates, sweep_work)
 }
 
 pub(super) fn evaluate_i64_obj(obj_coeffs: &[i64], vals: &[i64]) -> i128 {

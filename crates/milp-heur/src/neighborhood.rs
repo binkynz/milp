@@ -475,4 +475,87 @@ mod tests {
         let res = run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
         assert!(res.is_some());
     }
+
+    #[test]
+    fn incumbent_short_slices_count_tail_integers_without_panic() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        let x3 = b.add_binary().expect("x3");
+        let x4 = b.add_binary().expect("x4");
+        b.add_linear(
+            [
+                (x0, 1_i64),
+                (x1, 1_i64),
+                (x2, 1_i64),
+                (x3, 1_i64),
+                (x4, 1_i64),
+            ],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut heur_pol = policy::HeurPolicy::default();
+        // Require >= 50% fixing ratio over all 5 integer columns (tail must be counted!).
+        heur_pol.submip.min_fixing_ratio_per_mille = policy::PerMille::const_clamped(500);
+        let lp_pol = policy::LpBridgePolicy::default();
+        let ctx = || super::SubMipContext {
+            shared_model: None,
+            root_prop: None,
+            structure: None,
+            warm_basis: None,
+            local_boxes: None,
+            active_slot: 0,
+            heur_policy: &heur_pol,
+            lp_policy: &lp_pol,
+            incumbent_state: milp_model::kernel::regime::IncumbentState::Present,
+            sub_presolver: None,
+            sub_solver: None,
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let rel = space::Relaxed::new(vec![1.0, 1.0, 0.0, 0.0, 0.0]);
+        let short_inc = vec![number::Rational::from(1_i64), number::Rational::from(1_i64)];
+        let short_partner = vec![number::Rational::from(1_i64)];
+
+        // Short incumbent (2/5 fixed) must not panic and RINS/Crossover/DINS handle tail cleanly.
+        let _ =
+            super::incumbent::run_rins_with_context(&km, &rel, &short_inc, ctx(), None, &mut clk)
+                .expect("rins short");
+        let cross_out = super::incumbent::run_crossover_with_context(
+            &km,
+            &short_inc,
+            &short_partner,
+            ctx(),
+            None,
+            &mut clk,
+        )
+        .expect("crossover short");
+        // Only 1 agreed column out of 5 total integers (< 50%), so Crossover must bail early.
+        assert!(cross_out.candidate.is_none());
+        assert_eq!(cross_out.reach, crate::submip::SubMipReach::NotRun);
+
+        let mut pool = crate::pool::CandidatePool::new(4);
+        pool.insert(
+            &km,
+            crate::PrimalCandidate {
+                values: short_inc,
+                objective: number::Rational::from(0_i64),
+                source: crate::CandidateSource::Rounding,
+                rule: None,
+            },
+        );
+        let dins_out = super::incumbent::sphere::run_dins_with_context(
+            &km,
+            &rel,
+            &pool,
+            ctx(),
+            None,
+            &mut clk,
+        )
+        .expect("dins short");
+        assert!(dins_out.candidate.is_none());
+    }
 }
