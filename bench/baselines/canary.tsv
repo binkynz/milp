@@ -1,6 +1,6 @@
 suite	instance	group	rows	cols	status	verdict	objective	bound	published	check	work	nodes	pivots	wall_ms	detail	levels_done	has_incumbent	root_heur_pct	root_lp_pct	rel_gap	first_inc_source	first_inc_stage	first_inc_work	final_inc_source	gap_integral	primal_integral	tree_progress_final	tree_estimate_error
-canary	bap_01_disjoint_4l	block_assign_part	182	560	optimal	pass	156	156	feas	met	82390	1	349	32	-	4	1	14.41	41.25	0.000000	rounding	pre_lp	26962	node_lp	-	-	-	-
-canary	fcm_01_binary_3l	fac_cap_minmax	771	571	feasible	open	515	240	feas	met	200586	0	802	39	work_limit:200000	0	1	5.10	64.34	0.533981	lock_fixing	pre_lp	17223	lock_fixing	-	-	-	-
-canary	sbs_01_pack_2l	sparse_bundle_setpack	273	560	optimal	pass	-184	-184	feas	met	69256	0	202	25	-	2	1	8.87	30.98	0.000000	rounding	pre_lp	18048	node_lp	-	-	-	-
-canary	mkf_01_ind_tol_3l	multi_knap_fixed	214	600	feasible	open	-784	-8.394162407204e2	feas	met	201213	2	331	29	work_limit:200000	0	1	37.99	23.95	0.070684	rounding	pre_lp	9110	rens	-	-	-	-
-canary	cond_card_cover_30x15	cond_card_cover	446	417	feasible	open	1	1	feas	met	200139	0	785	36	work_limit:200000	1	1	3.76	68.77	0.447368	lock_fixing	pre_lp	17666	lock_fixing	-	-	-	-
+canary	bap_01_disjoint_4l	block_assign_part	182	560	optimal	pass	156	156	feas	met	68322	0	303	30	-	4	1	10.05	43.78	0.000000	rounding	pre_lp	26657	node_lp	-	-	-	-
+canary	fcm_01_binary_3l	fac_cap_minmax	771	571	feasible	open	515	240	feas	met	200267	0	804	36	work_limit:200000	0	1	4.68	64.93	0.533981	lock_fixing	pre_lp	16351	lock_fixing	-	-	-	-
+canary	sbs_01_pack_2l	sparse_bundle_setpack	273	560	optimal	pass	-184	-184	feas	met	65697	0	212	20	-	2	1	10.33	34.74	0.000000	rounding	pre_lp	14022	node_lp	-	-	-	-
+canary	mkf_01_ind_tol_3l	multi_knap_fixed	214	600	feasible	open	-789	-8.384586050250e2	feas	met	200016	0	396	28	work_limit:200000	0	1	27.77	33.35	0.062685	rounding	pre_lp	9615	rens	-	-	-	-
+canary	cond_card_cover_30x15	cond_card_cover	446	417	feasible	open	114	63	feas	met	201573	0	784	32	work_limit:200000	1	1	3.37	68.44	0.447368	lock_fixing	pre_lp	16916	lock_fixing	-	-	-	-
