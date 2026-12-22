@@ -9,7 +9,7 @@ use milp_simplex::{
     bound, model as simplex_model, policy as simplex_policy, session as simplex_session, solve,
 };
 
-use super::interior;
+use super::{dispatch, interior};
 use crate as heur;
 use crate::verify;
 
@@ -25,6 +25,13 @@ pub(super) struct ProjectionRunParams {
     pub(super) max_pivots: u32,
     pub(super) lp_policy: policy::LpBridgePolicy,
     pub(super) work_cap: Option<clock::QuantizedCap>,
+}
+
+/// The base session a direct projection solves on, with what moved on it since its last optimum.
+pub(super) struct DirectSession<'a> {
+    pub(super) simplex: &'a mut simplex_session::Session,
+    pub(super) col_map: &'a [simplex_model::column::Id],
+    pub(super) dispatch: &'a mut dispatch::ProjectionDispatch,
 }
 
 pub(super) fn solve_interior_projection(
@@ -107,13 +114,16 @@ pub(super) fn solve_interior_projection(
         }
 
         let simplex_terms = simplex_model::term::Terms::from_values(terms)?;
-        if interior.simplex.replace_objective(simplex_terms).is_err() {
-            return Ok(None);
-        }
+        let action = {
+            let mut simplex = interior.dispatch.engage(&mut interior.simplex)?;
+            if simplex.replace_objective(simplex_terms).is_err() {
+                return Ok(None);
+            }
 
-        let req = projection_solve_request(run.max_pivots, run.lp_policy, run.work_cap);
-        let out = interior.simplex.solve_with_clock(req, cancel, clock)?;
-        let action = classify_outcome(&interior.orig_col_map, out);
+            let req = projection_solve_request(run.max_pivots, run.lp_policy, run.work_cap);
+            let out = simplex.solve_with_clock(req, cancel, clock)?;
+            classify_outcome(&interior.orig_col_map, out)
+        };
         Ok(finish_primal_extract(
             &interior.orig_col_map,
             &interior.simplex,
@@ -123,14 +133,18 @@ pub(super) fn solve_interior_projection(
 }
 
 pub(super) fn solve_direct_projection(
-    simplex: &mut simplex_session::Session,
-    col_map: &[simplex_model::column::Id],
+    session: DirectSession<'_>,
     proj: &super::ProjectionObjective<'_>,
     weights: &ProjectionWeights,
     run: &ProjectionRunParams,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<Vec<f64>>, heur::HeurError> {
+    let DirectSession {
+        simplex,
+        col_map,
+        dispatch,
+    } = session;
     let mut terms: Vec<(simplex_model::column::Id, i64)> = Vec::with_capacity(col_map.len());
 
     for (col_slot, spec) in proj.km.columns().iter().enumerate() {
@@ -158,21 +172,21 @@ pub(super) fn solve_direct_projection(
 
     let simplex_terms =
         simplex_model::term::Terms::from_values(terms).map_err(direct::DirectError::from)?;
-    if simplex.replace_objective(simplex_terms).is_err() {
-        return Ok(None);
-    }
+    let action = {
+        let mut simplex = dispatch.engage(simplex)?;
+        if simplex.replace_objective(simplex_terms).is_err() {
+            return Ok(None);
+        }
 
-    let req = projection_solve_request(run.max_pivots, run.lp_policy, run.work_cap);
-    let out = simplex
-        .solve_with_clock(req, cancel, clock)
-        .map_err(direct::DirectError::from)?;
-    let is_opt = matches!(out, solve::Outcome::Optimal(_));
-    let action = classify_outcome(col_map, out);
-    if is_opt {
-        simplex
-            .set_method(simplex_policy::Method::Primal)
-            .map_err(|err| direct::DirectError::from(solve::Error::Invariant(err)))?;
-    }
+        let req = projection_solve_request(run.max_pivots, run.lp_policy, run.work_cap);
+        let out = simplex
+            .solve_with_clock(req, cancel, clock)
+            .map_err(direct::DirectError::from)?;
+        if matches!(out, solve::Outcome::Optimal(_)) {
+            *dispatch = dispatch::ProjectionDispatch::Configured;
+        }
+        classify_outcome(col_map, out)
+    };
 
     Ok(finish_primal_extract(col_map, simplex, action))
 }

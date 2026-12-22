@@ -800,6 +800,57 @@ fn load_all_plain_working_matches_general_mask_path_bit_for_bit() {
     }
 }
 
+// Row 0 has no basic, so only the reduced costs of its nonbasics read its dual.
+#[test]
+fn a_dual_that_is_not_finite_fails_the_residual_of_a_row_without_a_basic() {
+    let mut builder = builder::Builder::new();
+    let first = builder.column(fixture::bounds(0, 1)).unwrap();
+    let second = builder.column(fixture::bounds(0, 1)).unwrap();
+    for column in [first, second] {
+        builder
+            .row(fixture::terms([(column, 1)]), model::row::Range::AtLeast(0))
+            .unwrap();
+    }
+    let (builder, _) = builder
+        .objective(fixture::terms([(first, 1), (second, 1)]))
+        .unwrap();
+    let model = builder.build();
+    let scaling = scale::Scaling::new(&model);
+    let load = |dual: f64, scope: partition::scope::ColumnScope<'_>| {
+        let mut state = state::State::slack(&model, &scaling);
+        state.partition = partition::Partition::crash(2, 2, &[Some(var(1)), None]);
+        let mut solved = scattered::Scattered::new(2);
+        solved
+            .add(slot::Row::from_slot(0), dual, scattered::Mode::Dense)
+            .unwrap();
+        solved.tidy_dense();
+        let (mut sums, mut comps) = ([0.0; 2], [0.0; 2]);
+        [
+            state.load_duals_scoped(&solved, &scaling, scope).unwrap(),
+            state
+                .load_duals_compensated_scoped(&solved, &scaling, scope)
+                .unwrap()
+                .0,
+            state
+                .load_duals_summing(&solved, &scaling, (&mut sums, &mut comps))
+                .unwrap(),
+        ]
+    };
+
+    for scope in [
+        partition::scope::ColumnScope::All,
+        partition::scope::ColumnScope::Mask(&[true, true]),
+    ] {
+        assert!(load(0.5, scope).iter().all(|residual| residual.is_finite()));
+        for dual in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                load(dual, scope).iter().all(|residual| residual.is_nan()),
+                "{dual}"
+            );
+        }
+    }
+}
+
 #[test]
 fn nonbasic_structurals_stay_exact_across_slack_crash_and_restored() {
     let slack = partition::Partition::slack(5, 2);

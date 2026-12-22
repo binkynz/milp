@@ -20,7 +20,7 @@ pub mod solve;
 mod suite;
 pub mod trail;
 
-pub use modify::{PolishBackup, PolishBasisSource};
+pub use modify::{MethodGuard, PolishBackup, PolishBasisSource};
 
 use std::sync::Arc;
 
@@ -223,6 +223,15 @@ impl Session {
         diagnostics.absorb(&self.proofs.proof.tallied());
         diagnostics.trace.path = self.stats.diagnostics.trace.path;
         diagnostics
+    }
+
+    // Runs `update`, which absorbs diagnostics whose trace is not this engine's last solve, and
+    // puts the path digest back.
+    fn preserve_trace_path<T>(&mut self, update: impl FnOnce(&mut Session) -> T) -> T {
+        let path = self.stats.diagnostics.trace.path;
+        let updated = update(self);
+        self.stats.diagnostics.trace.path = path;
+        updated
     }
 
     /// Records on `clock` the copies a hold, resume, load or renewal owes, which the next solve

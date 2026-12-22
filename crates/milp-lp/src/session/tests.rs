@@ -637,3 +637,36 @@ fn from_scaled_spec_matches_from_rational_on_ranged_free_fixed_and_non_unit_gcd(
     assert_eq!(r_unb_spec.status(), r_unb_rat.status());
     assert_eq!(r_unb_spec.ray(), r_unb_rat.ray());
 }
+
+#[test]
+fn a_solve_configures_the_policy_and_the_session_alike_and_keeps_the_seed_on_zero() {
+    let x = crate::Var::from_slot(0);
+    let mut sess = super::ExactLpSession::from_rational(
+        &[(Some(rat(0, 1)), Some(rat(4, 1)))],
+        &[(vec![(x, rat(2, 1))], None, Some(rat(5, 1)))],
+        crate::LpSense::Maximize,
+        &[(x, rat(1, 1))],
+        &rat(0, 1),
+        simplex_policy::SimplexPolicy::default(),
+    )
+    .expect("session");
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+    for (method, scaling, seed, held) in [
+        (crate::LpMethod::Primal, crate::LpScaling::None, 9, 9),
+        (crate::LpMethod::Dual, crate::LpScaling::Equilibrated, 0, 9),
+    ] {
+        let mut opts = crate::LpOptions::new();
+        opts.method = method;
+        opts.scaling = scaling;
+        opts.seed = seed;
+        let solved = sess.solve(&opts, &mut clk).expect("solve");
+        assert_eq!(solved.objective(), Some(&rat(5, 2)));
+
+        for policy in [*sess.policy(), sess.inner_session().policy()] {
+            assert_eq!(policy.dispatch.method, method.to_simplex());
+            assert_eq!(policy.scaling.mode, scaling.to_simplex());
+            assert_eq!(policy.perturbation.seed, held);
+        }
+    }
+}

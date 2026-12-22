@@ -526,16 +526,3 @@ pub(super) fn perturb_seed_primals(
         })
         .collect()
 }
-
-pub(super) fn hash_int_vector(vals: &[i64], mask: &[bool]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for (idx, (&v, &active)) in vals.iter().zip(mask.iter()).enumerate() {
-        if active {
-            h ^= (v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            h = h.rotate_left(13) ^ (u64::try_from(idx).unwrap_or(0));
-            h = h.wrapping_mul(0x1000_0000_01b3);
-        }
-    }
-
-    h
-}

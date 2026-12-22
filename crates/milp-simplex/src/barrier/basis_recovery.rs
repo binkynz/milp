@@ -70,22 +70,24 @@ pub fn recover_basis<'s>(
     let clock = frame.clock_mut();
     let landing = land(session, point, cancel, clock, &mut stats)?;
 
-    let configured = session.policy().dispatch.method;
-    if let Some(landing) = landing {
-        session.load(&landing.basis)?;
-        session.set_method(landing.method)?;
-    }
+    let method = match landing {
+        Some(landing) => {
+            session.load(&landing.basis)?;
+            landing.method
+        }
+        None => session.policy().dispatch.method,
+    };
     let before = session.counters().pivots;
+    let mut polish = session.with_method(method)?;
     // An optimal view borrows the session, which must take its method back first.
-    let unsettled = match session.solve_with_clock(request, cancel, clock) {
+    let unsettled = match polish.solve_with_clock(request, cancel, clock) {
         Ok(solve::Outcome::Optimal(_)) => Ok(None),
         Ok(solve::Outcome::Infeasible(ray)) => Ok(Some(solve::Outcome::Infeasible(ray))),
         Ok(solve::Outcome::Cutoff(bound)) => Ok(Some(solve::Outcome::Cutoff(bound))),
         Ok(solve::Outcome::Unsolved(unsolved)) => Ok(Some(solve::Outcome::Unsolved(unsolved))),
         Err(err) => Err(err),
-    };
-    session.set_method(configured)?;
-    let unsettled = unsettled?;
+    }?;
+    drop(polish);
     stats.polish_pivots = session.counters().pivots.saturating_sub(before);
 
     Ok(Recovery {

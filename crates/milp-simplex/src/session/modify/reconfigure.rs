@@ -59,6 +59,9 @@ impl session::Session {
     /// Setting the already-active scaling mode is a no-op. On a cold untouched session (zero
     /// solves, fresh continuation, unfactored basis), rebuilds with the configured crash basis;
     /// otherwise preserves active bounds, rows, and the current basis partition without weights.
+    ///
+    /// A failure keeps the scaling and settings the session had; an invariant error also stands
+    /// until [`Self::renew`], as one of [`Self::set_method`] does.
     pub fn set_scaling(&mut self, mode: policy::Scaling) -> Result<(), snapshot::Error> {
         if self.spec.problem.mode == mode && self.spec.settings.scaling.mode == mode {
             return Ok(());
@@ -74,7 +77,7 @@ impl session::Session {
             && self.history.continuation == driver::Continuation::Fresh
             && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored;
         let saved_snap = (!cold).then(|| self.basis(snapshot::Weights::Drop));
-        self.spec.problem = session::Problem::new(
+        let problem = session::Problem::new(
             Arc::clone(&self.spec.problem.model),
             mode,
             next.scaling.equilibration,
@@ -84,10 +87,39 @@ impl session::Session {
         } else {
             policy::Crash::Off
         };
-        self.rebuild_polish_session(next, crash_mode, true)?;
-        if let Some(snap) = saved_snap {
-            self.load(&snap)?;
+        let replaced = session::Spec {
+            problem: std::mem::replace(&mut self.spec.problem, problem),
+            settings: self.spec.settings,
+        };
+        let rebuilt = self
+            .rebuild_polish_session(next, crash_mode, true)
+            .map_err(snapshot::Error::from)
+            .and_then(|()| saved_snap.map_or(Ok(()), |snap| self.load(&snap)));
+        if let Err(err) = rebuilt {
+            // The iterate may already be the new scaling's.
+            self.spec = replaced;
+            if let snapshot::Error::Invariant(fault) = err {
+                self.history.init_fault = Some(fault);
+            }
         }
+        rebuilt
+    }
+
+    /// Applies [`Self::set_method`], [`Self::set_scaling`] and [`Self::set_perturbation_seed`] in
+    /// that order, or changes none of the three settings if one of them fails.
+    pub fn apply_config(
+        &mut self,
+        method: policy::Method,
+        scaling: policy::Scaling,
+        seed: u64,
+    ) -> Result<(), snapshot::Error> {
+        let configured = self.spec.settings.dispatch.method;
+        self.set_method(method)?;
+        if let Err(err) = self.set_scaling(scaling) {
+            self.spec.settings.dispatch.method = configured;
+            return Err(err);
+        }
+        self.set_perturbation_seed(seed);
         Ok(())
     }
 
@@ -284,9 +316,13 @@ impl session::Session {
             renewed.reposition_for_primal_cold(model)?;
         }
         self.proofs.proof.forget(&mut self.stats.counters);
-        let path = self.stats.diagnostics.trace.path;
-        self.stats.diagnostics.absorb(&self.proofs.proof.tallied());
-        self.stats.diagnostics.trace.path = path;
+        self.preserve_trace_path(|session| {
+            session
+                .stats
+                .diagnostics
+                .absorb(&session.proofs.proof.tallied());
+        });
+        let scaling = self.spec.problem.scaling();
         self.state = renewed;
         self.basis = shared_basis::Basis::new(scaling, next);
         self.engines = engine::EngineBank::new(scaling, next);

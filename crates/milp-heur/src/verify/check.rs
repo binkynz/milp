@@ -407,15 +407,30 @@ fn count_violations_inner(
     Some(violations)
 }
 
+// The standard 64-bit FNV-1a parameters.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
 /// Deterministic FNV-style hash over all integer column coordinates of `km`.
 #[must_use]
 pub(crate) fn hash_int_columns(km: &model::Model, vals: &[i64]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for (idx, (spec, &v)) in km.columns().iter().zip(vals.iter()).enumerate() {
-        if spec.integrality == problem::column::Integrality::Integer {
+    hash_int_values(
+        vals,
+        km.columns()
+            .iter()
+            .map(|spec| spec.integrality == problem::column::Integrality::Integer),
+    )
+}
+
+/// Deterministic FNV-style hash over the coordinates of `vals` that `included` marks.
+#[must_use]
+pub(crate) fn hash_int_values(vals: &[i64], included: impl IntoIterator<Item = bool>) -> u64 {
+    let mut h = FNV_OFFSET_BASIS;
+    for (idx, (&v, included)) in vals.iter().zip(included).enumerate() {
+        if included {
             h ^= (v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             h = h.rotate_left(13) ^ u64::try_from(idx).unwrap_or(0);
-            h = h.wrapping_mul(0x1000_0000_01b3);
+            h = h.wrapping_mul(FNV_PRIME);
         }
     }
 
@@ -424,8 +439,46 @@ pub(crate) fn hash_int_columns(km: &model::Model, vals: &[i64]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, domain, problem};
+    use milp_core::{clock, domain, problem, util};
     use milp_model::kernel::model;
+
+    #[test]
+    fn integer_hashes_use_the_standard_fnv_parameters() {
+        assert_eq!(super::FNV_OFFSET_BASIS, util::fnv1a_64(&[]));
+        assert_eq!(super::FNV_PRIME, util::fnv1a_64_update(1, &[0]));
+    }
+
+    #[test]
+    fn integer_hashes_read_marked_coordinates_and_their_slots_only() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0, 9).unwrap();
+        let _ = b.add_continuous(0, 9).unwrap();
+        let _ = b.add_integer(0, 9).unwrap();
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let km = model::Model::from_problem(&b.build().unwrap()).unwrap();
+
+        let hash = super::hash_int_columns(&km, &[3, 5, 4]);
+        assert_eq!(
+            hash,
+            super::hash_int_values(&[3, 5, 4], [true, false, true])
+        );
+        assert_eq!(hash, super::hash_int_columns(&km, &[3, 8, 4]));
+        assert_ne!(hash, super::hash_int_columns(&km, &[4, 5, 3]));
+        assert_ne!(
+            hash,
+            super::hash_int_values(&[3, 4, 5], [true, true, false])
+        );
+        assert_eq!(
+            super::hash_int_values(&[3], [false]),
+            super::FNV_OFFSET_BASIS
+        );
+    }
 
     #[test]
     fn count_pure_int_violations_checks_bounds_and_binary_domains() {

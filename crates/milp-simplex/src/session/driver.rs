@@ -306,12 +306,13 @@ impl SolveDriver {
             renewed.reposition_for_primal_cold(model)?;
         }
         session.proofs.proof.forget(&mut session.stats.counters);
-        let path = session.stats.diagnostics.trace.path;
-        session
-            .stats
-            .diagnostics
-            .absorb(&session.proofs.proof.tallied());
-        session.stats.diagnostics.trace.path = path;
+        session.preserve_trace_path(|session| {
+            session
+                .stats
+                .diagnostics
+                .absorb(&session.proofs.proof.tallied());
+        });
+        let scaling = session.spec.problem.scaling();
         session.state = renewed;
         session.basis = shared_basis::Basis::new(scaling, session.spec.settings);
         session.engines = engine::EngineBank::new(scaling, session.spec.settings);

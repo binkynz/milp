@@ -21,6 +21,7 @@ pub(super) struct InteriorSession {
     pub(super) orig_col_map: Vec<simplex_model::column::Id>,
     pub(super) pairs: Vec<Option<InteriorPair>>,
     pub(super) simplex: Box<simplex_session::Session>,
+    pub(super) dispatch: super::dispatch::ProjectionDispatch,
     pub(super) built_at_epoch: u64,
 }
 
@@ -285,6 +286,7 @@ pub(super) fn build_interior_session(
         orig_col_map,
         pairs,
         simplex: Box::new(int_simplex),
+        dispatch: super::dispatch::ProjectionDispatch::default(),
         built_at_epoch: base.bound_epoch,
     })))
 }

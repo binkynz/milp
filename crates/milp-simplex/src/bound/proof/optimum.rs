@@ -70,11 +70,7 @@ impl super::Optimum {
         };
 
         let evaluated = settled.get_or_init(|| {
-            let spare = self
-                .spare
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            let spare = super::lock_unpoisoned(&self.spare).take();
             let mut evaluated =
                 spare.unwrap_or_else(|| super::Evaluated::new(model.rows(), model.columns()));
             evaluated.evaluate_with(model, scaling, state, correction)?;

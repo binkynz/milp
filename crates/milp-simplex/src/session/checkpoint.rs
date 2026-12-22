@@ -103,12 +103,15 @@ impl session::Session {
             &self.state,
         )?;
         self.tally();
-        let scaling = self.spec.problem.scaling();
 
         self.proofs.proof.forget(&mut self.stats.counters);
-        let path = self.stats.diagnostics.trace.path;
-        self.stats.diagnostics.absorb(&self.proofs.proof.tallied());
-        self.stats.diagnostics.trace.path = path;
+        self.preserve_trace_path(|session| {
+            session
+                .stats
+                .diagnostics
+                .absorb(&session.proofs.proof.tallied());
+        });
+        let scaling = self.spec.problem.scaling();
         self.state = state;
         self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
         self.engines = engine::EngineBank::new(scaling, self.spec.settings);

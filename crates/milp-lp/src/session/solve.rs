@@ -34,21 +34,16 @@ impl super::ExactLpSession {
 
         let method = opts.method.to_simplex();
         let scaling = opts.scaling.to_simplex();
+        let seed = match opts.seed {
+            0 => self.policy.perturbation.seed,
+            seed => seed,
+        };
+        self.session
+            .apply_config(method, scaling, seed)
+            .map_err(crate::map_simplex_snapshot_err)?;
         self.policy.dispatch.method = method;
         self.policy.scaling.mode = scaling;
-        if opts.seed != 0 {
-            self.policy.perturbation.seed = opts.seed;
-        }
-        self.session
-            .set_method(method)
-            .map_err(|err| crate::LpError::Simplex {
-                detail: err.to_string(),
-            })?;
-        self.session
-            .set_scaling(scaling)
-            .map_err(crate::map_simplex_snapshot_err)?;
-        self.session
-            .set_perturbation_seed(self.policy.perturbation.seed);
+        self.policy.perturbation.seed = seed;
 
         if clock::CancelToken::any_cancelled(cancel) {
             self.record_elapsed(clk, call_start_sub);

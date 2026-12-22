@@ -2,6 +2,7 @@
 
 use milp_core::index::Key as _;
 
+use crate::basis::recompute;
 use crate::sparse::scattered;
 use crate::state::{cost, partition};
 use crate::{scale, session, slot};
@@ -36,12 +37,13 @@ impl super::Price {
         partition: &partition::Partition,
         (x, (sums, comps)): (&[f64], (&mut [f64], &mut [f64])),
     ) -> Result<f64, session::InvariantError> {
-        self.load_solved(solved)?;
+        let seed = self.load_solved(solved)?;
         let mut x = x.iter();
         self.load_all_plain_working(
             scaling,
             costs.working_slice(),
             partition,
+            seed,
             |rows, entries| {
                 let value = x.next().copied().unwrap_or(f64::NAN);
                 if value == 0.0 {
@@ -51,7 +53,7 @@ impl super::Price {
                     if let (Some(sum), Some(comp)) =
                         (sums.get_mut(row.slot()), comps.get_mut(row.slot()))
                     {
-                        neumaier_step(sum, comp, entry * value);
+                        recompute::neumaier_add(sum, comp, entry * value);
                     }
                 }
             },
@@ -122,7 +124,7 @@ impl super::Price {
                 for (&row, &value) in col_rows.iter().zip(col_values) {
                     if let Some(&y) = y_values.get(row.slot()) {
                         let prod = value * y;
-                        neumaier_step(&mut sum, &mut comp, prod);
+                        recompute::neumaier_add(&mut sum, &mut comp, prod);
                         abs_sum += prod.abs();
                     }
                 }
@@ -142,12 +144,13 @@ impl super::Price {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<(f64, u64, f64), session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
-        self.load_solved(solved)?;
+        let seed = self.load_solved(solved)?;
 
         if let (partition::scope::ColumnScope::All, DotMode::Plain, CostSource::Working(working)) =
             (scope, mode, costs)
         {
-            let residual = self.load_all_plain_working(scaling, working, partition, |_, _| {})?;
+            let residual =
+                self.load_all_plain_working(scaling, working, partition, seed, |_, _| {})?;
             return Ok((residual, 0, 0.0));
         }
 
@@ -168,7 +171,7 @@ impl super::Price {
         }
 
         let by_col = scaling.by_column();
-        let mut residual: f64 = 0.0;
+        let mut residual = seed;
         let mut max_basic_abs: f64 = 0.0;
         let mut scanned = rows as u64;
 
@@ -267,10 +270,12 @@ impl super::Price {
         Ok((residual, scanned, max_basic_abs))
     }
 
+    // The residual the basics start from: NaN, which none of theirs replaces, if an entry of y is
+    // not finite, since a row without a basic would leave it seed.
     fn load_solved(
         &mut self,
         solved: &scattered::Scattered<slot::Row>,
-    ) -> Result<(), session::InvariantError> {
+    ) -> Result<f64, session::InvariantError> {
         self.crossed.clear();
 
         let y = self.y.values_mut();
@@ -279,15 +284,20 @@ impl super::Price {
             .get(..y.len())
             .ok_or(session::InvariantError { at: "price::load" })?;
         y.copy_from_slice(solved);
-        Ok(())
+        Ok(if y.iter().all(|value| value.is_finite()) {
+            0.0
+        } else {
+            f64::NAN
+        })
     }
 
-    // `visit` sees every structural column in order.
+    // `seed` is what `load_solved` returned; `visit` sees every structural column in order.
     fn load_all_plain_working(
         &mut self,
         scaling: &scale::Scaling,
         working: &[f64],
         partition: &partition::Partition,
+        seed: f64,
         mut visit: impl FnMut(&[slot::Row], &[f64]),
     ) -> Result<f64, session::InvariantError> {
         let missing = session::InvariantError { at: "price::load" };
@@ -306,7 +316,7 @@ impl super::Price {
         }
 
         let by_col = scaling.by_column();
-        let mut residual: f64 = 0.0;
+        let mut residual = seed;
 
         if let (Some(struct_sides), Some(struct_working), Some(struct_d)) = (
             sides.get(..structurals),
@@ -366,16 +376,6 @@ impl super::Price {
 enum DotMode {
     Plain,
     Compensated,
-}
-
-fn neumaier_step(sum: &mut f64, comp: &mut f64, value: f64) {
-    let next = *sum + value;
-    if sum.abs() >= value.abs() {
-        *comp += (*sum - next) + value;
-    } else {
-        *comp += (value - next) + *sum;
-    }
-    *sum = next;
 }
 
 #[derive(Clone, Copy)]

@@ -28,6 +28,8 @@ pub(super) mod kept;
 /// Tests for compacted session rebuilds, basis repair, and weight preservation.
 #[path = "tests/rebuilt.rs"]
 pub(super) mod rebuilt;
+#[path = "tests/reconfigured.rs"]
+mod reconfigured;
 #[path = "tests/warm.rs"]
 pub(super) mod warm;
 #[path = "tests/whole_weights.rs"]

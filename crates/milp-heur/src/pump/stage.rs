@@ -113,7 +113,7 @@ pub(super) fn run_pump_stage(
             clock.worker(),
         );
 
-        state.lp_engine.start_dual()?;
+        state.lp_engine.start_dual();
         for _ in 0..budget.rounds_limit {
             let search_rem = budget.mixed_split.map(|(search_cap, _)| {
                 search_cap
@@ -266,7 +266,7 @@ pub(super) fn run_pump_stage(
 
             // Detect cycles cleanly via sorted hash set; try DetClock-bounded mid-pump jump escape
             // before perturbing non-zero deviation active columns.
-            let h = round::hash_int_vector(&target, &active_mask);
+            let h = verify::check::hash_int_values(&target, active_mask.iter().copied());
             clock.record(
                 clock::CounterFamily::Scan,
                 u64::try_from(active_mask.len().div_ceil(16).max(1)).unwrap_or(1),

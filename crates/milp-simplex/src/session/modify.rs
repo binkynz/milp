@@ -5,7 +5,10 @@
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - Christian Schulte (1999). Comparing trailing and copying for constraint programming. In Proc. ICLP '99, MIT Press, pp. 275-289.
 
+mod method;
 mod reconfigure;
+
+pub use method::MethodGuard;
 
 use crate::basis as shared_basis;
 use crate::model::{self, column, objective, row, term};

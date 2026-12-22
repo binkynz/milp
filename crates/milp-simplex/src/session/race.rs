@@ -450,10 +450,10 @@ fn as_built(session: &session::Session) -> bool {
 // marks, row versions, settings and counts stay its own.
 fn adopt(session: &mut session::Session, settled: session::Session) {
     session.tally();
-    let path = session.stats.diagnostics.trace.path;
     session.stats.counters.absorb(settled.stats.counters);
-    session.stats.diagnostics.absorb(&settled.stats.diagnostics);
-    session.stats.diagnostics.trace.path = path;
+    session.preserve_trace_path(|session| {
+        session.stats.diagnostics.absorb(&settled.stats.diagnostics);
+    });
     session.state = settled.state;
     session.basis = settled.basis;
     session.engines = settled.engines;

@@ -11,10 +11,11 @@ use milp_core::{clock, domain, problem};
 use milp_model::kernel::{model, structure};
 use milp_model::lp_bridge::{basis, direct, session};
 use milp_model::policy;
-use milp_simplex::{bound, policy as simplex_policy, session as simplex_session, solve};
+use milp_simplex::{bound, model as simplex_model, session as simplex_session, solve};
 
 use crate as heur;
 
+mod dispatch;
 mod interior;
 mod objective;
 /// Scale factor multiplying fractional projection coefficients into `i64`
@@ -58,6 +59,7 @@ pub struct ProjectionLp {
     interior: Option<Box<interior::InteriorSession>>,
     lp_policy: policy::LpBridgePolicy,
     projection_work_cap: Option<clock::QuantizedCap>,
+    dispatch: dispatch::ProjectionDispatch,
     bound_epoch: u64,
 }
 
@@ -66,6 +68,21 @@ fn undo_simplex(
     mark: simplex_session::trail::Mark,
 ) -> Result<(), session::SessionError> {
     Ok(simplex.undo(mark)?)
+}
+
+// Tightens the finite endpoints of `column`'s box; returns whether either side moved.
+fn tighten_box_on_session(
+    simplex: &mut simplex_session::Session,
+    column: simplex_model::column::Id,
+    (lower, upper): (domain::Endpoint, domain::Endpoint),
+) -> Result<bool, session::SessionError> {
+    let mut moved = false;
+    for (side, endpoint) in [(domain::Side::Lower, lower), (domain::Side::Upper, upper)] {
+        if let Some(value) = endpoint.finite() {
+            moved |= simplex.tighten(column, side, value)? == bound::Tightened::Applied;
+        }
+    }
+    Ok(moved)
 }
 
 fn is_fatal_trail_error(err: &session::SessionError) -> bool {
@@ -119,6 +136,7 @@ impl ProjectionLp {
             interior: None,
             lp_policy,
             projection_work_cap: None,
+            dispatch: dispatch::ProjectionDispatch::default(),
             bound_epoch: 0,
         }
     }
@@ -135,7 +153,8 @@ impl ProjectionLp {
                 slot: Some(obj_slot),
             },
         )?;
-        self.simplex.activate(oid).map_err(|_| {
+        let mut simplex = self.dispatch.engage(&mut self.simplex)?;
+        simplex.activate(oid).map_err(|_| {
             heur::HeurError::from(session::SessionError::InvalidObjective {
                 slot: Some(obj_slot),
             })
@@ -153,7 +172,8 @@ impl ProjectionLp {
         &mut self,
         state: &basis::BasisState,
     ) -> Result<bool, session::SessionError> {
-        match basis::apply_or_adapt(state, &self.lowered, &mut self.simplex) {
+        let mut simplex = self.dispatch.engage(&mut self.simplex)?;
+        match basis::apply_or_adapt(state, &self.lowered, &mut simplex) {
             Ok(()) => Ok(true),
             Err(
                 err @ basis::BridgeBasisError::RestoreFailed {
@@ -164,14 +184,9 @@ impl ProjectionLp {
         }
     }
 
-    /// Starts the next projection with the dual simplex; the first optimal one restores primal.
-    ///
-    /// A fresh distance objective leaves the loaded basis far from dual feasible, which on boxed
-    /// columns the dual simplex repairs by bound flips instead of primal pivots.
-    pub(crate) fn start_dual(&mut self) -> Result<(), session::SessionError> {
-        self.simplex
-            .set_method(simplex_policy::Method::Dual)
-            .map_err(|err| direct::DirectError::from(solve::Error::Invariant(err)).into())
+    /// Starts the next projections with the dual simplex; the first optimal one restores primal.
+    pub(crate) const fn start_dual(&mut self) {
+        self.dispatch = dispatch::ProjectionDispatch::FreshObjective;
     }
 
     /// Captures a reversible simplex trail mark covering the base and active interior sessions.
@@ -226,48 +241,19 @@ impl ProjectionLp {
     ) -> Result<(), session::SessionError> {
         let guard = self.mark();
         let res = (|| -> Result<(), session::SessionError> {
-            let mut base_changed = false;
-            if let Some(&sid) = self.lowered.col_map.get(col.slot()) {
-                let low = match lower.finite() {
-                    Some(lo) => self.simplex.tighten(sid, domain::Side::Lower, lo)?,
-                    None => bound::Tightened::Unchanged,
-                };
-                let high = match upper.finite() {
-                    Some(hi) => self.simplex.tighten(sid, domain::Side::Upper, hi)?,
-                    None => bound::Tightened::Unchanged,
-                };
-                base_changed = matches!(low, bound::Tightened::Applied)
-                    || matches!(high, bound::Tightened::Applied);
-            }
-            let mut interior_changed = false;
+            let endpoints = (lower, upper);
+            let base_moved = match self.lowered.col_map.get(col.slot()) {
+                Some(&sid) => tighten_box_on_session(&mut self.simplex, sid, endpoints)?,
+                None => false,
+            };
             if let Some(ref mut interior) = self.interior
                 && let Some(&sid) = interior.orig_col_map.get(col.slot())
+                && tighten_box_on_session(&mut interior.simplex, sid, endpoints)?
             {
-                let low = match lower.finite() {
-                    Some(lo) => interior.simplex.tighten(sid, domain::Side::Lower, lo)?,
-                    None => bound::Tightened::Unchanged,
-                };
-                let high = match upper.finite() {
-                    Some(hi) => interior.simplex.tighten(sid, domain::Side::Upper, hi)?,
-                    None => bound::Tightened::Unchanged,
-                };
-                interior_changed = matches!(low, bound::Tightened::Applied)
-                    || matches!(high, bound::Tightened::Applied);
+                interior.dispatch = dispatch::ProjectionDispatch::MovedBounds;
             }
-            if base_changed {
-                // Bound tightenings can introduce primal infeasibility, so let Auto/Strict
-                // recover via dual until the next optimal projection solve restores Primal.
-                self.simplex
-                    .set_method(simplex_policy::Method::Auto)
-                    .map_err(|err| direct::DirectError::from(solve::Error::Invariant(err)))?;
-            }
-            if interior_changed && let Some(ref mut interior) = self.interior {
-                interior
-                    .simplex
-                    .set_method(simplex_policy::Method::Auto)
-                    .map_err(|err| direct::DirectError::from(solve::Error::Invariant(err)))?;
-            }
-            if base_changed {
+            if base_moved {
+                self.dispatch = dispatch::ProjectionDispatch::MovedBounds;
                 self.bound_epoch = self.bound_epoch.wrapping_add(1);
             }
             Ok(())
@@ -296,11 +282,13 @@ impl ProjectionLp {
         )
         .with_bound(solve::Bound::SteeringOnly);
 
-        let out = self
-            .simplex
-            .solve_with_clock(req, cancel, clock)
-            .map_err(direct::DirectError::from)?;
-        let action = objective::classify_outcome(&self.lowered.col_map, out);
+        let action = {
+            let mut simplex = self.dispatch.engage(&mut self.simplex)?;
+            let out = simplex
+                .solve_with_clock(req, cancel, clock)
+                .map_err(direct::DirectError::from)?;
+            objective::classify_outcome(&self.lowered.col_map, out)
+        };
 
         Ok(objective::finish_primal_extract(
             &self.lowered.col_map,
@@ -414,8 +402,11 @@ impl ProjectionLp {
         }
 
         objective::solve_direct_projection(
-            &mut self.simplex,
-            &self.lowered.col_map,
+            objective::DirectSession {
+                simplex: &mut self.simplex,
+                col_map: &self.lowered.col_map,
+                dispatch: &mut self.dispatch,
+            },
             &proj,
             &weights,
             &run,
@@ -431,7 +422,9 @@ mod tests {
     use milp_model::kernel::model;
     use milp_model::lp_bridge::{basis, direct, session};
     use milp_model::policy;
+    use milp_simplex::policy as simplex_policy;
 
+    use super::dispatch;
     use crate as heur;
 
     #[test]
@@ -1255,7 +1248,7 @@ mod tests {
             .first()
             .copied()
             .expect("int x0 sid");
-        let method_before = lp.simplex.policy().dispatch.method;
+        let dispatch_before = lp.dispatch;
         let epoch_before = lp.bound_epoch;
 
         // Case 1: base Lower succeeds, base Upper fails (Widens) -> everything rolls back.
@@ -1272,7 +1265,7 @@ mod tests {
                 .bounds(milp_simplex::bound::Target::Column(base_x0_sid)),
             Some(milp_core::domain::Bounds::new(0, 10).expect("root"))
         );
-        assert_eq!(lp.simplex.policy().dispatch.method, method_before);
+        assert_eq!(lp.dispatch, dispatch_before);
         assert_eq!(lp.bound_epoch, epoch_before);
         assert_eq!(
             lp.interior
@@ -1283,7 +1276,7 @@ mod tests {
             Some(milp_core::domain::Bounds::new(0, 10).expect("root"))
         );
 
-        // Case 2: base succeeds, interior fails (Widens) -> base, method, epoch, and interior roll back.
+        // Case 2: base succeeds, interior fails (Widens) -> base, dispatch, epoch, and interior roll back.
         let _ = lp
             .interior
             .as_mut()
@@ -1300,7 +1293,7 @@ mod tests {
                 .bounds(milp_simplex::bound::Target::Column(base_x0_sid)),
             Some(milp_core::domain::Bounds::new(0, 10).expect("root"))
         );
-        assert_eq!(lp.simplex.policy().dispatch.method, method_before);
+        assert_eq!(lp.dispatch, dispatch_before);
         assert_eq!(lp.bound_epoch, epoch_before);
         assert_eq!(
             lp.interior
@@ -1310,6 +1303,83 @@ mod tests {
                 .bounds(milp_simplex::bound::Target::Column(int_x0_sid)),
             Some(milp_core::domain::Bounds::new(0, 8).expect("pre-call interior"))
         );
+    }
+
+    #[test]
+    fn dispatch_follows_what_moved_and_leaves_the_configured_method() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 5_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let proj = super::ProjectionObjective {
+            km: &km,
+            target: &[1, 0],
+            prev_lp: &[1.0, 0.0],
+            active_mask: &[true, true],
+            locks: None,
+            alpha_ppm: 0,
+            obj_coeffs: &[5.0, 1.0],
+            obj_norm: 5.1,
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut lp = super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp");
+        let configured = lp.simplex.policy().dispatch.method;
+        assert_eq!(configured, simplex_policy::Method::Primal);
+        assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::Configured);
+
+        lp.start_dual();
+        assert_eq!(
+            lp.dispatch
+                .engage(&mut lp.simplex)
+                .expect("engage")
+                .policy()
+                .dispatch
+                .method,
+            simplex_policy::Method::Dual
+        );
+        let cancelled = clock::CancelToken::new();
+        cancelled.cancel();
+        assert!(
+            lp.solve_projection(proj, 64, Some(&cancelled), &mut clk)
+                .expect("cancelled")
+                .is_none()
+        );
+        assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::FreshObjective);
+        assert!(
+            lp.solve_projection(proj, 64, None, &mut clk)
+                .expect("proj")
+                .is_some()
+        );
+        assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::Configured);
+
+        // A box that does not move calls for no repair.
+        lp.tighten_column_bounds(x0, domain::Endpoint::Finite(0), domain::Endpoint::Free)
+            .expect("unmoved");
+        assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::Configured);
+        lp.tighten_column_bounds(x0, domain::Endpoint::Finite(1), domain::Endpoint::Free)
+            .expect("moved");
+        assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::MovedBounds);
+        assert!(
+            lp.solve_original(64, None, &mut clk)
+                .expect("orig")
+                .is_some()
+        );
+        assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::MovedBounds);
+        assert_eq!(lp.simplex.policy().dispatch.method, configured);
     }
 
     #[test]
@@ -1526,7 +1596,7 @@ mod tests {
                     .expect("orig")
                     .expect("opt");
                 if dual {
-                    lp.start_dual().expect("dual");
+                    lp.start_dual();
                 }
                 // The second target projects from the basis the first one left behind.
                 [4_usize, 5]
