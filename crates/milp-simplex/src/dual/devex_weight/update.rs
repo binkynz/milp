@@ -39,12 +39,6 @@ impl super::Update {
         }
     }
 
-    #[inline]
-    fn write_entry(weight: &mut f64, updated: f64, clamp: tally::Clamp, tally: &mut tally::Tally) {
-        tally.updated(updated, clamp.floor());
-        *weight = clamp.weight(updated, tally);
-    }
-
     pub(super) fn carried(
         &self,
         weights: &mut index::Vec<slot::Position, f64>,
@@ -64,37 +58,40 @@ impl super::Update {
             let col_values = column.values().get(..rows).ok_or(missing)?;
             let tau_values = tau.values().get(..rows).ok_or(missing)?;
             let weight_values = weights.values_mut();
-            for (slot, ((weight, &alpha), &tau_value)) in weight_values
-                .iter_mut()
-                .zip(col_values)
-                .zip(tau_values)
-                .enumerate()
-            {
-                if alpha != 0.0 && slot != leaving_slot {
-                    let updated = self.carried_entry(row, *weight, alpha, tau_value);
-                    Self::write_entry(weight, updated, clamp, tally);
+            let (w_pre, w_rest) = weight_values.split_at_mut(leaving_slot);
+            let (_, w_post) = w_rest.split_first_mut().ok_or(missing)?;
+            let (c_pre, c_rest) = col_values.split_at(leaving_slot);
+            let (_, c_post) = c_rest.split_first().ok_or(missing)?;
+            let (t_pre, t_rest) = tau_values.split_at(leaving_slot);
+            let (_, t_post) = t_rest.split_first().ok_or(missing)?;
+            for (ws, cs, ts) in [(w_pre, c_pre, t_pre), (w_post, c_post, t_post)] {
+                for ((weight, &alpha), &tau_value) in ws.iter_mut().zip(cs).zip(ts) {
+                    if alpha != 0.0 {
+                        let updated = self.carried_entry(row, *weight, alpha, tau_value);
+                        *weight = clamp.apply(updated, tally);
+                    }
                 }
             }
         } else {
-            for (position, alpha) in column.entries() {
-                if position == self.leaving {
+            let leaving_slot = self.leaving.slot();
+            let col_values = column.values();
+            let tau_values = tau.values();
+            let weight_values = weights.values_mut();
+            for &position in column.keys_slice() {
+                let slot = position.slot();
+                if slot == leaving_slot {
                     continue;
                 }
-
-                let tau_value = tau.value(position).ok_or(missing)?;
-                let weight = weights.get_mut(position).ok_or(missing)?;
+                let alpha = col_values.get(slot).copied().unwrap_or(0.0);
+                let tau_value = *tau_values.get(slot).ok_or(missing)?;
+                let weight = weight_values.get_mut(slot).ok_or(missing)?;
                 let updated = self.carried_entry(row, *weight, alpha, tau_value);
-                Self::write_entry(weight, updated, clamp, tally);
+                *weight = clamp.apply(updated, tally);
             }
         }
 
         let updated = (row / self.pivot) / self.pivot;
-        Self::write_entry(
-            weights.get_mut(self.leaving).ok_or(missing)?,
-            updated,
-            clamp,
-            tally,
-        );
+        *weights.get_mut(self.leaving).ok_or(missing)? = clamp.apply(updated, tally);
         Ok(())
     }
 
@@ -118,21 +115,31 @@ impl super::Update {
             let leaving_slot = self.leaving.slot();
             let col_values = column.values().get(..rows).ok_or(missing)?;
             let weight_values = weights.values_mut();
-            for (slot, (weight, &alpha)) in weight_values.iter_mut().zip(col_values).enumerate() {
-                if alpha != 0.0 && slot != leaving_slot {
-                    let updated = self.devex_entry(row, *weight, alpha);
-                    Self::write_entry(weight, updated, clamp, tally);
+            let (w_pre, w_rest) = weight_values.split_at_mut(leaving_slot);
+            let (_, w_post) = w_rest.split_first_mut().ok_or(missing)?;
+            let (c_pre, c_rest) = col_values.split_at(leaving_slot);
+            let (_, c_post) = c_rest.split_first().ok_or(missing)?;
+            for (ws, cs) in [(w_pre, c_pre), (w_post, c_post)] {
+                for (weight, &alpha) in ws.iter_mut().zip(cs) {
+                    if alpha != 0.0 {
+                        let updated = self.devex_entry(row, *weight, alpha);
+                        *weight = clamp.apply(updated, tally);
+                    }
                 }
             }
         } else {
-            for (position, alpha) in column.entries() {
-                if position == self.leaving {
+            let leaving_slot = self.leaving.slot();
+            let col_values = column.values();
+            let weight_values = weights.values_mut();
+            for &position in column.keys_slice() {
+                let slot = position.slot();
+                if slot == leaving_slot {
                     continue;
                 }
-
-                let weight = weights.get_mut(position).ok_or(missing)?;
+                let alpha = col_values.get(slot).copied().unwrap_or(0.0);
+                let weight = weight_values.get_mut(slot).ok_or(missing)?;
                 let updated = self.devex_entry(row, *weight, alpha);
-                Self::write_entry(weight, updated, clamp, tally);
+                *weight = clamp.apply(updated, tally);
             }
         }
 
@@ -142,12 +149,7 @@ impl super::Update {
         } else {
             leaving
         };
-        Self::write_entry(
-            weights.get_mut(self.leaving).ok_or(missing)?,
-            updated,
-            clamp,
-            tally,
-        );
+        *weights.get_mut(self.leaving).ok_or(missing)? = clamp.apply(updated, tally);
         Ok(())
     }
 }

@@ -60,21 +60,24 @@ impl breakpoint::Breakpoints {
                     )?;
                 }
                 let start = u32::try_from(structurals).map_err(|_| missing)?;
-                for (slot, (&alpha, &side)) in (start..).zip(
-                    row_values
-                        .get(structurals..)
-                        .ok_or(missing)?
-                        .iter()
-                        .zip(sides.get(structurals..).ok_or(missing)?),
-                ) {
-                    if alpha == 0.0 || side == 0 {
-                        continue;
-                    }
-                    self.push_entry::<MODE>(
-                        (slot::Var::from_slot(slot), alpha),
-                        side,
-                        (direction, limits),
+                let tail = (
+                    row_values.get(structurals..).ok_or(missing)?,
+                    sides.get(structurals..).ok_or(missing)?,
+                );
+                if direction > 0.0 {
+                    self.scan_dense_general::<MODE, true>(
+                        start,
+                        tail,
                         (scaled, reduced, fixed),
+                        limits,
+                        filter,
+                    )?;
+                } else {
+                    self.scan_dense_general::<MODE, false>(
+                        start,
+                        tail,
+                        (scaled, reduced, fixed),
+                        limits,
                         filter,
                     )?;
                 }
@@ -83,6 +86,7 @@ impl breakpoint::Breakpoints {
             if direction.abs() == 1.0 {
                 if direction > 0.0 {
                     return self.scan_dense_general::<MODE, true>(
+                        0,
                         (row_values, sides),
                         (scaled, reduced, fixed),
                         limits,
@@ -90,6 +94,7 @@ impl breakpoint::Breakpoints {
                     );
                 }
                 return self.scan_dense_general::<MODE, false>(
+                    0,
                     (row_values, sides),
                     (scaled, reduced, fixed),
                     limits,
@@ -139,7 +144,7 @@ impl breakpoint::Breakpoints {
                     self.scan_sparse_lower::<MODE, true>(
                         (row.keys_slice(), structurals, sorted),
                         (row_values, sides, scaled, reduced),
-                        (direction, limits),
+                        limits,
                         fixed,
                         filter,
                     )?;
@@ -147,7 +152,7 @@ impl breakpoint::Breakpoints {
                     self.scan_sparse_lower::<MODE, false>(
                         (row.keys_slice(), structurals, sorted),
                         (row_values, sides, scaled, reduced),
-                        (direction, limits),
+                        limits,
                         fixed,
                         filter,
                     )?;
@@ -197,7 +202,7 @@ impl breakpoint::Breakpoints {
         &mut self,
         (keys, structurals, sorted): (&[slot::Var], usize, bool),
         (row_values, sides, scaled, reduced): (&[f64], &[i8], &[domain::Scaled], &[f64]),
-        (direction, limits): (f64, ratio::Limits),
+        limits: ratio::Limits,
         fixed: (&bitmap::Bitmap, u32),
         filter: &mut super::Filter,
     ) -> Result<(), session::InvariantError> {
@@ -218,7 +223,10 @@ impl breakpoint::Breakpoints {
             let slot = var.slot();
             let alpha = *row_values.get(slot).ok_or(missing)?;
             let directed = if DIR_POS { alpha } else { -alpha };
-            if directed < pivot_tol || directed.is_nan() {
+            if directed
+                .partial_cmp(&pivot_tol)
+                .is_none_or(|ord| ord == Ordering::Less)
+            {
                 if MODE == super::SCAN_ABOVE
                     || directed <= 0.0
                     || *sides.get(slot).ok_or(missing)? == 0
@@ -261,22 +269,13 @@ impl breakpoint::Breakpoints {
         }
         filter.eligible = eligible;
         filter.skip = skipped;
-        for &var in tail_keys {
-            let slot = var.slot();
-            let alpha = *row_values.get(slot).ok_or(missing)?;
-            let side = *sides.get(slot).ok_or(missing)?;
-            if side == 0 {
-                continue;
-            }
-            self.push_entry::<MODE>(
-                (var, alpha),
-                side,
-                (direction, limits),
-                (scaled, reduced, fixed),
-                filter,
-            )?;
-        }
-        Ok(())
+        self.scan_sparse_general::<MODE, DIR_POS>(
+            tail_keys,
+            (row_values, sides, scaled, reduced),
+            limits,
+            fixed,
+            filter,
+        )
     }
 
     fn scan_sparse_general<const MODE: u8, const DIR_POS: bool>(
@@ -291,7 +290,6 @@ impl breakpoint::Breakpoints {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();
-        let pivot_tol = limits.pivot();
         let has_fixed = fixed_count != 0;
         let mut eligible = filter.eligible;
         let mut skipped = filter.skip;
@@ -312,7 +310,7 @@ impl breakpoint::Breakpoints {
                 continue;
             }
             let abs_alpha = alpha.abs();
-            if abs_alpha < pivot_tol || abs_alpha.is_nan() {
+            if !limits.admits(alpha) {
                 if MODE != super::SCAN_ABOVE {
                     let bounds = *scaled.get(slot).ok_or(missing)?;
                     filter.hidden += abs_alpha * (bounds.upper - bounds.lower);

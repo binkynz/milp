@@ -65,13 +65,18 @@ impl breakpoint::Breakpoints {
         let (struct_vals, tail_vals) = values.split_at_mut(structurals);
         let (alpha_chunks, alpha_rem) = struct_vals.as_chunks_mut::<8>();
         let (side_chunks, side_rem) = sides.get(..structurals).ok_or(missing)?.as_chunks::<8>();
-        let (d_chunks, _) = reduced.get(..structurals).ok_or(missing)?.as_chunks::<8>();
+        let (d_chunks, d_rem) = reduced.get(..structurals).ok_or(missing)?.as_chunks::<8>();
+        let (scaled_chunks, scaled_rem) =
+            scaled.get(..structurals).ok_or(missing)?.as_chunks::<8>();
 
         let mut count = 0_usize;
         let mut base = 0_u32;
         if direction > 0.0 {
-            for ((alpha_chunk, side_chunk), d_chunk) in
-                alpha_chunks.iter_mut().zip(side_chunks).zip(d_chunks)
+            for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
+                .iter_mut()
+                .zip(side_chunks)
+                .zip(d_chunks)
+                .zip(scaled_chunks)
             {
                 let (kept, dir_mask) =
                     breakpoint::Breakpoints::tidy_and_dir_chunk8::<true>(alpha_chunk, zero_bits);
@@ -81,8 +86,7 @@ impl breakpoint::Breakpoints {
                         self.scan_dense_lower_masked::<{ collect::SCAN_BOUNDED }, true>(
                             base,
                             dir_mask,
-                            (alpha_chunk, side_chunk, d_chunk),
-                            scaled,
+                            (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
                             limits,
                             filter,
                         )?;
@@ -91,8 +95,11 @@ impl breakpoint::Breakpoints {
                 base = base.saturating_add(8);
             }
         } else {
-            for ((alpha_chunk, side_chunk), d_chunk) in
-                alpha_chunks.iter_mut().zip(side_chunks).zip(d_chunks)
+            for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
+                .iter_mut()
+                .zip(side_chunks)
+                .zip(d_chunks)
+                .zip(scaled_chunks)
             {
                 let (kept, dir_mask) =
                     breakpoint::Breakpoints::tidy_and_dir_chunk8::<false>(alpha_chunk, zero_bits);
@@ -102,8 +109,7 @@ impl breakpoint::Breakpoints {
                         self.scan_dense_lower_masked::<{ collect::SCAN_BOUNDED }, false>(
                             base,
                             dir_mask,
-                            (alpha_chunk, side_chunk, d_chunk),
-                            scaled,
+                            (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
                             limits,
                             filter,
                         )?;
@@ -119,8 +125,7 @@ impl breakpoint::Breakpoints {
                 self.scan_dense_lower_rem::<{ collect::SCAN_BOUNDED }>(
                     base,
                     direction > 0.0,
-                    (alpha_rem, side_rem),
-                    (scaled, reduced),
+                    (alpha_rem, side_rem, d_rem, scaled_rem),
                     limits,
                     filter,
                 )?;
@@ -129,21 +134,36 @@ impl breakpoint::Breakpoints {
         }
 
         let tail_sides = sides.get(structurals..n).ok_or(missing)?;
+        let tail_d = reduced.get(structurals..n).ok_or(missing)?;
+        let tail_scaled = scaled.get(structurals..n).ok_or(missing)?;
         let (tail_chunks, tail_rem) = tail_vals.as_chunks_mut::<8>();
         let (tail_side_chunks, tail_side_rem) = tail_sides.as_chunks::<8>();
-        for (alpha_chunk, side_chunk) in tail_chunks.iter_mut().zip(tail_side_chunks) {
+        let (tail_d_chunks, _) = tail_d.as_chunks::<8>();
+        let (tail_scaled_chunks, _) = tail_scaled.as_chunks::<8>();
+        let dir_pos = direction > 0.0;
+        for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in tail_chunks
+            .iter_mut()
+            .zip(tail_side_chunks)
+            .zip(tail_d_chunks)
+            .zip(tail_scaled_chunks)
+        {
             let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
             if kept != 0 {
                 count += kept.count_ones() as usize;
-                for (offset, (&alpha, &side)) in (0_u32..).zip(alpha_chunk.iter().zip(side_chunk)) {
-                    if alpha == 0.0 || side == 0 {
-                        continue;
-                    }
-                    self.push_entry::<{ collect::SCAN_BOUNDED }>(
-                        (slot::Var::from_slot(base.saturating_add(offset)), alpha),
-                        side,
-                        (direction, limits),
-                        (scaled, reduced, fixed),
+                if dir_pos {
+                    self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, true>(
+                        base,
+                        kept,
+                        (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
+                        limits,
+                        filter,
+                    )?;
+                } else {
+                    self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, false>(
+                        base,
+                        kept,
+                        (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
+                        limits,
                         filter,
                     )?;
                 }
@@ -190,14 +210,18 @@ impl breakpoint::Breakpoints {
         let (alpha_chunks, alpha_rem) = values.as_chunks_mut::<8>();
         let (side_chunks, side_rem) = sides.get(..n).ok_or(missing)?.as_chunks::<8>();
         let (d_chunks, _) = reduced.get(..n).ok_or(missing)?.as_chunks::<8>();
+        let (scaled_chunks, _) = scaled.get(..n).ok_or(missing)?.as_chunks::<8>();
         let fixed_words = fixed.0.words_slice();
         let has_fixed = fixed.1 != 0;
         let dir_pos = direction > 0.0;
         let mut count = 0_usize;
         let mut base = 0_u32;
 
-        for ((alpha_chunk, side_chunk), d_chunk) in
-            alpha_chunks.iter_mut().zip(side_chunks).zip(d_chunks)
+        for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
+            .iter_mut()
+            .zip(side_chunks)
+            .zip(d_chunks)
+            .zip(scaled_chunks)
         {
             let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
             if kept != 0 {
@@ -213,8 +237,7 @@ impl breakpoint::Breakpoints {
                         self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, true>(
                             base,
                             active,
-                            (alpha_chunk, side_chunk, d_chunk),
-                            scaled,
+                            (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
                             limits,
                             filter,
                         )?;
@@ -222,8 +245,7 @@ impl breakpoint::Breakpoints {
                         self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, false>(
                             base,
                             active,
-                            (alpha_chunk, side_chunk, d_chunk),
-                            scaled,
+                            (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
                             limits,
                             filter,
                         )?;
@@ -256,6 +278,7 @@ impl breakpoint::Breakpoints {
     #[inline]
     pub(super) fn scan_dense_general<const MODE: u8, const DIR_POS: bool>(
         &mut self,
+        start_base: u32,
         (alphas, sides): (&[f64], &[i8]),
         (scaled, reduced, fixed): (&[domain::Scaled], &[f64], (&bitmap::Bitmap, u32)),
         limits: ratio::Limits,
@@ -265,16 +288,28 @@ impl breakpoint::Breakpoints {
             at: "breakpoint::collect",
         };
         let n = alphas.len();
+        let offset_base = start_base as usize;
+        let end = offset_base.checked_add(n).ok_or(missing)?;
         let (alpha_chunks, alpha_rem) = alphas.as_chunks::<8>();
         let (side_chunks, side_rem) = sides.get(..n).ok_or(missing)?.as_chunks::<8>();
-        let (d_chunks, _) = reduced.get(..n).ok_or(missing)?.as_chunks::<8>();
+        let (d_chunks, _) = reduced
+            .get(offset_base..end)
+            .ok_or(missing)?
+            .as_chunks::<8>();
+        let (scaled_chunks, _) = scaled
+            .get(offset_base..end)
+            .ok_or(missing)?
+            .as_chunks::<8>();
         let fixed_words = fixed.0.words_slice();
         let has_fixed = fixed.1 != 0;
         let direction = if DIR_POS { 1.0 } else { -1.0 };
-        let mut base = 0_u32;
+        let mut base = start_base;
 
-        for ((alpha_chunk, side_chunk), d_chunk) in
-            alpha_chunks.iter().zip(side_chunks).zip(d_chunks)
+        for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
+            .iter()
+            .zip(side_chunks)
+            .zip(d_chunks)
+            .zip(scaled_chunks)
         {
             if alpha_chunk
                 .iter()
@@ -289,8 +324,7 @@ impl breakpoint::Breakpoints {
                 self.scan_dense_general_chunk::<MODE, DIR_POS>(
                     base,
                     unfixed,
-                    (alpha_chunk, side_chunk, d_chunk),
-                    scaled,
+                    (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
                     limits,
                     filter,
                 )?;
@@ -316,69 +350,13 @@ impl breakpoint::Breakpoints {
     fn scan_dense_general_chunk<const MODE: u8, const DIR_POS: bool>(
         &mut self,
         base: u32,
-        unfixed: u8,
-        (alpha_chunk, side_chunk, d_chunk): (&[f64; 8], &[i8; 8], &[f64; 8]),
-        scaled: &[domain::Scaled],
-        limits: ratio::Limits,
-        filter: &mut collect::Filter,
-    ) -> Result<(), session::InvariantError> {
-        let pivot_tol = limits.pivot();
-        let thresh = filter.thresh;
-        let mut eligible_mask = 0_u8;
-        let mut hidden_mask = 0_u8;
-        let mut push_mask = 0_u8;
-        let mut skipped = false;
-        for (offset, ((&alpha, &side), &d)) in
-            (0_u32..).zip(alpha_chunk.iter().zip(side_chunk).zip(d_chunk))
-        {
-            let bit = 1_u8 << offset;
-            let directed = if DIR_POS { alpha } else { -alpha };
-            let side_f = f64::from(side);
-            let dir_ok = ((unfixed & bit) != 0)
-                && (side_f * directed > 0.0 || (side != 0 && alpha.is_nan()));
-            let abs_alpha = alpha.abs();
-            let admits = abs_alpha >= pivot_tol;
-            let above = (side_f * d).partial_cmp(&(thresh * abs_alpha))
-                == Some(std::cmp::Ordering::Greater);
-            if MODE != collect::SCAN_ABOVE {
-                eligible_mask |= u8::from(dir_ok & admits) << offset;
-                hidden_mask |= u8::from(dir_ok & !admits) << offset;
-            }
-            let want = match MODE {
-                collect::SCAN_BOUNDED => !above,
-                collect::SCAN_ABOVE => above,
-                _ => true,
-            };
-            push_mask |= u8::from(dir_ok & admits & want) << offset;
-            skipped |= (MODE == collect::SCAN_BOUNDED) & dir_ok & admits & above;
-        }
-        if MODE != collect::SCAN_ABOVE {
-            filter.eligible += eligible_mask.count_ones() as usize;
-            if skipped {
-                filter.skip = collect::FilterSkip::SkippedSome;
-            }
-        }
-        let slow = hidden_mask | push_mask;
-        if slow == 0 {
-            return Ok(());
-        }
-        self.scan_dense_general_slow::<MODE, DIR_POS>(
-            base,
-            slow,
-            (alpha_chunk, side_chunk, d_chunk),
-            scaled,
-            limits,
-            filter,
-        )
-    }
-
-    #[inline(never)]
-    fn scan_dense_general_slow<const MODE: u8, const DIR_POS: bool>(
-        &mut self,
-        base: u32,
         mut active: u8,
-        (alpha_chunk, side_chunk, d_chunk): (&[f64; 8], &[i8; 8], &[f64; 8]),
-        scaled: &[domain::Scaled],
+        (alpha_chunk, side_chunk, d_chunk, scaled_chunk): (
+            &[f64; 8],
+            &[i8; 8],
+            &[f64; 8],
+            &[domain::Scaled; 8],
+        ),
         limits: ratio::Limits,
         filter: &mut collect::Filter,
     ) -> Result<(), session::InvariantError> {
@@ -386,44 +364,60 @@ impl breakpoint::Breakpoints {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();
+        let mut eligible = filter.eligible;
         let mut skip = filter.skip;
         let mut thresh = filter.thresh;
         while active != 0 {
             let bit = active.trailing_zeros();
             active &= active - 1;
-            let lane = usize::try_from(bit).unwrap_or(8);
+            let lane = (bit & 7) as usize;
             let side = *side_chunk.get(lane).ok_or(missing)?;
+            if side == 0 {
+                continue;
+            }
             let alpha = *alpha_chunk.get(lane).ok_or(missing)?;
             let directed = if DIR_POS { alpha } else { -alpha };
             let side_f = f64::from(side);
-            let slot = base.saturating_add(bit);
-            let idx = usize::try_from(slot).map_err(|_| missing)?;
+            if side_f * directed <= 0.0 {
+                continue;
+            }
+            let abs_alpha = alpha.abs();
             if !limits.admits(alpha) {
                 if MODE != collect::SCAN_ABOVE {
-                    let bounds = *scaled.get(idx).ok_or(missing)?;
-                    filter.hidden += alpha.abs() * (bounds.upper - bounds.lower);
+                    let bounds = *scaled_chunk.get(lane).ok_or(missing)?;
+                    filter.hidden += abs_alpha * (bounds.upper - bounds.lower);
                 }
                 continue;
             }
+            if MODE != collect::SCAN_ABOVE {
+                eligible += 1;
+            }
             let d = *d_chunk.get(lane).ok_or(missing)?;
-            if MODE == collect::SCAN_BOUNDED && side_f * d > thresh * directed.abs() {
+            if MODE == collect::SCAN_BOUNDED && side_f * d > thresh * abs_alpha {
                 skip = collect::FilterSkip::SkippedSome;
                 continue;
             }
-            let bounds = *scaled.get(idx).ok_or(missing)?;
+            if MODE == collect::SCAN_ABOVE
+                && (side_f * d).partial_cmp(&(thresh * abs_alpha))
+                    != Some(std::cmp::Ordering::Greater)
+            {
+                continue;
+            }
+            let bounds = *scaled_chunk.get(lane).ok_or(missing)?;
             let relaxed = (d + side_f * dual_tol) / directed;
             if MODE == collect::SCAN_BOUNDED {
                 filter.seed(relaxed);
                 thresh = filter.thresh;
             }
             self.candidates.push(breakpoint::Candidate {
-                var: slot::Var::from_slot(slot),
+                var: slot::Var::from_slot(base.saturating_add(bit)),
                 alpha,
                 step: (d / directed).max(0.0),
                 relaxed,
                 width: bounds.upper - bounds.lower,
             });
         }
+        filter.eligible = eligible;
         filter.skip = skip;
         Ok(())
     }
@@ -442,10 +436,14 @@ impl breakpoint::Breakpoints {
         let n = alphas.len();
         let (alpha_chunks, alpha_rem) = alphas.as_chunks::<8>();
         let (side_chunks, side_rem) = sides.as_chunks::<8>();
-        let (d_chunks, _) = reduced.get(..n).ok_or(missing)?.as_chunks::<8>();
+        let (d_chunks, d_rem) = reduced.get(..n).ok_or(missing)?.as_chunks::<8>();
+        let (scaled_chunks, scaled_rem) = scaled.get(..n).ok_or(missing)?.as_chunks::<8>();
         let mut base = 0_u32;
-        for ((alpha_chunk, side_chunk), d_chunk) in
-            alpha_chunks.iter().zip(side_chunks).zip(d_chunks)
+        for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
+            .iter()
+            .zip(side_chunks)
+            .zip(d_chunks)
+            .zip(scaled_chunks)
         {
             if alpha_chunk
                 .iter()
@@ -454,8 +452,7 @@ impl breakpoint::Breakpoints {
             {
                 self.scan_dense_lower_chunk::<MODE, DIR_POS>(
                     base,
-                    (alpha_chunk, side_chunk, d_chunk),
-                    scaled,
+                    (alpha_chunk, side_chunk, d_chunk, scaled_chunk),
                     limits,
                     filter,
                 )?;
@@ -465,8 +462,7 @@ impl breakpoint::Breakpoints {
         self.scan_dense_lower_rem::<MODE>(
             base,
             DIR_POS,
-            (alpha_rem, side_rem),
-            (scaled, reduced),
+            (alpha_rem, side_rem, d_rem, scaled_rem),
             limits,
             filter,
         )
@@ -476,13 +472,12 @@ impl breakpoint::Breakpoints {
     fn scan_dense_lower_chunk<const MODE: u8, const DIR_POS: bool>(
         &mut self,
         base: u32,
-        (alpha_chunk, side_chunk, d_chunk): (&[f64; 8], &[i8; 8], &[f64; 8]),
-        scaled: &[domain::Scaled],
+        chunks: (&[f64; 8], &[i8; 8], &[f64; 8], &[domain::Scaled; 8]),
         limits: ratio::Limits,
         filter: &mut collect::Filter,
     ) -> Result<(), session::InvariantError> {
         let mut dir_mask = 0_u8;
-        for (offset, &alpha) in (0_u32..).zip(alpha_chunk) {
+        for (offset, &alpha) in (0_u32..).zip(chunks.0) {
             let active = if DIR_POS {
                 alpha > 0.0 || alpha.is_nan()
             } else {
@@ -493,14 +488,7 @@ impl breakpoint::Breakpoints {
         if dir_mask == 0 {
             return Ok(());
         }
-        self.scan_dense_lower_masked::<MODE, DIR_POS>(
-            base,
-            dir_mask,
-            (alpha_chunk, side_chunk, d_chunk),
-            scaled,
-            limits,
-            filter,
-        )
+        self.scan_dense_lower_masked::<MODE, DIR_POS>(base, dir_mask, chunks, limits, filter)
     }
 
     #[inline]
@@ -530,7 +518,7 @@ impl breakpoint::Breakpoints {
             dir_mask |= u8::from(keep & (is_nan | sign_ok)) << offset;
         }
         while clear != 0 {
-            let offset = clear.trailing_zeros() as usize;
+            let offset = (clear.trailing_zeros() & 7) as usize;
             clear &= clear - 1;
             if let Some(entry) = sub.get_mut(offset) {
                 *entry = 0.0;
@@ -544,8 +532,12 @@ impl breakpoint::Breakpoints {
         &mut self,
         base: u32,
         mut dir_mask: u8,
-        (alpha_chunk, side_chunk, d_chunk): (&[f64; 8], &[i8; 8], &[f64; 8]),
-        scaled: &[domain::Scaled],
+        (alpha_chunk, side_chunk, d_chunk, scaled_chunk): (
+            &[f64; 8],
+            &[i8; 8],
+            &[f64; 8],
+            &[domain::Scaled; 8],
+        ),
         limits: ratio::Limits,
         filter: &mut collect::Filter,
     ) -> Result<(), session::InvariantError> {
@@ -553,7 +545,6 @@ impl breakpoint::Breakpoints {
             at: "breakpoint::collect",
         };
         let dual_tol = limits.dual();
-        let pivot_tol = limits.pivot();
         let mut thresh = filter.thresh;
         let mut eligible = filter.eligible;
         let mut skip = filter.skip;
@@ -566,11 +557,9 @@ impl breakpoint::Breakpoints {
             }
             let alpha = *alpha_chunk.get(lane).ok_or(missing)?;
             let directed = if DIR_POS { alpha } else { -alpha };
-            let slot = base.saturating_add(bit);
-            let idx = slot as usize;
-            if directed < pivot_tol || directed.is_nan() {
+            if !limits.admits(directed) {
                 if MODE != collect::SCAN_ABOVE {
-                    let bounds = *scaled.get(idx).ok_or(missing)?;
+                    let bounds = *scaled_chunk.get(lane).ok_or(missing)?;
                     filter.hidden += directed.abs() * (bounds.upper - bounds.lower);
                 }
                 continue;
@@ -588,14 +577,14 @@ impl breakpoint::Breakpoints {
             {
                 continue;
             }
-            let bounds = *scaled.get(idx).ok_or(missing)?;
+            let bounds = *scaled_chunk.get(lane).ok_or(missing)?;
             let relaxed = (d + dual_tol) / directed;
             if MODE == collect::SCAN_BOUNDED {
                 filter.seed(relaxed);
                 thresh = filter.thresh;
             }
             self.candidates.push(breakpoint::Candidate {
-                var: slot::Var::from_slot(slot),
+                var: slot::Var::from_slot(base.saturating_add(bit)),
                 alpha,
                 step: (d / directed).max(0.0),
                 relaxed,
@@ -611,25 +600,20 @@ impl breakpoint::Breakpoints {
         &mut self,
         base: u32,
         dir_pos: bool,
-        (alpha_rem, side_rem): (&[f64], &[i8]),
-        (scaled, reduced): (&[domain::Scaled], &[f64]),
+        (alpha_rem, side_rem, d_rem, scaled_rem): (&[f64], &[i8], &[f64], &[domain::Scaled]),
         limits: ratio::Limits,
         filter: &mut collect::Filter,
     ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "breakpoint::collect",
-        };
         let dual_tol = limits.dual();
-        for (offset, (&alpha, &side)) in (0_u32..).zip(alpha_rem.iter().zip(side_rem)) {
+        for (offset, (((&alpha, &side), &d), &bounds)) in
+            (0_u32..).zip(alpha_rem.iter().zip(side_rem).zip(d_rem).zip(scaled_rem))
+        {
             let directed = if dir_pos { alpha } else { -alpha };
             if directed <= 0.0 || side == 0 {
                 continue;
             }
-            let slot = base.saturating_add(offset);
-            let idx = slot as usize;
             if !limits.admits(directed) {
                 if MODE != collect::SCAN_ABOVE {
-                    let bounds = *scaled.get(idx).ok_or(missing)?;
                     filter.hidden += directed.abs() * (bounds.upper - bounds.lower);
                 }
                 continue;
@@ -637,7 +621,6 @@ impl breakpoint::Breakpoints {
             if MODE != collect::SCAN_ABOVE {
                 filter.eligible += 1;
             }
-            let d = *reduced.get(idx).ok_or(missing)?;
             if MODE == collect::SCAN_BOUNDED && d > filter.thresh * directed {
                 filter.skip = collect::FilterSkip::SkippedSome;
                 continue;
@@ -647,13 +630,12 @@ impl breakpoint::Breakpoints {
             {
                 continue;
             }
-            let bounds = *scaled.get(idx).ok_or(missing)?;
             let relaxed = (d + dual_tol) / directed;
             if MODE == collect::SCAN_BOUNDED {
                 filter.seed(relaxed);
             }
             self.candidates.push(breakpoint::Candidate {
-                var: slot::Var::from_slot(slot),
+                var: slot::Var::from_slot(base.saturating_add(offset)),
                 alpha,
                 step: (d / directed).max(0.0),
                 relaxed,

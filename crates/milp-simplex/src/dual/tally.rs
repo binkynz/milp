@@ -45,6 +45,33 @@ impl Clamp {
         }
         value
     }
+
+    // Updates all DSE weight diagnostics and clamps `value` in a single pass.
+    #[inline]
+    pub(crate) fn apply(self, value: f64, tally: &mut Tally) -> f64 {
+        let floor = self.floor();
+        tally.dse.updated = tally.dse.updated.saturating_add(1);
+        if value >= floor && value <= policy::WEIGHT_CEILING {
+            return value;
+        }
+        if !value.is_finite() {
+            if value.is_nan() {
+                tally.dse.nan = tally.dse.nan.saturating_add(1);
+            } else {
+                tally.dse.infinite = tally.dse.infinite.saturating_add(1);
+            }
+            tally.dse.non_finite_reset = tally.dse.non_finite_reset.saturating_add(1);
+            return 1.0_f64.max(floor).min(policy::WEIGHT_CEILING);
+        }
+        tally.dse.clamped = tally.dse.clamped.saturating_add(1);
+        if value < floor {
+            tally.dse.floor_binds = tally.dse.floor_binds.saturating_add(1);
+            floor
+        } else {
+            tally.dse.above_ceiling = tally.dse.above_ceiling.saturating_add(1);
+            policy::WEIGHT_CEILING
+        }
+    }
 }
 
 // What the weights measured about themselves since they were last taken: the values the update
@@ -88,20 +115,6 @@ struct DevexTally {
 }
 
 impl Tally {
-    // One weight the update computed, before the floor or any bound.
-    pub(crate) fn updated(&mut self, weight: f64, floor: f64) {
-        self.dse.updated = self.dse.updated.saturating_add(1);
-        if weight.is_nan() {
-            self.dse.nan = self.dse.nan.saturating_add(1);
-        } else if weight.is_infinite() {
-            self.dse.infinite = self.dse.infinite.saturating_add(1);
-        } else if weight < floor {
-            self.dse.floor_binds = self.dse.floor_binds.saturating_add(1);
-        } else if weight > policy::WEIGHT_CEILING {
-            self.dse.above_ceiling = self.dse.above_ceiling.saturating_add(1);
-        }
-    }
-
     // The carried weight against the exact one, from a sum over `entries` entries.
     pub(crate) fn refreshed(
         &mut self,
