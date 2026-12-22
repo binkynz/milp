@@ -95,14 +95,8 @@ fn certify_stopped_bound_with_budget(
     cancel: Option<&clock::CancelToken>,
     det_clock: &mut clock::DetClock,
 ) -> Result<Option<milp_simplex::bound::Safe>, session::SessionError> {
-    if cert_rem == Some(0) {
-        let mut frame = det_clock.push_stop_frame_sub_ticks(0);
-        let res = primary_lp.certify_stopped_bound(cancel, frame.clock_mut());
-        let _ = frame.finish();
-        res
-    } else {
-        search::with_optional_stop_frame(det_clock, cert_rem, |active_clk| {
-            primary_lp.certify_stopped_bound(cancel, active_clk)
-        })
-    }
+    search::with_exact_stop_frame(det_clock, cert_rem, |active_clk| {
+        primary_lp.certify_stopped_bound(cancel, active_clk)
+    })
+    .0
 }

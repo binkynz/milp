@@ -13,8 +13,6 @@ pub(crate) enum RootCutSyncPhase {
         /// Accumulated LP work spent resolving after a deferred purge in the current round.
         lp_work: u64,
     },
-    /// LP compaction invalidated dynamic row order and awaits resynchronization.
-    PendingResyncAfterCompaction,
 }
 
 impl RootCutSyncPhase {
@@ -23,7 +21,7 @@ impl RootCutSyncPhase {
     pub(crate) const fn pending_purge_lp_work(self) -> u64 {
         match self {
             Self::PendingPurge { lp_work } => lp_work,
-            Self::Steady | Self::NeedsInitialReseed | Self::PendingResyncAfterCompaction => 0,
+            Self::Steady | Self::NeedsInitialReseed => 0,
         }
     }
 }

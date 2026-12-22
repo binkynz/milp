@@ -610,4 +610,144 @@ mod tests {
         assert!(!tight.0);
         assert!(tight.1);
     }
+
+    #[test]
+    fn deferred_purge_resyncs_ledger_after_compaction_even_on_early_exit() {
+        let mut mb = builder::Builder::new();
+        let n = 48_usize;
+        let cols: Vec<_> = (0..n).map(|_| mb.add_binary().expect("x")).collect();
+        mb.add_linear_domain(
+            cols.iter().map(|&c| (c, 1)).collect::<Vec<_>>(),
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            cols.iter().map(|&c| (c, 1)).collect::<Vec<_>>(),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mut mip = policy::MipPolicy::default();
+        mip.search.cut_loop.defer_purge_to_next_round = policy::Switch::On;
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
+        let mut cut_pool = pool::CutPool::with_capacity(n);
+        let mut fixings = reduced_costs::GlobalFixingTable::new();
+        let mut global_clock = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut det_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let mut delta = metrics::MetricsDelta::new();
+        let mut node_allocator = store::NodeAllocator::new(0, 1);
+        let root_node = store::StoredNode::root(node_allocator.next_id(), 0);
+        let mut ledger_state = ledger::RootCutLedger::default();
+        let proof = milp_model::kernel::cut_proof::CutProof::combined(
+            prob.validity(),
+            milp_model::kernel::cut_proof::CombinedProof::new(
+                Vec::new(),
+                Vec::new(),
+                1,
+                milp_model::kernel::cut_proof::RoundMode::Exact,
+            ),
+        );
+        let mut stale_ids = std::collections::BTreeSet::new();
+        for (idx, &col) in cols.iter().enumerate() {
+            let c = milp_model::kernel::cut::Cut::new(
+                milp_model::kernel::cut::SeparatorSlot::Mir,
+                vec![(col, 1)],
+                1,
+                proof.clone(),
+            )
+            .expect("cut");
+            let stamped = cut_pool.insert(c).expect("insert");
+            let row_id = lp
+                .append_integer_row(&[(col, 1)], domain::Range::AtMost(1))
+                .expect("append");
+            lp.set_dynamic_cut_ref(row_id, stamped.row_ref);
+            cut_pool.mark_active(stamped.row_ref);
+            ledger_state.track(row_id, stamped);
+            if idx % 2 == 0 {
+                stale_ids.insert(row_id);
+            }
+        }
+        // Mark half of the rows evicted in the pool so deferred purge drops them and compacts.
+        let evict_refs: Vec<_> = ledger_state
+            .live_entries(&cut_pool)
+            .into_iter()
+            .filter_map(|(row_id, entry)| stale_ids.contains(&row_id).then_some(entry.row_ref()))
+            .collect();
+        for rref in evict_refs {
+            assert!(cut_pool.remove(rref).is_some());
+        }
+
+        let mut st = Box::new(super::super::ResumableRootCutLoopState {
+            root_node,
+            last_primals: None,
+            controller: scheduler::CutLoopController::new(
+                mip.cuts,
+                scheduler::ContextMode::Root,
+                1,
+                n,
+                1_000,
+                None,
+            ),
+            counters: phase::RootCutCounters {
+                max_rounds: 4,
+                rounds_done: 0,
+                applied_refs_total: n,
+                lazy_rounds_done: 0,
+            },
+            sync_phase: phase::RootCutSyncPhase::PendingPurge { lp_work: 0 },
+            best_reduced_costs: None,
+            ledger: ledger_state,
+        });
+        let cancel = clock::CancelToken::new();
+        cancel.cancel();
+        let lctx = super::super::CutLoopCtx {
+            ctx: &ctx,
+            mip_policy: &mip,
+            cert_pol: cert_policy::CertificationPolicy::from_policy(mip.cert),
+            initial_incumbent: None,
+            exact_held: &[],
+            has_frac_lazy: false,
+            initial_nnz: n,
+            max_lp_seed: 100,
+            cancel: Some(&cancel),
+        };
+        let mut muts = super::super::CutLoopMut {
+            lp: &mut lp,
+            root_trail: &mut root_trail,
+            cut_pool: &mut cut_pool,
+            fixings: &mut fixings,
+            global_clock: &mut global_clock,
+            det_clock: &mut det_clock,
+            delta: &mut delta,
+            node_allocator: &mut node_allocator,
+        };
+
+        let flow = prepare::deferred_purge_step(&lctx, &mut muts, &mut st).expect("deferred purge");
+        assert!(matches!(
+            flow,
+            prepare::StepFlow::Return(super::super::RootCutLoopOutcome::Stopped {
+                reason: clock::StopReason::Cancelled,
+                ..
+            })
+        ));
+        assert_eq!(st.ledger.len(), n / 2);
+        let active = lp.active_dynamic_cut_rows();
+        let live = st.ledger.live_entries(&cut_pool);
+        assert_eq!(live.len(), n / 2);
+        for (row_id, entry) in live {
+            let lp_row = active
+                .iter()
+                .find(|r| r.row_id == row_id)
+                .expect("compacted row id must match active LP row");
+            assert_eq!(lp_row.terms, entry.cut().terms());
+            assert_eq!(lp_row.range, domain::Range::AtMost(entry.cut().upper()));
+        }
+    }
 }

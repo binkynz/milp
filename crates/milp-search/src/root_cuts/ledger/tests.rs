@@ -69,7 +69,7 @@ impl Fixture {
             .expect("append");
         self.lp.set_dynamic_cut_ref(row_id, stamped.row_ref);
         self.pool.mark_active(stamped.row_ref);
-        self.ledger.track(&self.pool, row_id, stamped);
+        self.ledger.track(row_id, stamped);
         row_id
     }
 
@@ -194,21 +194,72 @@ fn reused_pool_slot_never_aliases_the_evicted_cut() {
 }
 
 #[test]
-fn tracking_binds_to_the_entry_holding_the_slot_at_bind_time() {
+fn tracking_preserves_original_generation_and_rejects_reused_slot() {
     let mut fx = Fixture::new(1);
     let old = fx.row(0);
     let col = fx.col(0);
     assert!(fx.pool.remove(old.stamped.row_ref).is_some());
     let reused = fx.pool.insert(upper_cut(&fx.prob, col, 0)).expect("reuse");
+    assert_eq!(reused.row_ref, old.stamped.row_ref);
+    assert_ne!(reused.generation, old.stamped.generation);
 
     fx.apply(col, old.stamped);
-    assert_eq!(fx.row(1).stamped, reused);
+    assert_eq!(fx.row(1).stamped, old.stamped);
+    assert!(fx.row(1).entry(&fx.pool).is_none());
+    assert!(fx.row(1).is_stale(&fx.pool, u32::MAX));
     assert!(fx.row(0).entry(&fx.pool).is_none());
 
-    // An empty slot leaves the row stale from the start.
+    // An empty slot also leaves the row stale from the start.
     assert!(fx.pool.remove(reused.row_ref).is_some());
     fx.apply(col, reused);
     assert!(fx.row(2).is_stale(&fx.pool, u32::MAX));
+}
+
+#[test]
+fn deactivate_keeps_entry_active_when_duplicate_row_survives() {
+    let mut fx = Fixture::new(2);
+    let shared = fx.row(0).stamped;
+    let col = fx.col(0);
+    let dup_id = fx.apply(col, shared);
+    assert_eq!(fx.state(shared), Some(pool::PoolEntryState::ActiveInLp));
+
+    let outcome = fx
+        .ledger
+        .deactivate_and_sync(&mut fx.lp, &mut fx.pool, |row, _| row.row_id == dup_id)
+        .expect("drop duplicate");
+    assert_eq!(outcome.dropped, 1);
+    assert_eq!(fx.state(shared), Some(pool::PoolEntryState::ActiveInLp));
+    fx.assert_synced();
+}
+
+#[test]
+fn append_and_bind_skips_reused_pool_slot() {
+    let mut fx = Fixture::new(2);
+    let old = fx.row(0);
+    let col = fx.col(0);
+    assert!(fx.pool.remove(old.stamped.row_ref).is_some());
+    let reused_cut = upper_cut(&fx.prob, col, 0);
+    let reused = fx.pool.insert(reused_cut).expect("reuse");
+    assert_eq!(reused.row_ref, old.stamped.row_ref);
+    assert_ne!(reused.generation, old.stamped.generation);
+    assert_eq!(fx.state(reused), Some(pool::PoolEntryState::Dormant));
+
+    let batch = vec![crate::cut_apply::QueuedCut {
+        stamped: Some(old.stamped),
+        cut: upper_cut(&fx.prob, col, 1),
+        is_new: true,
+    }];
+    let applied = crate::cut_apply::append_and_bind(&mut fx.lp, &mut fx.pool, batch).expect("bind");
+    assert_eq!(applied.len(), 1);
+    assert_eq!(fx.state(reused), Some(pool::PoolEntryState::Dormant));
+    assert_eq!(
+        fx.lp
+            .active_dynamic_cut_refs()
+            .iter()
+            .filter(|r| r.as_ref() == Some(&reused.row_ref))
+            .count(),
+        1
+    );
 }
 
 #[test]

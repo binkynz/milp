@@ -25,7 +25,8 @@ pub(crate) struct QueuedCut {
 pub(crate) struct AppliedCut {
     /// Dynamic row handle assigned by the LP session.
     pub(crate) row_id: basis::DynamicRowId,
-    /// Generation-stamped pool reference bound to `row_id`, if present.
+    /// Generation-stamped pool reference from the queued cut, if present; bound in the LP only
+    /// when its generation is still live at commit time.
     pub(crate) stamped: Option<pool::StampedRowRef>,
     /// Underlying cut inequality that entered the LP.
     pub(crate) cut: cut::Cut,
@@ -195,8 +196,9 @@ pub(crate) fn collect_bounded_batch(
 }
 
 /// Appends `batch` to `lp`, binds dynamic cut references, and marks accepted rows active in
-/// `cut_pool`. Propagates hard [`session::SessionError`] values other than
-/// [`session::SessionError::CutRejected`].
+/// `cut_pool` when their stamped generation is still live (stale stamps are returned unbound so
+/// callers still track and age out the orphan LP row). Propagates hard [`session::SessionError`]
+/// values other than [`session::SessionError::CutRejected`].
 pub(crate) fn append_and_bind(
     lp: &mut session::LpSession,
     cut_pool: &mut pool::CutPool,
@@ -220,8 +222,13 @@ pub(crate) fn append_and_bind(
             continue;
         };
         if let Some(stamped) = item.stamped {
-            lp.set_dynamic_cut_ref(row_id, stamped.row_ref);
-            cut_pool.mark_active(stamped.row_ref);
+            let live = cut_pool
+                .entry(stamped.row_ref)
+                .is_some_and(|entry| entry.generation() == stamped.generation);
+            if live {
+                lp.set_dynamic_cut_ref(row_id, stamped.row_ref);
+                cut_pool.mark_active(stamped.row_ref);
+            }
         }
         applied.push(AppliedCut {
             row_id,

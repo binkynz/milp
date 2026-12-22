@@ -61,14 +61,12 @@ pub(super) fn deferred_purge_step(
     )?;
     if deactivation.compacted {
         aging::reapply_trail_fixings_to_lp(prob, muts.root_trail, muts.lp)?;
-        state.sync_phase = phase::RootCutSyncPhase::PendingResyncAfterCompaction;
+        state
+            .ledger
+            .resync_after_compaction(muts.lp, muts.cut_pool, muts.det_clock);
     }
     if deactivation.dropped > 0 {
         state.last_primals = None;
-        let prev_resync = matches!(
-            state.sync_phase,
-            phase::RootCutSyncPhase::PendingResyncAfterCompaction
-        );
         match purge::resolve_after_purge(
             purge::PurgeResolveEnv {
                 ctx: lctx.ctx,
@@ -102,11 +100,6 @@ pub(super) fn deferred_purge_step(
                     .saturating_add(lp_work);
                 if primals.is_some() {
                     state.last_primals = primals;
-                }
-                if prev_resync {
-                    state
-                        .ledger
-                        .resync_after_compaction(muts.lp, muts.cut_pool, muts.det_clock);
                 }
                 state.sync_phase = if new_work > 0 {
                     phase::RootCutSyncPhase::PendingPurge { lp_work: new_work }
@@ -249,15 +242,6 @@ pub(super) fn ensure_lp_primals_step(
                 }));
             }
             state.last_primals = Some(primal);
-            if matches!(
-                state.sync_phase,
-                phase::RootCutSyncPhase::PendingResyncAfterCompaction
-            ) {
-                state.sync_phase = phase::RootCutSyncPhase::Steady;
-                state
-                    .ledger
-                    .resync_after_compaction(muts.lp, muts.cut_pool, muts.det_clock);
-            }
             if let clock::CheckOutcome::Stop(reason) = check {
                 let best_dual_bound = state.root_node.bound.lower.clone();
                 return Ok(StepFlow::Return(super::RootCutLoopOutcome::Stopped {

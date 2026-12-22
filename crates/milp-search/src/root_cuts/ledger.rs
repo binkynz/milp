@@ -62,19 +62,11 @@ impl RootCutLedger {
         self.rows.is_empty()
     }
 
-    /// Records that `stamped` entered the LP as `row_id`, bound to the entry its slot holds now.
+    /// Records that `stamped` entered the LP as `row_id`, preserving its original generation.
     ///
-    /// A pool at capacity may have evicted the cut and reused its slot since `stamped` was issued;
-    /// the row then follows the slot's current entry until that one is replaced in turn.
-    pub(super) fn track(
-        &mut self,
-        cut_pool: &pool::CutPool,
-        row_id: basis::DynamicRowId,
-        stamped: pool::StampedRowRef,
-    ) {
-        let stamped = cut_pool.entry(stamped.row_ref).map_or(stamped, |entry| {
-            pool::StampedRowRef::new(stamped.row_ref, entry.generation())
-        });
+    /// If the pool evicted that entry and reused its slot before binding, `stamped` fails the
+    /// generation check and the row is treated as stale rather than binding to the replacement cut.
+    pub(super) fn track(&mut self, row_id: basis::DynamicRowId, stamped: pool::StampedRowRef) {
         self.rows.push(AppliedRow {
             row_id,
             stamped,
@@ -194,9 +186,11 @@ impl RootCutLedger {
         let mark_before = lp.dynamic_cut_mark();
         lp.deactivate_dynamic_cuts(&ids)?;
         self.rows = kept;
+        let surviving = self.live_refs(cut_pool);
         for row in &dropped {
-            // A reused slot belongs to another cut, whose residency must not change.
-            if row.entry(cut_pool).is_some() {
+            // A reused slot belongs to another cut, whose residency must not change, and a
+            // surviving duplicate row still keeps its pool entry active in the LP.
+            if row.entry(cut_pool).is_some() && !surviving.contains(&row.stamped.row_ref) {
                 cut_pool.mark_dormant(row.stamped.row_ref);
             }
         }

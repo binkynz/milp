@@ -131,7 +131,7 @@ pub(super) fn separate_and_apply_round(
         let applied = cut_apply::append_and_bind(muts.lp, muts.cut_pool, batch)?;
         for item in applied {
             if let Some(stamped) = item.stamped {
-                state.ledger.track(muts.cut_pool, item.row_id, stamped);
+                state.ledger.track(item.row_id, stamped);
             }
             added_this_round = added_this_round.saturating_add(1);
             nnz_this_round = nnz_this_round.saturating_add(item.cut.terms().len());

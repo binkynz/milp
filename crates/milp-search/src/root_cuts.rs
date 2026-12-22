@@ -604,8 +604,8 @@ mod tests {
         };
 
         let mut applied = ledger::RootCutLedger::default();
-        applied.track(&cut_pool, d_basic, s_basic);
-        applied.track(&cut_pool, d_tight, s_tight);
+        applied.track(d_basic, s_basic);
+        applied.track(d_tight, s_tight);
         let mut root_state = super::ResumableRootCutLoopState {
             root_node: store::StoredNode::root(milp_core::space::node::NodeId::new(0, 0), 0),
             last_primals: Some(primal),
