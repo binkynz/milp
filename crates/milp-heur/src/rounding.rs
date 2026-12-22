@@ -5,10 +5,12 @@
 //! fractional integer coordinates, falling back to coordinate interval sweep
 //! repair and continuous exact LP completion before accepting any candidate.
 
+mod mode_loop;
+
 use std::sync::Arc;
 
-use milp_core::{clock, domain, invariant, problem, space};
-use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
+use milp_core::{clock, problem, space};
+use milp_model::kernel::{model, propagation, structure, trail};
 use milp_model::policy;
 
 use crate as heur;
@@ -83,7 +85,7 @@ pub(crate) fn run_rounding_in_suite(
 
     // Fast path: check already-integral LP relaxation directly before model propagation.
     if relaxation.is_some() {
-        match try_direct_integral_lp(
+        match mode_loop::try_direct_integral_lp(
             km,
             &relaxed,
             opts.local_boxes,
@@ -233,7 +235,7 @@ pub(crate) fn run_rounding_in_suite(
     );
 
     let policy_prop_cap = (lp_policy.node_work_cap.sub_ticks() / 3).max(1);
-    let total_prop_budget_sub_ticks = rounding_prop_budget_sub_ticks(
+    let total_prop_budget_sub_ticks = mode_loop::rounding_prop_budget_sub_ticks(
         ncols,
         km.total_nnz(),
         search_budget,
@@ -242,6 +244,7 @@ pub(crate) fn run_rounding_in_suite(
     .min(policy_prop_cap);
     let mut total_prop_spent_sub_ticks = 0_u64;
     let root_prop_mark = prop.mark();
+    let mut vals = vec![0_i64; ncols];
 
     for mode in 0..ROUNDING_MODES {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
@@ -257,7 +260,9 @@ pub(crate) fn run_rounding_in_suite(
         prop.rollback_to(root_prop_mark);
         prop.record_pending_work(clock);
 
-        let mut vals = vec![0_i64; ncols];
+        if mode > 0 {
+            vals.fill(0);
+        }
         // Trail copy plus the dense value vector fill.
         clock.record(
             clock::CounterFamily::Scan,
@@ -266,7 +271,7 @@ pub(crate) fn run_rounding_in_suite(
         );
         let rem_prop_budget =
             total_prop_budget_sub_ticks.saturating_sub(total_prop_spent_sub_ticks);
-        let mode_ctx = RoundingModeCtx {
+        let mode_ctx = mode_loop::RoundingModeCtx {
             km,
             st,
             level_id,
@@ -280,7 +285,7 @@ pub(crate) fn run_rounding_in_suite(
         let mut mode_frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
         let mode_clk = mode_frame.clock_mut();
         let before_mode_sub = mode_clk.view().spent_sub_ticks();
-        let mode_ok = round_mode_columns(
+        let mode_ok = mode_loop::round_mode_columns(
             &mode_ctx,
             &mut cur_trail,
             &mut prop,
@@ -385,272 +390,6 @@ fn finish_rounding_outcome(
         verify::completion_stage::RuleOutcome::PendingSkeletons(skeletons)
     } else {
         verify::completion_stage::RuleOutcome::None
-    }
-}
-
-struct RoundingModeCtx<'a> {
-    km: &'a model::Model,
-    st: &'a structure::Structure,
-    level_id: problem::objective::LevelId,
-    relaxed: &'a [f64],
-    obj_coeffs: &'a [i64],
-    order: &'a [(u64, usize)],
-    mode: usize,
-    prop_budget_sub_ticks: u64,
-    initial_prop_ok: bool,
-}
-
-fn round_mode_columns(
-    ctx: &RoundingModeCtx<'_>,
-    cur_trail: &mut trail::Trail,
-    prop: &mut propagation::Propagation,
-    vals: &mut [i64],
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, invariant::Error> {
-    let mut prop_spent_sub_ticks = 0_u64;
-    let mut prop_active = ctx.initial_prop_ok;
-    clock.record(
-        clock::CounterFamily::Polish,
-        u64::try_from(ctx.order.len().div_ceil(16).max(1)).unwrap_or(1),
-    );
-    for (order_idx, &(_, col)) in ctx.order.iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) {
-            return Ok(false);
-        }
-        if clock.is_frame_expired() {
-            for &(_, rem_col) in ctx.order.get(order_idx..).unwrap_or(&[]) {
-                let Some(spec) = ctx.km.columns().get(rem_col) else {
-                    continue;
-                };
-                let cbox = cur_trail.box_of(spec.id).unwrap_or(trail::ColBox {
-                    lower: spec.lower,
-                    upper: spec.upper,
-                    integrality: spec.integrality,
-                });
-                let rx = ctx.relaxed.get(rem_col).copied().unwrap_or(0.0);
-                let obj_c = ctx.obj_coeffs.get(rem_col).copied().unwrap_or(0);
-                let locks = ctx.st.locks.get(spec.id);
-                if let Some(target) = vals.get_mut(rem_col) {
-                    *target = pick_rounding_target(&cbox, rx, obj_c, locks, ctx.mode);
-                }
-            }
-            return Ok(true);
-        }
-
-        let Some(spec) = ctx.km.columns().get(col) else {
-            continue;
-        };
-        let Some(cbox) = cur_trail.box_of(spec.id) else {
-            continue;
-        };
-        let (lo, hi) = verify::box_bounds_i64(&cbox);
-        let rx = ctx.relaxed.get(col).copied().unwrap_or(0.0);
-        let obj_c = ctx.obj_coeffs.get(col).copied().unwrap_or(0);
-        let locks = ctx.st.locks.get(spec.id);
-
-        let primary = pick_rounding_target(&cbox, rx, obj_c, locks, ctx.mode);
-        if lo == hi {
-            if let Some(target) = vals.get_mut(col) {
-                *target = primary;
-            }
-            continue;
-        }
-        if !prop_active || prop_spent_sub_ticks >= ctx.prop_budget_sub_ticks {
-            if let Some(target) = vals.get_mut(col) {
-                *target = primary;
-            }
-            continue;
-        }
-
-        let floor_val = verify::round_f64_in_box(cbox.lower, cbox.upper, rx.floor());
-        let ceil_val = if rx.is_finite() {
-            verify::round_f64_in_box(cbox.lower, cbox.upper, rx.ceil()).max(floor_val)
-        } else {
-            floor_val
-        };
-        let alt = if primary == floor_val {
-            ceil_val
-        } else {
-            floor_val
-        };
-        let mut assigned = false;
-        for (try_idx, &try_val) in [primary, alt].iter().enumerate() {
-            if try_idx == 1 && alt == primary {
-                continue;
-            }
-            if try_val < lo || try_val > hi {
-                continue;
-            }
-            let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
-            let ok_lo = try_val == lo
-                || verify::push_decision_checked(
-                    scope.trail_mut(),
-                    trail::Literal {
-                        column: spec.id,
-                        side: domain::Side::Lower,
-                        value: try_val,
-                    },
-                    &"rounding::push_decision::lower",
-                )?;
-            let ok_hi = ok_lo
-                && (try_val == hi
-                    || verify::push_decision_checked(
-                        scope.trail_mut(),
-                        trail::Literal {
-                            column: spec.id,
-                            side: domain::Side::Upper,
-                            value: try_val,
-                        },
-                        &"rounding::push_decision::upper",
-                    )?);
-
-            if ok_hi {
-                let rem_prop = ctx
-                    .prop_budget_sub_ticks
-                    .saturating_sub(prop_spent_sub_ticks);
-                let mut pframe = clock.push_frame_sub_ticks(rem_prop.max(1));
-                let (tr_ref, prop_ref) = scope.parts();
-                let prop_out =
-                    prop_ref.propagate(tr_ref, ctx.st, ctx.level_id, None, pframe.clock_mut());
-                let step_prop_spent = pframe.finish();
-                prop_spent_sub_ticks = prop_spent_sub_ticks.saturating_add(step_prop_spent);
-                match prop_out {
-                    propagation::PropagateOutcome::Consistent { .. } => {
-                        scope.commit();
-                        if let Some(target) = vals.get_mut(col) {
-                            *target = try_val;
-                        }
-                        assigned = true;
-                        break;
-                    }
-                    propagation::PropagateOutcome::Conflict { .. } => {
-                        scope.rollback_and_record(clock);
-                    }
-                    propagation::PropagateOutcome::BudgetExpired { .. } => {
-                        scope.rollback_and_record(clock);
-                        prop_active = false;
-                        break;
-                    }
-                    propagation::PropagateOutcome::Invariant(err) => {
-                        scope.rollback();
-                        return Err(err);
-                    }
-                }
-            } else {
-                scope.rollback_and_record(clock);
-            }
-        }
-        if !assigned && let Some(target) = vals.get_mut(col) {
-            *target = primary;
-        }
-    }
-
-    Ok(true)
-}
-
-fn rounding_prop_budget_sub_ticks(
-    ncols: usize,
-    nnz: usize,
-    stage_budget_sub_ticks: Option<u64>,
-    node_work_cap_sub_ticks: u64,
-) -> u64 {
-    let col_wu = u64::try_from(ncols.max(1)).unwrap_or(1).saturating_mul(16);
-    let nnz_wu = u64::try_from(nnz.max(1)).unwrap_or(1);
-    let target_wu = col_wu.max(nnz_wu).max(4_096);
-    let target_sub = clock::DetClock::work_units_to_sub_ticks(target_wu);
-    let budget_cap = stage_budget_sub_ticks
-        .unwrap_or(node_work_cap_sub_ticks)
-        .saturating_div(4)
-        .max(1);
-
-    target_sub.min(budget_cap).max(1)
-}
-
-fn try_direct_integral_lp(
-    km: &model::Model,
-    relaxed: &[f64],
-    local_boxes: Option<&[trail::ColBox]>,
-    lp_policy: &policy::LpBridgePolicy,
-    target: verify::completion_stage::CompletionTarget,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<verify::completion_stage::RuleOutcome, heur::HeurError> {
-    let mut vals = Vec::with_capacity(km.num_cols());
-    for (col, spec) in km.columns().iter().enumerate() {
-        let rx = relaxed.get(col).copied().unwrap_or(0.0);
-        if spec.integrality == problem::column::Integrality::Integer {
-            let rounded = rx.round();
-            if (rx - rounded).abs() > 1e-7 {
-                return Ok(verify::completion_stage::RuleOutcome::None);
-            }
-            let (lo, hi) = local_boxes
-                .and_then(|boxes| boxes.get(col))
-                .map_or((spec.lower, spec.upper), |b| (b.lower, b.upper));
-            vals.push(verify::round_f64_in_box(lo, hi, rx));
-        } else {
-            vals.push(0);
-        }
-    }
-
-    verify::completion_stage::skeleton::complete_or_defer_i64(
-        km, &vals, lp_policy, target, cancel, clock,
-    )
-}
-
-fn pick_rounding_target(
-    cbox: &trail::ColBox,
-    relaxed_val: f64,
-    obj_coeff: i64,
-    locks: structure::LockCounts,
-    mode: usize,
-) -> i64 {
-    let frac = relaxed_val - relaxed_val.floor();
-    let near = verify::round_f64_in_box(cbox.lower, cbox.upper, relaxed_val);
-    if frac.abs() <= 1e-7 || (1.0 - frac).abs() <= 1e-7 {
-        return near;
-    }
-
-    let fl = verify::round_f64_in_box(cbox.lower, cbox.upper, relaxed_val.floor());
-    let ce = verify::round_f64_in_box(cbox.lower, cbox.upper, relaxed_val.ceil());
-    match mode {
-        0 => {
-            if locks.down == 0 && locks.up > 0 {
-                fl
-            } else if locks.up == 0 && locks.down > 0 {
-                ce
-            } else if (frac - 0.5).abs() <= 1e-6 {
-                if locks.down < locks.up {
-                    fl
-                } else if locks.up < locks.down {
-                    ce
-                } else if obj_coeff > 0 {
-                    fl
-                } else {
-                    ce
-                }
-            } else {
-                near
-            }
-        }
-        1 => {
-            if locks.down < locks.up {
-                fl
-            } else if locks.up < locks.down {
-                ce
-            } else {
-                near
-            }
-        }
-        _ => {
-            if obj_coeff > 0 {
-                fl
-            } else if obj_coeff < 0 {
-                ce
-            } else {
-                near
-            }
-        }
     }
 }
 
@@ -775,23 +514,38 @@ mod tests {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let big_cap = wu(2_000_000);
         assert_eq!(
-            super::rounding_prop_budget_sub_ticks(10, 20, Some(big_cap), big_cap),
+            super::mode_loop::rounding_prop_budget_sub_ticks(10, 20, Some(big_cap), big_cap),
             wu(4_096)
         );
         assert_eq!(
-            super::rounding_prop_budget_sub_ticks(1_000, 2_000, Some(big_cap), big_cap),
+            super::mode_loop::rounding_prop_budget_sub_ticks(1_000, 2_000, Some(big_cap), big_cap),
             wu(16_000)
         );
         assert_eq!(
-            super::rounding_prop_budget_sub_ticks(10_000, 200_000, Some(big_cap), big_cap),
+            super::mode_loop::rounding_prop_budget_sub_ticks(
+                10_000,
+                200_000,
+                Some(big_cap),
+                big_cap
+            ),
             wu(200_000)
         );
         assert_eq!(
-            super::rounding_prop_budget_sub_ticks(10_000, 500_000, Some(big_cap), big_cap),
+            super::mode_loop::rounding_prop_budget_sub_ticks(
+                10_000,
+                500_000,
+                Some(big_cap),
+                big_cap
+            ),
             wu(500_000)
         );
         assert_eq!(
-            super::rounding_prop_budget_sub_ticks(10_000, 500_000, Some(wu(40_000)), big_cap),
+            super::mode_loop::rounding_prop_budget_sub_ticks(
+                10_000,
+                500_000,
+                Some(wu(40_000)),
+                big_cap
+            ),
             wu(10_000)
         );
 
@@ -836,7 +590,7 @@ mod tests {
         // and verify the column loop STILL assigns all remaining columns to their primary
         // rounded values (x0=1, x1=1, x2=0) and completes the epigraph continuous variable.
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
-        let ctx = super::RoundingModeCtx {
+        let ctx = super::mode_loop::RoundingModeCtx {
             km: &km,
             st: &st,
             level_id: problem::objective::LevelId::new(0),
@@ -847,7 +601,7 @@ mod tests {
             prop_budget_sub_ticks: 1,
             initial_prop_ok: true,
         };
-        let completed = super::round_mode_columns(
+        let completed = super::mode_loop::round_mode_columns(
             &ctx,
             &mut cur_trail,
             &mut prop,
@@ -965,7 +719,7 @@ mod tests {
             integrality: problem::column::Integrality::Integer,
         };
         // Only down-locked (`down=1, up=0`): mode 0 must round up to 1 even at 0.3.
-        let picked = super::pick_rounding_target(
+        let picked = super::mode_loop::pick_rounding_target(
             &cbox,
             0.3,
             1,
@@ -1141,7 +895,7 @@ mod tests {
         let prop_before = frame
             .clock_mut()
             .family_count(clock::CounterFamily::Propagation);
-        let ctx = super::RoundingModeCtx {
+        let ctx = super::mode_loop::RoundingModeCtx {
             km: &km,
             st: &st,
             level_id: problem::objective::LevelId::new(0),
@@ -1152,7 +906,7 @@ mod tests {
             prop_budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(100_000),
             initial_prop_ok: true,
         };
-        let completed = super::round_mode_columns(
+        let completed = super::mode_loop::round_mode_columns(
             &ctx,
             &mut cur_trail,
             &mut prop,

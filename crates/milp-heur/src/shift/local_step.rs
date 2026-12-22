@@ -153,7 +153,6 @@ pub(super) struct IntegerStepView<'a> {
     pub(super) km: &'a model::Model,
     pub(super) inc: &'a row_eval::IncrementalRows,
     pub(super) obj_coeffs: &'a [i64],
-    pub(super) lin_weights: &'a [u64],
 }
 
 pub(super) fn best_integer_step_for_col(
@@ -161,12 +160,12 @@ pub(super) fn best_integer_step_for_col(
     col: usize,
     cur_val: i64,
     cbox: &trail::ColBox,
+    candidates: &mut Vec<i64>,
     frame: &mut clock::ClockFrame<'_>,
 ) -> Option<(i128, i128, i64)> {
     let km = view.km;
     let inc = view.inc;
     let obj_coeffs = view.obj_coeffs;
-    let lin_weights = view.lin_weights;
     let spec = km.columns().get(col)?;
     if spec.integrality != problem::column::Integrality::Integer {
         return None;
@@ -176,7 +175,7 @@ pub(super) fn best_integer_step_for_col(
         return None;
     }
 
-    let mut candidates: Vec<i64> = Vec::with_capacity(8);
+    candidates.clear();
     for cand in [
         lo,
         hi,
@@ -195,15 +194,15 @@ pub(super) fn best_integer_step_for_col(
         clock::CounterFamily::Scan,
         u64::try_from(entries.len().div_ceil(8).max(1)).unwrap_or(1),
     );
-    let act_map = |r: usize| inc.linear_activity(r);
+    let num_linear = km.num_linear();
     for entry in entries {
         if frame.is_expired() {
             break;
         }
-        if entry.row_slot >= km.num_linear() {
+        if entry.row_slot >= num_linear {
             continue;
         }
-        let Some(act) = act_map(entry.row_slot) else {
+        let Some(act) = inc.linear_activity(entry.row_slot) else {
             continue;
         };
         let a = i128::from(entry.coeff);
@@ -215,9 +214,7 @@ pub(super) fn best_integer_step_for_col(
             let Some(slack) = rhs.checked_sub(act) else {
                 continue;
             };
-            let (Some(step_floor), Some(rem)) =
-                (slack.checked_div_euclid(a), slack.checked_rem_euclid(a))
-            else {
+            let Some((step_floor, rem)) = euclid_div_rem_i128(slack, a) else {
                 continue;
             };
             let step_ceil = if rem == 0 {
@@ -243,12 +240,12 @@ pub(super) fn best_integer_step_for_col(
 
     let mut best: Option<(i128, i128, i64)> = None;
     let deg_work = u64::try_from(entries.len().div_ceil(4).max(1)).unwrap_or(1);
-    for cand in candidates {
+    for &cand in candidates.iter() {
         if frame.is_expired() {
             break;
         }
         frame.record(clock::CounterFamily::Polish, deg_work);
-        let delta_v = inc.delta_weighted_violation(km, col, cur_val, cand, lin_weights);
+        let delta_v = inc.delta_weighted_violation(km, col, cur_val, cand, &[]);
         let obj_d = row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_val, cand);
         let improv = -delta_v;
         let better = if improv > 0 {
@@ -267,4 +264,24 @@ pub(super) fn best_integer_step_for_col(
     }
 
     best
+}
+
+#[inline]
+fn euclid_div_rem_i128(num: i128, den: i128) -> Option<(i128, i128)> {
+    if den == 0 {
+        return None;
+    }
+    if den == 1 {
+        return Some((num, 0));
+    }
+    if den == -1 {
+        return num.checked_neg().map(|q| (q, 0));
+    }
+    if let (Ok(n64), Ok(d64)) = (i64::try_from(num), i64::try_from(den)) {
+        return Some((
+            i128::from(n64.div_euclid(d64)),
+            i128::from(n64.rem_euclid(d64)),
+        ));
+    }
+    Some((num.checked_div_euclid(den)?, num.checked_rem_euclid(den)?))
 }

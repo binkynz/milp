@@ -113,6 +113,8 @@ pub(super) struct AssignmentTrail {
     pub(super) lit_undo: Vec<usize>,
     pub(super) undo_log: Vec<UndoEntry>,
     pub(super) synced_entries: usize,
+    pub(super) prop_queue: Vec<(usize, i64)>,
+    pub(super) touched_cids: Vec<usize>,
 }
 
 pub(super) struct ClauseTracker {
@@ -174,29 +176,25 @@ impl ClauseTracker {
                 if let Some(prev_val) = prev
                     && let Some(ng_list) = self.nogoods.col_to_nogoods.get(col)
                 {
-                    let len = ng_list.len();
-                    for idx in 0..len {
-                        let Some(&(nid, true_val)) = self
-                            .nogoods
-                            .col_to_nogoods
-                            .get(col)
-                            .and_then(|l| l.get(idx))
-                        else {
-                            continue;
-                        };
-                        let become_unit = if let Some(ng) = self.nogoods.nogoods.get_mut(nid) {
+                    let nogoods = &mut self.nogoods.nogoods;
+                    let in_queue = &mut self.nogoods.in_unit_nogood_queue;
+                    let unit_queue = &mut self.nogoods.unit_nogood_queue;
+                    for &(nid, true_val) in ng_list {
+                        if let Some(ng) = nogoods.get_mut(nid) {
                             ng.open_count = ng.open_count.saturating_add(1);
                             if prev_val == true_val {
                                 ng.true_count = ng.true_count.saturating_sub(1);
                             } else {
                                 ng.false_count = ng.false_count.saturating_sub(1);
                             }
-                            ng.true_count == 0 && ng.open_count == 1
-                        } else {
-                            false
-                        };
-                        if become_unit {
-                            self.push_unit_nogood_if_due(nid);
+                            if ng.true_count == 0
+                                && ng.open_count == 1
+                                && let Some(flag) = in_queue.get_mut(nid)
+                                && !*flag
+                            {
+                                *flag = true;
+                                unit_queue.push(nid);
+                            }
                         }
                     }
                 }

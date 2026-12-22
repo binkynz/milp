@@ -1,5 +1,8 @@
 //! Single walk-pass driver loop and continuous LP skeleton completion helpers.
 
+mod complete;
+mod seed_scores;
+
 use milp_core::clock;
 use milp_model::kernel::{model, structure, trail};
 use milp_model::policy;
@@ -104,129 +107,16 @@ pub(super) fn run_walk_sat_pass_with_completion(
 
     let allow_continuous = ctx.row_mode == row_eval::RowFilterMode::AllColumns;
     let mut scores = rows::JumpScores::new(km, ctx.boxes, allow_continuous, &mut frame);
-    let init_view = rows::ScoreView {
+    let seed_view = seed_scores::SeedScoresView {
         km,
-        inc: &inc,
-        lin_weights: &lin_weights,
+        active_slot: ctx.active_slot,
+        boxes: ctx.boxes,
         obj_coeffs: ctx.obj_coeffs,
+        seed_vals: &seed_vals,
+        lin_weights: &lin_weights,
         cutoff,
     };
-    // Every movable column needs a landing: incremental score updates skip columns without
-    // one, so a column first relanded only when its rows break would never re-enter the pool.
-    // Columns of violated rows go first, as they hold every initially positive score.
-    let mut seed_visited = rows::StampSet::new(ncols);
-    seed_visited.reset();
-    let mut seed_work = 0_u64;
-    let seed_col = |c: usize,
-                    scores: &mut rows::JumpScores,
-                    seed_visited: &mut rows::StampSet,
-                    seed_work: &mut u64,
-                    f: &mut clock::ClockFrame<'_>| {
-        if f.is_expired() {
-            return;
-        }
-        if scores.is_movable(c)
-            && seed_visited.insert(c)
-            && let Some(cbox) = ctx.boxes.get(c)
-        {
-            let cur_v = seed_vals.get(c).copied().unwrap_or(0);
-            *seed_work = seed_work.saturating_add(scores.reland(&init_view, c, cur_v, cbox));
-            if *seed_work >= 64 {
-                f.record(clock::CounterFamily::Polish, *seed_work);
-                *seed_work = 0;
-            }
-        }
-    };
-    for &r in inc.violated_linear_rows() {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        for term in km.linear_terms(r) {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            seed_col(
-                term.column.slot(),
-                &mut scores,
-                &mut seed_visited,
-                &mut seed_work,
-                &mut frame,
-            );
-        }
-    }
-    for &ind_slot in inc.violated_indicator_rows() {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        if let Some(ind) = km.indicators().get(ind_slot) {
-            seed_col(
-                ind.literal.slot(),
-                &mut scores,
-                &mut seed_visited,
-                &mut seed_work,
-                &mut frame,
-            );
-        }
-        for term in km.indicator_terms(ind_slot) {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            seed_col(
-                term.column.slot(),
-                &mut scores,
-                &mut seed_visited,
-                &mut seed_work,
-                &mut frame,
-            );
-        }
-    }
-    for &card_slot in inc.violated_cardinality_rows() {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        for cid in km.cardinality_columns(card_slot) {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            seed_col(
-                cid.slot(),
-                &mut scores,
-                &mut seed_visited,
-                &mut seed_work,
-                &mut frame,
-            );
-        }
-    }
-    if cutoff.is_some_and(rows::CutoffRow::is_violated) {
-        for t in km.level_terms(ctx.active_slot) {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            seed_col(
-                t.column.slot(),
-                &mut scores,
-                &mut seed_visited,
-                &mut seed_work,
-                &mut frame,
-            );
-        }
-    }
-    scoring::charge_dense_scan(&mut frame, ncols);
-    for c in 0..ncols {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        seed_col(
-            c,
-            &mut scores,
-            &mut seed_visited,
-            &mut seed_work,
-            &mut frame,
-        );
-    }
-    if seed_work > 0 {
-        frame.record(clock::CounterFamily::Polish, seed_work);
-    }
+    seed_scores::seed_jump_scores(&seed_view, &inc, &mut scores, cancel, &mut frame);
 
     let mask = usize::from(allow_continuous);
     let mut local_guard = None;
@@ -526,8 +416,6 @@ pub(super) fn run_walk_sat_pass_with_completion(
     }
 }
 
-/// Certifies the full walk point first; the LP completion then only improves the objective,
-/// so a capped completion cannot discard a feasible point.
 pub(super) fn verify_then_complete_outcome(
     km: &model::Model,
     vals: &[i64],
@@ -536,27 +424,9 @@ pub(super) fn verify_then_complete_outcome(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<verify::CompletionOutcome, heur::HeurError> {
-    let direct = verify::check::verify_full_i64_point_at(km, vals, target, clock)?;
-    if let Some(d) = direct.as_ref()
-        && clock.is_frame_expired()
-    {
-        return Ok(verify::CompletionOutcome::Candidate(d.clone()));
-    }
-    let completed =
-        verify::complete_and_verify_outcome(km, vals, lp_policy, target, cancel, clock)?;
-
-    Ok(match (direct, completed) {
-        (Some(d), verify::CompletionOutcome::Candidate(c)) => {
-            verify::CompletionOutcome::Candidate(if c.objective < d.objective { c } else { d })
-        }
-        (Some(d), verify::CompletionOutcome::Infeasible | verify::CompletionOutcome::Undecided) => {
-            verify::CompletionOutcome::Candidate(d)
-        }
-        (None, outcome) => outcome,
-    })
+    complete::verify_then_complete_outcome(km, vals, lp_policy, target, cancel, clock)
 }
 
-/// Completes or defers a walk skeleton (see [`verify_then_complete_outcome`]).
 pub(super) fn complete_walk_skeleton_outcome(
     km: &model::Model,
     vals: &[i64],
@@ -565,84 +435,19 @@ pub(super) fn complete_walk_skeleton_outcome(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<(verify::completion_stage::RuleOutcome, bool), heur::HeurError> {
-    if !verify::has_continuous_columns(km) {
-        return Ok((
-            verify::completion_stage::skeleton::complete_or_defer_i64(
-                km, vals, lp_policy, target, cancel, clock,
-            )?,
-            false,
-        ));
-    }
-    if target.defer_completion {
-        if let Some(direct) = verify::check::verify_full_i64_point_at(km, vals, target, clock)? {
-            return Ok((
-                verify::completion_stage::RuleOutcome::Candidate(direct),
-                false,
-            ));
-        }
-        return Ok((
-            verify::completion_stage::skeleton::complete_or_defer_i64(
-                km, vals, lp_policy, target, cancel, clock,
-            )?,
-            false,
-        ));
-    }
-
-    Ok(
-        match verify_then_complete_outcome(km, vals, lp_policy, target, cancel, clock)? {
-            verify::CompletionOutcome::Candidate(cand) => (
-                verify::completion_stage::RuleOutcome::Candidate(cand),
-                false,
-            ),
-            verify::CompletionOutcome::Infeasible => {
-                (verify::completion_stage::RuleOutcome::None, false)
-            }
-            verify::CompletionOutcome::Undecided => {
-                (verify::completion_stage::RuleOutcome::None, true)
-            }
-        },
-    )
+    complete::complete_walk_skeleton_outcome(km, vals, lp_policy, target, cancel, clock)
 }
 
 pub(super) fn record_skeleton_outcome(
     km: &model::Model,
     vals: Vec<i64>,
     target: verify::completion_stage::CompletionTarget,
-    (out, undecided): (verify::completion_stage::RuleOutcome, bool),
+    res: (verify::completion_stage::RuleOutcome, bool),
     memo: &mut guard::RunMemo,
     pending_skeletons: &mut Vec<verify::PendingSkeleton>,
     clock: &mut clock::DetClock,
 ) -> Option<heur::PrimalCandidate> {
-    match out {
-        verify::completion_stage::RuleOutcome::Candidate(cand) => Some(cand),
-        verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
-            for skel in list {
-                verify::completion_stage::skeleton::push_unique_skeleton(
-                    pending_skeletons,
-                    skel,
-                    clock,
-                );
-            }
-            None
-        }
-        verify::completion_stage::RuleOutcome::None if undecided => {
-            let skel_hash = verify::check::hash_int_columns(km, &vals);
-            memo.tried_int_hashes.remove(&skel_hash);
-            memo.deferred_int_hashes.insert(skel_hash);
-            verify::completion_stage::skeleton::push_unique_skeleton(
-                pending_skeletons,
-                verify::PendingSkeleton {
-                    values: vals,
-                    source: target.source,
-                    rule: target.rule,
-                    active_slot: target.active_slot,
-                },
-                clock,
-            );
-            None
-        }
-        verify::completion_stage::RuleOutcome::None => None,
-    }
+    complete::record_skeleton_outcome(km, vals, target, res, memo, pending_skeletons, clock)
 }
 
 pub(super) fn walk_sat_completion_cap_sub(

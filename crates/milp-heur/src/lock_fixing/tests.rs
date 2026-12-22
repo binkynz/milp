@@ -1333,12 +1333,16 @@ fn order_loop_flushes_pending_rollback_work_on_budget_expired_and_unwind_exits()
         stamp: vec![0; km2.num_cols()],
         generation: 0,
     };
-    let mut ranked2 = super::ranking::rank_free_integers(
+    let mut rank_keys2 = Vec::new();
+    let mut ranked2 = Vec::new();
+    super::ranking::rank_free_integers_into(
         &km2,
         &st2,
         &cur_trail2,
         &metrics2,
         super::FixingOrder::LockScore,
+        &mut rank_keys2,
+        &mut ranked2,
         &mut clk2,
     );
     let mut pos_of_col2: Vec<Option<usize>> = vec![None; km2.num_cols()];

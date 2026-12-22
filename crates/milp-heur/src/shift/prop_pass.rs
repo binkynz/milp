@@ -21,7 +21,13 @@ struct ShiftBacktrackFrame {
     trail_mark: trail::TrailMark,
     prop_mark: propagation::Checkpoint,
     undo_len: usize,
-    remaining: Vec<i64>,
+    rem_start: usize,
+}
+
+struct DescentScratch {
+    stack: Vec<ShiftBacktrackFrame>,
+    candidates: Vec<i64>,
+    rem_buf: Vec<i64>,
 }
 
 /// Outcome of fixing one column to one value inside a fixing pass.
@@ -41,6 +47,7 @@ struct FixWalk<'a, 'f> {
     work_vals: &'a mut Vec<i64>,
     undo_log: Vec<(usize, i64)>,
     frame: &'a mut clock::ClockFrame<'f>,
+    scratch: DescentScratch,
 }
 
 fn apply_shift_val(
@@ -254,6 +261,11 @@ pub(super) fn run_prop_fixing_pass(
         work_vals,
         undo_log: Vec::new(),
         frame,
+        scratch: DescentScratch {
+            stack: Vec::new(),
+            candidates: Vec::with_capacity(8),
+            rem_buf: Vec::new(),
+        },
     };
     let mut deepest_pos = 0_usize;
     let mut deepest_vals: Vec<i64> = Vec::new();
@@ -303,8 +315,8 @@ fn run_fixing_descent(
     (deepest_pos, deepest_vals): (&mut usize, &mut Vec<i64>),
     cancel: Option<&clock::CancelToken>,
 ) -> Result<Descent, invariant::Error> {
-    let mut stack: Vec<ShiftBacktrackFrame> = Vec::new();
-    let mut candidates: Vec<i64> = Vec::with_capacity(8);
+    walk.scratch.stack.clear();
+    walk.scratch.rem_buf.clear();
     let mut deeper = false;
     let mut pos = 0_usize;
     while pos < col_order.len() {
@@ -334,10 +346,10 @@ fn run_fixing_descent(
         }
 
         let cur = walk.work_vals.get(col).copied().unwrap_or(lo).clamp(lo, hi);
-        shift_candidates(ctx, col, &cbox, cur, &mut candidates);
+        shift_candidates(ctx, col, &cbox, cur, &mut walk.scratch.candidates);
         let mut fixed_ok = false;
         let mut idx = 0_usize;
-        while let Some(&val) = candidates.get(idx) {
+        while let Some(&val) = walk.scratch.candidates.get(idx) {
             idx = idx.saturating_add(1);
             let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
             let t_mark = scope.mark();
@@ -347,16 +359,25 @@ fn run_fixing_descent(
             match try_fix_shift_col(ctx, (spec.id, col, val), tr_ref, prop_ref, walk)? {
                 FixStep::Holds => {
                     scope.commit();
-                    if idx < candidates.len() {
-                        if stack.len() < depth_limit {
-                            stack.push(ShiftBacktrackFrame {
+                    if idx < walk.scratch.candidates.len() {
+                        if walk.scratch.stack.len() < depth_limit {
+                            let rem_start = walk.scratch.rem_buf.len();
+                            walk.scratch.rem_buf.extend(
+                                walk.scratch
+                                    .candidates
+                                    .get(idx..)
+                                    .unwrap_or(&[])
+                                    .iter()
+                                    .rev(),
+                            );
+                            walk.scratch.stack.push(ShiftBacktrackFrame {
                                 pos,
                                 col_id: spec.id,
                                 col_slot: col,
                                 trail_mark: t_mark,
                                 prop_mark: p_mark,
                                 undo_len,
-                                remaining: candidates.get(idx..).unwrap_or(&[]).to_vec(),
+                                rem_start,
                             });
                         } else {
                             deeper = true;
@@ -390,7 +411,7 @@ fn run_fixing_descent(
             );
         }
         let mut resumed = false;
-        while let Some(top) = stack.pop() {
+        while let Some(top) = walk.scratch.stack.pop() {
             if walk.frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
                 return Ok(Descent::Stopped);
             }
@@ -398,8 +419,10 @@ fn run_fixing_descent(
             prop.rollback_to(top.prop_mark);
             prop.record_pending_work(walk.frame.clock_mut());
             rollback_shift_vals(walk.work_vals, &mut walk.undo_log, top.undo_len);
-            let mut rest = top.remaining.iter().copied();
-            while let Some(next_val) = rest.next() {
+            while walk.scratch.rem_buf.len() > top.rem_start {
+                let Some(next_val) = walk.scratch.rem_buf.pop() else {
+                    break;
+                };
                 let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
                 let t_mark = scope.mark();
                 let p_mark = scope.prop_mark();
@@ -414,16 +437,15 @@ fn run_fixing_descent(
                 )? {
                     FixStep::Holds => {
                         scope.commit();
-                        let tail: Vec<i64> = rest.collect();
-                        if !tail.is_empty() {
-                            stack.push(ShiftBacktrackFrame {
+                        if walk.scratch.rem_buf.len() > top.rem_start {
+                            walk.scratch.stack.push(ShiftBacktrackFrame {
                                 pos: top.pos,
                                 col_id: top.col_id,
                                 col_slot: top.col_slot,
                                 trail_mark: t_mark,
                                 prop_mark: p_mark,
                                 undo_len,
-                                remaining: tail,
+                                rem_start: top.rem_start,
                             });
                         }
                         pos = top.pos.saturating_add(1);

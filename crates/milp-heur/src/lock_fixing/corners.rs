@@ -127,17 +127,17 @@ pub(super) fn evaluate_five_box_corners(
             };
             let c = i128::from(term.coeff);
             let is_int = !has_cont || spec.integrality == problem::column::Integrality::Integer;
-            for idx in 0..k {
-                let v = unique
-                    .get(idx)
-                    .and_then(|vec| vec.get(slot))
-                    .copied()
-                    .unwrap_or(0);
-                if let Some(a_ref) = acts.get_mut(idx)
-                    && let Some(o_ref) = ovf.get_mut(idx)
-                    && !*o_ref
-                {
-                    if let Some(prod) = c.checked_mul(i128::from(v))
+            for ((((vec, a_ref), o_ref), ia_ref), io_ref) in unique
+                .iter()
+                .zip(acts.iter_mut())
+                .zip(ovf.iter_mut())
+                .zip(int_acts.iter_mut())
+                .zip(int_ovf.iter_mut())
+            {
+                let v = vec.get(slot).copied().unwrap_or(0);
+                let v_i128 = i128::from(v);
+                if !*o_ref {
+                    if let Some(prod) = c.checked_mul(v_i128)
                         && let Some(next) = a_ref.checked_add(prod)
                     {
                         *a_ref = next;
@@ -145,12 +145,8 @@ pub(super) fn evaluate_five_box_corners(
                         *o_ref = true;
                     }
                 }
-                if is_int
-                    && let Some(ia_ref) = int_acts.get_mut(idx)
-                    && let Some(io_ref) = int_ovf.get_mut(idx)
-                    && !*io_ref
-                {
-                    if let Some(prod) = c.checked_mul(i128::from(v))
+                if is_int && !*io_ref {
+                    if let Some(prod) = c.checked_mul(v_i128)
                         && let Some(next) = ia_ref.checked_add(prod)
                     {
                         *ia_ref = next;
@@ -234,15 +230,9 @@ pub(super) fn evaluate_five_box_corners(
         let mut ones = [0_i128; 5];
         for cid in members {
             let slot = cid.slot();
-            for idx in 0..k {
-                let v = unique
-                    .get(idx)
-                    .and_then(|vec| vec.get(slot))
-                    .copied()
-                    .unwrap_or(0);
-                if let Some(o_ref) = ones.get_mut(idx) {
-                    *o_ref = o_ref.saturating_add(i128::from(v));
-                }
+            for (vec, o_ref) in unique.iter().zip(ones.iter_mut()) {
+                let v = vec.get(slot).copied().unwrap_or(0);
+                *o_ref = o_ref.saturating_add(i128::from(v));
             }
         }
         let rhs = i128::from(card.rhs);

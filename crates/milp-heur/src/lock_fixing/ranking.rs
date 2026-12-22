@@ -267,15 +267,19 @@ pub(super) struct RankKey {
     col_slot: usize,
 }
 
-pub(super) fn rank_free_integers(
+#[expect(clippy::too_many_arguments)]
+pub(super) fn rank_free_integers_into(
     km: &model::Model,
     st: &structure::Structure,
     base_trail: &trail::Trail,
     metrics: &super::OrderMetrics,
     order: super::FixingOrder,
+    rank_keys: &mut Vec<RankKey>,
+    out: &mut Vec<usize>,
     clock: &mut clock::DetClock,
-) -> Vec<usize> {
-    let mut ranked = Vec::new();
+) {
+    rank_keys.clear();
+    out.clear();
     let mut ops = 0_usize;
     for (c, spec) in km.columns().iter().enumerate() {
         if (c & 63) == 0 && clock.is_frame_expired() {
@@ -324,7 +328,7 @@ pub(super) fn rank_free_integers(
             super::FixingOrder::TightRowDegree => rdeg,
         };
 
-        ranked.push(RankKey {
+        rank_keys.push(RankKey {
             primary_inv: u64::MAX.saturating_sub(primary),
             span_inv: u64::MAX.saturating_sub(span),
             coupling_inv: u64::MAX.saturating_sub(coupling),
@@ -342,16 +346,16 @@ pub(super) fn rank_free_integers(
         );
     }
 
-    ranked.sort_unstable();
+    rank_keys.sort_unstable();
     // Comparison sort (`len * ceil(log2 len)` key compares) plus the slot projection.
-    let ranked_len = u64::try_from(ranked.len()).unwrap_or(u64::MAX);
+    let ranked_len = u64::try_from(rank_keys.len()).unwrap_or(u64::MAX);
     clock.record(
         clock::CounterFamily::Scan,
         ranked_len
-            .saturating_mul(u64::from(usize::BITS - ranked.len().leading_zeros()))
+            .saturating_mul(u64::from(usize::BITS - rank_keys.len().leading_zeros()))
             .saturating_add(ranked_len),
     );
-    ranked.into_iter().map(|k| k.col_slot).collect()
+    out.extend(rank_keys.iter().map(|k| k.col_slot));
 }
 
 pub(super) fn choose_decision(

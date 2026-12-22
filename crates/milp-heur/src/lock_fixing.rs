@@ -350,6 +350,9 @@ fn run_lock_fixing_observed(
         !matches!(cfg.order, FixingOrder::ObjectiveWeighted) || metrics.has_nonzero_int_cost
     });
     let total_search_cap = mixed_split.map(|(cap, _)| cap).or(frame_budget_sub_ticks);
+    let mut pos_of_col: Vec<Option<usize>> = vec![None; ncols];
+    let mut rank_keys: Vec<ranking::RankKey> = Vec::new();
+    let mut ranked: Vec<usize> = Vec::new();
 
     for cfg in active_orders {
         let order_rem = total_search_cap
@@ -361,12 +364,20 @@ fn run_lock_fixing_observed(
             break;
         }
 
-        let mut ranked =
-            ranking::rank_free_integers(km, st, &base_trail, &metrics, cfg.order, clock);
+        ranking::rank_free_integers_into(
+            km,
+            st,
+            &base_trail,
+            &metrics,
+            cfg.order,
+            &mut rank_keys,
+            &mut ranked,
+            clock,
+        );
         if ranked.is_empty() || clock.is_frame_expired() {
             continue;
         }
-        let mut pos_of_col: Vec<Option<usize>> = vec![None; ncols];
+        pos_of_col.fill(None);
         for (idx, &c) in ranked.iter().enumerate() {
             if let Some(slot) = pos_of_col.get_mut(c) {
                 *slot = Some(idx);

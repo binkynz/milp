@@ -199,7 +199,6 @@ pub(crate) fn run_shift_in_suite(
     };
     let base_prop_mark = prop.mark();
 
-    let lin_weights = vec![1_u64; km.num_linear()];
     clock.record(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_linear().div_ceil(8).max(1)).unwrap_or(1),
@@ -207,6 +206,7 @@ pub(crate) fn run_shift_in_suite(
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut best_partial: Option<(usize, Vec<i64>)> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
+    let mut cand_buf: Vec<i64> = Vec::with_capacity(8);
     let starts = DEFAULT_MAX_STARTS;
 
     for start_idx in 0..starts {
@@ -375,7 +375,6 @@ pub(crate) fn run_shift_in_suite(
                 km,
                 inc: &inc,
                 obj_coeffs: &obj_coeffs,
-                lin_weights: &lin_weights,
             };
             for (c, cbox) in eval_boxes.iter().enumerate() {
                 if frame.is_expired() {
@@ -383,9 +382,14 @@ pub(crate) fn run_shift_in_suite(
                 }
                 frame.record(clock::CounterFamily::Polish, 1);
                 let cur_v = vals.get(c).copied().unwrap_or(0);
-                if let Some((improv, neg_obj, next_v)) =
-                    local_step::best_integer_step_for_col(&step_view, c, cur_v, cbox, &mut frame)
-                {
+                if let Some((improv, neg_obj, next_v)) = local_step::best_integer_step_for_col(
+                    &step_view,
+                    c,
+                    cur_v,
+                    cbox,
+                    &mut cand_buf,
+                    &mut frame,
+                ) {
                     heap.push(local_step::ShiftQueueItem {
                         score_improvement: improv,
                         neg_obj_gain: neg_obj,
@@ -412,6 +416,11 @@ pub(crate) fn run_shift_in_suite(
                     };
                     sync_cursor.sync_chunk(km, &base_trail, &mut buf, &mut frame);
                 }
+                let step_view = local_step::IntegerStepView {
+                    km,
+                    inc: &inc,
+                    obj_coeffs: &obj_coeffs,
+                };
                 for &dc in &dirty.cols {
                     if frame.is_expired() {
                         break;
@@ -426,17 +435,16 @@ pub(crate) fn run_shift_in_suite(
                         u64::try_from(deg.max(1)).unwrap_or(1)
                     });
                     frame.record(clock::CounterFamily::Polish, eval_work);
-                    let step_view = local_step::IntegerStepView {
-                        km,
-                        inc: &inc,
-                        obj_coeffs: &obj_coeffs,
-                        lin_weights: &lin_weights,
-                    };
                     if let (Some(&cur_v), Some(cbox), Some(&stamp)) =
                         (vals.get(dc), eval_boxes.get(dc), col_stamps.get(dc))
                         && let Some((improv, neg_obj, next_v)) =
                             local_step::best_integer_step_for_col(
-                                &step_view, dc, cur_v, cbox, &mut frame,
+                                &step_view,
+                                dc,
+                                cur_v,
+                                cbox,
+                                &mut cand_buf,
+                                &mut frame,
                             )
                     {
                         heap.push(local_step::ShiftQueueItem {

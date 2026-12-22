@@ -203,6 +203,9 @@ pub(super) fn dfs_clauses(
     clock: &mut clock::DetClock,
 ) -> Result<bool, invariant::Error> {
     let mut stack: Vec<DfsFrame> = Vec::new();
+    let mut branch_lits: Vec<BranchLitKey> = Vec::new();
+    let mut hub_cache: Vec<(usize, usize)> = Vec::new();
+    let mut conflict_path: Vec<(usize, i64)> = Vec::new();
 
     'dfs: loop {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(ctx.cancel) {
@@ -313,118 +316,109 @@ pub(super) fn dfs_clauses(
             let clause_valid_now = !cl.is_conflict();
 
             let mut branch_ops = cl.lits.len();
-            let mut branch_lits: Vec<BranchLitKey> = cl
-                .lits
-                .iter()
-                .filter_map(|lit| {
-                    let spec = ctx.km.columns().get(lit.col)?;
-                    let cbox = state.cur_trail.box_of(spec.id)?;
-                    let (lo, hi) = (cbox.lower.finite()?, cbox.upper.finite()?);
-                    if lo >= hi
-                        || !verify::in_endpoint_box_i64(cbox.lower, cbox.upper, lit.true_val)
-                    {
-                        return None;
-                    }
-                    let obj_c = ctx.obj_coeffs.get(lit.col).copied().unwrap_or(0);
-                    let cost_score = if ctx.restart.is_multiple_of(2) {
-                        obj_c.saturating_mul(lit.true_val)
-                    } else {
-                        -obj_c.saturating_mul(lit.true_val)
-                    };
-                    let packing_pressure = if at_max {
-                        0
-                    } else {
-                        branch_ops = branch_ops.saturating_add(
-                            state
-                                .tracker
-                                .graph
-                                .col_to_clauses
-                                .get(lit.col)
-                                .map_or(0, Vec::len),
-                        );
+            branch_lits.clear();
+            branch_lits.extend(cl.lits.iter().filter_map(|lit| {
+                let spec = ctx.km.columns().get(lit.col)?;
+                let cbox = state.cur_trail.box_of(spec.id)?;
+                let (lo, hi) = (cbox.lower.finite()?, cbox.upper.finite()?);
+                if lo >= hi || !verify::in_endpoint_box_i64(cbox.lower, cbox.upper, lit.true_val) {
+                    return None;
+                }
+                let obj_c = ctx.obj_coeffs.get(lit.col).copied().unwrap_or(0);
+                let cost_score = if ctx.restart.is_multiple_of(2) {
+                    obj_c.saturating_mul(lit.true_val)
+                } else {
+                    -obj_c.saturating_mul(lit.true_val)
+                };
+                let packing_pressure = if at_max {
+                    0
+                } else {
+                    branch_ops = branch_ops.saturating_add(
                         state
                             .tracker
-                            .open_packing_pressure(cid, lit.col, lit.true_val)
-                    };
-                    let couple_deg = state
-                        .tracker
-                        .graph
-                        .col_couple_deg
-                        .get(lit.col)
-                        .copied()
-                        .unwrap_or(0);
-                    let total_deg = state
-                        .tracker
-                        .graph
-                        .col_total_deg
-                        .get(lit.col)
-                        .copied()
-                        .unwrap_or(0);
-                    let mut span_score = state
-                        .tracker
-                        .graph
-                        .col_span_score
-                        .get(lit.col)
-                        .copied()
-                        .unwrap_or(0);
-
-                    let mut needs_new_hub = 0_u8;
-                    let mut redirect_hub = None;
-                    if !at_max
-                        && let Some(&(trig_val, hub_col, hub_req_val)) = state
-                            .tracker
-                            .hubs
-                            .col_guard_hub
+                            .graph
+                            .col_to_clauses
                             .get(lit.col)
-                            .and_then(Option::as_ref)
-                        && trig_val == lit.true_val
-                        && let Some(hub_spec) = ctx.km.columns().get(hub_col)
-                        && let Some(hub_box) = state.cur_trail.box_of(hub_spec.id)
-                        && let (Some(h_lo), Some(h_hi)) =
-                            (hub_box.lower.finite(), hub_box.upper.finite())
+                            .map_or(0, Vec::len),
+                    );
+                    state
+                        .tracker
+                        .open_packing_pressure(cid, lit.col, lit.true_val)
+                };
+                let couple_deg = state
+                    .tracker
+                    .graph
+                    .col_couple_deg
+                    .get(lit.col)
+                    .copied()
+                    .unwrap_or(0);
+                let total_deg = state
+                    .tracker
+                    .graph
+                    .col_total_deg
+                    .get(lit.col)
+                    .copied()
+                    .unwrap_or(0);
+                let mut span_score = state
+                    .tracker
+                    .graph
+                    .col_span_score
+                    .get(lit.col)
+                    .copied()
+                    .unwrap_or(0);
+
+                let mut needs_new_hub = 0_u8;
+                let mut redirect_hub = None;
+                if !at_max
+                    && let Some(&(trig_val, hub_col, hub_req_val)) = state
+                        .tracker
+                        .hubs
+                        .col_guard_hub
+                        .get(lit.col)
+                        .and_then(Option::as_ref)
+                    && trig_val == lit.true_val
+                    && let Some(hub_spec) = ctx.km.columns().get(hub_col)
+                    && let Some(hub_box) = state.cur_trail.box_of(hub_spec.id)
+                    && let (Some(h_lo), Some(h_hi)) =
+                        (hub_box.lower.finite(), hub_box.upper.finite())
+                {
+                    span_score = span_score.max(
+                        state
+                            .tracker
+                            .graph
+                            .col_span_score
+                            .get(hub_col)
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                    if h_lo < h_hi
+                        && verify::in_endpoint_box_i64(hub_box.lower, hub_box.upper, hub_req_val)
                     {
-                        span_score = span_score.max(
-                            state
-                                .tracker
-                                .graph
-                                .col_span_score
-                                .get(hub_col)
-                                .copied()
-                                .unwrap_or(0),
-                        );
-                        if h_lo < h_hi
-                            && verify::in_endpoint_box_i64(
-                                hub_box.lower,
-                                hub_box.upper,
-                                hub_req_val,
-                            )
-                        {
-                            needs_new_hub = 1;
-                            redirect_hub = Some((hub_col, hub_req_val));
-                        }
+                        needs_new_hub = 1;
+                        redirect_hub = Some((hub_col, hub_req_val));
                     }
+                }
 
-                    let tie_col = if ctx.restart.is_multiple_of(2) {
-                        lit.col
-                    } else {
-                        usize::MAX.saturating_sub(lit.col)
-                    };
+                let tie_col = if ctx.restart.is_multiple_of(2) {
+                    lit.col
+                } else {
+                    usize::MAX.saturating_sub(lit.col)
+                };
 
-                    Some(BranchLitKey {
-                        cost_score,
-                        needs_new_hub,
-                        uncovered_span_inv: usize::MAX,
-                        packing_pressure,
-                        span_score_inv: usize::MAX.saturating_sub(span_score),
-                        couple_deg_inv: usize::MAX.saturating_sub(couple_deg),
-                        total_deg_inv: usize::MAX.saturating_sub(total_deg),
-                        tie_col,
-                        col: lit.col,
-                        true_val: lit.true_val,
-                        redirect_hub,
-                    })
+                Some(BranchLitKey {
+                    cost_score,
+                    needs_new_hub,
+                    uncovered_span_inv: usize::MAX,
+                    packing_pressure,
+                    span_score_inv: usize::MAX.saturating_sub(span_score),
+                    couple_deg_inv: usize::MAX.saturating_sub(couple_deg),
+                    total_deg_inv: usize::MAX.saturating_sub(total_deg),
+                    tie_col,
+                    col: lit.col,
+                    true_val: lit.true_val,
+                    redirect_hub,
                 })
-                .collect();
+            }));
             if below_min && !branch_lits.is_empty() {
                 let min_new_hub_cost = branch_lits
                     .iter()
@@ -437,7 +431,7 @@ pub(super) fn dfs_clauses(
                         .any(|k| k.needs_new_hub == 0 && k.cost_score <= min_c)
                 });
                 if !active_beats_new_hub {
-                    let mut hub_cache: Vec<(usize, usize)> = Vec::new();
+                    hub_cache.clear();
                     for k in &mut branch_lits {
                         if k.needs_new_hub == 1
                             && let Some((hub_col, _)) = k.redirect_hub
@@ -547,7 +541,8 @@ pub(super) fn dfs_clauses(
             continue 'dfs;
         }
 
-        let mut conflict_path: Vec<(usize, i64)> = stack.iter().map(|f| f.decision).collect();
+        conflict_path.clear();
+        conflict_path.extend(stack.iter().map(|f| f.decision));
         while let Some(frame) = stack.pop() {
             rollback_frame(
                 state,
@@ -579,7 +574,8 @@ pub(super) fn dfs_clauses(
                     });
                     continue 'dfs;
                 }
-                conflict_path = stack.iter().map(|f| f.decision).collect();
+                conflict_path.clear();
+                conflict_path.extend(stack.iter().map(|f| f.decision));
                 conflict_path.push((alt_col, alt_val));
             }
         }

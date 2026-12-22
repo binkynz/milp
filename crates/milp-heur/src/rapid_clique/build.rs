@@ -378,6 +378,8 @@ impl tracker::ClauseTracker {
                 lit_undo: Vec::new(),
                 undo_log: Vec::new(),
                 synced_entries: 0,
+                prop_queue: Vec::new(),
+                touched_cids: Vec::new(),
             },
         })
     }

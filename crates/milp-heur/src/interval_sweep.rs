@@ -31,22 +31,50 @@ pub fn feasible_linear_interval_for_col(
     frame: &mut clock::ClockFrame<'_>,
 ) -> Option<(i64, i64)> {
     let spec = km.columns().get(col)?;
-    let (mut lo, mut hi) = verify::box_bounds_i64(cbox);
+    let (lo, hi) = verify::box_bounds_i64(cbox);
+
+    feasible_linear_interval_for_spec(km, spec, cur_val, lo, hi, inc, frame)
+}
+
+fn feasible_linear_interval_for_spec(
+    km: &model::Model,
+    spec: &model::ColumnSpec,
+    cur_val: i64,
+    lo: i64,
+    hi: i64,
+    inc: &row_eval::IncrementalRows,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<(i64, i64)> {
+    let mut lo_128 = i128::from(lo);
+    let mut hi_128 = i128::from(hi);
+    let cur_128 = i128::from(cur_val);
+    let filter_active = inc.mode() == row_eval::RowFilterMode::PureIntegerRows;
+    let active_linear = inc.linear.active.as_slice();
+    let overflowed = inc.linear.overflowed.as_slice();
+    let acts = inc.linear.acts.as_slice();
+    let ranges = inc.linear.ranges.as_slice();
 
     for entry in km.col_linear_entries(spec.id) {
         if frame.is_expired() {
             return None;
         }
         frame.record(clock::CounterFamily::Polish, 1);
-        let Some(act) = inc.linear_activity(entry.row_slot) else {
+        let r = entry.row_slot;
+        if filter_active && !active_linear.get(r).copied().unwrap_or(false) {
+            continue;
+        }
+        if overflowed.get(r).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(&act) = acts.get(r) else {
             continue;
         };
         let a = i128::from(entry.coeff);
         if a == 0 {
             continue;
         }
-        let residual = act.saturating_sub(a.saturating_mul(i128::from(cur_val)));
-        let (r_lo, r_hi) = inc.linear_range(entry.row_slot);
+        let residual = act.saturating_sub(a.saturating_mul(cur_128));
+        let (r_lo, r_hi) = ranges.get(r).copied().unwrap_or((None, None));
 
         let (var_lo, var_hi) = match (r_lo, r_hi) {
             (Some(rl), Some(rh)) => {
@@ -57,38 +85,37 @@ pub fn feasible_linear_interval_for_col(
             (Some(rl), None) => {
                 let lhs_min = rl.saturating_sub(residual);
                 if a > 0 {
-                    (ceil_div_i128(lhs_min, a), i128::from(hi))
+                    (ceil_div_i128(lhs_min, a), hi_128)
                 } else {
-                    (i128::from(lo), floor_div_i128(lhs_min, a))
+                    (lo_128, floor_div_i128(lhs_min, a))
                 }
             }
             (None, Some(rh)) => {
                 let lhs_max = rh.saturating_sub(residual);
                 if a > 0 {
-                    (i128::from(lo), floor_div_i128(lhs_max, a))
+                    (lo_128, floor_div_i128(lhs_max, a))
                 } else {
-                    (ceil_div_i128(lhs_max, a), i128::from(hi))
+                    (ceil_div_i128(lhs_max, a), hi_128)
                 }
             }
-            (None, None) => (i128::from(lo), i128::from(hi)),
+            (None, None) => (lo_128, hi_128),
         };
 
-        if let Ok(vlo) = i64::try_from(var_lo) {
-            lo = lo.max(vlo);
-        } else if var_lo > i128::from(hi) {
+        if var_lo > hi_128 || var_hi < lo_128 {
             return None;
         }
-        if let Ok(vhi) = i64::try_from(var_hi) {
-            hi = hi.min(vhi);
-        } else if var_hi < i128::from(lo) {
-            return None;
+        if var_lo > lo_128 {
+            lo_128 = var_lo;
         }
-        if lo > hi {
+        if var_hi < hi_128 {
+            hi_128 = var_hi;
+        }
+        if lo_128 > hi_128 {
             return None;
         }
     }
 
-    Some((lo, hi))
+    Some((i64::try_from(lo_128).ok()?, i64::try_from(hi_128).ok()?))
 }
 
 fn divide_interval(a: i128, min_rhs: i128, max_rhs: i128) -> (i128, i128) {
@@ -102,12 +129,36 @@ fn divide_interval(a: i128, min_rhs: i128, max_rhs: i128) -> (i128, i128) {
 #[inline]
 fn floor_div_i128(num: i128, den: i128) -> i128 {
     // Callers enforce `den != 0`; the sole `None` is `i128::MIN / -1 = +2^127 > i64::MAX`.
+    if den == 1 {
+        return num;
+    }
+    if den == -1 {
+        return num.checked_neg().unwrap_or(i128::MAX);
+    }
+    if let (Ok(n64), Ok(d64)) = (i64::try_from(num), i64::try_from(den)) {
+        let q = n64 / d64;
+        let r = n64 % d64;
+        let adj = i64::from(r != 0 && ((r < 0) != (d64 < 0)));
+        return i128::from(q - adj);
+    }
     util::floor_div_i128(num, den).unwrap_or(i128::MAX)
 }
 
 #[inline]
 fn ceil_div_i128(num: i128, den: i128) -> i128 {
     // Callers enforce `den != 0`; the sole `None` is `i128::MIN / -1 = +2^127 > i64::MAX`.
+    if den == 1 {
+        return num;
+    }
+    if den == -1 {
+        return num.checked_neg().unwrap_or(i128::MAX);
+    }
+    if let (Ok(n64), Ok(d64)) = (i64::try_from(num), i64::try_from(den)) {
+        let q = n64 / d64;
+        let r = n64 % d64;
+        let adj = i64::from(r != 0 && ((r > 0) == (d64 > 0)));
+        return i128::from(q + adj);
+    }
     util::ceil_div_i128(num, den).unwrap_or(i128::MAX)
 }
 
@@ -123,11 +174,12 @@ pub fn sweep_in_place(
     max_passes: usize,
     frame: &mut clock::ClockFrame<'_>,
 ) -> bool {
-    let lin_weights = vec![1_u64; km.num_linear()];
     frame.record(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_linear().div_ceil(8).max(1)).unwrap_or(1),
     );
+    let has_cards = km.num_cardinalities() > 0;
+    let has_inds = km.num_indicators() > 0;
 
     for _pass in 0..max_passes.max(1) {
         if frame.is_expired() {
@@ -148,19 +200,29 @@ pub fn sweep_in_place(
             let cur_v = vals.get(col).copied().unwrap_or(0);
             let obj_c = obj_coeffs.get(col).copied().unwrap_or(0);
 
-            let extra_touches = km
-                .col_cardinality_slots(spec.id)
-                .len()
-                .saturating_add(km.col_indicator_payload_entries(spec.id).len())
-                .saturating_add(km.literal_indicator_slots(spec.id).len());
-            if extra_touches > 0 {
-                frame.record(
-                    clock::CounterFamily::Polish,
-                    u64::try_from(extra_touches).unwrap_or(1),
-                );
+            if has_cards || has_inds {
+                let extra_touches = (if has_cards {
+                    km.col_cardinality_slots(spec.id).len()
+                } else {
+                    0
+                })
+                .saturating_add(if has_inds {
+                    km.col_indicator_payload_entries(spec.id)
+                        .len()
+                        .saturating_add(km.literal_indicator_slots(spec.id).len())
+                } else {
+                    0
+                });
+                if extra_touches > 0 {
+                    frame.record(
+                        clock::CounterFamily::Polish,
+                        u64::try_from(extra_touches).unwrap_or(1),
+                    );
+                }
             }
+            let (blo, bhi) = verify::box_bounds_i64(cbox);
             if let Some((ilo, ihi)) =
-                feasible_linear_interval_for_col(km, col, cur_v, cbox, inc, frame)
+                feasible_linear_interval_for_spec(km, spec, cur_v, blo, bhi, inc, frame)
             {
                 let target = if obj_c > 0 {
                     ilo
@@ -174,7 +236,7 @@ pub fn sweep_in_place(
                     ihi
                 };
                 if target != cur_v {
-                    let net_v = inc.delta_weighted_violation(km, col, cur_v, target, &lin_weights);
+                    let net_v = inc.delta_weighted_violation(km, col, cur_v, target, &[]);
                     if net_v <= 0 {
                         if let Some(slot) = vals.get_mut(col) {
                             *slot = target;
@@ -186,15 +248,20 @@ pub fn sweep_in_place(
                 }
             }
 
-            let (blo, bhi) = verify::box_bounds_i64(cbox);
             let step_cands = [blo, bhi, cur_v.saturating_sub(1), cur_v.saturating_add(1)];
+            let mut seen = [0_i64; 4];
+            let mut seen_len = 0_usize;
             let mut best_cand: Option<(i128, i128, i64)> = None;
             for cand in step_cands {
                 let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, cand);
-                if clamped == cur_v {
+                if clamped == cur_v || seen.get(..seen_len).is_some_and(|s| s.contains(&clamped)) {
                     continue;
                 }
-                let dv = inc.delta_weighted_violation(km, col, cur_v, clamped, &lin_weights);
+                if let Some(slot) = seen.get_mut(seen_len) {
+                    *slot = clamped;
+                    seen_len = seen_len.saturating_add(1);
+                }
+                let dv = inc.delta_weighted_violation(km, col, cur_v, clamped, &[]);
                 let do_cost =
                     row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_v, clamped);
                 if dv < 0 || (dv == 0 && inc.total_violated() == 0 && do_cost < 0) {

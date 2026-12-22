@@ -372,11 +372,14 @@ impl GuardCoverTracker {
             self.synced_entries = target;
         }
 
-        for e_idx in self.synced_entries..entries.len() {
+        for (offset, entry) in entries
+            .get(self.synced_entries..)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let e_idx = self.synced_entries.saturating_add(offset);
             ops = ops.saturating_add(1);
-            let Some(entry) = entries.get(e_idx) else {
-                continue;
-            };
             let u = entry.column.slot();
             let Some(ev) = self.hub_enable_val.get(u).copied().flatten() else {
                 continue;
