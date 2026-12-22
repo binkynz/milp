@@ -11,7 +11,7 @@ use milp_exact::number;
 use super::activity;
 use super::bounds;
 use super::state;
-use crate::kernel::{structure, trail};
+use crate::kernel::{model, structure, trail};
 
 impl super::Propagation {
     /// Runs sparse fixpoint propagation over linear rows, native indicators,
@@ -377,22 +377,15 @@ impl super::Propagation {
         new_box: trail::ColBox,
         tag: usize,
     ) -> u64 {
-        let slot = col.slot();
-        let Some(&old_box) = self.sync.boxes_cache.get(slot) else {
-            return 0;
-        };
-        if old_box == new_box {
-            return 0;
-        }
-        let tag = self
-            .sync
-            .undo_log
-            .last()
-            .map_or(tag, |last| tag.max(last.tag));
-        self.sync
-            .undo_log
-            .push(state::UndoEntry { col, old_box, tag });
-        self.adjust_col_activities(col, old_box, new_box, true)
+        apply_col_change_parts(
+            &self.model,
+            &mut self.sync,
+            &mut self.activities,
+            &mut self.queues,
+            col,
+            new_box,
+            tag,
+        )
     }
 
     /// Restores `target_box` for `col` without queueing rows, returning the number of activity
@@ -409,7 +402,18 @@ impl super::Propagation {
         if old_box == target_box {
             return 0;
         }
-        self.adjust_col_activities(col, old_box, target_box, false)
+        adjust_col_activities_parts(
+            &self.model,
+            &mut self.sync,
+            &mut self.activities,
+            &mut self.queues,
+            col,
+            BoxMove {
+                old_box,
+                new_box: target_box,
+                enqueue: false,
+            },
+        )
     }
 
     /// Moves `col` from `old_box` to `new_box` in every incident activity and returns the
@@ -423,108 +427,18 @@ impl super::Propagation {
         new_box: trail::ColBox,
         enqueue: bool,
     ) -> u64 {
-        let slot = col.slot();
-        if let Some(cell) = self.sync.boxes_cache.get_mut(slot) {
-            *cell = new_box;
-        }
-        let mut touched = 1_usize;
-
-        for entry in self.model.col_linear_entries(col) {
-            touched = touched.saturating_add(1);
-            if let Some(act) = self.activities.linear_act.get_mut(entry.row_slot) {
-                if !act.try_adjust_term(entry.coeff, old_box, new_box) {
-                    let terms = self.model.linear_terms(entry.row_slot);
-                    touched = touched.saturating_add(terms.len());
-                    *act = activity::RowActivity::compute(terms, &self.sync.boxes_cache);
-                }
-                if enqueue {
-                    self.queues.linear_queue.insert(entry.row_slot);
-                }
-            }
-            // Tightening only shrinks spreads, so only a widening can raise the bound.
-            if let Some(ub) = self.activities.linear_max_spreads.get_mut(entry.row_slot) {
-                *ub = activity::max_spread_bound(*ub, activity::term_spread(entry.coeff, new_box));
-            }
-        }
-
-        if enqueue {
-            let ind_slots = self.model.literal_indicator_slots(col);
-            touched = touched.saturating_add(ind_slots.len());
-            for &ind_slot in ind_slots {
-                self.queues.ind_queue.insert(ind_slot);
-            }
-        }
-
-        for entry in self.model.col_indicator_payload_entries(col) {
-            touched = touched.saturating_add(1);
-            if let Some(act) = self.activities.ind_act.get_mut(entry.row_slot) {
-                if !act.try_adjust_term(entry.coeff, old_box, new_box) {
-                    let terms = self.model.indicator_terms(entry.row_slot);
-                    touched = touched.saturating_add(terms.len());
-                    *act = activity::RowActivity::compute(terms, &self.sync.boxes_cache);
-                }
-                if enqueue {
-                    self.queues.ind_queue.insert(entry.row_slot);
-                }
-            }
-        }
-
-        let card_slots = self.model.col_cardinality_slots(col);
-        touched = touched.saturating_add(card_slots.len());
-        for &card_slot in card_slots {
-            if let Some(ca) = self.activities.card_act.get_mut(card_slot) {
-                if activity::CardActivity::is_one(old_box)
-                    != activity::CardActivity::is_one(new_box)
-                {
-                    if activity::CardActivity::is_one(new_box) {
-                        ca.fixed_ones = ca.fixed_ones.saturating_add(1);
-                    } else {
-                        ca.fixed_ones = ca.fixed_ones.saturating_sub(1);
-                    }
-                }
-                if activity::CardActivity::can_be_one(old_box)
-                    != activity::CardActivity::can_be_one(new_box)
-                {
-                    if activity::CardActivity::can_be_one(new_box) {
-                        ca.max_possible_ones = ca.max_possible_ones.saturating_add(1);
-                    } else {
-                        ca.max_possible_ones = ca.max_possible_ones.saturating_sub(1);
-                    }
-                }
-                if enqueue {
-                    self.queues.card_queue.insert(card_slot);
-                }
-            }
-        }
-
-        if enqueue {
-            touched = touched.saturating_add(1);
-            self.queues.col_struct_queue.insert(slot);
-        }
-
-        if let Some(cache) = self.activities.objective_cache.as_mut()
-            && !cache.coalesce_overflow
-        {
-            touched = touched.saturating_add(1);
-            if let Some(&term_idx) = cache.col_to_term.get(slot)
-                && term_idx != u32::MAX
-                && let Some(&term) = cache
-                    .terms
-                    .get(usize::try_from(term_idx).unwrap_or(usize::MAX))
-            {
-                if !cache.act.try_adjust_term(term.coeff, old_box, new_box) {
-                    touched = touched.saturating_add(cache.terms.len());
-                    cache.act =
-                        activity::RowActivity::compute(&cache.terms, &self.sync.boxes_cache);
-                }
-                cache.update_term_spread(term_idx, term.coeff, old_box, new_box);
-                if enqueue {
-                    cache.obj_dirty = true;
-                }
-            }
-        }
-
-        bounds::usize_ops(touched)
+        adjust_col_activities_parts(
+            &self.model,
+            &mut self.sync,
+            &mut self.activities,
+            &mut self.queues,
+            col,
+            BoxMove {
+                old_box,
+                new_box,
+                enqueue,
+            },
+        )
     }
 
     pub(super) fn apply_literal(
@@ -534,21 +448,240 @@ impl super::Propagation {
         reason: trail::TrailReason,
         clock: &mut clock::DetClock,
     ) -> Result<bounds::ApplyOutcome, invariant::Error> {
-        match trail.propagate(lit, reason) {
-            Ok(trail::TightenOutcome::Tightened) => {
-                if let Some(new_box) = trail.box_of(lit.column) {
-                    let tag = trail.len().saturating_sub(1);
-                    let ops = self.apply_col_change(lit.column, new_box, tag);
-                    if ops > 0 {
-                        clock.record(clock::CounterFamily::Propagation, ops);
+        apply_literal_parts(
+            &self.model,
+            &mut self.sync,
+            &mut self.activities,
+            &mut self.queues,
+            trail,
+            LiteralStep { lit, reason },
+            clock,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BoxMove {
+    pub(super) old_box: trail::ColBox,
+    pub(super) new_box: trail::ColBox,
+    pub(super) enqueue: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LiteralStep {
+    pub(super) lit: trail::Literal,
+    pub(super) reason: trail::TrailReason,
+}
+
+pub(super) fn mark_synced_parts(sync: &mut state::TrailSyncCache, trail: &trail::Trail) {
+    let len = trail.len();
+    sync.synced_trail_len = len;
+    sync.synced_serial = len.checked_sub(1).and_then(|i| trail.serial_at(i));
+}
+
+fn apply_col_change_parts(
+    model: &model::Model,
+    sync: &mut state::TrailSyncCache,
+    activities: &mut state::ActivityStore,
+    queues: &mut state::DirtyQueues,
+    col: column::Id,
+    new_box: trail::ColBox,
+    tag: usize,
+) -> u64 {
+    let slot = col.slot();
+    let Some(&old_box) = sync.boxes_cache.get(slot) else {
+        return 0;
+    };
+    if old_box == new_box {
+        return 0;
+    }
+    let tag = sync.undo_log.last().map_or(tag, |last| tag.max(last.tag));
+    sync.undo_log.push(state::UndoEntry { col, old_box, tag });
+    adjust_col_activities_parts(
+        model,
+        sync,
+        activities,
+        queues,
+        col,
+        BoxMove {
+            old_box,
+            new_box,
+            enqueue: true,
+        },
+    )
+}
+
+pub(super) fn adjust_col_activities_parts(
+    model: &model::Model,
+    sync: &mut state::TrailSyncCache,
+    activities: &mut state::ActivityStore,
+    queues: &mut state::DirtyQueues,
+    col: column::Id,
+    mv: BoxMove,
+) -> u64 {
+    let BoxMove {
+        old_box,
+        new_box,
+        enqueue,
+    } = mv;
+    let slot = col.slot();
+    if let Some(cell) = sync.boxes_cache.get_mut(slot) {
+        *cell = new_box;
+    }
+    let delta = activity::ColumnDelta::new(old_box, new_box);
+    let mut touched = 1_usize;
+
+    let linear_entries = model.col_linear_entries(col);
+    touched = touched.saturating_add(linear_entries.len());
+    if delta.widened {
+        let new_width = delta.new_width();
+        for entry in linear_entries {
+            if let Some(act) = activities.linear_act.get_mut(entry.row_slot) {
+                if !act.try_adjust_term_delta(entry.coeff, &delta) {
+                    let terms = model.linear_terms(entry.row_slot);
+                    touched = touched.saturating_add(terms.len());
+                    *act = activity::RowActivity::compute(terms, &sync.boxes_cache);
+                }
+                if enqueue {
+                    queues.linear_queue.insert(entry.row_slot);
+                }
+            }
+            if let Some(ub) = activities.linear_max_spreads.get_mut(entry.row_slot)
+                && let Some(cur_ub) = *ub
+            {
+                *ub = activity::term_spread_with_width(entry.coeff, new_width)
+                    .map(|sp| cur_ub.max(sp));
+            }
+        }
+    } else if enqueue {
+        for entry in linear_entries {
+            if let Some(act) = activities.linear_act.get_mut(entry.row_slot) {
+                if !act.try_adjust_term_delta(entry.coeff, &delta) {
+                    let terms = model.linear_terms(entry.row_slot);
+                    touched = touched.saturating_add(terms.len());
+                    *act = activity::RowActivity::compute(terms, &sync.boxes_cache);
+                }
+                queues.linear_queue.insert(entry.row_slot);
+            }
+        }
+    } else {
+        for entry in linear_entries {
+            if let Some(act) = activities.linear_act.get_mut(entry.row_slot)
+                && !act.try_adjust_term_delta(entry.coeff, &delta)
+            {
+                let terms = model.linear_terms(entry.row_slot);
+                touched = touched.saturating_add(terms.len());
+                *act = activity::RowActivity::compute(terms, &sync.boxes_cache);
+            }
+        }
+    }
+
+    if enqueue {
+        let ind_slots = model.literal_indicator_slots(col);
+        touched = touched.saturating_add(ind_slots.len());
+        for &ind_slot in ind_slots {
+            queues.ind_queue.insert(ind_slot);
+        }
+    }
+
+    let ind_payload_entries = model.col_indicator_payload_entries(col);
+    touched = touched.saturating_add(ind_payload_entries.len());
+    for entry in ind_payload_entries {
+        if let Some(act) = activities.ind_act.get_mut(entry.row_slot) {
+            if !act.try_adjust_term_delta(entry.coeff, &delta) {
+                let terms = model.indicator_terms(entry.row_slot);
+                touched = touched.saturating_add(terms.len());
+                *act = activity::RowActivity::compute(terms, &sync.boxes_cache);
+            }
+            if enqueue {
+                queues.ind_queue.insert(entry.row_slot);
+            }
+        }
+    }
+
+    let card_slots = model.col_cardinality_slots(col);
+    touched = touched.saturating_add(card_slots.len());
+    let is_one_changed = delta.old_is_one != delta.new_is_one;
+    let can_be_one_changed = delta.old_can_be_one != delta.new_can_be_one;
+    if is_one_changed || can_be_one_changed || enqueue {
+        for &card_slot in card_slots {
+            if let Some(ca) = activities.card_act.get_mut(card_slot) {
+                if is_one_changed {
+                    if delta.new_is_one {
+                        ca.fixed_ones = ca.fixed_ones.saturating_add(1);
+                    } else {
+                        ca.fixed_ones = ca.fixed_ones.saturating_sub(1);
                     }
                 }
-                self.mark_synced(trail);
-                Ok(bounds::ApplyOutcome::Applied(1))
+                if can_be_one_changed {
+                    if delta.new_can_be_one {
+                        ca.max_possible_ones = ca.max_possible_ones.saturating_add(1);
+                    } else {
+                        ca.max_possible_ones = ca.max_possible_ones.saturating_sub(1);
+                    }
+                }
+                if enqueue {
+                    queues.card_queue.insert(card_slot);
+                }
             }
-            Ok(trail::TightenOutcome::Unchanged) => Ok(bounds::ApplyOutcome::Applied(0)),
-            Ok(trail::TightenOutcome::Conflict) => Ok(bounds::ApplyOutcome::Conflict),
-            Err(_err) => Err(invariant::Error::new(&"propagation::apply_literal::trail")),
         }
+    }
+
+    if enqueue {
+        touched = touched.saturating_add(1);
+        queues.col_struct_queue.insert(slot);
+    }
+
+    if let Some(cache) = activities.objective_cache.as_mut()
+        && !cache.coalesce_overflow
+    {
+        touched = touched.saturating_add(1);
+        if let Some(&term_idx) = cache.col_to_term.get(slot)
+            && term_idx != u32::MAX
+            && let Some(&term) = cache
+                .terms
+                .get(usize::try_from(term_idx).unwrap_or(usize::MAX))
+        {
+            if !cache.act.try_adjust_term_delta(term.coeff, &delta) {
+                touched = touched.saturating_add(cache.terms.len());
+                cache.act = activity::RowActivity::compute(&cache.terms, &sync.boxes_cache);
+            }
+            cache.update_term_spread(term_idx, term.coeff, old_box, new_box);
+            if enqueue {
+                cache.obj_dirty = true;
+            }
+        }
+    }
+
+    bounds::usize_ops(touched)
+}
+
+pub(super) fn apply_literal_parts(
+    model: &model::Model,
+    sync: &mut state::TrailSyncCache,
+    activities: &mut state::ActivityStore,
+    queues: &mut state::DirtyQueues,
+    trail: &mut trail::Trail,
+    step: LiteralStep,
+    clock: &mut clock::DetClock,
+) -> Result<bounds::ApplyOutcome, invariant::Error> {
+    let LiteralStep { lit, reason } = step;
+    match trail.propagate(lit, reason) {
+        Ok(trail::TightenOutcome::Tightened) => {
+            if let Some(new_box) = trail.box_of(lit.column) {
+                let tag = trail.len().saturating_sub(1);
+                let ops = apply_col_change_parts(
+                    model, sync, activities, queues, lit.column, new_box, tag,
+                );
+                if ops > 0 {
+                    clock.record(clock::CounterFamily::Propagation, ops);
+                }
+            }
+            mark_synced_parts(sync, trail);
+            Ok(bounds::ApplyOutcome::Applied(1))
+        }
+        Ok(trail::TightenOutcome::Unchanged) => Ok(bounds::ApplyOutcome::Applied(0)),
+        Ok(trail::TightenOutcome::Conflict) => Ok(bounds::ApplyOutcome::Conflict),
+        Err(_err) => Err(invariant::Error::new(&"propagation::apply_literal::trail")),
     }
 }

@@ -166,45 +166,59 @@ impl BitQueue {
         self.len == 0
     }
 
+    #[cold]
+    fn grow_for_word(&mut self, word_idx: usize) {
+        let new_words = word_idx.saturating_add(1);
+        self.words.resize(new_words, 0);
+        let new_summary = new_words.div_ceil(64);
+        if self.summary.len() < new_summary {
+            self.summary.resize(new_summary, 0);
+        }
+    }
+
+    #[inline]
     pub(super) fn insert(&mut self, slot: usize) {
         let word_idx = slot / 64;
         let bit_idx = slot % 64;
-        let sum_idx = word_idx / 64;
-        let sum_bit = word_idx % 64;
         if word_idx >= self.words.len() {
-            let new_words = word_idx.saturating_add(1);
-            self.words.resize(new_words, 0);
-            let new_summary = new_words.div_ceil(64);
-            if self.summary.len() < new_summary {
-                self.summary.resize(new_summary, 0);
-            }
+            self.grow_for_word(word_idx);
         }
         let Some(word) = self.words.get_mut(word_idx) else {
             return;
         };
         let mask = 1_u64 << bit_idx;
-        if (*word & mask) != 0 {
+        let prev = *word;
+        if (prev & mask) != 0 {
             return;
         }
-        *word |= mask;
+        *word = prev | mask;
         self.len = self.len.saturating_add(1);
-        if let Some(sum_cell) = self.summary.get_mut(sum_idx) {
-            *sum_cell |= 1_u64 << sum_bit;
-        }
-        if sum_idx < self.min_summary {
-            self.min_summary = sum_idx;
+        if prev == 0 {
+            let sum_idx = word_idx / 64;
+            let sum_bit = word_idx % 64;
+            if let Some(sum_cell) = self.summary.get_mut(sum_idx) {
+                *sum_cell |= 1_u64 << sum_bit;
+            }
+            if sum_idx < self.min_summary {
+                self.min_summary = sum_idx;
+            }
         }
     }
 
+    #[inline]
     pub(super) fn pop_first(&mut self) -> Option<usize> {
         if self.len == 0 {
             return None;
         }
-        let tail = self.summary.get(self.min_summary..)?;
-        let rel = tail.iter().position(|&w| w != 0)?;
+        let (rel, sum_cell) = self
+            .summary
+            .get_mut(self.min_summary..)?
+            .iter_mut()
+            .enumerate()
+            .find(|(_, w)| **w != 0)?;
         let sum_idx = self.min_summary.saturating_add(rel);
         self.min_summary = sum_idx;
-        let sum_word = *self.summary.get(sum_idx)?;
+        let sum_word = *sum_cell;
         let sum_bit = usize::from(u8::try_from(sum_word.trailing_zeros()).ok()?);
         let word_idx = sum_idx.saturating_mul(64).saturating_add(sum_bit);
         let word_cell = self.words.get_mut(word_idx)?;
@@ -214,11 +228,10 @@ impl BitQueue {
         let new_word = word & word.wrapping_sub(1);
         *word_cell = new_word;
         self.len = self.len.saturating_sub(1);
-        if new_word == 0
-            && let Some(sum_cell) = self.summary.get_mut(sum_idx)
-        {
-            *sum_cell &= !(1_u64 << sum_bit);
-            if *sum_cell == 0 {
+        if new_word == 0 {
+            let next_sum = sum_word & !(1_u64 << sum_bit);
+            *sum_cell = next_sum;
+            if next_sum == 0 {
                 self.min_summary = sum_idx.saturating_add(1);
             }
         }
@@ -229,21 +242,24 @@ impl BitQueue {
         if self.len == 0 {
             return;
         }
-        for sum_idx in self.min_summary..self.summary.len() {
-            let Some(sum_cell) = self.summary.get_mut(sum_idx) else {
-                break;
-            };
-            let mut sw = *sum_cell;
-            if sw == 0 {
-                continue;
-            }
-            *sum_cell = 0;
-            let base_word = sum_idx.saturating_mul(64);
-            while sw != 0 {
-                let bit = usize::from(u8::try_from(sw.trailing_zeros()).unwrap_or(0));
-                sw &= sw.wrapping_sub(1);
-                if let Some(w) = self.words.get_mut(base_word.saturating_add(bit)) {
-                    *w = 0;
+        let min_sum = self.min_summary;
+        if let Some(tail) = self.summary.get_mut(min_sum..) {
+            for (rel, sum_cell) in tail.iter_mut().enumerate() {
+                let mut sw = *sum_cell;
+                if sw == 0 {
+                    continue;
+                }
+                *sum_cell = 0;
+                let base_word = min_sum.saturating_add(rel).saturating_mul(64);
+                let Some(word_tail) = self.words.get_mut(base_word..) else {
+                    continue;
+                };
+                while sw != 0 {
+                    let bit = usize::from(u8::try_from(sw.trailing_zeros()).unwrap_or(0));
+                    sw &= sw.wrapping_sub(1);
+                    if let Some(w) = word_tail.get_mut(bit) {
+                        *w = 0;
+                    }
                 }
             }
         }

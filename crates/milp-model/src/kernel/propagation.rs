@@ -136,22 +136,18 @@ impl Propagation {
             .map(trail::ColBox::from_spec)
             .collect::<Vec<_>>();
         // Every column box, row slot, and CSR entry read below is one setup element; linear
-        // rows are swept twice (activity, then maximum spread).
+        // rows are counted twice (activity and maximum spread) while computed in a fused pass.
         let mut touched = boxes_cache.len();
-        let linear_act = (0..model.num_linear())
-            .map(|slot| {
-                let terms = model.linear_terms(slot);
-                touched = touched.saturating_add(terms.len()).saturating_add(1);
-                RowActivity::compute(terms, &boxes_cache)
-            })
-            .collect::<Vec<_>>();
-        let linear_max_spreads = (0..model.num_linear())
-            .map(|slot| {
-                let terms = model.linear_terms(slot);
-                touched = touched.saturating_add(terms.len()).saturating_add(1);
-                activity::compute_row_max_spread(terms, &boxes_cache)
-            })
-            .collect::<Vec<_>>();
+        let num_linear = model.num_linear();
+        let mut linear_act = Vec::with_capacity(num_linear);
+        let mut linear_max_spreads = Vec::with_capacity(num_linear);
+        for slot in 0..num_linear {
+            let terms = model.linear_terms(slot);
+            touched = touched.saturating_add(terms.len().saturating_add(1).saturating_mul(2));
+            let (act, max_sp) = RowActivity::compute_with_max_spread(terms, &boxes_cache);
+            linear_act.push(act);
+            linear_max_spreads.push(max_sp);
+        }
         let ind_act = (0..model.num_indicators())
             .map(|slot| {
                 let terms = model.indicator_terms(slot);
@@ -386,11 +382,30 @@ impl Propagation {
         let target = trail.boxes();
         let ncols = self.model.columns().len();
         let mut restore_ops = 0_u64;
-        for slot in 0..ncols {
-            if let (Some(spec), Some(&new_box)) =
-                (self.model.columns().get(slot).copied(), target.get(slot))
+        let Self {
+            model,
+            sync,
+            activities,
+            queues,
+            ..
+        } = self;
+        for (spec, &new_box) in model.columns().iter().zip(target.iter()) {
+            let slot = spec.id.slot();
+            if let Some(&old_box) = sync.boxes_cache.get(slot)
+                && old_box != new_box
             {
-                let ops = self.restore_col_box_without_enqueue(spec.id, new_box);
+                let ops = engine::adjust_col_activities_parts(
+                    model,
+                    sync,
+                    activities,
+                    queues,
+                    spec.id,
+                    engine::BoxMove {
+                        old_box,
+                        new_box,
+                        enqueue: false,
+                    },
+                );
                 restore_ops = restore_ops.saturating_add(ops);
             }
         }
@@ -2530,5 +2545,230 @@ mod tests {
         let invalid = trail::Literal::lower(column::Id::new(99), 1);
         let res = prop.apply_literal(&mut tr, invalid, trail::TrailReason::Decision, &mut clk);
         assert!(res.is_err(), "expected Err(invariant::Error), got {res:?}");
+    }
+
+    #[test]
+    fn linear_row_mid_scan_enables_opposite_bound_unbounded_and_finite() {
+        // Case 1: unbounded lower bounds drop free_min from 2 -> 0 mid-scan, enabling hi=29.
+        let mut mb1 = builder::Builder::new();
+        let u0 = mb1
+            .add_column(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Finite(5),
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let u1 = mb1
+            .add_column(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Finite(5),
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let u2 = mb1.add_integer(9, 10).unwrap();
+        mb1.add_linear_domain(
+            vec![(u0, 2), (u1, 2), (u2, 1)],
+            domain::Range::Equal(29),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb1.add_level(
+            objective::Sense::Minimize,
+            vec![(u2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km1 = Arc::new(model::Model::from_problem(&mb1.build().unwrap()).unwrap());
+        let mut tr1 = trail::Trail::from_model(&km1);
+        let mut prop1 = propagation::Propagation::new(km1);
+        let mut clk1 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::default();
+        let out1 = prop1.propagate(&mut tr1, &st, objective::LevelId::new(0), None, &mut clk1);
+        assert_eq!(
+            out1,
+            propagation::PropagateOutcome::Consistent { applied: 3 }
+        );
+        assert_eq!(tr1.box_of(u0).unwrap().lower, domain::Endpoint::Finite(5));
+        assert_eq!(tr1.box_of(u1).unwrap().lower, domain::Endpoint::Finite(5));
+        assert_eq!(tr1.box_of(u2).unwrap().upper, domain::Endpoint::Finite(9));
+        assert_eq!(
+            prop1
+                .activities
+                .linear_max_spreads
+                .first()
+                .copied()
+                .flatten(),
+            Some(0)
+        );
+
+        // Case 2: all-finite bounds shrink slack below max_sp mid-scan, enabling hi=29.
+        let mut mb2 = builder::Builder::new();
+        let f0 = mb2.add_integer(0, 5).unwrap();
+        let f1 = mb2.add_integer(0, 5).unwrap();
+        let f2 = mb2.add_integer(9, 10).unwrap();
+        mb2.add_linear_domain(
+            vec![(f0, 2), (f1, 2), (f2, 1)],
+            domain::Range::Equal(29),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb2.add_level(
+            objective::Sense::Minimize,
+            vec![(f2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km2 = Arc::new(model::Model::from_problem(&mb2.build().unwrap()).unwrap());
+        let mut tr2 = trail::Trail::from_model(&km2);
+        let mut prop2 = propagation::Propagation::new(km2);
+        let mut clk2 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out2 = prop2.propagate(&mut tr2, &st, objective::LevelId::new(0), None, &mut clk2);
+        assert_eq!(
+            out2,
+            propagation::PropagateOutcome::Consistent { applied: 3 }
+        );
+        assert_eq!(tr2.box_of(f2).unwrap().upper, domain::Endpoint::Finite(9));
+        assert_eq!(
+            prop2
+                .activities
+                .linear_max_spreads
+                .first()
+                .copied()
+                .flatten(),
+            Some(0)
+        );
+
+        // Case 3: symmetric hi -> lo direction on an all-finite equality row.
+        let mut mb3 = builder::Builder::new();
+        let s0 = mb3.add_integer(0, 5).unwrap();
+        let s1 = mb3.add_integer(0, 5).unwrap();
+        let s2 = mb3.add_integer(0, 1).unwrap();
+        mb3.add_linear_domain(
+            vec![(s0, 2), (s1, 2), (s2, 1)],
+            domain::Range::Equal(1),
+            constraint::Origin::Model(constraint::Tag::new(2)),
+        )
+        .unwrap();
+        mb3.add_level(
+            objective::Sense::Minimize,
+            vec![(s2, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km3 = Arc::new(model::Model::from_problem(&mb3.build().unwrap()).unwrap());
+        let mut tr3 = trail::Trail::from_model(&km3);
+        let mut prop3 = propagation::Propagation::new(km3);
+        let mut clk3 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out3 = prop3.propagate(&mut tr3, &st, objective::LevelId::new(0), None, &mut clk3);
+        assert_eq!(
+            out3,
+            propagation::PropagateOutcome::Consistent { applied: 3 }
+        );
+        assert_eq!(tr3.box_of(s0).unwrap().upper, domain::Endpoint::Finite(0));
+        assert_eq!(tr3.box_of(s1).unwrap().upper, domain::Endpoint::Finite(0));
+        assert_eq!(tr3.box_of(s2).unwrap().lower, domain::Endpoint::Finite(1));
+        assert_eq!(
+            prop3
+                .activities
+                .linear_max_spreads
+                .first()
+                .copied()
+                .flatten(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn linear_row_mid_scan_conflict_on_fixed_column() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 5).unwrap();
+        let x1 = mb.add_integer(0, 5).unwrap();
+        let x2 = mb.add_integer(9, 9).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 1)],
+            domain::Range::Equal(28),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let km = Arc::new(model::Model::from_problem(&mb.build().unwrap()).unwrap());
+        let row_id = km.linear_rows().first().unwrap().id;
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(km);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::default();
+        let out = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+        assert_eq!(
+            out,
+            propagation::PropagateOutcome::Conflict {
+                constraint: Some(row_id),
+                witness: Some(propagation::ConflictWitness::Constraint { id: row_id }),
+            }
+        );
+    }
+
+    #[test]
+    fn adjust_term_delta_matches_overflow_recompute_at_i128_max() {
+        let mut act = super::activity::RowActivity::default();
+        let terms: [(i64, domain::Endpoint, domain::Endpoint); 5] = [
+            (
+                i64::MIN,
+                domain::Endpoint::Finite(i64::MIN),
+                domain::Endpoint::Finite(i64::MIN),
+            ),
+            (1, domain::Endpoint::Finite(-2), domain::Endpoint::Free),
+            (
+                i64::MAX,
+                domain::Endpoint::Finite(i64::MAX),
+                domain::Endpoint::Finite(i64::MAX),
+            ),
+            (
+                i64::MAX,
+                domain::Endpoint::Finite(2),
+                domain::Endpoint::Finite(2),
+            ),
+            (1, domain::Endpoint::Finite(2), domain::Endpoint::Free),
+        ];
+        for (coeff, lo, hi) in terms {
+            let cbox = trail::ColBox {
+                lower: lo,
+                upper: hi,
+                integrality: column::Integrality::Integer,
+            };
+            act.add_term(coeff, cbox);
+        }
+        assert_eq!(act.overflow_terms, 0);
+        assert_eq!(act.min_finite, i128::MAX);
+
+        let old_box = trail::ColBox {
+            lower: domain::Endpoint::Finite(-2),
+            upper: domain::Endpoint::Free,
+            integrality: column::Integrality::Integer,
+        };
+        let new_box = trail::ColBox {
+            lower: domain::Endpoint::Finite(-2),
+            upper: domain::Endpoint::Finite(9),
+            integrality: column::Integrality::Integer,
+        };
+        let delta = super::activity::ColumnDelta::new(old_box, new_box);
+        assert!(
+            !act.try_adjust_term_delta(1, &delta),
+            "unchanged lower endpoint -2 at min_finite == i128::MAX must trigger overflow fallback"
+        );
     }
 }

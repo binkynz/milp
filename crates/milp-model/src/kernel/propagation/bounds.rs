@@ -74,16 +74,28 @@ pub(super) fn derive_bound_literal(
     act: activity::RowActivity,
     range: domain::Range,
 ) -> Option<trail::Literal> {
+    let (lo, hi) = range.bounds();
+    derive_bound_literal_checked(term, cbox, act, lo, hi)
+}
+
+#[inline]
+pub(super) fn derive_bound_literal_checked(
+    term: model::CsrTerm,
+    cbox: trail::ColBox,
+    act: activity::RowActivity,
+    lo: Option<i64>,
+    hi: Option<i64>,
+) -> Option<trail::Literal> {
     if term.coeff == 0 {
         return None;
     }
+    let (t_min, t_max) = activity::RowActivity::term_ends(term.coeff, cbox);
     let is_int = cbox.integrality == column::Integrality::Integer;
     let a = i128::from(term.coeff);
-    let (lo, hi) = range.bounds();
 
     // Derive bound from `a * x + rest >= lo`:
     if let Some(min_req) = lo
-        && let Some(rest_max) = act.residual_max(term.coeff, cbox)
+        && let Some(rest_max) = act.residual_max_from_end(t_max)
     {
         let num = i128::from(min_req).checked_sub(rest_max)?;
         if a > 0 {
@@ -117,7 +129,7 @@ pub(super) fn derive_bound_literal(
 
     // Derive bound from `a * x + rest <= hi`:
     if let Some(max_req) = hi
-        && let Some(rest_min) = act.residual_min(term.coeff, cbox)
+        && let Some(rest_min) = act.residual_min_from_end(t_min)
     {
         let num = i128::from(max_req).checked_sub(rest_min)?;
         if a > 0 {

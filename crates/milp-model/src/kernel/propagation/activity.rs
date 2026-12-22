@@ -21,6 +21,72 @@ pub struct RowActivity {
     pub overflow_terms: u32,
 }
 
+/// Precomputed endpoints and overflow-safety flag for one column side transition.
+#[derive(Clone, Copy, Debug)]
+struct EndpointDelta {
+    old: domain::Endpoint,
+    new: domain::Endpoint,
+    changed: bool,
+    old_safe_i32: bool,
+}
+
+impl EndpointDelta {
+    #[inline]
+    fn new(old: domain::Endpoint, new: domain::Endpoint) -> Self {
+        Self {
+            old,
+            new,
+            changed: old != new,
+            old_safe_i32: old.finite().is_some_and(|v| i32::try_from(v).is_ok()),
+        }
+    }
+}
+
+/// Compact precomputed endpoints and flags for a single column box transition.
+///
+/// Storing `i64` endpoints instead of `Option<i128>` keeps the delta small enough to stay in
+/// registers across every incident row update.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ColumnDelta {
+    lower: EndpointDelta,
+    upper: EndpointDelta,
+    pub(super) widened: bool,
+    pub(super) old_is_one: bool,
+    pub(super) new_is_one: bool,
+    pub(super) old_can_be_one: bool,
+    pub(super) new_can_be_one: bool,
+}
+
+impl ColumnDelta {
+    #[inline]
+    pub(super) fn new(old_box: trail::ColBox, new_box: trail::ColBox) -> Self {
+        let lower_widened = match (new_box.lower, old_box.lower) {
+            (domain::Endpoint::Free, domain::Endpoint::Finite(_)) => true,
+            (domain::Endpoint::Finite(n), domain::Endpoint::Finite(o)) => n < o,
+            _ => false,
+        };
+        let upper_widened = match (new_box.upper, old_box.upper) {
+            (domain::Endpoint::Free, domain::Endpoint::Finite(_)) => true,
+            (domain::Endpoint::Finite(n), domain::Endpoint::Finite(o)) => n > o,
+            _ => false,
+        };
+        Self {
+            lower: EndpointDelta::new(old_box.lower, new_box.lower),
+            upper: EndpointDelta::new(old_box.upper, new_box.upper),
+            widened: lower_widened || upper_widened,
+            old_is_one: CardActivity::is_one(old_box),
+            new_is_one: CardActivity::is_one(new_box),
+            old_can_be_one: CardActivity::can_be_one(old_box),
+            new_can_be_one: CardActivity::can_be_one(new_box),
+        }
+    }
+
+    #[inline]
+    pub(super) fn new_width(self) -> Option<i128> {
+        i128::from(self.upper.new.finite()?).checked_sub(i128::from(self.lower.new.finite()?))
+    }
+}
+
 impl RowActivity {
     /// Computes exact min/max activity over `terms` and active `boxes`.
     #[must_use]
@@ -37,7 +103,34 @@ impl RowActivity {
         act
     }
 
-    fn term_ends(coeff: i64, cbox: trail::ColBox) -> (Option<i128>, Option<i128>) {
+    /// Computes exact min/max activity and maximum term spread in a single pass over `terms`.
+    pub(super) fn compute_with_max_spread(
+        terms: &[model::CsrTerm],
+        boxes: &[trail::ColBox],
+    ) -> (Self, Option<i128>) {
+        let mut act = Self::default();
+        let mut max_spread = Some(0_i128);
+        for term in terms {
+            let Some(&cbox) = boxes.get(term.column.slot()) else {
+                act.overflow_terms = act.overflow_terms.saturating_add(1);
+                max_spread = None;
+                continue;
+            };
+            let (lo, hi) = Self::term_ends(term.coeff, cbox);
+            act.add_ends(lo, hi);
+            if let Some(cur_ms) = max_spread {
+                max_spread = match (lo, hi) {
+                    (Some(l), Some(h)) => h.checked_sub(l).map(|sp| cur_ms.max(sp)),
+                    _ => None,
+                };
+            }
+        }
+
+        (act, max_spread)
+    }
+
+    #[inline]
+    pub(super) fn term_ends(coeff: i64, cbox: trail::ColBox) -> (Option<i128>, Option<i128>) {
         if coeff == 0 {
             return (Some(0), Some(0));
         }
@@ -50,8 +143,8 @@ impl RowActivity {
         }
     }
 
-    pub(super) fn add_term(&mut self, coeff: i64, cbox: trail::ColBox) {
-        let (lo, hi) = Self::term_ends(coeff, cbox);
+    #[inline]
+    fn add_ends(&mut self, lo: Option<i128>, hi: Option<i128>) {
         match lo {
             Some(v) => match self.min_finite.checked_add(v) {
                 Some(sum) => self.min_finite = sum,
@@ -68,72 +161,108 @@ impl RowActivity {
         }
     }
 
-    /// Incrementally updates activity in `O(1)` when a column interval changes,
+    pub(super) fn add_term(&mut self, coeff: i64, cbox: trail::ColBox) {
+        let (lo, hi) = Self::term_ends(coeff, cbox);
+        self.add_ends(lo, hi);
+    }
+
+    /// Incrementally updates activity in `O(1)` using precomputed column endpoints,
     /// returning `false` if a full recomputation is needed (e.g. overflow recovery).
-    pub(super) fn try_adjust_term(
-        &mut self,
-        coeff: i64,
-        old_box: trail::ColBox,
-        new_box: trail::ColBox,
-    ) -> bool {
+    #[inline]
+    pub(super) fn try_adjust_term_delta(&mut self, coeff: i64, delta: &ColumnDelta) -> bool {
         if self.overflow_terms > 0 {
             return false;
         }
-        let (old_lo, old_hi) = Self::term_ends(coeff, old_box);
-        let (new_lo, new_hi) = Self::term_ends(coeff, new_box);
+        if coeff == 0 {
+            return true;
+        }
+        let a = i128::from(coeff);
+        let coeff_safe_i32 = i32::try_from(coeff).is_ok();
+        let (min_ep, max_ep) = if coeff > 0 {
+            (delta.lower, delta.upper)
+        } else {
+            (delta.upper, delta.lower)
+        };
 
-        match (old_lo, new_lo) {
-            (Some(ov), Some(nv)) => {
-                let Some(next) = self
-                    .min_finite
-                    .checked_sub(ov)
-                    .and_then(|x| x.checked_add(nv))
-                else {
-                    return false;
-                };
-                self.min_finite = next;
+        // Preserve exact `checked_sub(ov)` overflow recomputation when `min_finite`/`max_finite`
+        // may sit near `i128` limits; only skip unchanged endpoints proven overflow-free.
+        let skip_min = !min_ep.changed
+            && (min_ep.old == domain::Endpoint::Free
+                || min_ep.old == domain::Endpoint::Finite(0)
+                || (coeff_safe_i32
+                    && min_ep.old_safe_i32
+                    && i64::try_from(self.min_finite).is_ok()));
+        if !skip_min {
+            let old_lo = min_ep
+                .old
+                .finite()
+                .and_then(|v| a.checked_mul(i128::from(v)));
+            let new_lo = if min_ep.changed {
+                min_ep
+                    .new
+                    .finite()
+                    .and_then(|v| a.checked_mul(i128::from(v)))
+            } else {
+                old_lo
+            };
+            if !Self::adjust_end(&mut self.min_finite, &mut self.free_min, old_lo, new_lo) {
+                return false;
             }
-            (None, Some(nv)) => {
-                self.free_min = self.free_min.saturating_sub(1);
-                let Some(next) = self.min_finite.checked_add(nv) else {
-                    return false;
-                };
-                self.min_finite = next;
+        }
+        let skip_max = !max_ep.changed
+            && (max_ep.old == domain::Endpoint::Free
+                || max_ep.old == domain::Endpoint::Finite(0)
+                || (coeff_safe_i32
+                    && max_ep.old_safe_i32
+                    && i64::try_from(self.max_finite).is_ok()));
+        if !skip_max {
+            let old_hi = max_ep
+                .old
+                .finite()
+                .and_then(|v| a.checked_mul(i128::from(v)));
+            let new_hi = if max_ep.changed {
+                max_ep
+                    .new
+                    .finite()
+                    .and_then(|v| a.checked_mul(i128::from(v)))
+            } else {
+                old_hi
+            };
+            if !Self::adjust_end(&mut self.max_finite, &mut self.free_max, old_hi, new_hi) {
+                return false;
             }
-            (Some(ov), None) => {
-                self.free_min = self.free_min.saturating_add(1);
-                let Some(next) = self.min_finite.checked_sub(ov) else {
-                    return false;
-                };
-                self.min_finite = next;
-            }
-            (None, None) => {}
         }
 
-        match (old_hi, new_hi) {
+        true
+    }
+
+    #[inline]
+    fn adjust_end(
+        finite_sum: &mut i128,
+        free_count: &mut u32,
+        old_val: Option<i128>,
+        new_val: Option<i128>,
+    ) -> bool {
+        match (old_val, new_val) {
             (Some(ov), Some(nv)) => {
-                let Some(next) = self
-                    .max_finite
-                    .checked_sub(ov)
-                    .and_then(|x| x.checked_add(nv))
-                else {
+                let Some(next) = finite_sum.checked_sub(ov).and_then(|x| x.checked_add(nv)) else {
                     return false;
                 };
-                self.max_finite = next;
+                *finite_sum = next;
             }
             (None, Some(nv)) => {
-                self.free_max = self.free_max.saturating_sub(1);
-                let Some(next) = self.max_finite.checked_add(nv) else {
+                *free_count = free_count.saturating_sub(1);
+                let Some(next) = finite_sum.checked_add(nv) else {
                     return false;
                 };
-                self.max_finite = next;
+                *finite_sum = next;
             }
             (Some(ov), None) => {
-                self.free_max = self.free_max.saturating_add(1);
-                let Some(next) = self.max_finite.checked_sub(ov) else {
+                *free_count = free_count.saturating_add(1);
+                let Some(next) = finite_sum.checked_sub(ov) else {
                     return false;
                 };
-                self.max_finite = next;
+                *finite_sum = next;
             }
             (None, None) => {}
         }
@@ -181,11 +310,11 @@ impl RowActivity {
         true
     }
 
-    pub(super) fn residual_min(self, term_coeff: i64, cbox: trail::ColBox) -> Option<i128> {
+    #[inline]
+    pub(super) fn residual_min_from_end(self, t_min: Option<i128>) -> Option<i128> {
         if self.overflow_terms > 0 {
             return None;
         }
-        let (t_min, _) = Self::term_ends(term_coeff, cbox);
         match (self.free_min, t_min) {
             (0, Some(v)) => self.min_finite.checked_sub(v),
             (1, None) => Some(self.min_finite),
@@ -193,16 +322,24 @@ impl RowActivity {
         }
     }
 
-    pub(super) fn residual_max(self, term_coeff: i64, cbox: trail::ColBox) -> Option<i128> {
+    #[inline]
+    pub(super) fn residual_max_from_end(self, t_max: Option<i128>) -> Option<i128> {
         if self.overflow_terms > 0 {
             return None;
         }
-        let (_, t_max) = Self::term_ends(term_coeff, cbox);
         match (self.free_max, t_max) {
             (0, Some(v)) => self.max_finite.checked_sub(v),
             (1, None) => Some(self.max_finite),
             _ => None,
         }
+    }
+
+    pub(super) fn residual_min(self, term_coeff: i64, cbox: trail::ColBox) -> Option<i128> {
+        if self.overflow_terms > 0 {
+            return None;
+        }
+        let (t_min, _) = Self::term_ends(term_coeff, cbox);
+        self.residual_min_from_end(t_min)
     }
 }
 
@@ -246,17 +383,8 @@ impl CardActivity {
     }
 }
 
-pub(super) fn compute_row_max_spread(
-    terms: &[model::CsrTerm],
-    boxes: &[trail::ColBox],
-) -> Option<i128> {
-    terms.iter().try_fold(0_i128, |acc, term| {
-        let cbox = boxes.get(term.column.slot())?;
-        Some(acc.max(term_spread(term.coeff, *cbox)?))
-    })
-}
-
 /// `|coeff| * (upper - lower)` of one row term, `None` when unbounded or overflowing.
+#[inline]
 pub(super) fn term_spread(coeff: i64, cbox: trail::ColBox) -> Option<i128> {
     if coeff == 0 {
         return Some(0);
@@ -265,7 +393,11 @@ pub(super) fn term_spread(coeff: i64, cbox: trail::ColBox) -> Option<i128> {
     i128::from(coeff).checked_abs()?.checked_mul(width)
 }
 
-/// Maximum of two spread bounds, where `None` is an unbounded spread.
-pub(super) fn max_spread_bound(a: Option<i128>, b: Option<i128>) -> Option<i128> {
-    Some(a?.max(b?))
+/// `|coeff| * width` using a precomputed column width, `None` when unbounded or overflowing.
+#[inline]
+pub(super) fn term_spread_with_width(coeff: i64, width: Option<i128>) -> Option<i128> {
+    if coeff == 0 {
+        return Some(0);
+    }
+    i128::from(coeff).checked_abs()?.checked_mul(width?)
 }

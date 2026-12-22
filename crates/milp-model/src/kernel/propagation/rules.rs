@@ -7,6 +7,7 @@ use milp_core::space::node as space_node;
 
 use super::activity;
 use super::bounds;
+use super::engine;
 use crate::kernel::{structure, trail};
 
 impl super::Propagation {
@@ -54,42 +55,73 @@ impl super::Propagation {
             clock::CounterFamily::Propagation,
             u64::try_from(spec.len.max(1)).unwrap_or(u64::MAX),
         );
-        let terms_len = spec.len;
         let mut added = 0_usize;
         // The scan also measures the row's current maximum term spread, so the gate above
         // stays exact until a fixed column or a widening makes it stale again.
         let mut scanned_spread = Some(0_i128);
-        for idx in 0..terms_len {
-            let Some(&term) = self.model.linear_terms(row_slot).get(idx) else {
+        let mut cur_act = act;
+        let mut active_lo = check_lo;
+        let mut active_hi = check_hi;
+        let mut cur_infeasible = false;
+        let super::Propagation {
+            model,
+            sync,
+            activities,
+            queues,
+            ..
+        } = self;
+        let terms = model.linear_terms(row_slot);
+        for &term in terms {
+            let Some(&cbox) = sync.boxes_cache.get(term.column.slot()) else {
                 continue;
             };
-            let Some(&cbox) = self.sync.boxes_cache.get(term.column.slot()) else {
+            // Fixed columns have zero spread and cannot tighten while the row remains feasible.
+            if !cur_infeasible && cbox.lower == cbox.upper && cbox.lower.finite().is_some() {
                 continue;
-            };
-            let Some(cur_act) = self.activities.linear_act.get(row_slot).copied() else {
-                continue;
-            };
-            if let Some(lit) = bounds::derive_bound_literal(term, cbox, cur_act, spec.range) {
-                match self.apply_literal(
+            }
+            let mut after = cbox;
+            if let Some(lit) =
+                bounds::derive_bound_literal_checked(term, cbox, cur_act, active_lo, active_hi)
+            {
+                match engine::apply_literal_parts(
+                    model,
+                    sync,
+                    activities,
+                    queues,
                     trail,
-                    lit,
-                    trail::TrailReason::Constraint { id: spec.id },
+                    engine::LiteralStep {
+                        lit,
+                        reason: trail::TrailReason::Constraint { id: spec.id },
+                    },
                     clock,
                 ) {
-                    Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                    Ok(bounds::ApplyOutcome::Applied(n)) => {
+                        if n > 0 {
+                            added = added.saturating_add(n);
+                            if let Some(&updated_act) = activities.linear_act.get(row_slot) {
+                                cur_act = updated_act;
+                            }
+                            if let Some(&updated_box) = sync.boxes_cache.get(term.column.slot()) {
+                                after = updated_box;
+                            }
+                            // Mid-scan tightening can enable the opposite row bound or push the
+                            // row infeasible (which a subsequent fixed column must detect).
+                            active_lo = row_lo;
+                            active_hi = row_hi;
+                            cur_infeasible = cur_act.is_infeasible(spec.range);
+                        }
+                    }
                     Ok(bounds::ApplyOutcome::Conflict) => {
                         return bounds::StepOutcome::constraint_conflict(spec.id);
                     }
                     Err(err) => return bounds::StepOutcome::Invariant(err),
                 }
             }
-            let after = self.sync.boxes_cache.get(term.column.slot()).copied();
-            scanned_spread = activity::max_spread_bound(
-                scanned_spread,
-                after.and_then(|b| activity::term_spread(term.coeff, b)),
-            );
+            if let Some(cur_ms) = scanned_spread {
+                scanned_spread = activity::term_spread(term.coeff, after).map(|sp| cur_ms.max(sp));
+            }
         }
-        if let Some(ub) = self.activities.linear_max_spreads.get_mut(row_slot) {
+        if let Some(ub) = activities.linear_max_spreads.get_mut(row_slot) {
             *ub = scanned_spread;
         }
 
@@ -159,24 +191,41 @@ impl super::Propagation {
             if payload_infeasible {
                 return bounds::StepOutcome::constraint_conflict(ind.id);
             }
-            for idx in 0..ind.len {
-                let Some(&term) = self.model.indicator_terms(ind_slot).get(idx) else {
-                    continue;
-                };
-                let Some(&cbox) = self.sync.boxes_cache.get(term.column.slot()) else {
-                    continue;
-                };
-                let Some(cur_act) = self.activities.ind_act.get(ind_slot).copied() else {
+            let Some(mut cur_act) = self.activities.ind_act.get(ind_slot).copied() else {
+                return bounds::StepOutcome::Ok(added);
+            };
+            let super::Propagation {
+                model,
+                sync,
+                activities,
+                queues,
+                ..
+            } = self;
+            for &term in model.indicator_terms(ind_slot) {
+                let Some(&cbox) = sync.boxes_cache.get(term.column.slot()) else {
                     continue;
                 };
                 if let Some(lit) = bounds::derive_bound_literal(term, cbox, cur_act, ind.range) {
-                    match self.apply_literal(
+                    match engine::apply_literal_parts(
+                        model,
+                        sync,
+                        activities,
+                        queues,
                         trail,
-                        lit,
-                        trail::TrailReason::Constraint { id: ind.id },
+                        engine::LiteralStep {
+                            lit,
+                            reason: trail::TrailReason::Constraint { id: ind.id },
+                        },
                         clock,
                     ) {
-                        Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                        Ok(bounds::ApplyOutcome::Applied(n)) => {
+                            if n > 0 {
+                                added = added.saturating_add(n);
+                                if let Some(&updated_act) = activities.ind_act.get(ind_slot) {
+                                    cur_act = updated_act;
+                                }
+                            }
+                        }
                         Ok(bounds::ApplyOutcome::Conflict) => {
                             return bounds::StepOutcome::constraint_conflict(ind.id);
                         }
@@ -208,26 +257,42 @@ impl super::Propagation {
             } else {
                 None
             };
-            if let Some(neg_range) = negated_range {
-                for idx in 0..ind.len {
-                    let Some(&term) = self.model.indicator_terms(ind_slot).get(idx) else {
-                        continue;
-                    };
-                    let Some(&cbox) = self.sync.boxes_cache.get(term.column.slot()) else {
-                        continue;
-                    };
-                    let Some(cur_act) = self.activities.ind_act.get(ind_slot).copied() else {
+            if let Some(neg_range) = negated_range
+                && let Some(mut cur_act) = self.activities.ind_act.get(ind_slot).copied()
+            {
+                let super::Propagation {
+                    model,
+                    sync,
+                    activities,
+                    queues,
+                    ..
+                } = self;
+                for &term in model.indicator_terms(ind_slot) {
+                    let Some(&cbox) = sync.boxes_cache.get(term.column.slot()) else {
                         continue;
                     };
                     if let Some(lit) = bounds::derive_bound_literal(term, cbox, cur_act, neg_range)
                     {
-                        match self.apply_literal(
+                        match engine::apply_literal_parts(
+                            model,
+                            sync,
+                            activities,
+                            queues,
                             trail,
-                            lit,
-                            trail::TrailReason::Constraint { id: ind.id },
+                            engine::LiteralStep {
+                                lit,
+                                reason: trail::TrailReason::Constraint { id: ind.id },
+                            },
                             clock,
                         ) {
-                            Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
+                            Ok(bounds::ApplyOutcome::Applied(n)) => {
+                                if n > 0 {
+                                    added = added.saturating_add(n);
+                                    if let Some(&updated_act) = activities.ind_act.get(ind_slot) {
+                                        cur_act = updated_act;
+                                    }
+                                }
+                            }
                             Ok(bounds::ApplyOutcome::Conflict) => {
                                 return bounds::StepOutcome::constraint_conflict(ind.id);
                             }
@@ -276,19 +341,29 @@ impl super::Propagation {
 
         let mut added = 0_usize;
         if needs_at_most && ca.fixed_ones == card.rhs {
-            for idx in 0..card.len {
-                let Some(&col) = self.model.cardinality_columns(card_slot).get(idx) else {
-                    continue;
-                };
-                let Some(&cbox) = self.sync.boxes_cache.get(col.slot()) else {
+            let super::Propagation {
+                model,
+                sync,
+                activities,
+                queues,
+                ..
+            } = self;
+            for &col in model.cardinality_columns(card_slot) {
+                let Some(&cbox) = sync.boxes_cache.get(col.slot()) else {
                     continue;
                 };
                 if !activity::CardActivity::is_one(cbox) && activity::CardActivity::can_be_one(cbox)
                 {
-                    match self.apply_literal(
+                    match engine::apply_literal_parts(
+                        model,
+                        sync,
+                        activities,
+                        queues,
                         trail,
-                        trail::Literal::upper(col, 0),
-                        trail::TrailReason::Constraint { id: card.id },
+                        engine::LiteralStep {
+                            lit: trail::Literal::upper(col, 0),
+                            reason: trail::TrailReason::Constraint { id: card.id },
+                        },
                         clock,
                     ) {
                         Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
@@ -302,19 +377,29 @@ impl super::Propagation {
         }
 
         if needs_at_least && ca.max_possible_ones == card.rhs {
-            for idx in 0..card.len {
-                let Some(&col) = self.model.cardinality_columns(card_slot).get(idx) else {
-                    continue;
-                };
-                let Some(&cbox) = self.sync.boxes_cache.get(col.slot()) else {
+            let super::Propagation {
+                model,
+                sync,
+                activities,
+                queues,
+                ..
+            } = self;
+            for &col in model.cardinality_columns(card_slot) {
+                let Some(&cbox) = sync.boxes_cache.get(col.slot()) else {
                     continue;
                 };
                 if !activity::CardActivity::is_one(cbox) && activity::CardActivity::can_be_one(cbox)
                 {
-                    match self.apply_literal(
+                    match engine::apply_literal_parts(
+                        model,
+                        sync,
+                        activities,
+                        queues,
                         trail,
-                        trail::Literal::lower(col, 1),
-                        trail::TrailReason::Constraint { id: card.id },
+                        engine::LiteralStep {
+                            lit: trail::Literal::lower(col, 1),
+                            reason: trail::TrailReason::Constraint { id: card.id },
+                        },
                         clock,
                     ) {
                         Ok(bounds::ApplyOutcome::Applied(n)) => added = added.saturating_add(n),
