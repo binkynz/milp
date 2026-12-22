@@ -1,6 +1,6 @@
 //! Reachable pivot discovery and ordering over a factor's dependency graph.
 
-use milp_core::index;
+use milp_core::index::{self, Key as _};
 
 use crate::sparse::bitmap;
 use crate::{session, slot};
@@ -13,8 +13,7 @@ impl super::Reach {
         super::Reach {
             mark: index::Vec::new(),
             generation: 0,
-            bfs: Vec::new(),
-            bfs_head: 0,
+            frontier: Vec::new(),
             found: Vec::new(),
             order: bitmap::HierBitmap::default(),
         }
@@ -24,8 +23,6 @@ impl super::Reach {
     pub(crate) fn reset(&mut self, rows: u32) {
         self.mark.fill(rows, 0);
         self.generation = 0;
-        self.bfs.clear();
-        self.bfs_head = 0;
         self.found.clear();
         self.order.clear();
     }
@@ -35,28 +32,73 @@ impl super::Reach {
         self.reset(self.mark.count());
     }
 
-    // Begins a slice-driven breadth-first exploration, clearing the previous result set.
+    // Begins a search, clearing the previous result set.
     #[inline]
     pub(crate) fn start_explore(&mut self) {
         self.begin();
         self.found.clear();
-        self.bfs.clear();
-        self.bfs_head = 0;
     }
 
-    // Begins an exploration and exposes disjoint mutable borrows of marks, generation, BFS
-    // queue, and discovered places so callers can hoist them out of tight graph-traversal loops.
+    // Searches breadth first from `seeds` through `successors` of each node, `enter` telling what
+    // each one leads to, and lists the places found. Returns the nodes visited and the successors
+    // read. Whether a row is already marked follows no pattern a processor can predict, so every
+    // visit is written at the frontier's end and only a fresh one moves the end past it.
     #[inline]
-    pub(crate) fn explore_parts_mut(
+    pub(crate) fn explore<'a, K: Copy + 'a>(
         &mut self,
-    ) -> (&mut [u32], u32, &mut Vec<slot::Row>, &mut Vec<u32>) {
+        seeds: impl Iterator<Item = Option<super::Visit>>,
+        successors: impl Fn(u32) -> Option<&'a [K]>,
+        enter: impl Fn(K) -> Option<super::Visit>,
+    ) -> Result<u64, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "reach::explore",
+        };
         self.start_explore();
-        (
-            self.mark.values_mut(),
-            self.generation,
-            &mut self.bfs,
-            &mut self.found,
-        )
+        let generation = self.generation;
+        let marks = self.mark.values_mut();
+        let room = marks.len().saturating_add(1);
+        if self.frontier.len() < room {
+            self.frontier.resize(
+                room,
+                super::Visit {
+                    row: slot::Row::from_slot(0),
+                    node: 0,
+                    place: super::NO_PLACE,
+                },
+            );
+        }
+        let frontier = self.frontier.as_mut_slice();
+        let mut end = 0_usize;
+        for seed in seeds {
+            let visit = seed.ok_or(missing)?;
+            let mark = marks.get_mut(visit.row.slot()).ok_or(missing)?;
+            *frontier.get_mut(end).ok_or(missing)? = visit;
+            end += usize::from(*mark != generation);
+            *mark = generation;
+        }
+        let mut read = 0_u64;
+        let mut head = 0_usize;
+        while head < end {
+            let node = frontier.get(head).ok_or(missing)?.node;
+            head += 1;
+            let reached = successors(node).ok_or(missing)?;
+            read = read.saturating_add(1 + reached.len() as u64);
+            for &successor in reached {
+                let visit = enter(successor).ok_or(missing)?;
+                let mark = marks.get_mut(visit.row.slot()).ok_or(missing)?;
+                *frontier.get_mut(end).ok_or(missing)? = visit;
+                end += usize::from(*mark != generation);
+                *mark = generation;
+            }
+        }
+        let visited = frontier.get(..end).ok_or(missing)?;
+        self.found.extend(
+            visited
+                .iter()
+                .map(|visit| visit.place)
+                .filter(|&place| place != super::NO_PLACE),
+        );
+        Ok(read)
     }
 
     // Puts the places found in the direction's order. Each row has a place of its own, so the
@@ -126,15 +168,24 @@ impl super::Reach {
     }
 }
 
+// The frontier is scratch, so two searches that marked and found the same are the same.
+impl PartialEq for super::Reach {
+    fn eq(&self, other: &super::Reach) -> bool {
+        self.mark == other.mark
+            && self.generation == other.generation
+            && self.found == other.found
+            && self.order == other.order
+    }
+}
+
 // Field by field, so that copying into an existing value reuses its buffers. The bitmap is
-// empty between solves.
+// empty between solves, and the frontier's contents are not copied.
 impl Clone for super::Reach {
     fn clone(&self) -> super::Reach {
         super::Reach {
             mark: self.mark.clone(),
             generation: self.generation,
-            bfs: self.bfs.clone(),
-            bfs_head: self.bfs_head,
+            frontier: Vec::new(),
             found: self.found.clone(),
             order: self.order.clone(),
         }
@@ -143,8 +194,6 @@ impl Clone for super::Reach {
     fn clone_from(&mut self, source: &super::Reach) {
         self.mark.clone_from(&source.mark);
         self.generation = source.generation;
-        self.bfs.clone_from(&source.bfs);
-        self.bfs_head = source.bfs_head;
         self.found.clone_from(&source.found);
         self.order.clone_from(&source.order);
     }

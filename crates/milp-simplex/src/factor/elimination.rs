@@ -43,6 +43,7 @@ pub(crate) struct Elimination {
     kernel: Kernel,
     workspace: submatrix::Workspace,
     placement: index::Vec<slot::Row, Placement>,
+    shape: Shape,
 }
 
 // How a factorisation attempt ended: every row pivoted, the kernel ran out of acceptable pivots
@@ -75,6 +76,7 @@ impl Elimination {
             kernel: Kernel::new(dense_bump),
             workspace,
             placement: index::Vec::new(),
+            shape: Shape::default(),
         }
     }
 
@@ -144,6 +146,8 @@ impl Elimination {
             }
         }
 
+        self.lay_out(basic, matrix, upper)?;
+
         let mut unpivoted = self
             .placement
             .iter()
@@ -193,6 +197,49 @@ impl Elimination {
         )
     }
 
+    // Counts the entries the basis loads into each line of U and of the active submatrix, and
+    // reserves them. A structural's U column is given room for all its entries: those its active
+    // part does not leave in L end up there too.
+    fn lay_out(
+        &mut self,
+        basic: &index::Vec<slot::Position, slot::Var>,
+        matrix: &sparse::Lines<slot::Row, f64>,
+        upper: &mut upper::Upper,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "elimination::lay_out",
+        };
+        self.shape.reset(self.rows);
+        for (position, &var) in basic.iter() {
+            if self.logical(var).is_some() {
+                continue;
+            }
+            let column = u32::try_from(var.slot()).map_err(|_| missing)?;
+            let (mut logical, mut active) = (0_u32, 0_u32);
+            for (row, value) in matrix.line(column).ok_or(missing)? {
+                if value == 0.0 {
+                    continue;
+                }
+                match self.placement.get(row).ok_or(missing)? {
+                    Placement::Logical => {
+                        *self.shape.upper_rows.get_mut(row).ok_or(missing)? += 1;
+                        logical += 1;
+                    }
+                    Placement::Active => {
+                        *self.shape.active_rows.get_mut(row).ok_or(missing)? += 1;
+                        *self.shape.upper_rows.get_mut(row).ok_or(missing)? += 1;
+                        active += 1;
+                    }
+                }
+            }
+            *self.shape.active_columns.get_mut(position).ok_or(missing)? = active;
+            *self.shape.upper_columns.get_mut(position).ok_or(missing)? = logical + active;
+        }
+        self.active
+            .lay_out(&self.shape.active_rows, &self.shape.active_columns)?;
+        upper.lay_out(&self.shape.upper_rows, &self.shape.upper_columns)
+    }
+
     // Each row left unpivoted takes the place of a remaining position with its own logical.
     pub(crate) fn repair(
         &self,
@@ -231,6 +278,24 @@ impl Elimination {
 enum Placement {
     Logical,
     Active,
+}
+
+// How many entries the basis loads into each line of U and of the active submatrix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Shape {
+    upper_rows: index::Vec<slot::Row, u32>,
+    upper_columns: index::Vec<slot::Position, u32>,
+    active_rows: index::Vec<slot::Row, u32>,
+    active_columns: index::Vec<slot::Position, u32>,
+}
+
+impl Shape {
+    fn reset(&mut self, size: u32) {
+        self.upper_rows.fill(size, 0);
+        self.upper_columns.fill(size, 0);
+        self.active_rows.fill(size, 0);
+        self.active_columns.fill(size, 0);
+    }
 }
 
 // Row and column singleton passes before the Markowitz kernel.

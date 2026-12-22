@@ -86,48 +86,28 @@ impl Lower {
             }
         }
 
-        let missing = session::InvariantError { at: "lower::ftran" };
         let by_pivot = self.links.by_pivot_slice();
-        let mut searched: u64 = 0;
-        {
-            let (marks, generation, bfs, found) = self.reach.explore_parts_mut();
-            for &row in x.keys_slice() {
-                let mark = marks.get_mut(row.slot()).ok_or(missing)?;
-                if *mark != generation {
-                    *mark = generation;
-                    if let Some(&eta_slot) = by_pivot.get(row.slot())
-                        && eta_slot != Links::NONE
-                    {
-                        bfs.push(slot::Row::from_slot(eta_slot));
-                        found.push(eta_slot);
-                    } else {
-                        searched = searched.saturating_add(1);
-                    }
+        // A row that pivots no eta leads nowhere and is still counted as searched.
+        let enter = |row: slot::Row| {
+            let &eta = by_pivot.get(row.slot())?;
+            Some(reach::Visit {
+                row,
+                node: eta,
+                place: eta,
+            })
+        };
+        let etas = &self.etas;
+        let searched = self.reach.explore(
+            x.keys_slice().iter().map(|&row| enter(row)),
+            |node| {
+                if node == Links::NONE {
+                    Some(&[])
+                } else {
+                    etas.eta_rows(slot::Eta::from_slot(node))
                 }
-            }
-            let mut head = 0_usize;
-            while let Some(&eta_key) = bfs.get(head) {
-                head += 1;
-                let eta = slot::Eta::from_slot(u32::try_from(eta_key.slot()).map_err(|_| missing)?);
-                let rows = self.etas.eta_rows(eta).ok_or(missing)?;
-                searched = searched.saturating_add(1 + rows.len() as u64);
-                for &succ in rows {
-                    let mark = marks.get_mut(succ.slot()).ok_or(missing)?;
-                    if *mark != generation {
-                        *mark = generation;
-                        if let Some(&next_slot) = by_pivot.get(succ.slot())
-                            && next_slot != Links::NONE
-                        {
-                            bfs.push(slot::Row::from_slot(next_slot));
-                            found.push(next_slot);
-                        } else {
-                            searched = searched.saturating_add(1);
-                        }
-                    }
-                }
-            }
-            bfs.clear();
-        }
+            },
+            enter,
+        )?;
         self.reach
             .sort(reach::Direction::Forward, self.etas.count())?;
 
@@ -245,42 +225,25 @@ impl Lower {
             }
         }
 
-        let missing = session::InvariantError { at: "lower::btran" };
         let by_pivot = self.links.by_pivot_slice();
-        let mut searched: u64 = 0;
-        {
-            let (marks, generation, bfs, found) = self.reach.explore_parts_mut();
-            for &row in x.keys_slice() {
-                let mark = marks.get_mut(row.slot()).ok_or(missing)?;
-                if *mark != generation {
-                    *mark = generation;
-                    bfs.push(row);
-                    if let Some(&eta_slot) = by_pivot.get(row.slot())
-                        && eta_slot != Links::NONE
-                    {
-                        found.push(eta_slot);
-                    }
-                }
-            }
-            let mut head = 0_usize;
-            while let Some(&row) = bfs.get(head) {
-                head += 1;
-                let Some(containing) = self.links.containing(row) else {
-                    bfs.clear();
-                    return Err(missing);
-                };
-                searched = searched.saturating_add(1 + containing.len() as u64);
-                for &(eta, pivot) in containing {
-                    let mark = marks.get_mut(pivot.slot()).ok_or(missing)?;
-                    if *mark != generation {
-                        *mark = generation;
-                        bfs.push(pivot);
-                        found.push(Lower::place(eta));
-                    }
-                }
-            }
-            bfs.clear();
-        }
+        let links = &self.links;
+        let searched = self.reach.explore(
+            x.keys_slice().iter().map(|&row| {
+                Some(reach::Visit {
+                    row,
+                    node: u32::try_from(row.slot()).ok()?,
+                    place: *by_pivot.get(row.slot())?,
+                })
+            }),
+            |node| links.containing(slot::Row::from_slot(node)),
+            |(eta, pivot)| {
+                Some(reach::Visit {
+                    row: pivot,
+                    node: u32::try_from(pivot.slot()).ok()?,
+                    place: Lower::place(eta),
+                })
+            },
+        )?;
         self.reach
             .sort(reach::Direction::Backward, self.etas.count())?;
 
@@ -460,7 +423,7 @@ struct Links {
 }
 
 impl Links {
-    const NONE: u32 = u32::MAX;
+    const NONE: u32 = reach::NO_PLACE;
 
     fn new() -> Links {
         Links {

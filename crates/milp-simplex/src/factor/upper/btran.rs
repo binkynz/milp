@@ -181,39 +181,19 @@ impl super::Upper {
 
         let by_pos = self.pivots.by_position_slice();
         let rows_view = self.entries.rows_view();
-        {
-            let (marks, generation, bfs, found) = self.reach.explore_parts_mut();
-            for &position in w.keys_slice() {
-                let &(row, rank) = by_pos.get(position.slot()).ok_or(missing)?;
-                let mark = marks.get_mut(row.slot()).ok_or(missing)?;
-                if *mark != generation {
-                    *mark = generation;
-                    bfs.push(row);
-                    found.push(rank);
-                }
-            }
-            let mut visited: u64 = 0;
-            let mut head = 0_usize;
-            while let Some(&row) = bfs.get(head) {
-                head += 1;
-                let Some(positions) = rows_view.keys(row.slot()) else {
-                    bfs.clear();
-                    return Err(missing);
-                };
-                visited = visited.saturating_add(1 + positions.len() as u64);
-                for &after in positions {
-                    let &(next_row, rank) = by_pos.get(after.slot()).ok_or(missing)?;
-                    let mark = marks.get_mut(next_row.slot()).ok_or(missing)?;
-                    if *mark != generation {
-                        *mark = generation;
-                        bfs.push(next_row);
-                        found.push(rank);
-                    }
-                }
-            }
-            bfs.clear();
-            touched += visited;
-        }
+        let enter = |position: slot::Position| {
+            let &(row, place) = by_pos.get(position.slot())?;
+            Some(route::Visit {
+                row,
+                node: u32::try_from(row.slot()).ok()?,
+                place,
+            })
+        };
+        touched += self.reach.explore(
+            w.keys_slice().iter().map(|&position| enter(position)),
+            |node| rows_view.keys(node as usize),
+            enter,
+        )?;
         self.reach
             .sort(route::Direction::Forward, self.order.ranks())?;
         let seq = self.order.sequence_slice();

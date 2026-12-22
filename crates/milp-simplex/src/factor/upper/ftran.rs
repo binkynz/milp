@@ -178,48 +178,19 @@ impl super::Upper {
 
         let by_row = self.pivots.by_row_slice();
         let cols = self.entries.columns_view();
-        {
-            let (marks, generation, bfs, found) = self.reach.explore_parts_mut();
-            let limit = marks.len().min(by_row.len());
-            let marks = marks.get_mut(..limit).ok_or(missing)?;
-            let by_row = by_row.get(..limit).ok_or(missing)?;
-            for &row in y.keys_slice() {
-                let slot = row.slot();
-                let mark = marks.get_mut(slot).ok_or(missing)?;
-                if *mark != generation {
-                    *mark = generation;
-                    let &(position, rank) = by_row.get(slot).ok_or(missing)?;
-                    bfs.push(slot::Row::from_slot(
-                        u32::try_from(position.slot()).unwrap_or(u32::MAX),
-                    ));
-                    found.push(rank);
-                }
-            }
-            let mut visited: u64 = 0;
-            let mut head = 0_usize;
-            while let Some(&node) = bfs.get(head) {
-                head += 1;
-                let Some(rows) = cols.keys(node.slot()) else {
-                    bfs.clear();
-                    return Err(missing);
-                };
-                visited = visited.saturating_add(1 + rows.len() as u64);
-                for &above in rows {
-                    let slot = above.slot();
-                    let mark = marks.get_mut(slot).ok_or(missing)?;
-                    if *mark != generation {
-                        *mark = generation;
-                        let &(next_pos, rank) = by_row.get(slot).ok_or(missing)?;
-                        bfs.push(slot::Row::from_slot(
-                            u32::try_from(next_pos.slot()).unwrap_or(u32::MAX),
-                        ));
-                        found.push(rank);
-                    }
-                }
-            }
-            bfs.clear();
-            touched += visited;
-        }
+        let enter = |row: slot::Row| {
+            let &(position, place) = by_row.get(row.slot())?;
+            Some(route::Visit {
+                row,
+                node: u32::try_from(position.slot()).ok()?,
+                place,
+            })
+        };
+        touched += self.reach.explore(
+            y.keys_slice().iter().map(|&row| enter(row)),
+            |node| cols.keys(node as usize),
+            enter,
+        )?;
         self.reach
             .sort(route::Direction::Backward, self.order.ranks())?;
         let seq = self.order.sequence_slice();

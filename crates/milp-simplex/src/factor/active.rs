@@ -184,6 +184,14 @@ impl Active {
         self.live.reset(size);
     }
 
+    pub(crate) fn lay_out(
+        &mut self,
+        rows: &index::Vec<slot::Row, u32>,
+        columns: &index::Vec<slot::Position, u32>,
+    ) -> Result<(), session::InvariantError> {
+        self.matrix.lay_out(rows, columns)
+    }
+
     pub(crate) fn insert(
         &mut self,
         row: slot::Row,

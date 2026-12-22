@@ -6,6 +6,10 @@ use crate::sparse::scattered;
 use crate::state::partition;
 use crate::{session, slot};
 
+// Long enough that a block's pass is compiled as one vector loop rather than unrolled lane by lane.
+const DENSE_BLOCK: usize = 64;
+const DENSE_BLOCK_SLOTS: u32 = 64;
+
 impl super::Price {
     // The dual step y += θρ_r with d_j −= θα_rj over the nonbasic entries of the pivot row. The
     // leaving variable gets d_p = −θ, which has the sign the bound it leaves to needs. Every
@@ -288,35 +292,29 @@ impl super::Price {
         crossed: &mut Vec<slot::Var>,
     ) {
         let neg_tol = -tolerance;
-        let (alpha_chunks, alpha_rem) = alphas.as_chunks::<8>();
-        let (side_chunks, side_rem) = sides.as_chunks::<8>();
-        let (d_chunks, d_rem) = reduced.as_chunks_mut::<8>();
-        for ((alpha_chunk, side_chunk), ds) in alpha_chunks
-            .iter()
-            .zip(side_chunks)
-            .zip(d_chunks.iter_mut())
-        {
-            let any = alpha_chunk
-                .iter()
-                .fold(0_u64, |acc, v| acc | (v.to_bits() << 1))
-                != 0;
-            if any {
-                let mut crossed_mask = 0_u8;
-                for (offset, ((&alpha, &side), d)) in
-                    (0_u32..).zip(alpha_chunk.iter().zip(side_chunk).zip(ds.iter_mut()))
+        let (alpha_blocks, alpha_rem) = alphas.as_chunks::<DENSE_BLOCK>();
+        let (side_blocks, side_rem) = sides.as_chunks::<DENSE_BLOCK>();
+        let (d_blocks, d_rem) = reduced.as_chunks_mut::<DENSE_BLOCK>();
+        for ((alpha_block, side_block), ds) in alpha_blocks.iter().zip(side_blocks).zip(d_blocks) {
+            // One flat pass moves the block and only notes whether anything crossed, which is
+            // rare: the crossed entries are then read back from the moved values.
+            let mut crossings = 0_u64;
+            for ((&alpha, &side), d) in alpha_block.iter().zip(side_block).zip(ds.iter_mut()) {
+                let next = *d - theta * alpha;
+                let active = (alpha != 0.0) & (side != 0);
+                *d = if active { next } else { *d };
+                crossings |= u64::from(active & (f64::from(side) * next < neg_tol));
+            }
+            if crossings != 0 {
+                for (offset, ((&alpha, &side), &d)) in
+                    (0_u32..).zip(alpha_block.iter().zip(side_block).zip(ds.iter()))
                 {
-                    let active = (alpha != 0.0) & (side != 0);
-                    let next = *d - theta * alpha;
-                    *d = if active { next } else { *d };
-                    crossed_mask |= u8::from(active & (f64::from(side) * next < neg_tol)) << offset;
-                }
-                while crossed_mask != 0 {
-                    let bit = crossed_mask.trailing_zeros();
-                    crossed_mask &= crossed_mask - 1;
-                    crossed.push(slot::Var::from_slot(base.saturating_add(bit)));
+                    if alpha != 0.0 && side != 0 && f64::from(side) * d < neg_tol {
+                        crossed.push(slot::Var::from_slot(base.saturating_add(offset)));
+                    }
                 }
             }
-            base = base.saturating_add(8);
+            base = base.saturating_add(DENSE_BLOCK_SLOTS);
         }
         for (offset, ((&alpha, &side), d)) in
             (0_u32..).zip(alpha_rem.iter().zip(side_rem).zip(d_rem.iter_mut()))
@@ -347,6 +345,68 @@ impl super::Price {
         *d = next;
         if f64::from(side) * next < -tolerance {
             crossed.push(var);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::index::Key as _;
+
+    use crate::slot;
+    use crate::state::price;
+
+    // Every length around a block's edge gives the bits and the crossings, in order, that moving
+    // one entry at a time gives.
+    #[test]
+    fn dense_blocks_move_and_list_what_single_entries_do() {
+        let alphas = [
+            0.0,
+            1.0,
+            -0.0,
+            -2.5,
+            1e-12,
+            f64::NAN,
+            3.0,
+            f64::INFINITY,
+            -1.0,
+        ];
+        let reduced = [0.0, -0.0, 0.4, -0.4, 1.0, -1.0, 1e-9];
+        for length in [0_usize, 1, 63, 64, 65, 127, 128, 200] {
+            for theta in [0.25, -0.25, 1e-3] {
+                let alpha: Vec<f64> = alphas.iter().copied().cycle().take(length).collect();
+                let side: Vec<i8> = [1, -1, 0, 1].iter().copied().cycle().take(length).collect();
+                let start: Vec<f64> = reduced.iter().copied().cycle().take(length).collect();
+                let (tolerance, base) = (1e-7, 11_u32);
+
+                let mut moved = start.clone();
+                let mut crossed = Vec::new();
+                price::Price::step_dense_general(
+                    base,
+                    (&alpha, &side, &mut moved),
+                    (theta, tolerance),
+                    &mut crossed,
+                );
+
+                let mut single = start;
+                let mut listed = Vec::new();
+                for (at, ((&alpha, &side), d)) in
+                    (base..).zip(alpha.iter().zip(&side).zip(&mut single))
+                {
+                    if alpha != 0.0 && side != 0 {
+                        *d -= theta * alpha;
+                        if f64::from(side) * *d < -tolerance {
+                            listed.push(slot::Var::from_slot(at));
+                        }
+                    }
+                }
+                let bits = |values: &[f64]| -> Vec<Option<u64>> {
+                    let ordered = |v: &f64| (!v.is_nan()).then_some(v.to_bits());
+                    values.iter().map(ordered).collect()
+                };
+                assert_eq!(bits(&moved), bits(&single), "length={length} theta={theta}");
+                assert_eq!(crossed, listed, "length={length} theta={theta}");
+            }
         }
     }
 }

@@ -103,6 +103,17 @@ impl Submatrix {
         self.nonzeros = 0;
     }
 
+    // Reserves each line's load up front, on an emptied submatrix.
+    pub(crate) fn lay_out(
+        &mut self,
+        rows: &index::Vec<slot::Row, u32>,
+        columns: &index::Vec<slot::Position, u32>,
+    ) -> Result<(), session::InvariantError> {
+        self.rows
+            .lay_out(rows, (0.0, slot::Position::from_slot(0), 0))?;
+        self.columns.lay_out(columns, (slot::Row::from_slot(0), 0))
+    }
+
     pub(crate) fn nonzeros(&self) -> u64 {
         self.nonzeros
     }

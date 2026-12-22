@@ -254,7 +254,8 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
 
         for (&key, &value) in keys.iter().zip(values) {
             let slot = slot_values.get_mut(key.slot()).ok_or(missing)?;
-            if member.insert(Scattered::<I>::bit(key)) {
+            // A nonzero slot is already a member, so only a zero one needs the bitmap.
+            if *slot == 0.0 && member.insert(Scattered::<I>::bit(key)) {
                 index.push(key);
             }
             *slot += value * scale;

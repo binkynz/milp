@@ -490,15 +490,26 @@ mod tests {
 // topological order, makes every value come out bit for bit as a full sweep would compute it.
 // A reached row with no place pivots nothing the solve applies, so it is searched through but
 // not listed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Reach {
     mark: index::Vec<slot::Row, u32>,
     generation: u32,
-    bfs: Vec<slot::Row>,
-    bfs_head: usize,
+    // Scratch for `explore`, its contents meaningless between searches.
+    frontier: Vec<Visit>,
     found: Vec<u32>,
     order: bitmap::HierBitmap,
 }
+
+// A row entering the search: the row it is marked by, the node whose successors it leads to, and
+// its place in the factor's order, or `NO_PLACE` where it pivots nothing the solve applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Visit {
+    pub(crate) row: slot::Row,
+    pub(crate) node: u32,
+    pub(crate) place: u32,
+}
+
+pub(crate) const NO_PLACE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueueIndex {
@@ -551,44 +562,35 @@ mod reach_tests {
     // those `unplaced` holds.
     fn explored(reach: &mut super::Reach, rows: u32, starts: &[u32], unplaced: &[u32]) {
         reach.reset(rows);
-        let (marks, generation, _, found) = reach.explore_parts_mut();
-        let mut stack: Vec<(slot::Row, usize)> = Vec::new();
-        let visit = |row: slot::Row, marks: &mut [u32], found: &mut Vec<u32>| {
-            let mark = marks
-                .get_mut(row.slot())
-                .ok_or(session::InvariantError { at: "reach::visit" })?;
-            if *mark == generation {
-                return Ok::<_, session::InvariantError>(false);
-            }
-            *mark = generation;
-            let slot = u32::try_from(row.slot()).unwrap();
-            if !unplaced.contains(&slot) {
-                found.push(rows - 1 - slot);
-            }
-            Ok(true)
+        let every: Vec<slot::Row> = (0..rows).map(slot::Row::from_slot).collect();
+        let enter = |row: slot::Row| {
+            let node = u32::try_from(row.slot()).ok()?;
+            Some(super::Visit {
+                row,
+                node,
+                place: if unplaced.contains(&node) {
+                    super::NO_PLACE
+                } else {
+                    rows - 1 - node
+                },
+            })
         };
-        for &start_slot in starts {
-            let start = slot::Row::from_slot(start_slot);
-            if !visit(start, marks, found).unwrap() {
-                continue;
-            }
-            stack.push((start, 0));
-            while let Some(&(row, next)) = stack.last() {
-                let slot = u32::try_from(row.slot()).unwrap();
-                let successor = (next == 0 && slot % 3 == 0 && slot + 1 < rows)
-                    .then(|| slot::Row::from_slot(slot + 1));
-                let Some(successor) = successor else {
-                    stack.pop();
-                    continue;
-                };
-                if let Some(top) = stack.last_mut() {
-                    top.1 = next + 1;
-                }
-                if visit(successor, marks, found).unwrap() {
-                    stack.push((successor, 0));
-                }
-            }
-        }
+        reach
+            .explore(
+                starts
+                    .iter()
+                    .map(|&start| enter(slot::Row::from_slot(start))),
+                |node| {
+                    let next = node as usize + 1;
+                    if node % 3 == 0 && node + 1 < rows {
+                        every.get(next..=next)
+                    } else {
+                        Some(&[])
+                    }
+                },
+                enter,
+            )
+            .unwrap();
     }
 
     struct TestQueue {

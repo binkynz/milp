@@ -13,7 +13,7 @@ mod ftran;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use milp_core::index::Key as _;
+use milp_core::index::{self, Key as _};
 
 use crate::factor::{eta, route, upper_table as table};
 use crate::slot;
@@ -71,6 +71,15 @@ impl Upper {
         self.reach.reset(size);
         self.columns_packed = PackState::Unpacked;
         self.rows_packed = PackState::Unpacked;
+    }
+
+    // Reserves each line's expected entries up front, on an emptied U.
+    pub(crate) fn lay_out(
+        &mut self,
+        rows: &index::Vec<slot::Row, u32>,
+        columns: &index::Vec<slot::Position, u32>,
+    ) -> Result<(), session::InvariantError> {
+        self.entries.lay_out(rows, columns)
     }
 
     fn pack_columns_if_needed(&mut self) -> Result<(), session::InvariantError> {
@@ -207,7 +216,8 @@ impl Upper {
             entries = entries.saturating_add(1);
             let slot = after.slot();
             if let Some(dst) = w_values.get_mut(slot) {
-                if w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
+                // A nonzero slot is already a member, so only a zero one needs the bitmap.
+                if *dst == 0.0 && w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
                     w_index.push(after);
                     let rank = by_pos.get(slot).ok_or(missing)?.1;
                     push_rank(rank, &mut small, &mut heap, &mut self.pending);
@@ -243,7 +253,7 @@ impl Upper {
                 } else {
                     let slot = after.slot();
                     if let Some(dst) = w_values.get_mut(slot) {
-                        if w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
+                        if *dst == 0.0 && w_member.insert(u32::try_from(slot).unwrap_or(u32::MAX)) {
                             w_index.push(after);
                             let rank = by_pos.get(slot).ok_or(missing)?.1;
                             if rank <= next {

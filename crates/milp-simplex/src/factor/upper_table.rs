@@ -33,6 +33,17 @@ impl Entries {
         self.nonzeros = 0;
     }
 
+    pub(super) fn lay_out(
+        &mut self,
+        rows: &index::Vec<slot::Row, u32>,
+        columns: &index::Vec<slot::Position, u32>,
+    ) -> Result<(), session::InvariantError> {
+        self.rows
+            .lay_out(rows, (slot::Position::from_slot(0), 0.0))?;
+        self.columns
+            .lay_out(columns, (slot::Row::from_slot(0), 0.0))
+    }
+
     pub(super) fn nonzeros(&self) -> usize {
         self.nonzeros
     }

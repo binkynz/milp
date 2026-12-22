@@ -211,7 +211,7 @@ impl workspace::Workspace {
                             let slot = var.slot();
                             let target = row_values.get_mut(slot).ok_or(missing)?;
                             let bit = u32::try_from(slot).unwrap_or(u32::MAX);
-                            if row_member.insert(bit) {
+                            if *target == 0.0 && row_member.insert(bit) {
                                 row_index.push(var);
                             }
                             *target += rho * value;
@@ -229,7 +229,7 @@ impl workspace::Workspace {
                         {
                             let target = row_values.get_mut(slot).ok_or(missing)?;
                             let bit = u32::try_from(slot).unwrap_or(u32::MAX);
-                            if row_member.insert(bit) {
+                            if *target == 0.0 && row_member.insert(bit) {
                                 row_index.push(var);
                             }
                             *target += rho * value;

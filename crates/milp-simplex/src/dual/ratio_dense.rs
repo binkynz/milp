@@ -387,6 +387,7 @@ impl breakpoint::Breakpoints {
         let mut eligible = filter.eligible;
         let mut skip = filter.skip;
         let mut thresh = filter.thresh;
+        active &= blocking_mask::<DIR_POS>(alpha_chunk, side_chunk);
         while active != 0 {
             let bit = active.trailing_zeros();
             active &= active - 1;
@@ -666,4 +667,82 @@ fn unfixed_mask(fixed_words: &[u64], base: u32) -> u8 {
     let word = fixed_words.get(w_idx).copied().unwrap_or(0);
     let byte = u8::try_from((word >> (base & 63)) & 0xff).unwrap_or(0);
     !byte
+}
+
+// The lanes the step can block in, by sign alone: a nonbasic whose entry pushes its reduced cost
+// toward zero. Signs follow no pattern a processor can predict, so they are read without a
+// branch. A zero entry may be kept and a chunk with a NaN keeps every nonbasic; the scan tests
+// each lane kept in full.
+#[inline]
+fn blocking_mask<const DIR_POS: bool>(alphas: &[f64; 8], sides: &[i8; 8]) -> u8 {
+    const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+    let gather = |bytes: u64| (bytes & LOW_BITS).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+    // Tags are 0 for a basic variable, 1 at the lower bound and -1 at the upper.
+    let tags = u64::from_le_bytes(sides.map(i8::cast_unsigned));
+    let nonbasic = gather(tags);
+    let upper = gather(tags >> 7);
+    let mut negative = 0_u64;
+    let mut unordered = false;
+    for (lane, &alpha) in alphas.iter().enumerate() {
+        negative |= (alpha.to_bits() >> 63) << lane;
+        unordered |= alpha.is_nan();
+    }
+    let against = if DIR_POS { negative } else { !negative } ^ upper;
+    let mask = if unordered {
+        nonbasic
+    } else {
+        nonbasic & !against
+    };
+    u8::try_from(mask & 0xff).unwrap_or(u8::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    // A lane left out of the mask is one the scan would skip, and without a NaN in the chunk a
+    // lane kept is one it takes, or a zero entry.
+    #[test]
+    fn blocking_mask_drops_only_lanes_the_scan_skips() {
+        let entries = [
+            1.5,
+            -1.5,
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -1e-300,
+        ];
+        for shift in 0..entries.len() {
+            for tags in 0..3_usize.pow(8) {
+                let mut alphas = entries;
+                alphas.rotate_left(shift);
+                if tags % 2 == 0 {
+                    for alpha in alphas.iter_mut().filter(|alpha| alpha.is_nan()) {
+                        *alpha = 2.0;
+                    }
+                }
+                let mut rest = tags;
+                let sides = [0_i8; 8].map(|_| {
+                    let side = [0, 1, -1].get(rest % 3).copied().unwrap();
+                    rest /= 3;
+                    side
+                });
+                let unordered = alphas.iter().any(|alpha| alpha.is_nan());
+                for (mask, sign) in [
+                    (super::blocking_mask::<true>(&alphas, &sides), 1.0),
+                    (super::blocking_mask::<false>(&alphas, &sides), -1.0),
+                ] {
+                    for (lane, (&alpha, &side)) in alphas.iter().zip(&sides).enumerate() {
+                        let kept = mask >> lane & 1 == 1;
+                        let skipped = side == 0 || f64::from(side) * (sign * alpha) <= 0.0;
+                        assert!(kept || skipped, "{alphas:?} {sides:?} lane {lane}");
+                        assert!(
+                            unordered || !kept || !skipped || (alpha == 0.0 && side != 0),
+                            "{alphas:?} {sides:?} lane {lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
