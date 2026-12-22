@@ -268,6 +268,7 @@ fn run_solve(
         rescale: rescale_opt,
         senses,
         level_to_objective: &level_to_objective,
+        translation_error: None,
     };
 
     let mut driver = mip_search::KernelSearchDriver::new();
@@ -279,6 +280,10 @@ fn run_solve(
         && let Some(reason) = guard.take()
     {
         return Err(outcome::SolveError::InvalidLazyCut { reason });
+    }
+
+    if let Some(err) = bridge.translation_error {
+        return Err(err);
     }
 
     let external_cancelled = external_tokens.iter().any(clock::CancelToken::is_cancelled);
@@ -301,19 +306,93 @@ struct ObserverBridge<'obs, 'prob> {
     rescale: Option<&'prob milp_core::scale::Rescale>,
     senses: &'prob [model::Sense],
     level_to_objective: &'prob [usize],
+    translation_error: Option<outcome::SolveError>,
 }
 
 impl mip_search::SearchObserver for ObserverBridge<'_, '_> {
     fn on_event(&mut self, event: &mip_search::SearchEvent) {
-        if let Some(obs) = self.inner.as_deref_mut()
-            && let Some(public_ev) = translate::translate_event(
+        if self.translation_error.is_some() {
+            return;
+        }
+        if let Some(obs) = self.inner.as_deref_mut() {
+            match translate::translate_event(
                 event,
                 self.rescale,
                 self.senses,
                 self.level_to_objective,
-            )
-        {
-            obs.on_event(&public_ev);
+            ) {
+                Ok(Some(public_ev)) => obs.on_event(&public_ev),
+                Ok(None) => {}
+                Err(err) => {
+                    self.translation_error = Some(err);
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::objective;
+    use milp_core::{raw, scale};
+    use milp_exact::number;
+    use milp_search as mip_search;
+    use milp_search::SearchObserver as _;
+
+    use crate::{model, outcome};
+
+    #[test]
+    fn observer_bridge_latches_first_translation_error() {
+        let bad_scale = scale::Rescale::new(
+            vec![number::Rational::one()],
+            vec![scale::ObjectiveRescale::new(
+                raw::RawSense::Minimize,
+                number::Rational::zero(),
+                number::Rational::zero(),
+            )],
+        );
+        let senses = [model::Sense::Minimize];
+        let level_to_objective = [0_usize];
+        let mut seen = 0_usize;
+        let mut obs = outcome::FnObserver::new(|_| seen = seen.saturating_add(1));
+        let mut bridge = super::ObserverBridge {
+            inner: Some(&mut obs),
+            rescale: Some(&bad_scale),
+            senses: &senses,
+            level_to_objective: &level_to_objective,
+            translation_error: None,
+        };
+
+        let first_err = mip_search::SearchEvent::DualBoundImproved {
+            level: objective::LevelId::new(0),
+            bound: number::Rational::from(1),
+            cumulative_sub_ticks: 0,
+        };
+        let second_err = mip_search::SearchEvent::DualBoundImproved {
+            level: objective::LevelId::new(1),
+            bound: number::Rational::from(2),
+            cumulative_sub_ticks: 0,
+        };
+        let valid_ev = mip_search::SearchEvent::StageEntered {
+            stage: mip_search::DriverStage::Presolve,
+            level: objective::LevelId::new(0),
+        };
+
+        bridge.on_event(&first_err);
+        let first_msg = match &bridge.translation_error {
+            Some(outcome::SolveError::InvalidOptions { detail }) => detail.clone(),
+            other => panic!("expected InvalidOptions, got {other:?}"),
+        };
+
+        // Subsequent failing or valid events must neither overwrite the error nor notify observer.
+        bridge.on_event(&second_err);
+        bridge.on_event(&valid_ev);
+        let latched = bridge.translation_error;
+
+        assert_eq!(seen, 0);
+        assert!(matches!(
+            latched,
+            Some(outcome::SolveError::InvalidOptions { detail }) if detail == first_msg
+        ));
     }
 }

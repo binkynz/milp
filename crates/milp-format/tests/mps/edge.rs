@@ -429,3 +429,223 @@ fn refuses_fixed_width_values_exceeding_twelve_characters() {
         Err(mps::Error::Unwritable { column, .. }) if column == "R   1"
     ));
 }
+
+#[test]
+fn refuses_overlong_or_non_ascii_names_in_fixed_width_mode() {
+    let base_rows = || {
+        vec![
+            mps::Row {
+                name: "OBJ".to_owned(),
+                kind: mps::Kind::Free,
+            },
+            mps::Row {
+                name: "R   1".to_owned(),
+                kind: mps::Kind::Less,
+            },
+        ]
+    };
+    let base_col = || {
+        vec![mps::Column {
+            name: "A   1".to_owned(),
+            kind: raw::RawVarKind::Continuous,
+            entries: vec![mps::Entry {
+                row: 1,
+                value: decimal::Decimal::integer(1),
+            }],
+        }]
+    };
+
+    // >8-char row name rejected in fixed-width mode (ROWS).
+    let long_row = mps::Mps::new(
+        "LONGROW".to_owned(),
+        mps::Sense::Minimise,
+        mps::Sections::new(
+            vec![
+                mps::Row {
+                    name: "OBJ".to_owned(),
+                    kind: mps::Kind::Free,
+                },
+                mps::Row {
+                    name: "ROW_LONG9".to_owned(),
+                    kind: mps::Kind::Less,
+                },
+            ],
+            base_col(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+    assert!(matches!(
+        long_row.text(),
+        Err(mps::Error::Unwritable { column, .. }) if column == "ROW_LONG9"
+    ));
+
+    // >8-char column name rejected in fixed-width mode (COLUMNS/BOUNDS).
+    let long_col = mps::Mps::new(
+        "LONGCOL".to_owned(),
+        mps::Sense::Minimise,
+        mps::Sections::new(
+            base_rows(),
+            vec![mps::Column {
+                name: "COL_LONG9".to_owned(),
+                kind: raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry {
+                    row: 1,
+                    value: decimal::Decimal::integer(1),
+                }],
+            }],
+            Vec::new(),
+            Vec::new(),
+            vec![mps::Bound {
+                column: 0,
+                kind: mps::Limit::Upper,
+                value: Some(decimal::Decimal::integer(5)),
+            }],
+        ),
+    );
+    assert!(matches!(
+        long_col.text(),
+        Err(mps::Error::Unwritable { column, .. }) if column == "COL_LONG9"
+    ));
+
+    // >8-char SOS name.
+    let long_sos = mps::Mps::new(
+        "LONGSOS".to_owned(),
+        mps::Sense::Minimise,
+        mps::Sections::new(base_rows(), base_col(), Vec::new(), Vec::new(), Vec::new()).with_sos(
+            vec![mps::Sos {
+                kind: mps::SosKind::S1,
+                name: "SOS_LONG9".to_owned(),
+                priority: Some(decimal::Decimal::integer(1)),
+                entries: vec![mps::SosEntry {
+                    column: 0,
+                    weight: Some(decimal::Decimal::integer(2)),
+                }],
+            }],
+        ),
+    );
+    assert!(matches!(
+        long_sos.text(),
+        Err(mps::Error::Unwritable { column, .. }) if column == "SOS_LONG9"
+    ));
+
+    // Non-ASCII name in fixed-width mode is rejected.
+    let non_ascii = mps::Mps::new(
+        "NONASCII".to_owned(),
+        mps::Sense::Minimise,
+        mps::Sections::new(
+            base_rows(),
+            vec![mps::Column {
+                name: "C_é".to_owned(),
+                kind: raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry {
+                    row: 1,
+                    value: decimal::Decimal::integer(1),
+                }],
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+    assert!(matches!(
+        non_ascii.text(),
+        Err(mps::Error::Unwritable { column, .. }) if column == "C_é"
+    ));
+
+    // Control characters and leading/trailing spaces are rejected in fixed-width mode.
+    for bad_name in ["R\t1", "R\n1", "R\r1", " R1", "R1 "] {
+        let model = mps::Mps::new(
+            "BADCTRL".to_owned(),
+            mps::Sense::Minimise,
+            mps::Sections::new(
+                vec![
+                    mps::Row {
+                        name: "OBJ".to_owned(),
+                        kind: mps::Kind::Free,
+                    },
+                    mps::Row {
+                        name: bad_name.to_owned(),
+                        kind: mps::Kind::Less,
+                    },
+                ],
+                base_col(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        );
+        assert!(
+            matches!(
+                model.text(),
+                Err(mps::Error::Unwritable { column, .. }) if column == bad_name
+            ),
+            "expected Unwritable for {bad_name:?}"
+        );
+    }
+
+    // Exact 8-byte ASCII spaced names succeed and round-trip in fixed-width mode.
+    let exact8 = mps::Mps::new(
+        "EXACT8".to_owned(),
+        mps::Sense::Minimise,
+        mps::Sections::new(
+            vec![
+                mps::Row {
+                    name: "OBJ".to_owned(),
+                    kind: mps::Kind::Free,
+                },
+                mps::Row {
+                    name: "R 123456".to_owned(),
+                    kind: mps::Kind::Less,
+                },
+            ],
+            vec![mps::Column {
+                name: "C 123456".to_owned(),
+                kind: raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry {
+                    row: 1,
+                    value: decimal::Decimal::integer(1),
+                }],
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+    let exact8_text = exact8.text().expect("exact 8-byte spaced names succeed");
+    assert_eq!(mps::Mps::parse(&exact8_text).unwrap(), exact8);
+
+    // >8-byte and non-ASCII names succeed in free-format mode (no whitespace in names).
+    let free_fmt = mps::Mps::new(
+        "FREEFMT".to_owned(),
+        mps::Sense::Minimise,
+        mps::Sections::new(
+            vec![
+                mps::Row {
+                    name: "OBJ".to_owned(),
+                    kind: mps::Kind::Free,
+                },
+                mps::Row {
+                    name: "ROW_LONG9".to_owned(),
+                    kind: mps::Kind::Less,
+                },
+            ],
+            vec![mps::Column {
+                name: "COL_é_LONG9".to_owned(),
+                kind: raw::RawVarKind::Continuous,
+                entries: vec![mps::Entry {
+                    row: 1,
+                    value: decimal::Decimal::integer(1),
+                }],
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+    let free_text = free_fmt
+        .text()
+        .expect(">8-byte and non-ASCII names succeed in free format");
+    assert_eq!(mps::Mps::parse(&free_text).unwrap(), free_fmt);
+}

@@ -170,19 +170,13 @@ fn map_solution(
             certificate: None,
         })),
         (lp::Status::Unbounded, _) => {
-            let ray = sol.ray().and_then(|r| {
-                let entries: Vec<(model::Var, i128)> = r
-                    .entries()
-                    .iter()
-                    .filter(|&&(_, step)| step != 0)
-                    .filter_map(|&(var, step)| {
-                        u32::try_from(var.index())
-                            .ok()
-                            .map(|slot| (model::Var::from_slot(slot), step))
-                    })
-                    .collect();
-                (!entries.is_empty()).then(|| outcome::Ray::new(level, entries))
-            });
+            let ray = match sol.ray() {
+                Some(r) => convert_ray_entries(
+                    level,
+                    r.entries().iter().map(|&(var, step)| (var.index(), step)),
+                )?,
+                None => None,
+            };
             Ok(outcome::Outcome::Unbounded(outcome::Unbounded {
                 level: Some(level),
                 ray,
@@ -219,11 +213,29 @@ fn map_solution(
     }
 }
 
+fn convert_ray_entries(
+    level: model::LevelId,
+    entries: impl IntoIterator<Item = (usize, i128)>,
+) -> Result<Option<outcome::Ray>, outcome::SolveError> {
+    let mut out = Vec::new();
+    for (idx, step) in entries {
+        if step == 0 {
+            continue;
+        }
+        let slot = u32::try_from(idx).map_err(|_| outcome::SolveError::InvalidOptions {
+            detail: format!("pure-LP ray variable index {idx} exceeds u32::MAX"),
+        })?;
+        out.push((model::Var::from_slot(slot), step));
+    }
+
+    Ok((!out.is_empty()).then(|| outcome::Ray::new(level, out)))
+}
+
 #[cfg(test)]
 mod tests {
     use milp_exact::number;
 
-    use crate::{lp, outcome};
+    use crate::{lp, model, outcome};
 
     #[test]
     fn short_primal_vector_on_optimal_returns_invalid_options() {
@@ -235,6 +247,16 @@ mod tests {
         );
         let sol = lp::LpSolution::from_lp(raw);
         let err = super::map_solution(2, &sol, || false).expect_err("short primal rejected");
+        assert!(matches!(err, outcome::SolveError::InvalidOptions { .. }));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn ray_index_exceeding_u32_returns_error_instead_of_truncating() {
+        let level = model::LevelId::from_slot(0);
+        let too_large = usize::try_from(u64::from(u32::MAX) + 1).expect("fits in 64-bit usize");
+        let err = super::convert_ray_entries(level, [(0, 1), (too_large, 2)])
+            .expect_err("overflowing ray index rejected");
         assert!(matches!(err, outcome::SolveError::InvalidOptions { .. }));
     }
 }

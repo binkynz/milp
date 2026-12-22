@@ -2,6 +2,8 @@
 //! strongly typed [`crate::outcome`] types.
 
 mod cert;
+#[cfg(test)]
+mod tests;
 
 #[cfg(feature = "vipr")]
 use milp_cert as mip_cert;
@@ -66,13 +68,13 @@ pub(crate) fn translate_event(
     rescale: Option<&scale::Rescale>,
     senses: &[model::Sense],
     level_to_objective: &[usize],
-) -> Option<outcome::ProgressEvent> {
+) -> Result<Option<outcome::ProgressEvent>, outcome::SolveError> {
     match event {
         mip_search::SearchEvent::StageEntered { stage, level } => {
-            Some(outcome::ProgressEvent::StageEntered {
+            Ok(Some(outcome::ProgressEvent::StageEntered {
                 stage: map_stage(*stage),
                 level: model::LevelId::from_slot(level.get()),
-            })
+            }))
         }
         mip_search::SearchEvent::IncumbentAccepted {
             level,
@@ -81,21 +83,27 @@ pub(crate) fn translate_event(
             ..
         } => {
             let slot = level.slot();
-            Some(outcome::ProgressEvent::IncumbentAccepted {
+            Ok(Some(outcome::ProgressEvent::IncumbentAccepted {
                 level: model::LevelId::from_slot(level.get()),
-                objective: unscale_objective(objective, slot, senses, rescale, level_to_objective),
+                objective: unscale_objective(objective, slot, senses, rescale, level_to_objective)?,
                 work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
-            })
+            }))
         }
         mip_search::SearchEvent::DualBoundImproved {
             level,
             bound,
             cumulative_sub_ticks,
-        } => Some(outcome::ProgressEvent::DualBoundImproved {
+        } => Ok(Some(outcome::ProgressEvent::DualBoundImproved {
             level: model::LevelId::from_slot(level.get()),
-            dual_bound: unscale_objective(bound, level.slot(), senses, rescale, level_to_objective),
+            dual_bound: unscale_objective(
+                bound,
+                level.slot(),
+                senses,
+                rescale,
+                level_to_objective,
+            )?,
             work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
-        }),
+        })),
         mip_search::SearchEvent::EpochCommitted {
             level,
             epoch,
@@ -103,25 +111,29 @@ pub(crate) fn translate_event(
             best_dual_bound,
             cumulative_sub_ticks,
             tree_progress,
-        } => Some(outcome::ProgressEvent::EpochCommitted {
-            level: model::LevelId::from_slot(level.get()),
-            epoch: *epoch,
-            nodes_explored: *nodes_explored,
-            dual_bound: best_dual_bound
+        } => {
+            let dual_bound = best_dual_bound
                 .as_ref()
-                .map(|b| unscale_objective(b, level.slot(), senses, rescale, level_to_objective)),
-            work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
-            tree_progress_ppm: tree_progress.ppm(),
-            tree_remaining_work_units: tree_progress
-                .remaining_work_sub_ticks()
-                .map(clock::DetClock::sub_ticks_to_work_units),
-        }),
-        mip_search::SearchEvent::LexLevelSettled { outcome: lvl } => {
-            Some(outcome::ProgressEvent::LevelSettled {
-                outcome: translate_level_outcome(lvl, senses, rescale, level_to_objective),
-            })
+                .map(|b| unscale_objective(b, level.slot(), senses, rescale, level_to_objective))
+                .transpose()?;
+            Ok(Some(outcome::ProgressEvent::EpochCommitted {
+                level: model::LevelId::from_slot(level.get()),
+                epoch: *epoch,
+                nodes_explored: *nodes_explored,
+                dual_bound,
+                work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
+                tree_progress_ppm: tree_progress.ppm(),
+                tree_remaining_work_units: tree_progress
+                    .remaining_work_sub_ticks()
+                    .map(clock::DetClock::sub_ticks_to_work_units),
+            }))
         }
-        _ => None,
+        mip_search::SearchEvent::LexLevelSettled { outcome: lvl } => {
+            Ok(Some(outcome::ProgressEvent::LevelSettled {
+                outcome: translate_level_outcome(lvl, senses, rescale, level_to_objective)?,
+            }))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -146,7 +158,7 @@ pub(crate) fn translate_outcome(
         .levels
         .iter()
         .map(|lvl| translate_level_outcome(lvl, senses, rescale, &level_to_objective))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     let certificate = cert::build_certificate(raw_outcome, built.num_levels(), cert_cap_bytes);
 
     let stop_reason = map_stop_reason(&raw_outcome.status, timeout);
@@ -156,13 +168,17 @@ pub(crate) fn translate_outcome(
         .as_ref()
         .map(|inc| unscale_solution(&inc.point.values, num_vars, rescale))
         .transpose()?;
-    let incumbent_objs = raw_outcome.incumbent.as_ref().map(|inc| {
-        inc.rank_objectives
-            .iter()
-            .enumerate()
-            .map(|(idx, val)| unscale_objective(val, idx, senses, rescale, &level_to_objective))
-            .collect::<Vec<_>>()
-    });
+    let incumbent_objs = raw_outcome
+        .incumbent
+        .as_ref()
+        .map(|inc| {
+            inc.rank_objectives
+                .iter()
+                .enumerate()
+                .map(|(idx, val)| unscale_objective(val, idx, senses, rescale, &level_to_objective))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
 
     match raw_outcome.status {
         mip_search::SolveStatus::Optimal => {
@@ -188,7 +204,7 @@ pub(crate) fn translate_outcome(
                 raw_outcome.witnesses.infeasibility_ray.as_ref(),
                 prob,
                 level,
-            );
+            )?;
 
             Ok(outcome::Outcome::Infeasible(outcome::Infeasible {
                 level,
@@ -207,7 +223,7 @@ pub(crate) fn translate_outcome(
                 raw_outcome.witnesses.infeasibility_ray.as_ref(),
                 prob,
                 level,
-            );
+            )?;
 
             Ok(outcome::Outcome::Unbounded(outcome::Unbounded {
                 level,
@@ -252,7 +268,7 @@ pub(crate) fn translate_outcome(
                 raw_outcome.witnesses.infeasibility_ray.as_ref(),
                 prob,
                 level,
-            );
+            )?;
 
             Ok(outcome::Outcome::Unknown(outcome::Unknown {
                 reason: outcome::StopReason::InfeasibleOrUnbounded,
@@ -295,7 +311,7 @@ fn translate_level_outcome(
     senses: &[model::Sense],
     rescale: Option<&scale::Rescale>,
     level_to_objective: &[usize],
-) -> outcome::LevelOutcome {
+) -> Result<outcome::LevelOutcome, outcome::SolveError> {
     let slot = raw.level.slot();
     let status = match raw.status {
         mip_search::SolveStatus::Optimal => outcome::LevelStatus::Optimal,
@@ -309,20 +325,22 @@ fn translate_level_outcome(
     let objective = raw
         .best_incumbent
         .as_ref()
-        .map(|val| unscale_objective(val, slot, senses, rescale, level_to_objective));
+        .map(|val| unscale_objective(val, slot, senses, rescale, level_to_objective))
+        .transpose()?;
     let dual_bound = raw
         .best_dual_bound
         .as_ref()
-        .map(|val| unscale_objective(val, slot, senses, rescale, level_to_objective));
+        .map(|val| unscale_objective(val, slot, senses, rescale, level_to_objective))
+        .transpose()?;
     let hold = match &raw.hold_state {
         mip_search::HoldState::None => outcome::LevelHold::None,
         mip_search::HoldState::Enforced { bound, .. } => outcome::LevelHold::Enforced(
-            unscale_objective(bound, slot, senses, rescale, level_to_objective),
+            unscale_objective(bound, slot, senses, rescale, level_to_objective)?,
         ),
         mip_search::HoldState::DroppedUnsettled { .. } | _ => outcome::LevelHold::DroppedUnsettled,
     };
 
-    outcome::LevelOutcome {
+    Ok(outcome::LevelOutcome {
         level: model::LevelId::from_slot(raw.level.get()),
         status,
         objective,
@@ -330,7 +348,7 @@ fn translate_level_outcome(
         hold,
         nodes: raw.nodes_explored,
         work_units: clock::DetClock::sub_ticks_to_work_units(raw.work_spent_sub_ticks),
-    }
+    })
 }
 
 fn translate_attribution(raw: mip_search::IncumbentAttribution) -> outcome::IncumbentAttribution {
@@ -348,21 +366,37 @@ fn unscale_objective(
     senses: &[model::Sense],
     rescale: Option<&scale::Rescale>,
     level_to_objective: &[usize],
-) -> exact::Rational {
-    if let Some(rs) = rescale
-        && let Some(&obj_index) = level_to_objective.get(level_index)
-        && let Ok(unscaled) = rs.unscale_objective(obj_index, val)
-    {
-        return exact::Rational::from_number(unscaled);
+) -> Result<exact::Rational, outcome::SolveError> {
+    if let Some(rs) = rescale {
+        let &obj_index = level_to_objective.get(level_index).ok_or_else(|| {
+            outcome::SolveError::InvalidOptions {
+                detail: format!(
+                    "objective level {level_index} missing from rescale mapping (levels = {})",
+                    level_to_objective.len()
+                ),
+            }
+        })?;
+        let unscaled = rs.unscale_objective(obj_index, val).map_err(|err| {
+            outcome::SolveError::InvalidOptions {
+                detail: format!(
+                    "failed to unscale objective {obj_index} at level {level_index}: {err}"
+                ),
+            }
+        })?;
+        return Ok(exact::Rational::from_number(unscaled));
     }
-    let sense = senses
+    let &sense = senses
         .get(level_index)
-        .copied()
-        .unwrap_or(model::Sense::Minimize);
-    match sense {
+        .ok_or_else(|| outcome::SolveError::InvalidOptions {
+            detail: format!(
+                "objective level {level_index} missing from senses (levels = {})",
+                senses.len()
+            ),
+        })?;
+    Ok(match sense {
         model::Sense::Minimize => exact::Rational::from_number(val.clone()),
         model::Sense::Maximize => exact::Rational::from_number(val.negated()),
-    }
+    })
 }
 
 fn unscale_solution(
@@ -391,47 +425,87 @@ fn translate_ray(
     core_ray: Option<&proof::Ray>,
     prob: &problem::Problem,
     level: Option<model::LevelId>,
-) -> Option<outcome::Ray> {
-    let raw_ray = core_ray?;
+) -> Result<Option<outcome::Ray>, outcome::SolveError> {
+    let Some(raw_ray) = core_ray else {
+        return Ok(None);
+    };
     let lvl = level.unwrap_or_else(|| model::LevelId::from_slot(0));
     let num_cols = prob.columns().len();
 
     let entries: Vec<(model::Var, i128)> = match prob.rescale() {
         Some(rs) => {
             let mut dense = vec![number::Rational::from(0_i128); num_cols];
+            let mut seen = vec![false; num_cols];
             for &(col, step) in raw_ray.entries() {
-                if let Some(slot) = dense.get_mut(col.slot()) {
-                    *slot = number::Rational::from(step);
+                let col_idx = col.slot();
+                let seen_flag =
+                    seen.get_mut(col_idx)
+                        .ok_or_else(|| outcome::SolveError::InvalidOptions {
+                            detail: format!(
+                                "ray column index {col_idx} out of range (columns = {num_cols})"
+                            ),
+                        })?;
+                if *seen_flag {
+                    return Err(outcome::SolveError::InvalidOptions {
+                        detail: format!("ray contains duplicate column index {col_idx}"),
+                    });
+                }
+                *seen_flag = true;
+                let slot =
+                    dense
+                        .get_mut(col_idx)
+                        .ok_or_else(|| outcome::SolveError::InvalidOptions {
+                            detail: format!(
+                                "ray column index {col_idx} out of range (columns = {num_cols})"
+                            ),
+                        })?;
+                *slot = number::Rational::from(step);
+            }
+            let integral = match rs.unscale_integral_ray(&dense) {
+                Ok(vals) => vals,
+                Err(scale::ScaleError::Unrepresentable { .. }) => return Ok(None),
+                Err(err) => {
+                    return Err(outcome::SolveError::InvalidOptions {
+                        detail: format!("failed to unscale integral ray: {err}"),
+                    });
+                }
+            };
+            let mut out = Vec::new();
+            for (idx, step) in integral.into_iter().enumerate() {
+                if step == 0 {
+                    continue;
+                }
+                let slot = u32::try_from(idx).map_err(|_| outcome::SolveError::InvalidOptions {
+                    detail: format!("ray variable index {idx} exceeds u32::MAX"),
+                })?;
+                out.push((model::Var::from_slot(slot), step));
+            }
+            out
+        }
+        None => {
+            let mut out = Vec::new();
+            for &(col, step) in raw_ray.entries() {
+                let col_idx = col.slot();
+                if col_idx >= num_cols {
+                    return Err(outcome::SolveError::InvalidOptions {
+                        detail: format!(
+                            "ray column index {col_idx} out of range (columns = {num_cols})"
+                        ),
+                    });
+                }
+                if step != 0 {
+                    out.push((model::Var::from_column(col), step));
                 }
             }
-            let integral = rs.unscale_integral_ray(&dense).ok()?;
-            integral
-                .into_iter()
-                .enumerate()
-                .filter_map(|(idx, step)| {
-                    (step != 0)
-                        .then(|| {
-                            u32::try_from(idx)
-                                .ok()
-                                .map(|s| (model::Var::from_slot(s), step))
-                        })
-                        .flatten()
-                })
-                .collect()
+            out
         }
-        None => raw_ray
-            .entries()
-            .iter()
-            .filter(|(_, step)| *step != 0)
-            .map(|&(col, step)| (model::Var::from_column(col), step))
-            .collect(),
     };
 
     if entries.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    Some(outcome::Ray::new(lvl, entries))
+    Ok(Some(outcome::Ray::new(lvl, entries)))
 }
 
 fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
@@ -521,77 +595,5 @@ fn map_stage(stage: mip_search::DriverStage) -> outcome::DriverStage {
         mip_search::DriverStage::EpochTreeSearch => outcome::DriverStage::EpochTreeSearch,
         mip_search::DriverStage::Polish => outcome::DriverStage::Polish,
         mip_search::DriverStage::LexHoldTransition | _ => outcome::DriverStage::LexHoldTransition,
-    }
-}
-
-#[cfg(test)]
-mod objective_rescale_tests {
-    use milp_core::problem::objective;
-    use milp_core::{raw, scale};
-    use milp_exact::number;
-    use milp_search as mip_search;
-
-    use crate::{exact, model, outcome};
-
-    #[test]
-    fn unscales_events_and_level_outcomes_by_objective_id_slot() {
-        // Unused ObjectiveId(0): Minimize, sigma = 2, const = 10.
-        // Active level 0 -> ObjectiveId(1): Maximize, sigma = 5, const = 100.
-        let rescale = scale::Rescale::new(
-            vec![number::Rational::one()],
-            vec![
-                scale::ObjectiveRescale::new(
-                    raw::RawSense::Minimize,
-                    number::Rational::from(2),
-                    number::Rational::from(10),
-                ),
-                scale::ObjectiveRescale::new(
-                    raw::RawSense::Maximize,
-                    number::Rational::from(5),
-                    number::Rational::from(100),
-                ),
-            ],
-        );
-        let senses = [model::Sense::Maximize, model::Sense::Minimize];
-        let level_to_objective = [1_usize, 0_usize];
-        let expected_o1 = exact::Rational::from_number(number::Rational::from(102));
-        let expected_o0 = exact::Rational::from_number(number::Rational::from(15));
-
-        let ev = mip_search::SearchEvent::DualBoundImproved {
-            level: objective::LevelId::new(0),
-            bound: number::Rational::from(-10),
-            cumulative_sub_ticks: 0,
-        };
-        let translated =
-            super::translate_event(&ev, Some(&rescale), &senses, &level_to_objective).unwrap();
-        assert!(matches!(
-            translated,
-            outcome::ProgressEvent::DualBoundImproved { dual_bound, .. } if dual_bound == expected_o1
-        ));
-
-        let ev_second = mip_search::SearchEvent::DualBoundImproved {
-            level: objective::LevelId::new(1),
-            bound: number::Rational::from(10),
-            cumulative_sub_ticks: 0,
-        };
-        let translated_second =
-            super::translate_event(&ev_second, Some(&rescale), &senses, &level_to_objective)
-                .unwrap();
-        assert!(matches!(
-            translated_second,
-            outcome::ProgressEvent::DualBoundImproved { dual_bound, .. } if dual_bound == expected_o0
-        ));
-
-        // Direct check with unused ObjectiveId(0) (only level 0 -> ObjectiveId(1)).
-        assert_eq!(
-            super::unscale_objective(
-                &number::Rational::from(-10),
-                0,
-                &[model::Sense::Maximize],
-                Some(&rescale),
-                &[1_usize],
-            ),
-            expected_o1
-        );
     }
 }

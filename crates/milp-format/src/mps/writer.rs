@@ -40,6 +40,7 @@ struct Formatter<'m> {
 impl<'m> Formatter<'m> {
     // A three-field column line with this second field is a marker line.
     const MARKER: &'static str = "'MARKER'";
+    const FIXED_NAME_WIDTH: usize = 8;
     const FIXED_VALUE_WIDTH: usize = 12;
 
     fn new(mps: &'m mps::Mps) -> Formatter<'m> {
@@ -62,12 +63,10 @@ impl<'m> Formatter<'m> {
         }
 
         lines.push("ROWS".to_owned());
-        lines.extend(
-            self.mps
-                .rows()
-                .iter()
-                .map(|row| format!(" {}  {}", row.kind.token(), row.name)),
-        );
+        for row in self.mps.rows() {
+            self.check_name(&row.name)?;
+            lines.push(format!(" {}  {}", row.kind.token(), row.name));
+        }
 
         lines.push("COLUMNS".to_owned());
         self.columns(&mut lines)?;
@@ -75,6 +74,7 @@ impl<'m> Formatter<'m> {
         lines.push("RHS".to_owned());
         for entry in self.mps.rhs() {
             let row_name = self.row(entry.row)?;
+            self.check_name(row_name)?;
             lines.push(format!(
                 "    RHS       {row_name:<8}  {}",
                 self.format_decimal(row_name, &entry.value)?
@@ -85,6 +85,7 @@ impl<'m> Formatter<'m> {
             lines.push("RANGES".to_owned());
             for entry in self.mps.ranges() {
                 let row_name = self.row(entry.row)?;
+                self.check_name(row_name)?;
                 lines.push(format!(
                     "    RNG       {row_name:<8}  {}",
                     self.format_decimal(row_name, &entry.value)?
@@ -179,12 +180,46 @@ impl<'m> Formatter<'m> {
         })
     }
 
+    fn check_name(&self, name: &str) -> Result<(), mps::Error> {
+        if !self.fixed_width {
+            return Ok(());
+        }
+        if !name.is_ascii() {
+            return Err(mps::Error::Unwritable {
+                column: name.to_owned(),
+                reason: "name contains non-ASCII characters in fixed-width MPS mode",
+            });
+        }
+        if name.bytes().any(|b| !b.is_ascii_graphic() && b != b' ') {
+            return Err(mps::Error::Unwritable {
+                column: name.to_owned(),
+                reason: "name contains control characters in fixed-width MPS mode",
+            });
+        }
+        if name.starts_with(' ') || name.ends_with(' ') {
+            return Err(mps::Error::Unwritable {
+                column: name.to_owned(),
+                reason: "name has leading or trailing spaces in fixed-width MPS mode",
+            });
+        }
+        if name.len() > Formatter::FIXED_NAME_WIDTH {
+            return Err(mps::Error::Unwritable {
+                column: name.to_owned(),
+                reason: "name exceeds the 8-character fixed-width MPS field",
+            });
+        }
+
+        Ok(())
+    }
+
     fn entry(
         &self,
         column: &str,
         row: &str,
         value: &decimal::Decimal,
     ) -> Result<String, mps::Error> {
+        self.check_name(column)?;
+        self.check_name(row)?;
         let formatted = self.format_decimal(column, value)?;
         // A zero pair in front keeps an entry on a row named like the marker off the marker form;
         // the reader drops the zero.
@@ -201,6 +236,7 @@ impl<'m> Formatter<'m> {
     fn bound(&self, bound: &mps::Bound) -> Result<String, mps::Error> {
         let kind = bound.kind.token();
         let column = self.column_name(bound.column)?;
+        self.check_name(column)?;
 
         Ok(match (&bound.value, bound.kind) {
             (Some(value), _) => format!(
@@ -224,6 +260,8 @@ impl<'m> Formatter<'m> {
     fn indicator(&self, indicator: &mps::Indicator) -> Result<String, mps::Error> {
         let row = self.row(indicator.row)?;
         let column = self.column_name(indicator.column)?;
+        self.check_name(row)?;
+        self.check_name(column)?;
         let trigger = indicator.active_on.value();
 
         Ok(format!(" IF {row:<8}  {column:<8}  {trigger}"))
@@ -232,6 +270,9 @@ impl<'m> Formatter<'m> {
     fn push_sos(&self, sos: &mps::Sos, lines: &mut Vec<String>) -> Result<(), mps::Error> {
         let kind = sos.kind.token();
         let owner = if sos.name.is_empty() { kind } else { &sos.name };
+        if !sos.name.is_empty() {
+            self.check_name(&sos.name)?;
+        }
         let header = match (sos.name.is_empty(), &sos.priority) {
             (true, None) => format!(" {kind}"),
             (true, Some(priority)) => format!(
@@ -249,6 +290,7 @@ impl<'m> Formatter<'m> {
         lines.push(header);
         for entry in &sos.entries {
             let column = self.column_name(entry.column)?;
+            self.check_name(column)?;
             let line = match &entry.weight {
                 Some(weight) => {
                     format!(
