@@ -1769,7 +1769,7 @@ mod tests {
                     .completion
                     .resumable(true)
                     .map_or((None, 0), |p| (Some(p.basis.clone()), p.invested_sub_ticks));
-                let overhead = verify::completion_stage::completion_overhead_sub_ticks(
+                let overhead = verify::completion_stage::skeleton::completion_overhead_sub_ticks(
                     &km,
                     Some(&live_lp),
                     warm.as_ref(),

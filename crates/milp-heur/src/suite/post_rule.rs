@@ -56,7 +56,7 @@ impl super::HeurSuite {
             return Ok(None);
         }
 
-        verify::completion_stage::rank_skeletons_by_int_obj(
+        verify::completion_stage::skeleton::rank_skeletons_by_int_obj(
             req.model,
             req.active_slot,
             skeletons,
@@ -101,7 +101,7 @@ impl super::HeurSuite {
             let mut best_comp_rank = None;
             let mut live_lp = live_lp;
             for (skel, warm, invested) in attempts {
-                let overhead = verify::completion_stage::completion_overhead_sub_ticks(
+                let overhead = verify::completion_stage::skeleton::completion_overhead_sub_ticks(
                     req.model,
                     live_lp.as_deref(),
                     warm.as_ref(),
@@ -129,10 +129,10 @@ impl super::HeurSuite {
                     .completion
                     .grant_sub_ticks(cfg.comp_seed, invested)
                     .saturating_add(overhead);
-                let attempt = verify::completion_stage::complete_pending_skeleton(
+                let attempt = verify::completion_stage::skeleton::complete_pending_skeleton(
                     req.model,
                     &skel,
-                    verify::completion_stage::SkeletonCompletionCtx {
+                    verify::completion_stage::skeleton::SkeletonCompletionCtx {
                         lp_policy: &self.lp_policy,
                         live_lp: live_lp.as_deref_mut(),
                         warm: warm.as_ref(),

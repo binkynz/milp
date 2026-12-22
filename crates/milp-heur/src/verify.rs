@@ -113,7 +113,7 @@ impl CompletionAccount {
     }
 }
 
-/// Result of one [`completion_stage::complete_pending_skeleton`] attempt.
+/// Result of one [`completion_stage::skeleton::complete_pending_skeleton`] attempt.
 pub(crate) struct SkeletonCompletion {
     pub(crate) candidate: Option<heur::PrimalCandidate>,
     pub(crate) end: AttemptEnd,
@@ -380,7 +380,7 @@ mod tests {
         let mut prev = 0_u64;
         for n in [64_usize, 1_024, 16_384] {
             let km = knapsack_rows_model(n);
-            let cap = super::completion_stage::initial_propagation_cap_sub_ticks(&clk, &km);
+            let cap = super::completion_stage::setup::initial_propagation_cap_sub_ticks(&clk, &km);
             let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
             let rows_cols = u64::try_from(km.columns().len().saturating_mul(2)).unwrap_or(0);
             let sweep = clk.weights().charge_for(
@@ -631,17 +631,17 @@ mod tests {
         ];
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-        super::completion_stage::rank_skeletons_by_int_obj(&km, 1, &mut skels, &mut clk);
+        super::completion_stage::skeleton::rank_skeletons_by_int_obj(&km, 1, &mut skels, &mut clk);
         assert_eq!(
             skels.first().map(|s| s.values.as_slice()),
             Some(&[0, 1, 0][..])
         );
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
         let top = skels.first().expect("top");
-        let cand = super::completion_stage::complete_pending_skeleton(
+        let cand = super::completion_stage::skeleton::complete_pending_skeleton(
             &km,
             top,
-            crate::verify::completion_stage::SkeletonCompletionCtx {
+            crate::verify::completion_stage::skeleton::SkeletonCompletionCtx {
                 lp_policy: &policy::LpBridgePolicy::default(),
                 live_lp: None,
                 warm: None,
@@ -701,10 +701,10 @@ mod tests {
             active_slot: 1,
         };
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
-        let cand = super::completion_stage::complete_pending_skeleton(
+        let cand = super::completion_stage::skeleton::complete_pending_skeleton(
             &km,
             &skel,
-            super::completion_stage::SkeletonCompletionCtx {
+            super::completion_stage::skeleton::SkeletonCompletionCtx {
                 lp_policy: &lp_pol,
                 live_lp: Some(&mut lp),
                 warm: None,

@@ -119,7 +119,7 @@ pub(crate) fn run_shift_in_suite(
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     let (mut prop, base_trail, initial_prop_ok) = if let Some((cloned_prop, cloned_trail)) =
-        verify::completion_stage::try_clone_root_propagation(
+        verify::completion_stage::setup::try_clone_root_propagation(
             opts.root_prop,
             km,
             opts.local_boxes,
@@ -128,9 +128,9 @@ pub(crate) fn run_shift_in_suite(
         ) {
         (cloned_prop, cloned_trail, true)
     } else {
-        if !verify::completion_stage::setup_fits_frame(
+        if !verify::completion_stage::setup::setup_fits_frame(
             clock,
-            verify::completion_stage::propagation_setup_ops(
+            verify::completion_stage::setup::propagation_setup_ops(
                 km,
                 opts.shared_model,
                 opts.local_boxes,
@@ -138,11 +138,12 @@ pub(crate) fn run_shift_in_suite(
         ) {
             return Ok(verify::completion_stage::RuleOutcome::None);
         }
-        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let km_arc =
+            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
+            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -151,7 +152,8 @@ pub(crate) fn run_shift_in_suite(
             verify::trail_setup_ops(km, opts.local_boxes),
         );
 
-        let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
+        let init_prop_cap =
+            verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km);
         let mut ok = true;
         {
             let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
@@ -161,9 +163,9 @@ pub(crate) fn run_shift_in_suite(
             match init_out {
                 propagation::PropagateOutcome::Consistent { .. } => {}
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    if !verify::completion_stage::setup_fits_frame(
+                    if !verify::completion_stage::setup::setup_fits_frame(
                         clock,
-                        verify::completion_stage::propagation_setup_ops(
+                        verify::completion_stage::setup::propagation_setup_ops(
                             km,
                             Some(&km_arc),
                             opts.local_boxes,
@@ -171,8 +173,10 @@ pub(crate) fn run_shift_in_suite(
                     ) {
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     }
-                    let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
+                    let Some(fresh) = verify::completion_stage::setup::trail_from_model_and_boxes(
+                        km,
+                        opts.local_boxes,
+                    )?
                     else {
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     };
@@ -342,7 +346,7 @@ pub(crate) fn run_shift_in_suite(
                 continue;
             }
             if !clock::CancelToken::any_cancelled(cancel) {
-                let emitted = verify::completion_stage::complete_current_or_partial_i64(
+                let emitted = verify::completion_stage::skeleton::complete_current_or_partial_i64(
                     km,
                     &vals,
                     best_partial.as_ref().map(|(_, p)| p.as_slice()),
@@ -483,7 +487,7 @@ pub(crate) fn run_shift_in_suite(
             break;
         }
         if clock.is_frame_expired() {
-            let emitted = verify::completion_stage::complete_current_or_partial_i64(
+            let emitted = verify::completion_stage::skeleton::complete_current_or_partial_i64(
                 km,
                 &vals,
                 best_partial.as_ref().map(|(_, p)| p.as_slice()),
@@ -501,7 +505,7 @@ pub(crate) fn run_shift_in_suite(
             continue;
         }
 
-        match verify::completion_stage::complete_or_defer_i64(
+        match verify::completion_stage::skeleton::complete_or_defer_i64(
             km, &vals, lp_policy, target, cancel, clock,
         )? {
             verify::completion_stage::RuleOutcome::Candidate(cand) => {
@@ -514,7 +518,11 @@ pub(crate) fn run_shift_in_suite(
             }
             verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
+                    verify::completion_stage::skeleton::push_unique_skeleton(
+                        &mut skeletons,
+                        skel,
+                        clock,
+                    );
                 }
             }
             verify::completion_stage::RuleOutcome::None => {}
@@ -526,7 +534,7 @@ pub(crate) fn run_shift_in_suite(
         && !clock::CancelToken::any_cancelled(cancel)
         && let Some((_, ref partial_vals)) = best_partial
     {
-        let emitted = verify::completion_stage::complete_or_defer_i64(
+        let emitted = verify::completion_stage::skeleton::complete_or_defer_i64(
             km,
             partial_vals,
             lp_policy,
@@ -583,7 +591,7 @@ fn record_shift_outcome(
         }
         verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
             for skel in list {
-                verify::completion_stage::push_unique_skeleton(skeletons, skel, clock);
+                verify::completion_stage::skeleton::push_unique_skeleton(skeletons, skel, clock);
             }
         }
         verify::completion_stage::RuleOutcome::None => {}

@@ -100,7 +100,7 @@ pub(super) fn run_dive_with_session(
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     let (mut prop, mut cur_trail) = if let Some(pair) =
-        verify::completion_stage::try_clone_root_propagation(
+        verify::completion_stage::setup::try_clone_root_propagation(
             opts.root_prop,
             km,
             opts.local_boxes,
@@ -109,9 +109,9 @@ pub(super) fn run_dive_with_session(
         ) {
         pair
     } else {
-        if !verify::completion_stage::setup_fits_frame(
+        if !verify::completion_stage::setup::setup_fits_frame(
             clock,
-            verify::completion_stage::propagation_setup_ops(
+            verify::completion_stage::setup::propagation_setup_ops(
                 km,
                 opts.shared_model,
                 opts.local_boxes,
@@ -119,11 +119,12 @@ pub(super) fn run_dive_with_session(
         ) {
             return Ok(verify::completion_stage::RuleOutcome::None);
         }
-        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let km_arc =
+            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
+            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -134,7 +135,7 @@ pub(super) fn run_dive_with_session(
 
         if relaxation.is_none() || opts.local_boxes.is_some() {
             let init_prop_cap =
-                verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
+                verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km);
             let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
             let init_out =
                 fresh_prop.propagate(&mut fresh_trail, st, level_id, None, pframe.clock_mut());
@@ -142,9 +143,9 @@ pub(super) fn run_dive_with_session(
             match init_out {
                 propagation::PropagateOutcome::Consistent { .. } => {}
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    if !verify::completion_stage::setup_fits_frame(
+                    if !verify::completion_stage::setup::setup_fits_frame(
                         clock,
-                        verify::completion_stage::propagation_setup_ops(
+                        verify::completion_stage::setup::propagation_setup_ops(
                             km,
                             Some(&km_arc),
                             opts.local_boxes,
@@ -152,8 +153,10 @@ pub(super) fn run_dive_with_session(
                     ) {
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     }
-                    let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
+                    let Some(fresh) = verify::completion_stage::setup::trail_from_model_and_boxes(
+                        km,
+                        opts.local_boxes,
+                    )?
                     else {
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     };

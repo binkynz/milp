@@ -195,7 +195,7 @@ pub(super) fn run_pump_stage(
                     }
                     repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                         for skel in list {
-                            verify::completion_stage::push_unique_skeleton(
+                            verify::completion_stage::skeleton::push_unique_skeleton(
                                 state.skeletons,
                                 skel,
                                 clock,

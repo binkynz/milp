@@ -137,6 +137,7 @@ struct WalkScratch {
     visited: rows::StampSet,
     skipped_ind_card: Vec<usize>,
     skipped_cut: Vec<usize>,
+    ind_card_neighbors: Vec<usize>,
 }
 
 struct WalkSatState<'a> {
@@ -527,7 +528,7 @@ pub(super) fn run_walk_sat_inner(
         }
         if !pending_skeletons.is_empty() {
             if is_mixed_feas {
-                verify::completion_stage::rank_skeletons_by_int_obj(
+                verify::completion_stage::skeleton::rank_skeletons_by_int_obj(
                     km,
                     opts.active_slot,
                     &mut pending_skeletons,
@@ -597,7 +598,7 @@ pub(super) fn run_walk_sat_inner(
 
     if !pending_skeletons.is_empty() {
         if is_mixed_feas {
-            verify::completion_stage::rank_skeletons_by_int_obj(
+            verify::completion_stage::skeleton::rank_skeletons_by_int_obj(
                 km,
                 opts.active_slot,
                 &mut pending_skeletons,

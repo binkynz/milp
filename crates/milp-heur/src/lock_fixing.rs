@@ -218,7 +218,7 @@ fn run_lock_fixing_observed(
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     let (base_prop, base_trail, initial_prop_ok) = if let Some((cloned_prop, cloned_trail)) =
-        verify::completion_stage::try_clone_root_propagation(
+        verify::completion_stage::setup::try_clone_root_propagation(
             opts.root_prop,
             km,
             opts.local_boxes,
@@ -227,9 +227,9 @@ fn run_lock_fixing_observed(
         ) {
         (cloned_prop, cloned_trail, true)
     } else {
-        if !verify::completion_stage::setup_fits_frame(
+        if !verify::completion_stage::setup::setup_fits_frame(
             clock,
-            verify::completion_stage::propagation_setup_ops(
+            verify::completion_stage::setup::propagation_setup_ops(
                 km,
                 opts.shared_model,
                 opts.local_boxes,
@@ -237,11 +237,12 @@ fn run_lock_fixing_observed(
         ) {
             return Ok(LockFixingSuiteResult::default());
         }
-        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let km_arc =
+            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
+            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(LockFixingSuiteResult::default());
         };
@@ -250,7 +251,8 @@ fn run_lock_fixing_observed(
             verify::trail_setup_ops(km, opts.local_boxes),
         );
 
-        let init_prop_cap = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
+        let init_prop_cap =
+            verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km);
         let ok = {
             let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
             let out =
@@ -259,9 +261,9 @@ fn run_lock_fixing_observed(
             match out {
                 propagation::PropagateOutcome::Consistent { .. } => true,
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    if !verify::completion_stage::setup_fits_frame(
+                    if !verify::completion_stage::setup::setup_fits_frame(
                         clock,
-                        verify::completion_stage::propagation_setup_ops(
+                        verify::completion_stage::setup::propagation_setup_ops(
                             km,
                             Some(&km_arc),
                             opts.local_boxes,
@@ -269,8 +271,10 @@ fn run_lock_fixing_observed(
                     ) {
                         return Ok(LockFixingSuiteResult::default());
                     }
-                    let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
+                    let Some(fresh) = verify::completion_stage::setup::trail_from_model_and_boxes(
+                        km,
+                        opts.local_boxes,
+                    )?
                     else {
                         return Ok(LockFixingSuiteResult::default());
                     };
@@ -336,7 +340,7 @@ fn run_lock_fixing_observed(
     }
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     // Priced cost of one complete fixing pass.
-    let pass_cost = verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
+    let pass_cost = verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km);
     let mut fix_counter = ranking::FixCounter {
         stamp: vec![0; ncols],
         generation: 0,
@@ -385,7 +389,9 @@ fn run_lock_fixing_observed(
             clock::CounterFamily::Scan,
             ncols_ops
                 .saturating_add(u64::try_from(ranked.len()).unwrap_or(u64::MAX))
-                .saturating_add(verify::completion_stage::trail_clone_ops(&base_trail))
+                .saturating_add(verify::completion_stage::setup::trail_clone_ops(
+                    &base_trail,
+                ))
                 .saturating_add(guard_ops),
         );
 
@@ -506,7 +512,7 @@ fn run_lock_fixing_observed(
 
         if frame_stopped {
             if !clock::CancelToken::any_cancelled(cancel) {
-                match verify::completion_stage::complete_current_or_partial_i64(
+                match verify::completion_stage::skeleton::complete_current_or_partial_i64(
                     km,
                     &vals,
                     best_partial.as_ref().map(|(_, p)| p.as_slice()),
@@ -525,7 +531,7 @@ fn run_lock_fixing_observed(
                     }
                     verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                         for skel in list {
-                            verify::completion_stage::push_unique_skeleton(
+                            verify::completion_stage::skeleton::push_unique_skeleton(
                                 &mut skeletons,
                                 skel,
                                 clock,
@@ -547,7 +553,7 @@ fn run_lock_fixing_observed(
         }
 
         if integer_ok {
-            match verify::completion_stage::complete_or_defer_i64(
+            match verify::completion_stage::skeleton::complete_or_defer_i64(
                 km, &vals, lp_policy, target, cancel, clock,
             )? {
                 verify::completion_stage::RuleOutcome::Candidate(cand) => {
@@ -561,7 +567,11 @@ fn run_lock_fixing_observed(
                 }
                 verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
+                        verify::completion_stage::skeleton::push_unique_skeleton(
+                            &mut skeletons,
+                            skel,
+                            clock,
+                        );
                     }
                 }
                 verify::completion_stage::RuleOutcome::None => {}
@@ -574,7 +584,7 @@ fn run_lock_fixing_observed(
         && !clock::CancelToken::any_cancelled(cancel)
         && let Some((_, ref partial_vals)) = best_partial
     {
-        match verify::completion_stage::complete_or_defer_i64(
+        match verify::completion_stage::skeleton::complete_or_defer_i64(
             km,
             partial_vals,
             lp_policy,
@@ -585,7 +595,11 @@ fn run_lock_fixing_observed(
             verify::completion_stage::RuleOutcome::Candidate(cand) => best_cand = Some(cand),
             verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
+                    verify::completion_stage::skeleton::push_unique_skeleton(
+                        &mut skeletons,
+                        skel,
+                        clock,
+                    );
                 }
             }
             verify::completion_stage::RuleOutcome::None => {}

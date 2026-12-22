@@ -205,17 +205,19 @@ impl JumpScores {
         self.sync_good(slot, is_good);
     }
 
-    pub(super) fn add_score(&mut self, slot: usize, delta: i128) {
-        if !self.is_movable(slot) || self.landings.get(slot).copied().flatten().is_none() {
+    /// Adds `delta` to `slot`'s score when the caller already verified `slot` is movable
+    /// and currently holds a landing (`landings[slot].is_some()`).
+    #[inline]
+    pub(super) fn add_score_known_landing(&mut self, slot: usize, delta: i128) {
+        let Some(s) = self.scores.get_mut(slot) else {
             return;
-        }
-        let next = if let Some(s) = self.scores.get_mut(slot) {
-            *s = s.saturating_add(delta);
-            *s
-        } else {
-            0
         };
-        self.sync_good(slot, next > 0);
+        let prev = *s;
+        let next = prev.saturating_add(delta);
+        *s = next;
+        if (prev > 0) != (next > 0) {
+            self.sync_good(slot, next > 0);
+        }
     }
 
     pub(super) fn sync_good(&mut self, slot: usize, is_good: bool) {
@@ -253,8 +255,15 @@ impl JumpScores {
         cur_val: i64,
         cbox: &trail::ColBox,
     ) -> u64 {
-        let (landing, score, work) =
-            scoring::compute_best_jump_with_scratch(ctx, slot, cur_val, cbox, &mut self.scratch);
+        let touches_ind_card = self.touches_ind_or_card.get(slot).copied().unwrap_or(false);
+        let (landing, score, work) = scoring::compute_best_jump_with_flag(
+            ctx,
+            slot,
+            cur_val,
+            cbox,
+            touches_ind_card,
+            &mut self.scratch,
+        );
         self.set_score(slot, landing, score);
 
         work

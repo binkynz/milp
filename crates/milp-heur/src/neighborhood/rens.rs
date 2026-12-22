@@ -103,7 +103,7 @@ pub(crate) fn run_rens_with_context(
     let prop_budget = prop::prop_budget_sub_ticks(km, heur_policy);
     let mut prop_spent = 0_u64;
     let (mut prop, mut trial_trail, mut prop_active) = if let Some((cloned_prop, cloned_trail)) =
-        verify::completion_stage::try_clone_root_propagation(
+        verify::completion_stage::setup::try_clone_root_propagation(
             ctx.root_prop,
             km,
             ctx.local_boxes,
@@ -112,17 +112,22 @@ pub(crate) fn run_rens_with_context(
         ) {
         (cloned_prop, cloned_trail, true)
     } else {
-        if !verify::completion_stage::setup_fits_frame(
+        if !verify::completion_stage::setup::setup_fits_frame(
             clock,
-            verify::completion_stage::propagation_setup_ops(km, ctx.shared_model, ctx.local_boxes),
+            verify::completion_stage::setup::propagation_setup_ops(
+                km,
+                ctx.shared_model,
+                ctx.local_boxes,
+            ),
         ) {
             return Ok(submip::SubMipOutcome::default());
         }
-        let km_arc = verify::completion_stage::shared_or_cloned_model(km, ctx.shared_model, clock);
+        let km_arc =
+            verify::completion_stage::setup::shared_or_cloned_model(km, ctx.shared_model, clock);
         let mut fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)?
+            verify::completion_stage::setup::trail_from_model_and_boxes(km, ctx.local_boxes)?
         else {
             return Ok(submip::SubMipOutcome::default());
         };
@@ -142,9 +147,9 @@ pub(crate) fn run_rens_with_context(
                 }
                 propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    if !verify::completion_stage::setup_fits_frame(
+                    if !verify::completion_stage::setup::setup_fits_frame(
                         clock,
-                        verify::completion_stage::propagation_setup_ops(
+                        verify::completion_stage::setup::propagation_setup_ops(
                             km,
                             Some(&km_arc),
                             ctx.local_boxes,
@@ -152,8 +157,10 @@ pub(crate) fn run_rens_with_context(
                     ) {
                         return Ok(submip::SubMipOutcome::default());
                     }
-                    let Some(fresh) =
-                        verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)?
+                    let Some(fresh) = verify::completion_stage::setup::trail_from_model_and_boxes(
+                        km,
+                        ctx.local_boxes,
+                    )?
                     else {
                         return Ok(submip::SubMipOutcome::default());
                     };

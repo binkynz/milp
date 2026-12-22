@@ -110,7 +110,7 @@ pub(super) fn run_initial_sweep_pass(
     let _ = sweep_frame.finish();
 
     if let Some(sat_vals) = swept_sat_vals {
-        match verify::completion_stage::complete_or_defer_i64(
+        match verify::completion_stage::skeleton::complete_or_defer_i64(
             ctx.km,
             &sat_vals,
             ctx.lp_policy,
@@ -126,7 +126,9 @@ pub(super) fn run_initial_sweep_pass(
             }
             verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::completion_stage::push_unique_skeleton(skeletons, skel, clock);
+                    verify::completion_stage::skeleton::push_unique_skeleton(
+                        skeletons, skel, clock,
+                    );
                 }
             }
             verify::completion_stage::RuleOutcome::None => {}

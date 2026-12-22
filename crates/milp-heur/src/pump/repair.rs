@@ -56,7 +56,7 @@ pub(super) fn try_complete_pump_point(
     }
     if !verify::has_continuous_columns(ctx.km) || ctx.comp_target.defer_completion {
         return Ok(
-            match verify::completion_stage::complete_or_defer_i64(
+            match verify::completion_stage::skeleton::complete_or_defer_i64(
                 ctx.km,
                 vals,
                 ctx.lp_policy,

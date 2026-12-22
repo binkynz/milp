@@ -153,8 +153,14 @@ fn piecewise_sweep_matches_brute_force_landing_scores() {
                 integrality: problem::column::Integrality::Integer,
             };
             let mut jump_scratch = rows::JumpScratch::default();
-            let (got_shift, got_score, got_work) =
-                scoring::compute_best_jump_with_scratch(&view, 0, x_cur, &cbox, &mut jump_scratch);
+            let (got_shift, got_score, got_work) = scoring::compute_best_jump_with_flag(
+                &view,
+                0,
+                x_cur,
+                &cbox,
+                false,
+                &mut jump_scratch,
+            );
             // Four incidences priced by the sorted sweep: `3 * deg + 1`.
             assert_eq!(got_work, 13, "x={x_cur}, y={y_cur}");
             let mut expected: Option<(i128, i128)> = None;
@@ -627,10 +633,10 @@ fn walk_sat_deferred_mixed_feas_yields_to_fallbacks() {
     };
     let first = skeletons.first().expect("non-empty pending skeletons");
     let mut comp_frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
-    let cand = crate::verify::completion_stage::complete_pending_skeleton(
+    let cand = crate::verify::completion_stage::skeleton::complete_pending_skeleton(
         &km,
         first,
-        crate::verify::completion_stage::SkeletonCompletionCtx {
+        crate::verify::completion_stage::skeleton::SkeletonCompletionCtx {
             lp_policy: &lp_pol,
             live_lp: None,
             warm: None,
@@ -941,6 +947,7 @@ fn dense_row_above_4096_cols_receives_score_updates_and_scaled_completion_cap() 
             visited: rows::StampSet::new(n),
             skipped_ind_card: Vec::new(),
             skipped_cut: Vec::new(),
+            ind_card_neighbors: Vec::new(),
         },
     };
     let moved = state.apply_jump_move(0, &mut frame);
@@ -1424,6 +1431,7 @@ fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder()
                 visited: rows::StampSet::new(ncols),
                 skipped_ind_card: Vec::new(),
                 skipped_cut: Vec::new(),
+                ind_card_neighbors: Vec::new(),
             },
         };
         for round in 0..2_u64 {
@@ -1967,6 +1975,7 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
                 visited: rows::StampSet::new(ncols),
                 skipped_ind_card: Vec::new(),
                 skipped_cut: Vec::new(),
+                ind_card_neighbors: Vec::new(),
             },
         };
         let check = |state: &super::WalkSatState<'_>, step: usize| {
@@ -1986,7 +1995,8 @@ fn value_moves_keep_every_landed_score_exact_across_ladder() {
                             .copied()
                             .unwrap_or(1);
                         let range = state.inc.linear_range(e.row_slot);
-                        scoring::linear_row_saving(range, w, act, e.coeff, shift)
+                        scoring::RowSavingCache::new(range, w, act)
+                            .saving_for_delta(scoring::term_delta_sat(e.coeff, shift))
                     })
                     .sum();
                 let got = state.penalty.scores.scores.get(c).copied().unwrap_or(0);
@@ -2336,6 +2346,7 @@ fn build_walk_state<'a>(
             visited: rows::StampSet::new(ncols),
             skipped_ind_card: Vec::new(),
             skipped_cut: Vec::new(),
+            ind_card_neighbors: Vec::new(),
         },
     }
 }
@@ -2843,4 +2854,511 @@ fn run_walk_sat_inner_promotes_deferred_skeletons_when_pass_ends_idle() {
         panic!("expected identical PendingSkeletons on replay, got {out2:?}");
     };
     assert_eq!(skels2, skels);
+}
+
+#[test]
+fn term_delta_sat_and_mul_weight_i128_boundary_values() {
+    assert_eq!(scoring::term_delta_sat(i64::MIN, 1), i128::from(i64::MIN));
+    assert_eq!(scoring::term_delta_sat(i64::MIN, -1), -i128::from(i64::MIN));
+    assert_eq!(
+        scoring::term_delta_sat(i64::MIN, i128::from(i64::MIN)),
+        i128::from(i64::MIN) * i128::from(i64::MIN)
+    );
+    assert_eq!(
+        scoring::term_delta_sat(i64::MAX, i128::from(i64::MAX) + 1),
+        i128::from(i64::MAX).saturating_mul(i128::from(i64::MAX) + 1)
+    );
+    assert_eq!(scoring::term_delta_sat(3, i128::MAX), i128::MAX);
+    assert_eq!(scoring::term_delta_sat(-3, i128::MAX), i128::MIN);
+
+    assert_eq!(scoring::mul_weight_i128(1, i128::MIN), i128::MIN);
+    assert_eq!(scoring::mul_weight_i128(1, i128::MAX), i128::MAX);
+    let half = 1_u64 << 63;
+    assert_eq!(
+        scoring::mul_weight_i128(half, i128::from(i64::MIN)),
+        i128::from(half) * i128::from(i64::MIN)
+    );
+    assert_eq!(
+        scoring::mul_weight_i128(half, i128::from(i64::MAX)),
+        i128::from(half) * i128::from(i64::MAX)
+    );
+    assert_eq!(
+        scoring::mul_weight_i128(half + 1, i128::from(i64::MIN)),
+        i128::from(half + 1).saturating_mul(i128::from(i64::MIN))
+    );
+    assert_eq!(
+        scoring::mul_weight_i128(u64::MAX, i128::from(i64::MAX) + 1),
+        i128::from(u64::MAX).saturating_mul(i128::from(i64::MAX) + 1)
+    );
+    assert_eq!(scoring::mul_weight_i128(u64::MAX, i128::MAX), i128::MAX);
+}
+
+#[test]
+fn add_score_known_landing_tracks_sign_crossings_and_saturation() {
+    let mut scores = rows::JumpScores {
+        movable: vec![true, true],
+        movable_count: 2,
+        touches_ind_or_card: vec![false, false],
+        landings: vec![Some(1), Some(-1)],
+        scores: vec![0, 0],
+        good_cols: Vec::new(),
+        good_pos: vec![None, None],
+        scratch: rows::JumpScratch::default(),
+    };
+    let in_pool = |s: &rows::JumpScores, c: usize| {
+        s.good_pos.get(c).copied().flatten().is_some() && s.good_cols.contains(&c)
+    };
+
+    // 0 -> -
+    scores.add_score_known_landing(0, -5);
+    assert_eq!(scores.scores.first().copied(), Some(-5));
+    assert!(!in_pool(&scores, 0));
+
+    // - -> -
+    scores.add_score_known_landing(0, -2);
+    assert_eq!(scores.scores.first().copied(), Some(-7));
+    assert!(!in_pool(&scores, 0));
+
+    // - -> +
+    scores.add_score_known_landing(0, 10);
+    assert_eq!(scores.scores.first().copied(), Some(3));
+    assert!(in_pool(&scores, 0));
+
+    // + -> + (also add second col so swap_remove exercises moving slot)
+    scores.add_score_known_landing(0, 4);
+    scores.add_score_known_landing(1, 9);
+    assert_eq!(scores.scores.first().copied(), Some(7));
+    assert!(in_pool(&scores, 0));
+    assert!(in_pool(&scores, 1));
+
+    // + -> 0
+    scores.add_score_known_landing(0, -7);
+    assert_eq!(scores.scores.first().copied(), Some(0));
+    assert!(!in_pool(&scores, 0));
+    assert!(in_pool(&scores, 1));
+
+    // 0 -> + and + -> -
+    scores.add_score_known_landing(0, 2);
+    assert!(in_pool(&scores, 0));
+    scores.add_score_known_landing(0, -5);
+    assert!(!in_pool(&scores, 0));
+
+    // Saturation near i128::MAX / i128::MIN
+    scores.set_score(0, Some(1), i128::MAX - 1);
+    assert!(in_pool(&scores, 0));
+    scores.add_score_known_landing(0, 10);
+    assert_eq!(scores.scores.first().copied(), Some(i128::MAX));
+    assert!(in_pool(&scores, 0));
+
+    scores.set_score(1, Some(-1), i128::MIN + 1);
+    assert!(!in_pool(&scores, 1));
+    scores.add_score_known_landing(1, -10);
+    assert_eq!(scores.scores.get(1).copied(), Some(i128::MIN));
+    assert!(!in_pool(&scores, 1));
+}
+
+#[test]
+fn binary_unit_shift_matches_sweep_and_fallback_across_edge_cases() {
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+
+    let sweep_ref = |entries: &[(usize, i64)],
+                     inc: &row_eval::IncrementalRows,
+                     weights: &[u64],
+                     cut: Option<rows::CutoffRow>,
+                     col_oc: i64,
+                     shift: i128| {
+        let mut events = Vec::new();
+        let mut candidates = Vec::new();
+        let mut accum = scoring::SweepAccum {
+            start: 0,
+            slope: 0,
+            events: &mut events,
+            candidates: &mut candidates,
+        };
+        let (least, most) = if shift > 0 { (0, 1) } else { (-1, 0) };
+        let mut cur_viol_sum = 0_i128;
+        let mut skipped = false;
+        for &(_, coeff_i64) in entries {
+            let r = 0_usize;
+            if let Some(&act) = inc.linear.acts.get(r) {
+                let range = inc.linear.ranges.get(r).copied().unwrap_or((None, None));
+                let v0 = row_eval::range_exact_violation_i128(range, act);
+                let w = i128::from(weights.get(r).copied().unwrap_or(1));
+                cur_viol_sum = cur_viol_sum.saturating_add(w.saturating_mul(v0 as i128));
+                skipped |= scoring::push_linear_interval_events(
+                    range,
+                    act,
+                    i128::from(coeff_i64),
+                    w,
+                    least,
+                    most,
+                    &mut accum,
+                );
+            }
+        }
+        if let Some(c) = cut
+            && col_oc != 0
+        {
+            let v0 = c.violation_at(c.act);
+            let w = i128::from(c.weight);
+            cur_viol_sum = cur_viol_sum.saturating_add(w.saturating_mul(v0 as i128));
+            skipped |= scoring::push_linear_interval_events(
+                (None, Some(c.target)),
+                c.act,
+                i128::from(col_oc),
+                w,
+                least,
+                most,
+                &mut accum,
+            );
+        }
+        assert!(!skipped, "sweep reference should not skip");
+        let (mut start, mut slope) = (accum.start, accum.slope);
+        events.sort_unstable();
+        for &(at, ds, dl) in &events {
+            if at <= shift {
+                start = start.saturating_add(ds);
+                slope = slope.saturating_add(dl);
+            }
+        }
+        let summed = start.saturating_add(slope.saturating_mul(shift));
+        cur_viol_sum.saturating_sub(summed)
+    };
+
+    let cbox = milp_model::kernel::trail::ColBox {
+        lower: domain::Endpoint::Finite(0),
+        upper: domain::Endpoint::Finite(1),
+        integrality: problem::column::Integrality::Integer,
+    };
+
+    // (a) Act within coeff of i128::MAX and i128::MIN must match the sweep exactly (not saturate to 0).
+    for (range, act, coeff, cur_val, expected_saving) in [
+        (
+            (None, Some(i128::MAX)),
+            i128::MAX - 10,
+            100_i64,
+            0_i64,
+            -90_i128,
+        ),
+        (
+            (Some(i128::MIN), None),
+            i128::MIN + 10,
+            100_i64,
+            1_i64,
+            -90_i128,
+        ),
+        (
+            (None, Some(i128::MAX)),
+            i128::MAX - 10,
+            -100_i64,
+            1_i64,
+            -90_i128,
+        ),
+        (
+            (Some(i128::MIN), None),
+            i128::MIN + 10,
+            -100_i64,
+            0_i64,
+            -90_i128,
+        ),
+    ] {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        b.add_linear(
+            [(x, coeff), (y, 1_i64)],
+            problem::scalar::LinearRange::le(0),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("lin");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let vals = [cur_val, 0];
+        let mut inc = row_eval::IncrementalRows::from_model(&km, &vals, &mut frame).expect("inc");
+        if let Some(r_ref) = inc.linear.ranges.first_mut() {
+            *r_ref = range;
+        }
+        if let Some(a_ref) = inc.linear.acts.first_mut() {
+            *a_ref = act;
+        }
+        let weights = [1_u64];
+        let obj = [0_i64, 0_i64];
+        let shift = if cur_val == 0 { 1_i128 } else { -1_i128 };
+        let ref_saving = sweep_ref(&[(0, coeff)], &inc, &weights, None, 0, shift);
+        assert_eq!(ref_saving, expected_saving);
+        let view = rows::ScoreView {
+            km: &km,
+            inc: &inc,
+            lin_weights: &weights,
+            obj_coeffs: &obj,
+            cutoff: None,
+        };
+        let mut scratch = rows::JumpScratch::default();
+        let (got_shift, got_saving, got_work) =
+            scoring::compute_best_jump_with_flag(&view, 0, cur_val, &cbox, false, &mut scratch);
+        assert_eq!(got_shift, Some(shift));
+        assert_eq!(got_saving, ref_saving);
+        assert_eq!(got_work, 4);
+    }
+
+    // (b) Cutoff near i128::MAX must match sweep without saturating.
+    {
+        let mut b = problem::builder::Builder::new();
+        let _x = b.add_binary().expect("x");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(_x, 100_i64)],
+            0,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let inc = row_eval::IncrementalRows::from_model(&km, &[0], &mut frame).expect("inc");
+        let cut = rows::CutoffRow {
+            target: i128::MAX,
+            act: i128::MAX - 10,
+            weight: 3,
+        };
+        let weights = Vec::<u64>::new();
+        let obj = [100_i64];
+        let ref_saving = sweep_ref(&[], &inc, &weights, Some(cut), 100, 1);
+        assert_eq!(ref_saving, -270);
+        let view = rows::ScoreView {
+            km: &km,
+            inc: &inc,
+            lin_weights: &weights,
+            obj_coeffs: &obj,
+            cutoff: Some(cut),
+        };
+        let mut scratch = rows::JumpScratch::default();
+        let (got_shift, got_saving, got_work) =
+            scoring::compute_best_jump_with_flag(&view, 0, 0, &cbox, false, &mut scratch);
+        assert_eq!(got_shift, Some(1));
+        assert_eq!(got_saving, ref_saving, "cutoff near i128::MAX");
+        assert_eq!(got_work, 4);
+    }
+
+    // (c) Inverted, overflowed, |coeff| > JUMP_LARGEST_COEFF, v0 > JUMP_LARGEST_VIOL, and touches_ind_card.
+    let exact_ref = |km: &model::Model,
+                     inc: &row_eval::IncrementalRows,
+                     weights: &[u64],
+                     obj: &[i64],
+                     cut: Option<rows::CutoffRow>,
+                     cur_val: i64| {
+        let next_v = if cur_val == 0 { 1 } else { 0 };
+        let exact_shift = i128::from(next_v) - i128::from(cur_val);
+        let mut saving = -inc.delta_weighted_violation(km, 0, cur_val, next_v, weights);
+        if let Some(c) = cut {
+            let oc = obj.first().copied().unwrap_or(0);
+            if oc != 0 {
+                saving = saving.saturating_add(c.saving_for_move(oc, exact_shift));
+            }
+        }
+        (Some(exact_shift), saving)
+    };
+
+    for (name, range, act, coeff, overflowed, touches_ind) in [
+        ("inverted", (Some(5), Some(1)), 3, 2_i64, false, false),
+        ("overflowed", (None, Some(10)), 0, 2_i64, true, false),
+        (
+            "large_coeff",
+            (None, Some(10)),
+            0,
+            (super::JUMP_LARGEST_COEFF + 1) as i64,
+            false,
+            false,
+        ),
+        (
+            "large_viol",
+            (None, Some(0)),
+            super::JUMP_LARGEST_VIOL + 5,
+            2_i64,
+            false,
+            false,
+        ),
+        ("touches_ind", (None, Some(10)), 9, 4_i64, false, true),
+    ] {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        b.add_linear(
+            [(x, coeff), (y, 1_i64)],
+            problem::scalar::LinearRange::le(10),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("lin");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut inc = row_eval::IncrementalRows::from_model(&km, &[0, 0], &mut frame).expect("inc");
+        if let Some(r_ref) = inc.linear.ranges.first_mut() {
+            *r_ref = range;
+        }
+        if let Some(a_ref) = inc.linear.acts.first_mut() {
+            *a_ref = act;
+        }
+        if let Some(o_ref) = inc.linear.overflowed.first_mut() {
+            *o_ref = overflowed;
+        }
+        let weights = [2_u64];
+        let obj = [5_i64, 0_i64];
+        let cut = Some(rows::CutoffRow {
+            target: 2,
+            act: 0,
+            weight: 1,
+        });
+        let (exp_shift, exp_saving) = exact_ref(&km, &inc, &weights, &obj, cut, 0);
+        let view = rows::ScoreView {
+            km: &km,
+            inc: &inc,
+            lin_weights: &weights,
+            obj_coeffs: &obj,
+            cutoff: cut,
+        };
+        let mut scratch = rows::JumpScratch::default();
+        let (got_shift, got_saving, got_work) =
+            scoring::compute_best_jump_with_flag(&view, 0, 0, &cbox, touches_ind, &mut scratch);
+        assert_eq!(got_shift, exp_shift, "{name}");
+        assert_eq!(got_saving, exp_saving, "{name}");
+        let expected_work = 7 + scoring::column_touches(&km, 0) + 1;
+        assert_eq!(got_work, expected_work, "{name}");
+    }
+
+    let _ = frame.finish();
+}
+
+#[test]
+fn cutoff_move_i64_safe_matches_i128_fallback() {
+    let make_state = |target: i128, act_offset: i128, obj_c: [i64; 3], shift_b: i128| {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_integer(0, 10).expect("x2");
+        let [o0, o1, o2] = obj_c;
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, o0), (x1, o1), (x2, o2)],
+            0,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let boxes = vec![
+            milp_model::kernel::trail::ColBox {
+                lower: domain::Endpoint::Finite(0),
+                upper: domain::Endpoint::Finite(1),
+                integrality: problem::column::Integrality::Integer,
+            },
+            milp_model::kernel::trail::ColBox {
+                lower: domain::Endpoint::Finite(0),
+                upper: domain::Endpoint::Finite(1),
+                integrality: problem::column::Integrality::Integer,
+            },
+            milp_model::kernel::trail::ColBox {
+                lower: domain::Endpoint::Finite(0),
+                upper: domain::Endpoint::Finite(10),
+                integrality: problem::column::Integrality::Integer,
+            },
+        ];
+        let mut scores = rows::JumpScores {
+            movable: vec![true, true, true],
+            movable_count: 3,
+            touches_ind_or_card: vec![false, false, false],
+            landings: vec![Some(1), Some(shift_b), Some(2)],
+            scores: vec![0, 0, 0],
+            good_cols: Vec::new(),
+            good_pos: vec![None, None, None],
+            scratch: rows::JumpScratch::default(),
+        };
+        let cut = rows::CutoffRow {
+            target,
+            act: target.saturating_add(act_offset),
+            weight: 3,
+        };
+        scores.set_score(0, Some(1), 10);
+        scores.set_score(1, Some(shift_b), 20);
+        scores.set_score(2, Some(2), 30);
+        (km, boxes, scores, cut)
+    };
+
+    let mut clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+    let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+
+    // Exercise both i64_safe (small target/act, unit shifts) and else fallback (huge target/act or coeff >= 2^61).
+    for (target, act_offset, obj_c, shift_b) in [
+        (10_i128, -3_i128, [5_i64, 4, 6], 1_i128),
+        (10_i128, 2_i128, [5_i64, -7, 6], -1_i128),
+        (1_i128 << 62, -3_i128, [5_i64, 4, 6], 1_i128),
+        (10_i128, -3_i128, [5_i64, -(1_i64 << 45), 6], 1_i128),
+        (10_i128, -3_i128, [5_i64, 4, 6], 2_i128),
+    ] {
+        let (km, boxes, scores, cut) = make_state(target, act_offset, obj_c, shift_b);
+        let obj_slice = obj_c.to_vec();
+        let guard = guard::GuardGraph::empty(3);
+        let inc = row_eval::IncrementalRows::from_model(&km, &[0, 0, 0], &mut frame).expect("inc");
+        let before_cut = cut;
+        let [o0, _, _] = obj_c;
+        let after_cut = rows::CutoffRow {
+            act: cut.act.saturating_add(i128::from(o0)),
+            ..cut
+        };
+        let expected_scores: Vec<i128> = (0..3)
+            .map(|c| {
+                let base = scores.scores.get(c).copied().unwrap_or(0);
+                if c == 0 {
+                    return base;
+                }
+                let oc = obj_c.get(c).copied().unwrap_or(0);
+                let o_shift = scores.landings.get(c).copied().flatten().unwrap_or(0);
+                let s_b = before_cut.saving_for_move(oc, o_shift);
+                let s_a = after_cut.saving_for_move(oc, o_shift);
+                base.saturating_add(s_a.saturating_sub(s_b))
+            })
+            .collect();
+        let mut state = super::WalkSatState {
+            prob: super::WalkProblem {
+                km: &km,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &obj_slice,
+                guard: &guard,
+            },
+            vals: vec![0, 0, 0],
+            inc,
+            penalty: super::WalkPenalty {
+                lin_weights: Vec::new(),
+                cutoff: Some(cut),
+                scores,
+            },
+            scratch: super::WalkScratch {
+                eq_zeros: None,
+                hub_cover: rows::HubCover::new(3),
+                visited: rows::StampSet::new(3),
+                skipped_ind_card: Vec::new(),
+                skipped_cut: Vec::new(),
+                ind_card_neighbors: Vec::new(),
+            },
+        };
+        assert!(state.apply_value_move(0, 0, 1, &mut frame));
+        assert_eq!(state.penalty.cutoff.map(|c| c.act), Some(after_cut.act));
+        for c in 1..3 {
+            assert_eq!(
+                state.penalty.scores.scores.get(c).copied(),
+                expected_scores.get(c).copied(),
+                "target={target} obj_c={obj_c:?} shift_b={shift_b} c={c}"
+            );
+            let in_pool = state
+                .penalty
+                .scores
+                .good_pos
+                .get(c)
+                .copied()
+                .flatten()
+                .is_some();
+            assert_eq!(
+                in_pool,
+                expected_scores.get(c).copied().unwrap_or(0) > 0,
+                "target={target} c={c}"
+            );
+        }
+    }
+    let _ = frame.finish();
 }

@@ -272,13 +272,14 @@ pub(crate) fn run_interval_sweep_in_suite(
     {
         snap.trail()
     } else {
-        if !verify::completion_stage::setup_fits_frame(
+        if !verify::completion_stage::setup::setup_fits_frame(
             clock,
-            verify::completion_stage::propagation_setup_ops(km, opts.shared_model, None),
+            verify::completion_stage::setup::propagation_setup_ops(km, opts.shared_model, None),
         ) {
             return Ok(None);
         }
-        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let km_arc =
+            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
         let mut prop = propagation::Propagation::new(km_arc);
         clock.record(clock::CounterFamily::Scan, prop.setup_ops());
         let mut fresh_trail = trail::Trail::from_model(km);

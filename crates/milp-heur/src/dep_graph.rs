@@ -273,14 +273,14 @@ pub(crate) fn run_dep_graph_in_suite(
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let prop_setup_ops = verify::completion_stage::effective_prop_setup_ops(
+    let prop_setup_ops = verify::completion_stage::setup::effective_prop_setup_ops(
         km,
         opts.shared_model,
         opts.root_prop,
         opts.local_boxes,
         opts.active_slot,
     );
-    if !verify::completion_stage::setup_fits_frame(clock, prop_setup_ops) {
+    if !verify::completion_stage::setup::setup_fits_frame(clock, prop_setup_ops) {
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
@@ -301,7 +301,7 @@ pub(crate) fn run_dep_graph_in_suite(
     // Propagate the root once (or clone the settled root snapshot); every restart then undoes
     // back to this fixpoint through the trail and propagator undo logs.
     let (mut prop, mut cur_trail) = if let Some(pair) =
-        verify::completion_stage::try_clone_root_propagation(
+        verify::completion_stage::setup::try_clone_root_propagation(
             opts.root_prop,
             km,
             opts.local_boxes,
@@ -310,9 +310,9 @@ pub(crate) fn run_dep_graph_in_suite(
         ) {
         pair
     } else {
-        if !verify::completion_stage::setup_fits_frame(
+        if !verify::completion_stage::setup::setup_fits_frame(
             clock,
-            verify::completion_stage::propagation_setup_ops(
+            verify::completion_stage::setup::propagation_setup_ops(
                 km,
                 opts.shared_model,
                 opts.local_boxes,
@@ -321,7 +321,7 @@ pub(crate) fn run_dep_graph_in_suite(
             return Ok(verify::completion_stage::RuleOutcome::None);
         }
         let Some(mut fresh_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, opts.local_boxes)?
+            verify::completion_stage::setup::trail_from_model_and_boxes(km, opts.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -329,7 +329,8 @@ pub(crate) fn run_dep_graph_in_suite(
             clock::CounterFamily::Scan,
             verify::trail_setup_ops(km, opts.local_boxes),
         );
-        let km_arc = verify::completion_stage::shared_or_cloned_model(km, opts.shared_model, clock);
+        let km_arc =
+            verify::completion_stage::setup::shared_or_cloned_model(km, opts.shared_model, clock);
         let mut fresh_prop = propagation::Propagation::new(km_arc);
         clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
         match fresh_prop.propagate(&mut fresh_trail, st, level_id, None, clock) {
@@ -558,7 +559,7 @@ pub(crate) fn run_dep_graph_in_suite(
             }
         }
 
-        match verify::completion_stage::complete_or_defer_i64(
+        match verify::completion_stage::skeleton::complete_or_defer_i64(
             km, &cand_vals, lp_policy, target, cancel, clock,
         )? {
             verify::completion_stage::RuleOutcome::Candidate(cand) => {
@@ -571,7 +572,11 @@ pub(crate) fn run_dep_graph_in_suite(
             }
             verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
+                    verify::completion_stage::skeleton::push_unique_skeleton(
+                        &mut skeletons,
+                        skel,
+                        clock,
+                    );
                 }
             }
             verify::completion_stage::RuleOutcome::None => {}
@@ -690,7 +695,7 @@ mod tests {
         assert!(res.is_none());
         // The fixed model copy, propagator, and trail setup cannot fit a 5-sub-tick frame, so
         // the rule declines before paying for it instead of overshooting the deadline.
-        let setup_ops = verify::completion_stage::propagation_setup_ops(&km, None, None);
+        let setup_ops = verify::completion_stage::setup::propagation_setup_ops(&km, None, None);
         assert!(
             clock::FamilyWeights::default().charge_for(clock::CounterFamily::Scan, setup_ops) > 5
         );

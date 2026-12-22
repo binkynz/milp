@@ -364,7 +364,7 @@ pub(super) fn tail_complete(
         return Ok(verify::completion_stage::RuleOutcome::None);
     }
 
-    verify::completion_stage::complete_or_defer_i64(
+    verify::completion_stage::skeleton::complete_or_defer_i64(
         inp.km,
         &vals,
         inp.lp_policy,

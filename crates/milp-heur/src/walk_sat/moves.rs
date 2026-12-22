@@ -92,6 +92,8 @@ impl<'a> super::WalkSatState<'a> {
             return false;
         };
 
+        let has_ind_card =
+            !self.prob.km.indicators().is_empty() || !self.prob.km.cardinalities().is_empty();
         let mut skipped_ind_card = std::mem::take(&mut self.scratch.skipped_ind_card);
         for entry in self.prob.km.col_linear_entries(col_id) {
             if frame.is_expired() {
@@ -105,31 +107,36 @@ impl<'a> super::WalkSatState<'a> {
             let after = before.saturating_add(i128::from(entry.coeff).saturating_mul(exact_shift));
             let range = self.inc.linear_range(r);
             let w = self.penalty.lin_weights.get(r).copied().unwrap_or(1);
+            let before_cache = scoring::RowSavingCache::new(range, w, before);
+            let after_cache = scoring::RowSavingCache::new(range, w, after);
+            let both_invalid = !before_cache.is_valid() && !after_cache.is_valid();
             skipped_ind_card.clear();
             let mut chunk_work = 0_u64;
             for term in terms {
                 let other = term.column.slot();
                 chunk_work = chunk_work.saturating_add(2);
                 if other != col && self.penalty.scores.is_movable(other) {
-                    if self
-                        .penalty
-                        .scores
-                        .touches_ind_or_card
-                        .get(other)
-                        .copied()
-                        .unwrap_or(false)
+                    if has_ind_card
+                        && self
+                            .penalty
+                            .scores
+                            .touches_ind_or_card
+                            .get(other)
+                            .copied()
+                            .unwrap_or(false)
                     {
                         skipped_ind_card.push(other);
-                    } else if let Some(o_shift) =
-                        self.penalty.scores.landings.get(other).copied().flatten()
+                    } else if !both_invalid
+                        && let Some(o_shift) =
+                            self.penalty.scores.landings.get(other).copied().flatten()
                     {
-                        let s_after =
-                            scoring::linear_row_saving(range, w, after, term.coeff, o_shift);
-                        let s_before =
-                            scoring::linear_row_saving(range, w, before, term.coeff, o_shift);
-                        self.penalty
-                            .scores
-                            .add_score(other, s_after.saturating_sub(s_before));
+                        let d = scoring::term_delta_sat(term.coeff, o_shift);
+                        let ds = after_cache
+                            .saving_for_delta(d)
+                            .saturating_sub(before_cache.saving_for_delta(d));
+                        if ds != 0 {
+                            self.penalty.scores.add_score_known_landing(other, ds);
+                        }
                     }
                 }
                 if chunk_work >= 1_024 {
@@ -140,14 +147,16 @@ impl<'a> super::WalkSatState<'a> {
                     }
                 }
             }
-            for &other in &skipped_ind_card {
-                if frame.is_expired() {
-                    break;
-                }
-                chunk_work = chunk_work.saturating_add(self.reland_col(other));
-                if chunk_work >= 1_024 {
-                    frame.record(clock::CounterFamily::Polish, chunk_work);
-                    chunk_work = 0;
+            if has_ind_card {
+                for &other in &skipped_ind_card {
+                    if frame.is_expired() {
+                        break;
+                    }
+                    chunk_work = chunk_work.saturating_add(self.reland_col(other));
+                    if chunk_work >= 1_024 {
+                        frame.record(clock::CounterFamily::Polish, chunk_work);
+                        chunk_work = 0;
+                    }
                 }
             }
             if chunk_work > 0 {
@@ -160,78 +169,129 @@ impl<'a> super::WalkSatState<'a> {
         if let Some(ref mut cut) = self.penalty.cutoff {
             let oc = self.prob.obj_coeffs.get(col).copied().unwrap_or(0);
             if oc != 0 {
-                let before_cut = *cut;
-                let after_act = cut
-                    .act
-                    .saturating_add(i128::from(oc).saturating_mul(exact_shift));
+                let target = cut.target;
+                let cut_w = cut.weight;
+                let before_act = cut.act;
+                let after_act = before_act.saturating_add(scoring::term_delta_sat(oc, exact_shift));
                 cut.act = after_act;
-                let mut after_cut = before_cut;
-                after_cut.act = after_act;
-                let obj_terms = self.prob.km.level_terms(self.prob.active_slot);
-                let mut skipped_cut = std::mem::take(&mut self.scratch.skipped_cut);
-                skipped_cut.clear();
-                let mut chunk_work = 0_u64;
-                for t in obj_terms {
-                    if frame.is_expired() {
-                        break;
-                    }
-                    let other = t.column.slot();
-                    chunk_work = chunk_work.saturating_add(1);
-                    if other != col && self.penalty.scores.is_movable(other) {
-                        if self
-                            .penalty
-                            .scores
-                            .touches_ind_or_card
-                            .get(other)
-                            .copied()
-                            .unwrap_or(false)
-                        {
-                            skipped_cut.push(other);
-                        } else if let Some(o_shift) =
-                            self.penalty.scores.landings.get(other).copied().flatten()
-                        {
-                            let w = i128::from(before_cut.weight);
-                            let viol_b = before_cut.violation_at(before_cut.act);
-                            let viol_a = after_cut.violation_at(after_act);
-                            let moved_b = before_cut
-                                .act
-                                .saturating_add(i128::from(t.coeff).saturating_mul(o_shift));
-                            let moved_a = after_act
-                                .saturating_add(i128::from(t.coeff).saturating_mul(o_shift));
-                            let s_b = w.saturating_mul(
-                                i128::try_from(viol_b).unwrap_or(i128::MAX / 4)
-                                    - i128::try_from(before_cut.violation_at(moved_b))
-                                        .unwrap_or(i128::MAX / 4),
-                            );
-                            let s_a = w.saturating_mul(
-                                i128::try_from(viol_a).unwrap_or(i128::MAX / 4)
-                                    - i128::try_from(after_cut.violation_at(moved_a))
-                                        .unwrap_or(i128::MAX / 4),
-                            );
-                            self.penalty
-                                .scores
-                                .add_score(other, s_a.saturating_sub(s_b));
+                if !frame.is_expired() {
+                    let viol_b_s = if before_act > target {
+                        i128::try_from(before_act.abs_diff(target)).unwrap_or(i128::MAX / 4)
+                    } else {
+                        0
+                    };
+                    let viol_a_s = if after_act > target {
+                        i128::try_from(after_act.abs_diff(target)).unwrap_or(i128::MAX / 4)
+                    } else {
+                        0
+                    };
+                    let i64_safe = before_act.unsigned_abs() < (1_u128 << 61)
+                        && after_act.unsigned_abs() < (1_u128 << 61)
+                        && target.unsigned_abs() < (1_u128 << 61);
+                    let b_gap = if i64_safe {
+                        (before_act - target) as i64
+                    } else {
+                        0
+                    };
+                    let a_gap = if i64_safe {
+                        (after_act - target) as i64
+                    } else {
+                        0
+                    };
+                    let vb64 = b_gap.max(0);
+                    let va64 = a_gap.max(0);
+                    let obj_terms = self.prob.km.level_terms(self.prob.active_slot);
+                    let mut skipped_cut = std::mem::take(&mut self.scratch.skipped_cut);
+                    skipped_cut.clear();
+                    let mut chunk_work = 0_u64;
+                    for t in obj_terms {
+                        let other = t.column.slot();
+                        chunk_work = chunk_work.saturating_add(1);
+                        if other != col && self.penalty.scores.is_movable(other) {
+                            if has_ind_card
+                                && self
+                                    .penalty
+                                    .scores
+                                    .touches_ind_or_card
+                                    .get(other)
+                                    .copied()
+                                    .unwrap_or(false)
+                            {
+                                skipped_cut.push(other);
+                            } else if let Some(o_shift) =
+                                self.penalty.scores.landings.get(other).copied().flatten()
+                            {
+                                if i64_safe
+                                    && (o_shift == 1 || o_shift == -1)
+                                    && t.coeff.unsigned_abs() < (1_u64 << 61)
+                                {
+                                    let d64 = if o_shift == 1 { t.coeff } else { -t.coeff };
+                                    let diff_b = vb64 - b_gap.wrapping_add(d64).max(0);
+                                    let diff_a = va64 - a_gap.wrapping_add(d64).max(0);
+                                    if diff_a != diff_b {
+                                        let s_b =
+                                            scoring::mul_weight_i128(cut_w, i128::from(diff_b));
+                                        let s_a =
+                                            scoring::mul_weight_i128(cut_w, i128::from(diff_a));
+                                        let ds = s_a.saturating_sub(s_b);
+                                        if ds != 0 {
+                                            self.penalty.scores.add_score_known_landing(other, ds);
+                                        }
+                                    }
+                                } else {
+                                    let d = scoring::term_delta_sat(t.coeff, o_shift);
+                                    let moved_b = before_act.saturating_add(d);
+                                    let moved_a = after_act.saturating_add(d);
+                                    let mv_b_s = if moved_b > target {
+                                        i128::try_from(moved_b.abs_diff(target))
+                                            .unwrap_or(i128::MAX / 4)
+                                    } else {
+                                        0
+                                    };
+                                    let mv_a_s = if moved_a > target {
+                                        i128::try_from(moved_a.abs_diff(target))
+                                            .unwrap_or(i128::MAX / 4)
+                                    } else {
+                                        0
+                                    };
+                                    let diff_b = viol_b_s - mv_b_s;
+                                    let diff_a = viol_a_s - mv_a_s;
+                                    if diff_a != diff_b {
+                                        let s_b = scoring::mul_weight_i128(cut_w, diff_b);
+                                        let s_a = scoring::mul_weight_i128(cut_w, diff_a);
+                                        let ds = s_a.saturating_sub(s_b);
+                                        if ds != 0 {
+                                            self.penalty.scores.add_score_known_landing(other, ds);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if chunk_work >= 1_024 {
+                            frame.record(clock::CounterFamily::Polish, chunk_work);
+                            chunk_work = 0;
+                            if frame.is_expired() {
+                                break;
+                            }
                         }
                     }
-                    if chunk_work >= 1_024 {
+                    if has_ind_card {
+                        for &other in &skipped_cut {
+                            if frame.is_expired() {
+                                break;
+                            }
+                            chunk_work = chunk_work.saturating_add(self.reland_col(other));
+                            if chunk_work >= 1_024 {
+                                frame.record(clock::CounterFamily::Polish, chunk_work);
+                                chunk_work = 0;
+                            }
+                        }
+                    }
+                    skipped_cut.clear();
+                    self.scratch.skipped_cut = skipped_cut;
+                    if chunk_work > 0 {
                         frame.record(clock::CounterFamily::Polish, chunk_work);
-                        chunk_work = 0;
                     }
-                }
-                for &other in &skipped_cut {
-                    if frame.is_expired() {
-                        break;
-                    }
-                    chunk_work = chunk_work.saturating_add(self.reland_col(other));
-                    if chunk_work >= 1_024 {
-                        frame.record(clock::CounterFamily::Polish, chunk_work);
-                        chunk_work = 0;
-                    }
-                }
-                skipped_cut.clear();
-                self.scratch.skipped_cut = skipped_cut;
-                if chunk_work > 0 {
-                    frame.record(clock::CounterFamily::Polish, chunk_work);
                 }
             }
         }
@@ -251,7 +311,7 @@ impl<'a> super::WalkSatState<'a> {
         let mut hit_cap = false;
 
         let mut bump_ops = 0_u64;
-        for idx in 0..viol_lin_len {
+        for &r in self.inc.violated_linear_rows() {
             bump_ops += 1;
             if bump_ops.is_multiple_of(64) {
                 frame.record(clock::CounterFamily::Scan, 4);
@@ -260,9 +320,6 @@ impl<'a> super::WalkSatState<'a> {
                     break;
                 }
             }
-            let Some(&r) = self.inc.violated_linear_rows().get(idx) else {
-                continue;
-            };
             if let Some(w) = self.penalty.lin_weights.get_mut(r) {
                 *w = w.saturating_add(1);
                 if *w >= super::JUMP_WEIGHT_CAP {
@@ -314,28 +371,29 @@ impl<'a> super::WalkSatState<'a> {
             clock::CounterFamily::Polish,
             u64::try_from(viol_lin_len).unwrap_or(1).max(1),
         );
-        for idx in 0..viol_lin_len {
+        for &r in self.inc.violated_linear_rows() {
             if frame.is_expired() {
                 break;
             }
-            let Some(&r) = self.inc.violated_linear_rows().get(idx) else {
-                continue;
-            };
             let Some(act) = self.inc.linear_activity(r) else {
                 continue;
             };
             let terms = self.prob.km.linear_terms(r);
             let range = self.inc.linear_range(r);
+            let cache = scoring::RowSavingCache::new(range, 1, act);
             let mut chunk_work = 0_u64;
             for term in terms {
                 let other = term.column.slot();
                 chunk_work = chunk_work.saturating_add(1);
-                if self.penalty.scores.is_movable(other)
+                if cache.is_valid()
+                    && self.penalty.scores.is_movable(other)
                     && let Some(o_shift) =
                         self.penalty.scores.landings.get(other).copied().flatten()
                 {
-                    let ds = scoring::linear_row_saving(range, 1, act, term.coeff, o_shift);
-                    self.penalty.scores.add_score(other, ds);
+                    let ds = cache.saving_for_delta(scoring::term_delta_sat(term.coeff, o_shift));
+                    if ds != 0 {
+                        self.penalty.scores.add_score_known_landing(other, ds);
+                    }
                 }
                 if chunk_work >= 1_024 {
                     frame.record(clock::CounterFamily::Polish, chunk_work);
@@ -353,22 +411,20 @@ impl<'a> super::WalkSatState<'a> {
             && cut.is_violated()
         {
             let obj_terms = self.prob.km.level_terms(self.prob.active_slot);
+            let cache = scoring::RowSavingCache::new((None, Some(cut.target)), 1, cut.act);
             let mut chunk_work = 0_u64;
             for t in obj_terms {
                 let other = t.column.slot();
                 chunk_work = chunk_work.saturating_add(1);
-                if self.penalty.scores.is_movable(other)
+                if cache.is_valid()
+                    && self.penalty.scores.is_movable(other)
                     && let Some(o_shift) =
                         self.penalty.scores.landings.get(other).copied().flatten()
                 {
-                    let ds = scoring::linear_row_saving(
-                        (None, Some(cut.target)),
-                        1,
-                        cut.act,
-                        t.coeff,
-                        o_shift,
-                    );
-                    self.penalty.scores.add_score(other, ds);
+                    let ds = cache.saving_for_delta(scoring::term_delta_sat(t.coeff, o_shift));
+                    if ds != 0 {
+                        self.penalty.scores.add_score_known_landing(other, ds);
+                    }
                 }
                 if chunk_work >= 1_024 {
                     frame.record(clock::CounterFamily::Polish, chunk_work);
@@ -390,7 +446,8 @@ impl<'a> super::WalkSatState<'a> {
             && (!self.prob.km.indicators().is_empty() || !self.prob.km.cardinalities().is_empty())
         {
             self.scratch.visited.reset();
-            let mut ind_card_neighbors = Vec::new();
+            let mut ind_card_neighbors = std::mem::take(&mut self.scratch.ind_card_neighbors);
+            ind_card_neighbors.clear();
             for &ind_slot in self.prob.km.literal_indicator_slots(col_id) {
                 work = work.saturating_add(seed::gather_ind_neighbors(
                     self.prob.km,
@@ -423,7 +480,7 @@ impl<'a> super::WalkSatState<'a> {
                     }
                 }
             }
-            for n_col in ind_card_neighbors {
+            for &n_col in &ind_card_neighbors {
                 if frame.is_expired() {
                     break;
                 }
@@ -433,6 +490,8 @@ impl<'a> super::WalkSatState<'a> {
                     work = 0;
                 }
             }
+            ind_card_neighbors.clear();
+            self.scratch.ind_card_neighbors = ind_card_neighbors;
         }
         let final_work = work.saturating_add(self.reland_col(col));
         frame.record(clock::CounterFamily::Polish, final_work.max(1));
@@ -442,6 +501,8 @@ impl<'a> super::WalkSatState<'a> {
     /// walk's other list scans (one Polish operation per 16 entries).
     pub(super) fn refresh_hub_cover(&mut self, frame: &mut clock::ClockFrame<'_>) {
         let cover = &mut self.scratch.hub_cover;
+        let reverse = self.prob.guard.reverse.as_slice();
+        let is_hub = self.prob.guard.is_hub.as_slice();
         let mut ops = u64::try_from(cover.touched.len()).unwrap_or(u64::MAX);
         for &p in &cover.touched {
             if let (Some(w), Some(l)) = (cover.weight.get_mut(p), cover.last_row.get_mut(p)) {
@@ -462,15 +523,12 @@ impl<'a> super::WalkSatState<'a> {
             let w = self.penalty.lin_weights.get(r).copied().unwrap_or(1);
             let mark = r.saturating_add(1);
             for term in terms {
-                let ins = self
-                    .prob
-                    .guard
-                    .reverse
+                let ins = reverse
                     .get(term.column.slot())
                     .map_or(&[][..], Vec::as_slice);
                 ops = ops.saturating_add(u64::try_from(ins.len()).unwrap_or(0).saturating_add(1));
                 for &p in ins {
-                    if !self.prob.guard.is_hub.get(p).copied().unwrap_or(false) {
+                    if !is_hub.get(p).copied().unwrap_or(false) {
                         continue;
                     }
                     if let (Some(cw), Some(cl)) =

@@ -1,0 +1,334 @@
+//! Skeleton deduplication, objective ranking, and budgeted LP completion dispatch.
+
+use num_traits::Zero as _;
+
+use milp_core::{clock, problem};
+use milp_model::kernel::model;
+use milp_model::lp_bridge::{completion, session};
+use milp_model::policy;
+
+use super::working;
+use crate as heur;
+use crate::verify::{self, check, objective};
+
+pub(crate) fn push_unique_skeleton(
+    skeletons: &mut Vec<super::PendingSkeleton>,
+    cand: super::PendingSkeleton,
+    clock: &mut clock::DetClock,
+) {
+    let cmp_ops = skeletons.len().saturating_mul(cand.values.len().max(1));
+    if cmp_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(cmp_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
+    if !skeletons
+        .iter()
+        .any(|existing| existing.values == cand.values)
+    {
+        skeletons.push(cand);
+    }
+}
+
+pub(crate) fn rank_skeletons_by_int_obj(
+    km: &model::Model,
+    active_slot: usize,
+    skeletons: &mut [super::PendingSkeleton],
+    clock: &mut clock::DetClock,
+) {
+    if skeletons.len() <= 1 || active_slot >= km.levels().len() {
+        return;
+    }
+    let cols = km.columns();
+    let terms = km.level_terms(active_slot);
+    let rank_ops = skeletons.len().saturating_mul(terms.len().max(1));
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(rank_ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
+    let mut keyed: Vec<(num_bigint::BigInt, usize, super::PendingSkeleton)> = skeletons
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(idx, skel)| {
+            let mut int_obj = num_bigint::BigInt::zero();
+            for term in terms {
+                let c_slot = term.column.slot();
+                if cols
+                    .get(c_slot)
+                    .is_some_and(|c| c.integrality == problem::column::Integrality::Integer)
+                    && let Some(&v) = skel.values.get(c_slot)
+                    && v != 0
+                    && term.coeff != 0
+                {
+                    int_obj += num_bigint::BigInt::from(term.coeff) * num_bigint::BigInt::from(v);
+                }
+            }
+            (int_obj, idx, skel)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (dst, (_, _, skel)) in skeletons.iter_mut().zip(keyed) {
+        *dst = skel;
+    }
+}
+
+/// Attempts completion on `current_vals`, falling back to `best_partial` when present and
+/// distinct from `current_vals`.
+pub(crate) fn complete_current_or_partial_i64(
+    km: &model::Model,
+    current_vals: &[i64],
+    best_partial: Option<&[i64]>,
+    lp_policy: &policy::LpBridgePolicy,
+    target: super::CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<super::RuleOutcome, heur::HeurError> {
+    let first = complete_or_defer_i64(km, current_vals, lp_policy, target, cancel, clock)?;
+    if !matches!(first, super::RuleOutcome::None) {
+        return Ok(first);
+    }
+    if let Some(partial_vals) = best_partial
+        && partial_vals != current_vals
+    {
+        return complete_or_defer_i64(km, partial_vals, lp_policy, target, cancel, clock);
+    }
+
+    Ok(super::RuleOutcome::None)
+}
+
+pub(crate) fn complete_or_defer_i64(
+    km: &model::Model,
+    vals: &[i64],
+    lp_policy: &policy::LpBridgePolicy,
+    target: super::CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<super::RuleOutcome, heur::HeurError> {
+    if vals.len() != km.num_cols() {
+        return Ok(super::RuleOutcome::None);
+    }
+    if !check::pure_integer_rows_satisfied(km, vals, clock) {
+        return Ok(super::RuleOutcome::None);
+    }
+    if !objective::has_continuous_columns(km) {
+        return Ok(
+            match check::verify_integer_values_at(
+                km,
+                vals,
+                target.active_slot,
+                target.source,
+                target.rule,
+                clock,
+            )? {
+                Some(cand) => super::RuleOutcome::Candidate(cand),
+                None => super::RuleOutcome::None,
+            },
+        );
+    }
+    if target.defer_completion {
+        return Ok(super::RuleOutcome::PendingSkeletons(vec![
+            super::PendingSkeleton {
+                values: vals.to_vec(),
+                source: target.source,
+                rule: target.rule,
+                active_slot: target.active_slot,
+            },
+        ]));
+    }
+
+    Ok(
+        match verify::complete_and_verify_target(km, vals, lp_policy, target, cancel, clock)? {
+            Some(cand) => super::RuleOutcome::Candidate(cand),
+            None => super::RuleOutcome::None,
+        },
+    )
+}
+
+/// Inputs of one skeleton completion attempt.
+pub(crate) struct SkeletonCompletionCtx<'a> {
+    pub(crate) lp_policy: &'a policy::LpBridgePolicy,
+    /// Caller's working LP, re-solved warm when present.
+    pub(crate) live_lp: Option<&'a mut session::LpSession>,
+    /// Basis an earlier expired attempt on this skeleton reached.
+    pub(crate) warm: Option<&'a verify::CompletionBasis>,
+    pub(crate) work_cap: clock::QuantizedCap,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Work a [`complete_pending_skeleton`] attempt spends outside its re-solve, priced before it
+/// starts: the fixing scans, and on `live_lp` the hold, a warm basis load and the restore.
+pub(crate) fn completion_overhead_sub_ticks(
+    km: &model::Model,
+    live_lp: Option<&session::LpSession>,
+    warm: Option<&verify::CompletionBasis>,
+    weights: clock::FamilyWeights,
+) -> u64 {
+    let ints = km.num_integer_cols();
+    let scans = km
+        .num_cols()
+        .saturating_add(ints)
+        .saturating_add(ints.saturating_mul(2));
+    let scan_sub = weights.charge_for(
+        clock::CounterFamily::Scan,
+        u64::try_from(scans).unwrap_or(u64::MAX),
+    );
+    let lp_sub = match (live_lp, warm) {
+        (Some(_), Some(verify::CompletionBasis::Cold(_))) | (None, _) => 0,
+        (Some(lp), None) => lp
+            .hold_charge_sub_ticks(weights)
+            .saturating_add(lp.restore_charge_sub_ticks(weights)),
+        (Some(lp), Some(verify::CompletionBasis::Working(_))) => lp
+            .hold_charge_sub_ticks(weights)
+            .saturating_mul(2)
+            .saturating_add(lp.restore_charge_sub_ticks(weights)),
+    };
+    scan_sub.saturating_add(lp_sub)
+}
+
+/// Completes the continuous columns of a deferred integer skeleton.
+///
+/// With a live LP the integers are fixed on its trail and re-solved warm
+/// ([`milp_model::lp_bridge::completion_working::complete_on_working_lp`]); the cold reduced completion runs without one or
+/// when the warm vertex cannot be certified.
+pub(crate) fn complete_pending_skeleton(
+    km: &model::Model,
+    skeleton: &super::PendingSkeleton,
+    ctx: SkeletonCompletionCtx<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<verify::SkeletonCompletion, heur::HeurError> {
+    let settled = |candidate| verify::SkeletonCompletion {
+        candidate,
+        end: verify::AttemptEnd::Settled,
+        resume_basis: None,
+    };
+    if skeleton.values.len() != km.num_cols() {
+        return Ok(settled(None));
+    }
+    if !objective::has_continuous_columns(km) {
+        return check::verify_integer_values_at(
+            km,
+            &skeleton.values,
+            skeleton.active_slot,
+            skeleton.source,
+            skeleton.rule,
+            clock,
+        )
+        .map(settled);
+    }
+
+    // The attempt frame holds the fixing scan too, so the grant bounds the whole attempt.
+    let eff_work = ctx.work_cap;
+    let cancel = ctx.cancel;
+    let mut attempt = clock.push_frame(eff_work);
+    let mut fixed = Vec::new();
+    for (slot_idx, spec) in km.columns().iter().enumerate() {
+        if spec.integrality == problem::column::Integrality::Integer
+            && let Some(&val) = skeleton.values.get(slot_idx)
+        {
+            fixed.push((spec.id, val));
+        }
+    }
+
+    // One op per column inspected plus one per fixing pushed.
+    attempt.clock_mut().record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().saturating_add(fixed.len()).max(1)).unwrap_or(u64::MAX),
+    );
+    let mut resume_basis = None;
+    let (working_warm, cold_warm) = match ctx.warm {
+        Some(verify::CompletionBasis::Working(state)) => (Some(state), None),
+        Some(verify::CompletionBasis::Cold(state)) => (None, Some(state)),
+        None => (None, None),
+    };
+    // A reduced-LP basis resumes on the reduced LP only; a working basis needs the live LP.
+    let live_lp = ctx.live_lp.filter(|_| cold_warm.is_none());
+    let warm_status = match live_lp {
+        Some(lp) => {
+            let done = working::run_on_working_lp(
+                lp,
+                working::WorkingSolveInput {
+                    km,
+                    active_slot: skeleton.active_slot,
+                    fixed: &fixed,
+                    budget: policy::DetBudget::from_sub_ticks(
+                        attempt
+                            .budget_remaining_sub_ticks()
+                            .unwrap_or(eff_work.sub_ticks()),
+                    ),
+                    warm: working_warm,
+                    cancel,
+                },
+                attempt.clock_mut(),
+            )?;
+            resume_basis = done.resume_basis.map(verify::CompletionBasis::Working);
+            match done.status {
+                completion::CompletionStatus::Undecided
+                    if resume_basis.is_none()
+                        && !attempt.is_expired()
+                        && !clock::CancelToken::any_cancelled(ctx.cancel) =>
+                {
+                    None
+                }
+                status => Some(status),
+            }
+        }
+        None => None,
+    };
+    let status = match warm_status {
+        Some(status) => status,
+        None => {
+            let (_, default_pivots) = super::completion_budgets(km, ctx.lp_policy, None);
+            let rem_work = attempt
+                .budget_remaining_sub_ticks()
+                .map_or(eff_work, clock::QuantizedCap::from_sub_ticks);
+            let req = completion::CompletionRequest::new(km, &fixed, ctx.lp_policy)
+                .with_objective(skeleton.active_slot);
+            let done = completion::solve_exact_completion_resumable(
+                &req,
+                completion::CompletionBudget {
+                    work_cap: rem_work,
+                    pivot_cap: default_pivots,
+                },
+                cold_warm,
+                cancel,
+                attempt.clock_mut(),
+            );
+            resume_basis = done.resume_basis.map(verify::CompletionBasis::Cold);
+            done.status
+        }
+    };
+    let expired = resume_basis.is_some() || attempt.is_expired();
+    let _ = attempt.finish();
+
+    let candidate = match status {
+        completion::CompletionStatus::OptimalExact { values } => {
+            check::verify_rational_candidate_at(
+                km,
+                None,
+                values,
+                super::CompletionTarget::new(
+                    skeleton.source,
+                    skeleton.rule,
+                    false,
+                    skeleton.active_slot,
+                ),
+                clock,
+            )?
+        }
+        completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => None,
+    };
+
+    let end = if expired && candidate.is_none() {
+        verify::AttemptEnd::Expired
+    } else {
+        verify::AttemptEnd::Settled
+    };
+
+    Ok(verify::SkeletonCompletion {
+        candidate,
+        end,
+        resume_basis,
+    })
+}

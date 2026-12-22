@@ -380,7 +380,7 @@ impl LnsCostPrior {
         km: &model::Model,
         root_lp_sub_ticks: u64,
     ) -> Self {
-        let ops = heur::verify::completion_stage::model_clone_ops(km)
+        let ops = heur::verify::completion_stage::setup::model_clone_ops(km)
             .saturating_add(propagation::Propagation::setup_ops_for(km))
             .saturating_add(heur::verify::trail_setup_ops(km, None));
         Self {

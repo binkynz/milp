@@ -83,7 +83,7 @@ pub(super) fn finalize_cover_solution(
 
     if has_non_cover_int || !verify::pure_integer_rows_satisfied(km, &full_vals, clock) {
         let Some(base_trail) =
-            verify::completion_stage::trail_from_model_and_boxes(km, ctx.local_boxes)?
+            verify::completion_stage::setup::trail_from_model_and_boxes(km, ctx.local_boxes)?
         else {
             return Ok(verify::completion_stage::RuleOutcome::None);
         };
@@ -93,14 +93,17 @@ pub(super) fn finalize_cover_solution(
         );
         let mut sweep_boxes: Option<Vec<trail::ColBox>> = None;
         if has_non_cover_int {
-            if !verify::completion_stage::setup_fits_frame(
+            if !verify::completion_stage::setup::setup_fits_frame(
                 clock,
-                verify::completion_stage::propagator_setup_ops(km, ctx.shared_model),
+                verify::completion_stage::setup::propagator_setup_ops(km, ctx.shared_model),
             ) {
                 return Ok(verify::completion_stage::RuleOutcome::None);
             }
-            let km_arc =
-                verify::completion_stage::shared_or_cloned_model(km, ctx.shared_model, clock);
+            let km_arc = verify::completion_stage::setup::shared_or_cloned_model(
+                km,
+                ctx.shared_model,
+                clock,
+            );
             let mut prop = propagation::Propagation::new(km_arc);
             clock.record(clock::CounterFamily::Scan, prop.setup_ops());
             let mut t_trail = base_trail.clone();
@@ -130,7 +133,7 @@ pub(super) fn finalize_cover_solution(
                     .get(ctx.target.active_slot)
                     .map_or(problem::objective::LevelId::new(0), |l| l.id);
                 let prop_cap =
-                    verify::completion_stage::initial_propagation_cap_sub_ticks(clock, km);
+                    verify::completion_stage::setup::initial_propagation_cap_sub_ticks(clock, km);
                 let mut pframe = clock.push_frame_sub_ticks(prop_cap);
                 let prop_out = prop.propagate(&mut t_trail, st, level_id, None, pframe.clock_mut());
                 let _ = pframe.finish();
@@ -183,7 +186,7 @@ pub(super) fn finalize_cover_solution(
         }
     }
 
-    verify::completion_stage::complete_or_defer_i64(
+    verify::completion_stage::skeleton::complete_or_defer_i64(
         km,
         &full_vals,
         ctx.lp_policy,
@@ -217,7 +220,11 @@ pub(super) fn finalize_ranked_solutions(
             }
             verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::completion_stage::push_unique_skeleton(&mut skeletons, skel, clock);
+                    verify::completion_stage::skeleton::push_unique_skeleton(
+                        &mut skeletons,
+                        skel,
+                        clock,
+                    );
                 }
             }
             verify::completion_stage::RuleOutcome::None => {}
@@ -228,7 +235,7 @@ pub(super) fn finalize_ranked_solutions(
         return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
     }
     if !skeletons.is_empty() {
-        verify::completion_stage::rank_skeletons_by_int_obj(
+        verify::completion_stage::skeleton::rank_skeletons_by_int_obj(
             fctx.km,
             active_slot,
             &mut skeletons,

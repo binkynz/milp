@@ -269,6 +269,7 @@ pub(super) fn run_walk_sat_pass_with_completion(
             visited: rows::StampSet::new(ncols),
             skipped_ind_card: Vec::new(),
             skipped_cut: Vec::new(),
+            ind_card_neighbors: Vec::new(),
         },
     };
 
@@ -566,7 +567,7 @@ pub(super) fn complete_walk_skeleton_outcome(
 ) -> Result<(verify::completion_stage::RuleOutcome, bool), heur::HeurError> {
     if !verify::has_continuous_columns(km) {
         return Ok((
-            verify::completion_stage::complete_or_defer_i64(
+            verify::completion_stage::skeleton::complete_or_defer_i64(
                 km, vals, lp_policy, target, cancel, clock,
             )?,
             false,
@@ -580,7 +581,7 @@ pub(super) fn complete_walk_skeleton_outcome(
             ));
         }
         return Ok((
-            verify::completion_stage::complete_or_defer_i64(
+            verify::completion_stage::skeleton::complete_or_defer_i64(
                 km, vals, lp_policy, target, cancel, clock,
             )?,
             false,
@@ -616,7 +617,11 @@ pub(super) fn record_skeleton_outcome(
         verify::completion_stage::RuleOutcome::Candidate(cand) => Some(cand),
         verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
             for skel in list {
-                verify::completion_stage::push_unique_skeleton(pending_skeletons, skel, clock);
+                verify::completion_stage::skeleton::push_unique_skeleton(
+                    pending_skeletons,
+                    skel,
+                    clock,
+                );
             }
             None
         }
@@ -624,7 +629,7 @@ pub(super) fn record_skeleton_outcome(
             let skel_hash = verify::check::hash_int_columns(km, &vals);
             memo.tried_int_hashes.remove(&skel_hash);
             memo.deferred_int_hashes.insert(skel_hash);
-            verify::completion_stage::push_unique_skeleton(
+            verify::completion_stage::skeleton::push_unique_skeleton(
                 pending_skeletons,
                 verify::PendingSkeleton {
                     values: vals,

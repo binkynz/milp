@@ -144,12 +144,14 @@ impl super::HeurSuite {
                            invested: u64| {
             completion
                 .grant_sub_ticks(comp_seed, invested)
-                .saturating_add(verify::completion_stage::completion_overhead_sub_ticks(
-                    req.model,
-                    live_lp.as_deref(),
-                    warm,
-                    clock.weights(),
-                ))
+                .saturating_add(
+                    verify::completion_stage::skeleton::completion_overhead_sub_ticks(
+                        req.model,
+                        live_lp.as_deref(),
+                        warm,
+                        clock.weights(),
+                    ),
+                )
         };
         let attempt_comp_cap = if model_has_cont {
             attempt_cap(&self.lp_ctx.completion, None, 0)

@@ -73,10 +73,10 @@ impl IndexedSet {
 /// Exact activity, overflow, range, and violated-set storage for linear rows.
 #[derive(Clone, Debug)]
 pub(crate) struct LinearEvalStore {
-    pub(super) active: Vec<bool>,
-    pub(super) acts: Vec<i128>,
+    pub(crate) active: Vec<bool>,
+    pub(crate) acts: Vec<i128>,
     pub(crate) overflowed: Vec<bool>,
-    pub(super) ranges: Vec<(Option<i128>, Option<i128>)>,
+    pub(crate) ranges: Vec<(Option<i128>, Option<i128>)>,
     pub(crate) violated: IndexedSet,
 }
 

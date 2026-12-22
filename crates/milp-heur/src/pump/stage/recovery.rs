@@ -117,7 +117,11 @@ pub(super) fn try_interval_repair_step(
             }
             repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::completion_stage::push_unique_skeleton(state.skeletons, skel, clock);
+                    verify::completion_stage::skeleton::push_unique_skeleton(
+                        state.skeletons,
+                        skel,
+                        clock,
+                    );
                 }
                 if repair_state.alpha_ppm == 0 {
                     return Ok(IntervalRepairOutcome::BreakStage);
@@ -191,7 +195,11 @@ pub(super) fn run_fallback_sweep(
             }
             repair::PumpCompletionOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::completion_stage::push_unique_skeleton(state.skeletons, skel, clock);
+                    verify::completion_stage::skeleton::push_unique_skeleton(
+                        state.skeletons,
+                        skel,
+                        clock,
+                    );
                 }
             }
             repair::PumpCompletionOutcome::InfeasibleOrSkipped
@@ -272,7 +280,9 @@ pub(super) fn try_mid_pump_escape(
                 }
                 verify::completion_stage::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::completion_stage::push_unique_skeleton(skeletons, skel, clock);
+                        verify::completion_stage::skeleton::push_unique_skeleton(
+                            skeletons, skel, clock,
+                        );
                     }
                 }
                 verify::completion_stage::RuleOutcome::None => {}
