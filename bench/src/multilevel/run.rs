@@ -19,6 +19,7 @@ pub(super) fn run_instance(
     };
     let rows = permuted.spec.rows.len();
     let cols = permuted.spec.cols.len();
+    let (nnz, max_col_nnz) = spec_matrix_sparsity(&permuted.spec);
     let total_levels = permuted.spec.levels.len();
 
     let (built, level_ids) = match build_spec_model(&permuted.spec) {
@@ -179,6 +180,8 @@ pub(super) fn run_instance(
             group: inst.family.to_owned(),
             rows,
             cols,
+            nnz: Some(nnz),
+            max_col_nnz: Some(max_col_nnz),
         },
         outcome: crate::BenchOutcome {
             status: status.to_owned(),
@@ -382,6 +385,24 @@ fn compute_multilevel_rel_gap(
     (diff / denom).to_f64().filter(|g| g.is_finite())
 }
 
+fn spec_matrix_sparsity(spec: &super::SpecModel) -> (usize, usize) {
+    let mut col_counts = vec![0_usize; spec.cols.len()];
+    let mut nnz = 0_usize;
+    for row in &spec.rows {
+        for &(col_idx, coeff) in &row.terms {
+            if coeff == 0 {
+                continue;
+            }
+            nnz = nnz.saturating_add(1);
+            if let Some(count) = col_counts.get_mut(col_idx) {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+    let max_col_nnz = col_counts.into_iter().max().unwrap_or(0);
+    (nnz, max_col_nnz)
+}
+
 fn error_row(
     inst: &super::MultilevelInstance,
     (rows, cols): (usize, usize),
@@ -395,6 +416,8 @@ fn error_row(
             group: inst.family.to_owned(),
             rows,
             cols,
+            nnz: None,
+            max_col_nnz: None,
         },
         outcome: crate::BenchOutcome {
             status: "error".to_owned(),

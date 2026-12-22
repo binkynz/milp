@@ -230,6 +230,17 @@ pub(super) fn evaluate_gate(gate: super::Gate, inputs: &GateInputs<'_>) -> Vec<S
                     "dev gate: aggregate gap regressed (gap_integral={:.4}x > 1.015x and geomean_gap_ratio={:.4}x > 1.015x)",
                     anytime.gap_integral.geomean_ratio, gap.geomean_gap_ratio,
                 ));
+            } else if gap.common > 0 && exceeds(gap.geomean_gap_ratio, 1.05) {
+                gate_failures.push(format!(
+                    "dev gate: terminal gap regressed (geomean_gap_ratio={:.4}x > 1.05x, gap_integral={:.4}x)",
+                    gap.geomean_gap_ratio, anytime.gap_integral.geomean_ratio,
+                ));
+            }
+            if anytime.gap_integral.common > 0 && !anytime.gap_integral.geomean_ratio.is_finite() {
+                gate_failures.push(format!(
+                    "dev gate: aggregate gap_integral ratio is non-finite ({:.4}x)",
+                    anytime.gap_integral.geomean_ratio,
+                ));
             }
         }
     }
@@ -294,6 +305,8 @@ mod tests {
                 group: "netlib".to_owned(),
                 rows: 10,
                 cols: 10,
+                nnz: None,
+                max_col_nnz: None,
             },
             outcome: crate::BenchOutcome {
                 status: status.to_owned(),
@@ -380,6 +393,8 @@ mod tests {
                 group: "mixed".to_owned(),
                 rows: 100,
                 cols: 200,
+                nnz: None,
+                max_col_nnz: None,
             },
             outcome: crate::BenchOutcome {
                 status: status.to_owned(),
@@ -720,6 +735,8 @@ mod tests {
                 group: "block_assign_part".to_owned(),
                 rows: 200,
                 cols: 500,
+                nnz: None,
+                max_col_nnz: None,
             },
             outcome: crate::BenchOutcome {
                 status: status.to_owned(),
@@ -1315,5 +1332,78 @@ mod tests {
         };
         assert!(!super::evaluate_gate(diff::Gate::LowBudget, &inputs).is_empty());
         assert!(!super::evaluate_gate(diff::Gate::Dev { max_inc_drop: None }, &inputs).is_empty());
+    }
+
+    #[test]
+    fn dev_gate_rejects_terminal_gap_regressions_even_without_gap_integral() {
+        let base_rows = [miplib_row(
+            "a", "feasible", "open", "100", "80", "opt:90", 50,
+        )];
+        let counts = diff::SummaryCounts::tally(&base_rows.iter().collect::<Vec<_>>());
+        let eval_with = |gap_ratio: f64, integral_common: usize, integral_ratio: f64| {
+            let mut acc = super::eval::PairAccumulator::default();
+            acc.paired_base.push(base_rows.first().unwrap());
+            acc.paired_cand.push(base_rows.first().unwrap());
+            acc.dual_wl = diff::WinLossComparison {
+                common: 20,
+                wins: 11,
+                losses: 9,
+            };
+            let gap = diff::GapComparison {
+                common: 20,
+                mean_base_gap: 0.20,
+                mean_cand_gap: 0.20 * gap_ratio,
+                geomean_gap_ratio: gap_ratio,
+            };
+            let dual_gap = diff::DualGapComparison {
+                common: 0,
+                mean_base_gap: 0.0,
+                mean_cand_gap: 0.0,
+                geomean_ratio: 1.0,
+            };
+            let anytime = diff::AnytimeComparison {
+                gap_integral: diff::IntegralComparison {
+                    common: integral_common,
+                    geomean_ratio: integral_ratio,
+                    ..diff::IntegralComparison::default()
+                },
+                ..diff::AnytimeComparison::default()
+            };
+            let inputs = super::GateInputs {
+                acc: &acc,
+                base_counts: &counts,
+                cand_counts: &counts,
+                gap: &gap,
+                published_dual_gap: &dual_gap,
+                anytime: &anytime,
+                has_multi_perm: true,
+                all_cand_wrong: 0,
+                all_cand_timeout: 0,
+            };
+            super::evaluate_gate(diff::Gate::Dev { max_inc_drop: None }, &inputs)
+        };
+
+        // Neutral and winning runs pass whether gap_integral is present or absent.
+        for (integral_common, integral_ratio) in [(0, 1.0), (20, 1.0), (20, 0.98)] {
+            assert!(eval_with(1.00, integral_common, integral_ratio).is_empty());
+            assert!(eval_with(0.95, integral_common, integral_ratio).is_empty());
+            assert!(eval_with(1.02, integral_common, integral_ratio).is_empty());
+        }
+
+        // Severe terminal gap regressions (1.09x, 1.20x, 1.40x) fail even with Dual W/L=11/9 and
+        // absent or flat gap_integral.
+        for bad_ratio in [1.09, 1.20, 1.40] {
+            assert!(
+                !eval_with(bad_ratio, 0, 1.0).is_empty(),
+                "expected failure for {bad_ratio}x without gap_integral"
+            );
+            assert!(
+                !eval_with(bad_ratio, 20, 1.0).is_empty(),
+                "expected failure for {bad_ratio}x with flat gap_integral"
+            );
+        }
+
+        // Non-finite gap_integral fails even when terminal gap is neutral.
+        assert!(!eval_with(1.00, 20, f64::NAN).is_empty());
     }
 }

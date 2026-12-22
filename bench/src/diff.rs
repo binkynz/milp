@@ -128,7 +128,9 @@ pub enum Gate {
     LowBudget,
     /// Enforce statistical development gate for multi-permutation dev panels and root-only sweeps.
     ///
-    /// Hard-fails on `wrong > 0`, status/objective flips, or `bnd` drops. Allows up to
+    /// Hard-fails on `wrong > 0`, status/objective flips, `bnd` drops, non-finite `gap_integral`,
+    /// co-moving gap regressions (`gap_integral > 1.015x` and `geomean_gap_ratio > 1.015x`), or
+    /// standalone terminal gap regressions (`geomean_gap_ratio > 1.05x`). Allows up to
     /// `max_inc_drop` (default `max(1, base_inc / 100)`) lost incumbents only when compensated by
     /// `proven`, `gap_integral`, `Dual W/L` + `geomean_gap_ratio`, or `published_dual_gap` gains,
     /// and allows at most 1 proven drop on multi-permutation runs when both `gap_integral` and
@@ -451,6 +453,8 @@ mod tests {
                 group: "mixed".to_owned(),
                 rows: 50,
                 cols: 100,
+                nnz: None,
+                max_col_nnz: None,
             },
             outcome: crate::BenchOutcome {
                 status: status.to_owned(),

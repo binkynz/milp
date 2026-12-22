@@ -121,8 +121,13 @@ fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
     }
     let header = lines.first().unwrap();
     assert!(header.ends_with(
-        "final_inc_source\tgap_integral\tprimal_integral\ttree_progress_final\ttree_estimate_error"
+        "final_inc_source\tgap_integral\tprimal_integral\ttree_progress_final\ttree_estimate_error\tnnz\tmax_col_nnz"
     ));
+    let fields_31: Vec<&str> = lines.get(1).unwrap().split('\t').collect();
+    assert_eq!(fields_31.len(), 31);
+    let parsed_31 = milp_bench::BenchRow::parse_tsv_line(lines.get(1).unwrap(), 2).unwrap();
+    assert!(parsed_31.id.nnz.is_some_and(|n| n > 0));
+    assert!(parsed_31.id.max_col_nnz.is_some_and(|m| m > 0));
     let legacy: Vec<&str> = lines.get(1).unwrap().split('\t').take(21).collect();
     let legacy_row = milp_bench::BenchRow::parse_tsv_line(&legacy.join("\t"), 2).unwrap();
     assert_eq!(legacy_row.anytime.incumbent_trail.first_inc_source, None);
@@ -136,6 +141,12 @@ fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
     assert_eq!(pre_tree_row.anytime.tree_progress_final, None);
     let odd_tree: Vec<&str> = lines.get(1).unwrap().split('\t').take(28).collect();
     assert!(milp_bench::BenchRow::parse_tsv_line(&odd_tree.join("\t"), 2).is_err());
+    let legacy_29: Vec<&str> = lines.get(1).unwrap().split('\t').take(29).collect();
+    let legacy_29_row = milp_bench::BenchRow::parse_tsv_line(&legacy_29.join("\t"), 2).unwrap();
+    assert_eq!(legacy_29_row.id.nnz, None);
+    assert_eq!(legacy_29_row.id.max_col_nnz, None);
+    let odd_sparsity: Vec<&str> = lines.get(1).unwrap().split('\t').take(30).collect();
+    assert!(milp_bench::BenchRow::parse_tsv_line(&odd_sparsity.join("\t"), 2).is_err());
 
     let self_diff = run_bench_cli(&[
         "diff",
@@ -1058,4 +1069,36 @@ fn settings_json_ablation_overrides_run_multilevel_exact() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_29_col_baselines_and_31_col_sparsity_rows_round_trip() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in ["canary.tsv", "multilevel.tsv", "netlib.tsv"] {
+        let path = manifest_dir.join("baselines").join(file);
+        let rows = milp_bench::diff::read_tsv(&path).unwrap();
+        assert!(!rows.is_empty(), "{file}");
+        for row in &rows {
+            assert_eq!(row.id.nnz, None, "{file}");
+            assert_eq!(row.id.max_col_nnz, None, "{file}");
+            let encoded = row.to_tsv_line();
+            assert_eq!(encoded.split('\t').count(), 31, "{file}");
+            assert!(encoded.ends_with("\t-\t-"), "{file}");
+            let reparsed = milp_bench::BenchRow::parse_tsv_line(&encoded, 2).unwrap();
+            assert_eq!(reparsed.id.nnz, None, "{file}");
+            assert_eq!(reparsed.id.max_col_nnz, None, "{file}");
+        }
+    }
+
+    let sample_31 = "miplib\tsynth\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t1000\t1\t5\t10\t-\t1\t1\t5.00\t20.00\t0.000000\theur\troot_heuristics\t100\theur\t0.100000000\t0.200000000\t1.000000\t0.050000\t42\t7";
+    let parsed = milp_bench::BenchRow::parse_tsv_line(sample_31, 2).unwrap();
+    assert_eq!(parsed.id.nnz, Some(42));
+    assert_eq!(parsed.id.max_col_nnz, Some(7));
+    assert_eq!(parsed.to_tsv_line(), sample_31);
+
+    let bad_nnz = "miplib\tsynth\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t1000\t1\t5\t10\t-\t1\t1\t5.00\t20.00\t0.000000\theur\troot_heuristics\t100\theur\t0.100000000\t0.200000000\t1.000000\t0.050000\tabc\t7";
+    assert!(milp_bench::BenchRow::parse_tsv_line(bad_nnz, 2).is_err());
+
+    let bad_max = "miplib\tsynth\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t1000\t1\t5\t10\t-\t1\t1\t5.00\t20.00\t0.000000\theur\troot_heuristics\t100\theur\t0.100000000\t0.200000000\t1.000000\t0.050000\t42\t-1";
+    assert!(milp_bench::BenchRow::parse_tsv_line(bad_max, 2).is_err());
 }

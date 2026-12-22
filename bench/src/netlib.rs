@@ -128,13 +128,19 @@ pub fn run_instance(
             decimal::Decimal::integer(0),
         ));
     }
+    let (nnz, max_col_nnz) = crate::raw_matrix_sparsity(&raw_model);
+    let with_sparsity = |mut r: crate::BenchRow| {
+        r.id.nnz = Some(nnz);
+        r.id.max_col_nnz = Some(max_col_nnz);
+        r
+    };
 
     let scaler =
         scale::ExactScaler::new(scale::ScalePolicy::Compat(scale::CompatPolicy::standard()));
     let spec = match scaler.scale(&raw_model, None) {
         Ok(s) => s,
         Err(scale::ScaleError::TriviallyInfeasible { .. }) => {
-            return infeasible_row(
+            return with_sparsity(infeasible_row(
                 entry,
                 (orig_rows, orig_cols),
                 &published_str,
@@ -142,41 +148,41 @@ pub fn run_instance(
                 "none",
                 (0, 0),
                 started,
-            );
+            ));
         }
         Err(err @ scale::ScaleError::Unrepresentable { .. }) => {
-            return make_row(
+            return with_sparsity(make_row(
                 entry,
                 (orig_rows, orig_cols),
                 ("unrepresentable", "unrepresentable"),
                 &published_str,
                 started,
                 err.to_string(),
-            );
+            ));
         }
         Err(err) => {
-            return make_row(
+            return with_sparsity(make_row(
                 entry,
                 (orig_rows, orig_cols),
                 ("refused", "refused"),
                 &published_str,
                 started,
                 err.to_string(),
-            );
+            ));
         }
     };
 
     let mut solver = match build_lp_from_spec(&spec) {
         Ok(s) => s,
         Err(err) => {
-            return make_row(
+            return with_sparsity(make_row(
                 entry,
                 (orig_rows, orig_cols),
                 ("error", "error"),
                 &published_str,
                 started,
                 err,
-            );
+            ));
         }
     };
 
@@ -201,14 +207,14 @@ pub fn run_instance(
     let sol = match solve_res {
         Ok(out) => out,
         Err(err) => {
-            return make_row(
+            return with_sparsity(make_row(
                 entry,
                 (orig_rows, orig_cols),
                 ("error", "error"),
                 &published_str,
                 started,
                 err.to_string(),
-            );
+            ));
         }
     };
 
@@ -222,7 +228,7 @@ pub fn run_instance(
         .first()
         .map_or_else(num_rational::BigRational::zero, |o| o.constant.rational());
 
-    match sol.status() {
+    let row = match sol.status() {
         lp::Status::Unsolved if timed_out => crate::BenchRow {
             id: crate::BenchIdentity {
                 suite: "netlib".to_owned(),
@@ -230,6 +236,8 @@ pub fn run_instance(
                 group: entry.group.clone(),
                 rows: orig_rows,
                 cols: orig_cols,
+                nnz: Some(nnz),
+                max_col_nnz: Some(max_col_nnz),
             },
             outcome: crate::BenchOutcome {
                 status: "timeout".to_owned(),
@@ -254,14 +262,14 @@ pub fn run_instance(
                 Some(farkas) => match checker::MilpChecker::check_farkas_scaled(&spec, farkas) {
                     Ok(()) => "exact",
                     Err(rej) => {
-                        return make_row(
+                        return with_sparsity(make_row(
                             entry,
                             (orig_rows, orig_cols),
                             ("infeasible", "wrong"),
                             &published_str,
                             started,
                             format!("Farkas rejected: {rej}"),
-                        );
+                        ));
                     }
                 },
                 None => "none",
@@ -336,6 +344,8 @@ pub fn run_instance(
                     group: entry.group.clone(),
                     rows: orig_rows,
                     cols: orig_cols,
+                    nnz: Some(nnz),
+                    max_col_nnz: Some(max_col_nnz),
                 },
                 outcome: crate::BenchOutcome {
                     status: "unsolved".to_owned(),
@@ -359,7 +369,8 @@ pub fn run_instance(
                 phases: None,
             }
         }
-    }
+    };
+    with_sparsity(row)
 }
 
 fn build_lp_from_spec(spec: &scale::ScaledSpec) -> Result<lp::LpSolver, String> {
@@ -505,6 +516,8 @@ fn evaluate_optimal(
                 group: entry.group.clone(),
                 rows: orig_rows,
                 cols: orig_cols,
+                nnz: None,
+                max_col_nnz: None,
             },
             outcome: crate::BenchOutcome {
                 status: "optimal".to_owned(),
@@ -573,6 +586,8 @@ fn evaluate_optimal(
             group: entry.group.clone(),
             rows: orig_rows,
             cols: orig_cols,
+            nnz: None,
+            max_col_nnz: None,
         },
         outcome: crate::BenchOutcome {
             status: "optimal".to_owned(),
@@ -672,6 +687,8 @@ fn evaluate_unbounded(
             group: entry.group.clone(),
             rows: orig_rows,
             cols: orig_cols,
+            nnz: None,
+            max_col_nnz: None,
         },
         outcome: crate::BenchOutcome {
             status: "unbounded".to_owned(),
@@ -737,6 +754,8 @@ fn infeasible_row(
             group: entry.group.clone(),
             rows: orig_rows,
             cols: orig_cols,
+            nnz: None,
+            max_col_nnz: None,
         },
         outcome: crate::BenchOutcome {
             status: "infeasible".to_owned(),
@@ -785,6 +804,8 @@ fn wrong_row(
             group: entry.group.clone(),
             rows,
             cols,
+            nnz: None,
+            max_col_nnz: None,
         },
         outcome: crate::BenchOutcome {
             status: "optimal".to_owned(),
@@ -821,6 +842,8 @@ fn make_row(
             group: entry.group.clone(),
             rows,
             cols,
+            nnz: None,
+            max_col_nnz: None,
         },
         outcome: crate::BenchOutcome {
             status: status.to_owned(),

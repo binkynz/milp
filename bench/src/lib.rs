@@ -375,6 +375,31 @@ pub struct BenchIdentity {
     pub rows: usize,
     /// Original MPS column count.
     pub cols: usize,
+    /// Total non-zero coefficients in the unscaled constraint matrix (`None` when absent).
+    pub nnz: Option<usize>,
+    /// Maximum non-zero entries in any single column of the constraint matrix (`None` when absent).
+    pub max_col_nnz: Option<usize>,
+}
+
+/// Computes `(nnz, max_col_nnz)` over non-zero constraint-matrix entries in `model`.
+///
+/// Pure telemetry helper: reads only the input matrix and charges no deterministic work.
+pub(crate) fn raw_matrix_sparsity(model: &milp_core::raw::RawModel) -> (usize, usize) {
+    let mut col_counts = vec![0_usize; model.columns.len()];
+    let mut nnz = 0_usize;
+    for row in &model.rows {
+        for &(col_idx, ref coeff) in &row.terms {
+            if coeff.is_zero() {
+                continue;
+            }
+            nnz = nnz.saturating_add(1);
+            if let Some(count) = col_counts.get_mut(col_idx) {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+    let max_col_nnz = col_counts.into_iter().max().unwrap_or(0);
+    (nnz, max_col_nnz)
 }
 
 /// Verification verdict, status, objective/bound, and diagnostics recorded in [`BenchRow`].
@@ -535,14 +560,14 @@ pub struct BenchRow {
     /// Anytime level progress, incumbent flag, root phase percentages, and optimality gap.
     #[serde(flatten)]
     pub anytime: BenchAnytime,
-    /// Optional per-phase work breakdown for `--phases-out` (omitted from 29-column TSV/JSON).
+    /// Optional per-phase work breakdown for `--phases-out` (omitted from 31-column TSV/JSON).
     #[serde(skip)]
     pub phases: Option<BenchPhases>,
 }
 
 impl BenchRow {
     /// Tab-separated header line for the unified benchmark schema.
-    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source\tgap_integral\tprimal_integral\ttree_progress_final\ttree_estimate_error";
+    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source\tgap_integral\tprimal_integral\ttree_progress_final\ttree_estimate_error\tnnz\tmax_col_nnz";
 
     /// Constructs a new empty [`BenchRow`] with default fields.
     #[must_use]
@@ -572,9 +597,10 @@ impl BenchRow {
         let fmt_label = |v: Option<&String>| v.map_or_else(|| "-".to_owned(), |l| clean(l));
         let fmt_integral = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |g| format!("{g:.9}"));
         let fmt_tree = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |t| format!("{t:.6}"));
+        let fmt_opt_usize = |v: Option<usize>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
         let trail = &self.anytime.incumbent_trail;
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             clean(&self.id.suite),
             clean(&self.id.instance),
             clean(&self.id.group),
@@ -606,19 +632,27 @@ impl BenchRow {
             fmt_integral(self.anytime.primal_integral),
             fmt_tree(self.anytime.tree_progress_final),
             fmt_tree(self.anytime.tree_estimate_error),
+            fmt_opt_usize(self.id.nnz),
+            fmt_opt_usize(self.id.max_col_nnz),
         )
     }
 
-    /// Parses one TSV line conforming to [`BenchRow::HEADER`] (or legacy 16-, 21-, 25-, and
-    /// 27-column rows).
+    /// Parses one TSV line conforming to [`BenchRow::HEADER`] (or legacy 16-, 21-, 25-, 27-, and
+    /// 29-column rows).
     pub fn parse_tsv_line(line: &str, line_num: usize) -> Result<Self, BenchError> {
         let all: Vec<&str> = line.split('\t').collect();
-        let (parts, integral_cols, tree_cols) = match all.split_at_checked(25) {
-            Some((head, [gap, primal])) => (head, Some((*gap, *primal)), None),
+        let (parts, integral_cols, tree_cols, sparsity_cols) = match all.split_at_checked(25) {
+            Some((head, [gap, primal])) => (head, Some((*gap, *primal)), None, None),
             Some((head, [gap, primal, weight, error])) => {
-                (head, Some((*gap, *primal)), Some((*weight, *error)))
+                (head, Some((*gap, *primal)), Some((*weight, *error)), None)
             }
-            _ => (all.as_slice(), None, None),
+            Some((head, [gap, primal, weight, error, nnz, max_col_nnz])) => (
+                head,
+                Some((*gap, *primal)),
+                Some((*weight, *error)),
+                Some((*nnz, *max_col_nnz)),
+            ),
+            _ => (all.as_slice(), None, None, None),
         };
         let (
             suite,
@@ -768,7 +802,7 @@ impl BenchRow {
             ),
             _ => {
                 return Err(BenchError::Ledger(format!(
-                    "line {line_num}: expected 16, 21, 25, 27, or 29 tab-separated fields, found {}",
+                    "line {line_num}: expected 16, 21, 25, 27, 29, or 31 tab-separated fields, found {}",
                     all.len()
                 )));
             }
@@ -833,6 +867,20 @@ impl BenchRow {
             ),
             None => (None, None),
         };
+        let parse_opt_usize = |s: &str, f: &str| -> Result<Option<usize>, BenchError> {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "-" {
+                return Ok(None);
+            }
+            parse_usize(trimmed, f).map(Some)
+        };
+        let (nnz, max_col_nnz) = match sparsity_cols {
+            Some((nnz_s, max_col_s)) => (
+                parse_opt_usize(nnz_s, "nnz")?,
+                parse_opt_usize(max_col_s, "max_col_nnz")?,
+            ),
+            None => (None, None),
+        };
         let anytime = match extra {
             Some((levels_s, inc_s, heur_s, lp_s, gap_s)) => {
                 let has_incumbent = match inc_s.trim() {
@@ -878,6 +926,8 @@ impl BenchRow {
                 group: group.to_owned(),
                 rows: parse_usize(rows, "rows")?,
                 cols: parse_usize(cols, "cols")?,
+                nnz,
+                max_col_nnz,
             },
             outcome: BenchOutcome {
                 status: status.to_owned(),

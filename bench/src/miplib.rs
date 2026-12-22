@@ -281,14 +281,12 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         }
     };
     if loaded.model().is_none() {
-        return judge_trivial_infeasible(
-            entry,
-            &group,
-            (rows, cols),
-            &published_str,
-            sense,
-            started,
-        );
+        let (nnz, max_col_nnz) = crate::raw_matrix_sparsity(&raw_model);
+        let mut row =
+            judge_trivial_infeasible(entry, &group, (rows, cols), &published_str, sense, started);
+        row.id.nnz = Some(nnz);
+        row.id.max_col_nnz = Some(max_col_nnz);
+        return row;
     }
 
     let (limits, work_budget_for_metrics) = if let Some(nodes) = req.node_limit {
@@ -588,6 +586,7 @@ fn evaluate_miplib_outcome(
     });
     let phases = crate::BenchPhases::from_stats(stats);
     let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(clock_work);
+    let (nnz, max_col_nnz) = crate::raw_matrix_sparsity(raw_model);
     crate::BenchRow {
         id: crate::BenchIdentity {
             suite: "miplib".to_owned(),
@@ -595,6 +594,8 @@ fn evaluate_miplib_outcome(
             group: group.to_owned(),
             rows,
             cols,
+            nnz: Some(nnz),
+            max_col_nnz: Some(max_col_nnz),
         },
         outcome: crate::BenchOutcome {
             status: status.to_owned(),
@@ -666,6 +667,8 @@ fn judge_trivial_infeasible(
             group: group.to_owned(),
             rows,
             cols,
+            nnz: None,
+            max_col_nnz: None,
         },
         outcome: crate::BenchOutcome {
             status: "infeasible".to_owned(),
@@ -714,6 +717,8 @@ fn error_row(
             group: group.to_owned(),
             rows,
             cols,
+            nnz: None,
+            max_col_nnz: None,
         },
         outcome: crate::BenchOutcome {
             status: status.to_owned(),

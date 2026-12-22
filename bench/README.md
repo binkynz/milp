@@ -29,10 +29,10 @@ Key `run` flags: `--data <dir>`, `--netlib-data <dir>`, `--only`, `--workers <N>
 
 ## Gates & Telemetry
 
-Every row records 29-column anytime telemetry (`BenchRow`/`BenchAnytime`) and exact rational checks
-(`wrong`/`error` fail unconditionally). Columns 22–25 attribute incumbents and columns 26–29 record
-integrals and tree-size estimates (`-` when absent; earlier 16-, 21-, 25-, and 27-column files still
-parse):
+Every row records 31-column anytime telemetry (`BenchRow`/`BenchAnytime`) and exact rational checks
+(`wrong`/`error` fail unconditionally). Columns 22–25 attribute incumbents, columns 26–29 record
+integrals and tree-size estimates, and columns 30–31 record constraint-matrix sparsity (`-` when
+absent; earlier 16-, 21-, 25-, 27-, and 29-column files still parse):
 
 | Column | Meaning |
 |---|---|
@@ -44,6 +44,8 @@ parse):
 | `primal_integral` | Primal gap integral against the published value (`integral::Integrals::primal`) |
 | `tree_progress_final` | Final estimated tree progress (`estimate::TreeEstimate::progress_final`) |
 | `tree_estimate_error` | Tree-size estimate error (`estimate::TreeEstimate::error`) |
+| `nnz` | Total non-zero coefficients in the unscaled constraint matrix |
+| `max_col_nnz` | Maximum non-zero entries in any single column of the constraint matrix |
 
 Attribution is pure telemetry: recording it charges no work and never steers search.
 
