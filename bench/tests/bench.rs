@@ -1079,16 +1079,26 @@ fn legacy_29_col_baselines_and_31_col_sparsity_rows_round_trip() {
         let rows = milp_bench::diff::read_tsv(&path).unwrap();
         assert!(!rows.is_empty(), "{file}");
         for row in &rows {
-            assert_eq!(row.id.nnz, None, "{file}");
-            assert_eq!(row.id.max_col_nnz, None, "{file}");
+            assert!(row.id.nnz.is_some(), "{file}");
+            assert!(row.id.max_col_nnz.is_some(), "{file}");
             let encoded = row.to_tsv_line();
             assert_eq!(encoded.split('\t').count(), 31, "{file}");
-            assert!(encoded.ends_with("\t-\t-"), "{file}");
             let reparsed = milp_bench::BenchRow::parse_tsv_line(&encoded, 2).unwrap();
-            assert_eq!(reparsed.id.nnz, None, "{file}");
-            assert_eq!(reparsed.id.max_col_nnz, None, "{file}");
+            assert_eq!(reparsed.id.nnz, row.id.nnz, "{file}");
+            assert_eq!(reparsed.id.max_col_nnz, row.id.max_col_nnz, "{file}");
         }
     }
+
+    let sample_29 = "miplib\tsynth\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t1000\t1\t5\t10\t-\t1\t1\t5.00\t20.00\t0.000000\theur\troot_heuristics\t100\theur\t0.100000000\t0.200000000\t1.000000\t0.050000";
+    let parsed_29 = milp_bench::BenchRow::parse_tsv_line(sample_29, 2).unwrap();
+    assert_eq!(parsed_29.id.nnz, None);
+    assert_eq!(parsed_29.id.max_col_nnz, None);
+    let encoded_29 = parsed_29.to_tsv_line();
+    assert_eq!(encoded_29.split('\t').count(), 31);
+    assert!(encoded_29.ends_with("\t-\t-"));
+    let reparsed_29 = milp_bench::BenchRow::parse_tsv_line(&encoded_29, 2).unwrap();
+    assert_eq!(reparsed_29.id.nnz, None);
+    assert_eq!(reparsed_29.id.max_col_nnz, None);
 
     let sample_31 = "miplib\tsynth\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t1000\t1\t5\t10\t-\t1\t1\t5.00\t20.00\t0.000000\theur\troot_heuristics\t100\theur\t0.100000000\t0.200000000\t1.000000\t0.050000\t42\t7";
     let parsed = milp_bench::BenchRow::parse_tsv_line(sample_31, 2).unwrap();
