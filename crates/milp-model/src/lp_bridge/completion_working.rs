@@ -189,24 +189,31 @@ pub fn complete_on_working_lp_with_cutoff(
         clk,
     );
 
-    lp.undo(mark)?;
-    if let Err(err) = lp.resume(&hold) {
-        match (err, fallback_basis.as_ref()) {
-            (
-                session::SessionError::Hold {
+    let undo_res = lp.undo(mark);
+    let resume_res = if undo_res.is_ok() {
+        match lp.resume(&hold) {
+            Ok(()) => Ok(()),
+            Err(session::SessionError::Hold {
+                error: simplex_session::hold::Error::Stale,
+            }) => match fallback_basis.as_ref() {
+                Some(fallback) => lp.load_basis_or_adapt(fallback),
+                None => Err(session::SessionError::Hold {
                     error: simplex_session::hold::Error::Stale,
-                },
-                Some(fallback),
-            ) => {
-                lp.load_basis_or_adapt(fallback)?;
-            }
-            (err, _) => return Err(err),
+                }),
+            },
+            Err(err) => Err(err),
         }
+    } else {
+        Ok(())
+    };
+    if undo_res.is_ok() && resume_res.is_ok() {
+        lp.restore_reduced_costs(saved_reduced_costs);
     }
-    lp.restore_reduced_costs(saved_reduced_costs);
     lp.settle_owed(clk);
     let _ = frame.finish();
 
+    undo_res?;
+    resume_res?;
     attempt
 }
 
@@ -315,11 +322,7 @@ fn fix_and_resolve(
     } else {
         Ok(primary)
     };
-    lp.simplex
-        .finish_polish(backup, None, clock)
-        .map_err(|error| session::SessionError::Basis {
-            error: error.into(),
-        })?;
+    lp.finish_polish_with_cache_reset(backup, None, clock)?;
     strict_res
 }
 

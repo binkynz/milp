@@ -667,3 +667,264 @@ fn paused_cold_completion_resumes_to_the_uncapped_vertex_across_ladder() {
         assert_eq!(got, want, "blocks={blocks}");
     }
 }
+
+#[test]
+fn all_fixed_completion_verifies_indicators_and_cardinalities() {
+    let mut mb = builder::Builder::new();
+    let z = mb.add_binary().unwrap();
+    let x = mb.add_binary().unwrap();
+    let y = mb.add_binary().unwrap();
+    // If z = 1 then x + y <= 1; cardinality at least 1 of {x, y}.
+    mb.add_indicator(
+        z,
+        constraint::ActiveOn::One,
+        constraint::IndicatorMode::If,
+        vec![(x, 1_i64), (y, 1_i64)],
+        scalar::LinearRange::le(1_i64),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_cardinality(
+        vec![x, y],
+        constraint::CardinalitySense::AtLeast,
+        1,
+        constraint::Origin::Model(constraint::Tag::new(1)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(z, 1), (x, 2), (y, 3)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let km = model::Model::from_problem(&prob).unwrap();
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+    // Satisfies indicator and cardinality: z=1, x=1, y=0.
+    let ok_fixed = [(z, 1), (x, 1), (y, 0)];
+    let ok_req = completion::CompletionRequest::new(&km, &ok_fixed, &lp_pol);
+    assert!(matches!(
+        completion::solve_exact_completion(&ok_req, None, &mut clk),
+        completion::CompletionStatus::OptimalExact { .. }
+    ));
+
+    // Violates indicator: z=1, x=1, y=1.
+    let bad_ind = [(z, 1), (x, 1), (y, 1)];
+    let bad_ind_req = completion::CompletionRequest::new(&km, &bad_ind, &lp_pol);
+    assert_eq!(
+        completion::solve_exact_completion(&bad_ind_req, None, &mut clk),
+        completion::CompletionStatus::Infeasible
+    );
+
+    // Violates cardinality: z=0, x=0, y=0.
+    let bad_card = [(z, 0), (x, 0), (y, 0)];
+    let bad_card_req = completion::CompletionRequest::new(&km, &bad_card, &lp_pol);
+    assert_eq!(
+        completion::solve_exact_completion(&bad_card_req, None, &mut clk),
+        completion::CompletionStatus::Infeasible
+    );
+}
+
+#[test]
+fn finish_polish_with_cache_reset_advances_epoch_and_clears_loaded_basis() {
+    let mut mb = builder::Builder::new();
+    let x = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let y = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    mb.add_linear_domain(
+        vec![(x, 1), (y, 1)],
+        domain::Range::AtLeast(2),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x, 1), (y, 2)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let req = session::LpRequest::from_policy(&lp_pol);
+    assert!(matches!(
+        lp.solve(req, None, &mut clk).unwrap(),
+        session::LpOutcome::Optimal { .. }
+    ));
+    let _ = lp.capture_basis(basis::CaptureWeights::Include);
+    assert!(lp.has_loaded_basis());
+    let hold = lp.hold();
+    let epoch_before = lp.basis_epoch();
+    let backup = lp.simplex.begin_polish();
+    lp.finish_polish_with_cache_reset(backup, None, &mut clk)
+        .unwrap();
+    assert!(lp.basis_epoch() > epoch_before);
+    assert!(!lp.has_loaded_basis());
+    // Resuming the prior hold copies `held_basis` back into `loaded_basis`, proving it was cleared too.
+    lp.resume(&hold).unwrap();
+    assert!(!lp.has_loaded_basis());
+}
+
+#[test]
+fn complete_on_working_lp_exercises_try_strict_and_invalid_column_paths() {
+    let mut mb = builder::Builder::new();
+    let z_bin = mb.add_binary().unwrap();
+    let y_cont = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    mb.add_indicator(
+        z_bin,
+        constraint::ActiveOn::One,
+        constraint::IndicatorMode::If,
+        vec![(y_cont, 1_i64)],
+        scalar::LinearRange::ge(5_i64),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(z_bin, 1), (y_cont, 2)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let km = model::Model::from_problem(&prob).unwrap();
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let req = session::LpRequest::from_policy(&lp_pol)
+        .with_bound_mode(policy::BoundEvalMode::Direct)
+        .with_reduced_costs(policy::Switch::On);
+    assert!(matches!(
+        lp.solve(req, None, &mut clk).unwrap(),
+        session::LpOutcome::Optimal { .. }
+    ));
+    assert!(lp.last_reduced_costs().is_some());
+
+    // Fixing z_bin = 1 gives a linear-optimal vertex (z=1, y=0) that fails the indicator check,
+    // driving `try_strict` -> `finish_polish_with_cache_reset` while still restoring the node LP.
+    let _ = lp.capture_basis(basis::CaptureWeights::Include);
+    assert!(lp.has_loaded_basis());
+    let strict_res = completion_working::complete_on_working_lp_with_cutoff(
+        &mut lp,
+        &km,
+        &[(z_bin, 1)],
+        completion_working::WorkingCompletionOptions {
+            work: lp_pol.node_work_cap,
+            warm: None,
+            cutoff: None,
+        },
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert_eq!(strict_res.status, completion::CompletionStatus::Undecided);
+    // `finish_polish_with_cache_reset` clears both `loaded_basis` and `held_basis`, so after
+    // `resume(&hold)` restores the hold the cache remains empty rather than retaining stale data.
+    assert!(!lp.has_loaded_basis());
+    assert!(lp.last_reduced_costs().is_some());
+    let z_bounds = lp.column_bounds(z_bin).unwrap();
+    assert_eq!((z_bounds.lower(), z_bounds.upper()), (0, 1));
+
+    // Passing a nonexistent column hits the early undecided exit without losing reduced costs.
+    let missing = column::Id::new(99);
+    let missing_res = completion_working::complete_on_working_lp_with_cutoff(
+        &mut lp,
+        &km,
+        &[(missing, 0)],
+        completion_working::WorkingCompletionOptions {
+            work: lp_pol.node_work_cap,
+            warm: None,
+            cutoff: None,
+        },
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert_eq!(missing_res.status, completion::CompletionStatus::Undecided);
+    assert!(lp.last_reduced_costs().is_some());
+
+    // Passing an out-of-range integer fixing returns Infeasible cleanly.
+    let oor_res = completion_working::complete_on_working_lp_with_cutoff(
+        &mut lp,
+        &km,
+        &[(z_bin, 2)],
+        completion_working::WorkingCompletionOptions {
+            work: lp_pol.node_work_cap,
+            warm: None,
+            cutoff: None,
+        },
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert_eq!(oor_res.status, completion::CompletionStatus::Infeasible);
+    assert!(lp.last_reduced_costs().is_some());
+}
+
+#[test]
+fn complete_on_working_lp_with_cutoff_restores_reduced_costs_cleanly() {
+    let mut mb = builder::Builder::new();
+    let x_int = mb.add_binary().unwrap();
+    let y_cont = mb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    mb.add_linear_domain(
+        vec![(x_int, 1), (y_cont, 2)],
+        domain::Range::AtLeast(3),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x_int, 5), (y_cont, 2)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let km = model::Model::from_problem(&prob).unwrap();
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+    let req = session::LpRequest::from_policy(&lp_pol)
+        .with_bound_mode(policy::BoundEvalMode::Direct)
+        .with_reduced_costs(policy::Switch::On);
+    let _ = lp.solve(req, None, &mut clk).unwrap();
+    assert!(lp.last_reduced_costs().is_some());
+
+    let canonical = number::Rational::from(100_i128);
+    let cutoff = completion_working::CompletionCutoff {
+        lp_cutoff: Some(100),
+        canonical_bound: &canonical,
+        offset: 0,
+        ties_prune: false,
+    };
+    let res = completion_working::complete_on_working_lp_with_cutoff(
+        &mut lp,
+        &km,
+        &[(x_int, 1)],
+        completion_working::WorkingCompletionOptions {
+            work: lp_pol.node_work_cap,
+            warm: None,
+            cutoff: Some(&cutoff),
+        },
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    assert!(matches!(
+        res.status,
+        completion::CompletionStatus::OptimalExact { .. }
+    ));
+    assert!(lp.last_reduced_costs().is_some());
+}

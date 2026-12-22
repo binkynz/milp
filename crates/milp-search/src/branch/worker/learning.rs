@@ -251,7 +251,8 @@ pub(super) fn record_trail_inference_bumps(
             }
             kernel_trail::TrailReason::Root
             | kernel_trail::TrailReason::Decision
-            | kernel_trail::TrailReason::ObjectiveCutoff { .. } => {}
+            | kernel_trail::TrailReason::ObjectiveCutoff { .. }
+            | kernel_trail::TrailReason::Symmetry => {}
         }
     }
     inferred

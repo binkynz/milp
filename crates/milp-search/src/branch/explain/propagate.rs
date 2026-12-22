@@ -238,6 +238,7 @@ pub fn propagate_remaining_fixpoints(
             let _ = sframe.finish();
             out
         };
+        let sym_infeasible = settle_symmetry_outcome(sym_out)?;
         st.engine.trail.sync_propagated_entries_with_taint(
             entries_before_sym,
             trail::BoxOrigin::Exact,
@@ -248,7 +249,7 @@ pub fn propagate_remaining_fixpoints(
             sym_before,
             clock,
         );
-        if matches!(sym_out, sym_prop::PropagationOutcome::Infeasible)
+        if sym_infeasible
             || !trail::sync_trail_entries_to_lp(
                 st.engine.trail,
                 entries_before_sym,
@@ -407,6 +408,20 @@ pub fn propagate_remaining_fixpoints(
     Ok(true)
 }
 
+fn settle_symmetry_outcome(
+    sym_out: sym_prop::PropagationOutcome,
+) -> Result<bool, branch::BranchError> {
+    match sym_out {
+        sym_prop::PropagationOutcome::Invariant(err) => Err(branch::BranchError::Invariant(err)),
+        sym_prop::PropagationOutcome::Infeasible => Ok(true),
+        sym_prop::PropagationOutcome::Disabled
+        | sym_prop::PropagationOutcome::SkippedGateOrCooldown
+        | sym_prop::PropagationOutcome::Propagated { .. }
+        | sym_prop::PropagationOutcome::Stopped { .. } => Ok(false),
+        _ => Ok(false),
+    }
+}
+
 pub(super) fn build_symmetry_branch_path(
     node: &store::StoredNode,
     km: &model::Model,
@@ -444,4 +459,25 @@ pub(super) fn build_symmetry_branch_path(
     }
 
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::invariant;
+    use milp_sym::propagate as sym_prop;
+
+    use crate::branch;
+
+    #[test]
+    fn settle_symmetry_outcome_propagates_invariant_error_and_distinguishes_infeasible() {
+        let site = &"milp_sym::propagate::propagate_trail::lower";
+        let inv_err = invariant::Error::new(site);
+        let res = super::settle_symmetry_outcome(sym_prop::PropagationOutcome::Invariant(inv_err));
+        assert!(matches!(
+            res,
+            Err(branch::BranchError::Invariant(err)) if err.at() == *site
+        ));
+        assert!(super::settle_symmetry_outcome(sym_prop::PropagationOutcome::Infeasible).unwrap());
+        assert!(!super::settle_symmetry_outcome(sym_prop::PropagationOutcome::Disabled).unwrap());
+    }
 }

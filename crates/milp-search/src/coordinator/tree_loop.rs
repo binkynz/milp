@@ -374,7 +374,7 @@ pub(super) fn run_tree_search_loop(
                 cancel,
                 &mut global_clock,
                 &mut global_metrics,
-            );
+            )?;
         }
         tree.barrier_runner.sync_steering(&mut tree.steering);
 

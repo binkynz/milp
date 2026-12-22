@@ -90,7 +90,7 @@ impl EdgeListBuilder {
 pub(super) fn collect_freeze_masks(
     problem: &problem::Problem,
     ctx: super::DetectionContext<'_>,
-) -> (Vec<bool>, Vec<bool>) {
+) -> Result<(Vec<bool>, Vec<bool>), super::GraphError> {
     let num_cols = problem.columns().len();
     let num_cons = problem.constraints().len();
     let mut frozen_cols = vec![false; num_cols];
@@ -132,7 +132,7 @@ pub(super) fn collect_freeze_masks(
                     *slot = true;
                 }
                 if let Some(constraint) = problem.constraints().get(con) {
-                    util::freeze_constraint_columns(constraint, &mut frozen_cols);
+                    util::freeze_constraint_columns(constraint, &mut frozen_cols)?;
                 }
             }
         }
@@ -146,7 +146,7 @@ pub(super) fn collect_freeze_masks(
         }
     }
 
-    (frozen_cols, frozen_cons)
+    Ok((frozen_cols, frozen_cons))
 }
 
 pub(super) fn collect_tie_coords(
@@ -319,7 +319,7 @@ pub(super) fn populate_indicator_vertices(
         };
         out.sigs.push(VertexSignature::IndicatorConstraint {
             active_on: encode_active_on(ind.active_on()),
-            mode: encode_indicator_mode(ind.mode()),
+            mode: encode_indicator_mode(ind.mode())?,
             lower,
             upper,
             frozen_id,
@@ -496,12 +496,14 @@ const fn encode_active_on(active: problem::constraint::ActiveOn) -> u8 {
     }
 }
 
-const fn encode_indicator_mode(mode: problem::constraint::IndicatorMode) -> u8 {
+const fn encode_indicator_mode(
+    mode: problem::constraint::IndicatorMode,
+) -> Result<u8, super::GraphError> {
     match mode {
-        problem::constraint::IndicatorMode::If => 0,
-        problem::constraint::IndicatorMode::OnlyIf => 1,
-        problem::constraint::IndicatorMode::Iff => 2,
-        _ => u8::MAX,
+        problem::constraint::IndicatorMode::If => Ok(0),
+        problem::constraint::IndicatorMode::OnlyIf => Ok(1),
+        problem::constraint::IndicatorMode::Iff => Ok(2),
+        _ => Err(super::GraphError::UnsupportedIndicatorMode),
     }
 }
 

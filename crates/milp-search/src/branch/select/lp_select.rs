@@ -331,14 +331,25 @@ impl super::ReliabilitySelector {
                         trail::BoxOrigin::Exact,
                         false,
                     );
-                    let conflict_or_cross =
-                        matches!(res, Ok(milp_model::kernel::trail::TightenOutcome::Conflict))
-                            || lp
-                                .column_bounds(cand.col)
-                                .is_some_and(|lp_b| match forced_side {
-                                    domain::Side::Lower => forced_val > lp_b.upper(),
-                                    domain::Side::Upper => forced_val < lp_b.lower(),
-                                });
+                    let outcome = match res {
+                        Ok(out) => out,
+                        Err(_) => {
+                            self.probe_cache.evict_node(node_key);
+                            return Err(branch::BranchError::InvalidDomainBound {
+                                col: cand.col,
+                                lower: forced_val,
+                                upper: forced_val,
+                            });
+                        }
+                    };
+                    let conflict_or_cross = outcome
+                        == milp_model::kernel::trail::TightenOutcome::Conflict
+                        || lp
+                            .column_bounds(cand.col)
+                            .is_some_and(|lp_b| match forced_side {
+                                domain::Side::Lower => forced_val > lp_b.upper(),
+                                domain::Side::Upper => forced_val < lp_b.lower(),
+                            });
                     if conflict_or_cross {
                         self.zero_gain_streak = 0;
                         self.table.note_sb_round_outcome(

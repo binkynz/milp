@@ -172,7 +172,7 @@ pub(super) fn sync_worker_pool_cuts_for_node(
             .collect();
         append_global_pool_cuts(&mut fresh_lp, &mut slot.state.runtime.clock, items);
         if let Some(ref b_state) = prev_basis {
-            let _ = fresh_lp.load_basis_or_adapt(b_state);
+            let _ = crate::load_basis_or_cold(&mut fresh_lp, b_state)?;
         }
         slot.state.relaxation.lp = fresh_lp;
         slot.state.on_lp_rebuilt();

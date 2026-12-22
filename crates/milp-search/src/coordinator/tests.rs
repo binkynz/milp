@@ -161,7 +161,8 @@ fn deferred_root_polish_lifts_near_integer_bound_once_incumbent_enters_window() 
         None,
         &mut gclk,
         &mut gmetrics,
-    );
+    )
+    .unwrap();
     assert!(tree.root.deferred_polish.is_some());
     assert_eq!(tree.coord.primal_dual.best_dual_bound, Some(unpolished));
 
@@ -172,7 +173,8 @@ fn deferred_root_polish_lifts_near_integer_bound_once_incumbent_enters_window() 
         None,
         &mut gclk,
         &mut gmetrics,
-    );
+    )
+    .unwrap();
     assert!(tree.root.deferred_polish.is_none());
     assert_eq!(
         tree.coord.primal_dual.best_dual_bound,
@@ -302,7 +304,8 @@ fn deferred_root_polish_aborts_on_crossed_delta_without_updating_dual_bound() {
         None,
         &mut gclk,
         &mut gmetrics,
-    );
+    )
+    .unwrap();
     assert!(tree.root.deferred_polish.is_none());
     assert_eq!(tree.coord.primal_dual.best_dual_bound, Some(unpolished));
 }

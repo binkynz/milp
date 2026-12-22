@@ -78,7 +78,7 @@ pub(super) fn binary_column_flags(problem: &problem::Problem) -> Vec<bool> {
 pub(super) fn freeze_constraint_columns(
     con: &problem::constraint::Constraint,
     frozen_cols: &mut [bool],
-) {
+) -> Result<(), super::graph::GraphError> {
     match con.kind() {
         problem::constraint::ConstraintKind::Linear(row) => {
             for &(col, _) in row.terms() {
@@ -104,6 +104,8 @@ pub(super) fn freeze_constraint_columns(
                 }
             }
         }
-        _ => {}
+        _ => return Err(super::graph::GraphError::UnsupportedConstraintKind),
     }
+
+    Ok(())
 }

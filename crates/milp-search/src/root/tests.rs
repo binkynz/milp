@@ -1743,3 +1743,55 @@ fn parallel_stage4_surplus_budget_avoids_false_work_limit_when_verify_exceeds_re
     );
     assert_eq!(clk_fin, clk_unlim);
 }
+
+#[test]
+fn apply_before_lp_fixings_records_origin_reports_conflict_and_invalid_column() {
+    let mut mb = builder::Builder::new();
+    let x = mb.add_integer(0, 10).unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+
+    // Valid fixing records Exact origin and updates trail bounds.
+    let mut tr = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
+    let ok =
+        super::budgets::apply_before_lp_fixings_to_trail(&mut tr, &[(x, domain::Side::Lower, 4)])
+            .unwrap();
+    assert!(ok);
+    assert_eq!(tr.bounds(x), Some(domain::Bounds::new(4, 10).unwrap()));
+    assert_eq!(
+        tr.origin_of(x, domain::Side::Lower),
+        crate::branch::trail::BoxOrigin::Exact
+    );
+
+    // Contradictory fixing returns Ok(false).
+    let mut tr_conflict = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
+    let ok_conflict = super::budgets::apply_before_lp_fixings_to_trail(
+        &mut tr_conflict,
+        &[(x, domain::Side::Lower, 7), (x, domain::Side::Upper, 3)],
+    )
+    .unwrap();
+    assert!(!ok_conflict);
+
+    // Invalid column returns typed BranchError::InvalidDomainBound.
+    let invalid_col = milp_core::problem::column::Id::new(99);
+    let mut tr_err = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
+    let err = super::budgets::apply_before_lp_fixings_to_trail(
+        &mut tr_err,
+        &[(invalid_col, domain::Side::Lower, 1)],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        crate::branch::BranchError::InvalidDomainBound {
+            col: invalid_col,
+            lower: 1,
+            upper: 1,
+        }
+    );
+}

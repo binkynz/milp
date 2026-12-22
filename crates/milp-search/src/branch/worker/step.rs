@@ -291,7 +291,7 @@ pub(super) fn run_node_step_inner(
         });
 
     if let Some(snap) = &node.payload.basis {
-        let _ = worker.relaxation.lp.load_basis_or_adapt(snap);
+        let _ = crate::load_basis_or_cold(&mut worker.relaxation.lp, snap)?;
     }
 
     let lp_cutoff = spec.incumbent_bound.and_then(|inc| {

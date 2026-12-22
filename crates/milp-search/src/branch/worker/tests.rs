@@ -1927,3 +1927,122 @@ fn run_node_step_is_prefix_deterministic_across_larger_stop_sub_ticks() {
         assert_eq!(a.payload.branch_lp_value, b.payload.branch_lp_value);
     }
 }
+
+#[test]
+fn live_dive_speculative_step_propagates_invalid_col_and_rolls_back_on_error() {
+    use milp_core::problem::column;
+    use milp_model::lp_bridge::session;
+
+    let mip = policy::MipPolicy::default();
+    let ctx = stop_test_context();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 42, 0).unwrap();
+    let x0 = column::Id::new(0);
+    let invalid_col = column::Id::new(999);
+    let bounds_before = all_finite_bounds(&w.relaxation.trail);
+    let prop_mark_before = w.relaxation.propagator.mark();
+    let mut synced_len = w.relaxation.trail.kernel().len();
+    let base_synced = synced_len;
+    let base_lp_req = session::LpRequest::from_policy(&mip.lp_bridge)
+        .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+    let params = worker::live_dive_ops::SpeculativeStepParams {
+        st: &ctx.problems.structure,
+        level_id: ctx.objective.active_level,
+        search_cap_sub: clock::DetClock::work_units_to_sub_ticks(4_096),
+        dive_pivots: 64,
+        lp_policy: &mip.lp_bridge,
+        base_lp_req,
+        cancel: None,
+    };
+    let mut frame = w
+        .runtime
+        .clock
+        .push_frame_sub_ticks(clock::DetClock::work_units_to_sub_ticks(4_096));
+    let err = worker::live_dive_ops::run_speculative_dive_step(
+        &mut w.relaxation,
+        &mut synced_len,
+        &[
+            (x0, domain::Side::Lower, 1),
+            (invalid_col, domain::Side::Upper, 0),
+        ],
+        &params,
+        &mut frame,
+    )
+    .unwrap_err();
+    let _ = frame.finish();
+
+    assert_eq!(
+        err,
+        crate::branch::BranchError::InvalidDomainBound {
+            col: invalid_col,
+            lower: 0,
+            upper: 0,
+        }
+    );
+    assert_eq!(all_finite_bounds(&w.relaxation.trail), bounds_before);
+    assert_eq!(w.relaxation.propagator.mark(), prop_mark_before);
+    assert_eq!(synced_len, base_synced);
+}
+
+#[test]
+fn load_basis_or_cold_distinguishes_incompatible_from_corrupt_basis() {
+    use milp_model::lp_bridge::{basis, session};
+    use milp_simplex::session::snapshot as simplex_snapshot;
+
+    let mut mb1 = builder::Builder::new();
+    let x = mb1.add_integer(0, 1).unwrap();
+    mb1.add_level(
+        objective::Sense::Minimize,
+        vec![(x, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob1 = mb1.build().unwrap();
+
+    let mut mb2 = builder::Builder::new();
+    let a = mb2.add_integer(0, 1).unwrap();
+    let b = mb2.add_integer(0, 1).unwrap();
+    mb2.add_linear_domain(
+        vec![(a, 1), (b, 1)],
+        domain::Range::AtLeast(1),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb2.add_level(
+        objective::Sense::Minimize,
+        vec![(a, 1), (b, 2)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob2 = mb2.build().unwrap();
+
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp1 = session::LpSession::from_problem(&prob1, lp_pol).unwrap();
+    let mut lp2 = session::LpSession::from_problem(&prob2, lp_pol).unwrap();
+    let foreign_basis = lp2.capture_basis(basis::CaptureWeights::Omit);
+
+    // Foreign-model mismatch falls back to cold start cleanly (`Ok(false)`).
+    assert!(!crate::load_basis_or_cold(&mut lp1, &foreign_basis).unwrap());
+
+    // Expected mismatch classification holds only for Foreign/Rows, never for corrupt states.
+    let foreign_err = basis::BridgeBasisError::RestoreFailed {
+        error: simplex_snapshot::Error::Foreign,
+    };
+    let rows_err = basis::BridgeBasisError::RestoreFailed {
+        error: simplex_snapshot::Error::Rows {
+            snapshot: 3,
+            engine: 2,
+        },
+    };
+    let status_err = basis::BridgeBasisError::RestoreFailed {
+        error: simplex_snapshot::Error::Statuses { given: 5, model: 2 },
+    };
+    let basics_err = basis::BridgeBasisError::RestoreFailed {
+        error: simplex_snapshot::Error::Basics { basic: 4, rows: 2 },
+    };
+    assert!(foreign_err.is_incompatible());
+    assert!(rows_err.is_incompatible());
+    assert!(!status_err.is_incompatible());
+    assert!(!basics_err.is_incompatible());
+}

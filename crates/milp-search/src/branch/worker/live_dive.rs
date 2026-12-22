@@ -435,75 +435,37 @@ impl super::WorkerState {
                     break;
                 }
 
-                let step_t_mark = self.relaxation.trail.mark();
-                let step_p_mark = self.relaxation.propagator.mark();
-                let step_lp_mark = self.relaxation.lp.mark();
-                let step_synced = local_synced_len;
-
-                let mut push_ok = true;
+                let step_params = live_dive_ops::SpeculativeStepParams {
+                    st,
+                    level_id,
+                    search_cap_sub,
+                    dive_pivots,
+                    lp_policy,
+                    base_lp_req,
+                    cancel: req.cancel,
+                };
+                let mut batch_decisions = Vec::with_capacity(batch_size);
+                let mut batch_valid = true;
                 for choice in choices.iter().take(batch_size) {
                     let Some(col_spec) = km.columns().get(choice.col) else {
-                        push_ok = false;
+                        batch_valid = false;
                         break;
                     };
-                    let lit = kernel_trail::Literal::new(
-                        col_spec.id,
-                        choice.primary_side,
-                        choice.primary_val,
-                    );
-                    if self
-                        .relaxation
-                        .trail
-                        .push_decision(lit, trail::BoxOrigin::Exact)
-                        == Ok(kernel_trail::TightenOutcome::Conflict)
-                    {
-                        push_ok = false;
-                        break;
-                    }
+                    batch_decisions.push((col_spec.id, choice.primary_side, choice.primary_val));
                 }
-
-                let rem_search = search_cap_sub.saturating_sub(frame.elapsed_sub_ticks());
-                let prop_ok = push_ok
-                    && live_dive_ops::propagate_live_dive_step(
+                if batch_valid
+                    && let Some(primal) = live_dive_ops::run_speculative_dive_step(
                         &mut self.relaxation,
-                        st,
-                        level_id,
-                        rem_search,
-                        frame.clock_mut(),
-                    );
-                let mut synced_tight = 0_u64;
-                let sync_ok = prop_ok
-                    && trail::sync_trail_entries_to_lp(
-                        &self.relaxation.trail,
-                        local_synced_len,
-                        &mut self.relaxation.lp,
-                        &mut synced_tight,
-                    )?;
-                if sync_ok {
-                    local_synced_len = self.relaxation.trail.kernel().len();
-                    let rem_lp = search_cap_sub
-                        .saturating_sub(frame.elapsed_sub_ticks())
-                        .max(1);
-                    let step_req = base_lp_req.with_budget(
-                        policy::PositiveCount::new(dive_pivots, "live_dive_pivots")
-                            .unwrap_or(lp_policy.max_node_pivots),
-                        policy::DetBudget::from_sub_ticks(rem_lp).min(lp_policy.node_work_cap),
-                    );
-                    if let session::LpOutcome::Optimal { primal, .. } =
-                        self.relaxation
-                            .lp
-                            .solve(step_req, req.cancel, frame.clock_mut())?
-                    {
-                        cur_primal = primal;
-                        step_ok = true;
-                        break;
-                    }
+                        &mut local_synced_len,
+                        &batch_decisions,
+                        &step_params,
+                        &mut frame,
+                    )?
+                {
+                    cur_primal = primal;
+                    step_ok = true;
+                    break;
                 }
-
-                self.relaxation.trail.rollback_to(step_t_mark);
-                self.relaxation.propagator.rollback_to(step_p_mark);
-                self.relaxation.lp.undo(step_lp_mark)?;
-                local_synced_len = step_synced;
 
                 if batch_size > 1 {
                     batch_size = (batch_size / 2).max(1);
@@ -523,58 +485,17 @@ impl super::WorkerState {
                 };
                 backtracks_left = backtracks_left.saturating_sub(1);
 
-                let alt_t_mark = self.relaxation.trail.mark();
-                let alt_p_mark = self.relaxation.propagator.mark();
-                let alt_lp_mark = self.relaxation.lp.mark();
-                let alt_synced = local_synced_len;
-                let alt_lit = kernel_trail::Literal::new(col_spec.id, top.alt_side, top.alt_val);
-                let alt_push = self
-                    .relaxation
-                    .trail
-                    .push_decision(alt_lit, trail::BoxOrigin::Exact)
-                    != Ok(kernel_trail::TightenOutcome::Conflict);
-                let alt_rem = search_cap_sub.saturating_sub(frame.elapsed_sub_ticks());
-                let alt_prop = alt_push
-                    && live_dive_ops::propagate_live_dive_step(
-                        &mut self.relaxation,
-                        st,
-                        level_id,
-                        alt_rem,
-                        frame.clock_mut(),
-                    );
-                let mut alt_tight = 0_u64;
-                if alt_prop
-                    && trail::sync_trail_entries_to_lp(
-                        &self.relaxation.trail,
-                        local_synced_len,
-                        &mut self.relaxation.lp,
-                        &mut alt_tight,
-                    )?
-                {
-                    local_synced_len = self.relaxation.trail.kernel().len();
-                    let rem_lp = search_cap_sub
-                        .saturating_sub(frame.elapsed_sub_ticks())
-                        .max(1);
-                    let step_req = base_lp_req.with_budget(
-                        policy::PositiveCount::new(dive_pivots, "live_dive_pivots")
-                            .unwrap_or(lp_policy.max_node_pivots),
-                        policy::DetBudget::from_sub_ticks(rem_lp).min(lp_policy.node_work_cap),
-                    );
-                    if let session::LpOutcome::Optimal { primal, .. } =
-                        self.relaxation
-                            .lp
-                            .solve(step_req, req.cancel, frame.clock_mut())?
-                    {
-                        cur_primal = primal;
-                        step_ok = true;
-                        break;
-                    }
+                let alt_decision = [(col_spec.id, top.alt_side, top.alt_val)];
+                if let Some(primal) = live_dive_ops::run_speculative_dive_step(
+                    &mut self.relaxation,
+                    &mut local_synced_len,
+                    &alt_decision,
+                    &step_params,
+                    &mut frame,
+                )? {
+                    cur_primal = primal;
+                    step_ok = true;
                 }
-
-                self.relaxation.trail.rollback_to(alt_t_mark);
-                self.relaxation.propagator.rollback_to(alt_p_mark);
-                self.relaxation.lp.undo(alt_lp_mark)?;
-                local_synced_len = alt_synced;
                 break;
             }
 

@@ -56,7 +56,7 @@ pub struct SymmetryDetection {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SymmetryError {
-    /// Exact colored graph construction failed due to model overflow.
+    /// Exact colored graph construction failed.
     #[error("symmetry graph build failed: {0}")]
     Graph(#[from] graph::GraphError),
 }

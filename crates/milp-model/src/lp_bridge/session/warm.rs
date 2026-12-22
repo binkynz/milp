@@ -35,11 +35,7 @@ impl session::LpSession {
             )
             .is_err()
         {
-            self.simplex
-                .finish_polish(backup, None, clock)
-                .map_err(|error| session::SessionError::Basis {
-                    error: error.into(),
-                })?;
+            self.finish_polish_with_cache_reset(backup, None, clock)?;
             return Ok(session::LpOutcome::Unsolved {
                 cause: solve::Cause::Numerical(solve::Trouble::Residual),
                 bound: None,
@@ -51,15 +47,26 @@ impl session::LpSession {
         } else {
             None
         };
+        self.finish_polish_with_cache_reset(backup, opt_snap.as_ref(), clock)?;
+        outcome
+    }
+
+    /// Invalidates cached basis handles and epoch around [`simplex_session::Session::finish_polish`]
+    /// so external callers never retain stale `loaded_basis`/`held_basis` metadata across strict retries.
+    pub(crate) fn finish_polish_with_cache_reset(
+        &mut self,
+        backup: simplex_session::PolishBackup,
+        optimal_snap: Option<&simplex_snapshot::Snapshot>,
+        clock: &mut clock::DetClock,
+    ) -> Result<(), session::SessionError> {
         self.basis.basis_epoch.advance();
         self.basis.loaded_basis = None;
         self.basis.held_basis = None;
         self.simplex
-            .finish_polish(backup, opt_snap.as_ref(), clock)
+            .finish_polish(backup, optimal_snap, clock)
             .map_err(|error| session::SessionError::Basis {
                 error: error.into(),
-            })?;
-        outcome
+            })
     }
 
     /// Rebuilds the simplex engine for the re-solve `pass`, keeping the active objective and, for
@@ -119,13 +126,16 @@ impl session::LpSession {
 
     /// Certifies an exact safe dual lower bound from the current stopped iterate on `self.simplex`,
     /// falling back to bounded multiplier shifting when free-column steering sides refuse direct
-    /// correction and remaining budget permits.
+    /// correction and the local auxiliary frame permits.
+    ///
+    /// Uses a strictly prefix-invariant local cap (`aux_cap`) independent of remaining global
+    /// work; any outer global work limit must be enforced by a parent [`clock::DetClock`] stop
+    /// frame (`push_stop_frame_sub_ticks`).
     ///
     /// Returns `Ok(None)` immediately when cancelled or when `self.simplex` has no stopped iterate
     /// (`iterate().is_none()`), avoiding post-limit LU factorization.
     pub fn certify_stopped_bound(
         &mut self,
-        remaining_sub_ticks: Option<u64>,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Option<bound::Safe>, session::SessionError> {
@@ -138,7 +148,7 @@ impl session::LpSession {
             clock.record(clock::CounterFamily::Scan, captured);
         }
 
-        if remaining_sub_ticks == Some(0) || clock.is_frame_expired() {
+        if clock.is_frame_expired() {
             return Ok(self
                 .simplex
                 .bound_direct_with_clock(clock)
@@ -146,7 +156,7 @@ impl session::LpSession {
         }
 
         let aux_cap = policy::DetBudget::from_ticks(256).sub_ticks().max(1);
-        let mut frame = clock.push_bounded_frame_sub_ticks(aux_cap, remaining_sub_ticks);
+        let mut frame = clock.push_frame_sub_ticks(aux_cap);
         if let Some(sb) = self
             .simplex
             .bound_with_clock(frame.clock_mut())

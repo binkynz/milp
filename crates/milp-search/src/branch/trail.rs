@@ -449,6 +449,42 @@ fn lp_would_cross(lp: &session::LpSession, col: column::Id, side: domain::Side, 
     })
 }
 
+/// Lexical RAII rollback guard for speculative probes on a [`BranchTrail`].
+///
+/// Automatically rolls back both kernel bounds and side origin/taint metadata when dropped
+/// (including on early `?` returns).
+pub(crate) struct BranchTrailScope<'a> {
+    trail: &'a mut BranchTrail,
+    mark: BranchTrailMark,
+}
+
+impl<'a> BranchTrailScope<'a> {
+    pub(crate) fn new(trail: &'a mut BranchTrail) -> Self {
+        let mark = trail.mark();
+        Self { trail, mark }
+    }
+}
+
+impl std::ops::Deref for BranchTrailScope<'_> {
+    type Target = BranchTrail;
+
+    fn deref(&self) -> &Self::Target {
+        self.trail
+    }
+}
+
+impl std::ops::DerefMut for BranchTrailScope<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.trail
+    }
+}
+
+impl Drop for BranchTrailScope<'_> {
+    fn drop(&mut self) {
+        self.trail.rollback_to(self.mark);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::domain;

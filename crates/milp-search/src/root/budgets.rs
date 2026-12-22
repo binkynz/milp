@@ -7,7 +7,7 @@ use milp_model::kernel::{metrics, regime};
 use milp_model::policy;
 
 use super::schedule;
-use crate::branch::{state, trail};
+use crate::branch::{self, state, trail};
 use crate::{self as search, commit, epoch};
 
 pub(super) fn rel_gap_ratio(
@@ -194,16 +194,30 @@ pub(super) fn parallel_stage4_per_role_comp(
 pub(super) fn apply_before_lp_fixings_to_trail(
     root_trail: &mut trail::BranchTrail,
     before_lp_fixings: &[(problem::column::Id, domain::Side, i64)],
-) {
+) -> Result<bool, branch::BranchError> {
     for &(column, side, value) in before_lp_fixings {
-        let _ = root_trail
-            .kernel_mut()
-            .push_decision(milp_model::kernel::trail::Literal {
-                column,
-                side,
-                value,
-            });
+        let lit = milp_model::kernel::trail::Literal {
+            column,
+            side,
+            value,
+        };
+        match root_trail.push_decision(lit, trail::BoxOrigin::Exact) {
+            Ok(milp_model::kernel::trail::TightenOutcome::Conflict) => return Ok(false),
+            Ok(
+                milp_model::kernel::trail::TightenOutcome::Tightened
+                | milp_model::kernel::trail::TightenOutcome::Unchanged,
+            ) => {}
+            Err(_) => {
+                return Err(branch::BranchError::InvalidDomainBound {
+                    col: column,
+                    lower: value,
+                    upper: value,
+                });
+            }
+        }
     }
+
+    Ok(true)
 }
 
 pub(super) fn resume_point_lb(point: &super::types::RootResumePoint) -> Option<number::Rational> {

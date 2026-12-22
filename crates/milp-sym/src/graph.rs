@@ -92,6 +92,12 @@ pub enum GraphError {
     /// Duplicate terms overflowed exact `i64` linear coefficient bounds.
     #[error("combined term coefficient overflowed exact i64 domain")]
     CoefficientOverflow,
+    /// Encountered a constraint kind not supported by exact symmetry verification.
+    #[error("unsupported constraint kind in symmetry verification")]
+    UnsupportedConstraintKind,
+    /// Encountered an indicator mode not supported by exact symmetry verification.
+    #[error("unsupported indicator mode in symmetry verification")]
+    UnsupportedIndicatorMode,
 }
 
 impl SymGraph {
@@ -102,7 +108,7 @@ impl SymGraph {
         clock: &mut clock::DetClock,
     ) -> Result<Self, GraphError> {
         let num_cols = problem.columns().len();
-        let (frozen_cols, frozen_cons) = build::collect_freeze_masks(problem, ctx);
+        let (frozen_cols, frozen_cons) = build::collect_freeze_masks(problem, ctx)?;
 
         let mut linear_slots = Vec::new();
         let mut ind_slots = Vec::new();
@@ -112,7 +118,7 @@ impl SymGraph {
                 problem::constraint::ConstraintKind::Linear(_) => linear_slots.push(cid.slot()),
                 problem::constraint::ConstraintKind::Indicator(_) => ind_slots.push(cid.slot()),
                 problem::constraint::ConstraintKind::Cardinality(_) => card_slots.push(cid.slot()),
-                _ => {}
+                _ => return Err(GraphError::UnsupportedConstraintKind),
             }
         }
 

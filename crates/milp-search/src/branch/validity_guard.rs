@@ -53,6 +53,7 @@ pub(super) fn trail_entry_validity(
         kernel_trail::TrailReason::Clique { index } => {
             Ok(st.and_then(|s| s.cliques.records().get(index).map(|r| r.validity)))
         }
+        kernel_trail::TrailReason::Symmetry => Ok(None),
         _ => Ok(Some(base_validity)),
     }
 }
@@ -95,6 +96,7 @@ pub(super) fn narrow_farkas_premise(
         kernel_trail::TrailReason::Clique { index } => st
             .and_then(|s| s.cliques.records().get(index).map(|r| r.validity))
             .unwrap_or(local),
+        kernel_trail::TrailReason::Symmetry => local,
         _ => *validity_scope,
     };
     *validity_scope = join_validity(*validity_scope, premise_val, lineage)?;

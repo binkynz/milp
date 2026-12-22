@@ -26,7 +26,7 @@ pub enum RowPremise {
         side: domain::Side,
         /// Exact positive integer divisor applied to the constraint before combination.
         divisor: i64,
-        /// Exact right-hand side bound after division.
+        /// Exact unscaled axiom right-hand side bound before division.
         value: i64,
     },
     /// Previously emitted cutting plane in the LP or cut pool.

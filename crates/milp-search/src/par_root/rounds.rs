@@ -413,7 +413,7 @@ pub(super) fn run_parallel_rounds(
                         best_reduced_costs = aux_rc;
                     }
                     let bas = adopted.basis;
-                    let _ = primary_lp.load_basis_or_adapt(&bas);
+                    let _ = crate::load_basis_or_cold(primary_lp, &bas)?;
                     best_basis = Some(bas);
                     cut_loop_lp = None;
                     cut_loop_advanced = false;
@@ -563,7 +563,7 @@ pub(super) fn run_parallel_rounds(
         if let Some(worker_lp) = cut_loop_lp {
             *primary_lp = *worker_lp;
         } else if let Some(ref bas) = best_basis {
-            let _ = primary_lp.load_basis_or_adapt(bas);
+            let _ = crate::load_basis_or_cold(primary_lp, bas)?;
         }
     }
 

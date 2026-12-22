@@ -16,7 +16,6 @@
 //! - Brendan D. McKay and Adolfo Piperno (2014). Practical graph isomorphism, II.
 //!   Journal of Symbolic Computation 60:94-112.
 
-mod scratch;
 mod state;
 
 use milp_core::clock;
@@ -84,7 +83,6 @@ pub struct OrderedPartition {
     /// Reusable edge-color signature buffer per candidate vertex `(edge_color, neighbor_cell)`.
     nbr_sigs: Vec<(u32, usize, graph::EdgeColor)>,
     sig_flat: Vec<(graph::EdgeColor, usize)>,
-    scratch: scratch::RefineScratch,
 }
 
 impl OrderedPartition {
@@ -101,7 +99,6 @@ impl OrderedPartition {
             trace: state::TraceState::new(),
             nbr_sigs: Vec::new(),
             sig_flat: Vec::new(),
-            scratch: scratch::RefineScratch::with_capacity(n),
         }
     }
 
@@ -256,7 +253,6 @@ impl OrderedPartition {
                 continue;
             }
 
-            self.scratch.clear_marks();
             self.nbr_sigs.clear();
 
             for pos in sp_start..sp_start.saturating_add(sp_len) {
@@ -281,14 +277,12 @@ impl OrderedPartition {
                         continue;
                     }
                     self.nbr_sigs.push((v, target_cell, ec));
-                    self.scratch.mark(target_cell);
                 }
             }
 
             if self.nbr_sigs.is_empty() {
                 continue;
             }
-            self.scratch.clear_marks();
 
             self.split_touched_cells(sp_start, sp_len, clock);
         }
@@ -605,7 +599,6 @@ mod tests {
             trace: refine::state::TraceState::new(),
             nbr_sigs: Vec::new(),
             sig_flat: Vec::new(),
-            scratch: refine::scratch::RefineScratch::with_capacity(n),
         }
     }
 
@@ -731,5 +724,53 @@ mod tests {
                 run_ladder(lens, seed, 200 * k);
             }
         }
+    }
+
+    #[test]
+    fn refine_splits_asymmetric_neighbors_without_scratch_marks() {
+        use milp_core::{clock, domain, problem};
+
+        let mut b = problem::builder::Builder::new();
+        let x0 = b
+            .add_column(problem::column::Column::binary().expect("x0"))
+            .expect("x0");
+        let x1 = b
+            .add_column(problem::column::Column::binary().expect("x1"))
+            .expect("x1");
+        let x2 = b
+            .add_column(problem::column::Column::binary().expect("x2"))
+            .expect("x2");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 2)],
+            domain::Range::between(0, 3).expect("range"),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1), (x1, 1), (x2, 1)],
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let g = super::super::graph::SymGraph::from_problem(
+            &prob,
+            super::super::graph::DetectionContext::default(),
+            &mut clk,
+        )
+        .expect("graph");
+        let mut part = refine::OrderedPartition::from_graph(&g);
+        let status = part.refine(&g, &mut clk);
+        assert_eq!(status, refine::TraceStatus::Equal);
+        // x2 has edge weight 2 so it separates from the symmetric pair {x0, x1}.
+        let cell_x0 = part.layout.cell_of.first().copied();
+        let cell_x1 = part.layout.cell_of.get(1).copied();
+        let cell_x2 = part.layout.cell_of.get(2).copied();
+        assert!(cell_x0.is_some());
+        assert_eq!(cell_x0, cell_x1);
+        assert_ne!(cell_x0, cell_x2);
     }
 }

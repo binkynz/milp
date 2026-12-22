@@ -255,10 +255,9 @@ fn solve_completion_inner(
             u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
         );
         return match verify::verify_exact_rational_candidate(km, &rats, clock) {
-            Ok(()) if verify_indicators_and_cardinalities_exact(km, &rats, clock) => {
-                CompletionStatus::OptimalExact { values: rats }
-            }
-            Ok(()) | Err(_) => CompletionStatus::Infeasible,
+            Ok(()) => CompletionStatus::OptimalExact { values: rats },
+            Err(verify::VerifyError::RationalCandidateInvalid) => CompletionStatus::Infeasible,
+            Err(_) => CompletionStatus::Undecided,
         };
     }
 

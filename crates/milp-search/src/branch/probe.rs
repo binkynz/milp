@@ -181,38 +181,6 @@ pub(crate) fn probe_candidate_with_learning(
     })
 }
 
-struct BranchTrailScope<'a> {
-    trail: &'a mut trail::BranchTrail,
-    mark: trail::BranchTrailMark,
-}
-
-impl<'a> BranchTrailScope<'a> {
-    fn new(trail: &'a mut trail::BranchTrail) -> Self {
-        let mark = trail.mark();
-        Self { trail, mark }
-    }
-}
-
-impl std::ops::Deref for BranchTrailScope<'_> {
-    type Target = trail::BranchTrail;
-
-    fn deref(&self) -> &Self::Target {
-        self.trail
-    }
-}
-
-impl std::ops::DerefMut for BranchTrailScope<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.trail
-    }
-}
-
-impl Drop for BranchTrailScope<'_> {
-    fn drop(&mut self) {
-        self.trail.rollback_to(self.mark);
-    }
-}
-
 fn probe_single_arm(
     lp: &mut session::LpSession,
     trail: &mut trail::BranchTrail,
@@ -226,7 +194,7 @@ fn probe_single_arm(
     let lp_mark = lp.mark();
 
     let outcome = {
-        let mut trail_scope = BranchTrailScope::new(trail);
+        let mut trail_scope = trail::BranchTrailScope::new(trail);
         run_arm_inner(lp, &mut trail_scope, target, req, learn_ctx, clock)
     };
 

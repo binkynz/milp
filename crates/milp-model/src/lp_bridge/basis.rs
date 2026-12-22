@@ -7,7 +7,6 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use milp_core::{domain, problem, row_origin};
-use milp_exact::value;
 use milp_simplex::bound;
 use milp_simplex::model as simplex_model;
 use milp_simplex::session::{
@@ -16,6 +15,10 @@ use milp_simplex::session::{
 
 use crate::lp_bridge::direct;
 use crate::policy;
+
+mod settlement;
+
+pub use self::settlement::{AuxSettlement, SettledOutcome};
 
 /// Errors raised when capturing or restoring simplex basis state.
 #[non_exhaustive]
@@ -28,6 +31,20 @@ pub enum BridgeBasisError {
         #[from]
         error: simplex_snapshot::Error,
     },
+}
+
+impl BridgeBasisError {
+    /// Returns `true` when the snapshot came from a different model or row count
+    /// and callers may fall back to a cold start instead of propagating an error.
+    #[must_use]
+    pub const fn is_incompatible(&self) -> bool {
+        matches!(
+            self,
+            Self::RestoreFailed {
+                error: simplex_snapshot::Error::Foreign | simplex_snapshot::Error::Rows { .. },
+            }
+        )
+    }
 }
 
 /// Simplex partition status of a MIP column or constraint logical variable.
@@ -251,9 +268,7 @@ pub(crate) fn apply_or_adapt_tracked(
 ) -> Result<bool, BridgeBasisError> {
     match state.apply(session) {
         Ok(()) => return Ok(true),
-        Err(BridgeBasisError::RestoreFailed {
-            error: simplex_snapshot::Error::Foreign | simplex_snapshot::Error::Rows { .. },
-        }) => {}
+        Err(err) if err.is_incompatible() => {}
         Err(other) => return Err(other),
     }
 
@@ -636,62 +651,6 @@ fn adapt_dse_weights(
         weights: adapted,
         stale_positions,
     })
-}
-
-/// Terminal dual outcome carried by a settled auxiliary LP solve.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SettledOutcome {
-    /// Auxiliary LP reached an exact primal/dual optimum.
-    Optimal {
-        /// Exact safe dual lower bound, when reconstructed.
-        safe_bound: Option<bound::Safe>,
-        /// Floating-point primal objective summary for steering comparisons.
-        objective_approx: f64,
-        /// Column primal values in canonical index order `(slot, value)`.
-        primal_values: Vec<(u32, f64)>,
-    },
-    /// Auxiliary LP proved exact dual infeasibility via verified Farkas margin.
-    Infeasible {
-        /// Exact positive infeasibility margin.
-        margin: value::Value,
-    },
-    /// Auxiliary LP proved an exact cutoff exceedence.
-    Cutoff {
-        /// Exact safe cutoff lower bound.
-        bound: bound::Safe,
-    },
-}
-
-/// Settled auxiliary LP outcome paired with its basis snapshot so primary
-/// synchronization never drops a proved auxiliary LP settlement.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq)]
-pub struct AuxSettlement {
-    /// Proven terminal outcome from the auxiliary relaxation solve.
-    pub outcome: SettledOutcome,
-    /// Captured basis state enabling warm synchronization on primary workers.
-    pub basis: BasisState,
-    /// Deterministic sub-ticks expended settling the auxiliary worker.
-    pub work_sub_ticks: u64,
-}
-
-impl AuxSettlement {
-    /// Creates an [`AuxSettlement`] binding a settled outcome and basis state.
-    #[must_use]
-    pub const fn new(outcome: SettledOutcome, basis: BasisState, work_sub_ticks: u64) -> Self {
-        Self {
-            outcome,
-            basis,
-            work_sub_ticks,
-        }
-    }
-
-    /// Always returns `true`, confirming this settlement carries a definitive
-    /// proven relaxation result (`Optimal`, `Infeasible`, or `Cutoff`).
-    #[must_use]
-    pub const fn is_settled(&self) -> bool {
-        true
-    }
 }
 
 #[cfg(test)]

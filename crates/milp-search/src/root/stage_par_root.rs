@@ -78,7 +78,11 @@ pub(super) fn run_stage_par_root(
     });
     let mut root_delta = metrics::MetricsDelta::new();
     let mut root_trail = trail::BranchTrail::from_model(km);
-    budgets::apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings);
+    if !budgets::apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings)? {
+        return Ok(ParRootStageOutcome::EarlyReturn(Box::new(
+            super::RootStageOutcome::Infeasible,
+        )));
+    }
 
     let lowered = match resumed_lowered {
         Some(low) => low,
@@ -90,9 +94,9 @@ pub(super) fn run_stage_par_root(
         primary_lp.activate_objective(ctx.objective.active_slot)?;
     }
     if let Some(ref bas) = resumed_basis {
-        let _ = primary_lp.load_basis_or_adapt(bas);
+        let _ = crate::load_basis_or_cold(&mut primary_lp, bas)?;
     } else if let Some(bas) = warm_basis {
-        let _ = primary_lp.load_basis_or_adapt(bas);
+        let _ = crate::load_basis_or_cold(&mut primary_lp, bas)?;
     }
 
     let par_out = par_root::run_par_root_with_pre_lp_seed(

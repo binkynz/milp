@@ -227,9 +227,9 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
     cancel: Option<&clock::CancelToken>,
     global_clock: &mut clock::GlobalClock,
     global_metrics: &mut metrics::Metrics,
-) {
+) -> Result<(), search::SearchError> {
     if cert_policy::CertificationPolicy::from_policy(mip_policy.cert).emit_vipr_certificate {
-        return;
+        return Ok(());
     }
     let Some(inc_obj) = tree
         .coord
@@ -238,7 +238,7 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
         .as_ref()
         .map(|inc| inc.point.objective.clone())
     else {
-        return;
+        return Ok(());
     };
     let should_run = tree
         .coord
@@ -254,15 +254,15 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
                 )
         });
     if !should_run {
-        return;
+        return Ok(());
     }
     let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock)
         .map_or(Some(u64::MAX / 2), |r| (r > 0).then_some(r))
     else {
-        return;
+        return Ok(());
     };
     let Some(rp) = tree.root.deferred_polish.take() else {
-        return;
+        return Ok(());
     };
 
     let mut main_clk =
@@ -294,7 +294,7 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
                 }
             }
         }
-        let _ = lp.load_basis_or_adapt(&rp.basis);
+        let _ = search::load_basis_or_cold(&mut lp, &rp.basis)?;
         let req = session::LpRequest::from_policy(&mip_policy.lp_bridge)
             .with_capture_primal(policy::Switch::Off);
         if let Ok(session::LpOutcome::Optimal { safe_bound, .. }) =
@@ -337,6 +337,8 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
         global_metrics.merge_delta(&metrics_delta);
         global_clock.merge_deltas([delta]);
     }
+
+    Ok(())
 }
 
 pub(super) struct RootStopPayload<'a> {

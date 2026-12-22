@@ -293,6 +293,8 @@ pub enum TrailReason {
         /// Level identifier.
         level: objective::LevelId,
     },
+    /// Node-local symmetry-breaking domain tightening (never globally explainable).
+    Symmetry,
 }
 
 /// Single reversible domain tightening recorded on [`super::Trail`].

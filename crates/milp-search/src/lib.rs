@@ -390,6 +390,24 @@ pub(crate) fn remaining_work_sub_ticks(
         .map(|limit| limit.saturating_sub(global_clock.cumulative_sub_ticks()))
 }
 
+/// Loads or adapts `basis` onto `lp`, returning `Ok(false)` only for expected model/row
+/// mismatches (`BridgeBasisError::is_incompatible`) so callers fall back to a cold start while
+/// propagating session state and invariant errors loudly.
+pub(crate) fn load_basis_or_cold(
+    lp: &mut milp_model::lp_bridge::session::LpSession,
+    basis: &milp_model::lp_bridge::basis::BasisState,
+) -> Result<bool, milp_model::lp_bridge::session::SessionError> {
+    match lp.load_basis_or_adapt(basis) {
+        Ok(()) => Ok(true),
+        Err(milp_model::lp_bridge::session::SessionError::Basis { error })
+            if error.is_incompatible() =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Runs `op` under an outer stop frame when `stop_sub_ticks` is `Some`, guaranteeing the frame
 /// expires at the remaining budget without altering inner heuristic planning.
 pub(crate) fn with_optional_stop_frame<T>(

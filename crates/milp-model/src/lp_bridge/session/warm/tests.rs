@@ -363,11 +363,7 @@ fn presolve_warm_start_skips_negligible_reduction_and_certifies_stopped_bound_la
         let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         // Cold session with no iterate must return `Ok(None)` without factoring LU.
-        assert!(
-            lp.certify_stopped_bound(None, None, &mut clk)
-                .unwrap()
-                .is_none()
-        );
+        assert!(lp.certify_stopped_bound(None, &mut clk).unwrap().is_none());
         assert_eq!(clk.spent_sub_ticks(), 0);
 
         let out = lp.presolve_warm_start(req, 0, None, &mut clk).unwrap();
@@ -396,13 +392,13 @@ fn presolve_warm_start_skips_negligible_reduction_and_certifies_stopped_bound_la
         cancelled.cancel();
         let before_cancel = clk.spent_sub_ticks();
         assert!(
-            lp.certify_stopped_bound(None, Some(&cancelled), &mut clk)
+            lp.certify_stopped_bound(Some(&cancelled), &mut clk)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(clk.spent_sub_ticks(), before_cancel);
 
-        let certified = lp.certify_stopped_bound(None, None, &mut clk).unwrap();
+        let certified = lp.certify_stopped_bound(None, &mut clk).unwrap();
         assert!(
             certified.is_some(),
             "k={k}: certify_stopped_bound must yield an exact safe dual bound"
@@ -460,11 +456,13 @@ fn presolve_warm_start_skips_negligible_reduction_and_certifies_stopped_bound_la
     let fout = flp.solve(freq, None, &mut fclk).unwrap();
     if matches!(fout, session::LpOutcome::Unsolved { bound: None, .. }) {
         let before = fclk.spent_sub_ticks();
+        let mut stop_frame = fclk.push_stop_frame_sub_ticks(0);
         assert!(
-            flp.certify_stopped_bound(Some(0), None, &mut fclk)
+            flp.certify_stopped_bound(None, stop_frame.clock_mut())
                 .unwrap()
                 .is_none()
         );
+        let _ = stop_frame.finish();
         assert!(fclk.spent_sub_ticks() >= before);
     }
 }
@@ -531,7 +529,15 @@ fn certify_stopped_bound_enforces_aux_cap_and_prefix_invariance_across_ladder() 
                 session::LpOutcome::Unsolved { bound: None, .. }
             ));
             let before = clk.spent_sub_ticks();
-            let certified = lp.certify_stopped_bound(rem, None, &mut clk).unwrap();
+            let certified = match rem {
+                Some(limit) => {
+                    let mut stop = clk.push_stop_frame_sub_ticks(limit);
+                    let res = lp.certify_stopped_bound(None, stop.clock_mut()).unwrap();
+                    let _ = stop.finish();
+                    res
+                }
+                None => lp.certify_stopped_bound(None, &mut clk).unwrap(),
+            };
             let spent = clk.spent_sub_ticks().saturating_sub(before);
             (certified.map(|s| s.value()), spent)
         };
@@ -552,6 +558,14 @@ fn certify_stopped_bound_enforces_aux_cap_and_prefix_invariance_across_ladder() 
         assert!(
             spent_1 <= aux_cap.saturating_add(slack),
             "n={n}: certify_stopped_bound spent {spent_1} above 256-tick cap {aux_cap} + slack {slack}"
+        );
+
+        // An outer stop frame smaller than `aux_cap` must terminate the auxiliary shift early.
+        let tight_stop = policy::DetBudget::from_ticks(16).sub_ticks();
+        let (_val_tight, spent_tight) = run_once(Some(tight_stop));
+        assert!(
+            spent_tight <= tight_stop.saturating_add(slack),
+            "n={n}: outer stop frame 16 ticks was ignored (spent {spent_tight})"
         );
     }
 }

@@ -297,7 +297,12 @@ pub(crate) fn run_root_stage(
                         Some(sess) => (sess.primary_lp, sess.root_trail, sess.cut_loop_state),
                         None => {
                             let mut t = trail::BranchTrail::from_model(km);
-                            budgets::apply_before_lp_fixings_to_trail(&mut t, &before_lp_fixings);
+                            if !budgets::apply_before_lp_fixings_to_trail(
+                                &mut t,
+                                &before_lp_fixings,
+                            )? {
+                                return Ok(RootStageOutcome::Infeasible);
+                            }
                             let mut lp = session::LpSession::from_lowered(
                                 Arc::clone(&lowered),
                                 mip_policy.lp_bridge,
@@ -306,9 +311,9 @@ pub(crate) fn run_root_stage(
                                 lp.activate_objective(ctx.objective.active_slot)?;
                             }
                             if let Some(ref bas) = root_basis {
-                                let _ = lp.load_basis_or_adapt(bas);
+                                let _ = crate::load_basis_or_cold(&mut lp, bas)?;
                             } else if let Some(bas) = warm_basis {
-                                let _ = lp.load_basis_or_adapt(bas);
+                                let _ = crate::load_basis_or_cold(&mut lp, bas)?;
                             }
                             (Box::new(lp), t, None)
                         }

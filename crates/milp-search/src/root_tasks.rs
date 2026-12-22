@@ -117,7 +117,7 @@ pub(crate) fn run_root_worker_task(
                 lp.activate_objective(active_level.slot())?;
             }
             if let Some(ref bas) = env.initial_basis {
-                let _ = lp.load_basis_or_adapt(bas);
+                let _ = crate::load_basis_or_cold(&mut lp, bas)?;
             }
 
             let t_lp = clk.spent_sub_ticks();

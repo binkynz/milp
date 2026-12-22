@@ -19,7 +19,7 @@ mod static_rules;
 
 use std::collections::BTreeSet;
 
-use milp_core::{clock, domain, problem};
+use milp_core::{clock, domain, invariant, problem};
 use milp_model::kernel;
 use milp_model::policy;
 
@@ -133,6 +133,8 @@ pub enum PropagationOutcome {
         /// Partial fixings already validated prior to interruption.
         fixings: Vec<SymmetryFixing>,
     },
+    /// Internal invariant failure reported by the solver trail.
+    Invariant(invariant::Error),
 }
 
 /// Mutable cooldown tracker preventing repeated zero-yield orbital traversals.
@@ -549,9 +551,11 @@ impl SymmetryPropagator {
             | PropagationOutcome::Stopped { fixings } => fixings.as_slice(),
             PropagationOutcome::Infeasible
             | PropagationOutcome::Disabled
-            | PropagationOutcome::SkippedGateOrCooldown => return outcome,
+            | PropagationOutcome::SkippedGateOrCooldown
+            | PropagationOutcome::Invariant(_) => return outcome,
         };
 
+        let mark = trail.mark();
         for f in fixings_slice {
             let cid = problem::column::Id::new(f.column);
             let idx = f.column as usize;
@@ -560,27 +564,47 @@ impl SymmetryPropagator {
             else {
                 continue;
             };
-            if new_lo > old_lo {
-                let res = trail.propagate(
+            if new_lo > old_lo
+                && let Some(early) = apply_trail_bound(
+                    trail,
                     kernel::trail::Literal::lower(cid, new_lo),
-                    kernel::trail::TrailReason::Decision,
-                );
-                if matches!(res, Ok(kernel::trail::TightenOutcome::Conflict)) {
-                    return PropagationOutcome::Infeasible;
+                    &"milp_sym::propagate::propagate_trail::lower",
+                )
+            {
+                if matches!(early, PropagationOutcome::Invariant(_)) {
+                    trail.rollback_to(mark);
                 }
+                return early;
             }
-            if new_hi < old_hi {
-                let res = trail.propagate(
+            if new_hi < old_hi
+                && let Some(early) = apply_trail_bound(
+                    trail,
                     kernel::trail::Literal::upper(cid, new_hi),
-                    kernel::trail::TrailReason::Decision,
-                );
-                if matches!(res, Ok(kernel::trail::TightenOutcome::Conflict)) {
-                    return PropagationOutcome::Infeasible;
+                    &"milp_sym::propagate::propagate_trail::upper",
+                )
+            {
+                if matches!(early, PropagationOutcome::Invariant(_)) {
+                    trail.rollback_to(mark);
                 }
+                return early;
             }
         }
 
         outcome
+    }
+}
+
+fn apply_trail_bound(
+    trail: &mut kernel::trail::Trail,
+    literal: kernel::trail::Literal,
+    site: &'static &'static str,
+) -> Option<PropagationOutcome> {
+    match trail.propagate(literal, kernel::trail::TrailReason::Symmetry) {
+        Ok(kernel::trail::TightenOutcome::Conflict) => Some(PropagationOutcome::Infeasible),
+        Ok(kernel::trail::TightenOutcome::Unchanged | kernel::trail::TightenOutcome::Tightened) => {
+            None
+        }
+        Err(_) => Some(PropagationOutcome::Invariant(invariant::Error::new(site))),
     }
 }
 
@@ -617,7 +641,10 @@ pub(super) fn fix_bound(
 
 #[cfg(test)]
 mod tests {
-    use milp_model::policy;
+    use milp_core::{clock, domain, problem};
+    use milp_model::{kernel, policy};
+
+    use crate::{factors, graph, verify};
 
     #[test]
     fn backoff_cooldown_and_fix_bound_tighten_consistently() {
@@ -659,5 +686,108 @@ mod tests {
         let root = super::BoxSearchContext::root();
         assert_eq!(root.depth, 0);
         assert_eq!(root.node_count, 0);
+    }
+
+    fn cyclic_four_bin_problem() -> problem::Problem {
+        let mut b = problem::builder::Builder::new();
+        let x: Vec<_> = (0..4)
+            .map(|_| {
+                b.add_column(problem::column::Column::binary().expect("bin"))
+                    .expect("col")
+            })
+            .collect();
+        for i in 0..4_usize {
+            let next = (i + 1) % 4;
+            let (Some(&ci), Some(&cn)) = (x.get(i), x.get(next)) else {
+                continue;
+            };
+            b.add_linear_domain(
+                vec![(ci, 1), (cn, 2)],
+                domain::Range::between(0, 3).expect("range"),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(i).unwrap_or(0),
+                )),
+            )
+            .expect("row");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            x.iter().map(|&c| (c, 1)),
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        b.build().expect("prob")
+    }
+
+    #[test]
+    fn apply_trail_bound_propagates_invariant_error_instead_of_dropping() {
+        let prob = cyclic_four_bin_problem();
+        let km = kernel::model::Model::from_problem(&prob).expect("km");
+        let mut trail = kernel::trail::Trail::from_model(&km);
+        let invalid = kernel::trail::Literal::lower(problem::column::Id::new(99), 1);
+        let site = &"milp_sym::propagate::propagate_trail::lower";
+        match super::apply_trail_bound(&mut trail, invalid, site) {
+            Some(super::PropagationOutcome::Invariant(err)) => {
+                assert_eq!(err.at(), *site);
+            }
+            other => panic!("expected Invariant outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn propagate_trail_stamps_symmetry_reason_not_decision() {
+        let prob = cyclic_four_bin_problem();
+        let km = kernel::model::Model::from_problem(&prob).expect("km");
+        let x0 = problem::column::Id::new(0);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let rot = verify::Permutation::from_dense(&[1, 2, 3, 0]);
+        let verifier = verify::AutomorphismVerifier::from_problem(
+            &prob,
+            graph::DetectionContext::default(),
+            &mut clk,
+        )
+        .expect("verifier");
+        assert!(verifier.verify(&rot, &mut clk));
+        let mut prop = super::SymmetryPropagator::from_generators(&prob, &[rot], &mut clk);
+
+        let mut trail = kernel::trail::Trail::from_model(&km);
+        let branch_val = match prop.structure.lex_factors.first().map(|lex| lex.tau_sign) {
+            Some(factors::OrbitalDirection::Lower) => 1_i64,
+            _ => 0_i64,
+        };
+        let lit = if branch_val == 0 {
+            kernel::trail::Literal::upper(x0, 0)
+        } else {
+            kernel::trail::Literal::lower(x0, 1)
+        };
+        assert!(matches!(
+            trail.push_decision(lit),
+            Ok(kernel::trail::TightenOutcome::Tightened)
+        ));
+        let before_len = trail.len();
+
+        let mut pol = policy::SymmetryPolicy::default();
+        pol.enabled = policy::Switch::On;
+        pol.lex = policy::Switch::On;
+        pol.orbital = policy::Switch::Off;
+        let branch = [super::BranchDecision {
+            column: 0,
+            branched_val: branch_val,
+            sibling_explored: false,
+        }];
+        let out = prop.propagate_trail(&pol, &mut trail, &branch, 1, None, &mut clk);
+        assert!(matches!(out, super::PropagationOutcome::Propagated { .. }));
+
+        let added = trail.entries().get(before_len..).unwrap_or(&[]);
+        assert!(
+            !added.is_empty(),
+            "expected symmetry propagation entry on trail"
+        );
+        for entry in added {
+            assert_eq!(entry.reason, kernel::trail::TrailReason::Symmetry);
+            assert_ne!(entry.reason, kernel::trail::TrailReason::Decision);
+        }
     }
 }

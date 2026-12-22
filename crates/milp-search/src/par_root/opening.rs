@@ -311,7 +311,9 @@ pub(super) fn run_opening_lp(
                         && best_safe_bound.is_none()
                     {
                         let cert_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-                        let sb = primary_lp.certify_stopped_bound(cert_rem, cancel, det_clock)?;
+                        let sb = certify_stopped_bound_with_budget(
+                            primary_lp, cert_rem, cancel, det_clock,
+                        )?;
                         let cert_clk = det_clock.take_delta();
                         let cert_sub = cert_clk.sub_ticks();
                         if cert_sub > 0 {
@@ -563,7 +565,9 @@ pub(super) fn run_opening_lp(
                         && best_safe_bound.is_none()
                     {
                         let cert_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-                        let sb = primary_lp.certify_stopped_bound(cert_rem, cancel, det_clock)?;
+                        let sb = certify_stopped_bound_with_budget(
+                            primary_lp, cert_rem, cancel, det_clock,
+                        )?;
                         let cert_clk = det_clock.take_delta();
                         let cert_sub = cert_clk.sub_ticks();
                         if cert_sub > 0 {
@@ -633,6 +637,24 @@ pub(super) fn run_opening_lp(
         best_reduced_costs,
         candidate_ray,
     })))
+}
+
+fn certify_stopped_bound_with_budget(
+    primary_lp: &mut session::LpSession,
+    cert_rem: Option<u64>,
+    cancel: Option<&clock::CancelToken>,
+    det_clock: &mut clock::DetClock,
+) -> Result<Option<milp_simplex::bound::Safe>, session::SessionError> {
+    if cert_rem == Some(0) {
+        let mut frame = det_clock.push_stop_frame_sub_ticks(0);
+        let res = primary_lp.certify_stopped_bound(cancel, frame.clock_mut());
+        let _ = frame.finish();
+        res
+    } else {
+        search::with_optional_stop_frame(det_clock, cert_rem, |active_clk| {
+            primary_lp.certify_stopped_bound(cancel, active_clk)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -797,5 +819,67 @@ mod tests {
             }
         ));
         assert_eq!(d_l1.lp_solves, 0);
+    }
+
+    #[test]
+    fn certify_stopped_bound_with_zero_remaining_uses_expired_stop_frame() {
+        let mut mb = builder::Builder::new();
+        let x = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).expect("x"))
+            .expect("x");
+        let y = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).expect("y"))
+            .expect("y");
+        mb.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("r0");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 2), (y, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = mb.build().expect("prob");
+        let mip_pol = policy::MipPolicy::default();
+
+        let make_stopped_lp = || {
+            let mut lp = session::LpSession::from_problem(&prob, mip_pol.lp_bridge).expect("lp");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, mip_pol.execution.family_weights());
+            let req = session::LpRequest::from_policy(&mip_pol.lp_bridge).with_budget(
+                policy::PositiveCount::const_new(1),
+                policy::DetBudget::from_ticks(8),
+            );
+            let _ = lp.solve(req, None, &mut clk).expect("solve");
+            (lp, clk)
+        };
+
+        let (mut lp_helper, mut clk_helper) = make_stopped_lp();
+        let (mut lp_direct, mut clk_direct) = make_stopped_lp();
+        let before_helper = clk_helper.spent_sub_ticks();
+        let before_direct = clk_direct.spent_sub_ticks();
+
+        let got = super::certify_stopped_bound_with_budget(
+            &mut lp_helper,
+            Some(0),
+            None,
+            &mut clk_helper,
+        )
+        .expect("helper");
+        let mut frame = clk_direct.push_stop_frame_sub_ticks(0);
+        let want = lp_direct
+            .certify_stopped_bound(None, frame.clock_mut())
+            .expect("direct");
+        let _ = frame.finish();
+
+        assert_eq!(got, want);
+        assert_eq!(
+            clk_helper.spent_sub_ticks().saturating_sub(before_helper),
+            clk_direct.spent_sub_ticks().saturating_sub(before_direct)
+        );
     }
 }

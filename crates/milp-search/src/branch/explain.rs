@@ -176,7 +176,8 @@ pub fn explain_trail_bound(
         kernel_trail::TrailReason::Decision
         | kernel_trail::TrailReason::Root
         | kernel_trail::TrailReason::Clause { .. }
-        | kernel_trail::TrailReason::ObjectiveCutoff { .. } => ExplainOutcome::Unexplainable,
+        | kernel_trail::TrailReason::ObjectiveCutoff { .. }
+        | kernel_trail::TrailReason::Symmetry => ExplainOutcome::Unexplainable,
     }
 }
 

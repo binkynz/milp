@@ -218,7 +218,7 @@ impl AutomorphismVerifier {
                 for con in cons {
                     freeze_work = freeze_work.saturating_add(1);
                     if let Some(c) = problem.constraints().get(con) {
-                        util::freeze_constraint_columns(c, &mut frozen_cols);
+                        util::freeze_constraint_columns(c, &mut frozen_cols)?;
                     }
                 }
             }
@@ -293,7 +293,7 @@ impl AutomorphismVerifier {
                         .map_err(|_| graph::GraphError::VertexOverflow(num_cols))?;
                     let key = CanonicalIndicator {
                         active_on: encode_active_on(ind.active_on()),
-                        mode: encode_mode(ind.mode()),
+                        mode: encode_mode(ind.mode())?,
                         literal: lit,
                         lower,
                         upper,
@@ -321,7 +321,8 @@ impl AutomorphismVerifier {
                     let cnt = cardinality_rows.entry(key).or_insert(0);
                     *cnt = cnt.saturating_add(1);
                 }
-                _ => {}
+                // Fail closed for future `#[non_exhaustive]` variants instead of skipping constraints.
+                _ => return Err(graph::GraphError::UnsupportedConstraintKind),
             }
         }
         if con_work > 0 {
@@ -617,12 +618,13 @@ const fn encode_active_on(active: problem::constraint::ActiveOn) -> u8 {
     }
 }
 
-const fn encode_mode(mode: problem::constraint::IndicatorMode) -> u8 {
+const fn encode_mode(mode: problem::constraint::IndicatorMode) -> Result<u8, graph::GraphError> {
     match mode {
-        problem::constraint::IndicatorMode::If => 0,
-        problem::constraint::IndicatorMode::OnlyIf => 1,
-        problem::constraint::IndicatorMode::Iff => 2,
-        _ => u8::MAX,
+        problem::constraint::IndicatorMode::If => Ok(0),
+        problem::constraint::IndicatorMode::OnlyIf => Ok(1),
+        problem::constraint::IndicatorMode::Iff => Ok(2),
+        // Fail closed for future `#[non_exhaustive]` variants instead of aliasing to a sentinel.
+        _ => Err(graph::GraphError::UnsupportedIndicatorMode),
     }
 }
 
@@ -700,6 +702,22 @@ mod tests {
         assert!(
             !verifier.verify(&swap, &mut clk),
             "swapping [0, +inf) with [0, BOUND_LIMIT] must be rejected"
+        );
+    }
+
+    #[test]
+    fn indicator_modes_encode_to_distinct_ok_tags() {
+        assert_eq!(
+            super::encode_mode(problem::constraint::IndicatorMode::If),
+            Ok(0)
+        );
+        assert_eq!(
+            super::encode_mode(problem::constraint::IndicatorMode::OnlyIf),
+            Ok(1)
+        );
+        assert_eq!(
+            super::encode_mode(problem::constraint::IndicatorMode::Iff),
+            Ok(2)
         );
     }
 }

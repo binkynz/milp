@@ -121,7 +121,7 @@ pub(crate) fn solve_pure_lp_with_held_levels(
         lp.activate_objective(active_level.slot())?;
     }
     if let Some(bas) = warm_basis {
-        let _ = lp.load_basis_or_adapt(bas);
+        let _ = crate::load_basis_or_cold(&mut lp, bas)?;
     }
 
     if let clock::CheckOutcome::Stop(reason) =
