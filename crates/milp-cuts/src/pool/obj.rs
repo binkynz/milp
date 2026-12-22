@@ -4,7 +4,6 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::problem::{self, column, objective};
-use milp_model::kernel::cut;
 
 pub(super) enum ObjectiveProjection {
     Dense {
@@ -77,21 +76,20 @@ pub(super) fn objective_vector(
 }
 
 pub(super) fn objective_parallelism(
-    cut: &cut::Cut,
+    cut_terms: &[(column::Id, i64)],
+    cut_norm: f64,
     obj: Option<&ObjectiveProjection>,
     work_ops: &mut u64,
 ) -> f64 {
     let Some(proj) = obj else {
         return 0.0;
     };
-    let cut_norm = cut.norm();
     if !cut_norm.is_finite() || cut_norm <= 0.0 {
         return 0.0;
     }
     let (dot, obj_norm) = match proj {
         ObjectiveProjection::Dense { coeffs, norm } => {
-            let d: f64 = cut
-                .terms()
+            let d: f64 = cut_terms
                 .iter()
                 .map(|&(col, coeff)| {
                     (coeff as f64) * coeffs.get(col.slot()).copied().unwrap_or(0.0)
@@ -100,7 +98,6 @@ pub(super) fn objective_parallelism(
             (d, *norm)
         }
         ObjectiveProjection::Sparse { terms, norm } => {
-            let cut_terms = cut.terms();
             let mut d = 0.0_f64;
             if terms.len() <= cut_terms.len().saturating_mul(4) {
                 *work_ops = work_ops.saturating_add(
@@ -113,18 +110,32 @@ pub(super) fn objective_parallelism(
                     )
                     .unwrap_or(1),
                 );
-                let mut i = 0_usize;
-                let mut j = 0_usize;
-                while let (Some(&(c_cut, a_cut)), Some(&(c_obj, a_obj))) =
-                    (cut_terms.get(i), terms.get(j))
+                if let (
+                    Some(&(c_first, _)),
+                    Some(&(c_last, _)),
+                    Some(&(o_first, _)),
+                    Some(&(o_last, _)),
+                ) = (
+                    cut_terms.first(),
+                    cut_terms.last(),
+                    terms.first(),
+                    terms.last(),
+                ) && c_last >= o_first
+                    && o_last >= c_first
                 {
-                    match c_cut.cmp(&c_obj) {
-                        Ordering::Less => i = i.saturating_add(1),
-                        Ordering::Greater => j = j.saturating_add(1),
-                        Ordering::Equal => {
-                            d += (a_cut as f64) * a_obj;
-                            i = i.saturating_add(1);
-                            j = j.saturating_add(1);
+                    let mut left = cut_terms;
+                    let mut right = terms.as_slice();
+                    while let (Some((&(c_cut, a_cut), l_rest)), Some((&(c_obj, a_obj), r_rest))) =
+                        (left.split_first(), right.split_first())
+                    {
+                        match c_cut.cmp(&c_obj) {
+                            Ordering::Less => left = l_rest,
+                            Ordering::Greater => right = r_rest,
+                            Ordering::Equal => {
+                                d += (a_cut as f64) * a_obj;
+                                left = l_rest;
+                                right = r_rest;
+                            }
                         }
                     }
                 }
@@ -144,4 +155,54 @@ pub(super) fn objective_parallelism(
     };
 
     (dot.abs() / (obj_norm * cut_norm)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, objective};
+
+    #[test]
+    fn sparse_objective_parallelism_handles_range_disjoint_and_overlap() {
+        let mut b = builder::Builder::new();
+        let n_cols = 64_usize;
+        let mut cols = Vec::with_capacity(n_cols);
+        for _ in 0..n_cols {
+            cols.push(b.add_integer(0, 10).expect("col"));
+        }
+        let c10 = *cols.get(10).expect("c10");
+        let c20 = *cols.get(20).expect("c20");
+        let c50 = *cols.get(50).expect("c50");
+        let c55 = *cols.get(55).expect("c55");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(c10, 3), (c20, 4)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut obj_ops = 0_u64;
+        let proj = super::objective_vector(&prob, None, &mut obj_ops);
+        assert!(matches!(
+            proj,
+            Some(super::ObjectiveProjection::Sparse { .. })
+        ));
+
+        // Range-disjoint cut: columns [50, 55] vs sparse objective [10, 20].
+        let disjoint_terms = [(c50, 3_i64), (c55, 4_i64)];
+        let mut disjoint_ops = 0_u64;
+        let disjoint_par =
+            super::objective_parallelism(&disjoint_terms, 5.0, proj.as_ref(), &mut disjoint_ops);
+        assert_eq!(disjoint_par.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(disjoint_ops, 1);
+
+        // Overlapping cut: shares c10 (coeff 3) and c20 (coeff 4) -> cos == 1.0.
+        let overlap_terms = [(c10, 3_i64), (c20, 4_i64)];
+        let mut overlap_ops = 0_u64;
+        let overlap_par =
+            super::objective_parallelism(&overlap_terms, 5.0, proj.as_ref(), &mut overlap_ops);
+        assert_eq!(overlap_par.to_bits(), 1.0_f64.to_bits());
+        assert_eq!(overlap_ops, 1);
+    }
 }
