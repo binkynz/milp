@@ -114,7 +114,8 @@ impl Presolve {
         let mut stopped_reason: Option<clock::StopReason> = None;
         let mut any_modification = false;
         let mut gates = RoundPassGates::default();
-        let mut pace = pacer::PresolvePacer::new(pacer::PacerConfig::from_policy(policy));
+        let mut pace =
+            pacer::PresolvePacer::new(pacer::PacerConfig::from_policy(policy, effort_base));
         let effort = policy.budget.effort_factor.get();
 
         for round_idx in 0..max_rounds {
@@ -263,6 +264,7 @@ impl Presolve {
             // 4. Clique/GUB/implication graph -> probing -> Tarjan SCC equivalence harvesting.
             let mut rerun_fast = false;
             if policy.structure.is_on()
+                && pace.expensive_passes_enabled()
                 && (round_idx == 0 || ws.dirty.binary_dirty)
                 && !clock::CancelToken::any_cancelled(cancel)
                 && !frame.is_expired()

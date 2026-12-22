@@ -545,4 +545,123 @@ mod tests {
         assert!(!progressed_tiny);
         assert!(frame.is_expired());
     }
+
+    #[test]
+    fn live_degree_memo_targeted_eviction_matches_full_recompute() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let x2 = b.add_integer(0, 10).expect("x2");
+        let x3 = b.add_integer(0, 10).expect("x3");
+        let x4 = b.add_integer(0, 10).expect("x4");
+        let x5 = b.add_integer(0, 10).expect("x5");
+        let y0 = b.add_continuous(0, 10).expect("y0");
+        let y1 = b.add_continuous(0, 10).expect("y1");
+        // Pivot row 0 touches x0, x1 with cancellation against row 1 (x0 + x1 + x2 <= 10).
+        b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::Equal(4), origin(1))
+            .expect("r0");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            domain::Range::AtMost(10),
+            origin(2),
+        )
+        .expect("r1");
+        // Row 2 mixes x0 with x3 (fill-in of x1 into row 2).
+        b.add_linear_domain(vec![(x0, 2), (x3, 1)], domain::Range::AtMost(12), origin(3))
+            .expect("r2");
+        // Disjoint rows touching x4, x5, y0, y1 whose cached degrees must remain exact.
+        b.add_linear_domain(vec![(x4, 1), (x5, 1)], domain::Range::AtMost(8), origin(4))
+            .expect("r3");
+        // Continuous scaled pivot row touching y0, y1.
+        b.add_linear_domain(vec![(y0, 2), (y1, -1)], domain::Range::Equal(1), origin(5))
+            .expect("r4");
+        b.add_linear_domain(vec![(y0, 3), (x4, 1)], domain::Range::AtMost(20), origin(6))
+            .expect("r5");
+        b.objective(vec![
+            (x0, 1),
+            (x1, 1),
+            (x2, 1),
+            (x3, 1),
+            (x4, 1),
+            (x5, 1),
+            (y0, 2),
+            (y1, 1),
+        ])
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut memo = crate::reduce::subst::LiveDegreeMemo::new();
+        let n = ws.cols.boxes.len();
+        for idx in 0..n {
+            let slot = u32::try_from(idx).expect("slot");
+            assert_eq!(
+                memo.degree(&ws, idx, slot),
+                crate::reduce::subst::live_degree(&ws, idx, slot)
+            );
+        }
+
+        // Apply equality substitution on r0 (with cancellation in r1 and fill-in in r2).
+        let r0_id = ws.form.rows.first().expect("r0").orig_id;
+        let f0 = working::Formula {
+            column: u32::try_from(x0.slot()).expect("x0"),
+            denom: 1,
+            rhs: 4,
+            terms: vec![(u32::try_from(x1.slot()).expect("x1"), -1)],
+        };
+        let mut rewritten = Vec::new();
+        assert!(
+            crate::reduce::subst::apply::apply_formula_substitution_tracking(
+                &mut ws,
+                0,
+                r0_id,
+                f0.clone(),
+                crate::reduce::subst::SubstitutionRecordKind::Equality,
+                &mut rewritten,
+                &mut clk,
+            )
+            .expect("subst r0")
+        );
+        memo.invalidate_formula(&f0);
+        for idx in 0..n {
+            let slot = u32::try_from(idx).expect("slot");
+            assert_eq!(
+                memo.degree(&ws, idx, slot),
+                crate::reduce::subst::live_degree(&ws, idx, slot),
+                "parity mismatch after r0 subst for col {idx}"
+            );
+        }
+
+        // Apply scaled continuous substitution on r4.
+        let r4_id = ws.form.rows.get(4).expect("r4").orig_id;
+        let f4 = working::Formula {
+            column: u32::try_from(y0.slot()).expect("y0"),
+            denom: 2,
+            rhs: 1,
+            terms: vec![(u32::try_from(y1.slot()).expect("y1"), 1)],
+        };
+        rewritten.clear();
+        assert!(
+            crate::reduce::subst::apply::apply_formula_substitution_tracking(
+                &mut ws,
+                4,
+                r4_id,
+                f4.clone(),
+                crate::reduce::subst::SubstitutionRecordKind::Equality,
+                &mut rewritten,
+                &mut clk,
+            )
+            .expect("subst r4")
+        );
+        memo.invalidate_formula(&f4);
+        for idx in 0..n {
+            let slot = u32::try_from(idx).expect("slot");
+            assert_eq!(
+                memo.degree(&ws, idx, slot),
+                crate::reduce::subst::live_degree(&ws, idx, slot),
+                "parity mismatch after r4 subst for col {idx}"
+            );
+        }
+    }
 }

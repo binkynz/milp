@@ -13,8 +13,15 @@ use super::{clique, working};
 
 /// Conservative cap on consecutive implication-only rounds lacking structural removals.
 const DEFAULT_MAX_IMPLICATION_ONLY_ROUNDS: usize = 2;
+/// Fixed-point numerator scale (`2^40`) for exact `u128` yield-per-work tracking.
+const YIELD_RATE_SCALE: u128 = 1_u128 << 40;
+/// Model-local floor (`4,096 WU`) before yield-per-work gating activates.
+const DEFAULT_MIN_WORK_FOR_YIELD_SUB_TICKS: u64 = 4_194_304;
+/// Marginal yield-per-work ratio (per-mille of smoothed baseline) below which
+/// expensive passes are gated for the following round (`150` = 15%).
+const DEFAULT_EXPENSIVE_GATE_PER_MILLE: u64 = 150;
 
-/// Configuration governing [`PresolvePacer`] stopping thresholds.
+/// Configuration governing [`PresolvePacer`] stopping and expensive-pass gating thresholds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PacerConfig {
     /// Minimum completed rounds before tail-yield stopping activates.
@@ -23,16 +30,25 @@ pub(super) struct PacerConfig {
     pub least_removed_per_mille: usize,
     /// Maximum consecutive rounds kept alive purely by implication credits.
     pub max_implication_only_rounds: usize,
+    /// Model-local sub-tick floor per round before yield-per-work gating activates.
+    pub min_work_for_yield_sub_ticks: u64,
+    /// Marginal yield-per-work ratio (per-mille of smoothed baseline) below which
+    /// expensive structural passes are gated for the next round.
+    pub expensive_gate_per_mille: u64,
 }
 
 impl PacerConfig {
-    /// Builds conservative defaults matching [`policy::PresolvePolicy`].
+    /// Builds conservative defaults matching [`policy::PresolvePolicy`] and model-local `effort_base`.
     #[must_use]
-    pub(super) fn from_policy(policy: policy::PresolvePolicy) -> Self {
+    pub(super) fn from_policy(policy: policy::PresolvePolicy, effort_base: u64) -> Self {
         Self {
             min_rounds_before_least: policy.budget.min_rounds_before_least.as_usize(),
             least_removed_per_mille: policy.budget.least_removed_per_mille.get() as usize,
             max_implication_only_rounds: DEFAULT_MAX_IMPLICATION_ONLY_ROUNDS,
+            min_work_for_yield_sub_ticks: effort_base
+                .saturating_mul(1_024)
+                .max(DEFAULT_MIN_WORK_FOR_YIELD_SUB_TICKS),
+            expensive_gate_per_mille: DEFAULT_EXPENSIVE_GATE_PER_MILLE,
         }
     }
 }
@@ -125,6 +141,8 @@ pub(super) struct RoundProgress {
     pub removed_cols_per_mille: usize,
     /// Deterministic sub-ticks elapsed during this round via [`clock::ClockView`].
     pub elapsed_sub_ticks: u64,
+    /// Whether expensive structural passes remain enabled for the next round.
+    pub allow_expensive_next: bool,
     /// Continuation or stop recommendation.
     pub decision: PaceDecision,
 }
@@ -140,11 +158,23 @@ impl RoundProgress {
     }
 }
 
+/// Exact fixed-point credits-per-sub-tick ratio scaled by [`YIELD_RATE_SCALE`].
+const fn yield_rate_q(credits: usize, elapsed_sub_ticks: u64) -> u128 {
+    let work = if elapsed_sub_ticks == 0 {
+        1_u128
+    } else {
+        elapsed_sub_ticks as u128
+    };
+    (credits as u128).saturating_mul(YIELD_RATE_SCALE) / work
+}
+
 /// Tracks multi-round presolve yield using [`clock::ClockView`] exclusively.
 #[derive(Clone, Debug)]
 pub(super) struct PresolvePacer {
     config: PacerConfig,
     implication_streak: usize,
+    ema_yield_q: u128,
+    expensive_gated: bool,
 }
 
 impl PresolvePacer {
@@ -154,7 +184,15 @@ impl PresolvePacer {
         Self {
             config,
             implication_streak: 0,
+            ema_yield_q: 0,
+            expensive_gated: false,
         }
+    }
+
+    /// Returns `true` when expensive structural passes are permitted in the current round.
+    #[must_use]
+    pub(super) const fn expensive_passes_enabled(&self) -> bool {
+        !self.expensive_gated
     }
 
     /// Evaluates one completed round from `before` to `after` after `completed_rounds` rounds.
@@ -201,21 +239,51 @@ impl PresolvePacer {
             || removed_cols_per_mille >= self.config.least_removed_per_mille;
         let has_model_progress =
             removed_nnz > 0 || removed_cols > 0 || records_added > 0 || tightening_credits > 0;
+        let total_credits = removed_nnz
+            .saturating_add(removed_cols.saturating_mul(4))
+            .saturating_add(tightening_credits)
+            .saturating_add(implication_credits)
+            .max(records_added);
+
+        let mut allow_expensive_next = !self.expensive_gated;
+        if elapsed_sub_ticks >= self.config.min_work_for_yield_sub_ticks {
+            let rate_q = yield_rate_q(total_credits, elapsed_sub_ticks);
+            if self.ema_yield_q == 0 {
+                if rate_q > 0 {
+                    self.ema_yield_q = rate_q;
+                }
+            } else {
+                let gate_thresh = self
+                    .ema_yield_q
+                    .saturating_mul(u128::from(self.config.expensive_gate_per_mille))
+                    / 1_000;
+                allow_expensive_next = structural_hit || rate_q >= gate_thresh;
+                self.ema_yield_q = self.ema_yield_q.saturating_add(rate_q) / 2;
+            }
+        }
 
         let decision = if !has_model_progress && implication_credits == 0 {
             self.implication_streak = 0;
+            self.expensive_gated = true;
             PaceDecision::Stop(PaceStopReason::NoProgress)
         } else if completed_rounds < self.config.min_rounds_before_least || structural_hit {
             self.implication_streak = 0;
+            self.expensive_gated = if structural_hit {
+                false
+            } else {
+                !allow_expensive_next
+            };
             PaceDecision::Continue
         } else if implication_credits > 0
             && self.config.least_removed_per_mille < 1_000
             && self.implication_streak < self.config.max_implication_only_rounds
         {
             self.implication_streak = self.implication_streak.saturating_add(1);
+            self.expensive_gated = !allow_expensive_next;
             PaceDecision::Continue
         } else {
             self.implication_streak = 0;
+            self.expensive_gated = true;
             PaceDecision::Stop(PaceStopReason::TailYield)
         };
 
@@ -228,6 +296,7 @@ impl PresolvePacer {
             removed_nnz_per_mille,
             removed_cols_per_mille,
             elapsed_sub_ticks,
+            allow_expensive_next: !self.expensive_gated,
             decision,
         }
     }
@@ -242,6 +311,8 @@ mod tests {
             min_rounds_before_least: 1,
             least_removed_per_mille: 5,
             max_implication_only_rounds: 2,
+            min_work_for_yield_sub_ticks: super::DEFAULT_MIN_WORK_FOR_YIELD_SUB_TICKS,
+            expensive_gate_per_mille: super::DEFAULT_EXPENSIVE_GATE_PER_MILLE,
         }
     }
 
@@ -334,5 +405,111 @@ mod tests {
 
         assert_eq!(run_trace(10_000), run_trace(1_000_000));
         assert_eq!(run_trace(1_000_000), run_trace(u64::MAX / 2));
+    }
+
+    #[test]
+    fn productive_round_two_after_high_yield_round_one_gates_then_recovers() {
+        let mut pacer = super::PresolvePacer::new(super::PacerConfig {
+            min_rounds_before_least: 1,
+            least_removed_per_mille: 50,
+            max_implication_only_rounds: 2,
+            min_work_for_yield_sub_ticks: super::DEFAULT_MIN_WORK_FOR_YIELD_SUB_TICKS,
+            expensive_gate_per_mille: super::DEFAULT_EXPENSIVE_GATE_PER_MILLE,
+        });
+        let r0 = super::RoundSnapshot {
+            live_nnz: 100_000,
+            live_cols: 10_000,
+            spent_sub_ticks: 0,
+            ..super::RoundSnapshot::default()
+        };
+        // Round 1: high yield establishes a high EMA baseline.
+        let r1 = super::RoundSnapshot {
+            live_nnz: 94_000,
+            live_cols: 9_800,
+            implications: 1_000,
+            spent_sub_ticks: 100_000 * 1_024,
+            ..r0
+        };
+        assert_eq!(
+            pacer.finish_round(1, r0, r1).decision,
+            super::PaceDecision::Continue
+        );
+        // Round 2: heavy marginal-yield round with new implications gates expensive passes but continues.
+        let r2 = super::RoundSnapshot {
+            implications: 1_002,
+            spent_sub_ticks: 200_000 * 1_024,
+            ..r1
+        };
+        let p2 = pacer.finish_round(2, r1, r2);
+        assert_eq!(p2.decision, super::PaceDecision::Continue);
+        assert!(!p2.allow_expensive_next);
+        assert!(!pacer.expensive_passes_enabled());
+        // Round 3: productive follow-up cascade clears the gate and restores expensive passes.
+        let r3 = super::RoundSnapshot {
+            live_nnz: 88_000,
+            live_cols: 9_500,
+            spent_sub_ticks: 250_000 * 1_024,
+            ..r2
+        };
+        let p3 = pacer.finish_round(3, r2, r3);
+        assert_eq!(p3.decision, super::PaceDecision::Continue);
+        assert!(p3.allow_expensive_next);
+        assert!(pacer.expensive_passes_enabled());
+    }
+
+    #[test]
+    fn expensive_gated_persists_across_short_rounds_until_full_work_clears_gate() {
+        let mut pacer = super::PresolvePacer::new(super::PacerConfig {
+            min_rounds_before_least: 5,
+            least_removed_per_mille: 50,
+            max_implication_only_rounds: 2,
+            min_work_for_yield_sub_ticks: 4_194_304,
+            expensive_gate_per_mille: 150,
+        });
+        let r0 = super::RoundSnapshot {
+            live_nnz: 100_000,
+            live_cols: 10_000,
+            spent_sub_ticks: 0,
+            ..super::RoundSnapshot::default()
+        };
+        // Round 1: high yield seeds EMA.
+        let r1 = super::RoundSnapshot {
+            live_nnz: 94_000,
+            live_cols: 9_800,
+            spent_sub_ticks: 100_000 * 1_024,
+            ..r0
+        };
+        assert!(pacer.finish_round(1, r0, r1).allow_expensive_next);
+        // Round 2: marginal full-work round gates expensive passes.
+        let r2 = super::RoundSnapshot {
+            live_nnz: 93_600,
+            live_cols: 9_790,
+            spent_sub_ticks: 150_000 * 1_024,
+            ..r1
+        };
+        let p2 = pacer.finish_round(2, r1, r2);
+        assert_eq!(p2.decision, super::PaceDecision::Continue);
+        assert!(!p2.allow_expensive_next);
+        assert!(!pacer.expensive_passes_enabled());
+        // Round 3: short non-structural round must NOT clear expensive_gated.
+        let r3 = super::RoundSnapshot {
+            bounds_tightened: 2,
+            spent_sub_ticks: r2.spent_sub_ticks + 1_024,
+            ..r2
+        };
+        let p3 = pacer.finish_round(3, r2, r3);
+        assert_eq!(p3.decision, super::PaceDecision::Continue);
+        assert!(!p3.allow_expensive_next);
+        assert!(!pacer.expensive_passes_enabled());
+        // Round 4: full-work round clearing gate_thresh restores expensive passes.
+        let r4 = super::RoundSnapshot {
+            bounds_tightened: 1_000,
+            spent_sub_ticks: r3.spent_sub_ticks + 10_000 * 1_024,
+            ..r3
+        };
+        let p4 = pacer.finish_round(4, r3, r4);
+        assert_eq!(p4.decision, super::PaceDecision::Continue);
+        assert!(p4.allow_expensive_next);
+        assert!(pacer.expensive_passes_enabled());
     }
 }

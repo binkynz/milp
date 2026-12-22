@@ -66,26 +66,24 @@ pub(crate) fn merge_parallel_cols(
         }
         let is_int = matches!(kind, problem::column::Integrality::Integer);
 
-        let mut row_profile = Vec::new();
-        if let Some(inc) = ws.inc.row_inc.get(idx) {
-            let col_entries = live_by_col.get(idx).map_or(&[][..], Vec::as_slice);
-            for &r_idx in inc {
-                if let Some(row) = ws.form.rows.get(r_idx)
-                    && let Ok(pos) = col_entries.binary_search_by_key(&r_idx, |&(r, _)| r)
-                    && let Some(&(_, coeff)) = col_entries.get(pos)
-                {
-                    if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
-                        row_profile.clear();
-                        break;
-                    }
-                    row_profile.push((r_idx, coeff));
-                }
-            }
-        }
-        if row_profile.is_empty() {
+        let col_entries = live_by_col.get(idx).map_or(&[][..], Vec::as_slice);
+        if col_entries.is_empty() {
             continue;
         }
-        row_profile.sort_unstable();
+        let mut blocked = false;
+        let mut row_profile = Vec::with_capacity(col_entries.len());
+        for &(r_idx, coeff) in col_entries {
+            if let Some(row) = ws.form.rows.get(r_idx) {
+                if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
+                    blocked = true;
+                    break;
+                }
+                row_profile.push((r_idx, coeff));
+            }
+        }
+        if blocked || row_profile.is_empty() {
+            continue;
+        }
         clock.record(
             clock::CounterFamily::Detection,
             u64::try_from(row_profile.len()).unwrap_or(u64::MAX),
