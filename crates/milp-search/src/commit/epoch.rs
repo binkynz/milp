@@ -6,6 +6,7 @@ use std::sync::Arc;
 use milp_cert as cert;
 use milp_core::clock;
 use milp_core::problem;
+use milp_exact::number;
 use milp_heur::{self as heur, scheduler};
 use milp_model::kernel::{estimate, metrics};
 use milp_model::policy;
@@ -368,7 +369,11 @@ pub(crate) fn commit_barrier_epoch(
         .end_barrier(targets.global_clock.cumulative_sub_ticks(), &frontier);
     targets.global_metrics.record_tree_progress(progress);
 
-    let mut candidate_lb = coord.tree.frontier.min_dual_bound();
+    let mut candidate_lb = if coord.has_unproved_leaf_closure() {
+        None
+    } else {
+        min_open_dual_bound(coord)
+    };
     if coord.tree.frontier.is_empty()
         && coord.tree.paused_tasks.is_empty()
         && !coord.has_unproved_leaf_closure()
@@ -419,20 +424,44 @@ pub(crate) fn commit_barrier_epoch(
     })
 }
 
+/// Computes the exact minimum lower bound across all open nodes (`frontier` and `paused_tasks`).
+/// Returns `None` if no open nodes exist or if any open node lacks a verified lower bound.
+/// Returns the exact minimum lower bound across `frontier ∪ paused_tasks`, or `None` when
+/// no open nodes remain or any open node lacks a dual bound.
+///
+/// Excludes closed `Unproved` leaves; callers must check `coord.has_unproved_leaf_closure()`
+/// before raising the global dual bound.
+fn min_open_dual_bound(coord: &super::CoordinatorState) -> Option<number::Rational> {
+    let mut min_lb = if coord.tree.frontier.is_empty() {
+        None
+    } else {
+        Some(coord.tree.frontier.min_dual_bound()?)
+    };
+    for paused in &coord.tree.paused_tasks {
+        let lb = paused.node.bound.lower.as_ref()?;
+        if min_lb.as_ref().is_none_or(|cur| lb < cur) {
+            min_lb = Some(lb.clone());
+        }
+    }
+    min_lb
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::problem::{builder, objective};
-    use milp_core::{clock, domain};
+    use milp_core::problem::{self, builder, objective};
+    use milp_core::{clock, domain, space};
     use milp_cuts::pool;
+    use milp_exact::number;
     use milp_heur::scheduler;
-    use milp_model::kernel::{cut, cut_proof, metrics};
+    use milp_model::kernel::{cut, cut_proof, estimate, metrics};
     use milp_model::policy;
 
     use crate as search;
     use crate::branch::{eval, reduced_costs, state, store, worker};
     use crate::commit;
+    use crate::epoch;
     use crate::node_tasks::{self, snapshot};
 
     struct NoopObserver;
@@ -607,6 +636,186 @@ mod tests {
                 ],
             ),
             1
+        );
+    }
+
+    #[test]
+    fn commit_dual_bound_includes_paused_tasks() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_linear_domain(
+            vec![(x0, 1)],
+            domain::Range::AtLeast(0),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        let make_node = |id: u64, lb: Option<i64>| {
+            let mut node = store::StoredNode::root(space::node::NodeId::new(0, id), 0);
+            node.bound.lower = lb.map(number::Rational::from);
+            node
+        };
+        let make_paused = |id: u64, lb: Option<i64>| {
+            let node = make_node(id, lb);
+            epoch::PausedNodeRecord {
+                task: store::PausedTask::new(
+                    clock::WorkerId::new(0),
+                    node.id,
+                    node.bound.lower.clone(),
+                    node.tree.depth,
+                    0,
+                    store::PausedTaskKind::NodeLp,
+                ),
+                node,
+            }
+        };
+        let run_commit = |frontier_lbs: &[Option<i64>],
+                          paused_lbs: &[Option<i64>],
+                          prev_lb: Option<i64>,
+                          leaf_proof: eval::LeafClosureProof| {
+            let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+            for (i, lb) in frontier_lbs.iter().enumerate() {
+                frontier.push(make_node(u64::try_from(i + 1).expect("id"), *lb));
+            }
+            let mut coord = super::super::CoordinatorState::new(super::super::CoordinatorInit {
+                mip_policy: mip,
+                frontier,
+                cut_pool: pool::CutPool::with_capacity(4),
+                fixings: reduced_costs::GlobalFixingTable::new(),
+                incumbent: None,
+                incumbent_kernel_pool: Vec::new(),
+                best_dual_bound: prev_lb.map(number::Rational::from),
+                held_limits: Vec::new(),
+                root_primals: None,
+            });
+            for (i, lb) in paused_lbs.iter().enumerate() {
+                coord
+                    .tree
+                    .paused_tasks
+                    .push(make_paused(u64::try_from(100 + i).expect("id"), *lb));
+            }
+            let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+            let mut metrics = metrics::Metrics::new();
+            let mut heur_scheduler = scheduler::HeurScheduler::default();
+            let mut obs = NoopObserver;
+            let worker = node_tasks::WorkerTaskResult {
+                worker_id: clock::WorkerId::new(0),
+                epoch_delta: crate::branch::worker::WorkerEpochDelta::default(),
+                tree: node_tasks::snapshot::WorkerTreeOutput {
+                    spawned: Vec::new(),
+                    paused_task: None,
+                    tree_delta: estimate::TreeDelta::default(),
+                },
+                primal: node_tasks::snapshot::WorkerPrimalOutput {
+                    candidates: Vec::new(),
+                    heur_delta: scheduler::SchedulerDelta::new(),
+                    last_primals: None,
+                    frac_snapshot: None,
+                },
+                separated_cuts: Vec::new(),
+                leaf_closure_proof: leaf_proof,
+                clock_delta: clock::ClockDelta::zero(clock::WorkerId::new(0)),
+                #[cfg(feature = "vipr")]
+                vipr_fragment: None,
+            };
+            super::commit_barrier_epoch(
+                &mut coord,
+                &ctx,
+                &mip,
+                vec![worker],
+                super::CommitTargets {
+                    global_clock: &mut gclk,
+                    global_metrics: &mut metrics,
+                    heur_scheduler: &mut heur_scheduler,
+                    #[cfg(feature = "vipr")]
+                    vipr_rec: None,
+                    observer: &mut obs,
+                },
+            )
+            .expect("commit");
+            coord.primal_dual.best_dual_bound
+        };
+
+        // 1. Paused task below all frontier nodes prevents raising dual bound past the paused task.
+        assert_eq!(
+            run_commit(
+                &[Some(50), Some(60)],
+                &[Some(10)],
+                Some(10),
+                eval::LeafClosureProof::Proven
+            ),
+            Some(number::Rational::from(10_i64))
+        );
+        // 2. Paused task above previous bound but below frontier min raises only to the paused bound.
+        assert_eq!(
+            run_commit(
+                &[Some(50), Some(60)],
+                &[Some(25)],
+                Some(10),
+                eval::LeafClosureProof::Proven
+            ),
+            Some(number::Rational::from(25_i64))
+        );
+        // 3. Unbounded paused task prevents raising dual bound to frontier min.
+        assert_eq!(
+            run_commit(
+                &[Some(50), Some(60)],
+                &[None],
+                Some(10),
+                eval::LeafClosureProof::Proven
+            ),
+            Some(number::Rational::from(10_i64))
+        );
+        // 4. Empty frontier with bounded paused task raises to paused task min.
+        assert_eq!(
+            run_commit(
+                &[],
+                &[Some(30), Some(40)],
+                Some(10),
+                eval::LeafClosureProof::Proven
+            ),
+            Some(number::Rational::from(30_i64))
+        );
+        // 5. Empty frontier with unbounded paused task leaves dual bound unchanged.
+        assert_eq!(
+            run_commit(
+                &[],
+                &[Some(30), None],
+                Some(10),
+                eval::LeafClosureProof::Proven
+            ),
+            Some(number::Rational::from(10_i64))
+        );
+        // 6. Unbounded frontier node prevents raising dual bound to paused task min.
+        assert_eq!(
+            run_commit(
+                &[None, Some(50)],
+                &[Some(25)],
+                Some(10),
+                eval::LeafClosureProof::Proven
+            ),
+            Some(number::Rational::from(10_i64))
+        );
+        // 7. Unproved leaf closure freezes dual bound even with bounded paused task and empty frontier.
+        assert_eq!(
+            run_commit(&[], &[Some(30)], Some(10), eval::LeafClosureProof::Unproved),
+            Some(number::Rational::from(10_i64))
+        );
+        // 8. Unproved leaf closure freezes dual bound even with bounded frontier and no paused tasks.
+        assert_eq!(
+            run_commit(&[Some(50)], &[], Some(10), eval::LeafClosureProof::Unproved),
+            Some(number::Rational::from(10_i64))
         );
     }
 }
