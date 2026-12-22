@@ -354,32 +354,176 @@ fn sign_and_sub_scaled_den_cover_zero_unit_and_extreme_i64_costs() {
 
     for &(c, prod, expected_sign) in cases {
         let exact = num_bigint::BigInt::from(c) * &y_den - prod;
-        let sub_val = super::dual::sub_from_scaled_den(c, &y_den, prod.clone());
-        let sign_val = super::dual::sign_of_scaled_den_sub(c, &y_den, prod);
-        assert_eq!(sub_val, exact, "c={c}, prod={prod}");
-        assert_eq!(sign_val, expected_sign, "c={c}, prod={prod}");
         assert_eq!(super::SignClass::of_big(&exact), expected_sign);
+        let col = [super::ActiveCol {
+            lower: 0,
+            upper: 10,
+            free_lower: super::SideFreedom::Bounded,
+            free_upper: super::SideFreedom::Bounded,
+        }];
+        let terms = [(0_usize, 1_i64)];
+        let (row_status, row_lo, row_hi, row_fl, row_fu) = if prod.sign() == num_bigint::Sign::Minus
+        {
+            (
+                simplex_snapshot::Status::Upper,
+                -10,
+                0,
+                super::SideFreedom::Free,
+                super::SideFreedom::Bounded,
+            )
+        } else {
+            (
+                simplex_snapshot::Status::Lower,
+                0,
+                10,
+                super::SideFreedom::Bounded,
+                super::SideFreedom::Free,
+            )
+        };
+        let rows = [super::RowInfo {
+            terms: &terms,
+            range: Some(domain::Range::AtLeast(0)),
+            box_lower: row_lo,
+            box_upper: row_hi,
+            free_lower: row_fl,
+            free_upper: row_fu,
+        }];
+        let costs_min = [c];
+        let col_status = match expected_sign {
+            super::SignClass::Zero => simplex_snapshot::Status::Basic,
+            super::SignClass::Positive => simplex_snapshot::Status::Lower,
+            super::SignClass::Negative => simplex_snapshot::Status::Upper,
+        };
+        let col_statuses = [col_status];
+        let row_statuses = [row_status];
+        let col_to_basic = [if matches!(expected_sign, super::SignClass::Zero) {
+            0_u32
+        } else {
+            u32::MAX
+        }];
+        let nonbasic_rows = [0_u32];
+        let y_nums = [prod.clone()];
+        let ctx_yes = super::EvalContext {
+            cols: &col,
+            rows: &rows,
+            costs_min: &costs_min,
+            offset_min: 0,
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+            col_to_basic: &col_to_basic,
+            nonbasic_rows: &nonbasic_rows,
+            need_duals: super::NeedDuals::Yes,
+        };
+        let got_yes = super::dual::verify_duals_big_deferred(&ctx_yes, &y_nums, &y_den)
+            .expect("sign/sub exact case must verify in Yes mode");
+        let super::dual::DeferredDuals::Big { rc_nums, .. } = got_yes else {
+            panic!("expected Big deferred duals");
+        };
+        let rc_big = match rc_nums.first().expect("rc entry") {
+            super::dual::RcEntry::Zero => num_bigint::BigInt::from(0_i64),
+            super::dual::RcEntry::Unperturbed(u) => num_bigint::BigInt::from(*u) * &y_den,
+            super::dual::RcEntry::Scaled(v) => v.clone(),
+        };
+        assert_eq!(rc_big, exact, "c={c}, prod={prod}");
+
+        let ctx_scaled = super::EvalContext {
+            need_duals: super::NeedDuals::ScaledOnly,
+            ..ctx_yes
+        };
+        assert_eq!(
+            super::dual::verify_duals_big_deferred(&ctx_scaled, &y_nums, &y_den),
+            Some(super::dual::DeferredDuals::VerifiedOnly),
+            "ScaledOnly c={c}, prod={prod}"
+        );
+        // Flipping to the opposite nonbasic side must reject non-zero reduced costs.
+        if !matches!(expected_sign, super::SignClass::Zero) {
+            let bad_col_statuses = [match expected_sign {
+                super::SignClass::Positive => simplex_snapshot::Status::Upper,
+                super::SignClass::Negative => simplex_snapshot::Status::Lower,
+                super::SignClass::Zero => simplex_snapshot::Status::Basic,
+            }];
+            let ctx_bad = super::EvalContext {
+                col_statuses: &bad_col_statuses,
+                ..ctx_scaled
+            };
+            assert!(
+                super::dual::verify_duals_big_deferred(&ctx_bad, &y_nums, &y_den).is_none(),
+                "ScaledOnly reject c={c}, prod={prod}"
+            );
+        }
     }
 
     // Exact boundary cases for i64::MIN and i64::MAX where prod == c * y_den.
-    let min_exact = num_bigint::BigInt::from(i64::MIN) * &y_den;
-    assert_eq!(
-        super::dual::sign_of_scaled_den_sub(i64::MIN, &y_den, &min_exact),
-        super::SignClass::Zero
-    );
-    assert_eq!(
-        super::dual::sub_from_scaled_den(i64::MIN, &y_den, min_exact),
-        zero
-    );
-    let max_exact = num_bigint::BigInt::from(i64::MAX) * &y_den;
-    assert_eq!(
-        super::dual::sign_of_scaled_den_sub(i64::MAX, &y_den, &max_exact),
-        super::SignClass::Zero
-    );
-    assert_eq!(
-        super::dual::sub_from_scaled_den(i64::MAX, &y_den, max_exact),
-        zero
-    );
+    for (c, prod) in [
+        (i64::MIN, num_bigint::BigInt::from(i64::MIN) * &y_den),
+        (i64::MAX, num_bigint::BigInt::from(i64::MAX) * &y_den),
+    ] {
+        let col = [super::ActiveCol {
+            lower: 0,
+            upper: 10,
+            free_lower: super::SideFreedom::Bounded,
+            free_upper: super::SideFreedom::Bounded,
+        }];
+        let terms = [(0_usize, 1_i64)];
+        let (row_status, row_lo, row_hi, row_fl, row_fu) = if c < 0 {
+            (
+                simplex_snapshot::Status::Upper,
+                -10,
+                0,
+                super::SideFreedom::Free,
+                super::SideFreedom::Bounded,
+            )
+        } else {
+            (
+                simplex_snapshot::Status::Lower,
+                0,
+                10,
+                super::SideFreedom::Bounded,
+                super::SideFreedom::Free,
+            )
+        };
+        let rows = [super::RowInfo {
+            terms: &terms,
+            range: Some(domain::Range::AtLeast(0)),
+            box_lower: row_lo,
+            box_upper: row_hi,
+            free_lower: row_fl,
+            free_upper: row_fu,
+        }];
+        let costs_min = [c];
+        let col_statuses = [simplex_snapshot::Status::Basic];
+        let row_statuses = [row_status];
+        let col_to_basic = [0_u32];
+        let nonbasic_rows = [0_u32];
+        let y_nums = [prod];
+        let ctx_scaled = super::EvalContext {
+            cols: &col,
+            rows: &rows,
+            costs_min: &costs_min,
+            offset_min: 0,
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+            col_to_basic: &col_to_basic,
+            nonbasic_rows: &nonbasic_rows,
+            need_duals: super::NeedDuals::ScaledOnly,
+        };
+        assert_eq!(
+            super::dual::verify_duals_big_deferred(&ctx_scaled, &y_nums, &y_den),
+            Some(super::dual::DeferredDuals::VerifiedOnly),
+            "exact zero boundary c={c}"
+        );
+        let ctx_yes = super::EvalContext {
+            need_duals: super::NeedDuals::Yes,
+            ..ctx_scaled
+        };
+        let super::dual::DeferredDuals::Big { rc_nums, .. } =
+            super::dual::verify_duals_big_deferred(&ctx_yes, &y_nums, &y_den)
+                .expect("exact zero boundary in Yes mode")
+        else {
+            panic!("expected Big deferred duals");
+        };
+        assert_eq!(rc_nums, vec![super::dual::RcEntry::Zero], "boundary c={c}");
+    }
 }
 
 #[test]

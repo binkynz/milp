@@ -1,6 +1,8 @@
 //! Exact `i128` fast-path and `BigInt` fallback dual feasibility, reduced-cost sign checks,
 //! and certified weak-duality bound evaluation.
 
+mod acc;
+
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::{number, rational};
@@ -374,7 +376,7 @@ fn verify_duals_and_bound_i128(
 fn compute_at_y_big(
     ctx: &super::EvalContext<'_>,
     y_n_nums: &[num_bigint::BigInt],
-) -> Option<Vec<num_bigint::BigInt>> {
+) -> Option<Vec<acc::SplitAcc>> {
     for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
         let r_idx = usize::try_from(r_slot).ok()?;
         let row = ctx.rows.get(r_idx)?;
@@ -384,70 +386,24 @@ fn compute_at_y_big(
         }
     }
 
-    let mut at_y: Vec<num_bigint::BigInt> = vec![num_bigint::BigInt::zero(); ctx.cols.len()];
+    let mut at_y = vec![acc::SplitAcc::default(); ctx.cols.len()];
+    let mut y_limbs = Vec::new();
     for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
         if y.is_zero() {
             continue;
         }
         let r_idx = usize::try_from(r_slot).ok()?;
         let row = ctx.rows.get(r_idx)?;
+        let y_neg = y.is_negative();
+        y_limbs.clear();
+        y_limbs.extend(y.magnitude().iter_u64_digits());
         for &(c_idx, coeff) in row.terms {
-            let acc = at_y.get_mut(c_idx)?;
-            super::add_mul_i64(acc, y, coeff);
+            let slot = at_y.get_mut(c_idx)?;
+            slot.add_mul_u64_slice_i64(&y_limbs, y_neg, coeff);
         }
     }
 
     Some(at_y)
-}
-
-#[inline]
-pub(super) fn sub_from_scaled_den(
-    c: i64,
-    y_den: &num_bigint::BigInt,
-    prod: num_bigint::BigInt,
-) -> num_bigint::BigInt {
-    match c {
-        0 => -prod,
-        1 => y_den - prod,
-        -1 => -(y_den + prod),
-        _ => num_bigint::BigInt::from(c) * y_den - prod,
-    }
-}
-
-/// Returns the sign of `c * y_den - prod`.
-///
-/// Precondition: `y_den > 0`.
-#[inline]
-pub(super) fn sign_of_scaled_den_sub(
-    c: i64,
-    y_den: &num_bigint::BigInt,
-    prod: &num_bigint::BigInt,
-) -> super::SignClass {
-    debug_assert!(y_den.is_positive());
-    match c {
-        0 => match super::SignClass::of_big(prod) {
-            super::SignClass::Zero => super::SignClass::Zero,
-            super::SignClass::Positive => super::SignClass::Negative,
-            super::SignClass::Negative => super::SignClass::Positive,
-        },
-        1 => match y_den.cmp(prod) {
-            std::cmp::Ordering::Greater => super::SignClass::Positive,
-            std::cmp::Ordering::Equal => super::SignClass::Zero,
-            std::cmp::Ordering::Less => super::SignClass::Negative,
-        },
-        -1 => {
-            if !prod.is_negative() {
-                super::SignClass::Negative
-            } else {
-                match prod.magnitude().cmp(y_den.magnitude()) {
-                    std::cmp::Ordering::Greater => super::SignClass::Positive,
-                    std::cmp::Ordering::Equal => super::SignClass::Zero,
-                    std::cmp::Ordering::Less => super::SignClass::Negative,
-                }
-            }
-        }
-        _ => super::SignClass::of_big(&(num_bigint::BigInt::from(c) * y_den - prod)),
-    }
 }
 
 pub(super) fn verify_duals_big_deferred(
@@ -459,6 +415,8 @@ pub(super) fn verify_duals_big_deferred(
 
     match ctx.need_duals {
         super::NeedDuals::ScaledOnly => {
+            let mut mul_buf = Vec::new();
+            let mut add_buf = Vec::new();
             for (((col, &status), &c), at_y_slot) in ctx
                 .cols
                 .iter()
@@ -469,7 +427,13 @@ pub(super) fn verify_duals_big_deferred(
                 let sign = if at_y_slot.is_zero() {
                     super::SignClass::of_i128(i128::from(c))
                 } else {
-                    sign_of_scaled_den_sub(c, y_den, at_y_slot)
+                    acc::sign_of_scaled_den_sub_split(
+                        c,
+                        y_den,
+                        at_y_slot,
+                        &mut mul_buf,
+                        &mut add_buf,
+                    )
                 };
                 if !rc_sign_ok(col, status, sign) {
                     return None;
@@ -479,7 +443,7 @@ pub(super) fn verify_duals_big_deferred(
         }
         super::NeedDuals::Yes => {
             let mut rc_nums = Vec::with_capacity(ctx.cols.len());
-            for (((col, &status), &c), at_y_slot) in ctx
+            for (((col, &status), &c), mut at_y_slot) in ctx
                 .cols
                 .iter()
                 .zip(ctx.col_statuses)
@@ -496,14 +460,16 @@ pub(super) fn verify_duals_big_deferred(
                         RcEntry::Unperturbed(c)
                     });
                 } else {
-                    let rc_num = sub_from_scaled_den(c, y_den, at_y_slot);
-                    if !rc_sign_ok(col, status, super::SignClass::of_big(&rc_num)) {
+                    std::mem::swap(&mut at_y_slot.pos, &mut at_y_slot.neg);
+                    at_y_slot.add_mul_bigint_i64(y_den, c);
+                    let sign = at_y_slot.sign_class();
+                    if !rc_sign_ok(col, status, sign) {
                         return None;
                     }
-                    rc_nums.push(if rc_num.is_zero() {
+                    rc_nums.push(if matches!(sign, super::SignClass::Zero) {
                         RcEntry::Zero
                     } else {
-                        RcEntry::Scaled(rc_num)
+                        RcEntry::Scaled(at_y_slot.to_bigint())
                     });
                 }
             }
@@ -531,22 +497,10 @@ fn verify_duals_and_bound_big(
     y_n_nums: &[num_bigint::BigInt],
     y_den: &num_bigint::BigInt,
 ) -> Option<number::Rational> {
-    let mut at_y = compute_at_y_big(ctx, y_n_nums)?;
-    for (((col, &status), &c), at_y_slot) in ctx
-        .cols
-        .iter()
-        .zip(ctx.col_statuses)
-        .zip(ctx.costs_min)
-        .zip(&mut at_y)
-    {
-        let prod = std::mem::take(at_y_slot);
-        *at_y_slot = sub_from_scaled_den(c, y_den, prod);
-        if !rc_sign_ok(col, status, super::SignClass::of_big(at_y_slot)) {
-            return None;
-        }
-    }
+    let at_y = compute_at_y_big(ctx, y_n_nums)?;
+    let mut obj_acc = acc::SplitAcc::default();
+    obj_acc.add_mul_bigint_i128(y_den, ctx.offset_min);
 
-    let mut obj_num = num_bigint::BigInt::from(ctx.offset_min) * y_den;
     for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
         if y.is_zero() {
             continue;
@@ -558,20 +512,29 @@ fn verify_duals_and_bound_big(
         } else {
             row.box_upper
         };
-        super::add_mul_i64(&mut obj_num, y, side);
+        obj_acc.add_mul_bigint_i64(y, side);
     }
-    for (col, rc) in ctx.cols.iter().zip(&at_y) {
-        if rc.is_zero() {
-            continue;
+    for (((col, &status), &c), mut rc_slot) in ctx
+        .cols
+        .iter()
+        .zip(ctx.col_statuses)
+        .zip(ctx.costs_min)
+        .zip(at_y)
+    {
+        std::mem::swap(&mut rc_slot.pos, &mut rc_slot.neg);
+        rc_slot.add_mul_bigint_i64(y_den, c);
+        let sign = rc_slot.sign_class();
+        if !rc_sign_ok(col, status, sign) {
+            return None;
         }
-        let side = if rc.is_positive() {
-            col.lower
-        } else {
-            col.upper
+        let side = match sign {
+            super::SignClass::Zero => continue,
+            super::SignClass::Positive => col.lower,
+            super::SignClass::Negative => col.upper,
         };
-        super::add_mul_i64(&mut obj_num, rc, side);
+        obj_acc.add_mul_split_i64(&rc_slot, side);
     }
 
     let mut scratch = rational::GcdScratch::new();
-    super::rational_from_owned_big_pair_with_scratch(obj_num, y_den, &mut scratch)
+    super::rational_from_owned_big_pair_with_scratch(obj_acc.to_bigint(), y_den, &mut scratch)
 }
