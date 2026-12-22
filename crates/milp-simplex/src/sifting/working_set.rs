@@ -199,28 +199,28 @@ impl WorkingSet {
             ops = ops.saturating_add(u64::from(self.rows));
         }
 
-        let end = next_col.saturating_add(NORM_BATCH).min(self.structurals);
+        let start = *next_col;
+        let end = start.saturating_add(NORM_BATCH).min(self.structurals);
+        let start_idx = start as usize;
+        let end_idx = end as usize;
         let by_col = scaling.by_column();
 
-        for col in *next_col..end {
-            let slot = col as usize;
+        let norms_win = self.col_norms.get_mut(start_idx..end_idx).ok_or(missing)?;
+        let nnz_win = self.col_nnz.get_mut(start_idx..end_idx).ok_or(missing)?;
+        if let Some(mask_win) = self.mask.get_mut(start_idx..end_idx) {
+            mask_win.fill(false);
+        }
+        if let Some(stale_win) = self.stale_rounds.get_mut(start_idx..end_idx) {
+            stale_win.fill(0);
+        }
+        if let Some(round_win) = self.admitted_round.get_mut(start_idx..end_idx) {
+            round_win.fill(0);
+        }
+        for (col, (norm_dst, nnz_dst)) in (start..end).zip(norms_win.iter_mut().zip(nnz_win)) {
             let (_, vals) = by_col.line_slices(col).ok_or(missing)?;
             ops = ops.saturating_add(vals.len() as u64 + 2);
-            let norm = stable_l2_norm(vals);
-            let norm_dst = self.col_norms.get_mut(slot).ok_or(missing)?;
-            *norm_dst = norm;
-            if let Some(nnz_dst) = self.col_nnz.get_mut(slot) {
-                *nnz_dst = u32::try_from(vals.len()).unwrap_or(u32::MAX);
-            }
-            if let Some(mask_bit) = self.mask.get_mut(slot) {
-                *mask_bit = false;
-            }
-            if let Some(stale) = self.stale_rounds.get_mut(slot) {
-                *stale = 0;
-            }
-            if let Some(round) = self.admitted_round.get_mut(slot) {
-                *round = 0;
-            }
+            *norm_dst = stable_l2_norm(vals);
+            *nnz_dst = u32::try_from(vals.len()).unwrap_or(u32::MAX);
         }
         *next_col = end;
         Ok((ops, *next_col >= self.structurals))
@@ -237,31 +237,38 @@ impl WorkingSet {
         let missing = session::InvariantError {
             at: "sifting_working_set::seed_step",
         };
-        let end = seed
-            .next_col
-            .saturating_add(SEED_BATCH)
-            .min(self.structurals);
+        let start = seed.next_col;
+        let end = start.saturating_add(SEED_BATCH).min(self.structurals);
+        let start_idx = start as usize;
+        let end_idx = end as usize;
         let sides = state.partition().side_slice();
         let costs = state.costs().working_values();
         let primals = state.primal().values();
         let domain = state.domain();
         let (fixed, fixed_count) = domain.fixed_bitmap();
         let by_col = scaling.by_column();
+        let sides_win = sides.get(start_idx..end_idx).ok_or(missing)?;
+        let costs_win = costs.get(start_idx..end_idx).ok_or(missing)?;
+        let primals_win = primals.get(start_idx..end_idx).ok_or(missing)?;
+        let norms_win = self.col_norms.get(start_idx..end_idx).ok_or(missing)?;
         let mut ops = 0_u64;
 
-        for col in seed.next_col..end {
+        for (col, (((&side, &cost), &x), &raw_norm)) in (start..end).zip(
+            sides_win
+                .iter()
+                .zip(costs_win)
+                .zip(primals_win)
+                .zip(norms_win),
+        ) {
             ops = ops.saturating_add(1);
-            let var = slot::Var::from_slot(col);
-            let side = *sides.get(col as usize).ok_or(missing)?;
             if side == 0 {
                 continue;
             }
             if fixed_count > 0 && fixed.contains(col) {
                 continue;
             }
-            let cost = *costs.get(col as usize).ok_or(missing)?;
-            let x = *primals.get(col as usize).ok_or(missing)?;
-            let norm = self.norm_of(var).max(1.0);
+            let var = slot::Var::from_slot(col);
+            let norm = raw_norm.max(1.0);
             let (col_rows, col_vals) = by_col.line_slices(col).ok_or(missing)?;
             ops = ops.saturating_add(col_rows.len() as u64);
             let col_scale = (col_rows.len().max(1) as f64).sqrt();
@@ -514,29 +521,33 @@ impl WorkingSet {
         let mut purged = 0_u32;
         let mut remaining = self.active_struct.len();
         let ops = u64::try_from(remaining).unwrap_or(u64::MAX);
-        let mut kept = Vec::with_capacity(remaining);
+        let mut active = std::mem::take(&mut self.active_struct);
+        let round_snapshot = &self.round_snapshot;
+        let admitted_round = &self.admitted_round;
+        let stale_rounds = &mut self.stale_rounds;
+        let mask = &mut self.mask;
+        let col_nnz = &self.col_nnz;
+        let active_nnz = &mut self.active_nnz;
+        let prev_round = round.saturating_sub(1);
 
         let mut snap_idx = 0_usize;
-        for &var in &self.active_struct {
+        active.retain(|&var| {
             let slot = var.slot();
-            while snap_idx < self.round_snapshot.len()
-                && self
-                    .round_snapshot
+            while snap_idx < round_snapshot.len()
+                && round_snapshot
                     .get(snap_idx)
                     .is_some_and(|&(sv, _)| sv < var)
             {
                 snap_idx = snap_idx.saturating_add(1);
             }
-            let prev_status = self
-                .round_snapshot
+            let prev_status = round_snapshot
                 .get(snap_idx)
                 .filter(|&&(sv, _)| sv == var)
                 .map(|&(_, st)| st);
-            let admitted_recently = self
-                .admitted_round
+            let admitted_recently = admitted_round
                 .get(slot)
                 .copied()
-                .is_some_and(|r| r >= round.saturating_sub(1));
+                .is_some_and(|r| r >= prev_round);
             let cand = probe(var, prev_status);
             let keep_active = if cand.side == 0 || admitted_recently || cand.protect {
                 true
@@ -544,28 +555,27 @@ impl WorkingSet {
                 -f64::from(cand.side) * cand.reduced >= slack_threshold
             };
             if keep_active {
-                if let Some(age) = self.stale_rounds.get_mut(slot) {
+                if let Some(age) = stale_rounds.get_mut(slot) {
                     *age = 0;
                 }
-                kept.push(var);
-                continue;
+                return true;
             }
 
-            let next_age = if let Some(age) = self.stale_rounds.get_mut(slot) {
+            let next_age = if let Some(age) = stale_rounds.get_mut(slot) {
                 *age = age.saturating_add(1);
                 *age
             } else {
                 0
             };
             if next_age >= tenure && remaining > min_keep {
-                if let Some(bit) = self.mask.get_mut(slot)
+                if let Some(bit) = mask.get_mut(slot)
                     && *bit
                 {
                     *bit = false;
-                    let nnz = u64::from(self.col_nnz.get(slot).copied().unwrap_or(0));
-                    self.active_nnz = self.active_nnz.saturating_sub(nnz);
+                    let nnz = u64::from(col_nnz.get(slot).copied().unwrap_or(0));
+                    *active_nnz = active_nnz.saturating_sub(nnz);
                 }
-                if let Some(age) = self.stale_rounds.get_mut(slot) {
+                if let Some(age) = stale_rounds.get_mut(slot) {
                     *age = 0;
                 }
                 remaining = remaining.saturating_sub(1);
@@ -573,12 +583,13 @@ impl WorkingSet {
                 if let Some(out) = purged_out.as_deref_mut() {
                     out.push(var);
                 }
+                false
             } else {
-                kept.push(var);
+                true
             }
-        }
+        });
 
-        self.active_struct = kept;
+        self.active_struct = active;
         self.round_snapshot.clear();
         (purged, ops)
     }

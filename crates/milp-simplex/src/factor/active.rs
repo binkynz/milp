@@ -9,6 +9,8 @@
 
 use milp_core::index;
 
+mod tracking;
+
 use crate::factor::{eta, submatrix, upper};
 use crate::slot;
 use crate::{policy, session};
@@ -77,20 +79,43 @@ impl<I: index::Key> Buckets<I> {
     }
 
     fn set(&mut self, member: I, count: u32) -> Result<(), session::InvariantError> {
-        self.remove(member)?;
-
         let missing = session::InvariantError { at: "bucket::set" };
-        let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
-        let head = self.head.get_mut(count as usize).ok_or(missing)?;
-        let old = *head;
-        *head = member_slot;
-
-        if old != NONE {
-            *self.previous.get_mut(I::from_slot(old)).ok_or(missing)? = member_slot;
+        let count_idx = count as usize;
+        if count_idx >= self.head.len() {
+            return Err(missing);
         }
-        *self.next.get_mut(member).ok_or(missing)? = old;
+        let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
+        let count_slot = self.count.get_mut(member).ok_or(missing)?;
+        let old_count = std::mem::replace(count_slot, count);
+        let next_slot = self.next.get_mut(member).ok_or(missing)?;
+        let prev_slot = self.previous.get_mut(member).ok_or(missing)?;
+
+        if old_count != NONE {
+            let old_next = *next_slot;
+            let old_prev = *prev_slot;
+            if old_prev != NONE {
+                *self.next.get_mut(I::from_slot(old_prev)).ok_or(missing)? = old_next;
+            } else {
+                *self.head.get_mut(old_count as usize).ok_or(missing)? = old_next;
+            }
+            if old_next != NONE {
+                *self
+                    .previous
+                    .get_mut(I::from_slot(old_next))
+                    .ok_or(missing)? = old_prev;
+            }
+        }
+
+        let head = self.head.get_mut(count_idx).ok_or(missing)?;
+        let old_head = std::mem::replace(head, member_slot);
+        if old_head != NONE {
+            *self
+                .previous
+                .get_mut(I::from_slot(old_head))
+                .ok_or(missing)? = member_slot;
+        }
+        *self.next.get_mut(member).ok_or(missing)? = old_head;
         *self.previous.get_mut(member).ok_or(missing)? = NONE;
-        *self.count.get_mut(member).ok_or(missing)? = count;
         if count >= 1 && count < self.smallest {
             self.smallest = count;
         }
@@ -135,8 +160,8 @@ impl<I: index::Key> Buckets<I> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Active {
     matrix: submatrix::Submatrix,
-    live: Live,
-    counts: Counts,
+    live: tracking::Live,
+    counts: tracking::Counts,
     maxima: submatrix::Maxima,
     step: submatrix::Step,
 }
@@ -145,8 +170,8 @@ impl Active {
     pub(crate) fn new() -> Active {
         Active {
             matrix: submatrix::Submatrix::new(),
-            live: Live::new(),
-            counts: Counts::new(),
+            live: tracking::Live::new(),
+            counts: tracking::Counts::new(),
             maxima: submatrix::Maxima::new(),
             step: submatrix::Step::new(),
         }
@@ -201,11 +226,11 @@ impl Active {
     }
 
     pub(crate) fn row_live(&self, row: slot::Row) -> bool {
-        self.live.row(row) == Liveness::Live
+        self.live.row(row) == tracking::Liveness::Live
     }
 
     pub(crate) fn column_live(&self, position: slot::Position) -> bool {
-        self.live.column(position) == Liveness::Live
+        self.live.column(position) == tracking::Liveness::Live
     }
 
     pub(crate) fn live_rows(&self) -> impl Iterator<Item = slot::Row> + '_ {
@@ -380,277 +405,4 @@ impl Active {
             .refresh(&self.step, &self.matrix, &self.maxima)?;
         Ok(())
     }
-}
-
-// The live rows and positions bucketed by how many active entries each has. A line the
-// Markowitz search found no acceptable pivot in leaves its bucket until something that decides
-// acceptability changes: its own entries, or for a row the maximum of one of its columns, which
-// matters only when it may have fallen.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Counts {
-    rows: Buckets<slot::Row>,
-    columns: Buckets<slot::Position>,
-    parked: Parked,
-}
-
-impl Counts {
-    fn new() -> Counts {
-        Counts {
-            rows: Buckets::new(),
-            columns: Buckets::new(),
-            parked: Parked::new(),
-        }
-    }
-
-    fn reset(&mut self, size: u32) {
-        self.rows.reset(size, size);
-        self.columns.reset(size, size);
-        self.parked.reset(size);
-    }
-
-    fn rows(&self) -> &Buckets<slot::Row> {
-        &self.rows
-    }
-
-    fn columns(&self) -> &Buckets<slot::Position> {
-        &self.columns
-    }
-
-    fn advance_smallest(&mut self, next: u32) {
-        self.rows.advance_smallest(next);
-        self.columns.advance_smallest(next);
-    }
-
-    fn sort(
-        &mut self,
-        live: &Live,
-        matrix: &submatrix::Submatrix,
-    ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "counts::sort" };
-
-        for row in live.rows() {
-            self.rows.set(row, matrix.row_length(row).ok_or(missing)?)?;
-        }
-        for position in live.columns() {
-            self.columns
-                .set(position, matrix.column_length(position).ok_or(missing)?)?;
-        }
-        Ok(())
-    }
-
-    fn retire(
-        &mut self,
-        row: slot::Row,
-        position: slot::Position,
-    ) -> Result<(), session::InvariantError> {
-        self.parked.release(row)?;
-        self.rows.remove(row)?;
-        self.columns.remove(position)
-    }
-
-    fn park_row(&mut self, row: slot::Row) -> Result<(), session::InvariantError> {
-        self.rows.remove(row)?;
-        self.parked.park(row)
-    }
-
-    // A column's acceptable pivots depend on its own entries alone, so only a step that touches
-    // it brings it back.
-    fn park_column(&mut self, position: slot::Position) -> Result<(), session::InvariantError> {
-        self.columns.remove(position)
-    }
-
-    // Re-buckets what the latest elimination step changed, and every parked row with an entry in
-    // a column whose maximum may have fallen. Returns the rows looked at for parked ones.
-    fn refresh(
-        &mut self,
-        step: &submatrix::Step,
-        matrix: &submatrix::Submatrix,
-        maxima: &submatrix::Maxima,
-    ) -> Result<u64, session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "counts::refresh",
-        };
-
-        for &position in step.touched_columns() {
-            self.columns
-                .set(position, matrix.column_length(position).ok_or(missing)?)?;
-        }
-        for &row in step.touched_rows() {
-            self.parked.release(row)?;
-            self.rows.set(row, matrix.row_length(row).ok_or(missing)?)?;
-        }
-
-        if !self.parked.any() {
-            return Ok(0);
-        }
-
-        let mut looked: u64 = 0;
-        for &position in step.touched_columns() {
-            if maxima.known(position).is_some() {
-                continue;
-            }
-            let rows = matrix.column(position).ok_or(missing)?;
-
-            looked = looked.saturating_add(rows.len() as u64);
-            for &(row, _) in rows {
-                if self.parked.release(row)? == Parking::Parked {
-                    self.rows.set(row, matrix.row_length(row).ok_or(missing)?)?;
-                }
-            }
-        }
-        Ok(looked)
-    }
-}
-
-// Which rows and positions are still in the active submatrix, and how many pivots remain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Live {
-    rows: index::Vec<slot::Row, Liveness>,
-    columns: index::Vec<slot::Position, Liveness>,
-    remaining: u32,
-}
-
-impl Live {
-    fn new() -> Live {
-        Live {
-            rows: index::Vec::new(),
-            columns: index::Vec::new(),
-            remaining: 0,
-        }
-    }
-
-    fn reset(&mut self, size: u32) {
-        self.rows.fill(size, Liveness::Out);
-        self.columns.fill(size, Liveness::Out);
-        self.remaining = 0;
-    }
-
-    fn activate(
-        &mut self,
-        row: slot::Row,
-        position: slot::Position,
-    ) -> Result<(), session::InvariantError> {
-        self.mark(row, position, Liveness::Live)?;
-        self.remaining += 1;
-        Ok(())
-    }
-
-    fn retire(
-        &mut self,
-        row: slot::Row,
-        position: slot::Position,
-    ) -> Result<(), session::InvariantError> {
-        self.mark(row, position, Liveness::Out)?;
-        self.remaining = self
-            .remaining
-            .checked_sub(1)
-            .ok_or(session::InvariantError { at: "live::retire" })?;
-        Ok(())
-    }
-
-    fn remaining(&self) -> u32 {
-        self.remaining
-    }
-
-    fn row(&self, row: slot::Row) -> Liveness {
-        self.rows.get(row).copied().unwrap_or(Liveness::Out)
-    }
-
-    fn column(&self, position: slot::Position) -> Liveness {
-        self.columns.get(position).copied().unwrap_or(Liveness::Out)
-    }
-
-    fn rows(&self) -> impl Iterator<Item = slot::Row> + '_ {
-        self.rows
-            .iter()
-            .filter(|&(_, &liveness)| liveness == Liveness::Live)
-            .map(|(row, _)| row)
-    }
-
-    fn columns(&self) -> impl Iterator<Item = slot::Position> + '_ {
-        self.columns
-            .iter()
-            .filter(|&(_, &liveness)| liveness == Liveness::Live)
-            .map(|(position, _)| position)
-    }
-
-    fn mark(
-        &mut self,
-        row: slot::Row,
-        position: slot::Position,
-        liveness: Liveness,
-    ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError { at: "live::mark" };
-
-        *self.rows.get_mut(row).ok_or(missing)? = liveness;
-        *self.columns.get_mut(position).ok_or(missing)? = liveness;
-        Ok(())
-    }
-}
-
-// Whether a row or basis position is still part of the active submatrix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Liveness {
-    Live,
-    Out,
-}
-
-// The rows the Markowitz search set aside, and how many there are, so that a factorisation
-// without any pays nothing to look for them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Parked {
-    rows: index::Vec<slot::Row, Parking>,
-    count: u32,
-}
-
-impl Parked {
-    fn new() -> Parked {
-        Parked {
-            rows: index::Vec::new(),
-            count: 0,
-        }
-    }
-
-    fn reset(&mut self, size: u32) {
-        self.rows.fill(size, Parking::Bucketed);
-        self.count = 0;
-    }
-
-    fn any(&self) -> bool {
-        self.count > 0
-    }
-
-    fn park(&mut self, row: slot::Row) -> Result<(), session::InvariantError> {
-        let parking = self
-            .rows
-            .get_mut(row)
-            .ok_or(session::InvariantError { at: "parked::park" })?;
-
-        if *parking == Parking::Bucketed {
-            *parking = Parking::Parked;
-            self.count += 1;
-        }
-        Ok(())
-    }
-
-    // Returns where the row was.
-    fn release(&mut self, row: slot::Row) -> Result<Parking, session::InvariantError> {
-        let parking = self.rows.get_mut(row).ok_or(session::InvariantError {
-            at: "parked::release",
-        })?;
-        let previous = std::mem::replace(parking, Parking::Bucketed);
-
-        if previous == Parking::Parked {
-            self.count = self.count.saturating_sub(1);
-        }
-        Ok(previous)
-    }
-}
-
-// Whether a live row waits in its count bucket for the Markowitz search, or is set aside because
-// none of its entries passed the threshold test and none has changed since.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Parking {
-    Bucketed,
-    Parked,
 }

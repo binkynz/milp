@@ -217,23 +217,23 @@ impl breakpoint::Breakpoints {
         let mut count = 0_usize;
         let mut base = 0_u32;
 
-        for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
-            .iter_mut()
-            .zip(side_chunks)
-            .zip(d_chunks)
-            .zip(scaled_chunks)
-        {
-            let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
-            if kept != 0 {
-                count += kept.count_ones() as usize;
-                let unfixed = if !has_fixed {
-                    0xff_u8
-                } else {
-                    unfixed_mask(fixed_words, base)
-                };
-                let active = kept & unfixed;
-                if active != 0 {
-                    if dir_pos {
+        if dir_pos {
+            for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
+                .iter_mut()
+                .zip(side_chunks)
+                .zip(d_chunks)
+                .zip(scaled_chunks)
+            {
+                let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
+                if kept != 0 {
+                    count += kept.count_ones() as usize;
+                    let unfixed = if !has_fixed {
+                        0xff_u8
+                    } else {
+                        unfixed_mask(fixed_words, base)
+                    };
+                    let active = kept & unfixed;
+                    if active != 0 {
                         self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, true>(
                             base,
                             active,
@@ -241,7 +241,27 @@ impl breakpoint::Breakpoints {
                             limits,
                             filter,
                         )?;
+                    }
+                }
+                base = base.saturating_add(8);
+            }
+        } else {
+            for (((alpha_chunk, side_chunk), d_chunk), scaled_chunk) in alpha_chunks
+                .iter_mut()
+                .zip(side_chunks)
+                .zip(d_chunks)
+                .zip(scaled_chunks)
+            {
+                let kept = scattered::Scattered::<slot::Var>::tidy_chunk8(alpha_chunk, zero_bits);
+                if kept != 0 {
+                    count += kept.count_ones() as usize;
+                    let unfixed = if !has_fixed {
+                        0xff_u8
                     } else {
+                        unfixed_mask(fixed_words, base)
+                    };
+                    let active = kept & unfixed;
+                    if active != 0 {
                         self.scan_dense_general_chunk::<{ collect::SCAN_BOUNDED }, false>(
                             base,
                             active,
@@ -251,8 +271,8 @@ impl breakpoint::Breakpoints {
                         )?;
                     }
                 }
+                base = base.saturating_add(8);
             }
-            base = base.saturating_add(8);
         }
         if !alpha_rem.is_empty() {
             let kept = scattered::Scattered::<slot::Var>::tidy_subchunk_mask(alpha_rem, zero_bits);
@@ -500,9 +520,8 @@ impl breakpoint::Breakpoints {
         const SIGN_BIT: u64 = 0x8000_0000_0000_0000;
         const INF_BITS: u64 = 0x7ff0_0000_0000_0000;
         let mut kept = 0_u8;
-        let mut clear = 0_u8;
         let mut dir_mask = 0_u8;
-        for (offset, &value) in sub.iter().enumerate() {
+        for (offset, value) in sub.iter_mut().enumerate() {
             let bits = value.to_bits();
             let abs_bits = bits & !SIGN_BIT;
             let keep = abs_bits >= zero_bits;
@@ -514,14 +533,9 @@ impl breakpoint::Breakpoints {
                 (bits & SIGN_BIT) != 0
             };
             kept |= u8::from(keep) << offset;
-            clear |= u8::from(nonzero != keep) << offset;
             dir_mask |= u8::from(keep & (is_nan | sign_ok)) << offset;
-        }
-        while clear != 0 {
-            let offset = (clear.trailing_zeros() & 7) as usize;
-            clear &= clear - 1;
-            if let Some(entry) = sub.get_mut(offset) {
-                *entry = 0.0;
+            if nonzero != keep {
+                *value = 0.0;
             }
         }
         (kept, dir_mask)

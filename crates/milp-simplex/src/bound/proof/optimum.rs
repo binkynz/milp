@@ -1,0 +1,162 @@
+//! Lazy exact optimum-bound caching and scratch reuse for [`super::Optimum`].
+
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::{OnceLock, PoisonError};
+
+use milp_core::clock;
+
+use crate::bound::{effort, evaluation};
+use crate::counter::{self, diagnostics as counter_diag};
+use crate::{model, scale, session, state};
+
+impl super::Optimum {
+    pub(super) fn new() -> super::Optimum {
+        super::Optimum {
+            settled: None,
+            direct: None,
+            spare: std::sync::Mutex::new(None),
+            clock_recorded: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    // No optimum stands any more: an overflow its evaluation found and its correction's work
+    // move into the counters, and its buffers wait for the next evaluation.
+    pub(super) fn forget(
+        &mut self,
+        counters: &mut counter::Counters,
+        tallied: &mut counter_diag::Diagnostics,
+    ) {
+        *self.clock_recorded.get_mut() = false;
+        let settled = self.settled.take();
+        let direct = self.direct.take();
+        let evaluated = match (
+            settled.and_then(OnceLock::into_inner),
+            direct.and_then(OnceLock::into_inner),
+        ) {
+            (Some(Ok(eval)), _) | (_, Some(Ok(eval))) => Some(eval),
+            _ => None,
+        };
+
+        if let Some(evaluated) = evaluated {
+            if let Some(reading) = evaluated.reading() {
+                counters.read(reading);
+                counters.corrected(evaluated.effort());
+                tallied.read(reading);
+            }
+            *self.spare.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(evaluated);
+        }
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        counters: &mut counter::Counters,
+        tallied: &mut counter_diag::Diagnostics,
+    ) {
+        self.forget(counters, tallied);
+        self.settled = Some(OnceLock::new());
+        self.direct = Some(OnceLock::new());
+    }
+
+    fn get_with<'a>(
+        &self,
+        slot: Option<&'a OnceLock<Result<super::Evaluated, session::InvariantError>>>,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        correction: evaluation::CorrectionPolicy,
+    ) -> Result<Option<&'a super::Evaluated>, session::InvariantError> {
+        let Some(settled) = slot else {
+            return Ok(None);
+        };
+
+        let evaluated = settled.get_or_init(|| {
+            let spare = self
+                .spare
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let mut evaluated =
+                spare.unwrap_or_else(|| super::Evaluated::new(model.rows(), model.columns()));
+            evaluated.evaluate_with(model, scaling, state, correction)?;
+            Ok(evaluated)
+        });
+        evaluated.as_ref().map(Some).map_err(|error| *error)
+    }
+
+    pub(super) fn get(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
+        // Reuse an already computed uncorrected direct evaluation so reading `safe_direct()`
+        // followed by reduced costs or multipliers never re-runs the 384-bit pass.
+        if let Some(Ok(evaluated)) = self.direct.as_ref().and_then(OnceLock::get)
+            && evaluated.reading() != Some(evaluation::Reading::Unbounded)
+        {
+            return Ok(Some(evaluated));
+        }
+
+        self.get_with(
+            self.settled.as_ref(),
+            model,
+            scaling,
+            state,
+            evaluation::CorrectionPolicy::Allow,
+        )
+    }
+
+    pub(super) fn get_with_clock(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
+        let Some(evaluated) = self.get(model, scaling, state)? else {
+            return Ok(None);
+        };
+        let should_record = if clock.is_dummy() {
+            !self.clock_recorded.load(AtomicOrdering::Acquire)
+        } else {
+            !self.clock_recorded.swap(true, AtomicOrdering::AcqRel)
+        };
+        if should_record {
+            super::Proof::record_evaluation_clock(model.pass(), &evaluated.effort(), clock);
+        }
+
+        Ok(Some(evaluated))
+    }
+
+    pub(super) fn get_direct(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
+        if let Some(Ok(evaluated)) = self.settled.as_ref().and_then(OnceLock::get) {
+            return Ok(Some(evaluated));
+        }
+
+        self.get_with(
+            self.direct.as_ref(),
+            model,
+            scaling,
+            state,
+            evaluation::CorrectionPolicy::Skip,
+        )
+    }
+
+    // What an evaluation of the standing optimum found, and what its correction did, which
+    // `forget` has yet to count.
+    pub(super) fn uncounted(&self) -> Option<(evaluation::Reading, effort::Effort)> {
+        let settled = self.settled.as_ref().and_then(OnceLock::get);
+        let direct = self.direct.as_ref().and_then(OnceLock::get);
+        match (settled, direct) {
+            (Some(Ok(evaluated)), _) | (_, Some(Ok(evaluated))) => evaluated
+                .reading()
+                .map(|reading| (reading, evaluated.effort())),
+            _ => None,
+        }
+    }
+}
