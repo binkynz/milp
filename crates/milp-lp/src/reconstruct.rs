@@ -578,7 +578,11 @@ fn build_nonbasic_rhs(
         let status = *row_statuses.get(r_idx)?;
         let side = verify::nonbasic_row_side(row, status)?;
         let mut rhs = RhsAcc::new(i128::from(side));
-        let mut b_terms = Vec::new();
+        let mut b_terms = if want_basic {
+            Vec::with_capacity(row.terms.len())
+        } else {
+            Vec::new()
+        };
 
         for &(c_idx, coeff) in row.terms {
             let &b_slot = col_to_basic.get(c_idx)?;
@@ -628,12 +632,16 @@ fn build_coalesced_i64_row(raw_terms: &[(usize, i64)]) -> Option<Vec<(u32, i64)>
             if let Some((prev_col, prev_val)) = out.last_mut()
                 && *prev_col == col
             {
-                *prev_val = prev_val.checked_add(coeff)?;
+                let next = prev_val.checked_add(coeff)?;
+                if next == 0 {
+                    out.pop();
+                } else {
+                    *prev_val = next;
+                }
             } else {
                 out.push((col, coeff));
             }
         }
-        out.retain(|&(_, val)| val != 0);
         Some(out)
     } else {
         Some(row)
@@ -646,12 +654,16 @@ fn coalesce_wide_terms(raw_terms: &[(usize, i64)]) -> Vec<(usize, num_bigint::Bi
         if coeff == 0 {
             continue;
         }
-        let next = match map.remove(&slot) {
-            Some(prev) => prev + coeff,
-            None => num_bigint::BigInt::from(coeff),
-        };
-        if !next.is_zero() {
-            map.insert(slot, next);
+        match map.entry(slot) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(num_bigint::BigInt::from(coeff));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                *entry.get_mut() += coeff;
+                if entry.get().is_zero() {
+                    entry.remove();
+                }
+            }
         }
     }
 

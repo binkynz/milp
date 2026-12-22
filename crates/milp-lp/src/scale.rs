@@ -4,12 +4,15 @@
 //! denominator clearing, outward integerization with binary shift ceilings, and column rescaling
 //! for incremental exact LP sessions.
 
+mod col;
+mod fast;
+
 use std::collections::BTreeMap;
 
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
-use milp_core::{domain, scale as core_scale};
+use milp_core::domain;
 use milp_exact::{integer, number, rational as exact_rational};
 use milp_simplex::model as simplex_model;
 
@@ -70,6 +73,9 @@ pub struct ShiftedScaledRow<K> {
     pub multiplier: num_bigint::BigInt,
 }
 
+/// Scaled integer bound pair paired with its column scale factor `cs` (`x_scaled = cs * x`).
+pub type ScaledColumnBounds = ((Option<i64>, Option<i64>), number::Rational);
+
 /// Clears fractional [`number::Rational`] terms and bounds of `lower <= a^T x <= upper` into
 /// coprime `i64` integer form within exact solver domain limits.
 pub fn scale_rational_row<K: Copy + Ord>(
@@ -93,22 +99,75 @@ pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
         return Err(ScalingError::CrossedRange);
     }
 
-    let mut combined: BTreeMap<K, num_rational::BigRational> = BTreeMap::new();
+    let lo_small = lower.as_ref().and_then(number::Rational::as_ratio_i128);
+    let hi_small = upper.as_ref().and_then(number::Rational::as_ratio_i128);
+    let mut small_den =
+        if (lower.is_none() || lo_small.is_some()) && (upper.is_none() || hi_small.is_some()) {
+            let mut d = 1_i128;
+            if let Some((_, ld)) = lo_small {
+                d = fast::checked_lcm_i128(d, ld).unwrap_or(0);
+            }
+            if d != 0
+                && let Some((_, hd)) = hi_small
+            {
+                d = fast::checked_lcm_i128(d, hd).unwrap_or(0);
+            }
+            d
+        } else {
+            0
+        };
+
+    let mut fast: Vec<(K, i128, i128)> = Vec::new();
+    let mut prev_key: Option<K> = None;
+    let mut combined: Option<BTreeMap<K, num_rational::BigRational>> = None;
     for (key, coeff) in terms {
         if coeff.is_zero() {
             continue;
         }
-        let next = match combined.remove(&key) {
-            Some(prev) => prev + coeff.into_big_rational(),
-            None => coeff.into_big_rational(),
-        };
-        if !next.is_zero() {
-            combined.insert(key, next);
+        if let Some(map) = &mut combined {
+            fast::add_big_term(map, key, coeff.into_big_rational());
+            continue;
         }
+        let ascending = prev_key.is_none_or(|pk| key > pk);
+        if small_den != 0
+            && ascending
+            && let Some((cn, cd)) = coeff.as_ratio_i128()
+            && let Some(next_den) = fast::checked_lcm_i128(small_den, cd)
+        {
+            small_den = next_den;
+            prev_key = Some(key);
+            fast.push((key, cn, cd));
+            continue;
+        }
+        let mut map = BTreeMap::new();
+        fast::promote_fast_to_map(fast.drain(..), &mut map);
+        fast::add_big_term(&mut map, key, coeff.into_big_rational());
+        combined = Some(map);
     }
-    if combined.is_empty() {
-        return Err(ScalingError::EmptyTerms);
-    }
+
+    let combined = match combined {
+        None => {
+            if fast.is_empty() {
+                return Err(ScalingError::EmptyTerms);
+            }
+            if let Some(res) = fast::try_finish_i128_row(&fast, small_den, lo_small, hi_small) {
+                return if res.0.terms.is_empty() {
+                    Err(ScalingError::EmptyTerms)
+                } else {
+                    Ok(res)
+                };
+            }
+            let mut map = BTreeMap::new();
+            fast::promote_fast_to_map(fast, &mut map);
+            map
+        }
+        Some(map) => {
+            if map.is_empty() {
+                return Err(ScalingError::EmptyTerms);
+            }
+            map
+        }
+    };
 
     let lower_big = lower.map(number::Rational::into_big_rational);
     let upper_big = upper.map(number::Rational::into_big_rational);
@@ -133,11 +192,18 @@ pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
     let mut gcd = num_bigint::BigInt::zero();
     for (_, val) in &scaled_terms {
         gcd = integer::gcd_bigint(&gcd, val);
+        if gcd.is_one() {
+            break;
+        }
     }
-    if let Some(lo) = &scaled_lo {
+    if !gcd.is_one()
+        && let Some(lo) = &scaled_lo
+    {
         gcd = integer::gcd_bigint(&gcd, lo);
     }
-    if let Some(hi) = &scaled_hi {
+    if !gcd.is_one()
+        && let Some(hi) = &scaled_hi
+    {
         gcd = integer::gcd_bigint(&gcd, hi);
     }
     let divisor = if gcd.is_zero() {
@@ -145,12 +211,13 @@ pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
     } else {
         gcd
     };
+    let div_is_one = divisor.is_one();
     let factor =
         number::Rational::from_big(num_rational::BigRational::new(common_den, divisor.clone()));
 
     let mut terms_i64 = Vec::with_capacity(scaled_terms.len());
     for (key, val) in scaled_terms {
-        let reduced = val / &divisor;
+        let reduced = if div_is_one { val } else { val / &divisor };
         let coeff = reduced.to_i64().ok_or(ScalingError::OutOfRange)?;
         if !domain::Coefficient::admits(i128::from(coeff)) {
             return Err(ScalingError::OutOfRange);
@@ -164,10 +231,10 @@ pub(crate) fn scale_rational_row_with_scale<K: Copy + Ord>(
     }
 
     let lower_i64 = scaled_lo
-        .map(|v| checked_bound_i64(&(v / &divisor)))
+        .map(|v| checked_bound_i64(&if div_is_one { v } else { v / &divisor }))
         .transpose()?;
     let upper_i64 = scaled_hi
-        .map(|v| checked_bound_i64(&(v / &divisor)))
+        .map(|v| checked_bound_i64(&if div_is_one { v } else { v / &divisor }))
         .transpose()?;
 
     Ok((
@@ -197,15 +264,8 @@ pub fn scale_rational_row_outward<K: Copy + Ord>(
 
     let mut combined: BTreeMap<K, num_rational::BigRational> = BTreeMap::new();
     for &(key, ref coeff) in terms {
-        if coeff.is_zero() {
-            continue;
-        }
-        let next = match combined.remove(&key) {
-            Some(prev) => prev + coeff,
-            None => coeff.clone(),
-        };
-        if !next.is_zero() {
-            combined.insert(key, next);
+        if !coeff.is_zero() {
+            fast::add_big_term(&mut combined, key, coeff.clone());
         }
     }
     if combined.is_empty() {
@@ -228,26 +288,39 @@ pub fn scale_rational_row_outward<K: Copy + Ord>(
     let mut coeff_gcd = num_bigint::BigInt::zero();
     for (key, q) in combined {
         let num = q.numer() * (&lcm_den / q.denom());
-        coeff_gcd = integer::gcd_bigint(&coeff_gcd, &num);
+        if !coeff_gcd.is_one() {
+            coeff_gcd = integer::gcd_bigint(&coeff_gcd, &num);
+        }
         int_coeffs.push((key, num));
     }
     if int_coeffs.is_empty() || coeff_gcd.is_zero() {
         return Err(ScalingError::EmptyTerms);
     }
 
-    let common_scale_gcd = integer::gcd_bigint(&lcm_den, &coeff_gcd);
-    let final_div = if common_scale_gcd > num_bigint::BigInt::one() {
-        common_scale_gcd
+    let gcd_is_one = coeff_gcd.is_one();
+    if gcd_is_one {
+        if lcm_den > max_mult {
+            return Err(ScalingError::MultiplierTooLarge { max_shift });
+        }
     } else {
-        coeff_gcd.clone()
-    };
-    if lcm_den > (&max_mult * &final_div) {
-        return Err(ScalingError::MultiplierTooLarge { max_shift });
+        let common_scale_gcd = integer::gcd_bigint(&lcm_den, &coeff_gcd);
+        let final_div = if common_scale_gcd > num_bigint::BigInt::one() {
+            common_scale_gcd
+        } else {
+            coeff_gcd.clone()
+        };
+        if lcm_den > (&max_mult * &final_div) {
+            return Err(ScalingError::MultiplierTooLarge { max_shift });
+        }
     }
 
     let mut out_terms = Vec::with_capacity(int_coeffs.len());
     for (key, scaled) in int_coeffs {
-        let reduced = &scaled / &coeff_gcd;
+        let reduced = if gcd_is_one {
+            scaled
+        } else {
+            scaled / &coeff_gcd
+        };
         let val_i128 = reduced.to_i128().ok_or(ScalingError::OutOfRange)?;
         if !domain::Coefficient::admits(val_i128) {
             return Err(ScalingError::OutOfRange);
@@ -289,21 +362,7 @@ pub(crate) fn opt_bounds_to_domain_range(
     lower: Option<i64>,
     upper: Option<i64>,
 ) -> Result<domain::Range, ScalingError> {
-    match (lower, upper) {
-        (Some(lo), Some(hi)) => {
-            if lo > hi {
-                return Err(ScalingError::CrossedRange);
-            }
-            if lo == hi {
-                Ok(domain::Range::Equal(lo))
-            } else {
-                domain::Range::between(lo, hi).map_err(|_| ScalingError::OutOfRange)
-            }
-        }
-        (Some(lo), None) => Ok(domain::Range::AtLeast(lo)),
-        (None, Some(hi)) => Ok(domain::Range::AtMost(hi)),
-        (None, None) => Err(ScalingError::InfiniteConstraint),
-    }
+    col::opt_bounds_to_domain_range(lower, upper)
 }
 
 /// Checks optional `(lower, upper)` `i64` bounds into steered [`domain::Bounds`].
@@ -311,19 +370,7 @@ pub(crate) fn check_domain_bounds(
     lo: Option<i64>,
     hi: Option<i64>,
 ) -> Result<domain::Bounds, ScalingError> {
-    let lo_ep = match lo {
-        Some(v) => domain::Endpoint::finite_checked(v).map_err(|_| ScalingError::OutOfRange)?,
-        None => domain::Endpoint::Free,
-    };
-    let hi_ep = match hi {
-        Some(v) => domain::Endpoint::finite_checked(v).map_err(|_| ScalingError::OutOfRange)?,
-        None => domain::Endpoint::Free,
-    };
-
-    domain::Bounds::steered(lo_ep, hi_ep).map_err(|e| match e {
-        domain::DomainError::InvertedBounds { .. } => ScalingError::CrossedRange,
-        _ => ScalingError::OutOfRange,
-    })
+    col::check_domain_bounds(lo, hi)
 }
 
 /// Builds simplex column steering flags from optional finite `(lower, upper)` bounds.
@@ -332,22 +379,8 @@ pub(crate) fn steering_from_bounds(
     lo: Option<i64>,
     hi: Option<i64>,
 ) -> simplex_model::column::Steering {
-    let lo_role = if lo.is_none() {
-        simplex_model::column::SideRole::Steering
-    } else {
-        simplex_model::column::SideRole::Owned
-    };
-    let hi_role = if hi.is_none() {
-        simplex_model::column::SideRole::Steering
-    } else {
-        simplex_model::column::SideRole::Owned
-    };
-
-    simplex_model::column::Steering::of(lo_role, hi_role)
+    col::steering_from_bounds(lo, hi)
 }
-
-/// Scaled integer bound pair paired with its column scale factor `cs` (`x_scaled = cs * x`).
-pub type ScaledColumnBounds = ((Option<i64>, Option<i64>), number::Rational);
 
 /// Scales a column's rational `(lower, upper)` bounds into integer bounds and column scale `cs`
 /// such that `x_scaled = cs * x`.
@@ -355,30 +388,7 @@ pub(crate) fn scale_col_bounds(
     lower: Option<&number::Rational>,
     upper: Option<&number::Rational>,
 ) -> Result<ScaledColumnBounds, ScalingError> {
-    if let (Some(l), Some(h)) = (lower, upper)
-        && l > h
-    {
-        return Err(ScalingError::CrossedRange);
-    }
-    if let Some(pair) = try_integer_bounds(lower, upper) {
-        return Ok(((pair.lower, pair.upper), number::Rational::one()));
-    }
-    let lo_big = lower.map(number::Rational::to_big_rational);
-    let hi_big = upper.map(number::Rational::to_big_rational);
-    let lcm = exact_rational::Rational::common_denom(lo_big.iter().chain(hi_big.iter()));
-    let lo_i64 = lo_big
-        .as_ref()
-        .map(|r| checked_bound_i64(&exact_rational::Rational::scale_to(r, &lcm)))
-        .transpose()?;
-    let hi_i64 = hi_big
-        .as_ref()
-        .map(|r| checked_bound_i64(&exact_rational::Rational::scale_to(r, &lcm)))
-        .transpose()?;
-
-    Ok((
-        (lo_i64, hi_i64),
-        number::Rational::from_big(num_rational::BigRational::from_integer(lcm)),
-    ))
+    col::scale_col_bounds(lower, upper)
 }
 
 /// Scales a linear objective under `col_scales` into a minimization [`crate::MirrorObjective`].
@@ -388,63 +398,7 @@ pub(crate) fn scale_objective(
     constant: &number::Rational,
     col_scales: &[number::Rational],
 ) -> Result<crate::MirrorObjective, ScalingError> {
-    let mut combined: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
-    for &(idx, ref c) in terms {
-        let cs = col_scales.get(idx).ok_or(ScalingError::OutOfRange)?;
-        if cs.is_zero() {
-            return Err(ScalingError::OutOfRange);
-        }
-        if c.is_zero() {
-            continue;
-        }
-        let mut rat = c.to_big_rational() / cs.to_big_rational();
-        if sense == crate::LpSense::Maximize {
-            rat = -rat;
-        }
-        let next = match combined.remove(&idx) {
-            Some(prev) => prev + rat,
-            None => rat,
-        };
-        if !next.is_zero() {
-            combined.insert(idx, next);
-        }
-    }
-
-    let common_den = exact_rational::Rational::common_denom(combined.values());
-    let scaled_terms: Vec<(usize, num_bigint::BigInt)> = combined
-        .into_iter()
-        .map(|(k, r)| (k, exact_rational::Rational::scale_to(&r, &common_den)))
-        .collect();
-    let mut gcd = num_bigint::BigInt::zero();
-    for (_, val) in &scaled_terms {
-        gcd = integer::gcd_bigint(&gcd, val);
-    }
-    let (divisor, sigma) = if gcd.is_zero() {
-        (num_bigint::BigInt::one(), number::Rational::one())
-    } else {
-        (
-            gcd.clone(),
-            number::Rational::from_big(num_rational::BigRational::new(common_den, gcd)),
-        )
-    };
-
-    let mut out_terms = Vec::with_capacity(scaled_terms.len());
-    for (idx, val) in scaled_terms {
-        let coeff = (val / &divisor).to_i64().ok_or(ScalingError::OutOfRange)?;
-        if !domain::Coefficient::admits(i128::from(coeff)) {
-            return Err(ScalingError::OutOfRange);
-        }
-        if coeff != 0 {
-            out_terms.push((idx, coeff));
-        }
-    }
-
-    let obj_rescale = core_scale::ObjectiveRescale::new(sense.to_raw(), sigma, constant.clone());
-    Ok(crate::MirrorObjective {
-        sense,
-        terms: out_terms,
-        rescale: obj_rescale,
-    })
+    col::scale_objective(sense, terms, constant, col_scales)
 }
 
 /// Rescales mirror rows containing `col_idx` after multiplying column `col_idx`'s scale by `mult`.
@@ -453,41 +407,7 @@ pub(crate) fn rescale_rows_for_col(
     col_idx: usize,
     mult: &number::Rational,
 ) -> Result<Vec<crate::MirrorRow>, ScalingError> {
-    let mult_big = mult.to_big_rational();
-    let mut out = Vec::with_capacity(rows.len());
-
-    for row in rows {
-        if !row.terms.iter().any(|&(c, _)| c == col_idx) {
-            out.push(row.clone());
-            continue;
-        }
-        let Some(range) = row.range else {
-            out.push(row.clone());
-            continue;
-        };
-        let rat_iter = row.terms.iter().map(|&(c, coeff)| {
-            let big = if c == col_idx {
-                num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff)) / &mult_big
-            } else {
-                num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff))
-            };
-            (c, number::Rational::from_big(big))
-        });
-        let (lo, hi) = range.bounds();
-        let (scaled, extra_factor) = scale_rational_row_with_scale(
-            rat_iter,
-            lo.map(|v| number::Rational::from(i128::from(v))),
-            hi.map(|v| number::Rational::from(i128::from(v))),
-        )?;
-        let next_range = opt_bounds_to_domain_range(scaled.lower, scaled.upper)?;
-        out.push(crate::MirrorRow {
-            terms: scaled.terms,
-            range: Some(next_range),
-            scale: &row.scale * &extra_factor,
-        });
-    }
-
-    Ok(out)
+    col::rescale_rows_for_col(rows, col_idx, mult)
 }
 
 /// Rescales a mirror objective when column `col_idx`'s scale is multiplied by `mult`.
@@ -496,71 +416,7 @@ pub(crate) fn rescale_objective_for_col(
     col_idx: usize,
     mult: &number::Rational,
 ) -> Result<crate::MirrorObjective, ScalingError> {
-    if !obj.terms.iter().any(|&(c, _)| c == col_idx) {
-        return Ok(obj.clone());
-    }
-    let mult_big = mult.to_big_rational();
-    if mult_big.is_zero() {
-        return Err(ScalingError::OutOfRange);
-    }
-    let mut combined: BTreeMap<usize, num_rational::BigRational> = BTreeMap::new();
-    for &(c, coeff) in &obj.terms {
-        if coeff == 0 {
-            continue;
-        }
-        let big = if c == col_idx {
-            num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff)) / &mult_big
-        } else {
-            num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff))
-        };
-        let next = match combined.remove(&c) {
-            Some(prev) => prev + big,
-            None => big,
-        };
-        if !next.is_zero() {
-            combined.insert(c, next);
-        }
-    }
-
-    let common_den = exact_rational::Rational::common_denom(combined.values());
-    let scaled_terms: Vec<(usize, num_bigint::BigInt)> = combined
-        .into_iter()
-        .map(|(k, r)| (k, exact_rational::Rational::scale_to(&r, &common_den)))
-        .collect();
-    let mut gcd = num_bigint::BigInt::zero();
-    for (_, val) in &scaled_terms {
-        gcd = integer::gcd_bigint(&gcd, val);
-    }
-    let (divisor, extra_sigma) = if gcd.is_zero() {
-        (num_bigint::BigInt::one(), number::Rational::one())
-    } else {
-        (
-            gcd.clone(),
-            number::Rational::from_big(num_rational::BigRational::new(common_den, gcd)),
-        )
-    };
-    let mut next_terms = Vec::with_capacity(scaled_terms.len());
-    for (idx, val) in scaled_terms {
-        let coeff = (val / &divisor).to_i64().ok_or(ScalingError::OutOfRange)?;
-        if !domain::Coefficient::admits(i128::from(coeff)) {
-            return Err(ScalingError::OutOfRange);
-        }
-        if coeff != 0 {
-            next_terms.push((idx, coeff));
-        }
-    }
-    let next_sigma = obj.rescale.sigma() * &extra_sigma;
-    let next_rescale = core_scale::ObjectiveRescale::new(
-        obj.rescale.sense(),
-        next_sigma,
-        obj.rescale.constant().clone(),
-    );
-
-    Ok(crate::MirrorObjective {
-        sense: obj.sense,
-        terms: next_terms,
-        rescale: next_rescale,
-    })
+    col::rescale_objective_for_col(obj, col_idx, mult)
 }
 
 /// Computes `floor(q)` for an exact [`num_rational::BigRational`].
@@ -603,33 +459,5 @@ pub(crate) fn div_rem_euclid(
 
 /// Checks whether a [`num_bigint::BigInt`] lies within `domain::Bounds` and fits in `i64`.
 pub(crate) fn checked_bound_i64(val: &num_bigint::BigInt) -> Result<i64, ScalingError> {
-    let as_i128 = val.to_i128().ok_or(ScalingError::OutOfRange)?;
-    if !domain::Bounds::admits(as_i128) {
-        return Err(ScalingError::OutOfRange);
-    }
-
-    i64::try_from(as_i128).map_err(|_| ScalingError::OutOfRange)
-}
-
-fn try_integer_bounds(
-    lower: Option<&number::Rational>,
-    upper: Option<&number::Rational>,
-) -> Option<EndpointPair<i64>> {
-    let to_bound = |opt: Option<&number::Rational>| -> Option<Option<i64>> {
-        match opt {
-            None => Some(None),
-            Some(r) => {
-                let v = r.as_i128()?;
-                if !domain::Bounds::admits(v) {
-                    return None;
-                }
-                Some(Some(i64::try_from(v).ok()?))
-            }
-        }
-    };
-
-    Some(EndpointPair {
-        lower: to_bound(lower)?,
-        upper: to_bound(upper)?,
-    })
+    col::checked_bound_i64(val)
 }

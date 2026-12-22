@@ -42,16 +42,14 @@ pub(super) fn reconstruct_rational_fallback_deferred(
         let row = ctx.rows.get(r_idx)?;
         let status = *ctx.row_statuses.get(r_idx)?;
         let side = verify::nonbasic_row_side(row, status)?;
-        let mut rhs = num_rational::BigRational::from_integer(num_bigint::BigInt::from(side));
+        let mut rhs = super::RhsAcc::new(i128::from(side));
         let mut map = BTreeMap::new();
         for &(c_idx, coeff) in row.terms {
             let &b_slot = ctx.col_to_basic.get(c_idx)?;
             if b_slot == u32::MAX {
                 let &nb_val = nonbasic_vals.get(c_idx)?;
                 if nb_val != 0 {
-                    rhs -= num_rational::BigRational::from_integer(
-                        num_bigint::BigInt::from(coeff) * num_bigint::BigInt::from(nb_val),
-                    );
+                    rhs.sub_prod(coeff, nb_val);
                 }
             } else {
                 *map.entry(b_slot as usize)
@@ -59,7 +57,10 @@ pub(super) fn reconstruct_rational_fallback_deferred(
                     num_rational::BigRational::from_integer(num_bigint::BigInt::from(coeff));
             }
         }
-        eqs.push((map, rhs));
+        eqs.push((
+            map,
+            num_rational::BigRational::from_integer(rhs.into_bigint()),
+        ));
     }
 
     let flag = abort.map(clock::CancelToken::as_atomic);
@@ -135,30 +136,31 @@ fn solve_fallback_duals(
     }
 
     let eqs: Vec<_> = dual_rows.into_iter().zip(dual_rhs).collect();
-    let solved = linear::solve_rational_scaled_with(
-        eqs.clone(),
-        linear::DixonPolicy::AlwaysFirst,
-        limit,
-        abort,
-    )
-    .or_else(|| {
-        if nb_count <= basic_count {
-            return None;
-        }
-        let restricted = eqs
-            .into_iter()
-            .map(|(mut map, rhs)| {
-                map.retain(|&n_slot, _| n_slot < basic_count);
-                (map, rhs)
-            })
-            .collect();
+    let solved = if nb_count <= basic_count {
+        linear::solve_rational_scaled_with(eqs, linear::DixonPolicy::AlwaysFirst, limit, abort)?
+    } else {
         linear::solve_rational_scaled_with(
-            restricted,
+            eqs.clone(),
             linear::DixonPolicy::AlwaysFirst,
             limit,
             abort,
         )
-    })?;
+        .or_else(|| {
+            let restricted = eqs
+                .into_iter()
+                .map(|(mut map, rhs)| {
+                    map.retain(|&n_slot, _| n_slot < basic_count);
+                    (map, rhs)
+                })
+                .collect();
+            linear::solve_rational_scaled_with(
+                restricted,
+                linear::DixonPolicy::AlwaysFirst,
+                limit,
+                abort,
+            )
+        })?
+    };
     let (numer_map, mut common_den) = solved.solution;
     if common_den.is_zero() {
         return None;
