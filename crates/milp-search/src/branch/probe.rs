@@ -370,12 +370,22 @@ fn arm_gain(
             }
         }
         ProbeArmOutcome::Infeasible { .. } | ProbeArmOutcome::Cutoff { .. } => 1_000.0 * step,
-        ProbeArmOutcome::Unsolved { .. } => match pseudocosts {
-            Some((table, steering)) => {
-                pseudocost::estimate(table, Some(steering), cand.col, dir, step)
-            }
-            None => step,
-        },
+        ProbeArmOutcome::Unsolved { partial_bound } => {
+            let est = match pseudocosts {
+                Some((table, steering)) => {
+                    pseudocost::estimate(table, Some(steering), cand.col, dir, step)
+                }
+                None => step,
+            };
+            let lb_gain = partial_bound
+                .as_ref()
+                .map(number::Rational::to_f64_lossy)
+                .filter(|v| v.is_finite() && parent_obj.is_finite())
+                .map(|v| v - parent_obj)
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0);
+            est.max(lb_gain)
+        }
     }
 }
 
@@ -676,6 +686,8 @@ mod tests {
 
     #[test]
     fn unsolved_probe_arm_falls_back_to_pseudocost_estimate() {
+        use milp_exact::number;
+
         use crate::branch::pseudocost;
 
         let col = column::Id::new(0);
@@ -703,5 +715,18 @@ mod tests {
         );
         // 4.0 unit gain * 0.5 step = 2.0 (instead of hardcoded 0.001).
         assert!((est - 2.0).abs() < 1e-12);
+
+        // Partial bound (15.0 - 10.0 = 5.0) strictly above estimate (2.0) lifts gain cleanly.
+        let with_pb = probe::ProbeArmOutcome::Unsolved {
+            partial_bound: Some(number::Rational::from(15_i64)),
+        };
+        let est_pb = super::arm_gain(
+            &with_pb,
+            &cand,
+            10.0,
+            branch::BranchDirection::Down,
+            Some((&table, &steering)),
+        );
+        assert!((est_pb - 5.0).abs() < 1e-12);
     }
 }

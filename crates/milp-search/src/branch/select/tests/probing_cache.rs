@@ -842,6 +842,102 @@ fn select_with_lp_evicts_probe_cache_on_stopped_error() {
 }
 
 #[test]
+fn unsolved_arm_uses_partial_bound_gain_as_lower_bound_on_estimate() {
+    use milp_exact::number;
+
+    let pol = policy::BranchPolicy::default();
+    let cand = super::make_test_cand(column::Id::new(0), 0.5, 0, 0);
+    let mut table = branch::PseudocostTable::new();
+    table.record_observation(cand.col, branch::BranchDirection::Down, 2_000_000, 1);
+    let mut steering = pseudocost::SteeringTable::new();
+    steering.observe_per_unit(cand.col, branch::BranchDirection::Down, 2.0);
+    // Pseudocost estimate is 2.0 * 0.5 = 1.0.
+
+    let ctx_present = probe_eval::ProbeEvalContext {
+        parent_obj: 10.0,
+        pseudo_cap: None,
+        inc_presence: select::IncumbentPresence::Present,
+        primal_urgency: 0.5,
+        scoring: &pol.scoring,
+    };
+
+    // Larger partial bound (14.0 -> gain 4.0 > est 1.0) lifts the score gain cleanly.
+    let strong_partial = strong_cache::CachedArmOutcome::Unsolved {
+        partial_bound: Some(number::Rational::from(14_i64)),
+    };
+    let g_strong = scoring::conditioned_cached_arm_gain(
+        &strong_partial,
+        None,
+        &cand,
+        branch::BranchDirection::Down,
+        (&table, &steering),
+        ctx_present,
+    );
+    assert!((g_strong - 4.0).abs() < 1e-12, "got {g_strong}");
+
+    // Smaller partial bound (10.5 -> gain 0.5 < est 1.0) keeps the pseudocost estimate.
+    let weak_partial = strong_cache::CachedArmOutcome::Unsolved {
+        partial_bound: Some(number::Rational::new(21, 2).unwrap()),
+    };
+    let g_weak = scoring::conditioned_cached_arm_gain(
+        &weak_partial,
+        None,
+        &cand,
+        branch::BranchDirection::Down,
+        (&table, &steering),
+        ctx_present,
+    );
+    assert!((g_weak - 1.0).abs() < 1e-12, "got {g_weak}");
+
+    // Partial bound below parent objective (9.0) or non-finite parent_obj keeps estimate safely.
+    let below_parent = strong_cache::CachedArmOutcome::Unsolved {
+        partial_bound: Some(number::Rational::from(9_i64)),
+    };
+    let g_below = scoring::conditioned_cached_arm_gain(
+        &below_parent,
+        None,
+        &cand,
+        branch::BranchDirection::Down,
+        (&table, &steering),
+        ctx_present,
+    );
+    assert!((g_below - 1.0).abs() < 1e-12, "got {g_below}");
+
+    let ctx_nan = probe_eval::ProbeEvalContext {
+        parent_obj: f64::NAN,
+        ..ctx_present
+    };
+    let g_nan = scoring::conditioned_cached_arm_gain(
+        &strong_partial,
+        None,
+        &cand,
+        branch::BranchDirection::Down,
+        (&table, &steering),
+        ctx_nan,
+    );
+    assert!((g_nan - 1.0).abs() < 1e-12, "got {g_nan}");
+
+    // Pre-incumbent pseudo-cutoff smoothly saturates large partial bounds (`cap=100, gain=400 -> 175`).
+    let huge_partial = strong_cache::CachedArmOutcome::Unsolved {
+        partial_bound: Some(number::Rational::from(410_i64)),
+    };
+    let ctx_capped = probe_eval::ProbeEvalContext {
+        pseudo_cap: Some(100.0),
+        inc_presence: select::IncumbentPresence::Absent,
+        ..ctx_present
+    };
+    let g_capped = scoring::conditioned_cached_arm_gain(
+        &huge_partial,
+        None,
+        &cand,
+        branch::BranchDirection::Down,
+        (&table, &steering),
+        ctx_capped,
+    );
+    assert!((g_capped - 175.0).abs() < 1e-12, "got {g_capped}");
+}
+
+#[test]
 fn cached_unsolved_arm_does_not_inflate_zero_pseudocost_or_override_steering_global_mean() {
     let pol = policy::BranchPolicy::default();
     let cand = super::make_test_cand(column::Id::new(0), 0.5, 0, 0);

@@ -1,12 +1,34 @@
 //! Pre-incumbent gain conditioning, near-best tie breaking, and candidate selection helpers.
 
 use milp_core::problem::column;
+use milp_exact::number;
 use milp_model::kernel::structure;
 use milp_model::policy;
 
 use super::budget;
 use super::probe_eval;
 use crate::branch::{self, pseudocost, strong_cache, trail};
+
+/// Extracts the non-negative finite dual gain proved by an unsolved probe arm's safe partial
+/// bound relative to `parent_obj` (both in raw simplex objective space).
+fn partial_bound_gain(partial_bound: Option<&number::Rational>, parent_obj: f64) -> f64 {
+    if !parent_obj.is_finite() {
+        return 0.0;
+    }
+    let Some(pb) = partial_bound else {
+        return 0.0;
+    };
+    let val = pb.to_f64_lossy();
+    if !val.is_finite() {
+        return 0.0;
+    }
+    let diff = val - parent_obj;
+    if diff.is_finite() && diff > 0.0 {
+        diff
+    } else {
+        0.0
+    }
+}
 
 /// Smoothly saturates gains above `cap` onto `[cap, 2 * cap)` while keeping `[0, cap]` exact and
 /// preserving strict monotonicity for all finite gains (`C^1`-continuous at `gain == cap`).
@@ -52,9 +74,10 @@ pub(super) fn conditioned_cached_arm_gain(
         strong_cache::CachedArmOutcome::Fathomed { .. } => {
             ctx.pseudo_cap.map_or(1_000.0 * step, |cap| 2.0 * cap)
         }
-        strong_cache::CachedArmOutcome::Unsolved { .. } => {
+        strong_cache::CachedArmOutcome::Unsolved { partial_bound } => {
             let est = pseudocost::estimate(tables.0, Some(tables.1), cand.col, dir, step);
-            condition_pre_incumbent_gain(est, ctx.pseudo_cap)
+            let lb_gain = partial_bound_gain(partial_bound.as_ref(), ctx.parent_obj);
+            condition_pre_incumbent_gain(est.max(lb_gain), ctx.pseudo_cap)
         }
     }
 }
