@@ -131,7 +131,7 @@ pub(crate) fn execute_worker_assignment(
                     let tree_cuts_switch = if cuts_on_node {
                         if slot.cursors.local_pool_rev != view.tables.pool.rev {
                             if let Some(ref shared_pool) = view.tables.pool.table {
-                                slot.local_pool = (**shared_pool).clone();
+                                slot.local_pool.sync_from(shared_pool);
                                 slot.cursors.local_pool_rev = view.tables.pool.rev;
                             } else {
                                 live_dive::sync_worker_local_pool_if_self_written(slot, view);

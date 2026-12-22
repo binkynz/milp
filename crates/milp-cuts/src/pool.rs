@@ -5,6 +5,7 @@
 //! without aliasing active or deactivated rows.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use milp_core::problem::objective;
 use milp_core::row_origin;
@@ -62,7 +63,7 @@ pub enum PoolEntryState {
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct PoolEntry {
-    cut: cut::Cut,
+    cut: Arc<cut::Cut>,
     row_ref: row_origin::RowRef,
     generation: u64,
     age: u32,
@@ -74,7 +75,7 @@ pub struct PoolEntry {
 impl PoolEntry {
     /// Returns the underlying exact cut with proof witness metadata.
     #[must_use]
-    pub const fn cut(&self) -> &cut::Cut {
+    pub fn cut(&self) -> &cut::Cut {
         &self.cut
     }
 
@@ -408,7 +409,7 @@ impl CutPool {
             slot_ref.reusable_pos = None;
             slot_ref.acceptance = mode;
             slot_ref.entry = Some(PoolEntry {
-                cut: new_cut,
+                cut: Arc::new(new_cut),
                 row_ref,
                 generation: slot_gen,
                 age: 0,
@@ -453,7 +454,7 @@ impl CutPool {
             old_digest = entry.cut.hash().digest;
             old_nnz = entry.cut.support();
             state = entry.state;
-            entry.cut = updated;
+            entry.cut = Arc::new(updated);
             entry.generation = new_gen;
             entry.age = 0;
             slot.generation = new_gen;
@@ -526,7 +527,7 @@ impl CutPool {
         self.free_slots.push(slot_u32);
         self.meta.active_count = self.meta.active_count.saturating_sub(1);
 
-        Some(entry.cut)
+        Some(Arc::unwrap_or_clone(entry.cut))
     }
 
     /// Returns the stored [`PoolEntry`] for `row_ref`, if still live.
