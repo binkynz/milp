@@ -63,6 +63,7 @@ fn staircase(rows: u32, columns: u32) -> session::ExactLpSession {
             analysis_share: 1.0,
             steps: 1,
             epochs: 16,
+            early: None,
         }),
         ..simplex_policy::SimplexPolicy::default()
     };

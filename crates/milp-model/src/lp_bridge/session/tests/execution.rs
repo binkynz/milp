@@ -100,6 +100,7 @@ fn eager(prob: &problem::Problem, execution: &exec::Execution) -> session::LpSes
         analysis_share: 1.0,
         steps: 1,
         epochs: 16,
+        early: None,
     });
     let model = Arc::new(lp.simplex.model().clone());
     let settings = simplex_policy::SimplexPolicy {
