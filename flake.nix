@@ -133,8 +133,8 @@
             ! cargo tree -p milp-model -e normal --locked | grep -Eq '\b(milp-format|flate2|milp-presolve|milp-cuts|milp-sym|milp-heur|milp-cert|milp-search|milp-cli|milp-bench|milp-testkit)\b'
             for leaf in milp-presolve milp-cuts milp-sym milp-heur milp-cert; do
               others="$(printf '%s\n' milp-presolve milp-cuts milp-sym milp-heur milp-cert milp-search | grep -vx "$leaf" | paste -sd'|' -)"
-              ! cargo tree -p "$leaf" -e normal --locked | grep -Eq "\\b(${others})\\b"
-              ! cargo tree -p "$leaf" -e dev --locked | grep -Eq "\\b(${others})\\b"
+              ! cargo tree -p "$leaf" -e normal --locked | grep -Eq "\\b(''${others})\\b"
+              ! cargo tree -p "$leaf" -e dev --locked | grep -Eq "\\b(''${others})\\b"
             done
             ! cargo tree -p milp-cert -e normal --locked | grep -Eq '\bflate2\b'
             ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio|milp-cli|milp-bench)\b'
