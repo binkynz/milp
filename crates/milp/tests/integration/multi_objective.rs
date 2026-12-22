@@ -408,7 +408,7 @@ fn epoch_committed_carries_level_and_unscaled_dual_bounds_across_senses_and_scal
     // coefficients + offset) under SearchOnly so both levels branch into EpochCommitted.
     let opts = options::Options::new().with_emphasis(options::Emphasis::SearchOnly);
     let mut epoch_levels_seen = BTreeSet::new();
-    for n in [12_usize, 18, 24] {
+    for n in [12_usize, 18, 24, 30, 36, 42] {
         let mut m = model::Model::new();
         let xs: Vec<model::Var> = (0..n).map(|_| m.bin_var().unwrap()).collect();
         let cap = i64::try_from(4 * n + 1).unwrap();
@@ -500,6 +500,9 @@ fn epoch_committed_carries_level_and_unscaled_dual_bounds_across_senses_and_scal
                 vals.windows(2).all(|w| w.first() >= w.get(1)),
                 "n={n}: l1 bounds not monotone: {vals:?}"
             );
+        }
+        if n >= 24 && epoch_levels_seen.len() == 2 {
+            break;
         }
     }
     assert_eq!(
