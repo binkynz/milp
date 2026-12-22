@@ -1,5 +1,7 @@
 //! Checked slice access and dense vector kernels shared by the interior-point modules.
 
+use milp_core::clock;
+
 use crate::session;
 
 #[inline]
@@ -41,6 +43,39 @@ pub(super) fn narrow(value: usize, site: &'static str) -> Result<u32, session::I
     u32::try_from(value).map_err(|_| session::InvariantError { at: site })
 }
 
+/// Kinds of counted work, by what they cost next to one step of the simplex engine's factor.
+///
+/// The prices are fitted to running times, so that a tick lasts as long here as in a simplex solve
+/// whichever kind dominates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    /// Dense columns, four at a time.
+    Factor,
+    /// Substitution through the factor.
+    Solve,
+    /// A pass over the sparse matrix.
+    Pass,
+    /// Index chasing before the first factorization.
+    Setup,
+}
+
+impl Step {
+    /// Charged operations for `count` steps, rounded up.
+    pub(super) fn price(self, count: u64) -> u64 {
+        let eighths = match self {
+            Step::Factor => 4,
+            Step::Solve => 5,
+            Step::Pass => 8,
+            Step::Setup => 30,
+        };
+        count.saturating_mul(eighths).div_ceil(8)
+    }
+
+    pub(super) fn charge(self, clock: &mut clock::DetClock, count: u64) {
+        clock.record(clock::CounterFamily::Factorisation, self.price(count));
+    }
+}
+
 pub(super) fn ops(length: usize) -> u64 {
     u64::try_from(length).unwrap_or(u64::MAX)
 }
@@ -67,6 +102,25 @@ pub(super) fn largest(values: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use crate::barrier::kernel;
+
+    #[test]
+    fn a_step_costs_something_and_more_steps_never_cost_less() {
+        for step in [
+            kernel::Step::Factor,
+            kernel::Step::Solve,
+            kernel::Step::Pass,
+            kernel::Step::Setup,
+        ] {
+            assert_eq!(step.price(0), 0);
+            assert!(step.price(1) >= 1);
+            for count in 1..64 {
+                assert!(step.price(count + 1) >= step.price(count));
+            }
+            assert!(step.price(u64::MAX) >= u64::MAX / 8);
+        }
+        assert_eq!(kernel::Step::Factor.price(80), 40);
+        assert_eq!(kernel::Step::Setup.price(80), 300);
+    }
 
     #[test]
     fn checked_access_reports_the_site_instead_of_a_default() {

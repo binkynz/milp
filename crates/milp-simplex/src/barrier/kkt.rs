@@ -186,10 +186,7 @@ impl Solver {
         for ((entry, f), weight) in x.iter_mut().zip(f).zip(&self.weights) {
             *entry = weight * (*entry - f);
         }
-        clock.record(
-            clock::CounterFamily::Factorisation,
-            kernel::ops(2 * form.by_column.nonzeros()),
-        );
+        kernel::Step::Pass.charge(clock, kernel::ops(2 * form.by_column.nonzeros()));
         Ok(Solution { x, y, error: 0.0 })
     }
 
@@ -214,8 +211,8 @@ impl Solver {
             for (entry, step) in image.iter_mut().zip(&step) {
                 *entry += self.shift * step;
             }
-            clock.record(
-                clock::CounterFamily::Factorisation,
+            kernel::Step::Pass.charge(
+                clock,
                 kernel::ops(2 * form.by_column.nonzeros() + 4 * y.len()),
             );
             let length = along / kernel::dot(&step, &image);
@@ -263,8 +260,8 @@ impl Solver {
         }
         self.factor.backward(&self.symbolic, &mut inner)?;
         let border = 2 * self.border.width() * inner.len();
-        clock.record(
-            clock::CounterFamily::Factorisation,
+        kernel::Step::Solve.charge(
+            clock,
             kernel::ops(2 * self.symbolic.entries() + inner.len() + border),
         );
         self.symbolic
@@ -295,10 +292,7 @@ impl Solver {
         for (entry, g) in over_y.iter_mut().zip(g) {
             *entry = g - *entry;
         }
-        clock.record(
-            clock::CounterFamily::Factorisation,
-            kernel::ops(2 * form.by_column.nonzeros()),
-        );
+        kernel::Step::Pass.charge(clock, kernel::ops(2 * form.by_column.nonzeros()));
         Ok((over_x, over_y))
     }
 }

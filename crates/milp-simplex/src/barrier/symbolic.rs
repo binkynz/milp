@@ -49,10 +49,7 @@ impl Symbolic {
             .collect::<Result<Vec<u32>, _>>()?;
         let position = inverse(&order)?;
         let parent = tree(graph, &order, &position)?;
-        clock.record(
-            clock::CounterFamily::Factorisation,
-            kernel::ops(8 * graph.edges() + 8 * order.len()),
-        );
+        kernel::Step::Setup.charge(clock, kernel::ops(8 * graph.edges() + 8 * order.len()));
 
         let mut counts = vec![0_usize; order.len()];
         let counted = walk(graph, (&order, &position), &parent, clock, |column, _| {
@@ -73,10 +70,11 @@ impl Symbolic {
             let count = kernel::ops(count);
             operations = operations.saturating_add(count.saturating_mul(count + 3) / 2 + 1);
         }
-        // A factorization is charged a quarter of its multiply-adds at least.
-        let charge = clock
-            .weights()
-            .charge_for(clock::CounterFamily::Factorisation, operations / 4);
+        // A factorization takes at least one step for every four multiply-adds.
+        let charge = clock.weights().charge_for(
+            clock::CounterFamily::Factorisation,
+            kernel::Step::Factor.price(operations / 4),
+        );
         if clock
             .frame_budget_remaining_sub_ticks()
             .is_some_and(|left| left < charge)
@@ -264,7 +262,7 @@ fn walk(
                 at = kernel::at(parent, at as usize, SITE)?;
             }
         }
-        clock.record(clock::CounterFamily::Factorisation, work);
+        kernel::Step::Setup.charge(clock, work);
         if clock.is_frame_expired() {
             return Ok(false);
         }
@@ -278,6 +276,7 @@ mod tests {
 
     use proptest::prelude::*;
 
+    use milp_core::clock;
     use milp_core::index::Key as _;
 
     use crate::barrier::{fixture, graph, kernel, symbolic};
@@ -349,12 +348,18 @@ mod tests {
 
     #[test]
     fn a_budget_below_one_factorization_declines_before_any_is_started() {
-        let everyone = graph(300, &[(0..300).collect()]);
-        let order: Vec<u32> = (0..300).collect();
+        let everyone = graph(600, &[(0..600).collect()]);
+        let order: Vec<u32> = (0..600).collect();
         let mut whole = fixture::clock();
-        symbolic::Symbolic::analyse(&everyone, &order, &mut whole).unwrap();
+        let symbolic = symbolic::Symbolic::analyse(&everyone, &order, &mut whole)
+            .unwrap()
+            .unwrap();
+        let least = whole.weights().charge_for(
+            clock::CounterFamily::Factorisation,
+            kernel::Step::Factor.price(symbolic.operations() / 4),
+        );
         let mut clock = fixture::clock();
-        let mut frame = clock.push_frame_sub_ticks(2 * whole.view().spent_sub_ticks());
+        let mut frame = clock.push_frame_sub_ticks(whole.view().spent_sub_ticks() + least / 2);
 
         assert_eq!(
             symbolic::Symbolic::analyse(&everyone, &order, frame.clock_mut()),

@@ -13,6 +13,9 @@ use crate::{session, slot, sparse};
 
 const SITE: &str = "barrier::problem";
 
+// Relative size of what cancellation leaves of a sum that should vanish.
+const ROUNDING: f64 = 4.0 * f64::EPSILON;
+
 /// Closed interval whose sides may be infinite.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Interval {
@@ -54,7 +57,13 @@ impl Interval {
         }
     }
 
-    fn excess(self, value: f64) -> f64 {
+    /// Distance to the nearest side from inside, zero from outside.
+    pub(super) fn distance(self, value: f64) -> f64 {
+        (value - self.lower).min(self.upper - value).max(0.0)
+    }
+
+    /// Distance to the nearest side from outside, zero from inside.
+    pub(super) fn excess(self, value: f64) -> f64 {
         (self.lower - value).max(value - self.upper).max(0.0)
     }
 
@@ -157,6 +166,62 @@ impl Problem {
             *entry = cost - *entry;
         }
         Ok(reduced)
+    }
+
+    /// How much more each reduced cost shrank than the distance to the nearest bound from an
+    /// earlier pair `(x, y)` to a later one, as a logarithm, for columns then rows; zero for an
+    /// open side.
+    pub(super) fn trend(
+        &self,
+        later: (&[f64], &[f64]),
+        earlier: (&[f64], &[f64]),
+    ) -> Result<Vec<f64>, session::InvariantError> {
+        let later = self.sizes(later)?;
+        let earlier = self.sizes(earlier)?;
+
+        Ok(later
+            .into_iter()
+            .zip(earlier)
+            .map(
+                |((distance, multiplier), (distance_before, multiplier_before))| {
+                    if distance.is_infinite() {
+                        return 0.0;
+                    }
+                    distance.ln() - distance_before.ln() - multiplier.ln() + multiplier_before.ln()
+                },
+            )
+            .collect())
+    }
+
+    // Distance to the nearest bound and size of the reduced cost, neither below what rounding
+    // its terms leaves behind.
+    fn sizes(&self, (x, y): (&[f64], &[f64])) -> Result<Vec<(f64, f64)>, session::InvariantError> {
+        let magnitude = |values: &[f64]| values.iter().map(|value| value.abs()).collect();
+        let (x_size, y_size): (Vec<f64>, Vec<f64>) = (magnitude(x), magnitude(y));
+        let activity = self.activity(x)?;
+        let reduced = self.reduced_costs(y)?;
+        let gross_activity = gather_with(&self.by_row, &x_size, f64::abs)?;
+        let gross_reduced = gather_with(&self.by_column, &y_size, f64::abs)?;
+        let floor = |gross: f64| (gross * ROUNDING).max(f64::MIN_POSITIVE);
+        let primal_terms = x_size.iter().chain(&gross_activity);
+        let dual_terms = gross_reduced
+            .iter()
+            .zip(&self.cost)
+            .map(|(gross, cost)| gross + cost.abs())
+            .chain(y_size.iter().copied());
+
+        Ok(self
+            .measured(x, &activity)
+            .zip(self.measured(&reduced, y))
+            .zip(primal_terms.zip(dual_terms))
+            .map(|(((side, value, _), (_, multiplier, _)), (at, price))| {
+                let distance = side.distance(value);
+                (
+                    distance.max(floor(at + side.anchor().abs())),
+                    multiplier.abs().max(floor(price)),
+                )
+            })
+            .collect())
     }
 
     /// Measures a primal-dual pair. A multiplier leaning on an infinite side is dual residual,
@@ -296,6 +361,14 @@ pub(super) fn gather<I: milp_core::index::Key>(
     lines: &sparse::Lines<I, f64>,
     x: &[f64],
 ) -> Result<Vec<f64>, session::InvariantError> {
+    gather_with(lines, x, |value| value)
+}
+
+fn gather_with<I: milp_core::index::Key>(
+    lines: &sparse::Lines<I, f64>,
+    x: &[f64],
+    entry_of: impl Fn(f64) -> f64,
+) -> Result<Vec<f64>, session::InvariantError> {
     (0..lines.count())
         .map(|line| {
             lines
@@ -303,7 +376,7 @@ pub(super) fn gather<I: milp_core::index::Key>(
                 .into_iter()
                 .flatten()
                 .try_fold(0.0, |total, (entry, value)| {
-                    Ok(total + value * kernel::at(x, entry.slot(), SITE)?)
+                    Ok(total + entry_of(value) * kernel::at(x, entry.slot(), SITE)?)
                 })
         })
         .collect()
@@ -417,6 +490,38 @@ mod tests {
         assert_eq!((exact.objective, exact.bound), (4.0, 4.0));
         assert!(short.primal > 0.05 && short.gap > 0.2, "{short:?}");
         assert!(against.dual > 0.1, "{against:?}");
+    }
+
+    #[test]
+    fn the_trend_tells_vanishing_reduced_costs_from_vanishing_distances() {
+        for factor in [1_i64, 1_000, 1_000_000] {
+            let unit = factor as f64;
+            // x1 leaves its bound at a hundredth of the reduced cost, x0 comes to it.
+            let trend = covering(factor)
+                .trend(
+                    (&[1e-6, 4.0], &[(1.0 - 1e-8) / unit]),
+                    (&[1e-4, 4.0], &[(1.0 - 1e-6) / unit]),
+                )
+                .unwrap();
+
+            let [first, second, row] = trend.as_slice() else {
+                panic!("{trend:?}");
+            };
+            assert!(first.abs() < 1e-6, "{trend:?}");
+            assert!((second - 100.0_f64.ln()).abs() < 1e-6, "{trend:?}");
+            assert!(*row < -4.0, "{trend:?}");
+        }
+    }
+
+    #[test]
+    fn what_rounding_leaves_of_a_reduced_cost_has_no_trend_of_its_own() {
+        let problem = covering(1);
+        let noise = |ulps: f64| [1.0 - ulps * f64::EPSILON];
+        let trend = problem
+            .trend((&[4.0, 1.0], &noise(2.0)), (&[4.0, 1.0], &noise(0.0)))
+            .unwrap();
+
+        assert!(trend.iter().all(|trend| trend.abs() < 1e-9), "{trend:?}");
     }
 
     #[test]

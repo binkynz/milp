@@ -76,6 +76,78 @@ fn planted_programs_reach_their_optimum_in_both_poses_at_every_scale() {
     }
 }
 
+// The sizes of the planted reduced costs tell the two sides of the split apart in every column.
+#[test]
+fn the_trend_of_an_optimal_point_agrees_with_its_values() {
+    for seed in 0..6 {
+        let program = fixture::Planted {
+            rows: 60,
+            columns: 140,
+            dense: 0,
+            seed,
+        }
+        .program();
+        for pose in POSES {
+            let name = format!("seed {seed}, {pose:?}");
+            let report = run(&program, &posed(pose));
+            let barrier::BarrierOutcome::Optimal(point) = report.outcome else {
+                panic!("{name}: {:?}", report.outcome);
+            };
+            let mut falling = 0;
+            let mut priced = 0;
+
+            assert_eq!(point.trend.len(), 200, "{name}");
+            for (column, (trend, price)) in point.trend.iter().zip(&point.reduced_costs).enumerate()
+            {
+                let site = format!("{name}, column {column}: {trend} at {price}");
+                match column % 5 {
+                    3 => assert_eq!(*trend, 0.0, "{site}"),
+                    4 => {}
+                    _ if price.abs() > 1e-2 => {
+                        assert!(*trend < 1.0, "{site}");
+                        priced += 1;
+                        falling += usize::from(*trend < -1.0);
+                    }
+                    _ => assert!(*trend > 1.0, "{site}"),
+                }
+            }
+            // The rest were on their bound to rounding at both ends.
+            assert!(4 * falling > 3 * priced, "{name}: {falling} of {priced}");
+        }
+    }
+}
+
+#[test]
+fn steps_past_the_tolerance_are_taken_while_they_gain_and_cost_no_verdict() {
+    for seed in 0..6 {
+        let program = fixture::Planted {
+            rows: 60,
+            columns: 140,
+            dense: 0,
+            seed,
+        }
+        .program();
+        for pose in POSES {
+            let name = format!("seed {seed}, {pose:?}");
+            let report = run(&program, &posed(pose));
+            let barrier::BarrierOutcome::Optimal(point) = &report.outcome else {
+                panic!("{name}: {:?}", report.outcome);
+            };
+            let residuals = point.residuals;
+            let worst = residuals.primal.max(residuals.dual).max(residuals.gap);
+            assert!(worst <= 1e-10, "{name}: {residuals:?}");
+
+            // A hundredth of this tolerance is below what rounding leaves.
+            let strict = barrier::BarrierPolicy {
+                tolerance: 1e-13,
+                ..posed(pose)
+            };
+            let stats = optimal(&program, &strict, &name);
+            assert!(stats.iterations <= 40, "{name}: {stats:?}");
+        }
+    }
+}
+
 #[test]
 fn separated_dense_columns_agree_with_keeping_them() {
     for rows in [60, 240, 960] {
@@ -318,13 +390,26 @@ fn a_frame_only_decides_where_the_solve_stops() {
     assert_eq!(framed(1).outcome, barrier::BarrierOutcome::WorkLimit(None));
     assert_eq!(framed(2 * spent), free);
     let mut before = 0;
+    let mut optimal = false;
     for share in 1..8 {
         let report = framed(spent * share / 8);
+        let met = match &report.outcome {
+            barrier::BarrierOutcome::WorkLimit(_) => false,
+            // The frame ran out between the tolerance and the last step that gained.
+            barrier::BarrierOutcome::Optimal(point) => {
+                let residuals = point.residuals;
+                let worst = residuals.primal.max(residuals.dual).max(residuals.gap);
+                assert!(worst <= policy.tolerance, "{share}/8: {residuals:?}");
+                true
+            }
+            other => panic!("{share}/8: {other:?}"),
+        };
         assert!(
-            matches!(report.outcome, barrier::BarrierOutcome::WorkLimit(_)),
-            "{share}/8: {:?}",
-            report.outcome
+            met || !optimal,
+            "{share}/8 lost the point of a smaller frame"
         );
+        assert!(share > 4 || !met, "{share}/8");
+        optimal = met;
         assert!(report.stats.iterations >= before, "{share}/8");
         before = report.stats.iterations;
     }

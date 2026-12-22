@@ -83,8 +83,8 @@ impl Border {
                 *kernel::at_mut(reduced, at as usize, SITE)? = value;
             }
             factor.forward(symbolic, reduced)?;
-            clock.record(
-                clock::CounterFamily::Factorisation,
+            kernel::Step::Solve.charge(
+                clock,
                 kernel::ops(symbolic.entries() + symbolic.dimension()),
             );
             if clock.is_frame_expired() {
@@ -107,8 +107,8 @@ impl Border {
                     .sum();
                 line.push(entry);
             }
-            clock.record(
-                clock::CounterFamily::Factorisation,
+            kernel::Step::Factor.charge(
+                clock,
                 kernel::ops((row + 1) * (symbolic.dimension() + row + 1)),
             );
             let column = kernel::at(&self.columns, row, SITE)?;

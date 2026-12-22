@@ -7,6 +7,7 @@
 //! Identical models, policies and clock frames give bit-identical reports: orderings break ties
 //! by index, and work is charged to the caller's [`clock::DetClock`] by operation count.
 
+mod basis_recovery;
 #[cfg(test)]
 mod fixture;
 mod form;
@@ -26,9 +27,11 @@ mod weighted;
 
 use milp_core::clock;
 
+pub use self::basis_recovery::{Recovery, RecoveryStats, recover_basis};
 pub use self::form::Pose;
 use crate::model::{self, objective};
-use crate::session;
+use crate::session::{self, snapshot};
+use crate::solve as simplex;
 
 /// Limits and strategy of a barrier solve.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +39,7 @@ pub struct BarrierPolicy {
     /// Largest number of predictor-corrector steps.
     pub max_iterations: u32,
     /// Relative primal, dual and gap tolerance, and the relative violation allowed in a ray.
+    /// A solve that meets it goes on to a hundredth of it while the steps keep gaining.
     pub tolerance: f64,
     /// Which linear program to factor for.
     pub orientation: Orientation,
@@ -83,6 +87,11 @@ pub struct Point {
     pub dual: Vec<f64>,
     /// Reduced costs `c - Aᵀy`, with the same sign convention over the column bounds.
     pub reduced_costs: Vec<f64>,
+    /// For every column, then every row: how much more its reduced cost shrank than its distance
+    /// to the nearest bound late in the solve, as a logarithm. In any units, large positive
+    /// values mark variables between their bounds in the limit and large negative ones variables
+    /// at a bound. Zero, as for open variables, says nothing.
+    pub trend: Vec<f64>,
     /// Quality of the pair.
     pub residuals: Residuals,
 }
@@ -151,13 +160,22 @@ pub struct BarrierStats {
     pub dependent_rows: u32,
 }
 
-/// Errors returned by [`solve`].
+/// Errors returned by [`solve`] and [`recover_basis`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The objective does not belong to the model.
     #[error("the model has no such objective")]
     UnknownObjective(objective::Id),
+    /// The point does not have one value per column and row of the model.
+    #[error("the point belongs to a model of another shape")]
+    ForeignPoint,
+    /// The session refused the recovered basis.
+    #[error(transparent)]
+    Basis(#[from] snapshot::Error),
+    /// The simplex solve from the recovered basis failed.
+    #[error(transparent)]
+    Simplex(#[from] simplex::Error),
     /// An internal invariant failed.
     #[error(transparent)]
     Invariant(#[from] session::InvariantError),
@@ -181,10 +199,7 @@ pub fn solve(
         Orientation::Fixed(pose) => pose,
     };
     let form = form::Form::new(&problem, pose)?;
-    clock.record(
-        clock::CounterFamily::Factorisation,
-        kernel::ops(32 * form.by_column.nonzeros()),
-    );
+    kernel::Step::Setup.charge(clock, kernel::ops(32 * form.by_column.nonzeros()));
     let equations = kernel::narrow(form.equations(), "barrier::solve")?;
     let kept = match policy.dense_columns {
         DenseColumns::Split => graph::split(&form.by_column, equations),
@@ -212,6 +227,7 @@ pub fn solve(
         cancel,
     };
     let finish = hsd::run(&problem, &form, &mut solver, limits, clock)?;
+    kernel::Step::Pass.charge(clock, kernel::ops(8 * form.by_column.nonzeros()));
     stats.iterations = finish.iterations;
     stats.factor_entries = solver.entries();
     stats.factor_operations = solver.operations();
@@ -219,21 +235,36 @@ pub fn solve(
     stats.dependent_rows = solver.dependent();
 
     let outcome = match finish.end {
-        hsd::End::Optimal => BarrierOutcome::Optimal(point(&problem, finish.pair)?),
+        hsd::End::Optimal => {
+            BarrierOutcome::Optimal(point(&problem, finish.pair, &finish.earlier)?)
+        }
         hsd::End::Infeasible => BarrierOutcome::Infeasible(finish.pair.y),
         hsd::End::Unbounded => BarrierOutcome::Unbounded(finish.pair.x),
-        hsd::End::IterationLimit => BarrierOutcome::IterationLimit(point(&problem, finish.pair)?),
-        hsd::End::WorkLimit => BarrierOutcome::WorkLimit(Some(point(&problem, finish.pair)?)),
-        hsd::End::Cancelled => BarrierOutcome::Cancelled(point(&problem, finish.pair)?),
-        hsd::End::Numerical => BarrierOutcome::Numerical(point(&problem, finish.pair)?),
+        hsd::End::IterationLimit => {
+            BarrierOutcome::IterationLimit(point(&problem, finish.pair, &finish.earlier)?)
+        }
+        hsd::End::WorkLimit => {
+            BarrierOutcome::WorkLimit(Some(point(&problem, finish.pair, &finish.earlier)?))
+        }
+        hsd::End::Cancelled => {
+            BarrierOutcome::Cancelled(point(&problem, finish.pair, &finish.earlier)?)
+        }
+        hsd::End::Numerical => {
+            BarrierOutcome::Numerical(point(&problem, finish.pair, &finish.earlier)?)
+        }
     };
     Ok(BarrierReport { outcome, stats })
 }
 
-fn point(problem: &problem::Problem, pair: form::Pair) -> Result<Point, session::InvariantError> {
+fn point(
+    problem: &problem::Problem,
+    pair: form::Pair,
+    earlier: &form::Pair,
+) -> Result<Point, session::InvariantError> {
     let quality = problem.assess(&pair.x, &pair.y)?;
 
     Ok(Point {
+        trend: problem.trend((&pair.x, &pair.y), (&earlier.x, &earlier.y))?,
         reduced_costs: problem.reduced_costs(&pair.y)?,
         primal: pair.x,
         dual: pair.y,

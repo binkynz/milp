@@ -1,0 +1,261 @@
+//! Scratch basis the pushes work on: an iterate copied from the session with a factor of its own.
+
+use milp_core::clock;
+use milp_core::index::Key as _;
+
+use super::classify;
+use crate::barrier::kernel;
+use crate::basis::{inverse, workspace};
+use crate::factor::{self, route};
+use crate::policy::{self, numerical};
+use crate::session::{self, snapshot};
+use crate::sparse::scattered;
+use crate::state::{self, partition};
+use crate::{scale, slot};
+
+const SITE: &str = "basis_recovery::frame";
+
+// Entries scanned in the time a factorization takes over one singleton.
+const SINGLETON: u64 = 64;
+
+/// The basis being recovered, with the primal values in `state` and the duals in `pair`.
+pub(super) struct Frame<'s> {
+    pub(super) scaling: &'s scale::Scaling,
+    pub(super) state: state::State,
+    pub(super) inverse: inverse::Inverse,
+    pub(super) workspace: workspace::Workspace,
+    pub(super) pair: classify::Pair,
+    /// Entries read or written outside the solves since the last charge.
+    pub(super) scanned: u64,
+    pub(super) factorizations: u32,
+    right: scattered::Scattered<slot::Row>,
+    solved: scattered::Scattered<slot::Position>,
+}
+
+/// Whether the basis could be factored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Factored {
+    Yes,
+    Cancelled,
+}
+
+impl<'s> Frame<'s> {
+    /// Takes the basis whose row `i` is held by `owners[i]`, or by its logical, still unfactored.
+    pub(super) fn new(
+        session: &'s session::Session,
+        pair: classify::Pair,
+        owners: &[Option<slot::Var>],
+    ) -> Result<Frame<'s>, session::InvariantError> {
+        let scaling = session.scaling();
+        let mut state = session.state().clone();
+        state.placement().restore(partition::Partition::crash(
+            scaling.structurals(),
+            scaling.rows(),
+            owners,
+        ))?;
+        for (slot, value) in (0_u32..).zip(&pair.value) {
+            let var = slot::Var::from_slot(slot);
+            state.primal_mut().set(var, *value)?;
+            if !state.partition().is_basic(var)? {
+                let side = match kernel::at(&pair.rest, var.slot(), SITE)?.side() {
+                    Some(side) => side,
+                    None => state.domain().nearer(var, *value)?,
+                };
+                state.placement().set_side_preserving_value(var, side)?;
+            }
+        }
+
+        Ok(Frame {
+            scaling,
+            state,
+            inverse: inverse::Inverse::new(scaling, session.policy()),
+            workspace: workspace::Workspace::new(scaling),
+            pair,
+            scanned: 0,
+            factorizations: 0,
+            right: scattered::Scattered::new(scaling.rows()),
+            solved: scattered::Scattered::new(scaling.rows()),
+        })
+    }
+
+    /// Factors the basis and recomputes its values. Columns the factor finds dependent leave for
+    /// logicals and keep the value they had.
+    pub(super) fn factor(
+        &mut self,
+        cancel: Option<&clock::CancelToken>,
+    ) -> Result<Factored, session::InvariantError> {
+        let before: Vec<f64> = self
+            .state
+            .partition()
+            .basic_slice()
+            .iter()
+            .map(|&var| self.state.primal().value(var))
+            .collect::<Result<_, _>>()?;
+
+        match self
+            .inverse
+            .refactor(&mut self.state, self.scaling, cancel)?
+        {
+            factor::Factorised::Cancelled => return Ok(Factored::Cancelled),
+            factor::Factorised::Complete => {}
+            factor::Factorised::Repaired { replacements } => {
+                for (position, displaced) in replacements {
+                    let value = kernel::at(&before, position.slot(), SITE)?;
+                    self.state.primal_mut().set(displaced, value)?;
+                }
+            }
+        }
+        self.factorizations += 1;
+        // The factor counts its eliminations, not the singletons it only passes over.
+        self.scanned += SINGLETON * u64::from(self.scaling.rows());
+        self.recompute()?;
+        Ok(Factored::Yes)
+    }
+
+    // x_B = −B⁻¹ N x_N.
+    fn recompute(&mut self) -> Result<(), session::InvariantError> {
+        self.right.clear();
+        for (var, status) in self.state.partition().statuses() {
+            if matches!(status, partition::Status::Basic(_)) {
+                continue;
+            }
+            let value = self.state.primal().value(var)?;
+            if value != 0.0 {
+                self.scaling.add_column(var, -value, &mut self.right)?;
+            }
+        }
+        self.scanned += kernel::ops(self.scaling.by_column().nonzeros());
+        self.right.tidy();
+        self.solved.clear();
+        self.inverse
+            .ftran(&self.right, &mut self.solved, route::Purpose::Primal)?;
+        self.state.load_basics(&self.solved)
+    }
+
+    /// Exchanges the basic at `position` for `entering`, whose column is the last one solved. The
+    /// leaving variable lands on `rest`.
+    pub(super) fn exchange(
+        &mut self,
+        position: slot::Position,
+        entering: slot::Var,
+        rest: classify::Rest,
+        cancel: Option<&clock::CancelToken>,
+    ) -> Result<Factored, session::InvariantError> {
+        let side = rest.side().ok_or(session::InvariantError { at: SITE })?;
+        let leaving = self.state.partition().basic_at(position)?;
+        self.state
+            .placement()
+            .pivot(position, entering, self.workspace.column(), side)?;
+        self.scanned += kernel::ops(self.workspace.column().count()) + clock::SIMPLEX_PIVOT_OPS;
+        *kernel::at_mut(&mut self.pair.rest, leaving.slot(), SITE)? = rest;
+        *kernel::at_mut(&mut self.pair.rest, entering.slot(), SITE)? = classify::Rest::Interior;
+
+        match self.inverse.update(position)? {
+            Some(_) => self.factor(cancel),
+            None => Ok(Factored::Yes),
+        }
+    }
+
+    /// Nonbasics between their bounds.
+    pub(super) fn superbasic(&self) -> Result<u32, session::InvariantError> {
+        let mut count = 0;
+        for (var, status) in self.state.partition().statuses() {
+            let interior =
+                kernel::at(&self.pair.rest, var.slot(), SITE)? == classify::Rest::Interior;
+            count += u32::from(interior && !matches!(status, partition::Status::Basic(_)));
+        }
+        Ok(count)
+    }
+
+    pub(super) fn statuses(&self) -> Vec<snapshot::Status> {
+        self.state
+            .partition()
+            .statuses()
+            .map(|(_, status)| snapshot::Status::from(status))
+            .collect()
+    }
+
+    /// The simplex method to finish with under the model's own costs. The dual one perturbs costs
+    /// at once, so it is for bases that are dual feasible and lack only primal feasibility.
+    pub(super) fn finisher(
+        &mut self,
+        tolerance: numerical::Feasibility,
+    ) -> Result<policy::Method, session::InvariantError> {
+        let mut feasible = true;
+        self.solved.clear();
+        for (position, var) in self.state.partition().positions() {
+            let value = self.state.primal().value(var)?;
+            // A finite stand-in for an open side is no bound.
+            let sides = kernel::at(&self.pair.sides, var.slot(), SITE)?;
+            feasible &= sides.excess(value) <= tolerance.primal;
+            let cost = self.state.costs().base(var)?;
+            if cost != 0.0 {
+                self.solved.add(position, cost, scattered::Mode::Sparse)?;
+            }
+        }
+        self.scanned += kernel::ops(self.pair.rest.len());
+        if feasible {
+            return Ok(policy::Method::Primal);
+        }
+
+        self.solved.tidy();
+        self.workspace
+            .btran_rhs(&mut self.inverse, &self.solved, route::Purpose::Dual)?;
+        self.workspace.price_indexed(self.scaling, &self.state)?;
+        for (var, status) in self.state.partition().statuses() {
+            let priced = self.workspace.row().value(var).unwrap_or(0.0);
+            let reduced = self.state.costs().base(var)? - priced;
+            let wrong = match status {
+                partition::Status::Lower => reduced < -tolerance.dual,
+                partition::Status::Upper => reduced > tolerance.dual,
+                partition::Status::Basic(_) => false,
+            };
+            if wrong && !self.state.domain().fixed(var)? {
+                return Ok(policy::Method::Primal);
+            }
+        }
+        Ok(policy::Method::Dual)
+    }
+
+    /// Exchanges the basic at `position` for `entering`, whose column is the last one solved, and
+    /// leaves it where the pair has it.
+    pub(super) fn evict(
+        &mut self,
+        position: slot::Position,
+        entering: slot::Var,
+        cancel: Option<&clock::CancelToken>,
+    ) -> Result<Factored, session::InvariantError> {
+        let leaving = self.state.partition().basic_at(position)?;
+        let value = kernel::at(&self.pair.value, leaving.slot(), SITE)?;
+        let side = self.state.domain().nearer(leaving, value)?;
+        self.state
+            .placement()
+            .pivot(position, entering, self.workspace.column(), side)?;
+        self.state.primal_mut().set(leaving, value)?;
+        self.scanned += kernel::ops(self.workspace.column().count()) + clock::SIMPLEX_PIVOT_OPS;
+
+        match self.inverse.update(position)? {
+            Some(_) => self.factor(cancel),
+            None => Ok(Factored::Yes),
+        }
+    }
+
+    /// Charges the work since the last call to `clock`.
+    pub(super) fn charge(&mut self, clock: &mut clock::DetClock) {
+        let mut touched = self.inverse.take_touched();
+        touched.linear.price = self.workspace.take_priced();
+        let (factor, eliminated, replaced) = self.inverse.take_clock_work_deltas();
+
+        clock.record(
+            clock::CounterFamily::Engine,
+            touched
+                .solves()
+                .saturating_add(touched.linear.kernel)
+                .saturating_add(std::mem::take(&mut self.scanned)),
+        );
+        clock.record(
+            clock::CounterFamily::Factorisation,
+            factor.saturating_add(eliminated).saturating_add(replaced),
+        );
+    }
+}

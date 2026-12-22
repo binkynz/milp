@@ -119,7 +119,7 @@ impl Factor {
             let finite = self.eliminate(symbolic, &own, &mut count)?;
             self.enlist(symbolic, panel, 0)?;
 
-            clock.record(clock::CounterFamily::Factorisation, count);
+            kernel::Step::Factor.charge(clock, count);
             if !finite {
                 return Ok(Ended::Overflow);
             }

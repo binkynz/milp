@@ -59,7 +59,7 @@ impl Graph {
                 }
             }
             start.push(adjacent.len());
-            clock.record(clock::CounterFamily::Factorisation, work);
+            kernel::Step::Setup.charge(clock, work);
             if clock.is_frame_expired() {
                 return Ok(None);
             }

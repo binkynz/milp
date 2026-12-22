@@ -28,15 +28,12 @@ pub(super) fn minimum_degree(
     let mut pivots = Vec::new();
     let mut remaining = graph.vertices();
 
-    clock.record(
-        clock::CounterFamily::Factorisation,
-        kernel::ops(2 * graph.edges()) + u64::from(remaining),
-    );
+    kernel::Step::Setup.charge(clock, kernel::ops(2 * graph.edges()) + u64::from(remaining));
     while let Some((_, pivot)) = quotient.queue.pop_first() {
         pivots.push(pivot);
         quotient.work = 0;
         remaining -= quotient.eliminate(pivot, remaining)?;
-        clock.record(clock::CounterFamily::Factorisation, quotient.work);
+        kernel::Step::Setup.charge(clock, quotient.work);
         if clock.is_frame_expired() {
             return Ok(None);
         }
