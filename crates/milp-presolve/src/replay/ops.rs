@@ -6,10 +6,9 @@
 //!   integer programming results. Mathematical Programming Computation 9:263-294.
 
 pub(super) mod coeff;
+mod dep;
 pub(super) mod equality;
 pub(super) mod merge;
-
-use std::collections::BTreeSet;
 
 use milp_core::{clock, problem};
 
@@ -42,221 +41,7 @@ pub fn extract_dependency(
     limit_idx: usize,
     c: &record::Contradiction,
 ) -> Vec<usize> {
-    let mut relevant_cols = BTreeSet::new();
-    let mut relevant_cons = BTreeSet::new();
-    let mut relevant_syn_rows = BTreeSet::new();
-
-    match c {
-        record::Contradiction::Column { column, row } => {
-            relevant_cols.insert(column.slot());
-            if let Some(r) = row {
-                relevant_cons.insert(r.slot());
-            }
-        }
-        record::Contradiction::Row { row, .. } => {
-            insert_row_ref(row, &mut relevant_cons, &mut relevant_syn_rows);
-        }
-        record::Contradiction::DisjunctiveCover { row, .. } => {
-            relevant_cons.insert(row.slot());
-        }
-        record::Contradiction::Cardinality { constraint, .. } => {
-            relevant_cons.insert(constraint.slot());
-        }
-        record::Contradiction::ProbeBothInfeasible {
-            column,
-            low_witness,
-            high_witness,
-        } => {
-            relevant_cols.insert(column.slot());
-            if let Some(w) = low_witness {
-                relevant_cons.insert(w.slot());
-            }
-            if let Some(w) = high_witness {
-                relevant_cons.insert(w.slot());
-            }
-        }
-    }
-
-    let bound = limit_idx.min(records.len());
-    let mut rem_syn = u32::try_from(
-        records
-            .iter()
-            .take(bound)
-            .filter(|r| matches!(r, record::Record::BinaryEquivalent { .. }))
-            .count(),
-    )
-    .unwrap_or(u32::MAX);
-    let mut chosen = Vec::new();
-
-    for idx in (0..bound).rev() {
-        let Some(rec) = records.get(idx) else {
-            continue;
-        };
-        let syn_id = if matches!(rec, record::Record::BinaryEquivalent { .. }) {
-            rem_syn = rem_syn.saturating_sub(1);
-            Some(rem_syn)
-        } else {
-            None
-        };
-        let touches = record_touches(
-            rec,
-            syn_id,
-            &relevant_cols,
-            &relevant_cons,
-            &relevant_syn_rows,
-        );
-        if touches {
-            chosen.push(idx);
-            expand_record_dependencies(
-                rec,
-                &mut relevant_cols,
-                &mut relevant_cons,
-                &mut relevant_syn_rows,
-            );
-        }
-    }
-    chosen.reverse();
-
-    chosen
-}
-
-fn row_ref_touches(r: &record::RowRef, cons: &BTreeSet<usize>, syn_rows: &BTreeSet<u32>) -> bool {
-    match r {
-        record::RowRef::Original(id) => cons.contains(&id.slot()),
-        record::RowRef::Synthetic(syn) => syn_rows.contains(syn),
-    }
-}
-
-fn insert_row_ref(r: &record::RowRef, cons: &mut BTreeSet<usize>, syn_rows: &mut BTreeSet<u32>) {
-    match r {
-        record::RowRef::Original(id) => {
-            cons.insert(id.slot());
-        }
-        record::RowRef::Synthetic(syn) => {
-            syn_rows.insert(*syn);
-        }
-    }
-}
-
-fn record_touches(
-    rec: &record::Record,
-    syn_id: Option<u32>,
-    cols: &BTreeSet<usize>,
-    cons: &BTreeSet<usize>,
-    syn_rows: &BTreeSet<u32>,
-) -> bool {
-    match rec {
-        record::Record::ColumnFixed {
-            column, witness, ..
-        } => cols.contains(&column.slot()) || witness.is_some_and(|w| cons.contains(&w.slot())),
-        record::Record::BoundTightened { column, .. }
-        | record::Record::ColumnDominated { column, .. }
-        | record::Record::ImpliedInteger { column } => cols.contains(&column.slot()),
-        record::Record::ColumnsMerged { into, absorbed } => {
-            cols.contains(&into.slot()) || cols.contains(&absorbed.slot())
-        }
-        record::Record::Substituted { column, row }
-        | record::Record::ScaledSubstituted { column, row, .. }
-        | record::Record::SlackFolded { column, row }
-        | record::Record::BoundSubstituted { column, row }
-        | record::Record::CoefficientTightened { column, row, .. } => {
-            cols.contains(&column.slot()) || cons.contains(&row.slot())
-        }
-        record::Record::SyntheticSubstituted {
-            column,
-            synthetic_row,
-            ..
-        } => cols.contains(&column.slot()) || syn_rows.contains(synthetic_row),
-        record::Record::RowRemoved { row } | record::Record::RowScaled { row, .. } => {
-            cons.contains(&row.slot())
-        }
-        record::Record::RowMerged { into, absorbed } => {
-            cons.contains(&into.slot()) || cons.contains(&absorbed.slot())
-        }
-        record::Record::SyntheticRowMerged { into, absorbed } => {
-            row_ref_touches(into, cons, syn_rows) || row_ref_touches(absorbed, cons, syn_rows)
-        }
-        record::Record::IndicatorReduced { constraint }
-        | record::Record::CardinalityReduced { constraint } => cons.contains(&constraint.slot()),
-        record::Record::ShadowMaterialized { indicator, .. } => cons.contains(&indicator.slot()),
-        record::Record::BinaryEquivalent { target, source, .. } => {
-            cols.contains(&target.slot())
-                || cols.contains(&source.slot())
-                || syn_id.is_some_and(|id| syn_rows.contains(&id))
-        }
-        record::Record::ProbingAggregated { column, binary, .. } => {
-            cols.contains(&column.slot()) || cols.contains(&binary.slot())
-        }
-    }
-}
-
-fn expand_record_dependencies(
-    rec: &record::Record,
-    cols: &mut BTreeSet<usize>,
-    cons: &mut BTreeSet<usize>,
-    syn_rows: &mut BTreeSet<u32>,
-) {
-    match rec {
-        record::Record::ColumnFixed {
-            column, witness, ..
-        } => {
-            cols.insert(column.slot());
-            if let Some(w) = witness {
-                cons.insert(w.slot());
-            }
-        }
-        record::Record::ColumnsMerged { into, absorbed } => {
-            cols.insert(into.slot());
-            cols.insert(absorbed.slot());
-        }
-        record::Record::Substituted { column, row }
-        | record::Record::ScaledSubstituted { column, row, .. }
-        | record::Record::SlackFolded { column, row }
-        | record::Record::BoundSubstituted { column, row }
-        | record::Record::CoefficientTightened { column, row, .. } => {
-            cols.insert(column.slot());
-            cons.insert(row.slot());
-        }
-        record::Record::SyntheticSubstituted {
-            column,
-            synthetic_row,
-            ..
-        } => {
-            cols.insert(column.slot());
-            syn_rows.insert(*synthetic_row);
-        }
-        record::Record::RowMerged { into, absorbed } => {
-            cons.insert(into.slot());
-            cons.insert(absorbed.slot());
-        }
-        record::Record::SyntheticRowMerged { into, absorbed } => {
-            insert_row_ref(into, cons, syn_rows);
-            insert_row_ref(absorbed, cons, syn_rows);
-        }
-        record::Record::BinaryEquivalent { target, source, .. } => {
-            cols.insert(target.slot());
-            cols.insert(source.slot());
-        }
-        record::Record::ProbingAggregated { column, binary, .. } => {
-            cols.insert(column.slot());
-            cols.insert(binary.slot());
-        }
-        record::Record::BoundTightened { column, .. }
-        | record::Record::ColumnDominated { column, .. }
-        | record::Record::ImpliedInteger { column } => {
-            cols.insert(column.slot());
-        }
-        record::Record::RowRemoved { row } | record::Record::RowScaled { row, .. } => {
-            cons.insert(row.slot());
-        }
-        record::Record::IndicatorReduced { constraint }
-        | record::Record::CardinalityReduced { constraint } => {
-            cons.insert(constraint.slot());
-        }
-        record::Record::ShadowMaterialized { indicator, .. } => {
-            cons.insert(indicator.slot());
-        }
-    }
+    dep::extract_dependency(records, limit_idx, c)
 }
 
 pub(super) fn replay_row_merged_step(
@@ -490,23 +275,29 @@ fn drop_blocking_redundant_incident_sides(
     }) else {
         return false;
     };
-    let Some(inc) = ws.inc.row_inc.get(col_slot as usize).cloned() else {
+    let Some(inc) = ws.inc.row_inc.get(col_slot as usize) else {
         return false;
     };
-    let mut dropped = false;
-    for other_idx in inc {
-        if other_idx == r_idx {
-            continue;
-        }
-        let blocks_two_sided = ws.form.rows.get(other_idx).is_some_and(|other| {
+    let is_blocking_two_sided = |rows: &[working::WorkingRow], idx: usize| {
+        rows.get(idx).is_some_and(|other| {
             let other_coeff = reduce::row_coeff(&other.terms, col_slot);
             other_coeff != 0
                 && is_open_linear_row(other)
                 && other.lower.is_some()
                 && other.upper.is_some()
                 && reduce::subst::fold::row_blocks_fold(other, other_coeff, dir)
-        });
-        if blocks_two_sided && clique::coeff::drop_redundant_row_side(ws, other_idx, clock) {
+        })
+    };
+    let candidates: Vec<usize> = inc
+        .iter()
+        .copied()
+        .filter(|&other_idx| other_idx != r_idx && is_blocking_two_sided(&ws.form.rows, other_idx))
+        .collect();
+    let mut dropped = false;
+    for other_idx in candidates {
+        if is_blocking_two_sided(&ws.form.rows, other_idx)
+            && clique::coeff::drop_redundant_row_side(ws, other_idx, clock)
+        {
             dropped = true;
         }
     }

@@ -1,5 +1,7 @@
 //! Clique/GUB row-group indexing, slack computation, and state updates.
 
+mod group;
+
 use milp_core::{clock, problem, space};
 use milp_model::kernel;
 
@@ -29,6 +31,16 @@ pub(super) enum ColumnIndexCoverage {
     Indexed,
 }
 
+/// Clique-partitioned row activity `(least, open_least, most, open_most)`.
+pub(super) type CliqueRowSpan = (i128, usize, i128, usize);
+
+pub(super) struct TermCoeffStep {
+    pub(super) pos: usize,
+    pub(super) old_a: i64,
+    pub(super) new_a: i64,
+    pub(super) col_lower: i64,
+}
+
 /// Working rows backing every clique in `groups`, or `None` when a clique has no supporting
 /// row, is supported by `own` itself, or comes from a row that is dead or clique-weakened.
 pub(super) fn clique_backing_rows(
@@ -37,23 +49,36 @@ pub(super) fn clique_backing_rows(
     groups: &[CliqueRowGroup],
     own: Option<problem::constraint::Id>,
 ) -> Option<Vec<usize>> {
-    groups
-        .iter()
-        .map(|g| {
-            let support = cliques.records().get(g.c_idx)?.support?;
-            if Some(support) == own {
-                return None;
-            }
-            let r_idx = ws
-                .form
-                .orig_row_map
-                .get(support.slot())
-                .copied()
-                .flatten()?;
-            let live = ws.form.rows.get(r_idx).is_some_and(|r| r.live);
-            (live && !ws.cliques.weakened_rows.contains(&r_idx)).then_some(r_idx)
-        })
-        .collect()
+    let mut out = Vec::with_capacity(groups.len());
+    clique_backing_rows_into(ws, cliques, groups, own, &mut out).then_some(out)
+}
+
+fn clique_backing_rows_into(
+    ws: &working::Working,
+    cliques: &kernel::structure::CliqueTable,
+    groups: &[CliqueRowGroup],
+    own: Option<problem::constraint::Id>,
+    out: &mut Vec<usize>,
+) -> bool {
+    out.clear();
+    let records = cliques.records();
+    for g in groups {
+        let Some(support) = records.get(g.c_idx).and_then(|rec| rec.support) else {
+            return false;
+        };
+        if Some(support) == own {
+            return false;
+        }
+        let Some(r_idx) = ws.form.orig_row_map.get(support.slot()).copied().flatten() else {
+            return false;
+        };
+        let live = ws.form.rows.get(r_idx).is_some_and(|r| r.live);
+        if !live || ws.cliques.weakened_rows.contains(&r_idx) {
+            return false;
+        }
+        out.push(r_idx);
+    }
+    true
 }
 
 /// Indexes each binary column to all cliques containing it (with its polarity in that clique).
@@ -111,7 +136,9 @@ pub(super) fn tighten_with_cliques(
 
     let mut progress = false;
     let mut scratch = coeff::CliqueScratch::default();
+    let mut groups_buf: Vec<CliqueRowGroup> = Vec::new();
     let mut row_terms_buf: Vec<(u32, i64)> = Vec::new();
+    let mut backing_buf: Vec<usize> = Vec::new();
     for r_idx in 0..ws.form.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
@@ -126,30 +153,27 @@ pub(super) fn tighten_with_cliques(
             clock::CounterFamily::Detection,
             u64::try_from(row_ref.terms.len().div_ceil(8)).unwrap_or(1),
         );
+        let row_orig_id = row_ref.orig_id;
+        let row_guard = row_ref.guard;
+        let row_lower = row_ref.lower;
+        let row_upper = row_ref.upper;
 
-        let Some(groups) = coeff::assign_row_clique_groups_with_scratch(
+        if !coeff::assign_row_clique_groups_into(
             ws,
-            row_ref.orig_id,
+            row_orig_id,
             &row_ref.terms,
             &col_cliques,
             cliques,
             &mut scratch,
+            &mut groups_buf,
             cancel,
             clock,
-        ) else {
-            continue;
-        };
-        if groups.is_empty() {
+        ) || groups_buf.is_empty()
+        {
             continue;
         }
-        let (row_orig_id, row_guard, row_lower, row_upper) = {
-            let Some(row_ref) = ws.form.rows.get(r_idx) else {
-                continue;
-            };
-            row_terms_buf.clear();
-            row_terms_buf.extend_from_slice(&row_ref.terms);
-            (row_ref.orig_id, row_ref.guard, row_ref.lower, row_ref.upper)
-        };
+        row_terms_buf.clear();
+        row_terms_buf.extend_from_slice(&row_ref.terms);
         let row_meta = fix::RowView {
             terms: &row_terms_buf,
             lower: row_lower,
@@ -157,11 +181,17 @@ pub(super) fn tighten_with_cliques(
             orig_id: row_orig_id,
         };
 
-        let Some((row_progress, (clique_least, open_least, clique_most, open_most))) =
-            tighten_row_by_groups(ws, r_idx, row_meta, &groups, &mut scratch.term_group)?
+        let Some((row_progress, span)) = group::tighten_row_by_groups(
+            ws,
+            r_idx,
+            row_meta,
+            &groups_buf,
+            &mut scratch.term_group,
+        )?
         else {
             continue;
         };
+        let (clique_least, open_least, clique_most, open_most) = span;
         progress |= row_progress;
         // Tightened bounds or fixings can invalidate the extracted clique table
         // (e.g. reducing a knapsack RHS to zero or fixing a cardinality member to 1),
@@ -175,13 +205,12 @@ pub(super) fn tighten_with_cliques(
         // this rule already weakened (or from no row) is not implied by the reduced rows, so
         // two rows could otherwise drop each other's side and the reduced model would admit
         // points the original rejects.
-        let backing_rows = (row_orig_id.is_some()
+        let has_backing = row_orig_id.is_some()
             && matches!(row_guard, working::Guard::Open)
             && !matches!(acceptance, space::Acceptance::Refusing)
-            && !ws.cliques.backing_rows.contains(&r_idx))
-        .then(|| clique_backing_rows(ws, cliques, &groups, row_orig_id))
-        .flatten();
-        if let Some(backing) = backing_rows {
+            && !ws.cliques.backing_rows.contains(&r_idx)
+            && clique_backing_rows_into(ws, cliques, &groups_buf, row_orig_id, &mut backing_buf);
+        if has_backing {
             let upper_redundant = row_upper.is_none_or(|hi| open_most == 0 && clique_most <= hi);
             let lower_redundant = row_lower.is_none_or(|lo| open_least == 0 && clique_least >= lo);
             let weakened = if upper_redundant && lower_redundant {
@@ -217,7 +246,7 @@ pub(super) fn tighten_with_cliques(
             };
             if weakened {
                 ws.cliques.weakened_rows.insert(r_idx);
-                ws.cliques.backing_rows.extend(backing);
+                ws.cliques.backing_rows.extend(backing_buf.iter().copied());
                 progress = true;
                 // Mark `cliques` stale before attempting coefficient tightening on this row,
                 // since retiring or dropping a side changes the workspace clique extraction.
@@ -232,11 +261,11 @@ pub(super) fn tighten_with_cliques(
         if !cliques_stale
             && !clock::CancelToken::any_cancelled(cancel)
             && !clock.is_frame_expired()
-            && coeff::tighten_row_coefficients_with_scratch(
+            && coeff::tighten_row_coefficients_reusing_groups(
                 ws,
                 r_idx,
-                &col_cliques,
-                cliques,
+                &mut groups_buf,
+                span,
                 &mut scratch,
                 cancel,
                 clock,
@@ -263,6 +292,7 @@ pub(super) fn tighten_with_gub_links(
     let mut progress = false;
     let mut term_group_buf: Vec<Option<usize>> = Vec::new();
     let mut row_terms_buf: Vec<(u32, i64)> = Vec::new();
+    let mut selected_buf: Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)> = Vec::new();
     for link in gubs.links() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
@@ -292,7 +322,7 @@ pub(super) fn tighten_with_gub_links(
             .unwrap_or(u64::MAX),
         );
         // `members` is sorted by literal, hence by column.
-        let mut selected: Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)> = Vec::new();
+        selected_buf.clear();
         let mut const_offset = 0_i128;
         for (t_idx, &(slot, a)) in row_ref.terms.iter().enumerate() {
             if a == 0 || !ws.is_binary(slot) {
@@ -307,19 +337,21 @@ pub(super) fn tighten_with_gub_links(
             else {
                 continue;
             };
-            let Some((offset, lit_w)) = literal_weight(a, pol) else {
+            let Some((offset, lit_w)) = group::literal_weight(a, pol) else {
                 continue;
             };
             let Some(next) = const_offset.checked_add(offset) else {
                 continue;
             };
             const_offset = next;
-            selected.push((t_idx, slot, pol, lit_w));
+            selected_buf.push((t_idx, slot, pol, lit_w));
         }
-        if selected.len() < 2 {
+        if selected_buf.len() < 2 {
             continue;
         }
-        let Some(group) = finish_clique_group(link.clique_index, rec, selected, const_offset)
+        let selected = std::mem::take(&mut selected_buf);
+        let Some(mut grp) =
+            group::finish_clique_group(link.clique_index, rec, selected, const_offset)
         else {
             continue;
         };
@@ -331,9 +363,16 @@ pub(super) fn tighten_with_gub_links(
             upper: row_ref.upper,
             orig_id: row_ref.orig_id,
         };
-        if let Some((row_progress, _)) =
-            tighten_row_by_groups(ws, r_idx, row_meta, &[group], &mut term_group_buf)?
-        {
+        let res = group::tighten_row_by_groups(
+            ws,
+            r_idx,
+            row_meta,
+            std::slice::from_ref(&grp),
+            &mut term_group_buf,
+        );
+        grp.terms.clear();
+        selected_buf = grp.terms;
+        if let Some((row_progress, _)) = res? {
             progress |= row_progress;
         }
     }
@@ -341,125 +380,20 @@ pub(super) fn tighten_with_gub_links(
     Ok(progress)
 }
 
-/// Clique-partitioned row activity `(least, open_least, most, open_most)`.
-pub(super) type CliqueRowSpan = (i128, usize, i128, usize);
-
-/// Checks `row` against its clique-partitioned span and applies the implied literal fixings
-/// and integer bounds; `None` when the span overflows.
-pub(super) fn tighten_row_by_groups(
-    ws: &mut working::Working,
-    r_idx: usize,
-    row: fix::RowView<'_>,
-    groups: &[CliqueRowGroup],
-    term_group: &mut Vec<Option<usize>>,
-) -> Result<Option<(bool, CliqueRowSpan)>, record::Contradiction> {
-    term_group.clear();
-    term_group.resize(row.terms.len(), None);
-    for (g_idx, grp) in groups.iter().enumerate() {
-        for &(t_idx, _, _, _) in &grp.terms {
-            if let Some(slot) = term_group.get_mut(t_idx) {
-                *slot = Some(g_idx);
-            }
-        }
-    }
-
-    let Some((clique_least, open_least, clique_most, open_most)) =
-        coeff::compute_clique_row_span(ws, row.terms, term_group, groups)
-    else {
-        return Ok(None);
-    };
-
-    // Check infeasibility on upper and lower row sides.
-    if open_least == 0
-        && let Some(hi) = row.upper
-        && clique_least > hi
-    {
-        let c = record::Contradiction::Row {
-            row: ws
-                .row_ref(r_idx)
-                .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
-            least: clique_least,
-            most: if open_most == 0 { clique_most } else { 0 },
-        };
-        ws.record_contradiction(c.clone());
-        return Err(c);
-    }
-    if open_most == 0
-        && let Some(lo) = row.lower
-        && clique_most < lo
-    {
-        let c = record::Contradiction::Row {
-            row: ws
-                .row_ref(r_idx)
-                .unwrap_or(record::RowRef::Synthetic(u32::MAX)),
-            least: if open_least == 0 { clique_least } else { 0 },
-            most: clique_most,
-        };
-        ws.record_contradiction(c.clone());
-        return Err(c);
-    }
-
-    // Tighten clique literals and non-clique integer columns using clique-tightened bounds.
-    let fixed = fix::apply_clique_group_fixings(
-        ws,
-        row,
-        groups,
-        clique_least,
-        open_least,
-        clique_most,
-        open_most,
-    )?;
-    let bounded = fix::apply_non_clique_implied_bounds(
-        ws,
-        row,
-        term_group,
-        clique_least,
-        open_least,
-        clique_most,
-        open_most,
-    )?;
-
-    Ok(Some((
-        fixed || bounded,
-        (clique_least, open_least, clique_most, open_most),
-    )))
-}
-
-/// Splits term `a * x` into a constant and a literal weight for a clique member of polarity `pol`.
 pub(super) fn literal_weight(
     a: i64,
     pol: kernel::structure::BinaryPolarity,
 ) -> Option<(i128, i128)> {
-    let a_w = i128::from(a);
-    match pol {
-        kernel::structure::BinaryPolarity::One => Some((0, a_w)),
-        kernel::structure::BinaryPolarity::Zero => Some((a_w, a_w.checked_neg()?)),
-    }
+    group::literal_weight(a, pol)
 }
 
-/// Builds the clique group of `rec` from its selected row terms; `None` on overflow.
 pub(super) fn finish_clique_group(
     c_idx: usize,
     rec: &kernel::structure::CliqueRecord,
     selected: Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)>,
     const_offset: i128,
 ) -> Option<CliqueRowGroup> {
-    let all_members_present = selected.len() == rec.members.len()
-        && matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne);
-    let mut min_lit = if all_members_present { i128::MAX } else { 0 };
-    let mut max_lit = if all_members_present { i128::MIN } else { 0 };
-    for &(_, _, _, w) in &selected {
-        min_lit = min_lit.min(w);
-        max_lit = max_lit.max(w);
-    }
-    Some(CliqueRowGroup {
-        c_idx,
-        all_members_present,
-        const_offset,
-        min_contrib: const_offset.checked_add(min_lit)?,
-        max_contrib: const_offset.checked_add(max_lit)?,
-        terms: selected,
-    })
+    group::finish_clique_group(c_idx, rec, selected, const_offset)
 }
 
 pub(super) fn compute_clique_term_slack(
@@ -470,76 +404,7 @@ pub(super) fn compute_clique_term_slack(
     groups: &[CliqueRowGroup],
     span_anchor: i128,
 ) -> Option<i128> {
-    if let Some(g_idx) = term_group.get(pos).copied().flatten() {
-        let grp = groups.get(g_idx)?;
-        let (g_pos, &(_, _, pol, w)) = grp
-            .terms
-            .iter()
-            .enumerate()
-            .find(|&(_, &(t_idx, _, _, _))| t_idx == pos)?;
-        let fixed_lit_one = if upper_side {
-            (matches!(pol, kernel::structure::BinaryPolarity::One) && a < 0)
-                || (matches!(pol, kernel::structure::BinaryPolarity::Zero) && a > 0)
-        } else {
-            (matches!(pol, kernel::structure::BinaryPolarity::One) && a > 0)
-                || (matches!(pol, kernel::structure::BinaryPolarity::Zero) && a < 0)
-        };
-        let rest_anchor = span_anchor.checked_sub(if upper_side {
-            grp.max_contrib
-        } else {
-            grp.min_contrib
-        })?;
-        let grp_tight = if fixed_lit_one {
-            grp.const_offset.checked_add(w)
-        } else if upper_side {
-            let mut rem_max = if grp.all_members_present {
-                i128::MIN
-            } else {
-                0
-            };
-            for (other_pos, &(_, _, _, ow)) in grp.terms.iter().enumerate() {
-                if other_pos != g_pos {
-                    rem_max = rem_max.max(ow);
-                }
-            }
-            (rem_max != i128::MIN)
-                .then(|| grp.const_offset.checked_add(rem_max))
-                .flatten()
-        } else {
-            let mut rem_min = if grp.all_members_present {
-                i128::MAX
-            } else {
-                0
-            };
-            for (other_pos, &(_, _, _, ow)) in grp.terms.iter().enumerate() {
-                if other_pos != g_pos {
-                    rem_min = rem_min.min(ow);
-                }
-            }
-            (rem_min != i128::MAX)
-                .then(|| grp.const_offset.checked_add(rem_min))
-                .flatten()
-        }?;
-
-        rest_anchor.checked_add(grp_tight)
-    } else if upper_side {
-        if a > 0 {
-            span_anchor.checked_sub(i128::from(a))
-        } else {
-            span_anchor.checked_add(i128::from(a))
-        }
-    } else if a < 0 {
-        span_anchor.checked_sub(i128::from(a))
-    } else {
-        span_anchor.checked_add(i128::from(a))
-    }
-}
-
-pub(super) struct TermCoeffStep {
-    pub(super) pos: usize,
-    pub(super) old_a: i64,
-    pub(super) new_a: i64,
-    pub(super) col_lower: i64,
+    group::compute_clique_term_slack(pos, a, upper_side, term_group, groups, span_anchor)
 }
 
 pub(super) fn update_tightened_clique_state(
@@ -549,109 +414,5 @@ pub(super) fn update_tightened_clique_state(
     clique_least: &mut i128,
     clique_most: &mut i128,
 ) -> bool {
-    let old_w = i128::from(step.old_a);
-    let new_w = i128::from(step.new_a);
-    let Some(delta_w) = new_w.checked_sub(old_w) else {
-        return false;
-    };
-
-    if let Some(g_idx) = term_group.get(step.pos).copied().flatten() {
-        let Some(grp) = groups.get_mut(g_idx) else {
-            return false;
-        };
-        let Some(term_entry) = grp.terms.iter_mut().find(|entry| entry.0 == step.pos) else {
-            return false;
-        };
-        match term_entry.2 {
-            kernel::structure::BinaryPolarity::One => {
-                term_entry.3 = new_w;
-            }
-            kernel::structure::BinaryPolarity::Zero => {
-                let (Some(next_const), Some(neg_new)) =
-                    (grp.const_offset.checked_add(delta_w), new_w.checked_neg())
-                else {
-                    return false;
-                };
-                grp.const_offset = next_const;
-                term_entry.3 = neg_new;
-            }
-        }
-        let mut min_lit = if grp.all_members_present {
-            i128::MAX
-        } else {
-            0
-        };
-        let mut max_lit = if grp.all_members_present {
-            i128::MIN
-        } else {
-            0
-        };
-        for &(_, _, _, w) in &grp.terms {
-            min_lit = min_lit.min(w);
-            max_lit = max_lit.max(w);
-        }
-        let (Some(next_min), Some(next_max)) = (
-            grp.const_offset.checked_add(min_lit),
-            grp.const_offset.checked_add(max_lit),
-        ) else {
-            return false;
-        };
-        let (Some(new_least), Some(new_most)) = (
-            clique_least
-                .checked_sub(grp.min_contrib)
-                .and_then(|v| v.checked_add(next_min)),
-            clique_most
-                .checked_sub(grp.max_contrib)
-                .and_then(|v| v.checked_add(next_max)),
-        ) else {
-            return false;
-        };
-        grp.min_contrib = next_min;
-        grp.max_contrib = next_max;
-        *clique_least = new_least;
-        *clique_most = new_most;
-
-        true
-    } else {
-        let l = i128::from(step.col_lower);
-        let Some(lp1) = l.checked_add(1) else {
-            return false;
-        };
-        let (old_min, old_max) = if step.old_a >= 0 {
-            let (Some(mn), Some(mx)) = (old_w.checked_mul(l), old_w.checked_mul(lp1)) else {
-                return false;
-            };
-            (mn, mx)
-        } else {
-            let (Some(mn), Some(mx)) = (old_w.checked_mul(lp1), old_w.checked_mul(l)) else {
-                return false;
-            };
-            (mn, mx)
-        };
-        let (new_min, new_max) = if step.new_a >= 0 {
-            let (Some(mn), Some(mx)) = (new_w.checked_mul(l), new_w.checked_mul(lp1)) else {
-                return false;
-            };
-            (mn, mx)
-        } else {
-            let (Some(mn), Some(mx)) = (new_w.checked_mul(lp1), new_w.checked_mul(l)) else {
-                return false;
-            };
-            (mn, mx)
-        };
-        let (Some(new_least), Some(new_most)) = (
-            clique_least
-                .checked_sub(old_min)
-                .and_then(|v| v.checked_add(new_min)),
-            clique_most
-                .checked_sub(old_max)
-                .and_then(|v| v.checked_add(new_max)),
-        ) else {
-            return false;
-        };
-        *clique_least = new_least;
-        *clique_most = new_most;
-
-        true
-    }
+    group::update_tightened_clique_state(step, term_group, groups, clique_least, clique_most)
 }

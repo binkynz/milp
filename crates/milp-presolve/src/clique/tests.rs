@@ -1513,15 +1513,43 @@ fn tighten_row_coefficients_avoids_duplicate_sweep_zero_clock_charge_ladder() {
         let mut clk = test_clock();
         let before = clk.spent_sub_ticks();
         let mut scratch = coeff::CliqueScratch::default();
-        let changed = coeff::tighten_row_coefficients_with_scratch(
-            &mut ws,
-            1,
+        let mut groups = Vec::new();
+        let mut assign_clk = test_clock();
+        let row_ref = ws.form.rows.get(1).expect("row 1");
+        let ok = coeff::assign_row_clique_groups_into(
+            &ws,
+            row_ref.orig_id,
+            &row_ref.terms,
             &col_cliques,
             &cliques,
+            &mut scratch,
+            &mut groups,
+            None,
+            &mut assign_clk,
+        );
+        assert!(ok, "len={len}");
+        scratch.term_group.clear();
+        scratch.term_group.resize(row_ref.terms.len(), None);
+        for (g_idx, grp) in groups.iter().enumerate() {
+            for &(t_idx, _, _, _) in &grp.terms {
+                if let Some(slot) = scratch.term_group.get_mut(t_idx) {
+                    *slot = Some(g_idx);
+                }
+            }
+        }
+        let span =
+            coeff::compute_clique_row_span(&ws, &row_ref.terms, &scratch.term_group, &groups)
+                .expect("span");
+        let changed = coeff::tighten_row_coefficients_reusing_groups(
+            &mut ws,
+            1,
+            &mut groups,
+            span,
             &mut scratch,
             None,
             &mut clk,
         );
+        scratch.recycle_groups(&mut groups);
         assert!(!changed, "len={len}");
         let spent = clk.spent_sub_ticks().saturating_sub(before);
 
