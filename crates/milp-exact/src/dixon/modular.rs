@@ -435,12 +435,8 @@ impl Factor {
 #[inline]
 pub(super) fn fold_u128<P: PrimeSpec>(x: u128) -> u64 {
     let f1 = (x & MASK61) + P::COMPLEMENT * (x >> PRIME_BITS);
-    let f2 = (f1 & MASK61) + P::COMPLEMENT * (f1 >> PRIME_BITS);
-    if f2 >= P::P_U128 {
-        (f2 - P::P_U128) as u64
-    } else {
-        f2 as u64
-    }
+    let f2 = ((f1 & MASK61) + P::COMPLEMENT * (f1 >> PRIME_BITS)) as u64;
+    if f2 >= P::PRIME { f2 - P::PRIME } else { f2 }
 }
 
 #[inline]
@@ -455,7 +451,16 @@ pub(super) fn sub_mod<P: PrimeSpec>(a: u64, b: u64) -> u64 {
 
 #[inline]
 pub(super) fn mul_mod<P: PrimeSpec>(a: u64, b: u64) -> u64 {
-    fold_u128::<P>(u128::from(a) * u128::from(b))
+    if P::COMPLEMENT == 1 {
+        let p = u128::from(a) * u128::from(b);
+        let lo = (p as u64) & P::PRIME;
+        let hi = (p >> PRIME_BITS) as u64;
+        let s = lo + hi;
+        let r = (s & P::PRIME) + (s >> PRIME_BITS);
+        if r >= P::PRIME { r - P::PRIME } else { r }
+    } else {
+        fold_u128::<P>(u128::from(a) * u128::from(b))
+    }
 }
 
 fn pow_mod<P: PrimeSpec>(mut base: u64, mut exp: u64) -> u64 {

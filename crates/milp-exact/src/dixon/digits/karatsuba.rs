@@ -135,12 +135,49 @@ fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
     }
 }
 
+fn schoolbook_small_le<P: modular::PrimeSpec, const CAP: usize>(
+    a: &[u64],
+    b: &[u64],
+    out: &mut [u64],
+) {
+    let mut acc = [0_u128; CAP];
+    let out_len = out.len();
+    let b_len = b.len();
+    let a_lim = a.len().min(out_len);
+    for (ai, &av) in a.iter().take(a_lim).enumerate() {
+        if av == 0 {
+            continue;
+        }
+        let a_u = u128::from(av);
+        let limit = (out_len - ai).min(b_len);
+        if let (Some(dst), Some(bs)) = (acc.get_mut(ai..ai + limit), b.get(..limit)) {
+            for (d, &bv) in dst.iter_mut().zip(bs) {
+                *d += a_u * u128::from(bv);
+            }
+        }
+    }
+    let mut carry = 0_u128;
+    for (slot, &sum) in out.iter_mut().zip(&acc) {
+        let (q, rem) = super::div_rem_p::<P>(sum + carry);
+        *slot = rem;
+        carry = q;
+    }
+}
+
 fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
     if b.len() <= KARA_LEAF {
+        let out_len = out.len();
+        if out_len <= 64 {
+            schoolbook_small_le::<P, 64>(a, b, out);
+            return;
+        }
+        if out_len <= 128 {
+            schoolbook_small_le::<P, 128>(a, b, out);
+            return;
+        }
         const BLOCK: usize = 128;
         let mut acc = [0_u128; BLOCK + KARA_LEAF];
         let mut carry = 0_u128;
-        let out_len = out.len();
         let b_len = b.len();
         let mut off = 0_usize;
         while off < out_len {

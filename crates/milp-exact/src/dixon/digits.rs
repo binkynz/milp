@@ -123,10 +123,10 @@ pub(super) fn div_rem_p<P: modular::PrimeSpec>(x: u128) -> (u128, u64) {
     let s0 = P::COMPLEMENT * q0 + r0;
     let q1 = s0 >> modular::PRIME_BITS;
     let r1 = s0 & modular::MASK61;
-    let s1 = P::COMPLEMENT * q1 + r1;
-    let extra = u128::from(s1 >= P::P_U128);
-    let rem = (s1 - extra * P::P_U128) as u64;
-    (q0 + q1 + extra, rem)
+    let s1 = (P::COMPLEMENT * q1 + r1) as u64;
+    let extra = u64::from(s1 >= P::PRIME);
+    let rem = s1.wrapping_sub(extra * P::PRIME);
+    (q0 + q1 + u128::from(extra), rem)
 }
 
 pub(super) fn base_p_len<P: modular::PrimeSpec>(

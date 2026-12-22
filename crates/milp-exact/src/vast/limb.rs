@@ -299,21 +299,33 @@ impl Limbs {
     ) -> usize {
         let mut na = [0_u64; super::LIMBS];
         let mut nb = [0_u64; super::LIMBS];
-        let mut carry_a: i128 = 0;
-        let mut carry_b: i128 = 0;
-        for idx in 0..used {
-            let av = u128::from(a.get(idx).copied().unwrap_or(0));
-            let bv = u128::from(b.get(idx).copied().unwrap_or(0));
-            let ta = (u128::from(ca) * av) as i128 - (u128::from(cb) * bv) as i128 + carry_a;
-            let tb = (u128::from(db) * bv) as i128 - (u128::from(da) * av) as i128 + carry_b;
-            if let Some(slot) = na.get_mut(idx) {
-                *slot = ta as u64;
+        let mut carry_a = 0_i64;
+        let mut carry_b = 0_i64;
+        let ca_u = u128::from(ca);
+        let cb_u = u128::from(cb);
+        let da_u = u128::from(da);
+        let db_u = u128::from(db);
+        if let (Some(a_sl), Some(b_sl), Some(na_sl), Some(nb_sl)) = (
+            a.get(..used),
+            b.get(..used),
+            na.get_mut(..used),
+            nb.get_mut(..used),
+        ) {
+            for (((&av, &bv), da_slot), db_slot) in a_sl
+                .iter()
+                .zip(b_sl)
+                .zip(na_sl.iter_mut())
+                .zip(nb_sl.iter_mut())
+            {
+                let av_u = u128::from(av);
+                let bv_u = u128::from(bv);
+                let ta = (ca_u * av_u) as i128 - (cb_u * bv_u) as i128 + i128::from(carry_a);
+                let tb = (db_u * bv_u) as i128 - (da_u * av_u) as i128 + i128::from(carry_b);
+                *da_slot = ta as u64;
+                *db_slot = tb as u64;
+                carry_a = (ta >> 64) as i64;
+                carry_b = (tb >> 64) as i64;
             }
-            if let Some(slot) = nb.get_mut(idx) {
-                *slot = tb as u64;
-            }
-            carry_a = ta >> 64;
-            carry_b = tb >> 64;
         }
         if let (Some(dst), Some(src)) = (a.get_mut(..used), na.get(..used)) {
             dst.copy_from_slice(src);
@@ -353,11 +365,19 @@ impl Limbs {
             if v <= da || u < cb {
                 break;
             }
-            let q1 = (u - cb) / (v + db);
-            let q2 = (u + ca) / (v - da);
-            if q1 == 0 || q1 != q2 {
-                break;
-            }
+            let u1 = u - cb;
+            let v1 = v + db;
+            let u2 = u + ca;
+            let v2 = v - da;
+            let q1 = if u1 >= v1 && u2 - v2 < v2 {
+                1
+            } else {
+                let q1 = u1 / v1;
+                if q1 == 0 || q1 != u2 / v2 {
+                    break;
+                }
+                q1
+            };
             let next_ca = ca.saturating_add(q1.saturating_mul(da));
             let next_cb = cb.saturating_add(q1.saturating_mul(db));
             if next_ca >= LIMIT || next_cb >= LIMIT {
@@ -368,11 +388,19 @@ impl Limbs {
             if next_u <= next_cb || v < da {
                 break;
             }
-            let r1 = (v - da) / (next_u + next_ca);
-            let r2 = (v + db) / (next_u - next_cb);
-            if r1 == 0 || r1 != r2 {
-                break;
-            }
+            let x1 = v - da;
+            let y1 = next_u + next_ca;
+            let x2 = v + db;
+            let y2 = next_u - next_cb;
+            let r1 = if x1 >= y1 && x2 - y2 < y2 {
+                1
+            } else {
+                let r1 = x1 / y1;
+                if r1 == 0 || r1 != x2 / y2 {
+                    break;
+                }
+                r1
+            };
             let next_da = da.saturating_add(r1.saturating_mul(next_ca));
             let next_db = db.saturating_add(r1.saturating_mul(next_cb));
             if next_da >= LIMIT || next_db >= LIMIT {
@@ -399,19 +427,24 @@ impl Limbs {
         let rest = shift % 64;
         let mut borrow = false;
         let mut below = 0_u64;
-        for idx in words..used {
-            let b_limb = b.get(idx - words).copied().unwrap_or(0);
-            let shifted = if rest == 0 {
-                b_limb
+        if let (Some(a_sl), Some(b_sl)) = (a.get_mut(words..used), b.get(..used - words)) {
+            if rest == 0 {
+                for (slot, &b_limb) in a_sl.iter_mut().zip(b_sl) {
+                    let (diff, one) = slot.overflowing_sub(b_limb);
+                    let (diff, two) = diff.overflowing_sub(u64::from(borrow));
+                    *slot = diff;
+                    borrow = one || two;
+                }
             } else {
-                (b_limb << rest) | below
-            };
-            below = if rest == 0 { 0 } else { b_limb >> (64 - rest) };
-            if let Some(slot) = a.get_mut(idx) {
-                let (diff, one) = slot.overflowing_sub(shifted);
-                let (diff, two) = diff.overflowing_sub(u64::from(borrow));
-                *slot = diff;
-                borrow = one || two;
+                let inv = 64 - rest;
+                for (slot, &b_limb) in a_sl.iter_mut().zip(b_sl) {
+                    let shifted = (b_limb << rest) | below;
+                    below = b_limb >> inv;
+                    let (diff, one) = slot.overflowing_sub(shifted);
+                    let (diff, two) = diff.overflowing_sub(u64::from(borrow));
+                    *slot = diff;
+                    borrow = one || two;
+                }
             }
         }
     }
@@ -452,8 +485,12 @@ impl Limbs {
             }
             if let Some(co) = Limbs::lehmer_step(&first, &second, used) {
                 used = Limbs::lehmer_combine(&mut first, &mut second, used, co);
-                strip_twos(&mut first, used);
-                strip_twos(&mut second, used);
+                if first[0] == 0 {
+                    strip_twos(&mut first, used);
+                }
+                if second[0] == 0 {
+                    strip_twos(&mut second, used);
+                }
                 used = Limbs::trim(&first, used).max(Limbs::trim(&second, used));
                 continue;
             }
@@ -465,7 +502,9 @@ impl Limbs {
             } else {
                 Limbs::subtract_within(&mut first, &second, used);
             }
-            strip_twos(&mut first, used);
+            if first[0] == 0 {
+                strip_twos(&mut first, used);
+            }
             used = Limbs::trim(&first, used).max(Limbs::trim(&second, used));
         }
 

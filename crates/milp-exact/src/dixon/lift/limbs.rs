@@ -321,9 +321,13 @@ pub(super) fn update_residual_i64<P: modular::PrimeSpec>(
                 }
                 // `i64 * u64` fits unconditionally in `i128`:
                 // `i64::MIN * u64::MAX = -2^127 + 2^63`, `i64::MAX * u64::MAX < 2^127`.
-                let prod = i128::from(coeff) * i128::from(d_j);
-                if let Some(next) = acc.checked_sub(prod) {
-                    acc = next;
+                let next = match coeff {
+                    1 => acc.checked_sub(i128::from(d_j)),
+                    -1 => acc.checked_add(i128::from(d_j)),
+                    _ => acc.checked_sub(i128::from(coeff) * i128::from(d_j)),
+                };
+                if let Some(val) = next {
+                    acc = val;
                 } else {
                     ok = false;
                     break;
@@ -382,7 +386,11 @@ fn subtract_row_i64_limbs<P: modular::PrimeSpec>(
         if d_j == 0 || coeff == 0 {
             continue;
         }
-        let signed_prod = i128::from(coeff) * i128::from(d_j);
+        let signed_prod = match coeff {
+            1 => i128::from(d_j),
+            -1 => -i128::from(d_j),
+            _ => i128::from(coeff) * i128::from(d_j),
+        };
         if let Some(sum) = small_sum.checked_add(signed_prod) {
             small_sum = sum;
         } else {

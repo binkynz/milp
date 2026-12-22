@@ -5,6 +5,7 @@
 //! approximations with `u64` cofactors `< 2^62`. For large operands, recursive Half-GCD lives in
 //! the sibling `hgcd` module.
 
+mod combine;
 mod hgcd;
 #[cfg(test)]
 mod tests;
@@ -17,7 +18,7 @@ use num_traits::{One as _, Zero as _};
 use crate::integer;
 
 const LEHMER_COFACTOR_LIMIT: u128 = 1_u128 << 62;
-const LOW_64_MASK: u128 = 0xffff_ffff_ffff_ffff;
+const LEHMER_HALF_LIMIT: u64 = 1_u64 << 30;
 
 /// Reusable limb workspace eliminating per-call heap allocations across repeated
 /// arbitrary-precision GCD reductions (e.g., common-denominator rational vectors).
@@ -132,6 +133,12 @@ impl FixedDenomGcd {
         }
 
         load_shifted_limbs(value, tz_a, &mut self.scratch.a);
+        if self.scratch.a.len() <= 2 && self.denom_odd.len() <= 2 {
+            return num_bigint::BigUint::from(integer::gcd_u128(
+                limbs_to_u128(&self.scratch.a),
+                limbs_to_u128(&self.denom_odd),
+            )) << shift;
+        }
         self.scratch.b.clear();
         self.scratch.b.extend_from_slice(&self.denom_odd);
 
@@ -269,7 +276,54 @@ fn shift_right_top_u128_limbs(limbs: &[u64], shift: u64) -> u128 {
     }
 }
 
+#[inline]
+pub(crate) fn fused_add_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
+    combine::fused_add_mul_limbs(x, kx, y, ky, out);
+}
+
+#[inline]
+pub(crate) fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
+    combine::fused_sub_mul_limbs(x, kx, y, ky, out);
+}
+
 fn lehmer_cofactors_limbs(a: &[u64], b: &[u64], a_bits: u64) -> Option<LehmerMatrix> {
+    if a_bits > 128 {
+        let shift = a_bits - 127;
+        let u = shift_right_top_u128_limbs(a, shift);
+        let v = shift_right_top_u128_limbs(b, shift);
+        if v == 0 {
+            return None;
+        }
+        let uh = (u >> 64) as u64;
+        let vh = (v >> 64) as u64;
+        if let Some(m1) = combine::lehmer_u64_stage(uh, vh, LEHMER_HALF_LIMIT, false) {
+            let (nu, nv) = if m1.even {
+                (
+                    combine::sub_mul_u128_u64(u, m1.a, v, m1.b),
+                    combine::sub_mul_u128_u64(v, m1.d, u, m1.c),
+                )
+            } else {
+                (
+                    combine::sub_mul_u128_u64(v, m1.b, u, m1.a),
+                    combine::sub_mul_u128_u64(u, m1.c, v, m1.d),
+                )
+            };
+            if nu >= nv && nv > 0 {
+                let nu_bits = 128 - nu.leading_zeros();
+                let sh2 = nu_bits.saturating_sub(63);
+                if sh2 >= 31 {
+                    let u2 = (nu >> sh2) as u64;
+                    let v2 = (nv >> sh2) as u64;
+                    if let Some(m2) = combine::lehmer_u64_stage(u2, v2, LEHMER_HALF_LIMIT, true)
+                        && let Some(composed) = combine::compose_lehmer(m1, m2)
+                    {
+                        return Some(composed);
+                    }
+                }
+            }
+            return Some(m1);
+        }
+    }
     lehmer_cofactors_limbs_inner(a, b, a_bits, None)
 }
 
@@ -372,20 +426,42 @@ fn lehmer_cofactors_limbs_inner(
                 v - u128::from(b1),
             )
         };
-        let (q_lo, nu) = if u_lo >= v_hi && u_hi < (v_lo << 1) {
+        if u_lo < v_hi {
+            break;
+        }
+        let u_hi_1 = u_hi - v_lo;
+        let (q_lo, nu) = if u_hi_1 < v_lo {
             (1_u128, u - v)
         } else {
-            let q_lo = fast_div_u128(u_lo, v_hi);
-            if q_lo == 0 {
+            let u_lo_1 = u_lo - v_hi;
+            if u_lo_1 < v_hi {
                 break;
             }
-            let Some(pv_hi) = q_lo.checked_mul(v_lo) else {
-                break;
-            };
-            if pv_hi > u_hi || u_hi - pv_hi >= v_lo {
-                break;
+            let u_hi_2 = u_hi_1 - v_lo;
+            if u_hi_2 < v_lo {
+                (2_u128, u - (v << 1))
+            } else {
+                let u_lo_2 = u_lo_1 - v_hi;
+                if u_lo_2 < v_hi {
+                    break;
+                }
+                let u_hi_3 = u_hi_2 - v_lo;
+                if u_hi_3 < v_lo {
+                    (3_u128, u - v - (v << 1))
+                } else {
+                    let q_lo = fast_div_u128(u_lo, v_hi);
+                    if q_lo == 0 {
+                        break;
+                    }
+                    let Some(pv_hi) = q_lo.checked_mul(v_lo) else {
+                        break;
+                    };
+                    if pv_hi > u_hi || u_hi - pv_hi >= v_lo {
+                        break;
+                    }
+                    (q_lo, u - q_lo * v)
+                }
             }
-            (q_lo, u - q_lo * v)
         };
         let (na_wide, nb_wide) = if q_lo == 1 {
             (
@@ -429,171 +505,66 @@ fn lehmer_cofactors_limbs_inner(
     })
 }
 
-pub(crate) fn fused_add_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
-    out.clear();
-    let common = x.len().min(y.len());
-    let n = x.len().max(y.len());
-    out.reserve(n.saturating_add(2));
-    let kx_u128 = u128::from(kx);
-    let ky_u128 = u128::from(ky);
-    let mut cx = 0_u128;
-    let mut cy = 0_u128;
-    let mut carry = 0_u128;
-    let (x_lo, x_hi) = x.split_at_checked(common).unwrap_or((x, &[]));
-    let (y_lo, y_hi) = y.split_at_checked(common).unwrap_or((y, &[]));
-    for (&xi, &yi) in x_lo.iter().zip(y_lo.iter()) {
-        let px = u128::from(xi) * kx_u128 + cx;
-        let lx = px & LOW_64_MASK;
-        cx = px >> 64;
-        let py = u128::from(yi) * ky_u128 + cy;
-        let ly = py & LOW_64_MASK;
-        cy = py >> 64;
-        let sum = lx + ly + carry;
-        out.push(u64::try_from(sum & LOW_64_MASK).unwrap_or(0));
-        carry = sum >> 64;
-    }
-    let mut tail_y = cy;
-    let mut tail_x = cx;
-    if !x_hi.is_empty() {
-        for &xi in x_hi {
-            let px = u128::from(xi) * kx_u128 + cx;
-            let lx = px & LOW_64_MASK;
-            cx = px >> 64;
-            let sum = lx + tail_y + carry;
-            tail_y = 0;
-            out.push(u64::try_from(sum & LOW_64_MASK).unwrap_or(0));
-            carry = sum >> 64;
-        }
-        tail_x = cx;
-    } else if !y_hi.is_empty() {
-        for &yi in y_hi {
-            let py = u128::from(yi) * ky_u128 + cy;
-            let ly = py & LOW_64_MASK;
-            cy = py >> 64;
-            let sum = tail_x + ly + carry;
-            tail_x = 0;
-            out.push(u64::try_from(sum & LOW_64_MASK).unwrap_or(0));
-            carry = sum >> 64;
-        }
-        tail_y = cy;
-    }
-    let mut tail = tail_x + tail_y + carry;
-    while tail > 0 {
-        out.push(u64::try_from(tail & LOW_64_MASK).unwrap_or(0));
-        tail >>= 64;
-    }
-    trim_limbs(out);
-}
-
-pub(crate) fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &mut Vec<u64>) {
-    out.clear();
-    let common = x.len().min(y.len());
-    let n = x.len().max(y.len());
-    out.reserve(n.saturating_add(1));
-    let kx_u128 = u128::from(kx);
-    let ky_u128 = u128::from(ky);
-    let mut cx = 0_u128;
-    let mut cy = 0_u128;
-    let mut borrow = 0_u64;
-    let (x_lo, x_hi) = x.split_at_checked(common).unwrap_or((x, &[]));
-    let (y_lo, y_hi) = y.split_at_checked(common).unwrap_or((y, &[]));
-    for (&xi, &yi) in x_lo.iter().zip(y_lo.iter()) {
-        let px = u128::from(xi) * kx_u128 + cx;
-        let lx = u64::try_from(px & LOW_64_MASK).unwrap_or(0);
-        cx = px >> 64;
-        let py = u128::from(yi) * ky_u128 + cy;
-        let ly = u64::try_from(py & LOW_64_MASK).unwrap_or(0);
-        cy = py >> 64;
-        let (d1, b1) = lx.overflowing_sub(ly);
-        let (d2, b2) = d1.overflowing_sub(borrow);
-        borrow = u64::from(b1) | u64::from(b2);
-        out.push(d2);
-    }
-    let mut tail_y = u64::try_from(cy).unwrap_or(0);
-    let mut tail_x = u64::try_from(cx).unwrap_or(0);
-    if !x_hi.is_empty() {
-        for &xi in x_hi {
-            let px = u128::from(xi) * kx_u128 + cx;
-            let lx = u64::try_from(px & LOW_64_MASK).unwrap_or(0);
-            cx = px >> 64;
-            let (d1, b1) = lx.overflowing_sub(tail_y);
-            tail_y = 0;
-            let (d2, b2) = d1.overflowing_sub(borrow);
-            borrow = u64::from(b1) | u64::from(b2);
-            out.push(d2);
-        }
-        tail_x = u64::try_from(cx).unwrap_or(0);
-    } else if !y_hi.is_empty() {
-        for &yi in y_hi {
-            let py = u128::from(yi) * ky_u128 + cy;
-            let ly = u64::try_from(py & LOW_64_MASK).unwrap_or(0);
-            cy = py >> 64;
-            let (d1, b1) = tail_x.overflowing_sub(ly);
-            tail_x = 0;
-            let (d2, b2) = d1.overflowing_sub(borrow);
-            borrow = u64::from(b1) | u64::from(b2);
-            out.push(d2);
-        }
-        tail_y = u64::try_from(cy).unwrap_or(0);
-    }
-    let tail = u128::from(tail_y) + u128::from(borrow);
-    debug_assert!(u128::from(tail_x) >= tail);
-    if u128::from(tail_x) > tail {
-        out.push(u64::try_from(u128::from(tail_x) - tail).unwrap_or(0));
-    }
-    trim_limbs(out);
-}
-
 pub(super) fn gcd_odd_limbs_with_scratch(
     shift: u64,
     scratch: &mut GcdScratch,
 ) -> num_bigint::BigUint {
-    while !scratch.b.is_empty() {
-        if cmp_limbs(&scratch.a, &scratch.b) == Ordering::Less {
+    let mut a_len = scratch.a.len();
+    let mut b_len = scratch.b.len();
+    while b_len != 0 {
+        let a_sl = scratch.a.get(..a_len).unwrap_or(&[]);
+        let b_sl = scratch.b.get(..b_len).unwrap_or(&[]);
+        if cmp_limbs(a_sl, b_sl) == Ordering::Less {
             mem::swap(&mut scratch.a, &mut scratch.b);
+            mem::swap(&mut a_len, &mut b_len);
         }
-        if is_one_limbs(&scratch.b) {
+        let a_sl = scratch.a.get(..a_len).unwrap_or(&[]);
+        let b_sl = scratch.b.get(..b_len).unwrap_or(&[]);
+        if is_one_limbs(b_sl) {
             return num_bigint::BigUint::one() << shift;
         }
-        if scratch.a.len() <= 2 {
+        if a_len <= 2 {
             return num_bigint::BigUint::from(integer::gcd_u128(
-                limbs_to_u128(&scratch.a),
-                limbs_to_u128(&scratch.b),
+                limbs_to_u128(a_sl),
+                limbs_to_u128(b_sl),
             )) << shift;
         }
-        let a_bits = limbs_bit_len(&scratch.a);
-        let b_bits = limbs_bit_len(&scratch.b);
+        let a_bits = limbs_bit_len(a_sl);
+        let b_bits = limbs_bit_len(b_sl);
         if a_bits.saturating_sub(b_bits) <= 64
-            && let Some(m) = lehmer_cofactors_limbs(&scratch.a, &scratch.b, a_bits)
+            && let Some(m) = lehmer_cofactors_limbs(a_sl, b_sl, a_bits)
         {
-            if m.even {
-                fused_sub_mul_limbs(&scratch.a, m.a, &scratch.b, m.b, &mut scratch.na);
-                fused_sub_mul_limbs(&scratch.b, m.d, &scratch.a, m.c, &mut scratch.nb);
-            } else {
-                fused_sub_mul_limbs(&scratch.b, m.b, &scratch.a, m.a, &mut scratch.na);
-                fused_sub_mul_limbs(&scratch.a, m.c, &scratch.b, m.d, &mut scratch.nb);
-            }
+            let (new_a_len, new_b_len) =
+                combine::lehmer_combine_pair(a_sl, b_sl, m, &mut scratch.na, &mut scratch.nb);
             mem::swap(&mut scratch.a, &mut scratch.na);
             mem::swap(&mut scratch.b, &mut scratch.nb);
+            a_len = new_a_len;
+            b_len = new_b_len;
         } else {
-            let rem = limbs_to_biguint(&scratch.a) % limbs_to_biguint(&scratch.b);
+            let rem = limbs_to_biguint(a_sl) % limbs_to_biguint(b_sl);
             mem::swap(&mut scratch.a, &mut scratch.b);
+            a_len = b_len;
             load_shifted_limbs(&rem, 0, &mut scratch.b);
+            b_len = scratch.b.len();
         }
         // Intentionally strip trailing zeros only when a full low 64-bit word is zero.
         // Inputs enter odd with common factors of 2 already extracted into `shift`, and both
         // unimodular Lehmer updates (`det = +/-1`) and `%` steps preserve `gcd(a, b)` exactly
         // even when individual operands become even by 1..=63 bits. Skipping sub-word shifts
         // avoids a full O(n) pass per step (~10-12% faster in release at 16k-65k bits).
-        if scratch.a.first() == Some(&0) {
+        if a_len > 0 && scratch.a.first() == Some(&0) {
+            scratch.a.truncate(a_len);
             strip_trailing_zeros_limbs(&mut scratch.a);
+            a_len = scratch.a.len();
         }
-        if scratch.b.first() == Some(&0) {
+        if b_len > 0 && scratch.b.first() == Some(&0) {
+            scratch.b.truncate(b_len);
             strip_trailing_zeros_limbs(&mut scratch.b);
+            b_len = scratch.b.len();
         }
     }
 
-    limbs_to_biguint(&scratch.a) << shift
+    limbs_to_biguint(scratch.a.get(..a_len).unwrap_or(&[])) << shift
 }
 
 pub(crate) fn gcd_biguint_ref_with_scratch(
