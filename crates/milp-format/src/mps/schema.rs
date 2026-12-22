@@ -374,9 +374,15 @@ impl Sections {
         self.columns.len() - 1
     }
 
-    pub(super) fn extend_column(&mut self, index: usize, entries: impl IntoIterator<Item = Entry>) {
+    pub(super) fn flush_column_entries(&mut self, index: usize, buf: &mut Vec<Entry>) {
+        if buf.is_empty() {
+            return;
+        }
         if let Some(column) = self.columns.get_mut(index) {
-            column.entries.extend(entries);
+            column.entries.reserve_exact(buf.len());
+            column.entries.append(buf);
+        } else {
+            buf.clear();
         }
     }
 

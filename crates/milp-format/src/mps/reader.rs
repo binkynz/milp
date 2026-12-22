@@ -1,13 +1,13 @@
 //! Free- and fixed-format MPS line parser.
 
+mod cards;
+
 use std::fs;
 use std::path::Path;
 
 use milp_core::raw as core_raw;
-use milp_exact::decimal;
 
-use crate::mps;
-use crate::mps::lexer;
+use crate::mps::{self, lexer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
@@ -56,6 +56,7 @@ struct ReadCursor<'a> {
     // The kind the last MARKER line set for the columns that follow it.
     marker: core_raw::RawVarKind,
     entries_buf: Vec<mps::Entry>,
+    pending_col_entries: Vec<mps::Entry>,
     active_sos: Option<mps::Sos>,
     rhs_name: Option<&'a str>,
     ranges_name: Option<&'a str>,
@@ -87,6 +88,7 @@ impl<'a> Parser<'a> {
                 format: Format::Free,
                 marker: core_raw::RawVarKind::Continuous,
                 entries_buf: Vec::with_capacity(4),
+                pending_col_entries: Vec::with_capacity(16),
                 active_sos: None,
                 rhs_name: None,
                 ranges_name: None,
@@ -99,11 +101,13 @@ impl<'a> Parser<'a> {
         let mut tokens: Vec<&'a str> = Vec::with_capacity(8);
         for (index, line) in text.lines().enumerate() {
             let number = index + 1;
-            if line.starts_with('*') {
+            let bytes = line.as_bytes();
+            let first = bytes.first().copied();
+            if first == Some(b'*') {
                 continue;
             }
             if self.cursor.format == Format::Fixed
-                && line.as_bytes().first().is_some_and(u8::is_ascii_whitespace)
+                && first.is_some_and(|b| b == b' ' || b.is_ascii_whitespace())
                 && matches!(
                     self.cursor.section,
                     lexer::Section::Rows
@@ -115,7 +119,7 @@ impl<'a> Parser<'a> {
                         | lexer::Section::Sos
                 )
             {
-                if line.as_bytes().iter().all(u8::is_ascii_whitespace) {
+                if bytes.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
                 match self.cursor.section {
@@ -140,22 +144,18 @@ impl<'a> Parser<'a> {
                 continue;
             }
             tokens.clear();
-            if line.is_ascii() {
-                Parser::split_ascii_ws(line, &mut tokens);
-            } else {
-                tokens.extend(line.split_whitespace());
-            }
+            Parser::split_line_tokens(line, bytes, &mut tokens);
 
             if tokens.is_empty() {
                 continue;
             }
 
-            if line
-                .as_bytes()
-                .first()
-                .is_some_and(|&byte| !byte.is_ascii_whitespace())
-                && line.starts_with(|c: char| !c.is_whitespace())
-            {
+            let starts_non_ws = match first {
+                Some(b) if b < 0x80 => b > b' ' || !Parser::is_ascii_char_ws(b),
+                Some(_) => line.starts_with(|c: char| !c.is_whitespace()),
+                None => false,
+            };
+            if starts_non_ws {
                 if self.header(number, line, &tokens)? {
                     return Ok(
                         mps::Mps::new(self.doc.name, self.doc.sense, self.doc.sections)
@@ -197,6 +197,7 @@ impl<'a> Parser<'a> {
     }
 
     fn header(&mut self, number: usize, line: &str, tokens: &[&str]) -> Result<bool, mps::Error> {
+        self.flush_pending_column();
         if let Some(sos) = self.cursor.active_sos.take() {
             self.doc.sections.push_sos(sos);
         }
@@ -275,371 +276,23 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn row(&mut self, number: usize, line: &'a str, tokens: &[&'a str]) -> Result<(), mps::Error> {
-        let (kind, name) = if self.cursor.format == Format::Free && tokens.len() == 2 {
-            let [kind, name] = tokens else {
-                return Err(mps::Error::Malformed {
-                    line: number,
-                    reason: "a row needs a type and a name",
-                });
-            };
-            let kind = mps::Kind::parse(kind).ok_or(mps::Error::Malformed {
-                line: number,
-                reason: "unknown row type",
-            })?;
-            (kind, *name)
-        } else if self.cursor.format == Format::Free && tokens.len() < 2 {
-            return Err(mps::Error::Malformed {
-                line: number,
-                reason: "a row needs a type and a name",
-            });
-        } else {
-            let parsed = lexer::fixed_row(number, line)?;
-            self.cursor.format = Format::Fixed;
-            parsed
-        };
-
-        if self.names.rows.contains_key(name) {
-            return Err(mps::Error::Malformed {
-                line: number,
-                reason: "duplicate row name",
-            });
-        }
-
-        let index = self.doc.sections.push_row(mps::Row {
-            name: name.to_owned(),
-            kind,
-        });
-        if self.names.rows.insert(name, index).is_none() {
-            return Err(mps::Error::Malformed {
-                line: number,
-                reason: "row name table overflow",
-            });
-        }
-        Ok(())
+    #[inline]
+    fn is_ascii_char_ws(byte: u8) -> bool {
+        matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
     }
 
-    fn column(
-        &mut self,
-        number: usize,
-        line: &'a str,
-        tokens: &[&'a str],
-    ) -> Result<(), mps::Error> {
-        let card = match self.cursor.format {
-            Format::Fixed => {
-                lexer::fixed_column(number, line, &self.names.rows, &mut self.cursor.entries_buf)?
-            }
-            Format::Free => {
-                let free = self.free_column(number, tokens);
-                self.try_fixed_fallback(free, |rows, _, buf| {
-                    lexer::fixed_column(number, line, rows, buf)
-                })?
-            }
-        };
-
-        match card {
-            lexer::ColumnCard::Marker(kind) => self.cursor.marker = kind,
-            lexer::ColumnCard::Entries { column } => {
-                let index = if let Some((last_name, last_index)) = self.names.last_column
-                    && last_name == column
-                {
-                    last_index
-                } else {
-                    let index = match self.names.columns.get(column) {
-                        Some(&index) => index,
-                        None => {
-                            let index = self.doc.sections.push_column(mps::Column {
-                                name: column.to_owned(),
-                                kind: self.cursor.marker,
-                                entries: Vec::with_capacity(4),
-                            });
-                            if self.names.columns.insert(column, index).is_none() {
-                                return Err(mps::Error::Malformed {
-                                    line: number,
-                                    reason: "column name table overflow",
-                                });
-                            }
-                            index
-                        }
-                    };
-                    self.names.last_column = Some((column, index));
-                    index
-                };
-                self.doc.sections.extend_column(
-                    index,
-                    self.cursor
-                        .entries_buf
-                        .drain(..)
-                        .filter(|entry| !entry.value.is_zero()),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn free_column(
-        &mut self,
-        number: usize,
-        tokens: &[&'a str],
-    ) -> Result<lexer::ColumnCard<'a>, mps::Error> {
-        if let [_, "'MARKER'", marker] = tokens {
-            let kind = match *marker {
-                "'INTORG'" => core_raw::RawVarKind::Integer,
-                "'INTEND'" => core_raw::RawVarKind::Continuous,
-                _ => {
-                    return Err(mps::Error::Malformed {
-                        line: number,
-                        reason: "unknown marker",
-                    });
-                }
-            };
-            return Ok(lexer::ColumnCard::Marker(kind));
-        }
-
-        let [name, pairs @ ..] = tokens else {
-            return Err(mps::Error::Malformed {
-                line: number,
-                reason: "empty column line",
-            });
-        };
-        if pairs.is_empty() || pairs.len() % 2 != 0 {
-            return Err(mps::Error::Malformed {
-                line: number,
-                reason: "a column line needs row and value pairs",
-            });
-        }
-
-        self.pairs(number, pairs)?;
-        Ok(lexer::ColumnCard::Entries { column: name })
-    }
-
-    fn record_rhs_entries(&mut self, vec_name: &'a str) {
-        let selected = self.cursor.rhs_name.get_or_insert(vec_name);
-        if *selected == vec_name {
-            self.doc
-                .sections
-                .extend_rhs(self.cursor.entries_buf.drain(..));
-        } else {
-            self.cursor.entries_buf.clear();
-        }
-    }
-
-    fn record_range_entries(&mut self, vec_name: &'a str) {
-        let selected = self.cursor.ranges_name.get_or_insert(vec_name);
-        if *selected == vec_name {
-            self.doc
-                .sections
-                .extend_ranges(self.cursor.entries_buf.drain(..));
-        } else {
-            self.cursor.entries_buf.clear();
-        }
-    }
-
-    fn read_entries(
-        &mut self,
-        number: usize,
-        line: &'a str,
-        tokens: &[&'a str],
-    ) -> Result<&'a str, mps::Error> {
-        match self.cursor.format {
-            Format::Fixed => {
-                lexer::fixed_entries(number, line, &self.names.rows, &mut self.cursor.entries_buf)
-            }
-            Format::Free => {
-                let free = self.entries(number, tokens);
-                self.try_fixed_fallback(free, |rows, _, buf| {
-                    lexer::fixed_entries(number, line, rows, buf)
-                })
-            }
-        }
-    }
-
-    fn entries(&mut self, number: usize, tokens: &[&'a str]) -> Result<&'a str, mps::Error> {
-        let (vec_name, pairs) = if tokens.len() % 2 == 1 {
-            (
-                tokens.first().copied().unwrap_or_default(),
-                tokens.get(1..).unwrap_or_default(),
-            )
-        } else {
-            ("", tokens)
-        };
-
-        self.pairs(number, pairs)?;
-        Ok(vec_name)
-    }
-
-    fn pairs(&mut self, number: usize, pairs: &[&str]) -> Result<(), mps::Error> {
-        self.cursor.entries_buf.clear();
-        for pair in pairs.chunks(2) {
-            let [row, value] = pair else {
-                return Err(mps::Error::Malformed {
-                    line: number,
-                    reason: "a value is missing its row",
-                });
-            };
-            let row = *self
-                .names
-                .rows
-                .get(row)
-                .ok_or_else(|| mps::Error::UnknownName {
-                    line: number,
-                    name: (*row).to_owned(),
-                })?;
-
-            self.cursor.entries_buf.push(mps::Entry {
-                row,
-                value: value.parse::<decimal::Decimal>()?,
-            });
-        }
-        Ok(())
-    }
-
-    fn bound(
-        &mut self,
-        number: usize,
-        line: &'a str,
-        tokens: &[&'a str],
-    ) -> Result<(), mps::Error> {
-        let (set_name, bound) = match self.cursor.format {
-            Format::Fixed => lexer::fixed_bound(number, line, &self.names.columns)?,
-            Format::Free => {
-                let disambiguated_fixed = match tokens {
-                    [kind, _, second]
-                        if mps::Limit::parse(kind) == Some(mps::Limit::Binary)
-                            && self.names.columns.contains_key(second) =>
-                    {
-                        lexer::fixed_bound(number, line, &self.names.columns).ok()
-                    }
-                    _ => None,
-                };
-                if let Some(fixed) = disambiguated_fixed {
-                    fixed
-                } else {
-                    let free = lexer::free_bound(number, tokens, &self.names.columns);
-                    self.try_fixed_fallback(free, |_, cols, _| {
-                        lexer::fixed_bound(number, line, cols)
-                    })?
-                }
-            }
-        };
-
-        // The canonical writer omits the bound-set token on valueless `BV <col>` cards so
-        // they stay unambiguous beside columns named `BND`; accept that shorthand alongside the
-        // selected bound set while still isolating distinct explicit sets.
-        let is_shorthand_bv =
-            set_name.is_none() && bound.kind == mps::Limit::Binary && bound.value.is_none();
-        if is_shorthand_bv {
-            self.doc.sections.push_bound(bound);
-        } else {
-            let name = set_name.unwrap_or("");
-            let selected = self.cursor.bounds_name.get_or_insert(name);
-            if *selected == name {
-                self.doc.sections.push_bound(bound);
-            }
-        }
-        Ok(())
-    }
-
-    fn try_fixed_fallback<T>(
-        &mut self,
-        free_res: Result<T, mps::Error>,
-        parse_fixed: impl FnOnce(
-            &lexer::name_map::NameMap<'a>,
-            &lexer::name_map::NameMap<'a>,
-            &mut Vec<mps::Entry>,
-        ) -> Result<T, mps::Error>,
-    ) -> Result<T, mps::Error> {
-        match free_res {
-            Ok(val) => Ok(val),
-            Err(error) if Parser::should_try_fixed(&error) => {
-                if let Ok(val) = parse_fixed(
-                    &self.names.rows,
-                    &self.names.columns,
-                    &mut self.cursor.entries_buf,
-                ) {
-                    self.cursor.format = Format::Fixed;
-                    Ok(val)
-                } else {
-                    Err(error)
-                }
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn indicator(
-        &mut self,
-        number: usize,
-        line: &'a str,
-        tokens: &[&'a str],
-    ) -> Result<(), mps::Error> {
-        let indicator = match self.cursor.format {
-            Format::Fixed => {
-                lexer::fixed_indicator(number, line, &self.names.rows, &self.names.columns)?
-            }
-            Format::Free => {
-                let free =
-                    lexer::free_indicator(number, tokens, &self.names.rows, &self.names.columns);
-                self.try_fixed_fallback(free, |r, c, _| lexer::fixed_indicator(number, line, r, c))?
-            }
-        };
-
-        self.doc.sections.push_indicator(indicator);
-        Ok(())
-    }
-
-    fn sos_line(
-        &mut self,
-        number: usize,
-        line: &'a str,
-        tokens: &[&'a str],
-    ) -> Result<(), mps::Error> {
-        let card = match self.cursor.format {
-            Format::Fixed => lexer::fixed_sos_resolved(number, line, &self.names.columns)?,
-            Format::Free => {
-                let has_sos = self.cursor.active_sos.is_some();
-                let free = lexer::free_sos(number, line, tokens, has_sos, &self.names.columns);
-                self.try_fixed_fallback(free, |_, c, _| lexer::fixed_sos_resolved(number, line, c))?
-            }
-        };
-
-        match card {
-            lexer::ResolvedSosCard::Set {
-                kind,
-                name,
-                priority,
-            } => {
-                if let Some(prev) = self.cursor.active_sos.take() {
-                    self.doc.sections.push_sos(prev);
-                }
-                self.cursor.active_sos = Some(mps::Sos {
-                    name: name.to_owned(),
-                    kind,
-                    priority,
-                    entries: Vec::new(),
-                });
-            }
-            lexer::ResolvedSosCard::Member { column, weight } => {
-                let Some(active) = self.cursor.active_sos.as_mut() else {
-                    return Err(mps::Error::Malformed {
-                        line: number,
-                        reason: "SOS member before S1/S2 header",
-                    });
-                };
-                active.entries.push(mps::SosEntry { column, weight });
-            }
-        }
-
-        Ok(())
-    }
-
-    fn split_ascii_ws(line: &'a str, out: &mut Vec<&'a str>) {
-        let bytes = line.as_bytes();
+    #[inline]
+    fn split_line_tokens(line: &'a str, bytes: &[u8], out: &mut Vec<&'a str>) {
         let len = bytes.len();
         let mut i = 0;
         while i < len {
             while let Some(&b) = bytes.get(i) {
-                if !b.is_ascii_whitespace() {
+                if b >= 0x80 {
+                    out.clear();
+                    out.extend(line.split_whitespace());
+                    return;
+                }
+                if b > b' ' || !Parser::is_ascii_char_ws(b) {
                     break;
                 }
                 i += 1;
@@ -649,7 +302,12 @@ impl<'a> Parser<'a> {
             }
             let start = i;
             while let Some(&b) = bytes.get(i) {
-                if b.is_ascii_whitespace() {
+                if b >= 0x80 {
+                    out.clear();
+                    out.extend(line.split_whitespace());
+                    return;
+                }
+                if b <= b' ' && Parser::is_ascii_char_ws(b) {
                     break;
                 }
                 i += 1;

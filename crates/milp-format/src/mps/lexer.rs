@@ -1,6 +1,8 @@
 //! Fixed-format card lexing, deterministic name indexing, and section header classification
 //! for the MPS reader.
 
+pub(super) mod fixed;
+pub(super) mod free;
 pub(super) mod name_map;
 
 use milp_core::problem::constraint;
@@ -14,7 +16,7 @@ pub(super) enum ColumnCard<'a> {
     Entries { column: &'a str },
 }
 
-pub(super) enum SosCard<'a> {
+enum SosCard<'a> {
     Set {
         kind: mps::SosKind,
         name: &'a str,
@@ -22,6 +24,18 @@ pub(super) enum SosCard<'a> {
     },
     Member {
         column: &'a str,
+        weight: Option<decimal::Decimal>,
+    },
+}
+
+pub(super) enum ResolvedSosCard<'a> {
+    Set {
+        kind: mps::SosKind,
+        name: &'a str,
+        priority: Option<decimal::Decimal>,
+    },
+    Member {
+        column: usize,
         weight: Option<decimal::Decimal>,
     },
 }
@@ -68,526 +82,172 @@ impl Section {
     }
 }
 
-pub(super) fn fixed_row(number: usize, line: &str) -> Result<(mps::Kind, &str), mps::Error> {
-    let malformed = |reason| mps::Error::Malformed {
-        line: number,
-        reason,
-    };
-    if !line.is_ascii()
-        || !is_blank(line, 0, 1)
-        || !is_blank(line, 3, 4)
-        || !is_blank(line, 12, line.len())
-    {
-        return Err(malformed("a row needs a type and a name"));
+#[inline]
+pub(super) fn parse_decimal(text: &str) -> Result<decimal::Decimal, decimal::Error> {
+    let bytes = text.as_bytes();
+    match bytes {
+        b"1" | b"1." | b"+1" | b"+1." => return Ok(decimal::Decimal::integer(1)),
+        b"-1" | b"-1." => return Ok(decimal::Decimal::integer(-1)),
+        b"0" | b"0." | b"-0" | b"+0" | b"-0." | b"+0." => return Ok(decimal::Decimal::integer(0)),
+        _ => {}
     }
-
-    let kind_token = fixed_field(line, 1, 3);
-    if kind_token.is_empty() {
-        return Err(malformed("a row needs a type and a name"));
+    if let Some(parsed) = parse_short_decimal_fast(bytes) {
+        return Ok(parsed);
     }
-    let kind = mps::Kind::parse(kind_token).ok_or_else(|| malformed("unknown row type"))?;
-    let name = fixed_field(line, 4, 12);
-    if name.is_empty() {
-        return Err(malformed("a row needs a type and a name"));
-    }
-
-    Ok((kind, name))
+    text.parse::<decimal::Decimal>()
 }
 
-pub(super) fn fixed_column<'a>(
-    number: usize,
-    line: &'a str,
-    rows: &name_map::NameMap<'a>,
-    out: &mut Vec<mps::Entry>,
-) -> Result<ColumnCard<'a>, mps::Error> {
-    let malformed = |reason| mps::Error::Malformed {
-        line: number,
-        reason,
+#[inline]
+fn parse_short_decimal_fast(bytes: &[u8]) -> Option<decimal::Decimal> {
+    if bytes.is_empty() || bytes.len() > 24 {
+        return None;
+    }
+    let (negative, rest) = match *bytes.first()? {
+        b'-' => (true, bytes.get(1..)?),
+        b'+' => (false, bytes.get(1..)?),
+        _ => (false, bytes),
     };
-    if !line.is_ascii() || !has_card_separators(line) {
-        return Err(malformed("a column line needs row and value pairs"));
-    }
-
-    let name = fixed_field(line, 4, 12);
-    if name.is_empty() {
-        return Err(malformed("empty column line"));
-    }
-    let row1 = fixed_field(line, 14, 22);
-    let val1 = fixed_field(line, 24, 36);
-    let row2 = fixed_field(line, 39, 47);
-    let val2 = fixed_field(line, 49, 61);
-
-    if row1 == "'MARKER'" {
-        if val1.is_empty() && !row2.is_empty() && val2.is_empty() {
-            return marker(number, row2).map(ColumnCard::Marker);
-        }
-        if !val1.is_empty() && row2.is_empty() && val2.is_empty() {
-            if let Ok(kind) = marker(number, val1) {
-                return Ok(ColumnCard::Marker(kind));
+    let mut value = 0_u64;
+    let mut frac = 0_i32;
+    let mut seen_dot = false;
+    let mut seen_exp = false;
+    let mut digits = 0_u8;
+    let mut i = 0;
+    while let Some(&b) = rest.get(i) {
+        if b.is_ascii_digit() {
+            if digits >= 18 {
+                return None;
             }
-            if val1.starts_with('\'') {
-                return Err(malformed("unknown marker"));
+            digits += 1;
+            value = value * 10 + u64::from(b - b'0');
+            if seen_dot {
+                frac += 1;
             }
-        }
-    }
-
-    pairs(number, rows, (row1, val1), (row2, val2), out, || {
-        malformed("a column line needs row and value pairs")
-    })?;
-    Ok(ColumnCard::Entries { column: name })
-}
-
-pub(super) fn fixed_entries<'a>(
-    number: usize,
-    line: &'a str,
-    rows: &name_map::NameMap<'a>,
-    out: &mut Vec<mps::Entry>,
-) -> Result<&'a str, mps::Error> {
-    let malformed = || mps::Error::Malformed {
-        line: number,
-        reason: "a value is missing its row",
-    };
-    if !line.is_ascii() || !has_card_separators(line) {
-        return Err(malformed());
-    }
-
-    let name = fixed_field(line, 4, 12);
-    let row1 = fixed_field(line, 14, 22);
-    let val1 = fixed_field(line, 24, 36);
-    let row2 = fixed_field(line, 39, 47);
-    let val2 = fixed_field(line, 49, 61);
-    pairs(number, rows, (row1, val1), (row2, val2), out, malformed)?;
-    Ok(name)
-}
-
-pub(super) fn fixed_bound<'a>(
-    number: usize,
-    line: &'a str,
-    columns: &name_map::NameMap<'a>,
-) -> Result<(Option<&'a str>, mps::Bound), mps::Error> {
-    let malformed = |reason| mps::Error::Malformed {
-        line: number,
-        reason,
-    };
-    if !line.is_ascii()
-        || !is_blank(line, 0, 1)
-        || !is_blank(line, 3, 4)
-        || !is_blank(line, 12, 14)
-        || !is_blank(line, 22, 24)
-        || !is_blank(line, 36, line.len())
-    {
-        return Err(malformed("wrong number of fields in a bound"));
-    }
-
-    let kind_token = fixed_field(line, 1, 3);
-    if kind_token.is_empty() {
-        return Err(malformed("empty bound line"));
-    }
-    if mps::Limit::refused(kind_token) {
-        return Err(mps::Error::Unsupported {
-            line: number,
-            section: format!("BOUNDS {kind_token}"),
-        });
-    }
-    let kind = mps::Limit::parse(kind_token).ok_or_else(|| malformed("unknown bound type"))?;
-    let set_name = fixed_field(line, 4, 12);
-    let col_field = fixed_field(line, 14, 22);
-    let val_field = fixed_field(line, 24, 36);
-
-    let (bound_set_name, column_name, value) = if col_field.is_empty() {
-        if kind == mps::Limit::Binary && !set_name.is_empty() && val_field.is_empty() {
-            (None, set_name, None)
+            i += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+            i += 1;
+        } else if matches!(b, b'e' | b'E' | b'd' | b'D') {
+            seen_exp = true;
+            i += 1;
+            break;
         } else {
-            return Err(malformed("wrong number of fields in a bound"));
-        }
-    } else {
-        match (kind.valued(), val_field.is_empty()) {
-            (true, true) => return Err(malformed("wrong number of fields in a bound")),
-            (true, false) => (Some(set_name), col_field, Some(val_field)),
-            (false, true) => (Some(set_name), col_field, None),
-            (false, false) if kind == mps::Limit::Binary => {
-                (Some(set_name), col_field, Some(val_field))
-            }
-            (false, false) => {
-                val_field.parse::<decimal::Decimal>()?;
-                (Some(set_name), col_field, None)
-            }
-        }
-    };
-
-    let column = *columns
-        .get(column_name)
-        .ok_or_else(|| mps::Error::UnknownName {
-            line: number,
-            name: column_name.to_owned(),
-        })?;
-
-    Ok((
-        bound_set_name,
-        mps::Bound {
-            column,
-            kind,
-            value: value.map(str::parse::<decimal::Decimal>).transpose()?,
-        },
-    ))
-}
-
-pub(super) fn free_bound<'a>(
-    number: usize,
-    tokens: &[&'a str],
-    columns: &name_map::NameMap<'a>,
-) -> Result<(Option<&'a str>, mps::Bound), mps::Error> {
-    let [kind, rest @ ..] = tokens else {
-        return Err(mps::Error::Malformed {
-            line: number,
-            reason: "empty bound line",
-        });
-    };
-    if mps::Limit::refused(kind) {
-        return Err(mps::Error::Unsupported {
-            line: number,
-            section: format!("BOUNDS {kind}"),
-        });
-    }
-    let kind = mps::Limit::parse(kind).ok_or(mps::Error::Malformed {
-        line: number,
-        reason: "unknown bound type",
-    })?;
-    let (set_name, column, value) = match (kind.valued(), rest) {
-        (true, [set_name, column, value]) => (Some(*set_name), *column, Some(*value)),
-        (true, [column, value]) => (None, *column, Some(*value)),
-        (false, [set_name, column]) if kind != mps::Limit::Binary => {
-            (Some(*set_name), *column, None)
-        }
-        (false, [column]) if kind != mps::Limit::Binary => (None, *column, None),
-        // The format ignores a value field on FR, MI and PL. It must still be a number, and it
-        // is dropped, so the model keeps no value on those kinds and writes back without it.
-        (false, [set_name, column, value]) if kind != mps::Limit::Binary => {
-            value.parse::<decimal::Decimal>()?;
-            (Some(*set_name), *column, None)
-        }
-        (false, [set_name, column, value]) if kind == mps::Limit::Binary => {
-            (Some(*set_name), *column, Some(*value))
-        }
-        (false, [first, second]) if kind == mps::Limit::Binary => {
-            if columns.contains_key(first) && second.parse::<decimal::Decimal>().is_ok() {
-                (None, *first, Some(*second))
-            } else {
-                (Some(*first), *second, None)
-            }
-        }
-        (false, [column]) => (None, *column, None),
-        _ => {
-            return Err(mps::Error::Malformed {
-                line: number,
-                reason: "wrong number of fields in a bound",
-            });
-        }
-    };
-    let column = *columns.get(column).ok_or_else(|| mps::Error::UnknownName {
-        line: number,
-        name: column.to_owned(),
-    })?;
-
-    Ok((
-        set_name,
-        mps::Bound {
-            column,
-            kind,
-            value: value.map(str::parse::<decimal::Decimal>).transpose()?,
-        },
-    ))
-}
-
-pub(super) enum ResolvedSosCard<'a> {
-    Set {
-        kind: mps::SosKind,
-        name: &'a str,
-        priority: Option<decimal::Decimal>,
-    },
-    Member {
-        column: usize,
-        weight: Option<decimal::Decimal>,
-    },
-}
-
-pub(super) fn free_indicator<'a>(
-    number: usize,
-    tokens: &[&'a str],
-    rows: &name_map::NameMap<'a>,
-    columns: &name_map::NameMap<'a>,
-) -> Result<mps::Indicator, mps::Error> {
-    let [kind, row_name, col_name, trigger_tok] = tokens else {
-        return Err(mps::Error::Malformed {
-            line: number,
-            reason: "wrong number of fields in an indicator",
-        });
-    };
-    if *kind != "IF" {
-        return Err(mps::Error::Malformed {
-            line: number,
-            reason: "unknown indicator type",
-        });
-    }
-    let row = *rows.get(row_name).ok_or_else(|| mps::Error::UnknownName {
-        line: number,
-        name: (*row_name).to_owned(),
-    })?;
-    let column = *columns
-        .get(col_name)
-        .ok_or_else(|| mps::Error::UnknownName {
-            line: number,
-            name: (*col_name).to_owned(),
-        })?;
-    let val = trigger_tok.parse::<decimal::Decimal>()?;
-    let active_on = parse_trigger(number, &val)?;
-
-    Ok(mps::Indicator {
-        row,
-        column,
-        active_on,
-    })
-}
-
-pub(super) fn fixed_indicator<'a>(
-    number: usize,
-    line: &'a str,
-    rows: &name_map::NameMap<'a>,
-    columns: &name_map::NameMap<'a>,
-) -> Result<mps::Indicator, mps::Error> {
-    let malformed = |reason| mps::Error::Malformed {
-        line: number,
-        reason,
-    };
-    if !line.is_ascii()
-        || !is_blank(line, 0, 1)
-        || !is_blank(line, 3, 4)
-        || !is_blank(line, 12, 14)
-        || !is_blank(line, 22, 24)
-        || !is_blank(line, 36, line.len())
-    {
-        return Err(malformed("wrong number of fields in an indicator"));
-    }
-
-    let kind_token = fixed_field(line, 1, 3);
-    if kind_token.is_empty() {
-        return Err(malformed("empty indicator line"));
-    }
-    if kind_token != "IF" {
-        return Err(malformed("unknown indicator type"));
-    }
-
-    let row_name = fixed_field(line, 4, 12);
-    let col_name = fixed_field(line, 14, 22);
-    let val_field = fixed_field(line, 24, 36);
-    if row_name.is_empty() || col_name.is_empty() || val_field.is_empty() {
-        return Err(malformed("wrong number of fields in an indicator"));
-    }
-
-    let row = *rows.get(row_name).ok_or_else(|| mps::Error::UnknownName {
-        line: number,
-        name: row_name.to_owned(),
-    })?;
-    let column = *columns
-        .get(col_name)
-        .ok_or_else(|| mps::Error::UnknownName {
-            line: number,
-            name: col_name.to_owned(),
-        })?;
-    let val = val_field.parse::<decimal::Decimal>()?;
-    let active_on = parse_trigger(number, &val)?;
-
-    Ok(mps::Indicator {
-        row,
-        column,
-        active_on,
-    })
-}
-
-pub(super) fn fixed_sos_resolved<'a>(
-    number: usize,
-    line: &'a str,
-    columns: &name_map::NameMap<'a>,
-) -> Result<ResolvedSosCard<'a>, mps::Error> {
-    match fixed_sos(number, line)? {
-        SosCard::Set {
-            kind,
-            name,
-            priority,
-        } => Ok(ResolvedSosCard::Set {
-            kind,
-            name,
-            priority,
-        }),
-        SosCard::Member { column, weight } => {
-            let col_idx = *columns.get(column).ok_or_else(|| mps::Error::UnknownName {
-                line: number,
-                name: column.to_owned(),
-            })?;
-            Ok(ResolvedSosCard::Member {
-                column: col_idx,
-                weight,
-            })
+            return None;
         }
     }
-}
-
-pub(super) fn free_sos<'a>(
-    number: usize,
-    line: &'a str,
-    tokens: &[&'a str],
-    has_active_sos: bool,
-    columns: &name_map::NameMap<'a>,
-) -> Result<ResolvedSosCard<'a>, mps::Error> {
-    let starts_col1 = line.as_bytes().first() == Some(&b' ')
-        && line
-            .as_bytes()
-            .get(1)
-            .is_some_and(|&b| !b.is_ascii_whitespace());
-    let head = tokens.first().copied().unwrap_or("");
-    let is_header = (head == "S1" || head == "S2")
-        && (starts_col1
-            || !has_active_sos
-            || !columns.contains_key(head)
-            || (tokens.len() >= 2
-                && !(tokens.len() == 2
-                    && tokens
-                        .get(1)
-                        .is_some_and(|w| w.parse::<decimal::Decimal>().is_ok()))));
-
-    if is_header {
-        let kind = mps::SosKind::parse(head).ok_or(mps::Error::Malformed {
-            line: number,
-            reason: "unknown SOS type",
-        })?;
-        let rest = tokens.get(1..).unwrap_or_default();
-        return match rest {
-            [] => Ok(ResolvedSosCard::Set {
-                kind,
-                name: "",
-                priority: None,
-            }),
-            [field] => {
-                if is_blank(line, 0, 1)
-                    && is_blank(line, 3, 14)
-                    && let Ok(priority) = field.parse::<decimal::Decimal>()
-                {
-                    return Ok(ResolvedSosCard::Set {
-                        kind,
-                        name: "",
-                        priority: Some(priority),
-                    });
-                }
-                Ok(ResolvedSosCard::Set {
-                    kind,
-                    name: field,
-                    priority: None,
-                })
-            }
-            [name, priority] => Ok(ResolvedSosCard::Set {
-                kind,
-                name,
-                priority: Some(priority.parse::<decimal::Decimal>()?),
-            }),
-            _ => Err(mps::Error::Malformed {
-                line: number,
-                reason: "wrong number of fields in SOS header",
-            }),
+    if digits == 0 {
+        return None;
+    }
+    let exp = if seen_exp {
+        let exp_bytes = rest.get(i..)?;
+        if exp_bytes.is_empty() {
+            return None;
+        }
+        let (exp_neg, exp_digits) = match *exp_bytes.first()? {
+            b'-' => (true, exp_bytes.get(1..)?),
+            b'+' => (false, exp_bytes.get(1..)?),
+            _ => (false, exp_bytes),
         };
+        if exp_digits.is_empty() || exp_digits.len() > 4 {
+            return None;
+        }
+        let mut mag = 0_i32;
+        for &b in exp_digits {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            mag = mag * 10 + i32::from(b - b'0');
+        }
+        if exp_neg { -mag } else { mag }
+    } else {
+        0
+    };
+    if value == 0 {
+        return Some(decimal::Decimal::integer(0));
     }
+    let mut signed = i128::from(value);
+    if negative {
+        signed = -signed;
+    }
+    let net_exp = exp.checked_sub(frac)?;
+    if net_exp == 0 {
+        return Some(decimal::Decimal::integer(signed));
+    }
+    decimal::Decimal::integer(signed).shifted(net_exp).ok()
+}
 
-    if !has_active_sos {
-        return Err(mps::Error::Malformed {
+#[inline]
+fn is_ascii_char_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+#[inline]
+fn fixed_field<'a>(line: &'a str, bytes: &[u8], start: usize, end: usize) -> &'a str {
+    let hi_bound = end.min(bytes.len());
+    let Some(slice) = bytes.get(start..hi_bound) else {
+        return "";
+    };
+    let mut lo = 0;
+    let mut hi = slice.len();
+    while let Some(&b) = slice.get(lo) {
+        if b > b' ' || !is_ascii_char_ws(b) {
+            break;
+        }
+        lo += 1;
+    }
+    while hi > lo {
+        if let Some(&b) = slice.get(hi - 1)
+            && (b <= b' ' && is_ascii_char_ws(b))
+        {
+            hi -= 1;
+        } else {
+            break;
+        }
+    }
+    line.get((start + lo)..(start + hi)).unwrap_or("")
+}
+
+#[inline]
+fn is_blank(bytes: &[u8], start: usize, end: usize) -> bool {
+    let hi = end.min(bytes.len());
+    let Some(slice) = bytes.get(start..hi) else {
+        return true;
+    };
+    slice.iter().all(|&byte| byte == b' ')
+}
+
+#[inline]
+fn has_card_separators(bytes: &[u8]) -> bool {
+    if bytes.len() >= 61 {
+        return bytes.get(0..4) == Some(b"    ".as_slice())
+            && bytes.get(12..14) == Some(b"  ".as_slice())
+            && bytes.get(22..24) == Some(b"  ".as_slice())
+            && bytes.get(36..39) == Some(b"   ".as_slice())
+            && bytes.get(47..49) == Some(b"  ".as_slice())
+            && bytes
+                .get(61..)
+                .is_none_or(|tail| tail.iter().all(|&byte| byte == b' '));
+    }
+    is_blank(bytes, 0, 4)
+        && is_blank(bytes, 12, 14)
+        && is_blank(bytes, 22, 24)
+        && is_blank(bytes, 36, 39)
+        && is_blank(bytes, 47, 49)
+        && is_blank(bytes, 61, bytes.len())
+}
+
+fn marker(number: usize, token: &str) -> Result<core_raw::RawVarKind, mps::Error> {
+    match token {
+        "'INTORG'" => Ok(core_raw::RawVarKind::Integer),
+        "'INTEND'" => Ok(core_raw::RawVarKind::Continuous),
+        _ => Err(mps::Error::Malformed {
             line: number,
-            reason: "SOS member before S1/S2 header",
-        });
+            reason: "unknown marker",
+        }),
     }
-
-    let (col_name, weight) = match tokens {
-        [col] => (*col, None),
-        [col, weight] => (*col, Some(weight.parse::<decimal::Decimal>()?)),
-        _ => {
-            return Err(mps::Error::Malformed {
-                line: number,
-                reason: "wrong number of fields in SOS member",
-            });
-        }
-    };
-    let column = *columns
-        .get(col_name)
-        .ok_or_else(|| mps::Error::UnknownName {
-            line: number,
-            name: col_name.to_owned(),
-        })?;
-
-    Ok(ResolvedSosCard::Member { column, weight })
 }
 
-pub(super) fn fixed_sos<'a>(number: usize, line: &'a str) -> Result<SosCard<'a>, mps::Error> {
-    let malformed = |reason| mps::Error::Malformed {
-        line: number,
-        reason,
-    };
-    if !line.is_ascii() || !is_blank(line, 0, 1) || !is_blank(line, 3, 4) {
-        return Err(malformed("wrong field layout in SOS line"));
-    }
-
-    let kind_token = fixed_field(line, 1, 3);
-    if !kind_token.is_empty() {
-        let kind = mps::SosKind::parse(kind_token).ok_or_else(|| malformed("unknown SOS type"))?;
-        if !is_blank(line, 12, 14) {
-            return Err(malformed("wrong field layout in SOS header"));
-        }
-        let name = fixed_field(line, 4, 12);
-        let priority = fixed_optional_decimal(number, line)?;
-
-        return Ok(SosCard::Set {
-            kind,
-            name,
-            priority,
-        });
-    }
-
-    if !is_blank(line, 0, 4) || !is_blank(line, 12, 14) {
-        return Err(malformed("wrong field layout in SOS member"));
-    }
-    let column = fixed_field(line, 4, 12);
-    if column.is_empty() {
-        return Err(malformed("empty SOS member line"));
-    }
-    let weight = fixed_optional_decimal(number, line)?;
-
-    Ok(SosCard::Member { column, weight })
-}
-
-fn fixed_optional_decimal(
-    number: usize,
-    line: &str,
-) -> Result<Option<decimal::Decimal>, mps::Error> {
-    let malformed = || mps::Error::Malformed {
-        line: number,
-        reason: "unexpected fields in SOS line",
-    };
-    if !is_blank(line, 14, 22) {
-        if !is_blank(line, 22, line.len()) {
-            return Err(malformed());
-        }
-        return Ok(Some(fixed_field(line, 14, 22).parse()?));
-    }
-    if !is_blank(line, 24, 36) {
-        if !is_blank(line, 22, 24) || !is_blank(line, 36, line.len()) {
-            return Err(malformed());
-        }
-        return Ok(Some(fixed_field(line, 24, 36).parse()?));
-    }
-    if !is_blank(line, 14, line.len()) {
-        return Err(malformed());
-    }
-
-    Ok(None)
-}
-
-pub(super) fn parse_trigger(
+fn parse_trigger(
     number: usize,
     value: &decimal::Decimal,
 ) -> Result<constraint::ActiveOn, mps::Error> {
@@ -602,37 +262,6 @@ pub(super) fn parse_trigger(
         line: number,
         reason: "indicator trigger value must be 0 or 1",
     })
-}
-
-pub(super) fn fixed_field(line: &str, start: usize, end: usize) -> &str {
-    line.get(start..end.min(line.len())).map_or("", str::trim)
-}
-
-pub(super) fn is_blank(line: &str, start: usize, end: usize) -> bool {
-    line.get(start..end.min(line.len()))
-        .unwrap_or("")
-        .bytes()
-        .all(|byte| byte == b' ')
-}
-
-fn has_card_separators(line: &str) -> bool {
-    is_blank(line, 0, 4)
-        && is_blank(line, 12, 14)
-        && is_blank(line, 22, 24)
-        && is_blank(line, 36, 39)
-        && is_blank(line, 47, 49)
-        && is_blank(line, 61, line.len())
-}
-
-fn marker(number: usize, token: &str) -> Result<core_raw::RawVarKind, mps::Error> {
-    match token {
-        "'INTORG'" => Ok(core_raw::RawVarKind::Integer),
-        "'INTEND'" => Ok(core_raw::RawVarKind::Continuous),
-        _ => Err(mps::Error::Malformed {
-            line: number,
-            reason: "unknown marker",
-        }),
-    }
 }
 
 fn pairs(
@@ -656,6 +285,7 @@ fn pairs(
     Ok(())
 }
 
+#[inline]
 fn entry(
     number: usize,
     rows: &name_map::NameMap<'_>,
@@ -669,6 +299,59 @@ fn entry(
 
     Ok(mps::Entry {
         row,
-        value: value.parse::<decimal::Decimal>()?,
+        value: parse_decimal(value)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_exact::decimal;
+
+    #[test]
+    fn fast_decimal_matches_from_str_on_edge_cases() {
+        let cases = [
+            "0",
+            "-0",
+            "+0",
+            "0.",
+            "-0.",
+            "+0.",
+            "1",
+            "1.",
+            "+1",
+            "+1.",
+            "-1",
+            "-1.",
+            "2.5",
+            "-12.75",
+            ".02466",
+            "1.5e-2",
+            "-3.25E+4",
+            "7d2",
+            "9D-3",
+            "0e9999",
+            "-0.0e-9999",
+            "1e1000",
+            "10e1000",
+            "1e-1000",
+            "1e-1001",
+            "123456789012345678",
+            "1234567890123456789",
+            "123456789012345678901234567890",
+            "",
+            ".",
+            ".e1",
+            "1e",
+            "1e+",
+            "1.2.3e1",
+            "abc",
+        ];
+        for text in cases {
+            assert_eq!(
+                super::parse_decimal(text),
+                text.parse::<decimal::Decimal>(),
+                "mismatch on {text:?}"
+            );
+        }
+    }
 }
