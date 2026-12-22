@@ -30,7 +30,13 @@ never internal refactors, threshold tuning, or private module reorganizations.
   (`SimplexPolicy::race` disables it; `Session::set_execution` configures thread execution).
   Added `Session::with_method` (RAII guard) and `Session::apply_config`; a failed
   `Session::set_scaling` now preserves the previous scaling. Barrier solves use minimum-fill
-  ordering, 8-column dense kernels, and merged panels.
+  ordering, 8-column dense kernels, and merged panels. Added opt-in `EarlyStart` on
+  `RaceBudget::early` (default `None`) for early barrier racing.
+- **Exact LP/MIP session execution wiring (`milp-lp`, `milp-model`, `milp-search`):** Added
+  `LpSession::set_execution`, `LpSession::race_report`, and `ExactLpSession::set_execution` with
+  results independent of execution mode. Concurrent solves sharing one `ThreadPool` no longer
+  collide on `DuplicateSolve`. Replaced `milp_cuts::pool::StampedRowRef` with
+  `milp_core::row_origin::StampedPoolRef` and added `ActiveDynamicCutRow::row_ref`.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
