@@ -432,39 +432,50 @@ impl ViprRecorder {
     ) -> Result<EmittedProof, ViprError> {
         let _ = incumbent_active_value;
         self.account_and_check_cap()?;
-        let root_claim = self.collapse_tree_iteratively(root_node_id())?;
-        let discharged = match root_claim.or_else(|| fallback_root_claim.cloned()) {
-            Some(claim) => Some(self.dag.discharge_cutoff(claim)?),
-            None => None,
-        };
-        self.account_and_check_cap()?;
-        let claim_state = if discharged.is_some() {
-            ProofClaimState::Proven
-        } else {
-            ProofClaimState::Unproven
-        };
+        let dag_mark = self.dag.nodes().len();
+        let prev_live_bytes = self.live_bytes;
+        let prev_accounted_dag_len = self.accounted_dag_len;
+        let result = (|| -> Result<EmittedProof, ViprError> {
+            let root_claim = self.collapse_tree_iteratively(root_node_id())?;
+            let discharged = match root_claim.or_else(|| fallback_root_claim.cloned()) {
+                Some(claim) => Some(self.dag.discharge_cutoff(claim)?),
+                None => None,
+            };
+            self.account_and_check_cap()?;
+            let claim_state = if discharged.is_some() {
+                ProofClaimState::Proven
+            } else {
+                ProofClaimState::Unproven
+            };
 
-        let witness: Option<Vec<(usize, num_rational::BigRational)>> =
-            incumbent_values.map(|vals| {
-                vals.iter()
-                    .take(self.problem_col_count)
-                    .enumerate()
-                    .filter(|(_, v)| !v.is_zero())
-                    .map(|(col, v)| (col, v.to_big_rational()))
-                    .collect()
-            });
+            let witness: Option<Vec<(usize, num_rational::BigRational)>> =
+                incumbent_values.map(|vals| {
+                    vals.iter()
+                        .take(self.problem_col_count)
+                        .enumerate()
+                        .filter(|(_, v)| !v.is_zero())
+                        .map(|(col, v)| (col, v.to_big_rational()))
+                        .collect()
+                });
 
-        let bytes = emit::emit_vipr_bytes(
-            &self.dag,
-            discharged.as_ref(),
-            witness.as_deref(),
-            self.proof_cap,
-        )?;
+            let bytes = emit::emit_vipr_bytes(
+                &self.dag,
+                discharged.as_ref(),
+                witness.as_deref(),
+                self.proof_cap,
+            )?;
 
-        Ok(EmittedProof {
-            bytes,
-            proven: claim_state == ProofClaimState::Proven,
-        })
+            Ok(EmittedProof {
+                bytes,
+                proven: claim_state == ProofClaimState::Proven,
+            })
+        })();
+        if result.is_err() {
+            self.dag.truncate(dag_mark);
+            self.live_bytes = prev_live_bytes;
+            self.accounted_dag_len = prev_accounted_dag_len;
+        }
+        result
     }
 
     fn collapse_tree_iteratively(
@@ -526,7 +537,16 @@ impl ViprRecorder {
                                 .get(&above_id)
                                 .and_then(|r| r.asm_step)
                                 .ok_or(ViprError::UnknownReference)?;
-                            Some(self.dag.unsplit_branches(&pb, asm_b, &pa, asm_a)?)
+                            let scope = if nid == root {
+                                if self.dag.cutoff_premises().is_empty() {
+                                    dag::StepScope::Global
+                                } else {
+                                    dag::StepScope::Cutoff
+                                }
+                            } else {
+                                dag::StepScope::Node(nid)
+                            };
+                            Some(self.dag.unsplit_branches(&pb, asm_b, &pa, asm_a, scope)?)
                         }
                         _ => None,
                     };

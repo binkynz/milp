@@ -8,7 +8,7 @@ use milp_core::problem::{self, column, constraint, objective};
 use milp_exact::number;
 use milp_format::vipr as format_vipr;
 
-use crate::{self as cert, basis, derive};
+use crate::{self as cert, basis, derive, remap};
 
 impl super::ProofDag {
     /// Builds a [`super::ProofDag`] initialized with all column bounds and linear/cardinality
@@ -379,87 +379,133 @@ impl super::ProofDag {
 
     /// Discharges every active gridded cutoff premise `c^T x <= U - g` against `c^T x >= U` via
     /// `uns`, yielding an assumption-free objective lower bound cleanly across all stop outcomes.
+    ///
+    /// Idempotent per claim: returns `Ok(proved)` immediately when `proved` has no open
+    /// non-`Global` assumptions. Leaves `self.cutoff_premises` intact so repeated emissions and
+    /// caller-held claims referencing those premises remain consistent.
     pub(crate) fn discharge_cutoff(
         &mut self,
         mut proved: basis::ProvedClaim,
     ) -> Result<basis::ProvedClaim, cert::ViprError> {
-        if self.cutoff_premises.is_empty() {
+        let open = remap::open_non_global_assumptions(self, proved.step())?;
+        if open.is_empty() {
             return Ok(proved);
+        }
+        for asm in &open {
+            if self.step_scope(*asm) != Some(super::StepScope::Cutoff) {
+                return Err(cert::ViprError::ConflictingTreeUpdate(
+                    "cutoff discharge cannot leave open non-cutoff assumption",
+                ));
+            }
+        }
+        if self.cutoff_premises.is_empty() {
+            return Err(cert::ViprError::ConflictingTreeUpdate(
+                "cannot discharge cutoff assumption without active cutoff premises",
+            ));
         }
         let Some(grid) = self.basis.objective_grid() else {
-            return Ok(proved);
+            return Err(cert::ViprError::ConflictingTreeUpdate(
+                "cannot discharge cutoff assumption without objective grid",
+            ));
         };
-        let premises = self.cutoff_premises.clone();
-        let g_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(grid));
-        let scaled_terms = if grid == 1 {
-            None
-        } else {
-            let inv_g = num_rational::BigRational::one() / &g_rat;
-            Some(
-                self.basis
-                    .objective_terms()
-                    .iter()
-                    .map(|(col, coeff)| (*col, coeff * &inv_g))
-                    .collect::<Vec<_>>(),
-            )
-        };
-
-        let premise_count = premises.len();
-        for (idx, premise) in premises.into_iter().rev().enumerate() {
-            let above_k = &premise.k_rhs + num_rational::BigRational::one();
-            let above_rhs = &above_k * &g_rat;
-            let above_asm = self.push_with_scope(
-                basis::ProofNodeKind::Assumption {
-                    constraint: basis::ViprConstraintSpec::new(
-                        basis::ViprSense::AtLeast,
-                        above_k,
-                        scaled_terms.clone(),
-                    ),
-                },
-                super::StepScope::Cutoff,
-            )?;
-            let above_derived = if grid == 1 {
-                above_asm
+        let dag_mark = self.nodes.len();
+        let result = (|| -> Result<basis::ProvedClaim, cert::ViprError> {
+            let g_rat = num_rational::BigRational::from_integer(num_bigint::BigInt::from(grid));
+            let scaled_terms = if grid == 1 {
+                None
             } else {
-                self.push_with_scope(
-                    basis::ProofNodeKind::Linear {
-                        constraint: basis::ViprConstraintSpec::objective_at_least(
-                            above_rhs.clone(),
+                let inv_g = num_rational::BigRational::one() / &g_rat;
+                Some(
+                    self.basis
+                        .objective_terms()
+                        .iter()
+                        .map(|(col, coeff)| (*col, coeff * &inv_g))
+                        .collect::<Vec<_>>(),
+                )
+            };
+
+            let premise_count = self.cutoff_premises.len();
+            for idx in 0..premise_count {
+                let premise_idx = premise_count
+                    .checked_sub(idx + 1)
+                    .ok_or(cert::ViprError::UnknownReference)?;
+                let (below_asm, above_k) = {
+                    let premise = self
+                        .cutoff_premises
+                        .get(premise_idx)
+                        .ok_or(cert::ViprError::UnknownReference)?;
+                    (
+                        premise.below_asm,
+                        &premise.k_rhs + num_rational::BigRational::one(),
+                    )
+                };
+                let above_rhs = &above_k * &g_rat;
+                let above_asm = self.push_with_scope(
+                    basis::ProofNodeKind::Assumption {
+                        constraint: basis::ViprConstraintSpec::new(
+                            basis::ViprSense::AtLeast,
+                            above_k,
+                            scaled_terms.clone(),
                         ),
-                        terms: vec![(above_asm, g_rat.clone())],
                     },
                     super::StepScope::Cutoff,
-                )?
-            };
+                )?;
+                let above_derived = if grid == 1 {
+                    above_asm
+                } else {
+                    self.push_with_scope(
+                        basis::ProofNodeKind::Linear {
+                            constraint: basis::ViprConstraintSpec::objective_at_least(
+                                above_rhs.clone(),
+                            ),
+                            terms: vec![(above_asm, g_rat.clone())],
+                        },
+                        super::StepScope::Cutoff,
+                    )?
+                };
 
-            let final_rhs = match &proved {
-                basis::ProvedClaim::Absurd(_) => above_rhs,
-                basis::ProvedClaim::Bound { bound, .. } => bound.min(&above_rhs).clone(),
-            };
-            let scope = if idx + 1 == premise_count {
-                super::StepScope::Global
-            } else {
-                super::StepScope::Cutoff
-            };
+                let final_rhs = match &proved {
+                    basis::ProvedClaim::Absurd(_) => above_rhs,
+                    basis::ProvedClaim::Bound { bound, .. } => bound.min(&above_rhs).clone(),
+                };
+                let scope = if idx + 1 == premise_count {
+                    remap::verify_global_unsplit_discharge(
+                        self,
+                        proved.step(),
+                        below_asm,
+                        above_derived,
+                        above_asm,
+                    )?;
+                    super::StepScope::Global
+                } else {
+                    super::StepScope::Cutoff
+                };
 
-            let step = self.push_with_scope(
-                basis::ProofNodeKind::Unsplit {
-                    constraint: basis::ViprConstraintSpec::objective_at_least(final_rhs.clone()),
-                    first_derived: proved.step(),
-                    first_asm: premise.below_asm,
-                    second_derived: above_derived,
-                    second_asm: above_asm,
-                },
-                scope,
-            )?;
+                let step = self.push_with_scope(
+                    basis::ProofNodeKind::Unsplit {
+                        constraint: basis::ViprConstraintSpec::objective_at_least(
+                            final_rhs.clone(),
+                        ),
+                        first_derived: proved.step(),
+                        first_asm: below_asm,
+                        second_derived: above_derived,
+                        second_asm: above_asm,
+                    },
+                    scope,
+                )?;
 
-            proved = basis::ProvedClaim::Bound {
-                step,
-                bound: final_rhs,
-            };
+                proved = basis::ProvedClaim::Bound {
+                    step,
+                    bound: final_rhs,
+                };
+            }
+
+            Ok(proved)
+        })();
+        if result.is_err() {
+            self.truncate(dag_mark);
         }
-
-        Ok(proved)
+        result
     }
 }
 

@@ -104,12 +104,7 @@ impl DagScopedSink<'_> {
                 .ok_or(cert::ViprError::UnknownReference)?
             {
                 StepScope::Global => {}
-                StepScope::Cutoff => all_global = false,
-                StepScope::Node(_) => {
-                    return Err(cert::ViprError::ConflictingTreeUpdate(
-                        "global unsplit cannot reference node-scoped step",
-                    ));
-                }
+                StepScope::Cutoff | StepScope::Node(_) => all_global = false,
             }
         }
         if !all_global {
@@ -454,13 +449,15 @@ impl ProofDag {
     }
 
     /// Combines two complementary branch proofs `(below_proof, below_asm)` (`x <= b`) and
-    /// `(above_proof, above_asm)` (`x >= b + 1`) via a single `uns` disjunction step.
+    /// `(above_proof, above_asm)` (`x >= b + 1`) via a single `uns` disjunction step tagged with
+    /// `scope`.
     pub(crate) fn unsplit_branches(
         &mut self,
         below_proof: &basis::ProvedClaim,
         below_asm: basis::ProofStepId,
         above_proof: &basis::ProvedClaim,
         above_asm: basis::ProofStepId,
+        scope: StepScope,
     ) -> Result<basis::ProvedClaim, cert::ViprError> {
         let (constraint, claim_rhs) = match (below_proof, above_proof) {
             (basis::ProvedClaim::Absurd(_), basis::ProvedClaim::Absurd(_)) => {
@@ -483,13 +480,14 @@ impl ProofDag {
             }
         };
 
-        let step = self.push(basis::ProofNodeKind::Unsplit {
+        let step = basis::ProofSink::push_unsplit(
+            &mut self.scoped_sink(scope),
             constraint,
-            first_derived: below_proof.step(),
-            first_asm: below_asm,
-            second_derived: above_proof.step(),
-            second_asm: above_asm,
-        })?;
+            below_proof.step(),
+            below_asm,
+            above_proof.step(),
+            above_asm,
+        )?;
 
         Ok(match claim_rhs {
             Some(bound) => basis::ProvedClaim::Bound { step, bound },

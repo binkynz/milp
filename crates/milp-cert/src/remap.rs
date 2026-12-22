@@ -27,6 +27,15 @@ pub(crate) fn verify_global_unsplit_discharge(
     )
 }
 
+/// Returns all undischarged non-`Global` assumption steps reachable from `root`.
+pub(crate) fn open_non_global_assumptions(
+    proof_dag: &dag::ProofDag,
+    root: basis::ProofStepId,
+) -> Result<BTreeSet<basis::ProofStepId>, cert::ViprError> {
+    let mut memo = BTreeMap::new();
+    unsplit_check::open_non_global_assumptions(proof_dag, root, &mut memo)
+}
+
 /// Rollback token restoring `dag` and `tree_nodes` if post-stitch cap accounting fails.
 pub(crate) struct StitchUndo {
     dag_mark: usize,

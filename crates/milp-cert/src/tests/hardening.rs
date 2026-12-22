@@ -2182,3 +2182,575 @@ fn fragment_builder_global_disjunctive_unsplit_uses_global_axiom_bounds() {
         Err(cert::ViprError::UnsupportedCutProof(None))
     );
 }
+
+#[test]
+fn collapse_tree_scopes_internal_and_root_unsplits_correctly() {
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let n3 = space_node::NodeId::new(1, 3);
+    let n4 = space_node::NodeId::new(1, 4);
+
+    // 1. Without cutoff: internal n1 unsplit is Node(n1), root unsplit is Global.
+    {
+        let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("recorder");
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+        rec.record_branch(r_id, x0, 0, n1, n2).expect("branch root");
+        rec.record_branch(n1, x1, 0, n3, n4).expect("branch n1");
+        for nid in [n3, n4, n2] {
+            let bounds = rec.node_bounds(nid).cloned().expect("bounds");
+            let claim = leaf::derive_exact_leaf_with_hint_into_dag(
+                rec.dag_mut(),
+                &prob,
+                &bounds,
+                lvl,
+                &pol.lp_bridge,
+                None,
+                &mut clk,
+            )
+            .expect("leaf");
+            rec.record_leaf(nid, claim).expect("record leaf");
+        }
+        let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
+        let inc_obj = super::core_rat(1, 1);
+        let emitted = rec
+            .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
+            .expect("emit");
+        assert!(emitted.proven);
+        super::assert_vipr_accepted(&emitted.bytes);
+
+        let unsplit_scopes: Vec<Option<dag::StepScope>> = rec
+            .dag()
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| matches!(n.kind, basis::ProofNodeKind::Unsplit { .. }))
+            .map(|(i, _)| {
+                rec.dag()
+                    .step_scope(basis::ProofStepId::new(u32::try_from(i).expect("fits")))
+            })
+            .collect();
+        assert_eq!(
+            unsplit_scopes,
+            vec![Some(dag::StepScope::Node(n1)), Some(dag::StepScope::Global)]
+        );
+    }
+
+    // 2. With active gridded cutoff and cutoff-dependent leaves: internal n1 is Node(n1), root is
+    //    Cutoff, final discharge is Global; cutoff_premises stays intact across repeat emissions.
+    {
+        let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("recorder");
+        let inc_obj = super::core_rat(1, 1);
+        let (cutoff_asm, _) = rec
+            .assume_gridded_cutoff(&inc_obj)
+            .expect("cutoff")
+            .expect("gridded");
+        rec.record_branch(r_id, x0, 0, n1, n2).expect("branch root");
+        rec.record_branch(n1, x1, 0, n3, n4).expect("branch n1");
+
+        let (c0_step, _) = rec
+            .dag()
+            .basis()
+            .pick_row_axiom_for_side(_c0.slot(), domain::Side::Lower)
+            .expect("c0 axiom");
+        let n1_bounds = rec.node_bounds(n1).cloned().expect("n1 bounds");
+        let n2_bounds = rec.node_bounds(n2).cloned().expect("n2 bounds");
+        let n3_bounds = rec.node_bounds(n3).cloned().expect("n3 bounds");
+        let n4_bounds = rec.node_bounds(n4).cloned().expect("n4 bounds");
+
+        // n3 (x0 <= 0, x1 <= 0) contradicts x0 + x1 >= 1.
+        let n1_x0_le = n1_bounds
+            .upper
+            .get(x0.slot())
+            .and_then(|o| o.as_ref())
+            .expect("x0<=0")
+            .step;
+        let n3_x1_le = n3_bounds
+            .upper
+            .get(x1.slot())
+            .and_then(|o| o.as_ref())
+            .expect("x1<=0")
+            .step;
+        let n3_step = rec
+            .dag_mut()
+            .push_with_scope(
+                basis::ProofNodeKind::Linear {
+                    constraint: basis::ViprConstraintSpec::absurd(),
+                    terms: vec![
+                        (c0_step, super::rat_i(1)),
+                        (n1_x0_le, super::rat_i(-1)),
+                        (n3_x1_le, super::rat_i(-1)),
+                    ],
+                },
+                dag::StepScope::Node(n3),
+            )
+            .expect("n3 absurd");
+        rec.record_leaf(n3, basis::ProvedClaim::Absurd(n3_step))
+            .expect("record n3");
+
+        // n4 (x0 <= 0, x1 >= 1) contradicts cutoff x0 + x1 <= 0 with x0 >= 0.
+        let x0_ge_0 = n4_bounds
+            .lower
+            .get(x0.slot())
+            .and_then(|o| o.as_ref())
+            .expect("x0>=0")
+            .step;
+        let n4_x1_ge = n4_bounds
+            .lower
+            .get(x1.slot())
+            .and_then(|o| o.as_ref())
+            .expect("x1>=1")
+            .step;
+        let n4_step = rec
+            .dag_mut()
+            .push_with_scope(
+                basis::ProofNodeKind::Linear {
+                    constraint: basis::ViprConstraintSpec::absurd(),
+                    terms: vec![
+                        (n4_x1_ge, super::rat_i(1)),
+                        (x0_ge_0, super::rat_i(1)),
+                        (cutoff_asm, super::rat_i(-1)),
+                    ],
+                },
+                dag::StepScope::Node(n4),
+            )
+            .expect("n4 absurd");
+        rec.record_leaf(n4, basis::ProvedClaim::Absurd(n4_step))
+            .expect("record n4");
+
+        // n2 (x0 >= 1) contradicts cutoff x0 + x1 <= 0 with x1 >= 0.
+        let n2_x0_ge = n2_bounds
+            .lower
+            .get(x0.slot())
+            .and_then(|o| o.as_ref())
+            .expect("x0>=1")
+            .step;
+        let x1_ge_0 = n2_bounds
+            .lower
+            .get(x1.slot())
+            .and_then(|o| o.as_ref())
+            .expect("x1>=0")
+            .step;
+        let n2_step = rec
+            .dag_mut()
+            .push_with_scope(
+                basis::ProofNodeKind::Linear {
+                    constraint: basis::ViprConstraintSpec::absurd(),
+                    terms: vec![
+                        (n2_x0_ge, super::rat_i(1)),
+                        (x1_ge_0, super::rat_i(1)),
+                        (cutoff_asm, super::rat_i(-1)),
+                    ],
+                },
+                dag::StepScope::Node(n2),
+            )
+            .expect("n2 absurd");
+        rec.record_leaf(n2, basis::ProvedClaim::Absurd(n2_step))
+            .expect("record n2");
+
+        let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
+        let emitted1 = rec
+            .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
+            .expect("first emit");
+        assert!(emitted1.proven);
+        super::assert_vipr_accepted(&emitted1.bytes);
+        assert_eq!(rec.dag().cutoff_premises().len(), 1);
+
+        let unsplit_scopes: Vec<Option<dag::StepScope>> = rec
+            .dag()
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| matches!(n.kind, basis::ProofNodeKind::Unsplit { .. }))
+            .map(|(i, _)| {
+                rec.dag()
+                    .step_scope(basis::ProofStepId::new(u32::try_from(i).expect("fits")))
+            })
+            .collect();
+        assert_eq!(
+            unsplit_scopes,
+            vec![
+                Some(dag::StepScope::Node(n1)),
+                Some(dag::StepScope::Cutoff),
+                Some(dag::StepScope::Global),
+            ]
+        );
+
+        let emitted2 = rec
+            .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
+            .expect("second emit");
+        assert!(emitted2.proven);
+        super::assert_vipr_accepted(&emitted2.bytes);
+        assert_eq!(rec.dag().cutoff_premises().len(), 1);
+    }
+}
+
+#[test]
+fn unsplit_branches_global_rejects_open_non_global_assumptions() {
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let n_ancestor = space_node::NodeId::new(0, 9);
+
+    let asm_lo = d
+        .assume_bound_for(x0, domain::Side::Upper, 0, n1)
+        .expect("asm lo");
+    let asm_hi = d
+        .assume_bound_for(x0, domain::Side::Lower, 1, n2)
+        .expect("asm hi");
+    let ancestor_asm = d
+        .assume_bound_for(x1, domain::Side::Upper, 0, n_ancestor)
+        .expect("ancestor asm");
+    let below_leaking = d
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(asm_lo, super::rat_i(1)), (ancestor_asm, super::rat_i(1))],
+            },
+            dag::StepScope::Node(n1),
+        )
+        .expect("below leaking");
+    let above_clean = d
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(asm_hi, super::rat_i(1))],
+            },
+            dag::StepScope::Node(n2),
+        )
+        .expect("above clean");
+
+    let below_claim = basis::ProvedClaim::Absurd(below_leaking);
+    let above_claim = basis::ProvedClaim::Absurd(above_clean);
+    let len_before = d.nodes().len();
+
+    assert!(matches!(
+        d.unsplit_branches(
+            &below_claim,
+            asm_lo,
+            &above_claim,
+            asm_hi,
+            dag::StepScope::Global,
+        ),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(d.nodes().len(), len_before);
+
+    // Global unsplit also rejects a branch leaking an undischarged StepScope::Cutoff assumption.
+    let (cutoff_asm, _) = d
+        .assume_gridded_cutoff(&super::core_rat(1, 1))
+        .expect("cutoff")
+        .expect("gridded");
+    let below_leaking_cutoff = d
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(asm_lo, super::rat_i(1)), (cutoff_asm, super::rat_i(1))],
+            },
+            dag::StepScope::Node(n1),
+        )
+        .expect("below leaking cutoff");
+    let len_before_cutoff = d.nodes().len();
+    assert!(matches!(
+        d.unsplit_branches(
+            &basis::ProvedClaim::Absurd(below_leaking_cutoff),
+            asm_lo,
+            &above_claim,
+            asm_hi,
+            dag::StepScope::Global,
+        ),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(d.nodes().len(), len_before_cutoff);
+
+    // Same operands under Node(n_ancestor) scope succeed and keep the step node-scoped.
+    let scoped = d
+        .unsplit_branches(
+            &below_claim,
+            asm_lo,
+            &above_claim,
+            asm_hi,
+            dag::StepScope::Node(n_ancestor),
+        )
+        .expect("node-scoped unsplit");
+    assert_eq!(
+        d.step_scope(scoped.step()),
+        Some(dag::StepScope::Node(n_ancestor))
+    );
+}
+
+#[test]
+fn discharge_cutoff_rejects_open_node_assumption_and_is_idempotent() {
+    let (prob, x0, _x1, c0, lvl) = super::binary_cover_problem();
+    let mut d = dag::ProofDag::from_problem(&prob, lvl).expect("dag");
+    let n1 = space_node::NodeId::new(0, 1);
+
+    // Even with no active cutoff premises, an open StepScope::Node assumption must be rejected.
+    let orphan_node_asm = d
+        .assume_bound_for(x0, domain::Side::Upper, 0, n1)
+        .expect("orphan node asm");
+    let len_empty_before = d.nodes().len();
+    assert!(matches!(
+        d.discharge_cutoff(basis::ProvedClaim::Absurd(orphan_node_asm)),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(d.nodes().len(), len_empty_before);
+
+    let (_, _) = d
+        .assume_gridded_cutoff(&super::core_rat(3, 1))
+        .expect("cutoff 1")
+        .expect("gridded 1");
+    let (c2, _) = d
+        .assume_gridded_cutoff(&super::core_rat(2, 1))
+        .expect("cutoff 2")
+        .expect("gridded 2");
+    let node_asm = d
+        .assume_bound_for(x0, domain::Side::Upper, 0, n1)
+        .expect("node asm");
+    let leaking = d
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(c2, super::rat_i(1)), (node_asm, super::rat_i(1))],
+            },
+            dag::StepScope::Node(n1),
+        )
+        .expect("leaking step");
+
+    let len_before = d.nodes().len();
+    let premises_before = d.cutoff_premises().len();
+    assert_eq!(premises_before, 2);
+
+    // Reject open StepScope::Node assumption without mutating DAG or clearing cutoff_premises.
+    assert!(matches!(
+        d.discharge_cutoff(basis::ProvedClaim::Absurd(leaking)),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(d.nodes().len(), len_before);
+    assert_eq!(d.cutoff_premises().len(), premises_before);
+
+    // Clean cutoff discharge keeps cutoff_premises intact and is idempotent per claim.
+    let discharged = d
+        .discharge_cutoff(basis::ProvedClaim::Absurd(c2))
+        .expect("clean discharge");
+    assert_eq!(d.cutoff_premises().len(), premises_before);
+    let len_after_first = d.nodes().len();
+    let discharged_again = d
+        .discharge_cutoff(discharged.clone())
+        .expect("idempotent second discharge");
+    assert_eq!(discharged_again, discharged);
+    assert_eq!(d.nodes().len(), len_after_first);
+    assert_eq!(d.cutoff_premises().len(), premises_before);
+
+    // Repeated finish_and_emit with a cutoff-dependent fallback root claim passes checker both times.
+    let pol = super::vipr_policy();
+    let mut rec = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("recorder");
+    let inc_obj = super::core_rat(1, 1);
+    let (cutoff_asm, _) = rec
+        .assume_gridded_cutoff(&inc_obj)
+        .expect("cutoff")
+        .expect("gridded");
+    let (c0_step, _) = rec
+        .dag()
+        .basis()
+        .pick_row_axiom_for_side(c0.slot(), domain::Side::Lower)
+        .expect("c0 axiom");
+    let fallback_step = rec
+        .dag_mut()
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(c0_step, super::rat_i(1)), (cutoff_asm, super::rat_i(-1))],
+            },
+            dag::StepScope::Cutoff,
+        )
+        .expect("fallback step");
+    let fallback = basis::ProvedClaim::Absurd(fallback_step);
+    let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
+    let first_emit = rec
+        .finish_and_emit(Some(&inc_vals), Some(&inc_obj), Some(&fallback))
+        .expect("first emit");
+    assert!(first_emit.proven);
+    assert_eq!(rec.dag().cutoff_premises().len(), 1);
+    super::assert_vipr_accepted(&first_emit.bytes);
+
+    let second_emit = rec
+        .finish_and_emit(Some(&inc_vals), Some(&inc_obj), Some(&fallback))
+        .expect("second emit");
+    assert!(second_emit.proven);
+    assert_eq!(rec.dag().cutoff_premises().len(), 1);
+    super::assert_vipr_accepted(&second_emit.bytes);
+}
+
+#[test]
+fn finish_and_emit_rolls_back_dag_on_collapse_and_discharge_failure() {
+    let (prob, x0, x1, _c0, lvl) = super::binary_cover_problem();
+    let pol = super::vipr_policy();
+    let r_id = cert::root_node_id();
+    let n1 = space_node::NodeId::new(0, 1);
+    let n2 = space_node::NodeId::new(0, 2);
+    let n3 = space_node::NodeId::new(1, 3);
+    let n4 = space_node::NodeId::new(1, 4);
+    let inc_vals = [super::core_rat(1, 1), super::core_rat(0, 1)];
+    let inc_obj = super::core_rat(1, 1);
+
+    // 1. Measure a 2-level tree so cap allows Node(n1) unsplit but rejects root unsplit.
+    let mut rec_measure = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("measure");
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+    rec_measure
+        .record_branch(r_id, x0, 0, n1, n2)
+        .expect("branch root");
+    rec_measure
+        .record_branch(n1, x1, 0, n3, n4)
+        .expect("branch n1");
+    for nid in [n3, n4, n2] {
+        let bounds = rec_measure.node_bounds(nid).cloned().expect("bounds");
+        let claim = leaf::derive_exact_leaf_with_hint_into_dag(
+            rec_measure.dag_mut(),
+            &prob,
+            &bounds,
+            lvl,
+            &pol.lp_bridge,
+            None,
+            &mut clk,
+        )
+        .expect("leaf");
+        rec_measure.record_leaf(nid, claim).expect("record leaf");
+    }
+    let pre_collapse_live = rec_measure.live_bytes();
+    rec_measure
+        .finish_and_emit(Some(&inc_vals), Some(&inc_obj), None)
+        .expect("measure emit");
+    let total_collapse_delta = rec_measure.live_bytes() - pre_collapse_live;
+    let partial_cap = pre_collapse_live + total_collapse_delta / 2;
+
+    let mut rec_cap = cert::ViprRecorder::new(&prob, lvl, &pol, partial_cap).expect("rec_cap");
+    let mut clk2 = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+    rec_cap
+        .record_branch(r_id, x0, 0, n1, n2)
+        .expect("branch root");
+    rec_cap.record_branch(n1, x1, 0, n3, n4).expect("branch n1");
+    for nid in [n3, n4, n2] {
+        let bounds = rec_cap.node_bounds(nid).cloned().expect("bounds");
+        let claim = leaf::derive_exact_leaf_with_hint_into_dag(
+            rec_cap.dag_mut(),
+            &prob,
+            &bounds,
+            lvl,
+            &pol.lp_bridge,
+            None,
+            &mut clk2,
+        )
+        .expect("leaf");
+        rec_cap.record_leaf(nid, claim).expect("record leaf");
+    }
+    let nodes_before_cap = rec_cap.dag().nodes().len();
+    let live_before_cap = rec_cap.live_bytes();
+    assert_eq!(
+        rec_cap.finish_and_emit(Some(&inc_vals), Some(&inc_obj), None),
+        Err(cert::ViprError::ProofCapExceeded { cap: partial_cap })
+    );
+    assert_eq!(rec_cap.dag().nodes().len(), nodes_before_cap);
+    assert_eq!(rec_cap.live_bytes(), live_before_cap);
+
+    // 2. If discharge_cutoff fails after internal Node(n1) and root Cutoff unsplits, both roll back.
+    let mut rec_disch = cert::ViprRecorder::new(&prob, lvl, &pol, 1 << 20).expect("rec_disch");
+    let (cutoff_asm, _) = rec_disch
+        .assume_gridded_cutoff(&inc_obj)
+        .expect("cutoff")
+        .expect("gridded");
+    rec_disch
+        .record_branch(r_id, x0, 0, n1, n2)
+        .expect("branch root");
+    rec_disch
+        .record_branch(n1, x1, 0, n3, n4)
+        .expect("branch n1");
+    let foreign_node = space_node::NodeId::new(0, 99);
+    let foreign_asm = rec_disch
+        .dag_mut()
+        .assume_bound_for(x0, domain::Side::Upper, 0, foreign_node)
+        .expect("foreign asm");
+    let n1_bounds = rec_disch.node_bounds(n1).cloned().expect("n1 bounds");
+    let n2_bounds = rec_disch.node_bounds(n2).cloned().expect("n2 bounds");
+    let n3_bounds = rec_disch.node_bounds(n3).cloned().expect("n3 bounds");
+    let n4_bounds = rec_disch.node_bounds(n4).cloned().expect("n4 bounds");
+    let n1_x0_le = n1_bounds
+        .upper
+        .get(x0.slot())
+        .and_then(|o| o.as_ref())
+        .expect("x0<=0")
+        .step;
+    let n3_x1_le = n3_bounds
+        .upper
+        .get(x1.slot())
+        .and_then(|o| o.as_ref())
+        .expect("x1<=0")
+        .step;
+    let n4_x1_ge = n4_bounds
+        .lower
+        .get(x1.slot())
+        .and_then(|o| o.as_ref())
+        .expect("x1>=1")
+        .step;
+    let n2_x0_ge = n2_bounds
+        .lower
+        .get(x0.slot())
+        .and_then(|o| o.as_ref())
+        .expect("x0>=1")
+        .step;
+    let n3_step = rec_disch
+        .dag_mut()
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![
+                    (n1_x0_le, super::rat_i(1)),
+                    (n3_x1_le, super::rat_i(1)),
+                    (foreign_asm, super::rat_i(1)),
+                ],
+            },
+            dag::StepScope::Node(n3),
+        )
+        .expect("n3");
+    let n4_step = rec_disch
+        .dag_mut()
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(n4_x1_ge, super::rat_i(1)), (cutoff_asm, super::rat_i(-1))],
+            },
+            dag::StepScope::Node(n4),
+        )
+        .expect("n4");
+    let n2_step = rec_disch
+        .dag_mut()
+        .push_with_scope(
+            basis::ProofNodeKind::Linear {
+                constraint: basis::ViprConstraintSpec::absurd(),
+                terms: vec![(n2_x0_ge, super::rat_i(1)), (cutoff_asm, super::rat_i(-1))],
+            },
+            dag::StepScope::Node(n2),
+        )
+        .expect("n2");
+    rec_disch
+        .record_leaf(n3, basis::ProvedClaim::Absurd(n3_step))
+        .expect("leaf n3");
+    rec_disch
+        .record_leaf(n4, basis::ProvedClaim::Absurd(n4_step))
+        .expect("leaf n4");
+    rec_disch
+        .record_leaf(n2, basis::ProvedClaim::Absurd(n2_step))
+        .expect("leaf n2");
+    let nodes_before_disch = rec_disch.dag().nodes().len();
+    let live_before_disch = rec_disch.live_bytes();
+    assert!(matches!(
+        rec_disch.finish_and_emit(Some(&inc_vals), Some(&inc_obj), None),
+        Err(cert::ViprError::ConflictingTreeUpdate(_))
+    ));
+    assert_eq!(rec_disch.dag().nodes().len(), nodes_before_disch);
+    assert_eq!(rec_disch.live_bytes(), live_before_disch);
+    assert_eq!(rec_disch.dag().cutoff_premises().len(), 1);
+}

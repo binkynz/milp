@@ -140,7 +140,7 @@ fn are_complementary_integer_splits(
         && &le.rhs + num_rational::BigRational::one() == ge.rhs
 }
 
-fn open_non_global_assumptions(
+pub(super) fn open_non_global_assumptions(
     proof_dag: &dag::ProofDag,
     root: basis::ProofStepId,
     memo: &mut BTreeMap<basis::ProofStepId, BTreeSet<basis::ProofStepId>>,
