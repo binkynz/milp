@@ -8,11 +8,9 @@
 //! - Paula M. J. Harris (1973). Pivot selection methods of the Devex LP code. Mathematical Programming 5(1):1-28.
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 
-use std::ops::Range;
+use milp_core::index;
 
-use milp_core::index::{self, Key as _};
-
-use crate::basis::{inverse, maintenance, workspace};
+use crate::basis::maintenance;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{devex, pricing, tally};
 use crate::policy;
@@ -20,6 +18,9 @@ use crate::session::{self, snapshot};
 use crate::slot;
 use crate::sparse::scattered;
 use crate::state::partition;
+
+mod reweigh;
+mod update;
 
 // Dual steepest-edge weights per basis position, which depend on B alone, so bound changes
 // leave them exact; whether pivots update them as steepest-edge or Devex weights and the
@@ -168,81 +169,6 @@ impl Weights {
         self.tally.drain_into(diagnostics);
     }
 
-    // The leaving row's carried weight against ‖ρ_r‖², summed as `reweigh` sums it, so the two
-    // give the same bits. Under steepest edge the exact weight replaces the carried one at once,
-    // through the clamp, so a row that fails to pivot keeps it too and the update spreads it to
-    // every other weight; severe underestimation (`carried < 0.25 * exact`) returns
-    // `Refresh::Repick` so CHUZR can re-select a better leaving row. Under Devex the carried
-    // weight is a reference weight and stays.
-    pub(crate) fn refresh(
-        &mut self,
-        position: slot::Position,
-        rho: &scattered::Scattered<slot::Row>,
-        tolerances: policy::PricingPolicy,
-    ) -> Result<(Refresh, WeightDrift), session::InvariantError> {
-        let carried = self
-            .values
-            .get(position)
-            .copied()
-            .ok_or(session::InvariantError {
-                at: "weights::refresh",
-            })?;
-        let exact = Weights::norm_squared(rho);
-        let estimate = tally::Estimate::of(carried, exact, tolerances);
-        self.tally.refreshed(carried, exact, rho.count(), estimate);
-        let drift = match estimate {
-            tally::Estimate::Close => WeightDrift::Close,
-            tally::Estimate::Low | tally::Estimate::High => WeightDrift::Drifted,
-        };
-        if self.mode() == pricing::Mode::Dse {
-            let refreshed =
-                tally::Clamp::new(tolerances.dse_weight_floor).weight(exact, &mut self.tally);
-            *self
-                .values
-                .get_mut(position)
-                .ok_or(session::InvariantError {
-                    at: "weights::refresh",
-                })? = refreshed;
-            if exact.is_finite()
-                && carried < policy::WEIGHT_REPICK_RATIO * exact
-                && refreshed > carried
-            {
-                return Ok((Refresh::Repick, drift));
-            }
-        }
-        Ok((Refresh::Keep, drift))
-    }
-
-    // Weighs every position within `DSE_INIT_WORK_BUDGET` when steepest edge is recalled from Devex
-    // weights; large bases whose full BTRAN sweep exceeds the budget keep finite carried weights
-    // as `Provenance::Unweighed` and let per-pivot exact BTRAN refreshes refine them lazily.
-    pub(crate) fn renew(
-        &mut self,
-        inverse: &mut inverse::Inverse,
-        workspace: &mut workspace::Workspace,
-        tolerances: policy::PricingPolicy,
-    ) -> Result<crate::basis::work::Work, session::InvariantError> {
-        if std::mem::take(&mut self.pending) == Pending::Reweigh {
-            return match self.reweigh_within_budget(
-                0..self.count(),
-                inverse,
-                workspace,
-                tolerances.dse_weight_floor,
-                Some(policy::DSE_INIT_WORK_BUDGET),
-            )? {
-                ReweighOutcome::Complete(work) => Ok(work),
-                ReweighOutcome::BudgetExhausted(work) => {
-                    if self.provenance == Provenance::Exact {
-                        self.provenance = Provenance::Unweighed;
-                        self.devex.adopt(Provenance::Unweighed, self.count());
-                    }
-                    Ok(work)
-                }
-            };
-        }
-        Ok(crate::basis::work::Work::NONE)
-    }
-
     // `leaving` gave its place to `entering` at a pivot under Devex weights.
     pub(crate) fn exchanged(
         &mut self,
@@ -303,92 +229,6 @@ impl Weights {
         coverage
     }
 
-    pub(crate) fn reweigh(
-        &mut self,
-        slots: Range<u32>,
-        inverse: &mut inverse::Inverse,
-        workspace: &mut workspace::Workspace,
-        floor: f64,
-    ) -> Result<crate::basis::work::Work, session::InvariantError> {
-        match self.reweigh_within_budget(slots, inverse, workspace, floor, None)? {
-            ReweighOutcome::Complete(work) | ReweighOutcome::BudgetExhausted(work) => Ok(work),
-        }
-    }
-
-    // w_i = ‖e_iᵀB⁻¹‖², one BTRAN per position within an optional BTRAN work budget.
-    pub(crate) fn reweigh_within_budget(
-        &mut self,
-        slots: Range<u32>,
-        inverse: &mut inverse::Inverse,
-        workspace: &mut workspace::Workspace,
-        floor: f64,
-        work_budget: Option<u64>,
-    ) -> Result<ReweighOutcome, session::InvariantError> {
-        let total_rows = slots.end.saturating_sub(slots.start);
-        if total_rows == 0 {
-            return Ok(ReweighOutcome::Complete(crate::basis::work::Work::NONE));
-        }
-        if let Some(budget) = work_budget
-            && policy::estimated_dse_init_work(total_rows, inverse.factor_nonzeros()) > budget
-        {
-            return Ok(ReweighOutcome::BudgetExhausted(
-                crate::basis::work::Work::NONE,
-            ));
-        }
-
-        let is_full = slots.start == 0 && slots.end == self.count();
-        let mut spent = 0_u64;
-        let mut done = 0_u32;
-        for slot in slots {
-            if let Some(budget) = work_budget
-                && spent >= budget
-            {
-                self.provenance = Provenance::Unweighed;
-                self.pending = Pending::Nothing;
-                self.keys = Keys::Outdated;
-                self.devex.adopt(Provenance::Unweighed, self.count());
-                return Ok(ReweighOutcome::BudgetExhausted(
-                    crate::basis::work::Work::reweigh(done),
-                ));
-            }
-            self.weigh(slot::Position::from_slot(slot), inverse, workspace, floor)?;
-            done = done.saturating_add(1);
-            spent = spent.saturating_add(
-                inverse
-                    .last_touched()
-                    .saturating_add(policy::DSE_INIT_CALL_OVERHEAD),
-            );
-        }
-
-        self.keys = Keys::Outdated;
-        if is_full {
-            self.provenance = Provenance::Exact;
-            self.devex.adopt(self.provenance, self.count());
-        }
-        Ok(ReweighOutcome::Complete(crate::basis::work::Work::reweigh(
-            done,
-        )))
-    }
-
-    // The listed positions only, one BTRAN each, leaving where the weights came from as it was:
-    // the positions a load's carried weights name as no longer estimating their norms.
-    pub(crate) fn reweigh_listed(
-        &mut self,
-        positions: &[slot::Position],
-        inverse: &mut inverse::Inverse,
-        workspace: &mut workspace::Workspace,
-        floor: f64,
-    ) -> Result<crate::basis::work::Work, session::InvariantError> {
-        let work =
-            crate::basis::work::Work::reweigh(u32::try_from(positions.len()).unwrap_or(u32::MAX));
-        self.keys = Keys::Outdated;
-
-        for &position in positions {
-            self.weigh(position, inverse, workspace, floor)?;
-        }
-        Ok(work)
-    }
-
     // Weights saved at a clean factorisation, with where they came from then: the values in
     // use since may be of another kind. Exact ones end a reweigh a recall left due.
     pub(crate) fn restore(
@@ -428,30 +268,6 @@ impl Weights {
         }
         update.carried(&mut self.values, column, tau, clamp, &mut self.tally)
     }
-
-    fn norm_squared(rho: &scattered::Scattered<slot::Row>) -> f64 {
-        rho.entries().map(|(_, value)| value * value).sum::<f64>()
-    }
-
-    fn weigh(
-        &mut self,
-        position: slot::Position,
-        inverse: &mut inverse::Inverse,
-        workspace: &mut workspace::Workspace,
-        floor: f64,
-    ) -> Result<(), session::InvariantError> {
-        workspace.btran_unit(inverse, position)?;
-
-        let weight = Weights::norm_squared(workspace.rho());
-        let clamped = tally::Clamp::new(floor).weight(weight, &mut self.tally);
-        *self
-            .values
-            .get_mut(position)
-            .ok_or(session::InvariantError {
-                at: "weights::reweigh",
-            })? = clamped;
-        Ok(())
-    }
 }
 
 // Field by field, so that copying into an existing value reuses its buffers.
@@ -484,151 +300,6 @@ impl Clone for Weights {
 pub(crate) struct Update {
     leaving: slot::Position,
     pivot: f64,
-}
-
-impl Update {
-    pub(crate) fn new(leaving: slot::Position, pivot: f64) -> Update {
-        Update { leaving, pivot }
-    }
-
-    // w_i + κ_i(κ_i·w_r − 2τ_i) and (w_r/α_rq)/α_rq, dividing before squaring so extreme
-    // magnitudes do not overflow or underflow spuriously and cancelling the two update terms
-    // before adding w_i. Each write goes through the clamp so every weight stays finite and in
-    // range and a NaN never reaches the floor.
-    fn use_dense_path(column: &scattered::Scattered<slot::Position>, rows: usize) -> bool {
-        column.pattern() == scattered::Pattern::Tidy
-            && (column.tracking() == scattered::Index::Lost
-                || column.count().saturating_mul(2) > rows)
-    }
-
-    #[inline]
-    fn carried_entry(&self, row: f64, weight: f64, alpha: f64, tau: f64) -> f64 {
-        let kappa = alpha / self.pivot;
-        weight + kappa * (kappa * row - 2.0 * tau)
-    }
-
-    #[inline]
-    fn devex_entry(&self, row: f64, weight: f64, alpha: f64) -> f64 {
-        let kappa = alpha / self.pivot;
-        let candidate = kappa * (kappa * row);
-        if candidate.is_finite() {
-            weight.max(candidate)
-        } else {
-            candidate
-        }
-    }
-
-    #[inline]
-    fn write_entry(weight: &mut f64, updated: f64, clamp: tally::Clamp, tally: &mut tally::Tally) {
-        tally.updated(updated, clamp.floor());
-        *weight = clamp.weight(updated, tally);
-    }
-
-    fn carried(
-        &self,
-        weights: &mut index::Vec<slot::Position, f64>,
-        column: &scattered::Scattered<slot::Position>,
-        tau: &scattered::Scattered<slot::Position>,
-        clamp: tally::Clamp,
-        tally: &mut tally::Tally,
-    ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "update::carried",
-        };
-        let row = *weights.get(self.leaving).ok_or(missing)?;
-        let rows = weights.values().len();
-
-        if Self::use_dense_path(column, rows) {
-            let leaving_slot = self.leaving.slot();
-            let col_values = column.values().get(..rows).ok_or(missing)?;
-            let tau_values = tau.values().get(..rows).ok_or(missing)?;
-            let weight_values = weights.values_mut();
-            for (slot, ((weight, &alpha), &tau_value)) in weight_values
-                .iter_mut()
-                .zip(col_values)
-                .zip(tau_values)
-                .enumerate()
-            {
-                if alpha != 0.0 && slot != leaving_slot {
-                    let updated = self.carried_entry(row, *weight, alpha, tau_value);
-                    Self::write_entry(weight, updated, clamp, tally);
-                }
-            }
-        } else {
-            for (position, alpha) in column.entries() {
-                if position == self.leaving {
-                    continue;
-                }
-
-                let tau_value = tau.value(position).ok_or(missing)?;
-                let weight = weights.get_mut(position).ok_or(missing)?;
-                let updated = self.carried_entry(row, *weight, alpha, tau_value);
-                Self::write_entry(weight, updated, clamp, tally);
-            }
-        }
-
-        let updated = (row / self.pivot) / self.pivot;
-        Self::write_entry(
-            weights.get_mut(self.leaving).ok_or(missing)?,
-            updated,
-            clamp,
-            tally,
-        );
-        Ok(())
-    }
-
-    // The Devex reference weights: max(w_i, κ_i(κ_i·w_r)) and max((w_r/α_rq)/α_rq, 1), the bound
-    // the carried form's last term sets with the weight in place of the norm, so no τ is read.
-    // Each goes through the clamp, so a weight stays finite and a NaN cannot reach the floor.
-    fn devex(
-        &self,
-        weights: &mut index::Vec<slot::Position, f64>,
-        column: &scattered::Scattered<slot::Position>,
-        clamp: tally::Clamp,
-        tally: &mut tally::Tally,
-    ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "update::devex",
-        };
-        let row = *weights.get(self.leaving).ok_or(missing)?;
-        let rows = weights.values().len();
-
-        if Self::use_dense_path(column, rows) {
-            let leaving_slot = self.leaving.slot();
-            let col_values = column.values().get(..rows).ok_or(missing)?;
-            let weight_values = weights.values_mut();
-            for (slot, (weight, &alpha)) in weight_values.iter_mut().zip(col_values).enumerate() {
-                if alpha != 0.0 && slot != leaving_slot {
-                    let updated = self.devex_entry(row, *weight, alpha);
-                    Self::write_entry(weight, updated, clamp, tally);
-                }
-            }
-        } else {
-            for (position, alpha) in column.entries() {
-                if position == self.leaving {
-                    continue;
-                }
-
-                let weight = weights.get_mut(position).ok_or(missing)?;
-                let updated = self.devex_entry(row, *weight, alpha);
-                Self::write_entry(weight, updated, clamp, tally);
-            }
-        }
-
-        let leaving = (row / self.pivot) / self.pivot;
-        let updated = if leaving.is_finite() {
-            leaving.max(1.0)
-        } else {
-            leaving
-        };
-        Self::write_entry(
-            weights.get_mut(self.leaving).ok_or(missing)?,
-            updated,
-            clamp,
-            tally,
-        );
-        Ok(())
-    }
 }
 
 // Whether refreshing a leaving row's DSE weight revealed severe underestimation that warrants
