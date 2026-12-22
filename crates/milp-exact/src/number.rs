@@ -195,10 +195,25 @@ impl Rational {
         if let (Some(n_u128), Some(d_u128)) = (n_abs.to_u128(), d_abs.to_u128()) {
             return Ok(Rational::from_u128_parts(n_u128, d_u128, negative));
         }
+        if let Some((p, q)) = fixed_gcd.try_small_ratio(&n_abs) {
+            return Ok(Rational::from_u128_parts_reduced(
+                u128::from(p),
+                u128::from(q),
+                negative,
+            ));
+        }
 
         let g = fixed_gcd.gcd(&n_abs);
-        let d_abs = fixed_gcd.denom().clone();
-        Ok(finish_reduced_bigint_parts(n_abs, d_abs, &g, negative))
+        let (rn_abs, rd_abs) = if g.is_one() {
+            (n_abs, fixed_gcd.denom().clone())
+        } else {
+            let rn = fixed_gcd.exact_div(&n_abs, &g);
+            let rd = fixed_gcd.exact_div_denom(&g);
+            (rn, rd)
+        };
+        Ok(finish_already_reduced_bigint_parts(
+            rn_abs, rd_abs, negative,
+        ))
     }
 
     /// Converts a [`num_rational::BigRational`] into a canonical [`Rational`], normalizing inline whenever both
@@ -558,6 +573,14 @@ fn finish_reduced_bigint_parts(
     } else {
         (n_abs / g, d_abs / g)
     };
+    finish_already_reduced_bigint_parts(rn_abs, rd_abs, negative)
+}
+
+fn finish_already_reduced_bigint_parts(
+    rn_abs: num_bigint::BigUint,
+    rd_abs: num_bigint::BigUint,
+    negative: bool,
+) -> Rational {
     let sign = if negative {
         num_bigint::Sign::Minus
     } else {

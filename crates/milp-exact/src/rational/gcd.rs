@@ -6,7 +6,9 @@
 //! the sibling `hgcd` module.
 
 mod combine;
+mod exact_div;
 mod hgcd;
+mod small_ratio;
 #[cfg(test)]
 mod tests;
 
@@ -50,10 +52,13 @@ impl GcdScratch {
 #[derive(Clone, Debug)]
 pub struct FixedDenomGcd {
     denom_abs: num_bigint::BigUint,
+    denom_bits: u64,
+    denom_low0: u64,
     denom_tz: u64,
     denom_odd: Vec<u64>,
     denom_odd_big: Option<num_bigint::BigUint>,
     scratch: GcdScratch,
+    div_scratch: exact_div::ExactDivScratch,
 }
 
 impl FixedDenomGcd {
@@ -61,11 +66,13 @@ impl FixedDenomGcd {
     #[must_use]
     pub fn new(denom: &num_bigint::BigUint) -> Self {
         let mut denom_odd = Vec::new();
+        let denom_bits = denom.bits();
+        let denom_low0 = denom.iter_u64_digits().next().unwrap_or(0);
         let (denom_tz, denom_odd_big) = if denom.is_zero() {
             (0, None)
         } else {
             let tz = denom.trailing_zeros().unwrap_or(0);
-            let odd_bits = denom.bits().saturating_sub(tz);
+            let odd_bits = denom_bits.saturating_sub(tz);
             let cached_big = (odd_bits >= hgcd::HGCD_THRESHOLD)
                 .then(|| if tz == 0 { denom.clone() } else { denom >> tz });
             if cached_big.is_none() {
@@ -75,11 +82,39 @@ impl FixedDenomGcd {
         };
         Self {
             denom_abs: denom.clone(),
+            denom_bits,
+            denom_low0,
             denom_tz,
             denom_odd,
             denom_odd_big,
             scratch: GcdScratch::new(),
+            div_scratch: exact_div::ExactDivScratch::new(),
         }
+    }
+
+    /// Computes exact `self.denom() / divisor` assuming `divisor > 0` divides `self.denom()`,
+    /// avoiding cloning the cached denominator.
+    #[must_use]
+    pub(crate) fn exact_div_denom(&mut self, divisor: &num_bigint::BigUint) -> num_bigint::BigUint {
+        exact_div::exact_div_biguint(&self.denom_abs, divisor, &mut self.div_scratch)
+    }
+
+    /// Computes exact `dividend / divisor` assuming `divisor > 0` divides `dividend`, using
+    /// Hensel/Jebelean exact division with reusable limb scratch buffers.
+    #[must_use]
+    pub(crate) fn exact_div(
+        &mut self,
+        dividend: &num_bigint::BigUint,
+        divisor: &num_bigint::BigUint,
+    ) -> num_bigint::BigUint {
+        exact_div::exact_div_biguint(dividend, divisor, &mut self.div_scratch)
+    }
+
+    /// Returns coprime `(p, q)` with `0 < p, q < 2^62` if `numer / self.denom() == p / q` exactly,
+    /// avoiding multi-limb GCD and division.
+    #[must_use]
+    pub(crate) fn try_small_ratio(&self, numer: &num_bigint::BigUint) -> Option<(u64, u64)> {
+        small_ratio::try_small_ratio(numer, &self.denom_abs, self.denom_bits, self.denom_low0)
     }
 
     /// Returns the fixed denominator magnitude cached by this helper.
