@@ -11,10 +11,19 @@
 #[cfg(test)]
 mod tests;
 
-use num_traits::{Euclid as _, One as _, Zero as _};
+use num_traits::{One as _, Zero as _};
 
 /// Minimum bit length of a cached divisor before attempting quotient reduction.
 pub(super) const MIN_CACHED_FACTOR_BITS: u64 = 256;
+
+/// Cache update after a successful cached reduction.
+#[derive(Clone, Debug)]
+pub(super) enum Next {
+    /// The current factor and cofactor stay valid.
+    Keep,
+    /// Replaces the cache, clearing it on `None`.
+    Replace(Option<CachedFactor>),
+}
 
 /// Cached factor `factor | denom` and its exact cofactor `cofactor = denom / factor`.
 #[derive(Clone, Debug)]
@@ -44,22 +53,35 @@ impl CachedFactor {
         })
     }
 
+    /// Returns `(n / factor, n % factor)` via `u64`-limb Knuth division in `scratch`.
     #[inline]
     fn div_rem_factor(
         &self,
         n: &num_bigint::BigUint,
+        scratch: &mut super::GcdScratch,
     ) -> (num_bigint::BigUint, num_bigint::BigUint) {
         if n.bits() < self.factor_bits || n < &self.factor {
-            (num_bigint::BigUint::zero(), n.clone())
-        } else {
-            n.div_rem_euclid(&self.factor)
+            return (num_bigint::BigUint::zero(), n.clone());
         }
+        super::load_shifted_limbs(n, 0, &mut scratch.a);
+        super::load_shifted_limbs(&self.factor, 0, &mut scratch.b);
+        super::div_rem::div_rem_limbs_into(
+            &scratch.a,
+            &scratch.b,
+            &mut scratch.na,
+            &mut scratch.nb,
+            &mut scratch.div_rem,
+        );
+        (
+            super::limbs_to_biguint(&scratch.na),
+            super::limbs_to_biguint(&scratch.nb),
+        )
     }
 
     /// Attempts to reduce `n / denom` (where `denom = self.factor * self.cofactor`) in lowest
     /// terms using `self.factor`.
     ///
-    /// On success returns `Some((rn, rd, next_cache))` with `gcd(rn, rd) == 1` and
+    /// On success returns `Some((rn, rd, next))` with `gcd(rn, rd) == 1` and
     /// `rn / rd == n / denom` identically. Returns `None` when `n` does not share a small-index
     /// divisor of `self.factor`.
     pub(super) fn try_reduce_pair(
@@ -67,21 +89,21 @@ impl CachedFactor {
         n: &num_bigint::BigUint,
         gcd_scratch: &mut super::GcdScratch,
         div_scratch: &mut super::exact_div::ExactDivScratch,
-    ) -> Option<(num_bigint::BigUint, num_bigint::BigUint, Option<Self>)> {
+    ) -> Option<(num_bigint::BigUint, num_bigint::BigUint, Next)> {
         if n.is_zero() {
             return None;
         }
-        let (k, r) = self.div_rem_factor(n);
+        let (k, r) = self.div_rem_factor(n, gcd_scratch);
         if r.is_zero() {
             let g_rem = super::gcd_biguint_ref_with_scratch(&k, &self.cofactor, gcd_scratch);
             if g_rem.is_one() {
-                return Some((k, self.cofactor.clone(), Some(self.clone())));
+                return Some((k, self.cofactor.clone(), Next::Keep));
             }
             let rn = super::exact_div::exact_div_biguint(&k, &g_rem, div_scratch);
             let rd = super::exact_div::exact_div_biguint(&self.cofactor, &g_rem, div_scratch);
             let next_factor = &self.factor * &g_rem;
             let next = Self::from_factor_and_cofactor(next_factor, rd.clone());
-            return Some((rn, rd, next));
+            return Some((rn, rd, Next::Replace(next)));
         }
 
         let (u, e) = super::small_ratio::try_small_ratio(
@@ -108,31 +130,31 @@ impl CachedFactor {
         let c = &self.factor / e;
         let next_factor = if g_rem.is_one() { c } else { c * &g_rem };
         let next_cache = Self::from_factor_and_cofactor(next_factor, rd.clone());
-        Some((rn, rd, next_cache))
+        Some((rn, rd, Next::Replace(next_cache)))
     }
 
     /// Attempts to compute `gcd(n, denom)` (where `denom = self.factor * self.cofactor`) using
     /// `self.factor`.
     ///
-    /// On success returns `Some((g, next_cache))` with `g == gcd(n, denom)` identically.
+    /// On success returns `Some((g, next))` with `g == gcd(n, denom)` identically.
     pub(super) fn try_gcd(
         &self,
         n: &num_bigint::BigUint,
         gcd_scratch: &mut super::GcdScratch,
-    ) -> Option<(num_bigint::BigUint, Option<Self>)> {
+    ) -> Option<(num_bigint::BigUint, Next)> {
         if n.is_zero() {
             return None;
         }
-        let (k, r) = self.div_rem_factor(n);
+        let (k, r) = self.div_rem_factor(n, gcd_scratch);
         if r.is_zero() {
             let g_rem = super::gcd_biguint_ref_with_scratch(&k, &self.cofactor, gcd_scratch);
             if g_rem.is_one() {
-                return Some((self.factor.clone(), Some(self.clone())));
+                return Some((self.factor.clone(), Next::Keep));
             }
             let g = &self.factor * &g_rem;
             let next_cofactor = &self.cofactor / &g_rem;
             let next = Self::from_factor_and_cofactor(g.clone(), next_cofactor);
-            return Some((g, next));
+            return Some((g, Next::Replace(next)));
         }
 
         let (u, e) = super::small_ratio::try_small_ratio(
@@ -152,11 +174,11 @@ impl CachedFactor {
         if g_rem.is_one() {
             let next_cofactor = &self.cofactor * e;
             let next_cache = Self::from_factor_and_cofactor(c.clone(), next_cofactor);
-            return Some((c, next_cache));
+            return Some((c, Next::Replace(next_cache)));
         }
         let g = c * &g_rem;
         let next_cofactor = (&self.cofactor / &g_rem) * e;
         let next_cache = Self::from_factor_and_cofactor(g.clone(), next_cofactor);
-        Some((g, next_cache))
+        Some((g, Next::Replace(next_cache)))
     }
 }

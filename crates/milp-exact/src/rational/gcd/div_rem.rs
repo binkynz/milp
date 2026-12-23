@@ -2,7 +2,10 @@
 //!
 //! Follows Donald E. Knuth (1997), *The Art of Computer Programming*, Volume 2: Seminumerical
 //! Algorithms, 3rd edition, Section 4.3.1, Algorithm D, avoiding the `u32`-limb conversion and
-//! per-step allocations of `num-bigint` inside repeated GCD reductions.
+//! per-step allocations of `num-bigint` inside repeated GCD reductions. Trial quotients use the
+//! invariant-divisor reciprocal of Niels Möller and Torbjörn Granlund (2011), "Improved division
+//! by invariant integers", *IEEE Transactions on Computers* 60(2):165–175, Algorithm 4, and each
+//! multiply-subtract pass runs two independent borrow chains over the halves of the divisor.
 
 use std::cmp::Ordering;
 
@@ -33,32 +36,82 @@ pub(crate) fn rem_limbs_into(
     rem_out: &mut Vec<u64>,
     scratch: &mut DivRemScratch,
 ) {
+    div_rem_inner(u, v, None, rem_out, scratch);
+}
+
+/// Computes `quot = u / v` and `rem = u % v` on `u64` slices using `scratch`, storing both trimmed.
+///
+/// Leaves both outputs empty when `v` is zero.
+pub(crate) fn div_rem_limbs_into(
+    u: &[u64],
+    v: &[u64],
+    quot: &mut Vec<u64>,
+    rem_out: &mut Vec<u64>,
+    scratch: &mut DivRemScratch,
+) {
+    div_rem_inner(u, v, Some(quot), rem_out, scratch);
+}
+
+fn div_rem_inner(
+    u: &[u64],
+    v: &[u64],
+    mut quot: Option<&mut Vec<u64>>,
+    rem_out: &mut Vec<u64>,
+    scratch: &mut DivRemScratch,
+) {
+    if let Some(q) = quot.as_deref_mut() {
+        q.clear();
+    }
     let u_len = u.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1);
     let v_len = v.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1);
+    rem_out.clear();
     let (Some(u), Some(v)) = (u.get(..u_len), v.get(..v_len)) else {
-        rem_out.clear();
         return;
     };
-    debug_assert!(!v.is_empty());
     if v.is_empty() {
-        rem_out.clear();
         return;
     }
     if super::cmp_limbs(u, v) == Ordering::Less {
-        rem_out.clear();
         rem_out.extend_from_slice(u);
         return;
     }
     if let [d] = *v {
-        let d_u = u128::from(d);
-        let mut rem = 0_u128;
-        for &ui in u.iter().rev() {
-            let cur = (rem << 64) | u128::from(ui);
-            rem = cur % d_u;
+        // Normalize so `div_2by1` applies: `(u * 2^s) / (d * 2^s)` keeps the quotient and scales
+        // the remainder by `2^s`.
+        let s = d.leading_zeros();
+        let dn = d << s;
+        let inv = reciprocal(dn);
+        let mut rem = if s == 0 {
+            0
+        } else {
+            u.last().copied().unwrap_or(0) >> (64 - s)
+        };
+        if let Some(q) = quot.as_deref_mut() {
+            q.resize(u.len(), 0);
         }
-        rem_out.clear();
+        for i in (0..u.len()).rev() {
+            let ui = u.get(i).copied().unwrap_or(0);
+            let lo = if s == 0 {
+                ui
+            } else {
+                let below = i
+                    .checked_sub(1)
+                    .and_then(|j| u.get(j))
+                    .copied()
+                    .unwrap_or(0);
+                (ui << s) | (below >> (64 - s))
+            };
+            let (qi, ri) = div_2by1(rem, lo, dn, inv);
+            if let Some(q_slot) = quot.as_deref_mut().and_then(|q| q.get_mut(i)) {
+                *q_slot = qi;
+            }
+            rem = ri;
+        }
+        if let Some(q) = quot {
+            super::trim_limbs(q);
+        }
         if rem != 0 {
-            rem_out.push(rem as u64);
+            rem_out.push(rem >> s);
         }
         return;
     }
@@ -98,7 +151,11 @@ pub(crate) fn rem_limbs_into(
     let v_next = scratch.vn.get(n - 2).copied().unwrap_or(0);
     let v_top_u = u128::from(v_top);
     let v_next_u = u128::from(v_next);
+    let v_inv = reciprocal(v_top);
 
+    if let Some(q) = quot.as_deref_mut() {
+        q.resize(m + 1, 0);
+    }
     for j in (0..=m).rev() {
         let u_hi = scratch.un.get(j + n).copied().unwrap_or(0);
         let u_mid = scratch.un.get(j + n - 1).copied().unwrap_or(0);
@@ -107,10 +164,8 @@ pub(crate) fn rem_limbs_into(
         let (mut qhat, mut rhat) = if u_hi >= v_top {
             (u64::MAX, u128::from(u_mid) + v_top_u)
         } else {
-            let num = (u128::from(u_hi) << 64) | u128::from(u_mid);
-            let q = (num / v_top_u) as u64;
-            let r = num - u128::from(q) * v_top_u;
-            (q, r)
+            let (q, r) = div_2by1(u_hi, u_mid, v_top, v_inv);
+            (q, u128::from(r))
         };
         while rhat <= u128::from(u64::MAX)
             && u128::from(qhat) * v_next_u > ((rhat << 64) | u128::from(u_lo))
@@ -119,16 +174,10 @@ pub(crate) fn rem_limbs_into(
             rhat += v_top_u;
         }
 
-        let qhat_u = u128::from(qhat);
-        let mut borrow = 0_u128;
-        if let Some(u_win) = scratch.un.get_mut(j..j + n) {
-            for (dst, &vi) in u_win.iter_mut().zip(&scratch.vn) {
-                let p = qhat_u * u128::from(vi) + borrow;
-                let (diff, b) = dst.overflowing_sub(p as u64);
-                *dst = diff;
-                borrow = (p >> 64) + u128::from(b);
-            }
-        }
+        let borrow = scratch
+            .un
+            .get_mut(j..j + n)
+            .map_or(0, |u_win| sub_mul_limbs(u_win, &scratch.vn, qhat));
         let underflow = if let Some(top) = scratch.un.get_mut(j + n) {
             let (diff, b) = top.overflowing_sub(borrow as u64);
             *top = diff;
@@ -137,6 +186,7 @@ pub(crate) fn rem_limbs_into(
             borrow != 0
         };
         if underflow {
+            qhat = qhat.wrapping_sub(1);
             let mut carry = 0_u64;
             if let Some(u_win) = scratch.un.get_mut(j..j + n) {
                 for (dst, &vi) in u_win.iter_mut().zip(&scratch.vn) {
@@ -149,9 +199,14 @@ pub(crate) fn rem_limbs_into(
                 *top = top.wrapping_add(carry);
             }
         }
+        if let Some(q_slot) = quot.as_deref_mut().and_then(|q| q.get_mut(j)) {
+            *q_slot = qhat;
+        }
+    }
+    if let Some(q) = quot {
+        super::trim_limbs(q);
     }
 
-    rem_out.clear();
     if let Some(rem_sl) = scratch.un.get(..n) {
         if shift == 0 {
             rem_out.extend_from_slice(rem_sl);
@@ -166,6 +221,97 @@ pub(crate) fn rem_limbs_into(
         }
     }
     super::trim_limbs(rem_out);
+}
+
+/// Returns the reciprocal `floor((2^128 - 1) / d) - 2^64` of a normalized `d >= 2^63`.
+#[inline]
+fn reciprocal(d: u64) -> u64 {
+    debug_assert!(d >> 63 == 1);
+    (u128::MAX / u128::from(d.max(1 << 63))) as u64
+}
+
+/// Divides `u1 * 2^64 + u0` by a normalized `d` with `u1 < d`, given `v = reciprocal(d)`, returning
+/// the quotient and remainder (Möller and Granlund 2011, Algorithm 4).
+#[inline]
+fn div_2by1(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
+    debug_assert!(u1 < d && d >> 63 == 1);
+    let prod = u128::from(v) * u128::from(u1) + ((u128::from(u1) << 64) | u128::from(u0));
+    let mut q1 = ((prod >> 64) as u64).wrapping_add(1);
+    let q0 = prod as u64;
+    let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
+    if r > q0 {
+        q1 = q1.wrapping_sub(1);
+        r = r.wrapping_add(d);
+    }
+    if r >= d {
+        q1 = q1.wrapping_add(1);
+        r -= d;
+    }
+    (q1, r)
+}
+
+/// Minimum divisor length for splitting the multiply-subtract pass into two borrow chains.
+const SPLIT_MIN_LIMBS: usize = 8;
+
+/// Subtracts `q * v` from the low `v.len()` limbs of `win`, returning the borrow out of the top.
+///
+/// Each step keeps `q * v_i + c <= 2^128 - 2^64`, so the single-limb borrow `c` stays below
+/// `2^64`. Long divisors run two independent chains over the halves and then ripple the lower
+/// chain's borrow into the upper half, which hides the carry latency behind the multiplies.
+#[inline]
+fn sub_mul_limbs(win: &mut [u64], v: &[u64], q: u64) -> u128 {
+    let n = win.len().min(v.len());
+    let q_u = u128::from(q);
+    if n < SPLIT_MIN_LIMBS {
+        return u128::from(sub_mul_chain(win, v, q_u));
+    }
+    let h = n / 2;
+    let (Some((w_lo, w_hi)), Some((v_lo, v_hi))) = (
+        win.get_mut(..n).map(|w| w.split_at_mut(h)),
+        v.get(..n).map(|v| v.split_at(h)),
+    ) else {
+        return u128::from(sub_mul_chain(win, v, q_u));
+    };
+    let (mut c_lo, mut c_hi) = (0_u64, 0_u64);
+    for ((a, &va), (b, &vb)) in w_lo.iter_mut().zip(v_lo).zip(w_hi.iter_mut().zip(v_hi)) {
+        let p_lo = q_u * u128::from(va) + u128::from(c_lo);
+        let p_hi = q_u * u128::from(vb) + u128::from(c_hi);
+        let (r_lo, b_lo) = a.overflowing_sub(p_lo as u64);
+        let (r_hi, b_hi) = b.overflowing_sub(p_hi as u64);
+        *a = r_lo;
+        *b = r_hi;
+        c_lo = (p_lo >> 64) as u64 + u64::from(b_lo);
+        c_hi = (p_hi >> 64) as u64 + u64::from(b_hi);
+    }
+    if let (Some(w_tail), Some(v_tail)) = (w_hi.get_mut(h..), v_hi.get(h..)) {
+        c_hi = sub_mul_chain_from(w_tail, v_tail, q_u, c_hi);
+    }
+    let mut ripple = c_lo;
+    for b in w_hi.iter_mut() {
+        if ripple == 0 {
+            break;
+        }
+        let (r, under) = b.overflowing_sub(ripple);
+        *b = r;
+        ripple = u64::from(under);
+    }
+    u128::from(c_hi) + u128::from(ripple)
+}
+
+#[inline]
+fn sub_mul_chain(win: &mut [u64], v: &[u64], q_u: u128) -> u64 {
+    sub_mul_chain_from(win, v, q_u, 0)
+}
+
+#[inline]
+fn sub_mul_chain_from(win: &mut [u64], v: &[u64], q_u: u128, mut c: u64) -> u64 {
+    for (d, &vi) in win.iter_mut().zip(v) {
+        let p = q_u * u128::from(vi) + u128::from(c);
+        let (r, under) = d.overflowing_sub(p as u64);
+        *d = r;
+        c = (p >> 64) as u64 + u64::from(under);
+    }
+    c
 }
 
 #[cfg(test)]
@@ -190,6 +336,13 @@ mod tests {
         let mut got_r_only = vec![u64::MAX; 16];
         super::rem_limbs_into(&u_l, &v_l, &mut got_r_only, &mut scratch);
         assert_eq!(to_big(&got_r_only), want_r, "rem mismatch u={u} v={v}");
+        assert_ne!(got_r_only.last(), Some(&0), "untrimmed remainder");
+        let mut got_q = vec![u64::MAX; 16];
+        let mut got_r = vec![u64::MAX; 16];
+        super::div_rem_limbs_into(&u_l, &v_l, &mut got_q, &mut got_r, &mut scratch);
+        assert_eq!(to_big(&got_q), u / v, "quot mismatch u={u} v={v}");
+        assert_eq!(got_r, got_r_only, "rem mismatch u={u} v={v}");
+        assert_ne!(got_q.last(), Some(&0), "untrimmed quotient");
     }
 
     #[test]
@@ -228,7 +381,120 @@ mod tests {
         check_div_rem(&((&one << 500_u32) * 3_u64), &((&one << 250_u32) * 3_u64));
     }
 
+    fn sub_mul_reference(win: &[u64], v: &[u64], q: u64) -> (Vec<u64>, u128) {
+        let mut out = win.to_vec();
+        let n = win.len().min(v.len());
+        let borrow = u128::from(super::sub_mul_chain(
+            out.get_mut(..n).unwrap_or(&mut []),
+            v.get(..n).unwrap_or(&[]),
+            u128::from(q),
+        ));
+        (out, borrow)
+    }
+
+    fn check_sub_mul(win: &[u64], v: &[u64], q: u64) {
+        let (want, want_borrow) = sub_mul_reference(win, v, q);
+        let mut got = win.to_vec();
+        let borrow = super::sub_mul_limbs(&mut got, v, q);
+        assert_eq!(
+            (&got, borrow),
+            (&want, want_borrow),
+            "q={q} len={}",
+            v.len()
+        );
+        // Value identity: win - q * v == got - borrow * 2^(64 n).
+        let n = win.len().min(v.len());
+        let lhs =
+            to_big(win.get(..n).unwrap_or(&[])) + (num_bigint::BigUint::from(borrow) << (64 * n));
+        let rhs = to_big(want.get(..n).unwrap_or(&[])) + to_big(v.get(..n).unwrap_or(&[])) * q;
+        assert_eq!(lhs, rhs);
+    }
+
+    #[test]
+    fn div_2by1_matches_u128_division_on_extremes() {
+        for d in [
+            1_u64 << 63,
+            (1_u64 << 63) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+            0xdead_beef_0000_0001 | (1 << 63),
+        ] {
+            let v = super::reciprocal(d);
+            assert_eq!(u128::from(v), u128::MAX / u128::from(d) - (1_u128 << 64));
+            for u1 in [0, 1, d / 2, d - 2, d - 1] {
+                for u0 in [0, 1, d - 1, d, u64::MAX - 1, u64::MAX] {
+                    let num = (u128::from(u1) << 64) | u128::from(u0);
+                    let want = ((num / u128::from(d)) as u64, (num % u128::from(d)) as u64);
+                    assert_eq!(super::div_2by1(u1, u0, d, v), want, "u1={u1} u0={u0} d={d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sub_mul_limbs_split_matches_single_chain_on_extremes() {
+        for n in [1_usize, 7, 8, 9, 16, 17, 63, 64, 191] {
+            let max = vec![u64::MAX; n];
+            let zero = vec![0_u64; n];
+            let mut one_low = vec![0_u64; n];
+            if let Some(low) = one_low.first_mut() {
+                *low = 1;
+            }
+            for q in [0, 1, 2, u64::MAX - 1, u64::MAX] {
+                check_sub_mul(&zero, &max, q);
+                check_sub_mul(&max, &max, q);
+                check_sub_mul(&one_low, &max, q);
+                check_sub_mul(&zero, &one_low, q);
+                check_sub_mul(&max, &zero, q);
+            }
+        }
+    }
+
     proptest! {
+        #[test]
+        fn prop_div_2by1_matches_u128_division(d in any::<u64>(), u1 in any::<u64>(), u0 in any::<u64>()) {
+            let d = d | (1 << 63);
+            let u1 = u1 % d;
+            let num = (u128::from(u1) << 64) | u128::from(u0);
+            let want = ((num / u128::from(d)) as u64, (num % u128::from(d)) as u64);
+            prop_assert_eq!(super::div_2by1(u1, u0, d, super::reciprocal(d)), want);
+        }
+
+        #[test]
+        fn prop_sub_mul_limbs_matches_single_chain(
+            win in prop::collection::vec(any::<u64>(), 1..80),
+            v in prop::collection::vec(any::<u64>(), 1..80),
+            q in any::<u64>(),
+            saturate in 0_u8..4,
+        ) {
+            let v: Vec<u64> = match saturate {
+                0 => v,
+                1 => v.iter().map(|w| w | (u64::MAX << 8)).collect(),
+                _ => v.iter().map(|_| u64::MAX).collect(),
+            };
+            let q = if saturate == 3 { u64::MAX } else { q };
+            check_sub_mul(&win, &v, q);
+        }
+
+        #[test]
+        fn prop_div_rem_wide_matches_biguint(
+            u_w in prop::collection::vec(any::<u64>(), 1..120),
+            v_w in prop::collection::vec(any::<u64>(), 2..70),
+            shift in 0_u32..64,
+        ) {
+            let u = to_big(&u_w);
+            let mut v = to_big(&v_w);
+            if v.is_zero() {
+                v = num_bigint::BigUint::one();
+            }
+            v >>= shift;
+            if v.is_zero() {
+                v = num_bigint::BigUint::one();
+            }
+            check_div_rem(&u, &v);
+            check_div_rem(&(&u * &v + (&v - 1_u64)), &v);
+        }
+
         #[test]
         fn prop_div_rem_limbs_matches_biguint(
             u_w in prop::collection::vec(any::<u64>(), 0..24),

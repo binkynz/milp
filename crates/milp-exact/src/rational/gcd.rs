@@ -107,10 +107,12 @@ impl FixedDenomGcd {
         n_abs: num_bigint::BigUint,
     ) -> (num_bigint::BigUint, num_bigint::BigUint) {
         if let Some(ref cf) = self.cached_factor
-            && let Some((rn, rd, next_cache)) =
+            && let Some((rn, rd, next)) =
                 cf.try_reduce_pair(&n_abs, &mut self.scratch, &mut self.div_scratch)
         {
-            self.cached_factor = next_cache;
+            if let cached::Next::Replace(next_cache) = next {
+                self.cached_factor = next_cache;
+            }
             return (rn, rd);
         }
         let g = self.gcd_uncached(&n_abs);
@@ -141,9 +143,11 @@ impl FixedDenomGcd {
     #[must_use]
     pub fn gcd(&mut self, value: &num_bigint::BigUint) -> num_bigint::BigUint {
         if let Some(ref cf) = self.cached_factor
-            && let Some((g, next_cache)) = cf.try_gcd(value, &mut self.scratch)
+            && let Some((g, next)) = cf.try_gcd(value, &mut self.scratch)
         {
-            self.cached_factor = next_cache;
+            if let cached::Next::Replace(next_cache) = next {
+                self.cached_factor = next_cache;
+            }
             return g;
         }
         let g = self.gcd_uncached(value);

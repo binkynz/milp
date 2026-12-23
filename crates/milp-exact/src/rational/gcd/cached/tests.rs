@@ -97,7 +97,68 @@ fn cached_factor_tracks_exact_divisors_small_index_shifts_and_misses() {
     }
 }
 
+fn check_div_rem_factor(factor: &num_bigint::BigUint, n: &num_bigint::BigUint) {
+    let Some(cf) =
+        super::CachedFactor::from_factor_and_cofactor(factor.clone(), num_bigint::BigUint::one())
+    else {
+        return;
+    };
+    let mut scratch = super::super::GcdScratch::new();
+    let got = cf.div_rem_factor(n, &mut scratch);
+    assert_eq!(got, (n / factor, n % factor), "n={n} factor={factor}");
+    // Stale scratch contents must not leak into a second, shorter division.
+    let small = n >> 64_u32;
+    assert_eq!(
+        cf.div_rem_factor(&small, &mut scratch),
+        (&small / factor, &small % factor)
+    );
+}
+
+#[test]
+fn div_rem_factor_matches_biguint_across_factor_widths() {
+    let one = num_bigint::BigUint::one();
+    // 4 and 7 limbs run one borrow chain; 8, 9, 48, and 185 limbs split it.
+    for bits in [256_u32, 448, 511, 512, 576, 3_071, 11_800] {
+        let all_ones = (&one << bits) - 1_u64;
+        let sparse = (&one << bits) + 1_u64;
+        let mixed = from_words(&[0x8000_0000_0000_0001; 200]) >> (200 * 64 - bits as usize - 1);
+        for factor in [&all_ones, &sparse, &mixed] {
+            let max_k = (&one << (bits + 64)) - 1_u64;
+            for n in [
+                factor - 1_u64,
+                factor.clone(),
+                factor + 1_u64,
+                factor * 2_u64,
+                factor * 3_u64 - 1_u64,
+                factor * &max_k,
+                factor * &max_k + (factor - 1_u64),
+                factor * factor + 12_345_u64,
+                (&one << (2 * bits + 129)) - 1_u64,
+            ] {
+                check_div_rem_factor(factor, &n);
+            }
+        }
+    }
+}
+
 proptest! {
+    #[test]
+    fn prop_div_rem_factor_matches_biguint(
+        factor_w in prop::collection::vec(any::<u64>(), 4..48),
+        n_w in prop::collection::vec(any::<u64>(), 0..96),
+        saturate in any::<bool>(),
+    ) {
+        let one = num_bigint::BigUint::one();
+        let mut factor = from_words(&factor_w) | (&one << 256_u32);
+        if saturate {
+            factor = (&one << factor.bits()) - 1_u64;
+        }
+        let n = from_words(&n_w);
+        check_div_rem_factor(&factor, &n);
+        check_div_rem_factor(&factor, &(&n * &factor));
+        check_div_rem_factor(&factor, &(&n * &factor + (&factor - 1_u64)));
+    }
+
     #[test]
     fn prop_cached_factor_sequence_matches_euclidean_oracle(
         base_w in prop::collection::vec(any::<u64>(), 5..12),
