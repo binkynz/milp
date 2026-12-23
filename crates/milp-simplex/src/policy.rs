@@ -18,7 +18,7 @@ mod race;
 pub use self::numerical::{
     AcceptancePolicy, DenseBump, DensityRatio, Feasibility, Mismatch, NumericalPolicy,
     Perturbation, PerturbationPolicy, Pivoting, Raise, RefactorPolicy, RefactorTrigger, Schedule,
-    Step, Window,
+    Sharpness, Step, Window,
 };
 pub use self::race::{EarlyStart, RaceBudget, RacePolicy};
 
@@ -49,6 +49,8 @@ pub struct SimplexPolicy {
     pub perturbation: PerturbationPolicy,
     /// Policy governing automatic exact bound evaluation on stopped or completed solves.
     pub bound: BoundEvaluationPolicy,
+    /// Whether an optimum its tolerances leave in doubt is pivoted on from.
+    pub sharpness: Sharpness,
     /// Diagnostic exact-weight sampling frequency.
     pub diagnostics: Sampling,
 }
@@ -548,6 +550,8 @@ mod tests {
             defaults.dispatch.hypersparsity
         );
         assert_eq!(policy::Sampling::default(), defaults.diagnostics);
+        assert_eq!(policy::Sharpness::default(), defaults.sharpness);
+        assert_eq!(defaults.sharpness, policy::Sharpness::Off);
         assert_eq!(policy::Raise::default(), defaults.perturbation.raise);
         assert_eq!(policy::Devex::default(), defaults.pricing.devex);
         assert_eq!(policy::Chuzr::default(), defaults.pricing.chuzr);

@@ -1,10 +1,10 @@
 //! Single-engine execution loop, exit stepping, and stopped-bound resolution.
 
-use crate::basis::{unscaled, verification};
+use crate::basis::{inverse, sharpness, unscaled, verification};
 use crate::bound::{self, evaluation, proof, vertex};
 use crate::dual::{self, iteration};
 use crate::session::engine;
-use crate::{cert, counter, solve};
+use crate::{cert, counter, policy, session, solve};
 
 enum Step {
     Continue,
@@ -69,6 +69,10 @@ pub(super) fn execute_engine<E: engine::SimplexEngine>(
             Step::Cutoff(_) => Some(counter::diagnostics::Ending::Cutoff),
         };
         engine.leave(ctx, ending);
+        // A solve its budget stopped goes on under the tolerances it stopped at.
+        if !matches!(step, Step::Stop(solve::Cause::Budget)) {
+            ctx.basis.relax();
+        }
         match step {
             Step::Continue => {}
             Step::Stop(cause) => break cause,
@@ -91,6 +95,39 @@ pub(super) fn execute_engine<E: engine::SimplexEngine>(
 
     let bound = resolve_stopped_bound(engine, ctx, (proof, binding), request.bound)?;
     Ok(super::Ended::Unsolved(solve::Unsolved { cause, bound }))
+}
+
+// Accepts an optimum, or goes on from it when a tolerance could hide another objective and
+// refining it does not settle that.
+fn sharpen<E: engine::SimplexEngine>(
+    engine: &mut E,
+    ctx: &mut engine::EngineCtx<'_>,
+) -> Result<Step, session::InvariantError> {
+    let pass = ctx.model.pass();
+    ctx.counters.passed(pass);
+    let Some(doubt) = sharpness::doubt(ctx.state, ctx.scaling)? else {
+        return Ok(Step::Optimal);
+    };
+    if ctx.basis.inverse().status() == inverse::Status::Factored {
+        ctx.basis.refine_primals(ctx.scaling, ctx.state)?;
+        if doubt != sharpness::Doubt::Rounding {
+            ctx.basis.refine_duals(ctx.scaling, ctx.state)?;
+        }
+    }
+    ctx.counters.passed(pass);
+    match sharpness::doubt(ctx.state, ctx.scaling)? {
+        Some(doubt) if ctx.basis.sharpen(doubt) => Ok(started(engine.sharpen(ctx, doubt)?)),
+        Some(_) | None => Ok(Step::Optimal),
+    }
+}
+
+// How the loop goes on once an engine has set itself up to pivot on.
+fn started(outcome: dual::StartOutcome) -> Step {
+    match outcome {
+        dual::StartOutcome::Started => Step::Continue,
+        dual::StartOutcome::Budget => Step::Stop(solve::Cause::Budget),
+        dual::StartOutcome::Cancelled => Step::Stop(solve::Cause::Cancelled),
+    }
 }
 
 fn resolve_stopped_bound<E: engine::SimplexEngine>(
@@ -149,7 +186,10 @@ fn step_engine<E: engine::SimplexEngine>(
             };
             match settled {
                 verification::Settlement::Settled => match engine.check(ctx)? {
-                    unscaled::Ruling::Optimal => Step::Optimal,
+                    unscaled::Ruling::Optimal => match ctx.basis.tolerances().sharpness {
+                        policy::Sharpness::Off => Step::Optimal,
+                        policy::Sharpness::On => sharpen(engine, ctx)?,
+                    },
                     unscaled::Ruling::Recheck => Step::Continue,
                     unscaled::Ruling::Retry(exponent) => {
                         if !engine.retrying() {
@@ -158,11 +198,7 @@ fn step_engine<E: engine::SimplexEngine>(
                             let held = value.map(|value| unscaled::Held::new(value, binding));
                             engine.hold_bound(held);
                         }
-                        match engine.retry(ctx, exponent, cutoff)? {
-                            dual::StartOutcome::Started => Step::Continue,
-                            dual::StartOutcome::Budget => Step::Stop(solve::Cause::Budget),
-                            dual::StartOutcome::Cancelled => Step::Stop(solve::Cause::Cancelled),
-                        }
+                        started(engine.retry(ctx, exponent, cutoff)?)
                     }
                     // Stopped here rather than in the solver loop, so distrusted here.
                     unscaled::Ruling::Exhausted => {

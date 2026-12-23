@@ -9,7 +9,7 @@
 use milp_core::clock;
 use milp_exact::value;
 
-use crate::basis::{self as shared_basis, inverse, recovery, unscaled, verification};
+use crate::basis::{self as shared_basis, inverse, recovery, sharpness, unscaled, verification};
 use crate::bound::vertex;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
@@ -103,6 +103,40 @@ impl dual::Dual {
         self.step
             .progress
             .retarget(verification::Retry::scaled_cutoff(state, cutoff));
+        Ok(dual::StartOutcome::Started)
+    }
+
+    // Goes on from an accepted optimum, unperturbed, under the strict tolerance the basis now holds
+    // on the side in doubt: by dual pivots from a basic outside its bound, or by primal ones from a
+    // reduced cost of the wrong sign, whose variable's other bound may be only a stand-in.
+    pub(crate) fn sharpen(
+        &mut self,
+        basis: &mut shared_basis::Basis,
+        (state, scaling, counters): (&mut state::State, &scale::Scaling, &mut counter::Counters),
+        doubt: sharpness::Doubt,
+        cancel: Option<&clock::CancelToken>,
+    ) -> Result<dual::StartOutcome, crate::session::InvariantError> {
+        self.step.perturbation.stop();
+        self.session.acceptance.begin();
+        if doubt == sharpness::Doubt::Dual {
+            self.session.acceptance.clean_next();
+        }
+        self.pricing.recall_for_recovery();
+        self.pricing.invalidate();
+        basis.distrust();
+        if basis.inverse().status() == inverse::Status::Unfactored {
+            let Some(work) = self
+                .dual_basis(basis)
+                .refactor(state, scaling, counters, None, cancel)?
+            else {
+                return Ok(dual::StartOutcome::Cancelled);
+            };
+            self.step.budget.charge(work);
+            basis.recompute_primals(scaling, state)?;
+            basis.refine_primals(scaling, state)?;
+            basis.refine_duals(scaling, state)?;
+        }
+        self.telemetry.trace.rebase();
         Ok(dual::StartOutcome::Started)
     }
 

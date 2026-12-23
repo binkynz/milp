@@ -32,6 +32,8 @@ mod open_sides;
 pub(super) mod rebuilt;
 #[path = "tests/reconfigured.rs"]
 mod reconfigured;
+#[path = "tests/sharpness.rs"]
+mod sharpness;
 #[path = "tests/warm.rs"]
 pub(super) mod warm;
 #[path = "tests/whole_weights.rs"]

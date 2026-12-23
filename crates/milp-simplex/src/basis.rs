@@ -24,6 +24,7 @@ pub(crate) mod price;
 pub(crate) mod recompute;
 pub(crate) mod recovery;
 pub(crate) mod refine;
+pub(crate) mod sharpness;
 pub(crate) mod unscaled;
 pub(crate) mod verification;
 pub(crate) mod verify;
@@ -71,7 +72,7 @@ pub(crate) struct Basis {
     pub(crate) workspace: workspace::Workspace,
     pub(crate) maintenance: maintenance::Maintenance,
     pub(crate) recovery: recovery::Recovery,
-    tolerances: policy::SimplexPolicy,
+    tolerances: sharpness::Tolerances,
     copied: u64,
     start_basis: StartBasis,
     #[cfg(any(test, debug_assertions))]
@@ -85,7 +86,7 @@ pub(crate) struct HeldBasis {
     inverse: inverse::Inverse,
     fallback: maintenance::Fallback,
     trust: maintenance::Trust,
-    tolerances: policy::SimplexPolicy,
+    tolerances: sharpness::Tolerances,
 }
 
 impl HeldBasis {
@@ -101,7 +102,7 @@ impl Basis {
             workspace: workspace::Workspace::new(scaling),
             maintenance: maintenance::Maintenance::new(scaling.rows(), policy.acceptance.drift),
             recovery: recovery::Recovery::new(policy.refactor.cycle),
-            tolerances: policy,
+            tolerances: sharpness::Tolerances::new(policy),
             copied: 0,
             start_basis: StartBasis::Slack,
             #[cfg(any(test, debug_assertions))]
@@ -171,6 +172,7 @@ impl Basis {
     }
 
     pub(crate) fn begin(&mut self) {
+        self.relax();
         self.maintenance.recompute.settle_on_bounds();
         self.inverse.begin();
         self.maintenance.trust.begin();
@@ -214,7 +216,7 @@ impl Basis {
     }
 
     pub(crate) fn tolerances(&self) -> policy::SimplexPolicy {
-        self.tolerances
+        self.tolerances.policy
     }
 
     /// The ray of the row at `position` failed certification: why to rebuild before pricing the row
@@ -403,7 +405,7 @@ impl Basis {
         self.maintenance.recompute.restore_carried(
             state,
             scaling,
-            self.tolerances.numerical.feasibility.dual,
+            self.tolerances.policy.numerical.feasibility.dual,
         )
     }
 
@@ -417,7 +419,7 @@ impl Basis {
             &mut self.inverse,
             scaling,
             state,
-            &self.tolerances,
+            &self.tolerances.policy,
         )
     }
 
@@ -426,9 +428,12 @@ impl Basis {
         state: &mut state::State,
         scaling: &scale::Scaling,
     ) -> Result<(), session::InvariantError> {
-        self.maintenance
-            .recompute
-            .reprice(&mut self.inverse, scaling, state, &self.tolerances)
+        self.maintenance.recompute.reprice(
+            &mut self.inverse,
+            scaling,
+            state,
+            &self.tolerances.policy,
+        )
     }
 
     pub(crate) fn recompute_duals(
@@ -449,13 +454,39 @@ impl Basis {
             &mut self.inverse,
             scaling,
             state,
-            self.tolerances.numerical.feasibility.dual,
+            self.tolerances.policy.numerical.feasibility.dual,
             scope,
         )
     }
 
     pub(crate) fn set_tolerances(&mut self, tolerances: policy::SimplexPolicy) {
-        self.tolerances = tolerances;
+        self.tolerances = sharpness::Tolerances::new(tolerances);
+    }
+
+    /// Holds the solve to the strict tolerance on the side in doubt until [`Basis::relax`] or the
+    /// next [`Basis::begin`]; false when it already is.
+    pub(crate) fn sharpen(&mut self, doubt: sharpness::Doubt) -> bool {
+        self.tolerances.sharpen(doubt)
+    }
+
+    /// Gives the strict tolerances up for the rest of the solve; false when it holds none.
+    pub(crate) fn settle(&mut self) -> bool {
+        self.tolerances.settle()
+    }
+
+    /// The gain under which a pivot is idle while the solve is held to a strict tolerance.
+    pub(crate) fn idle_gain(
+        &self,
+        state: &state::State,
+    ) -> Result<Option<f64>, session::InvariantError> {
+        self.tolerances
+            .strict()
+            .then(|| sharpness::idle_gain(state))
+            .transpose()
+    }
+
+    pub(crate) fn relax(&mut self) {
+        self.tolerances.relax();
     }
 
     /// Refines `x_B` on the factored basis using compensated full-residual FTRAN steps.
@@ -469,6 +500,21 @@ impl Basis {
             .refine_primals(&mut self.inverse, scaling, state)
     }
 
+    /// Refines `y` and `d` on the current factor, moving no nonbasic.
+    pub(crate) fn refine_duals(
+        &mut self,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+    ) -> Result<maintenance::Residual, session::InvariantError> {
+        self.maintenance.recompute.refine_duals_scoped(
+            &mut self.inverse,
+            scaling,
+            state,
+            self.tolerances.policy.acceptance.residual,
+            partition::scope::ColumnScope::All,
+        )
+    }
+
     pub(crate) fn test_factor(
         &mut self,
         state: &state::State,
@@ -478,7 +524,7 @@ impl Basis {
             &mut self.inverse,
             scaling,
             state,
-            self.tolerances.acceptance.solve_error,
+            self.tolerances.policy.acceptance.solve_error,
         )
     }
 
@@ -493,7 +539,7 @@ impl Basis {
             &mut self.maintenance.recompute,
             scaling,
             state,
-            &self.tolerances,
+            &self.tolerances.policy,
         )
     }
 

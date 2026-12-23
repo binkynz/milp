@@ -438,12 +438,13 @@ pub(crate) mod tests {
 
     use proptest::prelude::*;
 
+    use milp_core::domain as core_domain;
     use milp_core::index::Key as _;
 
     use crate::basis::recovery;
     use crate::dual::ratio;
     use crate::dual::ratio_breakpoints as breakpoint;
-    use crate::model::{builder, fixture};
+    use crate::model::{builder, column, fixture};
     use crate::policy;
     use crate::sparse::scattered;
     use crate::state::{self, partition};
@@ -571,6 +572,72 @@ pub(crate) mod tests {
             let by_key = (x.key(at.0) >> 32).cmp(&(y.key(at.1) >> 32));
             prop_assert_eq!(by_key, x.order(&y));
             prop_assert_eq!(x.key(at.0) as u32, at.0);
+        }
+    }
+
+    // Inside its box a free column is a stand-in's distance from either side, not two; on a side,
+    // two. The dense and the sparse scan agree on it, in the first pass and past a cutoff.
+    #[test]
+    fn a_free_column_inside_its_box_flips_across_half_of_it() {
+        let mut builder = builder::Builder::new();
+        let open = core_domain::Endpoint::Free;
+        let columns = [(); 2].map(|()| {
+            let bounds = column::Bounds::steered(open, open).unwrap();
+            builder.steered(bounds, column::Steering::BOTH).unwrap()
+        });
+        let terms = fixture::terms(columns.map(|column| (column, 1)));
+        builder.row(terms.clone(), fixture::between(0, 10)).unwrap();
+        let (builder, _) = builder.objective(terms).unwrap();
+        let model = builder.build();
+        let mut state = state::State::slack(&model, &scale::Scaling::new(&model));
+        let inside = slot::Var::from(columns[0]);
+        state.placement().rest_free(inside).unwrap();
+        let side = partition::Status::Lower;
+        let onside = slot::Var::from(columns[1]);
+        state.placement().rest(onside, side).unwrap();
+
+        let mut row = scattered::Scattered::new(3);
+        for column in columns {
+            let alpha = match state.partition().status(slot::Var::from(column)).unwrap() {
+                partition::Status::Upper => -1.0,
+                _ => 1.0,
+            };
+            state.set_reduced(slot::Var::from(column), alpha).unwrap();
+            row.add(slot::Var::from(column), alpha, scattered::Mode::Sparse)
+                .unwrap();
+        }
+        let mut dense = row.clone();
+        dense.tidy();
+        let limits = ratio::Limits::of(
+            recovery::Attempt::First,
+            1e-7,
+            &policy::Feasibility::default(),
+            ratio::Relaxation::Harris,
+        );
+        for row in [&row, &dense] {
+            for above in [false, true] {
+                let mut breakpoints = breakpoint::Breakpoints::default();
+                if above {
+                    breakpoints
+                        .collect_above(row, &state, 1.0, limits, 0.5)
+                        .unwrap();
+                } else {
+                    breakpoints.collect(row, &state, 1.0, limits).unwrap();
+                }
+                assert_eq!(breakpoints.candidates().len(), 2);
+                for candidate in breakpoints.candidates() {
+                    let across = state.flip_delta(candidate.var()).unwrap().abs();
+                    assert_eq!(candidate.lowering(), across);
+                }
+                let of = |column| {
+                    let var = slot::Var::from(column);
+                    let mut all = breakpoints.candidates().iter();
+                    all.find(|candidate| candidate.var() == var)
+                        .unwrap()
+                        .lowering()
+                };
+                assert_eq!(2.0 * of(columns[0]), of(columns[1]));
+            }
         }
     }
 

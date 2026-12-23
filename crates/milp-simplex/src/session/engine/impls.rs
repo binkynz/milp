@@ -2,7 +2,7 @@
 
 use milp_exact::value;
 
-use crate::basis::{self as shared_basis, unscaled, verification};
+use crate::basis::{self as shared_basis, sharpness, unscaled, verification};
 use crate::bound::vertex;
 use crate::cert;
 use crate::counter::diagnostics as counter_diag;
@@ -111,6 +111,20 @@ impl super::SimplexEngine for dual::Dual {
             (ctx.state, ctx.scaling, ctx.counters),
             exponent,
             cutoff,
+            ctx.cancel,
+        )
+    }
+
+    fn sharpen(
+        &mut self,
+        ctx: &mut super::EngineCtx<'_>,
+        doubt: sharpness::Doubt,
+    ) -> Result<dual::StartOutcome, session::InvariantError> {
+        dual::Dual::sharpen(
+            self,
+            ctx.basis,
+            (ctx.state, ctx.scaling, ctx.counters),
+            doubt,
             ctx.cancel,
         )
     }
@@ -239,6 +253,24 @@ impl super::SimplexEngine for primal::Primal {
             },
             exponent,
             ctx.clock,
+        )
+    }
+
+    fn sharpen(
+        &mut self,
+        ctx: &mut super::EngineCtx<'_>,
+        _doubt: sharpness::Doubt,
+    ) -> Result<dual::StartOutcome, session::InvariantError> {
+        primal::Primal::sharpen(
+            self,
+            ctx.basis,
+            ctx.state,
+            primal::RunEnv {
+                model: ctx.model,
+                scaling: ctx.scaling,
+                counters: ctx.counters,
+                cancel: ctx.cancel,
+            },
         )
     }
 
@@ -407,6 +439,18 @@ impl super::SimplexEngine for SiftingDriver<'_> {
             super::SimplexEngine::retry(self.dual, ctx, exponent, cutoff)
         } else {
             super::SimplexEngine::retry(self.primal, ctx, exponent, cutoff)
+        }
+    }
+
+    fn sharpen(
+        &mut self,
+        ctx: &mut super::EngineCtx<'_>,
+        doubt: sharpness::Doubt,
+    ) -> Result<dual::StartOutcome, session::InvariantError> {
+        if self.uses_dual_terminal() {
+            super::SimplexEngine::sharpen(self.dual, ctx, doubt)
+        } else {
+            super::SimplexEngine::sharpen(self.primal, ctx, doubt)
         }
     }
 

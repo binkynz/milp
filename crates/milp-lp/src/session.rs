@@ -71,13 +71,17 @@ pub type RationalRowSpec = (
 
 impl ExactLpSession {
     /// Constructs a session from pre-scaled mirror components and simplex policy.
+    ///
+    /// Every final basis is verified exactly here, so the policy's
+    /// [`simplex_policy::Sharpness`] is always turned on.
     pub fn from_parts(
         prime_bounds: Vec<(Option<i64>, Option<i64>)>,
         rows: Vec<crate::MirrorRow>,
         objective: crate::MirrorObjective,
         col_scales: Vec<number::Rational>,
-        policy: simplex_policy::SimplexPolicy,
+        mut policy: simplex_policy::SimplexPolicy,
     ) -> Result<Self, crate::LpError> {
+        policy.sharpness = simplex_policy::Sharpness::On;
         let (sess, col_ids, row_ids) =
             model::rebuild_simplex_session(&prime_bounds, &rows, &objective, policy)?;
         let model = SessionModel::new(col_ids, row_ids, prime_bounds, rows, objective, col_scales);

@@ -18,6 +18,37 @@ impl breakpoint::Breakpoints {
         &mut self,
         row: &scattered::Scattered<slot::Var>,
         state: &state::State,
+        step: (f64, ratio::Limits),
+        filter: &mut super::Filter,
+    ) -> Result<(), session::InvariantError> {
+        let from = self.candidates.len();
+        self.scan_row::<MODE>(row, state, step, filter)?;
+        self.narrow_free(from, state)
+    }
+
+    // Gives the candidates collected since `from` that rest inside a free box the width a flip
+    // moves them across: to the stand-in ahead, not from one stand-in to the other.
+    pub(super) fn narrow_free(
+        &mut self,
+        from: usize,
+        state: &state::State,
+    ) -> Result<(), session::InvariantError> {
+        if !state.domain().has_free_steered() {
+            return Ok(());
+        }
+        for candidate in self.candidates.iter_mut().skip(from) {
+            let value = state.primal().value(candidate.var)?;
+            if state.domain().is_free_interior(candidate.var, value) {
+                candidate.width = state.flip_delta(candidate.var)?.abs();
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_row<const MODE: u8>(
+        &mut self,
+        row: &scattered::Scattered<slot::Var>,
+        state: &state::State,
         (direction, limits): (f64, ratio::Limits),
         filter: &mut super::Filter,
     ) -> Result<(), session::InvariantError> {

@@ -17,11 +17,35 @@ pub type RowMultipliers<'e> = &'e [(row::Id, bound::Multiplier)];
 /// How the terminal iterate's primal vertex was confirmed in exact arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VertexConfirmation {
-    /// Exact vertex confirmation succeeded against all model bounds.
+    /// No bound was found violated beyond the vertex tolerance. A narrow-scaled LP is taken on its
+    /// feasibility tolerances without the exact check, so this does not prove the objective.
     Confirmed,
     /// Exact vertex confirmation failed (`Fit::Outside`), and the solve settled on an outward
     /// steering stand-in; primal feasibility is not yet proven.
     SteeredSurrogate,
+}
+
+// A sum of products carried with the rounding of every product and partial sum, which is itself
+// carried with its own.
+#[derive(Clone, Copy, Debug, Default)]
+struct Compensated {
+    sum: f64,
+    lost: f64,
+    rest: f64,
+}
+
+impl Compensated {
+    fn add(&mut self, cost: f64, value: f64) {
+        let term = cost * value;
+        let mut partial = 0.0_f64;
+        util::neumaier_add(&mut self.sum, &mut partial, term);
+        util::neumaier_add(&mut self.lost, &mut self.rest, partial);
+        util::neumaier_add(&mut self.lost, &mut self.rest, cost.mul_add(value, -term));
+    }
+
+    fn sum(&self) -> f64 {
+        (self.sum + self.lost) + self.rest
+    }
 }
 
 /// Read-only view over the terminal iterate produced by [`session::Session::solve`] when
@@ -78,17 +102,12 @@ impl<'e> View<'e> {
 
         // Terms near a stand-in cancelled down to a sum below their own last units: add them again
         // with every product and partial sum carrying its rounding error.
-        let (mut sum, mut lost) = (0.0_f64, 0.0_f64);
+        let mut total = Compensated::default();
         for &(var, cost) in terms {
-            let (cost, value) = (
-                cost as f64,
-                state.primal().value(var)? * scaling.column_factor(var),
-            );
-            let term = cost * value;
-            util::neumaier_add(&mut sum, &mut lost, term);
-            lost += cost.mul_add(value, -term);
+            let value = state.primal().value(var)? * scaling.column_factor(var);
+            total.add(cost as f64, value);
         }
-        Ok(sum + lost)
+        Ok(total.sum())
     }
 
     /// Evaluates (and caches for this optimum) the exact safe dual lower bound.
@@ -528,5 +547,20 @@ impl<'e> Iterate<'e> {
         kept.sort_by_key(|&(var, _)| var);
 
         Some(kept.into_iter().map(|(_, w)| w).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // The partial sums lose 2^52, then 1/4 beside it, and 2^52 cancels again.
+    #[test]
+    fn an_objective_keeps_what_its_lost_parts_lose() {
+        let big = 2.0_f64.powi(105);
+        let half = 2.0_f64.powi(52);
+        let mut total = super::Compensated::default();
+        for value in [big, half, 0.25, -half, -big] {
+            total.add(1.0, value);
+        }
+        assert_eq!(total.sum(), 0.25);
     }
 }

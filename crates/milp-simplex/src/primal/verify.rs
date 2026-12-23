@@ -56,6 +56,45 @@ impl super::Primal {
         Ok(dual::StartOutcome::Started)
     }
 
+    /// Goes on from an accepted optimum, unperturbed, under the strict tolerances the basis now
+    /// holds, back in phase one if they leave a basic infeasible.
+    pub(crate) fn sharpen(
+        &mut self,
+        basis: &mut basis::Basis,
+        state: &mut state::State,
+        mut env: super::RunEnv<'_>,
+    ) -> Result<dual::StartOutcome, session::InvariantError> {
+        let primal_tol = basis.tolerances().numerical.feasibility.primal;
+        self.core.perturbation.disable_for_polish();
+        self.core.expand.reset(primal_tol);
+        if self
+            .refactor_clean_for_vertex(basis, state, &mut env)?
+            .is_some()
+        {
+            return Ok(dual::StartOutcome::Cancelled);
+        }
+        basis.refine_primals(env.scaling, state)?;
+        basis.recompute_duals(state, env.scaling)?;
+        let allowance = self.verify.strictness.allowance(primal_tol);
+        if self
+            .core
+            .phase
+            .rebuild_from_primal(env.model, state, allowance)?
+        {
+            self.core.phase.price_phase1(
+                basis,
+                env.scaling,
+                state,
+                partition::scope::ColumnScope::All,
+            )?;
+        }
+        self.stall.reset_phase_counters(self.core.phase.mode());
+        self.core
+            .pricing
+            .invalidate_shortlist(state.partition().vars());
+        Ok(dual::StartOutcome::Started)
+    }
+
     pub(crate) fn unconfirmed(
         &mut self,
         basis: &mut basis::Basis,

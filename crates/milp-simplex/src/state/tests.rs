@@ -1,9 +1,10 @@
 //! Unit tests for simplex state consistency and pricing updates.
 
+use milp_core::domain as core_domain;
 use milp_core::index::Key as _;
 
 use crate::model::{
-    self, {builder, fixture},
+    self, {builder, column, fixture},
 };
 use crate::sparse::scattered;
 use crate::state::{self, cost, domain, partition, primal};
@@ -951,4 +952,60 @@ fn nonbasic_structurals_stay_exact_across_slack_crash_and_restored() {
         restored.nonbasic_structurals_slice(),
         &[var(0), var(2), var(4)]
     );
+}
+
+// Two fully free columns resting at zero in one row.
+fn free_pair() -> state::State {
+    let mut builder = builder::Builder::new();
+    let open = core_domain::Endpoint::Free;
+    let columns = [(); 2].map(|()| {
+        let bounds = column::Bounds::steered(open, open).unwrap();
+        builder.steered(bounds, column::Steering::BOTH).unwrap()
+    });
+    builder
+        .row(
+            fixture::terms(columns.map(|column| (column, 1))),
+            fixture::between(0, 2),
+        )
+        .unwrap();
+    let (builder, _) = builder
+        .objective(fixture::terms([(columns[0], 1)]))
+        .unwrap();
+    let model = builder.build();
+    let mut state = state::State::slack(&model, &scale::Scaling::new(&model));
+    for slot in 0..2 {
+        state.placement().rest_free(var(slot)).unwrap();
+    }
+    state
+}
+
+#[test]
+fn a_value_that_is_not_a_number_moves_no_free_column() {
+    let mut state = free_pair();
+    state.set_reduced(var(0), f64::NAN).unwrap();
+    state.set_reduced(var(1), 1.0).unwrap();
+    assert_eq!(state.placement().leave_free(1e-7).unwrap(), 1);
+    assert_eq!(state.primal().value(var(0)).unwrap(), 0.0);
+    assert_ne!(state.primal().value(var(1)).unwrap(), 0.0);
+
+    for side in [partition::Status::Lower, partition::Status::Upper] {
+        let mut state = free_pair();
+        for slot in 0..2 {
+            state
+                .placement()
+                .set_side_preserving_value(var(slot), side)
+                .unwrap();
+        }
+        let mut row = scattered::Scattered::new(3);
+        row.add(var(0), f64::NAN, scattered::Mode::Sparse).unwrap();
+        state.placement().turn_free(&row, 1.0).unwrap();
+        assert_eq!(state.partition().status(var(0)).unwrap(), side);
+    }
+}
+
+#[test]
+fn a_basic_is_not_rested_at_zero() {
+    let mut state = free_pair();
+    let basic = state.partition().basic_at(slot::Position::from_slot(0));
+    assert!(state.placement().rest_free(basic.unwrap()).is_err());
 }

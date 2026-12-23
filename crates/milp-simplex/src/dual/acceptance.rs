@@ -25,6 +25,7 @@ pub(crate) struct Acceptance {
     rounds: u32,
     limit: u32,
     cleanup: cleanup::Progress,
+    pending: bool,
     // How the last optimum was accepted; a measurement only.
     branch: Branch,
 }
@@ -35,6 +36,7 @@ impl Acceptance {
             rounds: 0,
             limit,
             cleanup: cleanup::Progress::default(),
+            pending: false,
             branch: Branch::Full,
         }
     }
@@ -42,7 +44,13 @@ impl Acceptance {
     pub(crate) fn begin(&mut self) {
         self.rounds = 0;
         self.cleanup = cleanup::Progress::default();
+        self.pending = false;
         self.branch = Branch::Full;
+    }
+
+    // Has the next acceptance clean up by primal pivots, whether or not a perturbation stands.
+    pub(crate) fn clean_next(&mut self) {
+        self.pending = true;
     }
 
     pub(crate) fn branch(&self) -> Branch {
@@ -77,7 +85,7 @@ impl Acceptance {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<Verdict, session::InvariantError> {
-        if self.cleanup.is_active() {
+        if self.cleanup.is_active() || std::mem::take(&mut self.pending) {
             return Ok(
                 match cleanup::solve(
                     &mut basis,

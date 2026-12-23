@@ -279,6 +279,7 @@ impl breakpoint::Breakpoints {
         }
         if row.is_dense_dirty() {
             if self.try_scan_dense_fused(row, state, (direction, limits), &mut filter)? {
+                self.narrow_free(0, state)?;
                 return Ok(self.finish_bounded(filter));
             }
             row.tidy_dense();

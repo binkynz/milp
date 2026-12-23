@@ -6,7 +6,7 @@
 use milp_core::clock;
 use milp_core::index::Key as _;
 
-use crate::basis::{self, inverse, maintenance};
+use crate::basis::{self, inverse, maintenance, sharpness};
 use crate::dual::basis as dual_basis;
 use crate::dual::iteration;
 use crate::factor::policy as factor_policy;
@@ -34,6 +34,8 @@ pub(crate) struct Progress {
     active: bool,
     remaining: u32,
     degenerate_streak: u32,
+    // Pivots in a row that gained the objective nothing.
+    idle: u32,
 }
 
 impl Progress {
@@ -88,10 +90,12 @@ pub(crate) fn solve(
             active: true,
             remaining: scaling.rows().clamp(MIN_PIVOTS, MAX_PIVOTS),
             degenerate_streak: 0,
+            idle: 0,
         };
     }
+    let idle_gain = basis.shared.idle_gain(state)?;
     let tolerances = basis.tolerances();
-    let dual_tol = tolerances.numerical.feasibility.dual;
+    let mut dual_tol = tolerances.numerical.feasibility.dual;
     let primal_tol = tolerances.numerical.feasibility.primal;
 
     while progress.remaining > 0 {
@@ -101,6 +105,9 @@ pub(crate) fn solve(
         }
         if step.budget.poll_clock(clock) {
             return Ok(Outcome::Budget);
+        }
+        if progress.idle >= sharpness::PATIENCE && basis.shared.settle() {
+            dual_tol = basis.tolerances().numerical.feasibility.dual;
         }
         progress.remaining = progress.remaining.saturating_sub(1);
         let bland = progress.degenerate_streak >= BLAND_STREAK;
@@ -118,6 +125,17 @@ pub(crate) fn solve(
             (primal_tol, pivot_tol, bland),
         )?;
 
+        let step_length = match choice {
+            StepChoice::Unbounded => f64::INFINITY,
+            StepChoice::Flip(length) => length,
+            StepChoice::Pivot(leaving) => leaving.step,
+        };
+        progress.idle =
+            if idle_gain.is_some_and(|gain| entering.reduced.abs() * step_length <= gain) {
+                progress.idle.saturating_add(1)
+            } else {
+                0
+            };
         match choice {
             StepChoice::Unbounded => {
                 *progress = Progress::default();
@@ -160,6 +178,9 @@ pub(crate) fn solve(
         }
     }
 
+    if progress.idle >= sharpness::PATIENCE && basis.shared.settle() {
+        dual_tol = basis.tolerances().numerical.feasibility.dual;
+    }
     if find_entering(state, dual_tol, true)?.is_none() {
         *progress = Progress::default();
         return finish_verified(basis, (state, scaling, counters), (step, allowance, cancel));
@@ -449,7 +470,7 @@ mod tests {
     use milp_core::clock;
     use milp_core::index::Key as _;
 
-    use crate::basis;
+    use crate::basis::{self, sharpness};
     use crate::dual::basis as dual_basis;
     use crate::dual::cleanup;
     use crate::dual::iteration;
@@ -908,6 +929,70 @@ mod tests {
         assert_eq!(st.partition(), &partition_before);
     }
 
+    // Each of 100 columns gains 1 of 5·2^30 by its flip, far under the share that counts, where the
+    // pivots allowed are just as many as the patience, and where they are more.
+    #[test]
+    fn a_strict_tolerance_is_given_up_once_pivots_gain_nothing() {
+        for rows in [1, 100] {
+            let mut build = builder::Builder::new();
+            let large = build.column(fixture::bounds(5, 6)).unwrap();
+            let small: Vec<_> = (0..100)
+                .map(|_| build.column(fixture::bounds(0, 1)).unwrap())
+                .collect();
+            for _ in 0..rows {
+                let terms = fixture::terms(small.iter().map(|&column| (column, 1)));
+                build.row(terms, row::Range::AtMost(1_000)).unwrap();
+            }
+            let costs = small.iter().map(|&column| (column, -1));
+            let costs = fixture::terms(costs.chain([(large, 1 << 30)]));
+            let (build, _) = build.objective(costs).unwrap();
+            let model = Arc::new(build.build());
+            let scaling = scale::Scaling::new(&model);
+            let mut st = state::State::slack(&model, &scaling);
+            let mut defaults = policy::SimplexPolicy::default();
+            defaults.numerical.feasibility.dual = 1e-5;
+            let mut shared = basis::Basis::new(&scaling, defaults);
+            let mut pricing = pricing::Pricing::new(
+                (scaling.rows(), scaling.structurals()),
+                (defaults.pricing.devex, defaults.pricing.chuzr),
+            );
+            let mut counters = counter::Counters::default();
+            let mut dual = dual_basis::DualBasis::new(&mut shared, &mut pricing);
+            let factored = dual.refactor(&mut st, &scaling, &mut counters, None, None);
+            assert!(factored.unwrap().is_some());
+            dual.primal(&mut st, &scaling).unwrap();
+            let mut step = iteration::StepState {
+                ratio: ratio::Ratio::default(),
+                perturbation: perturbation::Perturbation::new(
+                    defaults.perturbation.mode,
+                    defaults.perturbation.raise,
+                ),
+                budget: basis::work::Budget::new(
+                    solve::Pivots::new(1_000),
+                    basis::work::Work::NONE,
+                ),
+                progress: iteration::Progress::new(),
+            };
+            assert!(dual.shared.sharpen(sharpness::Doubt::Dual));
+            let outcome = cleanup::solve(
+                &mut dual,
+                &mut step,
+                (&mut st, &scaling, &mut counters),
+                &mut cleanup::Progress::default(),
+                state::domain::Allowance::Loose(policy::Feasibility::default().primal),
+                None,
+                &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
+            );
+            assert_eq!(outcome.unwrap(), cleanup::Outcome::Optimal, "{rows}");
+            assert_eq!(
+                counters.search.flips,
+                u64::from(sharpness::PATIENCE),
+                "{rows}"
+            );
+            assert!(!shared.sharpen(sharpness::Doubt::Dual));
+        }
+    }
+
     #[test]
     fn cleanup_resets_progress_on_cancelled_and_trouble() {
         let mut build = builder::Builder::new();
@@ -940,6 +1025,7 @@ mod tests {
             active: true,
             remaining: 10,
             degenerate_streak: 3,
+            idle: 0,
         };
 
         // Clean Refactored keeps progress active and clears the degenerate streak.

@@ -283,6 +283,16 @@ impl Scaling {
         self.matrix.largest
     }
 
+    /// The largest scaled magnitude over the smallest nonzero one, the 1 of the logicals included:
+    /// how far one pivot can carry a violation.
+    pub(crate) fn spread(&self) -> f64 {
+        let entries = (0..self.matrix.by_row.count())
+            .filter_map(|row| self.matrix.by_row.line_slices(row))
+            .flat_map(|(_, values)| values);
+        let smallest = entries.fold(1.0_f64, |least, value| least.min(value.abs()));
+        self.matrix.largest / smallest
+    }
+
     pub(crate) fn by_column(&self) -> &sparse::Lines<slot::Row, f64> {
         &self.matrix.by_column
     }

@@ -385,7 +385,7 @@ impl super::Basis {
                                 &mut self.inverse,
                                 env.scaling,
                                 env.state,
-                                &self.tolerances,
+                                &self.tolerances.policy,
                                 (options.adjust, options.scope),
                             )?;
                             if refined != maintenance::Health::Residual {
@@ -432,7 +432,7 @@ impl super::Basis {
                     &mut self.inverse,
                     scaling,
                     state,
-                    self.tolerances.acceptance.solve_error,
+                    self.tolerances.policy.acceptance.solve_error,
                 )?;
                 (
                     maintenance::Health::of(maintenance::Residual::Within, solve),
@@ -440,27 +440,35 @@ impl super::Basis {
                 )
             }
             Attempt::CurrentDual(_) => {
-                recompute.check_duals(&mut self.inverse, scaling, state, &self.tolerances)?
+                recompute.check_duals(&mut self.inverse, scaling, state, &self.tolerances.policy)?
             }
             Attempt::Refactored(_)
                 if clean_routine && adjust == maintenance::NonbasicAdjust::FlipDualInfeasible =>
             {
                 (
-                    recompute.check_routine(&mut self.inverse, scaling, state, &self.tolerances)?,
+                    recompute.check_routine(
+                        &mut self.inverse,
+                        scaling,
+                        state,
+                        &self.tolerances.policy,
+                    )?,
                     0,
                 )
             }
             Attempt::Current(_) | Attempt::Refactored(_) | Attempt::Rechecked(_) => (
                 match adjust {
-                    maintenance::NonbasicAdjust::FlipDualInfeasible => {
-                        recompute.check(&mut self.inverse, scaling, state, &self.tolerances)?
-                    }
+                    maintenance::NonbasicAdjust::FlipDualInfeasible => recompute.check(
+                        &mut self.inverse,
+                        scaling,
+                        state,
+                        &self.tolerances.policy,
+                    )?,
                     maintenance::NonbasicAdjust::Preserve => recompute
                         .check_preserving_bounds_scoped(
                             &mut self.inverse,
                             scaling,
                             state,
-                            &self.tolerances,
+                            &self.tolerances.policy,
                             scope,
                         )?,
                 },

@@ -11,7 +11,7 @@ pub(super) mod impls;
 use milp_core::clock;
 use milp_exact::value;
 
-use crate::basis::{self as shared_basis, unscaled, verification};
+use crate::basis::{self as shared_basis, sharpness, unscaled, verification};
 use crate::bound::vertex;
 use crate::cert;
 use crate::counter::{self, diagnostics as counter_diag};
@@ -79,6 +79,13 @@ pub(super) trait SimplexEngine {
         ctx: &mut EngineCtx<'_>,
         exponent: i32,
         cutoff: Option<i64>,
+    ) -> Result<dual::StartOutcome, session::InvariantError>;
+
+    /// Goes on from the current basis under the tolerance [`shared_basis::Basis::sharpen`] took.
+    fn sharpen(
+        &mut self,
+        ctx: &mut EngineCtx<'_>,
+        doubt: sharpness::Doubt,
     ) -> Result<dual::StartOutcome, session::InvariantError>;
 
     fn uncertified(

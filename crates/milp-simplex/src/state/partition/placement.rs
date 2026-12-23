@@ -322,6 +322,11 @@ impl<'s> Placement<'s> {
 
     /// Rests a fully free nonbasic at zero, inside its box, where its reduced cost must stay zero.
     pub(crate) fn rest_free(&mut self, var: slot::Var) -> Result<(), session::InvariantError> {
+        if self.partition.is_basic(var)? {
+            return Err(session::InvariantError {
+                at: "state::rest_free on a basic",
+            });
+        }
         let before = self.primal.value(var)?;
         self.primal.set(var, 0.0)?;
         self.moved.record_nonbasic(var, before, 0.0);
@@ -329,7 +334,8 @@ impl<'s> Placement<'s> {
     }
 
     /// Turns every free nonbasic inside its box to the side from which a dual step along `row`
-    /// moves its reduced cost through zero, so that it blocks the step whichever way it moves.
+    /// moves its reduced cost through zero, so that it blocks the step whichever way it moves. An
+    /// entry that is not a number selects no side.
     pub(crate) fn turn_free(
         &mut self,
         row: &scattered::Scattered<slot::Var>,
@@ -338,6 +344,7 @@ impl<'s> Placement<'s> {
         for var in self.domain.free() {
             let alpha = row.value(var).unwrap_or(0.0);
             if alpha == 0.0
+                || alpha.is_nan()
                 || self.partition.is_basic(var)?
                 || !self.domain.is_free_interior(var, self.primal.value(var)?)
             {
@@ -354,12 +361,13 @@ impl<'s> Placement<'s> {
     }
 
     // Sends every free nonbasic inside its box whose d_j left zero beyond the tolerance to the
-    // stand-in its sign selects; returns how many moved.
+    // stand-in its sign selects; returns how many moved. A d_j that is not a number selects none.
     pub(crate) fn leave_free(&mut self, tolerance: f64) -> Result<u32, session::InvariantError> {
         let mut left: u32 = 0;
         for var in self.domain.free() {
             let (d, before) = (self.price.reduced(var)?, self.primal.value(var)?);
             if self.partition.is_basic(var)?
+                || d.is_nan()
                 || d.abs() <= tolerance
                 || !self.domain.is_free_interior(var, before)
             {

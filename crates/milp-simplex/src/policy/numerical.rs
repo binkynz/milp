@@ -157,6 +157,18 @@ impl Default for Feasibility {
     }
 }
 
+/// Controls whether a solve goes on from an optimum whose feasibility tolerances could hide a
+/// different objective, or an infeasible LP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Sharpness {
+    /// Accept every optimum within the feasibility tolerances, as steering needs no more.
+    #[default]
+    Off,
+    /// Refine an optimum in doubt and, if that does not settle it, pivot on under strict tolerances
+    /// on the side in doubt, for callers that verify the final basis exactly.
+    On,
+}
+
 /// Pivot-element magnitude schedule, growth multiplier, and row/column agreement thresholds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pivoting {
