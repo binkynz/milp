@@ -413,40 +413,100 @@ prop_compose! {
     }
 }
 
+fn options() -> impl Strategy<Value = milp_lp::LpOptions> {
+    let method = prop_oneof![
+        Just(milp_lp::LpMethod::Dual),
+        Just(milp_lp::LpMethod::Primal),
+        Just(milp_lp::LpMethod::Sifting),
+        Just(milp_lp::LpMethod::Auto),
+    ];
+    let scaling = prop_oneof![
+        Just(milp_lp::LpScaling::Equilibrated),
+        Just(milp_lp::LpScaling::None),
+    ];
+    (method, scaling).prop_map(|(method, scaling)| {
+        milp_lp::LpOptions::new()
+            .with_method(method)
+            .with_scaling(scaling)
+    })
+}
+
+/// Change made to a session between two solves.
+#[derive(Clone, Debug)]
+enum Edit {
+    Tighten {
+        col: prop::sample::Index,
+        side: milp_lp::Side,
+        value: Big,
+    },
+    /// Undoes the latest applied [`Edit::Tighten`] still standing.
+    Restore,
+}
+
+fn edit() -> impl Strategy<Value = Edit> {
+    let side = prop_oneof![Just(milp_lp::Side::Lower), Just(milp_lp::Side::Upper)];
+    let tighten =
+        (any::<prop::sample::Index>(), side, -2..=3_i64, 1..4_i64).prop_map(|(col, side, n, d)| {
+            Edit::Tighten {
+                col,
+                side,
+                value: rat(n, d),
+            }
+        });
+    prop_oneof![3 => tighten, 2 => Just(Edit::Restore)]
+}
+
 proptest! {
     #![proptest_config(milp_testkit::proptest_config(512))]
 
+    /// Every answer of one session holds, whichever engine and scaling each solve picks.
     #[test]
     fn reported_multipliers_hold_for_the_declared_model(
         mut model in declared(),
-        col in any::<prop::sample::Index>(),
-        cut in (-2..=3_i64, 1..4_i64),
+        first in options(),
+        steps in prop::collection::vec((edit(), options()), 1..6),
     ) {
         // Rows out of reach of their column bounds are refused at build.
         let Ok(mut session) = model.session() else { return Ok(()) };
-        let options = milp_lp::LpOptions::new();
         let mut clk = main_clock();
-        let mut solve = |session: &mut milp_lp::ExactLpSession, model: &Declared| {
-            session
-                .solve(&options, &mut clk)
-                .map_err(|err| format!("unexpected solve error: {err}"))
-                .and_then(|solution| model.check(&solution))
-        };
-        prop_assert_eq!(solve(&mut session, &model), Ok(()));
+        let mut solve =
+            |session: &mut milp_lp::ExactLpSession, model: &Declared, opts: &milp_lp::LpOptions| {
+                session
+                    .solve(opts, &mut clk)
+                    .map_err(|err| format!("unexpected solve error: {err}"))
+                    .and_then(|solution| model.check(&solution))
+            };
+        prop_assert_eq!(solve(&mut session, &model, &first), Ok(()));
 
-        let mark = session.mark();
-        let before = model.clone();
-        let j = col.index(model.cols.len());
-        let value = rat(cut.0, cut.1);
-        if session.tighten_bound(var(j), milp_lp::Side::Upper, &number(&value))
-            == Ok(milp_lp::Tightened::Applied)
-        {
-            if let Some(sides) = model.cols.get_mut(j) {
-                sides.1 = Some(value);
+        let mut standing = Vec::new();
+        for (edit, opts) in &steps {
+            match edit {
+                Edit::Tighten { col, side, value } => {
+                    let mark = session.mark();
+                    let j = col.index(model.cols.len());
+                    match session.tighten_bound(var(j), *side, &number(value)) {
+                        Ok(milp_lp::Tightened::Applied) => {}
+                        Ok(milp_lp::Tightened::Unchanged | milp_lp::Tightened::Empty)
+                        | Err(milp_lp::LpError::WidensBound { .. } | milp_lp::LpError::UnreachableRow) => continue,
+                        other => {
+                            return Err(proptest::test_runner::TestCaseError::fail(format!(
+                                "unexpected tighten_bound outcome: {other:?}"
+                            )));
+                        }
+                    }
+                    standing.push((mark, model.clone()));
+                    if let Some((lower, upper)) = model.cols.get_mut(j) {
+                        let bound = if *side == milp_lp::Side::Lower { lower } else { upper };
+                        *bound = Some(value.clone());
+                    }
+                }
+                Edit::Restore => {
+                    let Some((mark, before)) = standing.pop() else { continue };
+                    prop_assert_eq!(session.restore(mark), Ok(()));
+                    model = before;
+                }
             }
-            prop_assert_eq!(solve(&mut session, &model), Ok(()));
+            prop_assert_eq!(solve(&mut session, &model, opts), Ok(()));
         }
-        prop_assert_eq!(session.restore(mark), Ok(()));
-        prop_assert_eq!(solve(&mut session, &before), Ok(()));
     }
 }
