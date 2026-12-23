@@ -309,6 +309,59 @@ fn fused_sub_mul_wide(args: &WideArgs<'_>, out: &mut [u64]) -> usize {
     pos
 }
 
+/// Writes the low words of `x * k[0] - y * k[1]` and `y * k[2] - x * k[3]` over the common length
+/// into `out_x` and `out_y`, returning both signed carries.
+///
+/// Requires `x.len() == y.len() == out_x.len() == out_y.len()` and every `k[j] < 2^63`.
+/// Kept out of line and unrolled by two so the four coefficients stay in registers.
+#[inline(never)]
+fn cross_rows(
+    x: &[u64],
+    y: &[u64],
+    k: [u64; 4],
+    out_x: &mut [u64],
+    out_y: &mut [u64],
+) -> (i64, i64) {
+    debug_assert_eq!(x.len(), y.len());
+    debug_assert_eq!(x.len(), out_x.len());
+    debug_assert_eq!(x.len(), out_y.len());
+    let [k0, k1, k2, k3] = k.map(u128::from);
+    let mut carry_x = 0_i128;
+    let mut carry_y = 0_i128;
+    let mut step = |xi: u64, yi: u64, dx: &mut u64, dy: &mut u64| {
+        let x_u = u128::from(xi);
+        let y_u = u128::from(yi);
+        let acc_x = (x_u * k0) as i128 - (y_u * k1) as i128 + carry_x;
+        let acc_y = (y_u * k2) as i128 - (x_u * k3) as i128 + carry_y;
+        *dx = acc_x as u64;
+        *dy = acc_y as u64;
+        carry_x = acc_x >> 64;
+        carry_y = acc_y >> 64;
+    };
+    let (x_pairs, x_rest) = x.as_chunks::<2>();
+    let (y_pairs, y_rest) = y.as_chunks::<2>();
+    let (ox_pairs, ox_rest) = out_x.as_chunks_mut::<2>();
+    let (oy_pairs, oy_rest) = out_y.as_chunks_mut::<2>();
+    for ((([x0, x1], [y0, y1]), [dx0, dx1]), [dy0, dy1]) in x_pairs
+        .iter()
+        .zip(y_pairs)
+        .zip(ox_pairs.iter_mut())
+        .zip(oy_pairs.iter_mut())
+    {
+        step(*x0, *y0, dx0, dy0);
+        step(*x1, *y1, dx1, dy1);
+    }
+    for (((&xi, &yi), dx), dy) in x_rest
+        .iter()
+        .zip(y_rest)
+        .zip(ox_rest.iter_mut())
+        .zip(oy_rest.iter_mut())
+    {
+        step(xi, yi, dx, dy);
+    }
+    (carry_x as i64, carry_y as i64)
+}
+
 /// Writes both rows of `m` applied to `(a, b)` into `na` and `nb` as magnitudes, returning their
 /// trimmed limb lengths. Requires cofactors below `2^63`.
 #[inline(never)]
@@ -344,24 +397,9 @@ pub(super) fn lehmer_combine_pair(
     let tail_len = n - common;
     let na_hi = na_rest.get_mut(..tail_len).unwrap_or(&mut []);
     let nb_hi = nb_rest.get_mut(..tail_len).unwrap_or(&mut []);
-    let mut carry_a = 0_i64;
-    let mut carry_b = 0_i64;
+    let (mut carry_a, mut carry_b);
     if m.even {
-        for (((&ai, &bi), da), db) in a_lo
-            .iter()
-            .zip(b_lo)
-            .zip(na_lo.iter_mut())
-            .zip(nb_lo.iter_mut())
-        {
-            let a_u = u128::from(ai);
-            let b_u = u128::from(bi);
-            let acc_a = (a_u * ca_u) as i128 - (b_u * cb_u) as i128 + i128::from(carry_a);
-            let acc_b = (b_u * cd_u) as i128 - (a_u * cc_u) as i128 + i128::from(carry_b);
-            *da = acc_a as u64;
-            *db = acc_b as u64;
-            carry_a = (acc_a >> 64) as i64;
-            carry_b = (acc_b >> 64) as i64;
-        }
+        (carry_a, carry_b) = cross_rows(a_lo, b_lo, [m.a, m.b, m.d, m.c], na_lo, nb_lo);
         if !a_hi.is_empty() {
             for ((&ai, da), db) in a_hi.iter().zip(na_hi.iter_mut()).zip(nb_hi.iter_mut()) {
                 let a_u = u128::from(ai);
@@ -384,21 +422,7 @@ pub(super) fn lehmer_combine_pair(
             }
         }
     } else {
-        for (((&ai, &bi), da), db) in a_lo
-            .iter()
-            .zip(b_lo)
-            .zip(na_lo.iter_mut())
-            .zip(nb_lo.iter_mut())
-        {
-            let a_u = u128::from(ai);
-            let b_u = u128::from(bi);
-            let acc_a = (b_u * cb_u) as i128 - (a_u * ca_u) as i128 + i128::from(carry_a);
-            let acc_b = (a_u * cc_u) as i128 - (b_u * cd_u) as i128 + i128::from(carry_b);
-            *da = acc_a as u64;
-            *db = acc_b as u64;
-            carry_a = (acc_a >> 64) as i64;
-            carry_b = (acc_b >> 64) as i64;
-        }
+        (carry_a, carry_b) = cross_rows(b_lo, a_lo, [m.b, m.a, m.c, m.d], na_lo, nb_lo);
         if !a_hi.is_empty() {
             for ((&ai, da), db) in a_hi.iter().zip(na_hi.iter_mut()).zip(nb_hi.iter_mut()) {
                 let a_u = u128::from(ai);
