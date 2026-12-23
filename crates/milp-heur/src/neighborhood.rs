@@ -558,4 +558,133 @@ mod tests {
         .expect("dins short");
         assert!(dins_out.candidate.is_none());
     }
+
+    #[test]
+    fn rens_discovery_bounds_retries_and_uses_stop_on_first_while_present_only_rolls_back_soft() {
+        struct RecordingInfeasibleRunner {
+            calls: std::sync::Mutex<Vec<(usize, crate::submip::SubMipStopMode)>>,
+        }
+        impl crate::submip::SubSolveRunner for RecordingInfeasibleRunner {
+            fn solve_submip(
+                &self,
+                req: crate::submip::SubSolveRequest<'_>,
+                _cancel: Option<&clock::CancelToken>,
+                _clock: &mut clock::DetClock,
+            ) -> Result<crate::submip::SubMipOutcome, crate::HeurError> {
+                if let Ok(mut guard) = self.calls.lock() {
+                    guard.push((req.spec.fixed_integers.len(), req.spec.stop_mode));
+                }
+                Ok(crate::submip::SubMipOutcome {
+                    presolve_infeasible: true,
+                    ..crate::submip::SubMipOutcome::default()
+                })
+            }
+        }
+
+        // 16 binaries + 2 fractional binaries + 1 continuous variable so `total_ints == 18`.
+        let n = 16_usize;
+        let mut b = problem::builder::Builder::new();
+        let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        let f0 = b.add_binary().expect("f0");
+        let f1 = b.add_binary().expect("f1");
+        let mut cover: Vec<_> = xs.iter().map(|&c| (c, 1_i64)).collect();
+        cover.extend([(f0, 1_i64), (f1, 1_i64)]);
+        b.add_linear(
+            cover,
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cov");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            xs.iter()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from(i % 2).unwrap_or(0)))
+                .collect::<Vec<_>>(),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut heur_pol = policy::HeurPolicy::default();
+        heur_pol.submip.min_fixing_ratio_per_mille = policy::PerMille::const_clamped(500);
+        let lp_pol = policy::LpBridgePolicy::default();
+
+        // Case 1: discovery mode (`Absent`) -> `StopOnFirst`, bounded to 1 initial + 3 retries.
+        let mut rel_all_int = vec![1.0_f64; n];
+        rel_all_int.extend_from_slice(&[0.5, 0.5]);
+        let rel_disc = space::Relaxed::new(rel_all_int);
+        let disc_runner = RecordingInfeasibleRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let disc_ctx = super::SubMipContext {
+            shared_model: None,
+            root_prop: None,
+            structure: None,
+            warm_basis: None,
+            local_boxes: None,
+            active_slot: 0,
+            heur_policy: &heur_pol,
+            lp_policy: &lp_pol,
+            incumbent_state: milp_model::kernel::regime::IncumbentState::Absent,
+            sub_presolver: None,
+            sub_solver: Some(&disc_runner),
+        };
+        let _ = super::rens::run_rens_with_context(&km, &rel_disc, disc_ctx, None, &mut clk)
+            .expect("disc rens ok");
+        let disc_calls = disc_runner.calls.lock().expect("lock").clone();
+        assert_eq!(
+            disc_calls.len(),
+            4,
+            "1 initial + max 3 retries: {disc_calls:?}"
+        );
+        assert!(
+            disc_calls
+                .iter()
+                .all(|&(_, mode)| mode == crate::submip::SubMipStopMode::StopOnFirst)
+        );
+
+        // Case 2: present incumbent with speculative fractional rounding -> `ContinueImproving`,
+        // exactly 1 retry truncating back to `hard_fixed_len` (no halving past hard fixes).
+        let mut rel_spec = vec![1.0_f64; 4];
+        rel_spec.extend(std::iter::repeat_n(0.7, n - 4));
+        rel_spec.extend_from_slice(&[0.5, 0.5]);
+        let rel_pres = space::Relaxed::new(rel_spec);
+        let pres_runner = RecordingInfeasibleRunner {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let pres_ctx = super::SubMipContext {
+            shared_model: None,
+            root_prop: None,
+            structure: None,
+            warm_basis: None,
+            local_boxes: None,
+            active_slot: 0,
+            heur_policy: &heur_pol,
+            lp_policy: &lp_pol,
+            incumbent_state: milp_model::kernel::regime::IncumbentState::Present,
+            sub_presolver: None,
+            sub_solver: Some(&pres_runner),
+        };
+        let _ = super::rens::run_rens_with_context(&km, &rel_pres, pres_ctx, None, &mut clk)
+            .expect("present rens ok");
+        let pres_calls = pres_runner.calls.lock().expect("lock").clone();
+        assert_eq!(
+            pres_calls.len(),
+            2,
+            "1 initial + 1 hard-only rollback: {pres_calls:?}"
+        );
+        assert!(
+            pres_calls
+                .iter()
+                .all(|&(_, mode)| mode == crate::submip::SubMipStopMode::ContinueImproving)
+        );
+        let first_len = pres_calls.first().map_or(0, |&(l, _)| l);
+        let retry_len = pres_calls.get(1).map_or(0, |&(l, _)| l);
+        assert!(first_len > retry_len && retry_len == 4, "{pres_calls:?}");
+    }
 }

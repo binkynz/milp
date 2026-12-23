@@ -413,9 +413,13 @@ pub(super) fn dispatch_rule(
                         plunge.clock_mut(),
                     )?;
                     let _ = plunge.finish();
-                    if let Some(found) = unpack_rule_outcome(outcome, &mut skeletons) {
+                    // If the plunge dive already found a candidate or deferred integer skeletons,
+                    // hand them directly to the caller instead of launching a cold RENS sub-MIP.
+                    // `submip_reach` stays `NotRun` because no sub-MIP was launched.
+                    let found = unpack_rule_outcome(outcome, &mut skeletons);
+                    if found.is_some() || !skeletons.is_empty() {
                         return Ok(DispatchOutput {
-                            candidate: Some(found),
+                            candidate: found,
                             skeletons,
                             lock_fixing_partial,
                             submip_reach,
@@ -514,4 +518,114 @@ pub(super) fn dispatch_rule(
         lock_fixing_partial,
         submip_reach,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use milp_core::{clock, problem, space};
+    use milp_model::kernel::{model, regime, structure};
+    use milp_model::policy;
+
+    use crate::{self as heur, adapter::context, neighborhood, pool, submip};
+
+    struct CountingSubRunner {
+        calls: AtomicUsize,
+    }
+
+    impl submip::SubSolveRunner for CountingSubRunner {
+        fn solve_submip(
+            &self,
+            _req: submip::SubSolveRequest<'_>,
+            _cancel: Option<&clock::CancelToken>,
+            _clock: &mut clock::DetClock,
+        ) -> Result<submip::SubMipOutcome, heur::HeurError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(submip::SubMipOutcome::default())
+        }
+    }
+
+    #[test]
+    fn discovery_rens_returns_deferred_dive_skeletons_without_launching_submip() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let z = b.add_continuous(0_i64, 10_i64).expect("z");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64), (z, -1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 2_i64), (z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let rel = space::Relaxed::new(vec![0.5, 0.5, 0.0]);
+        let heur_pol = policy::HeurPolicy::default();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let cand_pool = pool::CandidatePool::new(4);
+        let runner = CountingSubRunner {
+            calls: AtomicUsize::new(0),
+        };
+        let budget_sub = clock::DetClock::work_units_to_sub_ticks(2_000_000);
+        let budget = policy::DetBudget::from_sub_ticks(budget_sub);
+        let input = heur::HeurRunInput::new(
+            heur::ExecutionStage::Root,
+            &km,
+            Some(&rel),
+            None,
+            &heur_pol,
+            budget,
+        );
+        let mut artifacts = context::SharedLpArtifacts::empty(regime::IncumbentState::Absent);
+        artifacts.defer_completion = true;
+        let sub_ctx = neighborhood::SubMipContext {
+            shared_model: None,
+            root_prop: None,
+            structure: Some(&st),
+            warm_basis: None,
+            local_boxes: None,
+            active_slot: 0,
+            heur_policy: &heur_pol,
+            lp_policy: &lp_pol,
+            incumbent_state: regime::IncumbentState::Absent,
+            sub_presolver: None,
+            sub_solver: Some(&runner),
+        };
+
+        let out = super::dispatch_rule(
+            super::DispatchArgs {
+                rule: heur::RuleFamily::Rens,
+                lp_policy: &lp_pol,
+                st: &st,
+                pool: &cand_pool,
+                input: &input,
+                artifacts,
+                sub_ctx,
+                inc_f64: None,
+                ctrl: context::RunControl {
+                    cancel: None,
+                    sub_presolver: None,
+                    sub_solver: Some(&runner),
+                },
+                frame_budget: Some(budget_sub),
+            },
+            &mut clk,
+        )
+        .expect("dispatch ok");
+
+        assert!(out.candidate.is_none());
+        assert!(!out.skeletons.is_empty());
+        assert_eq!(out.submip_reach, submip::SubMipReach::NotRun);
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
+    }
 }

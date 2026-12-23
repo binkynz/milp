@@ -335,7 +335,11 @@ pub(crate) fn run_rens_with_context(
         source: heur::CandidateSource::Rens,
         rule: Some(heur::RuleFamily::Rens),
         active_slot: ctx.active_slot,
-        stop_mode: submip::SubMipStopMode::ContinueImproving,
+        stop_mode: if discovery {
+            submip::SubMipStopMode::StopOnFirst
+        } else {
+            submip::SubMipStopMode::ContinueImproving
+        },
     };
 
     let submip_extras = ctx.extras(
@@ -357,7 +361,10 @@ pub(crate) fn run_rens_with_context(
     )?;
 
     let mut frac_mode = RensFractionalMode::Tighten;
-    let max_retries = if discovery { usize::MAX } else { 2_usize };
+    // In discovery mode, bound the relaxation ladder (`hard -> zero-cost -> open/half`).
+    // When an incumbent already exists, allow at most one rollback from speculative fractional
+    // rounding back to hard-integral fixings, avoiding wider sub-MIPs that near the full model.
+    let max_retries = if discovery { 3_usize } else { 1_usize };
     for _ in 0..max_retries {
         if out.candidate.is_some()
             || !out.presolve_infeasible
@@ -371,10 +378,8 @@ pub(crate) fn run_rens_with_context(
                 spec.fixed_integers.truncate(hard_fixed_len);
                 !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
             }
-            _ if discovery
-                && zero_cost_hard_len > 0
-                && spec.fixed_integers.len() > zero_cost_hard_len =>
-            {
+            _ if !discovery => false,
+            _ if zero_cost_hard_len > 0 && spec.fixed_integers.len() > zero_cost_hard_len => {
                 spec.fixed_integers.truncate(zero_cost_hard_len);
                 !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
             }
