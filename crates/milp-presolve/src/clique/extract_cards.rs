@@ -243,6 +243,11 @@ pub(super) fn literal_mask(members: &[kernel::structure::BinaryLiteral]) -> u64 
     mask
 }
 
+/// Finds the length of a clique in `kept` that subsumes `members`.
+///
+/// Requires `kept` to be appended in non-increasing `members.len()` order and each
+/// `lit_to_kept` list to store ascending `kept` indices so the search can stop at
+/// the first entry shorter than `members`.
 pub(super) fn find_subsuming_clique(
     members: &[kernel::structure::BinaryLiteral],
     cand_mask: u64,
@@ -273,7 +278,7 @@ pub(super) fn find_subsuming_clique(
         };
         let sup = &rec.members;
         if sup.len() < members.len() {
-            continue;
+            break;
         }
         clock.record(clock::CounterFamily::Detection, charge);
         if let Some(&sup_mask) = kept_masks.get(k_idx)

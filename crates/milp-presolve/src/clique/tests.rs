@@ -1719,3 +1719,130 @@ fn is_sorted_subset_covers_endpoint_and_binary_search_paths() {
     dense_miss.push(lit(81));
     assert!(!clique::extract_cards::is_sorted_subset(&dense_miss, &sup));
 }
+
+#[test]
+fn find_subsuming_clique_breaks_once_length_drops_below_candidate() {
+    let lit = |c: u32| kernel::structure::BinaryLiteral {
+        column: problem::column::Id::new(c),
+        polarity: kernel::structure::BinaryPolarity::One,
+    };
+    let mut kept = kernel::structure::CliqueTable::new();
+    let specs = [
+        vec![lit(0), lit(1), lit(2), lit(3), lit(4)],
+        vec![lit(0), lit(1), lit(2), lit(5)],
+        vec![lit(0), lit(1), lit(6), lit(7)],
+        vec![lit(0), lit(8), lit(9)],
+        vec![lit(0), lit(10)],
+    ];
+    let mut kept_masks = Vec::with_capacity(specs.len());
+    let mut lit_to_kept: Vec<Vec<usize>> = vec![Vec::new(); 32];
+    for members in &specs {
+        let mask = clique::extract_cards::literal_mask(members);
+        let idx = kept.insert(kernel::structure::CliqueRecord {
+            members: members.clone(),
+            sense: kernel::structure::CliqueSense::AtMostOne,
+            support: None,
+            validity: kernel::structure::global_validity(),
+        });
+        kept_masks.push(mask);
+        for &m in members {
+            if let Some(list) = lit_to_kept.get_mut(fix::literal_node_id(m) as usize) {
+                list.push(idx);
+            }
+        }
+    }
+    // Register extra literals so every literal in `cand_miss` shares the full list `[0, 1, 2, 3, 4]`.
+    for extra in [lit(11), lit(12), lit(13)] {
+        if let Some(list) = lit_to_kept.get_mut(fix::literal_node_id(extra) as usize) {
+            *list = vec![0, 1, 2, 3, 4];
+        }
+    }
+
+    let cand_miss = vec![lit(0), lit(11), lit(12), lit(13)];
+    let mut clk = test_clock();
+    let res_miss = clique::extract_cards::find_subsuming_clique(
+        &cand_miss,
+        clique::extract_cards::literal_mask(&cand_miss),
+        kept.records(),
+        &kept_masks,
+        &lit_to_kept,
+        None,
+        &mut clk,
+    );
+    assert_eq!(res_miss, None);
+
+    let mut expected_clk = test_clock();
+    for _ in 0..3 {
+        expected_clk.record(clock::CounterFamily::Detection, 1);
+    }
+    assert_eq!(clk.spent_sub_ticks(), expected_clk.spent_sub_ticks());
+
+    let cand_hit_len4 = vec![lit(0), lit(1), lit(6), lit(7)];
+    let mut clk_hit4 = test_clock();
+    assert_eq!(
+        clique::extract_cards::find_subsuming_clique(
+            &cand_hit_len4,
+            clique::extract_cards::literal_mask(&cand_hit_len4),
+            kept.records(),
+            &kept_masks,
+            &lit_to_kept,
+            None,
+            &mut clk_hit4,
+        ),
+        Some(4)
+    );
+
+    let cand_hit_len5 = vec![lit(0), lit(2), lit(4)];
+    let mut clk_hit5 = test_clock();
+    assert_eq!(
+        clique::extract_cards::find_subsuming_clique(
+            &cand_hit_len5,
+            clique::extract_cards::literal_mask(&cand_hit_len5),
+            kept.records(),
+            &kept_masks,
+            &lit_to_kept,
+            None,
+            &mut clk_hit5,
+        ),
+        Some(5)
+    );
+
+    let cand_hit_len3 = vec![lit(0), lit(8), lit(9)];
+    let mut clk_hit3 = test_clock();
+    assert_eq!(
+        clique::extract_cards::find_subsuming_clique(
+            &cand_hit_len3,
+            clique::extract_cards::literal_mask(&cand_hit_len3),
+            kept.records(),
+            &kept_masks,
+            &lit_to_kept,
+            None,
+            &mut clk_hit3,
+        ),
+        Some(3)
+    );
+
+    // An unsorted candidate list `[3, 1]` on every literal confirms early termination stops at
+    // index 3 (len 3 < 4) instead of skipping to index 1 (len 4, which subsumes `cand_stop`).
+    let mut unsorted_lists = lit_to_kept;
+    for l in [lit(0), lit(1), lit(2), lit(5)] {
+        if let Some(list) = unsorted_lists.get_mut(fix::literal_node_id(l) as usize) {
+            *list = vec![3, 1];
+        }
+    }
+    let cand_stop = vec![lit(0), lit(1), lit(2), lit(5)];
+    let mut clk_stop = test_clock();
+    assert_eq!(
+        clique::extract_cards::find_subsuming_clique(
+            &cand_stop,
+            clique::extract_cards::literal_mask(&cand_stop),
+            kept.records(),
+            &kept_masks,
+            &unsorted_lists,
+            None,
+            &mut clk_stop,
+        ),
+        None
+    );
+    assert_eq!(clk_stop.spent_sub_ticks(), 0);
+}

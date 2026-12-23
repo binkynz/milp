@@ -94,6 +94,7 @@ fn extract_dedup_cliques(
 
     // Subsumption filter: keep maximal packing/partitioning cliques deterministically,
     // breaking same-length ties in favor of `ExactlyOne` over `AtMostOne`.
+    // `find_subsuming_clique` relies on this non-increasing length order for early exit.
     raw_cliques.sort_by(|a, b| {
         b.members
             .len()
@@ -166,6 +167,12 @@ fn extract_dedup_cliques(
                     "clique literal node id must fit within lit_to_kept"
                 );
                 if let Some(list) = lit_to_kept.get_mut(node_id) {
+                    debug_assert!(
+                        list.last()
+                            .and_then(|&prev_idx| cliques.records().get(prev_idx))
+                            .is_none_or(|prev| prev.members.len() >= inserted.members.len()),
+                        "lit_to_kept must stay ordered by non-increasing clique length"
+                    );
                     list.push(clique_idx);
                 }
             }
