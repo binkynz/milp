@@ -1868,4 +1868,44 @@ mod tests {
                 .contains(&trail::Literal::lower(x1, 4))
         );
     }
+
+    #[test]
+    fn resolve_1uip_selects_deepest_falsified_literal_when_none_is_at_current_depth() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let mut tr = trail::Trail::from_model(&km);
+        tr.push_decision(trail::Literal::upper(x0, 0)).unwrap();
+        tr.push_decision(trail::Literal::upper(x1, 0)).unwrap();
+        tr.push_decision(trail::Literal::upper(x2, 0)).unwrap();
+        assert_eq!(tr.depth(), 3);
+
+        // x0 is falsified at depth 1 and x1 at depth 2; neither is at current_depth (3).
+        let conflict_lits = vec![trail::Literal::lower(x0, 1), trail::Literal::lower(x1, 1)];
+        let store = conflict::ConflictStore::with_limits(16, 8);
+        let mut work_ops = 0_u64;
+        let learned = store
+            .resolve_1uip(
+                &conflict_lits,
+                &km,
+                &tr,
+                |_col, _side, _applied, _reason| None,
+                &mut work_ops,
+            )
+            .expect("should select deepest falsified literal");
+        assert_eq!(learned.asserting, trail::Literal::lower(x1, 1));
+        assert_eq!(learned.backtrack_level, 1);
+        assert_eq!(learned.lbd, 2);
+    }
 }

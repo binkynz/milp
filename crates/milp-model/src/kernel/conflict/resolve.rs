@@ -174,7 +174,23 @@ impl super::ConflictStore {
             }
         }
 
-        let asserting_pos = depths.iter().position(|&d| d == current_depth).unwrap_or(0);
+        if depths.is_empty() || depths.len() != resolvent.len() {
+            return None;
+        }
+        let asserting_pos = depths
+            .iter()
+            .position(|&d| d == current_depth)
+            .unwrap_or_else(|| {
+                let mut best_pos = 0_usize;
+                let mut best_depth = 0_u32;
+                for (idx, &d) in depths.iter().enumerate() {
+                    if d > best_depth {
+                        best_depth = d;
+                        best_pos = idx;
+                    }
+                }
+                best_pos
+            });
         if asserting_pos > 0 && asserting_pos < resolvent.len() {
             resolvent.swap(0, asserting_pos);
             depths.swap(0, asserting_pos);

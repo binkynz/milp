@@ -61,22 +61,22 @@ impl super::WatchArena {
         boxes: &[trail::ColBox],
         active: Option<(super::WatchTrigger, usize)>,
         clock: &mut clock::DetClock,
-    ) -> super::ClauseStep {
+    ) -> Result<super::ClauseStep, invariant::Error> {
         let Some(hdr) = self.headers.get(slot).copied() else {
-            return super::ClauseStep::Resolved;
+            return Ok(super::ClauseStep::Resolved);
         };
         if hdr.state != super::ClauseState::Live {
-            return super::ClauseStep::Resolved;
+            return Ok(super::ClauseStep::Resolved);
         }
         let start = usize::try_from(hdr.offset).unwrap_or(usize::MAX);
         let end = start.saturating_add(usize::from(hdr.len));
         let Some(slice) = self.lits.get(start..end) else {
-            return super::ClauseStep::Resolved;
+            return Ok(super::ClauseStep::Resolved);
         };
         let mut w0 = usize::from(hdr.watch0);
         let w1 = usize::from(hdr.watch1);
         let (Some(&(mut lit0)), Some(&(mut lit1))) = (slice.get(w0), slice.get(w1)) else {
-            return super::ClauseStep::Resolved;
+            return Ok(super::ClauseStep::Resolved);
         };
         let is_sat = |lit: trail::Literal| {
             boxes
@@ -89,12 +89,12 @@ impl super::WatchArena {
                 .is_some_and(|&b| lit.falsified_by(b))
         };
         if is_sat(lit0) || is_sat(lit1) {
-            return super::ClauseStep::Resolved;
+            return Ok(super::ClauseStep::Resolved);
         }
         let f0 = is_fal(lit0);
         let f1 = is_fal(lit1);
         if !f0 && !f1 {
-            return super::ClauseStep::Resolved;
+            return Ok(super::ClauseStep::Resolved);
         }
         clock.record(
             clock::CounterFamily::Propagation,
@@ -148,10 +148,23 @@ impl super::WatchArena {
             }
         }
 
-        let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
-        if let Some((old0, new0, new_w0)) = swap0 {
+        let slot_u32 = u32::try_from(slot)
+            .map_err(|_| invariant::Error::new(&"conflict_watch::step_clause_watches::slot"))?;
+        let new_w0_u16 = match swap0 {
+            Some((_, _, new_w0)) => Some(u16::try_from(new_w0).map_err(|_| {
+                invariant::Error::new(&"conflict_watch::step_clause_watches::watch0")
+            })?),
+            None => None,
+        };
+        let new_w1_u16 = match swap1 {
+            Some((_, _, new_w1)) => Some(u16::try_from(new_w1).map_err(|_| {
+                invariant::Error::new(&"conflict_watch::step_clause_watches::watch1")
+            })?),
+            None => None,
+        };
+        if let (Some((old0, new0, _)), Some(w0_u16)) = (swap0, new_w0_u16) {
             if let Some(h_mut) = self.headers.get_mut(slot) {
-                h_mut.watch0 = u16::try_from(new_w0).unwrap_or(0);
+                h_mut.watch0 = w0_u16;
             }
             self.remove_watch_in_place(old0, slot_u32, active);
             self.add_watch(
@@ -162,9 +175,9 @@ impl super::WatchArena {
                 },
             );
         }
-        if let Some((old1, new1, new_w1)) = swap1 {
+        if let (Some((old1, new1, _)), Some(w1_u16)) = (swap1, new_w1_u16) {
             if let Some(h_mut) = self.headers.get_mut(slot) {
-                h_mut.watch1 = u16::try_from(new_w1).unwrap_or(1);
+                h_mut.watch1 = w1_u16;
             }
             self.remove_watch_in_place(old1, slot_u32, active);
             self.add_watch(
@@ -176,7 +189,7 @@ impl super::WatchArena {
             );
         }
 
-        outcome.unwrap_or(super::ClauseStep::Resolved)
+        Ok(outcome.unwrap_or(super::ClauseStep::Resolved))
     }
 
     pub(super) fn slot_of_id(&self, id: trail::ClauseId) -> Option<usize> {

@@ -8,7 +8,7 @@
 //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
-use milp_core::{domain, problem};
+use milp_core::{domain, problem, util};
 use milp_exact::integer;
 
 use super as math;
@@ -86,34 +86,13 @@ impl RowMath {
     /// Exact integer floor `floor(numerator / denominator)` for `denominator != 0`.
     #[must_use]
     pub fn floor_div(numerator: i128, denominator: i128) -> Option<i128> {
-        if denominator == 0 {
-            return None;
-        }
-        if denominator > 0 {
-            numerator.checked_div_euclid(denominator)
-        } else {
-            numerator
-                .checked_neg()?
-                .checked_div_euclid(denominator.checked_neg()?)
-        }
+        util::floor_div_i128(numerator, denominator)
     }
 
     /// Exact integer ceiling `ceil(numerator / denominator)` for `denominator != 0`.
     #[must_use]
     pub fn ceil_div(numerator: i128, denominator: i128) -> Option<i128> {
-        if denominator == 0 {
-            return None;
-        }
-        if denominator > 0 {
-            numerator
-                .checked_neg()?
-                .checked_div_euclid(denominator)?
-                .checked_neg()
-        } else {
-            numerator
-                .checked_div_euclid(denominator.checked_neg()?)?
-                .checked_neg()
-        }
+        util::ceil_div_i128(numerator, denominator)
     }
 
     /// Returns true if column `idx` is an integer with `[l, l + 1]` unit domain.
@@ -747,5 +726,27 @@ mod tests {
             ),
             super::ScaleResult::Unchanged
         );
+    }
+
+    #[test]
+    fn floor_and_ceil_div_handle_i128_min_extremes() {
+        assert_eq!(
+            super::RowMath::floor_div(i128::MIN, -2),
+            Some(1_i128 << 126)
+        );
+        assert_eq!(
+            super::RowMath::ceil_div(i128::MIN, 2),
+            Some(-(1_i128 << 126))
+        );
+        assert_eq!(super::RowMath::floor_div(i128::MIN, i128::MIN), Some(1));
+        assert_eq!(super::RowMath::ceil_div(i128::MIN, i128::MIN), Some(1));
+        assert_eq!(super::RowMath::floor_div(1, i128::MIN), Some(-1));
+        assert_eq!(super::RowMath::ceil_div(1, i128::MIN), Some(0));
+        assert_eq!(super::RowMath::floor_div(-1, i128::MIN), Some(0));
+        assert_eq!(super::RowMath::ceil_div(-1, i128::MIN), Some(1));
+        assert_eq!(super::RowMath::floor_div(i128::MAX, i128::MIN), Some(-1));
+        assert_eq!(super::RowMath::ceil_div(i128::MAX, i128::MIN), Some(0));
+        assert_eq!(super::RowMath::floor_div(i128::MIN, -1), None);
+        assert_eq!(super::RowMath::ceil_div(i128::MIN, -1), None);
     }
 }

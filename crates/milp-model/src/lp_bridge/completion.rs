@@ -333,29 +333,37 @@ fn solve_completion_inner(
     }
     if !cost_overflow && cont_costs.iter().all(|&c| c == 0) {
         let zero_cand = attempt::zero_continuous_candidate(km, &cont_cols);
-        if attempt::reduced_rows_satisfied_by_i64(&reduced_rows, &zero_cand) {
-            let mut full_values = Vec::with_capacity(num_cols);
-            for (slot, &mv) in fixed_vals.iter().enumerate() {
-                let val = match mv {
-                    Some(v) => v,
-                    None => col_to_cont
-                        .get(slot)
-                        .copied()
-                        .flatten()
-                        .and_then(|c_idx| zero_cand.get(c_idx).copied())
-                        .unwrap_or(0),
-                };
-                full_values.push(number::Rational::from_value(value::Value::from_i128(
-                    i128::from(val),
-                )));
+        match attempt::reduced_rows_satisfied_by_i64(&reduced_rows, &zero_cand) {
+            Ok(true) => {
+                let mut full_values = Vec::with_capacity(num_cols);
+                for (slot, &mv) in fixed_vals.iter().enumerate() {
+                    let val = match mv {
+                        Some(v) => v,
+                        None => col_to_cont
+                            .get(slot)
+                            .copied()
+                            .flatten()
+                            .and_then(|c_idx| zero_cand.get(c_idx).copied())
+                            .unwrap_or(0),
+                    };
+                    full_values.push(number::Rational::from_value(value::Value::from_i128(
+                        i128::from(val),
+                    )));
+                }
+                clock.record_scan(km.total_nnz().div_ceil(8).max(1));
+                if verify::verify_exact_rational_candidate(km, &full_values, clock).is_ok()
+                    && verify_indicators_and_cardinalities_exact(km, &full_values, clock)
+                {
+                    return CompletionStatus::OptimalExact {
+                        values: full_values,
+                    };
+                }
             }
-            clock.record_scan(km.total_nnz().div_ceil(8).max(1));
-            if verify::verify_exact_rational_candidate(km, &full_values, clock).is_ok()
-                && verify_indicators_and_cardinalities_exact(km, &full_values, clock)
-            {
-                return CompletionStatus::OptimalExact {
-                    values: full_values,
-                };
+            Ok(false) => {}
+            Err(_err) => {
+                // `invariant::Error::new` already logged the fault; `CompletionStatus` is
+                // exhaustively matched by downstream crates, so decline the candidate as undecided.
+                return CompletionStatus::Undecided;
             }
         }
     }

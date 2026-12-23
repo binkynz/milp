@@ -24,10 +24,29 @@ const I64_LOWER_INCLUSIVE: f64 = i64::MIN as f64;
 /// When `Some(q)` is returned:
 /// - for `b > 0`: `q * b <= a < (q + 1) * b`;
 /// - for `b < 0`: `q * b >= a > (q + 1) * b`.
+#[inline]
 #[must_use]
 pub const fn floor_div_i128(a: i128, b: i128) -> Option<i128> {
     if b == 0 {
         return None;
+    }
+    if b == 1 {
+        return Some(a);
+    }
+    if b == -1 {
+        return a.checked_neg();
+    }
+    if a >= i64::MIN as i128
+        && a <= i64::MAX as i128
+        && b >= i64::MIN as i128
+        && b <= i64::MAX as i128
+    {
+        let n = a as i64;
+        let d = b as i64;
+        let q = n / d;
+        let r = n % d;
+        let adj = if r != 0 && ((r < 0) != (d < 0)) { 1 } else { 0 };
+        return Some((q - adj) as i128);
     }
     let Some(q) = a.checked_div(b) else {
         return None;
@@ -48,10 +67,29 @@ pub const fn floor_div_i128(a: i128, b: i128) -> Option<i128> {
 /// When `Some(q)` is returned:
 /// - for `b > 0`: `(q - 1) * b < a <= q * b`;
 /// - for `b < 0`: `(q - 1) * b > a >= q * b`.
+#[inline]
 #[must_use]
 pub const fn ceil_div_i128(a: i128, b: i128) -> Option<i128> {
     if b == 0 {
         return None;
+    }
+    if b == 1 {
+        return Some(a);
+    }
+    if b == -1 {
+        return a.checked_neg();
+    }
+    if a >= i64::MIN as i128
+        && a <= i64::MAX as i128
+        && b >= i64::MIN as i128
+        && b <= i64::MAX as i128
+    {
+        let n = a as i64;
+        let d = b as i64;
+        let q = n / d;
+        let r = n % d;
+        let adj = if r != 0 && ((r > 0) == (d > 0)) { 1 } else { 0 };
+        return Some((q + adj) as i128);
     }
     let Some(q) = a.checked_div(b) else {
         return None;

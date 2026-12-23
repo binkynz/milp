@@ -217,16 +217,8 @@ pub(super) fn div_floor_i128(num: i128, den: i128) -> Option<i128> {
     if den <= 0 {
         return None;
     }
-    if den == 1 {
-        return Some(num);
-    }
-    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(den)) {
-        let q = n / d;
-        let r = n % d;
-        return Some(i128::from(if r < 0 { q - 1 } else { q }));
-    }
 
-    Some(num.div_euclid(den))
+    util::floor_div_i128(num, den)
 }
 
 #[inline]
@@ -234,17 +226,8 @@ pub(super) fn div_ceil_i128(num: i128, den: i128) -> Option<i128> {
     if den <= 0 {
         return None;
     }
-    if den == 1 {
-        return Some(num);
-    }
-    if let (Ok(n), Ok(d)) = (i64::try_from(num), i64::try_from(den)) {
-        let q = n / d;
-        let r = n % d;
-        return Some(i128::from(if r > 0 { q + 1 } else { q }));
-    }
-    let q = num.div_euclid(den);
-    let r = num.rem_euclid(den);
-    if r == 0 { Some(q) } else { q.checked_add(1) }
+
+    util::ceil_div_i128(num, den)
 }
 
 pub(super) fn cutoff_activity_limits(

@@ -928,3 +928,21 @@ fn complete_on_working_lp_with_cutoff_restores_reduced_costs_cleanly() {
     ));
     assert!(lp.last_reduced_costs().is_some());
 }
+
+#[test]
+fn reduced_rows_satisfied_rejects_out_of_range_column_index() {
+    let rows = vec![completion::ReducedRow {
+        terms: vec![(2, 1)],
+        range: domain::Range::Equal(0),
+    }];
+    let err = completion::attempt::reduced_rows_satisfied_by_i64(&rows, &[0, 0]).unwrap_err();
+    assert_eq!(err.at(), "completion::cont_val_oob");
+    assert_eq!(
+        completion::attempt::reduced_rows_satisfied_by_i64(&rows, &[0, 0, 0]),
+        Ok(true)
+    );
+    assert_eq!(
+        completion::attempt::reduced_rows_satisfied_by_i64(&rows, &[0, 0, 1]),
+        Ok(false)
+    );
+}

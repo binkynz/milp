@@ -338,7 +338,14 @@ impl WatchArena {
                 remaining.push(slot_u32);
                 continue;
             }
-            let step = self.step_clause_watches(slot, trail.boxes(), None, clock);
+            let step = match self.step_clause_watches(slot, trail.boxes(), None, clock) {
+                Ok(step) => step,
+                Err(err) => {
+                    remaining.extend_from_slice(pending.get(idx..).unwrap_or(&[]));
+                    self.pending_sync = remaining;
+                    return Some(PropagateStop::Invariant(err));
+                }
+            };
             if let Some(stop) = self.apply_clause_step(step, trail, applied) {
                 remaining.extend_from_slice(pending.get(idx..).unwrap_or(&[]));
                 self.pending_sync = remaining;
@@ -394,7 +401,15 @@ impl WatchArena {
                 w_idx = w_idx.saturating_add(1);
                 continue;
             }
-            let step = self.step_clause_watches(slot, trail.boxes(), Some((trigger, w_idx)), clock);
+            let step = match self.step_clause_watches(
+                slot,
+                trail.boxes(),
+                Some((trigger, w_idx)),
+                clock,
+            ) {
+                Ok(step) => step,
+                Err(err) => return Some(PropagateStop::Invariant(err)),
+            };
             if let Some(stop) = self.apply_clause_step(step, trail, applied) {
                 return Some(stop);
             }

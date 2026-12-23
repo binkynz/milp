@@ -129,36 +129,12 @@ fn divide_interval(a: i128, min_rhs: i128, max_rhs: i128) -> (i128, i128) {
 #[inline]
 fn floor_div_i128(num: i128, den: i128) -> i128 {
     // Callers enforce `den != 0`; the sole `None` is `i128::MIN / -1 = +2^127 > i64::MAX`.
-    if den == 1 {
-        return num;
-    }
-    if den == -1 {
-        return num.checked_neg().unwrap_or(i128::MAX);
-    }
-    if let (Ok(n64), Ok(d64)) = (i64::try_from(num), i64::try_from(den)) {
-        let q = n64 / d64;
-        let r = n64 % d64;
-        let adj = i64::from(r != 0 && ((r < 0) != (d64 < 0)));
-        return i128::from(q - adj);
-    }
     util::floor_div_i128(num, den).unwrap_or(i128::MAX)
 }
 
 #[inline]
 fn ceil_div_i128(num: i128, den: i128) -> i128 {
     // Callers enforce `den != 0`; the sole `None` is `i128::MIN / -1 = +2^127 > i64::MAX`.
-    if den == 1 {
-        return num;
-    }
-    if den == -1 {
-        return num.checked_neg().unwrap_or(i128::MAX);
-    }
-    if let (Ok(n64), Ok(d64)) = (i64::try_from(num), i64::try_from(den)) {
-        let q = n64 / d64;
-        let r = n64 % d64;
-        let adj = i64::from(r != 0 && ((r > 0) == (d64 > 0)));
-        return i128::from(q + adj);
-    }
     util::ceil_div_i128(num, den).unwrap_or(i128::MAX)
 }
 

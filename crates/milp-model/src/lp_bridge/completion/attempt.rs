@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, invariant};
 use milp_exact::{linear, number, value};
 use milp_simplex::{policy as simplex_policy, session as simplex_session, solve};
 
@@ -203,16 +203,19 @@ pub(super) fn zero_continuous_candidate(km: &model::Model, cont_cols: &[usize]) 
 pub(super) fn reduced_rows_satisfied_by_i64(
     reduced_rows: &[super::ReducedRow],
     cont_vals: &[i64],
-) -> bool {
+) -> Result<bool, invariant::Error> {
     for row in reduced_rows {
         let mut act = 0_i128;
         for &(c_idx, coeff) in &row.terms {
-            let v = cont_vals.get(c_idx).copied().unwrap_or(0);
+            let v = cont_vals
+                .get(c_idx)
+                .copied()
+                .ok_or_else(|| invariant::Error::new(&"completion::cont_val_oob"))?;
             let Some(prod) = i128::from(coeff).checked_mul(i128::from(v)) else {
-                return false;
+                return Ok(false);
             };
             let Some(next) = act.checked_add(prod) else {
-                return false;
+                return Ok(false);
             };
             act = next;
         }
@@ -220,16 +223,16 @@ pub(super) fn reduced_rows_satisfied_by_i64(
         if let Some(l) = lo
             && act < i128::from(l)
         {
-            return false;
+            return Ok(false);
         }
         if let Some(h) = hi
             && act > i128::from(h)
         {
-            return false;
+            return Ok(false);
         }
     }
 
-    true
+    Ok(true)
 }
 
 fn range_from_i128(lo: Option<i128>, hi: Option<i128>) -> Result<domain::Range, ()> {
