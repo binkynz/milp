@@ -85,7 +85,10 @@ never internal refactors, threshold tuning, or private module reorganizations.
   for half-bounded integers. Added `presolve::Outcome::Fault` so internal simplex presolve faults
   report typed errors instead of silent fallbacks; `milp-lp` and `milp-model` now propagate those
   faults loudly. Exact basis reconstruction in `milp-lp` now peels triangular singleton rows and
-  columns before p-adic lifting.
+  columns before p-adic lifting. Discovery RENS now uses `StopOnFirst` with at most `3` retries
+  and hands deferred dive skeletons straight to completion without launching a cold sub-MIP;
+  present-incumbent RENS retries at most once to roll back speculative fractional fixings.
+  Tableau cut rounds now enforce a smooth round- and depth-adaptive Gomory support cap.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
