@@ -65,6 +65,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   phase handoffs. Dual ratio walks treat cancelled slopes within `16 * f64::EPSILON` as rounding,
   and an uncertified ray on an updated factor triggers one refactorization before forbidding the
   row. Discovery RENS plunges now use `DiveArm::BasisRoom` instead of repeating `Coefficient`.
+  Tied free nonbasic columns now retreat to interior zero instead of remaining on stand-in bounds,
+  simplex objectives use compensated summation when terms risk cancellation, and parallel root
+  heuristic batches preserve completion headroom, pre-stop incumbents, and serial wave prefixes.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
