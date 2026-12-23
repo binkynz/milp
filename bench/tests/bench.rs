@@ -1058,8 +1058,12 @@ fn settings_json_ablation_overrides_run_multilevel_exact() {
     assert_eq!(row.outcome.check, "met");
     assert!(row.anytime.has_incumbent);
     assert!(row.anytime.levels_done >= 1);
-    assert_ne!(row.outcome.objective, "-");
-    if row.anytime.rel_gap.is_some_and(|g| g > 0.0) {
+    if row.outcome.objective == "-" {
+        // Budget can stop right after opening a higher level before it has its own objective/bound.
+        assert_eq!(row.outcome.status, "feasible");
+        assert_eq!(row.outcome.bound, "-");
+        assert!(row.anytime.levels_done >= 2);
+    } else if row.anytime.rel_gap.is_some_and(|g| g > 0.0) {
         assert_ne!(row.outcome.objective, row.outcome.bound);
     } else if row.outcome.status == "optimal" {
         assert_eq!(row.outcome.objective, row.outcome.bound);
