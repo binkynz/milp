@@ -1,5 +1,7 @@
 //! Single-engine execution loop, exit stepping, and stopped-bound resolution.
 
+use milp_core::clock;
+
 use crate::basis::{inverse, sharpness, unscaled, verification};
 use crate::bound::{self, evaluation, proof, vertex};
 use crate::dual::{self, iteration};
@@ -104,7 +106,7 @@ fn sharpen<E: engine::SimplexEngine>(
     ctx: &mut engine::EngineCtx<'_>,
 ) -> Result<Step, session::InvariantError> {
     let pass = ctx.model.pass();
-    ctx.counters.passed(pass);
+    judged(ctx, pass);
     let Some(doubt) = sharpness::doubt(ctx.state, ctx.scaling)? else {
         return Ok(Step::Optimal);
     };
@@ -114,11 +116,21 @@ fn sharpen<E: engine::SimplexEngine>(
             ctx.basis.refine_duals(ctx.scaling, ctx.state)?;
         }
     }
-    ctx.counters.passed(pass);
+    judged(ctx, pass);
     match sharpness::doubt(ctx.state, ctx.scaling)? {
-        Some(doubt) if ctx.basis.sharpen(doubt) => Ok(started(engine.sharpen(ctx, doubt)?)),
+        Some(doubt) if ctx.basis.sharpen(doubt) => {
+            super::accepted::Accepted::keep(ctx, engine.vertex_confirmation());
+            Ok(started(engine.sharpen(ctx, doubt)?))
+        }
         Some(_) | None => Ok(Step::Optimal),
     }
+}
+
+// Charges a look for doubt. What refining works on, its passes and its solves, the basis counts, and
+// the engine puts on the clock before it pivots on or leaves.
+fn judged(ctx: &mut engine::EngineCtx<'_>, pass: counter::Pass) {
+    ctx.counters.passed(pass);
+    ctx.clock.record(clock::CounterFamily::Engine, pass.count());
 }
 
 // How the loop goes on once an engine has set itself up to pivot on.

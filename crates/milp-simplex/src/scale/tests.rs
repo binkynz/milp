@@ -7,7 +7,7 @@ use crate::model::{
 };
 use crate::policy;
 use crate::session::{self, rebuilt, snapshot};
-use crate::{scale, slot, solve};
+use crate::{scale, slot, solve, sparse};
 
 impl scale::Scaling {
     pub(crate) fn equilibrated(model: &crate::model::Model) -> scale::Scaling {
@@ -573,4 +573,22 @@ fn half_steered_zero_finite_relaxes_floor_while_free_steered_keeps_margin() {
         half_factor < protected_floor,
         "half-steered zero-finite column should relax below {protected_floor}, got {half_factor}"
     );
+}
+
+#[test]
+fn an_explicit_zero_does_not_widen_the_spread() {
+    let (model, _) = wide(40);
+    let mut scaling = scale::Scaling::new(&model);
+    let spread = scaling.spread();
+    assert!(spread.is_finite() && spread >= 1.0);
+
+    let lines = (0..scaling.matrix.by_row.count())
+        .map(|row| scaling.matrix.by_row.line(row).unwrap().collect::<Vec<_>>())
+        .map(|mut line| {
+            line.push((slot::Var::from_slot(0), 0.0));
+            line
+        })
+        .collect::<Vec<_>>();
+    scaling.matrix.by_row = sparse::Lines::from_lines(lines);
+    assert_eq!(scaling.spread(), spread);
 }

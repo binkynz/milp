@@ -101,6 +101,7 @@ impl Rebuilt {
                     old.body.engines.clone_dual(),
                     old.body.engines.clone_primal(),
                 ),
+                accepted: old.body.accepted.clone(),
                 fault: None,
             };
             let mut engine = session::Session::assembled(

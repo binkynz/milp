@@ -192,6 +192,10 @@ impl Dual {
         self.session.vertex_confirmation
     }
 
+    pub(crate) fn confirm_vertex(&mut self, confirmation: solve::solution::VertexConfirmation) {
+        self.session.vertex_confirmation = confirmation;
+    }
+
     pub(crate) fn arm_warm_probe(&mut self) {
         self.warm_probe = WarmProbeMode::FastProbe;
     }

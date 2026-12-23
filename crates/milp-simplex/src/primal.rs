@@ -250,6 +250,10 @@ impl Primal {
         self.verify.vertex_confirmation
     }
 
+    pub(crate) fn confirm_vertex(&mut self, confirmation: solve::solution::VertexConfirmation) {
+        self.verify.vertex_confirmation = confirmation;
+    }
+
     pub(crate) fn scope(&self) -> vertex::Scope {
         match self.verify.retry {
             verification::Retry::Idle { .. } => vertex::Scope::ByWidth,

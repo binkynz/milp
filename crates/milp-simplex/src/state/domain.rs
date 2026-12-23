@@ -40,6 +40,16 @@ pub(crate) enum Allowance {
     Strict(f64),
 }
 
+impl Allowance {
+    // The same kind of allowance at another tolerance.
+    pub(crate) fn at(self, tolerance: f64) -> Allowance {
+        match self {
+            Allowance::Loose(_) => Allowance::Loose(tolerance),
+            Allowance::Strict(_) => Allowance::Strict(tolerance),
+        }
+    }
+}
+
 // The rows taken out of the problem without removing them. A deactivated row's logical is boxed
 // by the row's activity range over the model's boxes, which every point within those boxes
 // meets, so the row constrains nothing; its own box is kept here until it is reactivated, and a

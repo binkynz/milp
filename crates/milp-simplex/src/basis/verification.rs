@@ -44,6 +44,15 @@ pub(crate) enum Strictness {
 }
 
 impl Strictness {
+    /// Where a solve that goes on past an accepted optimum stands: an escalation holds, but its
+    /// retreat is available again to the vertices to come.
+    pub(crate) fn resumed(self) -> Strictness {
+        match self {
+            Strictness::Loose => Strictness::Loose,
+            Strictness::Strict | Strictness::Retreated => Strictness::Strict,
+        }
+    }
+
     pub(crate) fn allowance(self, tolerance: f64) -> domain::Allowance {
         match self {
             Strictness::Loose => domain::Allowance::Loose(tolerance),

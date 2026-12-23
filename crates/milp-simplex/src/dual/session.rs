@@ -118,6 +118,8 @@ impl dual::Dual {
     ) -> Result<dual::StartOutcome, crate::session::InvariantError> {
         self.step.perturbation.stop();
         self.session.acceptance.begin();
+        self.session.strictness = self.session.strictness.resumed();
+        self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         if doubt == sharpness::Doubt::Dual {
             self.session.acceptance.clean_next();
         }

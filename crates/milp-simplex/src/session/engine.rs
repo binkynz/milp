@@ -16,6 +16,7 @@ use crate::bound::vertex;
 use crate::cert;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{self, iteration};
+use crate::session::driver;
 use crate::{model, policy, primal, scale, session, sifting, slot, solve, state};
 
 /// Per-run budget and cutoff parameters supplied uniformly to every simplex engine.
@@ -31,6 +32,7 @@ pub(super) struct EngineCtx<'a> {
     pub(super) scaling: &'a scale::Scaling,
     pub(super) state: &'a mut state::State,
     pub(super) basis: &'a mut shared_basis::Basis,
+    pub(super) accepted: &'a mut Option<Box<driver::accepted::Accepted>>,
     pub(super) counters: &'a mut counter::Counters,
     pub(super) cancel: Option<&'a clock::CancelToken>,
     pub(super) clock: &'a mut clock::DetClock,
@@ -57,6 +59,8 @@ pub(super) trait SimplexEngine {
     fn leave(&mut self, ctx: &mut EngineCtx<'_>, ending: Option<counter_diag::Ending>);
 
     fn scope(&self) -> vertex::Scope;
+
+    fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation;
 
     fn retrying(&self) -> bool;
 
@@ -240,6 +244,27 @@ impl EngineBank {
                 .map_or(1.0, sifting::Sifting::baseline_scale)
         } else {
             1.0
+        }
+    }
+
+    /// Has every engine take its standing afresh from an iterate put back behind its back, whose
+    /// vertex `effective` reports as `confirmation`.
+    pub(super) fn stand_restored(
+        &mut self,
+        effective: session::ActiveEngine,
+        confirmation: solve::solution::VertexConfirmation,
+    ) {
+        self.dual.mark_unweighed();
+        self.invalidate_dual_from_peer();
+        self.invalidate_primal_from_peer();
+        self.invalidate_sifting_stage();
+        match effective {
+            session::ActiveEngine::Dual => self.dual.confirm_vertex(confirmation),
+            session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
+                if let Some(primal) = &mut self.primal {
+                    primal.confirm_vertex(confirmation);
+                }
+            }
         }
     }
 

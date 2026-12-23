@@ -75,6 +75,9 @@ impl super::Primal {
         }
         basis.refine_primals(env.scaling, state)?;
         basis.recompute_duals(state, env.scaling)?;
+        self.verify.strictness = self.verify.strictness.resumed();
+        self.verify.refine_attempts = 0;
+        self.verify.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         let allowance = self.verify.strictness.allowance(primal_tol);
         if self
             .core
@@ -349,10 +352,11 @@ impl super::Primal {
 
 #[cfg(test)]
 mod tests {
+    use crate::basis::{self, verification};
     use crate::model::{builder, fixture, row};
     use crate::primal;
     use crate::state::{self, domain};
-    use crate::{basis, counter, policy, scale};
+    use crate::{counter, dual, policy, scale, solve};
 
     #[test]
     fn refine_for_vertex_marks_weights_reset_when_basis_refactored() {
@@ -383,5 +387,57 @@ mod tests {
             .unwrap();
         assert_eq!(settled, Some(basis::verification::Settlement::Continue));
         assert!(engine.core.pricing.has_pending_weight_reset());
+    }
+
+    // A retreat used up on the optimum left behind is available to the vertices past it, while the
+    // escalation it came from holds.
+    #[test]
+    fn sharpening_gives_the_vertex_checks_their_retries_back() {
+        for (before, after) in [
+            (
+                verification::Strictness::Loose,
+                verification::Strictness::Loose,
+            ),
+            (
+                verification::Strictness::Strict,
+                verification::Strictness::Strict,
+            ),
+            (
+                verification::Strictness::Retreated,
+                verification::Strictness::Strict,
+            ),
+        ] {
+            let mut b = builder::Builder::new();
+            let x0 = b.column(fixture::bounds(0, 10)).unwrap();
+            b.row(fixture::terms([(x0, 1)]), row::Range::AtMost(5))
+                .unwrap();
+            let (b, _) = b.objective(fixture::terms([(x0, -1)])).unwrap();
+            let mdl = b.build();
+            let scaling = scale::Scaling::new(&mdl);
+            let mut st = state::State::slack(&mdl, &scaling);
+            let pol = policy::SimplexPolicy::default();
+            let mut bs = basis::Basis::new(&scaling, pol);
+            let mut counters = counter::Counters::default();
+            let mut engine = primal::Primal::new(&scaling, pol);
+            engine.verify.strictness = before;
+            engine.verify.refine_attempts = super::MAX_UNCONFIRMED_REFINES;
+            engine.verify.vertex_confirmation =
+                solve::solution::VertexConfirmation::SteeredSurrogate;
+
+            let env = primal::RunEnv {
+                model: &mdl,
+                scaling: &scaling,
+                counters: &mut counters,
+                cancel: None,
+            };
+            let started = engine.sharpen(&mut bs, &mut st, env).unwrap();
+            assert_eq!(started, dual::StartOutcome::Started);
+            assert_eq!(engine.verify.strictness, after);
+            assert_eq!(engine.verify.refine_attempts, 0);
+            assert_eq!(
+                engine.vertex_confirmation(),
+                solve::solution::VertexConfirmation::Confirmed
+            );
+        }
     }
 }

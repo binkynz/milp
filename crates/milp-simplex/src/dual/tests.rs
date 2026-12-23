@@ -1185,7 +1185,7 @@ mod remedies {
     use milp_core::clock;
     use milp_core::index::Key as _;
 
-    use crate::basis::{self, recovery, verification};
+    use crate::basis::{self, recovery, sharpness, verification};
     use crate::dual;
     use crate::dual::devex_weight as weight;
     use crate::dual::iteration;
@@ -2069,6 +2069,24 @@ mod remedies {
         assert_eq!(outcome, verification::Settlement::Continue);
         assert!(!basis.inverse().stale());
         assert_eq!(dual.session.strictness, verification::Strictness::Strict);
+
+        // Going on past an accepted optimum gives a used-up retreat back.
+        dual.session.strictness = verification::Strictness::Retreated;
+        dual.confirm_vertex(solve::solution::VertexConfirmation::SteeredSurrogate);
+        let started = dual
+            .sharpen(
+                &mut basis,
+                (&mut state, &scaling, &mut counters),
+                sharpness::Doubt::Primal(1e-9),
+                None,
+            )
+            .unwrap();
+        assert_eq!(started, dual::StartOutcome::Started);
+        assert_eq!(dual.session.strictness, verification::Strictness::Strict);
+        assert_eq!(
+            dual.vertex_confirmation(),
+            solve::solution::VertexConfirmation::Confirmed
+        );
     }
 
     #[test]

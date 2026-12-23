@@ -96,7 +96,8 @@ pub(crate) fn solve(
     let idle_gain = basis.shared.idle_gain(state)?;
     let tolerances = basis.tolerances();
     let mut dual_tol = tolerances.numerical.feasibility.dual;
-    let primal_tol = tolerances.numerical.feasibility.primal;
+    let mut primal_tol = tolerances.numerical.feasibility.primal;
+    let mut allowance = allowance;
 
     while progress.remaining > 0 {
         if cancelled(cancel) {
@@ -107,7 +108,9 @@ pub(crate) fn solve(
             return Ok(Outcome::Budget);
         }
         if progress.idle >= sharpness::PATIENCE && basis.shared.settle() {
-            dual_tol = basis.tolerances().numerical.feasibility.dual;
+            let relaxed = basis.tolerances().numerical.feasibility;
+            (dual_tol, primal_tol) = (relaxed.dual, relaxed.primal);
+            allowance = allowance.at(primal_tol);
         }
         progress.remaining = progress.remaining.saturating_sub(1);
         let bland = progress.degenerate_streak >= BLAND_STREAK;
@@ -179,7 +182,9 @@ pub(crate) fn solve(
     }
 
     if progress.idle >= sharpness::PATIENCE && basis.shared.settle() {
-        dual_tol = basis.tolerances().numerical.feasibility.dual;
+        let relaxed = basis.tolerances().numerical.feasibility;
+        dual_tol = relaxed.dual;
+        allowance = allowance.at(relaxed.primal);
     }
     if find_entering(state, dual_tol, true)?.is_none() {
         *progress = Progress::default();
@@ -930,7 +935,8 @@ mod tests {
     }
 
     // Each of 100 columns gains 1 of 5·2^30 by its flip, far under the share that counts, where the
-    // pivots allowed are just as many as the patience, and where they are more.
+    // pivots allowed are just as many as the patience, and where they are more. The last row's
+    // logical starts and stays 2^-15 outside its bound, which only the tolerance given up minds.
     #[test]
     fn a_strict_tolerance_is_given_up_once_pivots_gain_nothing() {
         for rows in [1, 100] {
@@ -943,6 +949,13 @@ mod tests {
                 let terms = fixture::terms(small.iter().map(|&column| (column, 1)));
                 build.row(terms, row::Range::AtMost(1_000)).unwrap();
             }
+            let near = build.column(fixture::bounds(0, 1)).unwrap();
+            build
+                .row(
+                    fixture::terms([(large, 1 << 30), (near, -1)]),
+                    row::Range::AtMost((5 << 30) - 1),
+                )
+                .unwrap();
             let costs = small.iter().map(|&column| (column, -1));
             let costs = fixture::terms(costs.chain([(large, 1 << 30)]));
             let (build, _) = build.objective(costs).unwrap();
@@ -951,6 +964,7 @@ mod tests {
             let mut st = state::State::slack(&model, &scaling);
             let mut defaults = policy::SimplexPolicy::default();
             defaults.numerical.feasibility.dual = 1e-5;
+            defaults.numerical.feasibility.primal = 1e-4;
             let mut shared = basis::Basis::new(&scaling, defaults);
             let mut pricing = pricing::Pricing::new(
                 (scaling.rows(), scaling.structurals()),
@@ -973,13 +987,14 @@ mod tests {
                 ),
                 progress: iteration::Progress::new(),
             };
+            assert!(dual.shared.sharpen(sharpness::Doubt::Primal(1e-12)));
             assert!(dual.shared.sharpen(sharpness::Doubt::Dual));
             let outcome = cleanup::solve(
                 &mut dual,
                 &mut step,
                 (&mut st, &scaling, &mut counters),
                 &mut cleanup::Progress::default(),
-                state::domain::Allowance::Loose(policy::Feasibility::default().primal),
+                state::domain::Allowance::Loose(1e-12),
                 None,
                 &mut clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default()),
             );

@@ -23,6 +23,10 @@ pub enum VertexConfirmation {
     /// Exact vertex confirmation failed (`Fit::Outside`), and the solve settled on an outward
     /// steering stand-in; primal feasibility is not yet proven.
     SteeredSurrogate,
+    /// The feasibility tolerances could hide a different objective, or an infeasible LP, and going
+    /// on under strict ones ended in numerical trouble. Only a solve under
+    /// [`policy::Sharpness::On`](crate::policy::Sharpness::On) reports it.
+    Doubted,
 }
 
 // A sum of products carried with the rounding of every product and partial sum, which is itself
@@ -68,8 +72,8 @@ impl<'e> View<'e> {
         View { engine }
     }
 
-    /// Reports whether exact vertex confirmation succeeded or the solve settled on an outward
-    /// steering stand-in without confirming primal feasibility.
+    /// Reports whether exact vertex confirmation succeeded, the solve settled on an outward
+    /// steering stand-in without confirming primal feasibility, or the optimum stayed in doubt.
     #[must_use]
     pub fn vertex_confirmation(&self) -> VertexConfirmation {
         self.engine.last_vertex_confirmation()
@@ -334,7 +338,7 @@ impl<'e> View<'e> {
     /// lower bound, dyadic multipliers, exact reduced costs, and primal values anchored at
     /// [`cert::Binding`].
     ///
-    /// Returns `Ok(None)` if exact vertex confirmation failed (`SteeredSurrogate`), if no finite
+    /// Returns `Ok(None)` if the vertex is not [`VertexConfirmation::Confirmed`], if no finite
     /// safe dual bound exists, if the bound required a free-column correction or wide widening
     /// (leaving no uncorrected dyadic multipliers or reduced costs), or if any nonbasic variable or
     /// row logical rests on an outward steering stand-in.

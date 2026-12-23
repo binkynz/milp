@@ -15,6 +15,7 @@ use crate::bound::{self, proof};
 use crate::session::{self, auto, engine};
 use crate::{cert, policy, solve, state};
 
+pub(super) mod accepted;
 mod runner;
 
 /// Whether the next solve resumes from the previous budget-stopped iterate or starts fresh.
@@ -101,6 +102,9 @@ impl SolveDriver {
             continuation = Continuation::Fresh;
             session.history.continuation = continuation;
         }
+        if continuation == Continuation::Fresh {
+            session.body.accepted = None;
+        }
         Self::prepare(session, active, warmth, continuation, start_basis)?;
 
         let mut ended = Self::run_once(session, active, request, cancel, frame.clock_mut());
@@ -152,6 +156,7 @@ impl SolveDriver {
         cancel: Option<&clock::CancelToken>,
         mut frame: clock::ClockFrame<'_>,
     ) -> Result<solve::Outcome<'s>, solve::Error> {
+        session.body.accepted = None;
         // Warm slack-originated dual solves with matching prior engine probe first with deferred
         // perturbation setup when warm dual feasibility already holds, retrying directly with Dual
         // from a clean trust state if numerical trouble stops before certification.
@@ -177,6 +182,7 @@ impl SolveDriver {
                 scaling: &body.scaling,
                 state: &mut body.state,
                 basis: &mut body.basis,
+                accepted: &mut body.accepted,
                 counters: &mut session.stats.counters,
                 cancel,
                 clock: frame.clock_mut(),
@@ -370,11 +376,41 @@ impl SolveDriver {
         ended
     }
 
+    // Numerical trouble met past an accepted optimum ends in that optimum. Only a stop on the budget
+    // may still need it.
+    fn fall_back(
+        session: &mut session::Session,
+        ended: Result<Ended, solve::Error>,
+    ) -> Result<Ended, solve::Error> {
+        match &ended {
+            Ok(Ended::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
+                ..
+            })) => return ended,
+            Ok(Ended::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Numerical(_),
+                ..
+            })) => {}
+            _ => {
+                session.body.accepted = None;
+                return ended;
+            }
+        }
+        match session.body.accepted.take() {
+            Some(accepted) => {
+                accepted.restore(session)?;
+                Ok(Ended::Optimal)
+            }
+            None => ended,
+        }
+    }
+
     fn conclude_and_flush<'s>(
         session: &'s mut session::Session,
         ended: Result<Ended, solve::Error>,
         mut frame: clock::ClockFrame<'_>,
     ) -> Result<solve::Outcome<'s>, solve::Error> {
+        let ended = Self::fall_back(session, ended);
         session.history.continuation = ended
             .as_ref()
             .map_or(Continuation::Fresh, Continuation::after);
@@ -443,6 +479,7 @@ impl SolveDriver {
             scaling: &body.scaling,
             state: &mut body.state,
             basis: &mut body.basis,
+            accepted: &mut body.accepted,
             counters: &mut session.stats.counters,
             cancel,
             clock,

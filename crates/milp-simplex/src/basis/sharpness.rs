@@ -6,7 +6,8 @@
 //! factor can pass 1e9. Such an optimum is refined first, as most of these are what computing it
 //! left behind, and pivoted on from under a strict tolerance on the side still in doubt. What that
 //! ends in stands; pivots that keep gaining nothing show that the ranges hide nothing within reach,
-//! and the optimum stands as it was.
+//! and the optimum stands as it was. Numerical trouble shows nothing: the optimum is given back,
+//! reported as in doubt.
 //!
 //! # References
 //!

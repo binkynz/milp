@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use crate::session::{self, engine};
+use crate::session::{self, driver, engine};
 use crate::{basis as shared_basis, dual, model, policy, scale, state};
 
 type Build = Box<dyn FnOnce() -> Body + Send + Sync>;
@@ -14,6 +14,8 @@ pub(super) struct Body {
     pub(super) state: state::State,
     pub(super) basis: shared_basis::Basis,
     pub(super) engines: engine::EngineBank,
+    // The optimum the solve under way, or stopped on its budget, pivots on from.
+    pub(super) accepted: Option<Box<driver::accepted::Accepted>>,
     // What went wrong while building or configuring the start. Every solve reports it until a
     // renewal.
     pub(super) fault: Option<session::InvariantError>,
@@ -75,6 +77,7 @@ impl Body {
             state,
             basis,
             engines: engine::EngineBank::from_parts(dual, None),
+            accepted: None,
             fault,
         }
     }
@@ -128,6 +131,7 @@ impl Body {
             state,
             basis,
             engines: engine::EngineBank::from_parts(dual, None),
+            accepted: None,
             fault: None,
         })
     }

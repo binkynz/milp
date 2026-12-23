@@ -288,7 +288,8 @@ impl Scaling {
     pub(crate) fn spread(&self) -> f64 {
         let entries = (0..self.matrix.by_row.count())
             .filter_map(|row| self.matrix.by_row.line_slices(row))
-            .flat_map(|(_, values)| values);
+            .flat_map(|(_, values)| values)
+            .filter(|value| **value != 0.0);
         let smallest = entries.fold(1.0_f64, |least, value| least.min(value.abs()));
         self.matrix.largest / smallest
     }

@@ -165,7 +165,9 @@ pub enum Sharpness {
     #[default]
     Off,
     /// Refine an optimum in doubt and, if that does not settle it, pivot on under strict tolerances
-    /// on the side in doubt, for callers that verify the final basis exactly.
+    /// on the side in doubt, for callers that verify the final basis exactly. Where those pivots
+    /// fail, the optimum is returned as
+    /// [`VertexConfirmation::Doubted`](crate::solve::solution::VertexConfirmation::Doubted).
     On,
 }
 

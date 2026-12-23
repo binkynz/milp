@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use milp_core::clock;
+
 use crate::bound;
 use crate::model::{builder, column, fixture, row};
 use crate::policy;
@@ -235,4 +237,144 @@ fn an_infeasible_lp_on_a_ray_is_never_a_confirmed_optimum() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+// x2 = 21913 leaves x0 = 80 + 2 x1. What rounding hides of the equality is worth 4e-9 of the
+// objective, and under the tolerance that would show it no pivot is stable.
+fn unstable(method: policy::Method, sharpness: policy::Sharpness) -> session::Session {
+    let mut settings = policy::SimplexPolicy::default();
+    settings.dispatch.method = method;
+    settings.scaling.mode = policy::Scaling::BoxRow;
+    settings.sharpness = sharpness;
+    let (engine, _) = engine_under(
+        &[(0, 136), (0, 1), (21_913, 21_935)],
+        &[
+            (&[1, -2, 139_968_431], row::Range::Equal(3_067_128_228_581)),
+            (&[0, -8, -18_821], row::Range::AtLeast(-412_424_584)),
+        ],
+        &[0, -6, 366],
+        settings,
+    );
+    engine
+}
+
+const METHODS: [policy::Method; 4] = [
+    policy::Method::Dual,
+    policy::Method::Primal,
+    policy::Method::Sifting,
+    policy::Method::Auto,
+];
+
+// The prices were held at a lowered objective exponent, so the bound is only this tight once they
+// are back at the model's.
+#[test]
+fn an_optimum_strict_pivots_fail_on_is_given_back_in_doubt() {
+    for method in METHODS {
+        let mut engine = unstable(method, policy::Sharpness::On);
+        for _ in 0..2 {
+            match engine.solve(super::request(None)).unwrap() {
+                solve::Outcome::Optimal(view) => {
+                    assert_eq!(
+                        view.vertex_confirmation(),
+                        solve::solution::VertexConfirmation::Doubted
+                    );
+                    assert!((view.objective().unwrap() - 8_020_152.0).abs() <= 1e-2);
+                    let safe = view.safe().unwrap().unwrap().value();
+                    assert!(safe.approximate() <= 8_020_152.0);
+                    assert!(safe.approximate() >= 8_020_152.0 - 1e-2, "{safe:?}");
+                    assert_eq!(view.primal_dual().unwrap(), None);
+                }
+                other => panic!("{method:?}: {other:?}"),
+            }
+            assert!(engine.body.accepted.is_none());
+            assert_eq!(
+                engine.state().costs().exponent(),
+                engine.state().costs().activated()
+            );
+            assert_eq!(engine.shared_basis().tolerances(), engine.spec.settings);
+        }
+    }
+}
+
+// Strict pivots go on for several stops on the budget before they fail: none may lose the optimum
+// they set out from, and the end is that of a solve in one piece.
+#[test]
+fn an_optimum_is_given_back_over_stops_on_the_budget() {
+    let run = |pivots| {
+        let mut settings = policy::SimplexPolicy::default();
+        settings.dispatch.method = policy::Method::Primal;
+        settings.scaling.mode = policy::Scaling::BoxRow;
+        settings.sharpness = policy::Sharpness::On;
+        let (mut engine, _) = engine_under(
+            &[(0, 10), (0, 5), (0, 1), (0, 7)],
+            &[
+                (&[651, 0, 0, 0], row::Range::AtMost(655)),
+                (&[0, 0, -2, -5_127], row::Range::AtMost(-35_891)),
+                (
+                    &[-11, -4, 1_099_012_320, -4],
+                    row::Range::Equal(1_099_012_273),
+                ),
+            ],
+            &[2, 0, 0, 0],
+            settings,
+        );
+        let chunk = solve::Request::new(solve::Budget::new(solve::Pivots::new(pivots)));
+        let mut kept = 0;
+        for _ in 0..100 {
+            match engine.solve(chunk).unwrap() {
+                solve::Outcome::Optimal(view) => {
+                    let values: Vec<_> = view.values().collect();
+                    return (kept, view.vertex_confirmation(), values);
+                }
+                solve::Outcome::Unsolved(solve::Unsolved {
+                    cause: solve::Cause::Budget,
+                    ..
+                }) => kept += u32::from(engine.body.accepted.is_some()),
+                other => panic!("{other:?}"),
+            }
+        }
+        panic!("no end in 100 chunks of {pivots}");
+    };
+    let (_, confirmation, values) = run(1_000);
+    assert_eq!(confirmation, solve::solution::VertexConfirmation::Doubted);
+    for pivots in [1, 3] {
+        let (kept, chunked, chunked_values) = run(pivots);
+        assert!(kept > 1, "{pivots}");
+        assert_eq!((chunked, &chunked_values), (confirmation, &values));
+    }
+}
+
+// Every pass over the model a sharp solve makes on top of a steering one, the looks for doubt and
+// the residuals of the refinement, is on the clock, and so are the solves between them.
+#[test]
+fn refining_an_optimum_in_doubt_is_charged_to_the_clock() {
+    let spent = |sharpness| {
+        let mut settings = policy::SimplexPolicy::default();
+        settings.dispatch.method = policy::Method::Dual;
+        settings.sharpness = sharpness;
+        let (mut engine, _) = engine_under(
+            &[(0, 5), (0, 6), (0, 4), (0, 35_087)],
+            &[
+                (&[3, -6, -65, -3_033], row::Range::AtMost(-106_418_884)),
+                (&[-1, 0, 0, 889], row::Range::Equal(31_192_343)),
+            ],
+            &[-114_631_105, 0, -115_258, 3],
+            settings,
+        );
+        let mut clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let outcome = engine.solve_with_clock(super::request(None), None, &mut clock);
+        assert!(matches!(outcome, Ok(solve::Outcome::Optimal(_))));
+        let counters = engine.counters();
+        let touched = counters.touched;
+        (
+            counters.pivots,
+            clock.family_count(clock::CounterFamily::Engine),
+            touched.passes.recomputed + touched.linear.solves(),
+        )
+    };
+    let (steering, sharp) = (spent(policy::Sharpness::Off), spent(policy::Sharpness::On));
+    assert_eq!(sharp.0, steering.0);
+    assert!(sharp.2 > steering.2);
+    assert_eq!(sharp.1 - steering.1, sharp.2 - steering.2);
 }

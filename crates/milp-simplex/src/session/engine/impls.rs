@@ -65,6 +65,10 @@ impl super::SimplexEngine for dual::Dual {
         dual::Dual::scope(self)
     }
 
+    fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
+        dual::Dual::vertex_confirmation(self)
+    }
+
     fn retrying(&self) -> bool {
         dual::Dual::retrying(self)
     }
@@ -197,6 +201,10 @@ impl super::SimplexEngine for primal::Primal {
 
     fn scope(&self) -> vertex::Scope {
         primal::Primal::scope(self)
+    }
+
+    fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
+        primal::Primal::vertex_confirmation(self)
     }
 
     fn retrying(&self) -> bool {
@@ -380,6 +388,14 @@ impl super::SimplexEngine for SiftingDriver<'_> {
             self.dual.scope()
         } else {
             self.primal.scope()
+        }
+    }
+
+    fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
+        if self.uses_dual_terminal() {
+            self.dual.vertex_confirmation()
+        } else {
+            self.primal.vertex_confirmation()
         }
     }
 
