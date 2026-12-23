@@ -104,6 +104,33 @@ pub(crate) fn water_fill_stop_caps(
     Some(alloc)
 }
 
+/// Stop caps of the next wave of a batch whose results count only up to the first stopped worker:
+/// the longest run of leading workers whose whole plans fit into `global_rem` together, or the
+/// first worker alone with all that remains.
+///
+/// The caller plans the following wave from the work this one really spent. A worker is therefore
+/// stopped only once the workers before it left too little work, as the same roles would be on
+/// one thread, although plans are far larger than what is usually spent.
+pub(crate) fn next_wave_stop_caps(
+    planned_caps: &[u64],
+    global_rem: Option<u64>,
+) -> Vec<Option<u64>> {
+    let mut planned = 0_u128;
+    let fitting = planned_caps
+        .iter()
+        .take_while(|&&cap| {
+            planned = planned.saturating_add(u128::from(cap));
+            global_rem.is_none_or(|rem| planned <= u128::from(rem))
+        })
+        .count();
+    let wave = planned_caps.get(..fitting.max(1)).unwrap_or(planned_caps);
+
+    match water_fill_stop_caps(wave, global_rem) {
+        Some(caps) => caps.into_iter().map(Some).collect(),
+        None => vec![None; wave.len()],
+    }
+}
+
 /// Returns `true` when an LP outcome could have been altered by an expired stop frame.
 ///
 /// Covers `Cause::Budget` directly and `Cause::Numerical(_)` (or any future non-cancelled
@@ -350,6 +377,42 @@ mod tests {
 
         // Unlimited budget produces None.
         assert_eq!(super::water_fill_stop_caps(&planned, None), None);
+    }
+
+    #[test]
+    fn next_wave_takes_leading_workers_whose_plans_fit_together() {
+        let planned = [1_100_u64, 900, 2_500, 1_200];
+        assert_eq!(super::next_wave_stop_caps(&planned, None), vec![None; 4]);
+        assert!(super::next_wave_stop_caps(&[], Some(10)).is_empty());
+        for (rem, members) in [
+            (0_u64, 1_usize),
+            (1_099, 1),
+            (1_100, 1),
+            (1_999, 1),
+            (2_000, 2),
+            (4_600, 3),
+            (5_700, 4),
+            (9_001, 4),
+        ] {
+            let caps = super::next_wave_stop_caps(&planned, Some(rem));
+            assert_eq!(caps.len(), members, "rem={rem}");
+            assert_eq!(caps.iter().flatten().sum::<u64>(), rem);
+            // Only a lone first worker may get less than its plan.
+            assert!(
+                members == 1
+                    || caps
+                        .iter()
+                        .flatten()
+                        .zip(&planned)
+                        .all(|(cap, plan)| cap >= plan),
+                "rem={rem}"
+            );
+        }
+        // Sums exceeding u64::MAX must not saturate into fitting together.
+        assert_eq!(
+            super::next_wave_stop_caps(&[u64::MAX, u64::MAX], Some(u64::MAX)),
+            vec![Some(u64::MAX)]
+        );
     }
 
     #[test]

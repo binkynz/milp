@@ -41,10 +41,6 @@ impl Stage4PassKind {
     pub(super) const fn is_lns(self) -> bool {
         matches!(self, Self::LnsRens | Self::CrossoverDins)
     }
-
-    pub(super) const fn uses_completion_headroom(self) -> bool {
-        !self.is_lns() && !matches!(self, Self::Pump)
-    }
 }
 
 /// Whether a primal incumbent is known, selecting the rule set of each root role.
@@ -248,6 +244,23 @@ pub(super) struct Stage4WorkerRole {
     pub(super) kind: Stage4PassKind,
     pub(super) rules: &'static [heur::RuleFamily],
     pub(super) budget_sub_ticks: u64,
+}
+
+impl Stage4WorkerRole {
+    /// Whether the role can end with an integer skeleton that still needs its LP completion.
+    ///
+    /// A sub-MIP or the pump completes inside its own budget. `Rens` without an incumbent first
+    /// dives, and the skeleton of that dive is completed after the budget is spent.
+    pub(super) fn uses_completion_headroom(&self) -> bool {
+        match self.kind {
+            Stage4PassKind::LnsRens => self.rules == RENS_RULES,
+            Stage4PassKind::Pump | Stage4PassKind::CrossoverDins => false,
+            Stage4PassKind::Constructive
+            | Stage4PassKind::Jump
+            | Stage4PassKind::DiveFractional
+            | Stage4PassKind::DiveSecondary => true,
+        }
+    }
 }
 
 pub(super) struct Stage4ConcurrentRoleInput<'a> {

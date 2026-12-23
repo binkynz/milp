@@ -130,7 +130,7 @@ pub(super) fn run_parallel_stage4_workers(
     let no_root_stage_cap = par.plan.remaining_root_cap.is_none();
     let role_budgets: Vec<(u64, bool)> = roles
         .iter()
-        .map(|r| (r.budget_sub_ticks, r.kind.uses_completion_headroom()))
+        .map(|r| (r.budget_sub_ticks, r.uses_completion_headroom()))
         .collect();
     let verify_reserve = worker_budget::stage4_verify_reserve_sub_ticks(
         &mip_policy.execution.family_weights(),
@@ -143,8 +143,6 @@ pub(super) fn run_parallel_stage4_workers(
         comp_headroom,
         verify_reserve,
     );
-    let worker_stops: Option<Arc<[u64]>> =
-        worker_budget::water_fill_stop_caps(&planned_caps, global_rem).map(Arc::<[u64]>::from);
     let found_work_sub_ticks = global_clock.level_sub_ticks();
     let discovery = search::Discovery::new(
         heur::ExecutionStage::Root,
@@ -152,10 +150,10 @@ pub(super) fn run_parallel_stage4_workers(
         global_clock.cumulative_sub_ticks(),
     );
 
-    let raw_res = par.execution.execute_epoch(
-        search::next_solve_id(par.execution),
-        par.cancel,
-        move |wid| -> Result<Stage4WorkerOutput, search::SearchError> {
+    let run_worker = Arc::new(
+        move |wid: clock::WorkerId,
+              worker_stop: Option<u64>|
+              -> Result<Stage4WorkerOutput, search::SearchError> {
             let mut clk = clock::DetClock::new(wid, mip_policy.execution.family_weights());
             let mut worker_suite =
                 suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
@@ -182,9 +180,6 @@ pub(super) fn run_parallel_stage4_workers(
                 .as_ref()
                 .map(|prims| space::Relaxed::new(prims.clone()));
 
-            let worker_stop = worker_stops
-                .as_deref()
-                .and_then(|caps| caps.get(wid.index()).copied());
             let mut cands = Vec::new();
             let mut worker_delta = scheduler::SchedulerDelta::new();
             let mut spent = 0_u64;
@@ -198,12 +193,12 @@ pub(super) fn run_parallel_stage4_workers(
                 };
                 let search_budget = role.budget_sub_ticks.max(1);
                 let worker_comp = worker_budget::stage4_role_worker_comp(
-                    role.kind.uses_completion_headroom(),
+                    role.uses_completion_headroom(),
                     no_root_stage_cap,
                     comp_headroom,
                 );
                 let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
-                // Per-worker stop frame allocated by water-filling across active workers, never a role budget.
+                // Per-worker stop frame of this wave, never a role budget.
                 let stop_cap = worker_stop.map(|ws| ws.saturating_sub(spent));
                 if unclipped_frame_cap == 0 {
                     break;
@@ -323,32 +318,35 @@ pub(super) fn run_parallel_stage4_workers(
         },
     );
 
-    let mut sorted = match raw_res {
-        Ok(list) => match list.into_iter().collect::<Result<Vec<_>, _>>() {
-            Ok(items) => items,
-            Err(err) => {
-                suite_driver.set_pre_lp_seed(pre_lp_seed_vec);
-                return Err(err);
-            }
-        },
-        Err(exec::ExecError::Cancelled { .. }) => Vec::new(),
-        Err(source) => {
+    // The roles read one shared snapshot, so the split into waves never changes a result.
+    let wave_batch = run_stage4_waves(
+        par.execution,
+        par.cancel,
+        &planned_caps,
+        global_rem,
+        run_worker,
+        |w| (w.worker, w.clock_delta.sub_ticks(), w.stopped_by_stop_frame),
+    );
+    let wave_batch = match wave_batch {
+        Ok(batch) => batch,
+        Err(err) => {
             suite_driver.set_pre_lp_seed(pre_lp_seed_vec);
-            return Err(search::SearchError::Exec { source });
+            return Err(err);
         }
     };
+    let sorted = wave_batch.outputs;
+    let all_ran = wave_batch.all_ran;
     suite_driver.set_pre_lp_seed(pre_lp_seed_vec);
-    sorted.sort_by_key(|w| w.worker);
 
-    let hit_global_stop = sorted.iter().any(|w| w.stopped_by_stop_frame);
+    let hit_global_stop = !all_ran || sorted.iter().any(|w| w.stopped_by_stop_frame);
+    let batch_start_sub_ticks = global_clock.cumulative_sub_ticks();
     let clk_deltas: Vec<clock::ClockDelta> = sorted.iter().map(|w| w.clock_delta).collect();
     global_clock.merge_deltas(clk_deltas);
-    let batch_end_sub_ticks = global_clock.cumulative_sub_ticks();
-    let batch_ok = !hit_global_stop
-        && matches!(
-            search::check_budget(par.mip_policy, global_clock, par.cancel),
-            clock::CheckOutcome::Continue
-        );
+    let cancelled = clock::CancelToken::any_cancelled(par.cancel);
+    // Canonical time stamp of the batch: workers count one after the other in `WorkerId` order.
+    let mut stamp_sub_ticks = batch_start_sub_ticks;
+    let mut batch_elapsed = 0_u64;
+    let mut stopped = false;
 
     let mut par_spend = Stage4ParallelSpend {
         total_spent_sub_ticks: 0,
@@ -372,7 +370,15 @@ pub(super) fn run_parallel_stage4_workers(
         }
         heur_scheduler.merge_delta(&w.heur_delta);
         heur_delta.merge(&w.heur_delta);
-        if batch_ok {
+        // A worker that ran to its end does not depend on the work limit, so its points stand as
+        // long as no worker stamped before it was stopped. Later points would reach a larger
+        // limit at another time stamp.
+        stopped |= w.stopped_by_stop_frame;
+        let w_sub_ticks = w.clock_delta.sub_ticks();
+        stamp_sub_ticks = stamp_sub_ticks.saturating_add(w_sub_ticks);
+        batch_elapsed = batch_elapsed.saturating_add(w_sub_ticks);
+        let within_limit = global_rem.is_none_or(|rem| batch_elapsed < rem);
+        if !stopped && !cancelled && within_limit {
             for rec in w.candidates {
                 budgets::record_verified_incumbent(verified_pool, rec.clone());
                 if let Some(crushed) = commit::crush_incumbent_for_pool(par.ctx, &rec) {
@@ -385,7 +391,7 @@ pub(super) fn run_parallel_stage4_workers(
                         observer,
                         par.ctx.objective.active_level,
                         &rec,
-                        batch_end_sub_ticks,
+                        stamp_sub_ticks,
                     );
                     search::adopt_incumbent(best_incumbent, rec);
                 }
@@ -395,6 +401,107 @@ pub(super) fn run_parallel_stage4_workers(
     suite_driver.scheduler = heur_scheduler.clone();
 
     Ok(par_spend)
+}
+
+pub(super) struct WaveBatch<T> {
+    pub(super) outputs: Vec<T>,
+    pub(super) all_ran: bool,
+}
+
+/// Runs `planned_caps.len()` indexed tasks in canonical waves whose stop caps follow
+/// [`worker_budget::next_wave_stop_caps`].
+///
+/// Whenever a worker stops at a wave stop cap strictly smaller than the serial remaining budget
+/// left by the unstopped prefix ahead of it, that stopped attempt (and every worker after it in
+/// the wave) is dropped and the worker is re-run alone with the exact remaining budget.
+pub(super) fn run_stage4_waves<T, F>(
+    execution: &exec::Execution,
+    cancel: Option<&clock::CancelToken>,
+    planned_caps: &[u64],
+    global_rem: Option<u64>,
+    run_worker: Arc<F>,
+    info: impl Fn(&T) -> (clock::WorkerId, u64, bool),
+) -> Result<WaveBatch<T>, search::SearchError>
+where
+    T: Send + 'static,
+    F: Fn(clock::WorkerId, Option<u64>) -> Result<T, search::SearchError> + Send + Sync + 'static,
+{
+    let workers = planned_caps.len();
+    let mut sorted: Vec<T> = Vec::with_capacity(workers);
+    let mut wave_rem = global_rem;
+    let mut retry_lone = false;
+    let mut all_ran = true;
+
+    while sorted.len() < workers {
+        let first = sorted.len();
+        let first_id = u16::try_from(first).unwrap_or(u16::MAX);
+        let wave = if retry_lone {
+            vec![wave_rem]
+        } else {
+            worker_budget::next_wave_stop_caps(
+                planned_caps.get(first..).unwrap_or_default(),
+                wave_rem,
+            )
+        };
+        retry_lone = false;
+        let run = Arc::clone(&run_worker);
+        let wave_caps = wave.clone();
+        let raw_res =
+            execution.execute_epoch(search::next_solve_id(execution), cancel, move |slot| {
+                let stop = wave_caps.get(slot.index()).copied()?;
+                Some(run(
+                    clock::WorkerId::new(slot.get().saturating_add(first_id)),
+                    stop,
+                ))
+            });
+        let mut outputs = match raw_res {
+            Ok(list) => list.into_iter().flatten().collect::<Result<Vec<_>, _>>()?,
+            Err(exec::ExecError::Cancelled { .. }) => Vec::new(),
+            Err(source) => return Err(search::SearchError::Exec { source }),
+        };
+        if outputs.is_empty() {
+            all_ran = false;
+            break;
+        }
+        outputs.sort_by_key(|w| info(w).0);
+        let mut stopped_truly = false;
+        for w in outputs {
+            let (wid, spent, stopped) = info(&w);
+            let stop_cap = wid
+                .index()
+                .checked_sub(first)
+                .and_then(|slot_idx| wave.get(slot_idx))
+                .copied()
+                .flatten();
+            if stopped
+                && let (Some(actual_rem), Some(cap)) = (wave_rem, stop_cap)
+                && actual_rem > cap
+            {
+                // Earlier workers finished below their planned caps, so this worker's wave stop
+                // cap was strictly smaller than the serial remaining budget. Drop this stopped
+                // attempt and re-run it alone with the exact remaining budget.
+                retry_lone = true;
+                break;
+            }
+            wave_rem = wave_rem.map(|rem| rem.saturating_sub(spent));
+            sorted.push(w);
+            if stopped || wave_rem == Some(0) {
+                stopped_truly = true;
+                break;
+            }
+        }
+        if stopped_truly {
+            if sorted.len() < workers {
+                all_ran = false;
+            }
+            break;
+        }
+    }
+
+    Ok(WaveBatch {
+        outputs: sorted,
+        all_ran,
+    })
 }
 
 pub(super) fn delta_root_heur_spent(delta: &metrics::MetricsDelta) -> u64 {

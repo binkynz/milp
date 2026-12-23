@@ -997,6 +997,28 @@ fn concurrent_roles(
     })
 }
 
+#[test]
+fn discovery_rens_keeps_completion_headroom_for_its_plunge() {
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let phase_cap = wu(8_388_608);
+    for (incumbent, expected) in [
+        (schedule::IncumbentPresence::Absent, true),
+        (schedule::IncumbentPresence::Present, false),
+    ] {
+        let roles = concurrent_roles(incumbent, phase_cap, wu(2_097_152));
+        let rens = roles
+            .iter()
+            .find(|r| r.kind == schedule::Stage4PassKind::LnsRens)
+            .expect("rens role");
+        assert_eq!(rens.uses_completion_headroom(), expected, "{incumbent:?}");
+        let pump = roles
+            .iter()
+            .find(|r| r.kind == schedule::Stage4PassKind::Pump)
+            .expect("pump role");
+        assert!(!pump.uses_completion_headroom());
+    }
+}
+
 const ZERO_LNS_PRIOR: milp_heur::scheduler::LnsCostPrior = milp_heur::scheduler::LnsCostPrior {
     setup_sub_ticks: 0,
     lp_sub_ticks: 0,
@@ -1201,7 +1223,7 @@ fn root_role_policy_shares_respect_weights_and_incumbent_caps() {
     let comp_eligible = u64::try_from(
         concurrent
             .iter()
-            .filter(|r| r.kind.uses_completion_headroom())
+            .filter(|r| r.uses_completion_headroom())
             .count(),
     )
     .unwrap_or(0);
@@ -1646,159 +1668,191 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
     );
 }
 
-#[test]
-fn parallel_stage4_surplus_budget_avoids_false_work_limit_when_verify_exceeds_reserve() {
-    struct ExpensiveLazyCheck {
-        support: Vec<milp_core::problem::column::Id>,
-        charge_units: u64,
+struct ExpensiveLazyCheck {
+    support: Vec<milp_core::problem::column::Id>,
+    charge_units: u64,
+}
+impl milp_core::space::lazy::LazyFamily for ExpensiveLazyCheck {
+    fn id(&self) -> milp_core::space::lazy::Id {
+        milp_core::space::lazy::Id::new(0)
     }
-    impl milp_core::space::lazy::LazyFamily for ExpensiveLazyCheck {
-        fn id(&self) -> milp_core::space::lazy::Id {
-            milp_core::space::lazy::Id::new(0)
+    fn capabilities(&self) -> milp_core::space::lazy::Capabilities {
+        milp_core::space::lazy::Capabilities::IntegralOnly
+    }
+    fn support(&self) -> &[milp_core::problem::column::Id] {
+        &self.support
+    }
+    fn owned(&self) -> &[milp_core::problem::column::Id] {
+        &[]
+    }
+    fn check(
+        &self,
+        _pt: &milp_core::space::Point,
+        meter: &mut milp_core::space::lazy::Meter,
+    ) -> milp_core::space::lazy::Verdict {
+        meter.charge(self.charge_units);
+        milp_core::space::lazy::Verdict::Holds
+    }
+    fn complete(
+        &self,
+        pt: &milp_core::space::Point,
+        _meter: &mut milp_core::space::lazy::Meter,
+    ) -> Option<milp_core::space::Point> {
+        Some(pt.clone())
+    }
+    fn separate(
+        &self,
+        _point: &milp_core::space::Relaxed,
+        _out: &mut Vec<milp_core::problem::constraint::LinearConstraint>,
+        _meter: &mut milp_core::space::lazy::Meter,
+    ) {
+    }
+    fn locks(
+        &self,
+        _column: milp_core::problem::column::Id,
+    ) -> Option<milp_core::space::lazy::Locks> {
+        None
+    }
+}
+
+const ROUNDING_ONLY: &[heur::RuleFamily] = &[heur::RuleFamily::Rounding];
+
+/// Two-worker Stage-4 batch over a model whose candidate verification costs twenty reserves.
+struct LazyRoundingBatch {
+    ctx: std::sync::Arc<crate::branch::state::LevelContext>,
+    lowered: std::sync::Arc<milp_model::lp_bridge::direct::LoweredModel>,
+    execution: exec::Execution,
+    verify_reserve: u64,
+    lazy_cost_sub: u64,
+}
+
+struct BatchRun {
+    spend: super::parallel::Stage4ParallelSpend,
+    objective: Option<number::Rational>,
+    clock_sub: u64,
+    incumbents: Vec<(number::Rational, u64)>,
+}
+
+#[derive(Default)]
+struct IncumbentLog(Vec<(number::Rational, u64)>);
+
+impl search::SearchObserver for IncumbentLog {
+    fn on_event(&mut self, ev: &search::SearchEvent) {
+        if let search::SearchEvent::IncumbentAccepted {
+            objective,
+            cumulative_sub_ticks,
+            ..
+        } = ev
+        {
+            self.0.push((objective.clone(), *cumulative_sub_ticks));
         }
-        fn capabilities(&self) -> milp_core::space::lazy::Capabilities {
-            milp_core::space::lazy::Capabilities::IntegralOnly
-        }
-        fn support(&self) -> &[milp_core::problem::column::Id] {
-            &self.support
-        }
-        fn owned(&self) -> &[milp_core::problem::column::Id] {
-            &[]
-        }
-        fn check(
-            &self,
-            _pt: &milp_core::space::Point,
-            meter: &mut milp_core::space::lazy::Meter,
-        ) -> milp_core::space::lazy::Verdict {
-            meter.charge(self.charge_units);
-            milp_core::space::lazy::Verdict::Holds
-        }
-        fn complete(
-            &self,
-            pt: &milp_core::space::Point,
-            _meter: &mut milp_core::space::lazy::Meter,
-        ) -> Option<milp_core::space::Point> {
-            Some(pt.clone())
-        }
-        fn separate(
-            &self,
-            _point: &milp_core::space::Relaxed,
-            _out: &mut Vec<milp_core::problem::constraint::LinearConstraint>,
-            _meter: &mut milp_core::space::lazy::Meter,
-        ) {
-        }
-        fn locks(
-            &self,
-            _column: milp_core::problem::column::Id,
-        ) -> Option<milp_core::space::lazy::Locks> {
-            None
+    }
+}
+
+fn rounding_role(budget_sub_ticks: u64) -> schedule::Stage4WorkerRole {
+    schedule::Stage4WorkerRole {
+        kind: schedule::Stage4PassKind::Constructive,
+        rules: ROUNDING_ONLY,
+        budget_sub_ticks,
+    }
+}
+
+impl LazyRoundingBatch {
+    fn new() -> Self {
+        let mut mb = builder::Builder::new();
+        let origin = milp_core::problem::constraint::Origin::Model(
+            milp_core::problem::constraint::Tag::new(0),
+        );
+        let vars: Vec<_> = (0..4).map(|_| mb.add_binary().expect("bin")).collect();
+        let terms: Vec<_> = vars.iter().map(|&v| (v, 1_i64)).collect();
+        mb.add_linear_domain(terms, domain::Range::Equal(1), origin)
+            .expect("eq");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from(i + 1).unwrap_or(1))),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let base_prob = mb.build().expect("prob");
+        let base_bundle =
+            crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(base_prob.clone()))
+                .expect("base bundle");
+        let weights = policy::MipPolicy::default().execution.family_weights();
+        let verify_reserve = crate::worker_budget::stage4_verify_reserve_sub_ticks(
+            &weights,
+            &base_bundle.kernel_model,
+        );
+        let lazy_charge_units = verify_reserve.max(1).saturating_mul(20);
+        let fam = std::sync::Arc::new(ExpensiveLazyCheck {
+            support: vars,
+            charge_units: lazy_charge_units,
+        });
+        let prob = std::sync::Arc::new(
+            base_prob
+                .with_families(milp_core::space::lazy::Families::new(vec![fam]))
+                .expect("with lazy"),
+        );
+        let bundle = crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob))
+            .expect("bundle");
+        let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+        let lowered = std::sync::Arc::new(
+            milp_model::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model)
+                .expect("low"),
+        );
+        let lazy_cost_sub =
+            weights.charge_for(clock::CounterFamily::Propagation, lazy_charge_units);
+        let workers = exec::WorkerCount::new(2).expect("2 workers");
+        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).expect("pool");
+
+        Self {
+            ctx,
+            lowered,
+            execution: exec::Execution::Pool { pool, workers },
+            verify_reserve,
+            lazy_cost_sub,
         }
     }
 
-    let mut mb = builder::Builder::new();
-    let origin =
-        milp_core::problem::constraint::Origin::Model(milp_core::problem::constraint::Tag::new(0));
-    let vars: Vec<_> = (0..4).map(|_| mb.add_binary().expect("bin")).collect();
-    let terms: Vec<_> = vars.iter().map(|&v| (v, 1_i64)).collect();
-    mb.add_linear_domain(terms, domain::Range::Equal(1), origin)
-        .expect("eq");
-    mb.add_level(
-        objective::Sense::Minimize,
-        vars.iter()
-            .enumerate()
-            .map(|(i, &v)| (v, i64::try_from(i + 1).unwrap_or(1))),
-        0_i64,
-        objective::HoldRule::exact(),
-    )
-    .expect("obj");
-    let base_prob = mb.build().expect("prob");
-    let base_bundle =
-        crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(base_prob.clone()))
-            .expect("base bundle");
-    let weights = policy::MipPolicy::default().execution.family_weights();
-    let verify_reserve =
-        crate::worker_budget::stage4_verify_reserve_sub_ticks(&weights, &base_bundle.kernel_model);
-    let lazy_charge_units = verify_reserve.max(1).saturating_mul(20);
-    let fam = std::sync::Arc::new(ExpensiveLazyCheck {
-        support: vars,
-        charge_units: lazy_charge_units,
-    });
-    let prob = std::sync::Arc::new(
-        base_prob
-            .with_families(milp_core::space::lazy::Families::new(vec![fam]))
-            .expect("with lazy"),
-    );
-    let bundle = crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob))
-        .expect("bundle");
-    let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
-    let lowered = std::sync::Arc::new(
-        milp_model::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"),
-    );
+    fn planned_caps(&self, roles: &[schedule::Stage4WorkerRole]) -> Vec<u64> {
+        let role_budgets: Vec<(u64, bool)> = roles
+            .iter()
+            .map(|r| (r.budget_sub_ticks, r.uses_completion_headroom()))
+            .collect();
+        crate::worker_budget::stage4_worker_planned_caps(
+            2,
+            &role_budgets,
+            false,
+            0,
+            self.verify_reserve,
+        )
+    }
 
-    let role_budget = clock::DetClock::work_units_to_sub_ticks(200);
-    const ROUNDING_ONLY: &[heur::RuleFamily] = &[heur::RuleFamily::Rounding];
-    let roles = [
-        schedule::Stage4WorkerRole {
-            kind: schedule::Stage4PassKind::Constructive,
-            rules: ROUNDING_ONLY,
-            budget_sub_ticks: role_budget,
-        },
-        schedule::Stage4WorkerRole {
-            kind: schedule::Stage4PassKind::Constructive,
-            rules: ROUNDING_ONLY,
-            budget_sub_ticks: role_budget,
-        },
-    ];
-    let role_budgets: Vec<(u64, bool)> = roles
-        .iter()
-        .map(|r| (r.budget_sub_ticks, r.kind.uses_completion_headroom()))
-        .collect();
-    let planned_caps = crate::worker_budget::stage4_worker_planned_caps(
-        2,
-        &role_budgets,
-        false,
-        0,
-        verify_reserve,
-    );
-    let total_planned: u64 = planned_caps.iter().copied().sum();
-    let lazy_cost_sub = weights.charge_for(clock::CounterFamily::Propagation, lazy_charge_units);
-    assert!(
-        lazy_cost_sub > verify_reserve,
-        "test setup must make candidate verification exceed stage4_verify_reserve_sub_ticks"
-    );
-    // Finite global_rem strictly exceeds sum(planned_caps) and leaves generous room for the
-    // lazy check on both workers.
-    let finite_limit = total_planned.saturating_add(lazy_cost_sub.saturating_mul(16));
-
-    let wcount = exec::WorkerCount::new(2).expect("2 workers");
-    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(wcount)).expect("pool");
-    let execution = exec::Execution::Pool {
-        pool,
-        workers: wcount,
-    };
-
-    let run_par = |work_limit: Option<policy::DetBudget>| {
+    fn run(&self, roles: &[schedule::Stage4WorkerRole], limit_sub: Option<u64>) -> BatchRun {
+        let w_ref = clock::DetClock::work_units_to_sub_ticks(200);
         let mut mip_policy = policy::MipPolicy::default();
         mip_policy.execution.workers = policy::WorkerCount::const_clamped(2);
-        mip_policy.execution.work_limit = work_limit;
+        mip_policy.execution.work_limit = limit_sub.map(policy::DetBudget::from_sub_ticks);
         let mut suite = heur::suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
         let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
         let mut heur_delta = heur::scheduler::SchedulerDelta::new();
         let mut best = None;
         let mut verified = Vec::new();
-        let mut obs = search::NullObserver;
+        let mut obs = IncumbentLog::default();
         let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
         let mut global_metrics = milp_model::kernel::metrics::Metrics::new();
         let primals = vec![1.0, 0.0, 0.0, 0.0];
         let spend = super::parallel::run_parallel_stage4_workers(
             super::parallel::Stage4ParallelContext {
-                ctx: &ctx,
+                ctx: &self.ctx,
                 mip_policy: &mip_policy,
-                execution: &execution,
+                execution: &self.execution,
                 exact_held: &[],
                 cancel: None,
                 relax: super::parallel::Stage4Relaxation {
-                    lowered: &lowered,
+                    lowered: &self.lowered,
                     warm_basis: None,
                     final_primals: Some(&primals),
                     root_lb: None,
@@ -1806,10 +1860,10 @@ fn parallel_stage4_surplus_budget_avoids_false_work_limit_when_verify_exceeds_re
                 },
                 plan: super::parallel::Stage4WorkPlan {
                     pool_entries: &[],
-                    roles: &roles,
-                    w_ref: role_budget,
+                    roles,
+                    w_ref,
                     rem_stage4_comp: 0,
-                    remaining_root_cap: Some(role_budget),
+                    remaining_root_cap: Some(w_ref),
                 },
             },
             super::heur_pass::RootIncumbentTargets {
@@ -1823,34 +1877,186 @@ fn parallel_stage4_surplus_budget_avoids_false_work_limit_when_verify_exceeds_re
             (&mut global_clock, &mut global_metrics),
         )
         .expect("parallel stage4");
-        (
+
+        BatchRun {
             spend,
-            best.map(|b| b.point.objective),
-            global_clock.cumulative_sub_ticks(),
-        )
-    };
+            objective: best.map(|b| b.point.objective),
+            clock_sub: global_clock.cumulative_sub_ticks(),
+            incumbents: obs.0,
+        }
+    }
+}
 
-    let (spend_unlim, obj_unlim, clk_unlim) = run_par(None);
-    let (spend_fin, obj_fin, clk_fin) =
-        run_par(Some(policy::DetBudget::from_sub_ticks(finite_limit)));
-
+#[test]
+fn parallel_stage4_surplus_budget_avoids_false_work_limit_when_verify_exceeds_reserve() {
+    let batch = LazyRoundingBatch::new();
+    let roles = [rounding_role(clock::DetClock::work_units_to_sub_ticks(200)); 2];
+    let total_planned: u64 = batch.planned_caps(&roles).iter().copied().sum();
     assert!(
-        spend_unlim.total_spent_sub_ticks > total_planned,
-        "test must overrun planned_caps ({} <= {total_planned})",
-        spend_unlim.total_spent_sub_ticks
+        batch.lazy_cost_sub > batch.verify_reserve,
+        "test setup must make candidate verification exceed stage4_verify_reserve_sub_ticks"
     );
-    assert!(obj_unlim.is_some(), "expected feasible incumbent");
-    assert!(!spend_unlim.hit_global_stop);
+    // Finite global_rem strictly exceeds sum(planned_caps) and leaves generous room for the
+    // lazy check on both workers.
+    let finite_limit = total_planned.saturating_add(batch.lazy_cost_sub.saturating_mul(16));
+
+    let unlim = batch.run(&roles, None);
+    let fin = batch.run(&roles, Some(finite_limit));
+
     assert!(
-        !spend_fin.hit_global_stop,
+        unlim.spend.total_spent_sub_ticks > total_planned,
+        "test must overrun planned_caps ({} <= {total_planned})",
+        unlim.spend.total_spent_sub_ticks
+    );
+    assert!(unlim.objective.is_some(), "expected feasible incumbent");
+    assert!(!unlim.spend.hit_global_stop);
+    assert!(
+        !fin.spend.hit_global_stop,
         "finite global_rem > sum(planned_caps) with surplus headroom must not report false WorkLimit"
     );
-    assert_eq!(obj_fin, obj_unlim);
+    assert_eq!(fin.objective, unlim.objective);
     assert_eq!(
-        spend_fin.total_spent_sub_ticks,
-        spend_unlim.total_spent_sub_ticks
+        fin.spend.total_spent_sub_ticks,
+        unlim.spend.total_spent_sub_ticks
     );
-    assert_eq!(clk_fin, clk_unlim);
+    assert_eq!(fin.clock_sub, unlim.clock_sub);
+}
+
+#[test]
+fn parallel_stage4_fills_stop_caps_in_schedule_order_like_the_serial_loop() {
+    let batch = LazyRoundingBatch::new();
+    // Each worker affords its verification once, but an even split affords it for neither.
+    let budget = batch.lazy_cost_sub.saturating_add(batch.lazy_cost_sub / 2);
+    let roles = [rounding_role(budget); 2];
+    let planned = batch.planned_caps(&roles);
+    let limit = planned
+        .first()
+        .copied()
+        .expect("first cap")
+        .saturating_add(batch.verify_reserve);
+
+    let tight = batch.run(&roles, Some(limit));
+    let roomy = batch.run(&roles, Some(limit.saturating_mul(8)));
+    assert!(tight.spend.hit_global_stop && !roomy.spend.hit_global_stop);
+    assert!(tight.objective.is_some());
+    assert_eq!(tight.incumbents, roomy.incumbents);
+}
+
+#[test]
+fn parallel_stage4_keeps_points_of_workers_ahead_of_a_stopped_one() {
+    let batch = LazyRoundingBatch::new();
+    let budget = batch.lazy_cost_sub.saturating_add(batch.lazy_cost_sub / 2);
+    let roles = [rounding_role(budget); 2];
+    let unlim = batch.run(&roles, None);
+    let single_spend = unlim.clock_sub / 2;
+    assert!(single_spend > 0 && unlim.objective.is_some());
+
+    // First worker finishes cleanly and second worker genuinely exhausts actual_rem.
+    let keep_limit = single_spend.saturating_add(single_spend / 2);
+    let kept = batch.run(&roles, Some(keep_limit));
+    let kept_roomy = batch.run(&roles, Some(keep_limit.saturating_mul(8)));
+    assert!(kept.spend.hit_global_stop && !kept_roomy.spend.hit_global_stop);
+    assert!(kept.objective.is_some());
+    assert_eq!(kept.incumbents.len(), 1);
+    assert!(
+        kept_roomy.incumbents.starts_with(&kept.incumbents),
+        "kept {:?} roomy {:?}",
+        kept.incumbents,
+        kept_roomy.incumbents
+    );
+
+    // First worker genuinely stops before verification completes; nothing behind it is emitted.
+    let drop_limit = single_spend / 2;
+    let dropped = batch.run(&roles, Some(drop_limit));
+    let dropped_roomy = batch.run(&roles, Some(drop_limit.saturating_mul(8)));
+    assert!(dropped.spend.hit_global_stop && !dropped_roomy.spend.hit_global_stop);
+    assert_eq!(dropped.objective, None);
+    assert!(dropped.incumbents.is_empty());
+    assert!(dropped_roomy.incumbents.starts_with(&dropped.incumbents));
+}
+
+#[test]
+fn parallel_stage4_waves_retry_starved_worker_for_exact_l_vs_2l_prefix() {
+    struct FakeWorker {
+        worker: clock::WorkerId,
+        spent: u64,
+        stopped: bool,
+        event: Option<usize>,
+    }
+
+    let run_case = |planned: &[u64], spends: &[u64], limit: u64| {
+        let workers = exec::WorkerCount::new(u16::try_from(planned.len()).expect("u16"))
+            .expect("worker count");
+        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).expect("pool");
+        let execution = exec::Execution::Pool { pool, workers };
+        let spends_arc: std::sync::Arc<[u64]> = std::sync::Arc::from(spends);
+        let batch = super::parallel::run_stage4_waves(
+            &execution,
+            None,
+            planned,
+            Some(limit),
+            std::sync::Arc::new(move |wid: clock::WorkerId, stop_cap: Option<u64>| {
+                let idx = wid.index();
+                let real_spend = spends_arc.get(idx).copied().unwrap_or(0);
+                let (spent, stopped) = match stop_cap {
+                    Some(cap) if real_spend > cap => (cap, true),
+                    _ => (real_spend, false),
+                };
+                Ok(FakeWorker {
+                    worker: wid,
+                    spent,
+                    stopped,
+                    event: (!stopped).then_some(idx),
+                })
+            }),
+            |w| (w.worker, w.spent, w.stopped),
+        )
+        .expect("waves ok");
+        let mut events = Vec::new();
+        let mut elapsed = 0_u64;
+        let mut stopped = false;
+        for w in &batch.outputs {
+            stopped |= w.stopped;
+            elapsed = elapsed.saturating_add(w.spent);
+            if !stopped
+                && elapsed < limit
+                && let Some(ev) = w.event
+            {
+                events.push((ev, elapsed));
+            }
+        }
+        (events, batch.all_ran, elapsed)
+    };
+
+    // 3-worker counterexample: planned=[100,100,100], s=[20,20,140] at L=200 vs 2L=400.
+    // Without lone retry on the starved worker, 2L splits [134,133,133] and stops w2 at 133<140,
+    // dropping C2 even though L=200 ran [w0,w1] then [w2] with 160 and emitted [C0,C1,C2].
+    let (ev_3_l, all_3_l, spent_3_l) = run_case(&[100, 100, 100], &[20, 20, 140], 200);
+    let (ev_3_2l, all_3_2l, spent_3_2l) = run_case(&[100, 100, 100], &[20, 20, 140], 400);
+    assert!(all_3_l && all_3_2l);
+    assert_eq!(spent_3_l, 180);
+    assert_eq!(spent_3_2l, 180);
+    assert_eq!(ev_3_l, vec![(0, 20), (1, 40), (2, 180)]);
+    assert!(
+        ev_3_2l.starts_with(&ev_3_l),
+        "3-worker L={ev_3_l:?} must be prefix of 2L={ev_3_2l:?}"
+    );
+    assert_eq!(ev_3_2l, ev_3_l);
+
+    // 4-worker counterexample: planned=[100;4], s=[10,10,10,260] at L=300 vs 2L=600.
+    // Without lone retry on the starved worker, 2L splits [150;4] and stops w3 at 150<260,
+    // dropping C3 even though L=300 ran [w0,w1,w2] then [w3] with 270 and emitted [C0,C1,C2,C3].
+    let (ev_4_l, all_4_l, spent_4_l) = run_case(&[100; 4], &[10, 10, 10, 260], 300);
+    let (ev_4_2l, all_4_2l, spent_4_2l) = run_case(&[100; 4], &[10, 10, 10, 260], 600);
+    assert!(all_4_l && all_4_2l);
+    assert_eq!(spent_4_l, 290);
+    assert_eq!(spent_4_2l, 290);
+    assert_eq!(ev_4_l, vec![(0, 10), (1, 20), (2, 30), (3, 290)]);
+    assert!(
+        ev_4_2l.starts_with(&ev_4_l),
+        "4-worker L={ev_4_l:?} must be prefix of 2L={ev_4_2l:?}"
+    );
+    assert_eq!(ev_4_2l, ev_4_l);
 }
 
 #[test]

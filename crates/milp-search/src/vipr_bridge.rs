@@ -1,7 +1,7 @@
 //! Proof-certificate emission and multi-level status combination helpers.
 //!
 //! Ensures exact leaf/root certificate generation charges its deterministic sub-ticks into the
-//! caller's [`clock::GlobalClock`] and maps proof-byte budget exhaustion to
+//! caller's [`milp_core::clock::GlobalClock`] and maps proof-byte budget exhaustion to
 //! [`search::ViprStatus::BudgetCapped`] rather than aborting the solve.
 
 #[cfg(feature = "vipr")]

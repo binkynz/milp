@@ -180,7 +180,7 @@ pub(super) fn parallel_stage4_per_role_comp(
     }
     let comp_roles = roles
         .iter()
-        .filter(|r| r.kind.uses_completion_headroom())
+        .filter(|r| r.uses_completion_headroom())
         .count();
     let Ok(comp_roles_u64) = u64::try_from(comp_roles) else {
         return 0;
