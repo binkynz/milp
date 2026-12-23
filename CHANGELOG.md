@@ -76,6 +76,10 @@ never internal refactors, threshold tuning, or private module reorganizations.
   candidates already found at frame expiry; opening parallel-root LP bursts extend past `2_048`
   ticks only while the certified dual bound rises; removed the unused `ParRootPolicy::canonical_ordinal_merge`
   field; and `milp-bench` `--settings` JSON rejects unknown top-level and `ablation` fields.
+  Parallel tree epochs now settle at the work limit in canonical worker order (keeping only
+  incumbents stamped within the remaining budget and reopening cut workers' nodes), and expired
+  mixed-integer heuristic frames skip speculative LP completions while still certifying exact
+  all-integer candidates.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
