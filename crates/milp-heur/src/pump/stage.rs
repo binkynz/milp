@@ -47,9 +47,18 @@ pub(super) struct PumpStageMut<'a> {
     pub(super) mid_repair_spent_sub: &'a mut u64,
 }
 
+/// How one pump stage ended.
+pub(super) enum StageEnd {
+    /// A verified point that ends the pump.
+    Candidate(heur::PrimalCandidate),
+    /// A projection spent its whole work cap without finishing. The frame holds only a few caps, so
+    /// further rounds would round points that are no projections either.
+    TruncatedProjection,
+    /// Search share, stall limit, or an integral iterate; later stages may still run.
+    Finished,
+}
+
 /// Runs one `(restart, binary_only)` Feasibility Pump stage.
-///
-/// Returns `Ok(Some(cand))` when an immediate candidate return should exit the outer pump loop.
 pub(super) fn run_pump_stage(
     ctx: &PumpStageCtx<'_>,
     budget: &PumpStageBudget,
@@ -57,7 +66,7 @@ pub(super) fn run_pump_stage(
     restart: u32,
     binary_only: bool,
     clock: &mut clock::DetClock,
-) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+) -> Result<StageEnd, heur::HeurError> {
     let km = ctx.verify_ctx.km;
     let lp_policy: &policy::LpBridgePolicy = ctx.verify_ctx.lp_policy;
     let cancel = ctx.verify_ctx.cancel;
@@ -92,7 +101,7 @@ pub(super) fn run_pump_stage(
     clock.record_scan(active_mask.len().max(1));
 
     let stage_mark = state.lp_engine.mark();
-    let result: Result<Option<heur::PrimalCandidate>, heur::HeurError> = (|| {
+    let result: Result<StageEnd, heur::HeurError> = (|| {
         let mut visited_hashes: Vec<u64> = Vec::new();
         let mut alpha_ppm = if ctx.has_nonzero_obj && restart == 0 {
             super::PUMP_INITIAL_ALPHA_PPM
@@ -102,6 +111,7 @@ pub(super) fn run_pump_stage(
         let mut stall_rounds = 0_u32;
         let mut consecutive_cycles = 0_u32;
         let mut best_dist: Option<f64> = None;
+        let mut truncated = false;
         let mut best_stage_target: Option<(usize, Vec<i64>)> = None;
         let mut rng = clock::DeterministicRng::new(
             0x4650_3230_5075_6d70_u64 ^ u64::from(binary_only) ^ (u64::from(restart) << 8),
@@ -178,7 +188,7 @@ pub(super) fn run_pump_stage(
                 )? {
                     repair::PumpCompletionOutcome::Candidate(cand) => {
                         if !ctx.opts.defer_completion && ctx.has_continuous {
-                            return Ok(Some(cand));
+                            return Ok(StageEnd::Candidate(cand));
                         }
                         let better = state
                             .best_cand
@@ -245,7 +255,7 @@ pub(super) fn run_pump_stage(
                     recovery::IntervalRepairOutcome::Continue => {}
                     recovery::IntervalRepairOutcome::BreakStage => break,
                     recovery::IntervalRepairOutcome::ReturnCandidate(cand) => {
-                        return Ok(Some(cand));
+                        return Ok(StageEnd::Candidate(cand));
                     }
                 }
             }
@@ -292,7 +302,7 @@ pub(super) fn run_pump_stage(
                     state.skeletons,
                     clock,
                 )? {
-                    return Ok(Some(cand));
+                    return Ok(StageEnd::Candidate(cand));
                 }
                 if !state.skeletons.is_empty() {
                     break;
@@ -341,13 +351,22 @@ pub(super) fn run_pump_stage(
                 pivots_cap: budget.pivots_cap,
             };
             let mut proj_frame = clock.push_frame_sub_ticks(proj_rem.unwrap_or(u64::MAX / 4));
-            let next_lp_opt = round::run_projection_step(
+            let proj_out = round::run_projection_step(
                 state.lp_engine,
                 proj_ctx,
                 cancel,
                 proj_frame.clock_mut(),
             )?;
             let _ = proj_frame.finish();
+            let next_lp_opt = match proj_out.status {
+                pump_lp::ProjectionStatus::Truncated => {
+                    truncated = true;
+                    break;
+                }
+                pump_lp::ProjectionStatus::Optimal | pump_lp::ProjectionStatus::Stopped => {
+                    proj_out.point
+                }
+            };
             let Some(next_lp) = next_lp_opt else {
                 if clock.is_frame_expired()
                     || proj_rem == Some(0)
@@ -427,13 +446,18 @@ pub(super) fn run_pump_stage(
             && state.best_cand.is_none()
             && state.skeletons.is_empty()
             && !clock.is_frame_expired()
+            && !clock::CancelToken::any_cancelled(cancel)
             && let Some((_, fallback)) = best_stage_target
             && let Some(cand) = recovery::run_fallback_sweep(ctx, budget, state, fallback, clock)?
         {
-            return Ok(Some(cand));
+            return Ok(StageEnd::Candidate(cand));
         }
 
-        Ok(None)
+        Ok(if truncated {
+            StageEnd::TruncatedProjection
+        } else {
+            StageEnd::Finished
+        })
     })();
     resolve_stage_unwind(result, state.lp_engine.undo(stage_mark))
 }
@@ -535,5 +559,135 @@ mod tests {
                 session::SessionError::Trail { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn stage_preserves_best_cand_on_truncation() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::eq(1_i64),
+            origin,
+        )
+        .expect("r1");
+        b.add_linear(
+            [(x1, 1_i64), (x2, 1_i64)],
+            problem::scalar::LinearRange::eq(1_i64),
+            origin,
+        )
+        .expect("r2");
+        b.add_linear(
+            [(x0, 1_i64), (x2, 1_i64)],
+            problem::scalar::LinearRange::eq(1_i64),
+            origin,
+        )
+        .expect("r3");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 2_i64), (x2, 3_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km =
+            std::sync::Arc::new(model::Model::from_problem(&b.build().expect("prob")).expect("km"));
+        let mut clk =
+            milp_core::clock::DetClock::new(milp_core::clock::WorkerId::MAIN, Default::default());
+        let st = milp_model::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+        let mut trial_trail = milp_model::kernel::trail::Trail::from_model(&km);
+        let mut prop =
+            milp_model::kernel::propagation::Propagation::new(std::sync::Arc::clone(&km));
+        let mut lp_policy = policy::LpBridgePolicy::default();
+        lp_policy.node_work_cap = policy::DetBudget::from_sub_ticks(1);
+        let mut lp_engine = pump_lp::ProjectionLp::new(&km, lp_policy).expect("lp");
+        let mut cur_lp = vec![0.5, 0.5, 0.5];
+        let mut comp_state = super::super::repair::PumpCompletionState {
+            tried: std::collections::BTreeSet::new(),
+            best_near: None,
+        };
+        let saved = heur::PrimalCandidate {
+            values: vec![
+                milp_exact::number::Rational::from(1),
+                milp_exact::number::Rational::from(0),
+                milp_exact::number::Rational::from(0),
+            ],
+            objective: milp_exact::number::Rational::from(42),
+            source: heur::CandidateSource::FeasibilityPump,
+            rule: Some(heur::RuleFamily::FeasibilityPump),
+        };
+        let mut best_cand = Some(saved.clone());
+        let mut skeletons = Vec::new();
+        let mut mid_repair_spent_sub = 0_u64;
+        let verify_ctx = super::super::repair::PumpVerifyCtx {
+            km: &km,
+            lp_policy: &lp_policy,
+            comp_target: crate::verify::completion_stage::CompletionTarget::new(
+                heur::CandidateSource::FeasibilityPump,
+                Some(heur::RuleFamily::FeasibilityPump),
+                true,
+                0,
+            ),
+            lp_cost_hint_sub_ticks: None,
+            cancel: None,
+        };
+        let opts = super::super::PumpSuiteOpts {
+            shared_model: None,
+            root_prop: None,
+            local_boxes: None,
+            defer_completion: true,
+            active_slot: 0,
+        };
+        let cfg = super::super::PumpConfig::default();
+        let stage_ctx = super::PumpStageCtx {
+            verify_ctx: &verify_ctx,
+            st: &st,
+            opts: &opts,
+            cfg: &cfg,
+            obj_i64: &[1, 2, 3],
+            obj_coeffs: &[1.0, 2.0, 3.0],
+            obj_norm: 14.0_f64.sqrt(),
+            level_id: problem::objective::LevelId::new(0),
+            has_nonzero_obj: true,
+            has_general_ints: false,
+            has_continuous: false,
+        };
+        let stage_budget = super::PumpStageBudget {
+            frame_start: 0,
+            frame_total_budget: 1_000_000,
+            mixed_split: None,
+            pivots_cap: 64,
+            rounds_limit: 4,
+            prop_round_cap: 10_000,
+            mid_repair_budget_sub: 0,
+            nnz: 6,
+        };
+        let mut stage_mut = super::PumpStageMut {
+            trial_trail: &mut trial_trail,
+            prop: &mut prop,
+            lp_engine: &mut lp_engine,
+            cur_lp: &mut cur_lp,
+            comp_state: &mut comp_state,
+            best_cand: &mut best_cand,
+            skeletons: &mut skeletons,
+            mid_repair_spent_sub: &mut mid_repair_spent_sub,
+        };
+        let end = super::run_pump_stage(
+            &stage_ctx,
+            &stage_budget,
+            &mut stage_mut,
+            0,
+            false,
+            &mut clk,
+        )
+        .expect("stage ok");
+        assert!(matches!(end, super::StageEnd::TruncatedProjection));
+        assert_eq!(
+            best_cand.as_ref().map(|c| &c.objective),
+            Some(&saved.objective)
+        );
     }
 }

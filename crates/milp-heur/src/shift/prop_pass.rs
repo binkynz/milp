@@ -266,8 +266,6 @@ pub(super) fn run_prop_fixing_pass(
     }
     scratch.undo_log.clear();
     scratch.deepest_vals.clear();
-    let base_trail = cur_trail.mark();
-    let base_prop = prop.mark();
     let mut walk = FixWalk {
         work_vals,
         frame,
@@ -275,33 +273,32 @@ pub(super) fn run_prop_fixing_pass(
     };
     let mut deepest_pos = 0_usize;
     let mut depth_limit = 0_usize;
-    let mut complete = false;
     loop {
+        // An error drops the scope, which returns trail and propagator to the pass's start.
+        let mut scope = trail_scope::PropagationScope::new(cur_trail, prop);
         let descent = run_fixing_descent(
             ctx,
             depth_limit,
-            (cur_trail, &mut *prop),
+            scope.parts(),
             &mut walk,
             &mut deepest_pos,
             cancel,
         )?;
         match descent {
             Descent::Complete => {
-                complete = true;
+                scope.commit();
+                return Ok(true);
+            }
+            Descent::Stopped | Descent::Exhausted { deeper: false } => {
+                scope.commit();
                 break;
             }
-            Descent::Stopped | Descent::Exhausted { deeper: false } => break,
             Descent::Exhausted { deeper: true } => {
-                cur_trail.rollback_to(base_trail);
-                prop.rollback_to(base_prop);
-                prop.record_pending_work(walk.frame.clock_mut());
+                scope.rollback_and_record(walk.frame.clock_mut());
                 rollback_shift_vals(walk.work_vals, &mut walk.scratch.undo_log, 0);
                 depth_limit = depth_limit.saturating_add(1);
             }
         }
-    }
-    if complete {
-        return Ok(true);
     }
     if deepest_pos > 0 && !walk.scratch.deepest_vals.is_empty() {
         walk.work_vals.clone_from(&walk.scratch.deepest_vals);
@@ -467,4 +464,61 @@ fn run_fixing_descent(
     }
 
     Ok(Descent::Complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::{clock, problem};
+    use milp_model::kernel::{model, propagation, structure, trail};
+
+    #[test]
+    fn fixing_pass_restores_trail_and_propagator_on_error() {
+        // Columns `x0..x3`; the propagator's model adds `x4` and `x1 <= x4`, which the trail
+        // lacks. `x0` is fixed first, so the error arrives with a committed decision below it.
+        let build = |extra: bool| {
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..4).map(|_| b.add_binary().expect("binary")).collect();
+            if extra {
+                let x4 = b.add_binary().expect("x4");
+                b.add_linear(
+                    [(*cols.get(1).expect("x1"), 1_i64), (x4, -1_i64)],
+                    problem::scalar::LinearRange::le(0_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                )
+                .expect("row");
+            }
+            model::Model::from_problem(&b.build().expect("prob")).expect("km")
+        };
+        let km = build(false);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let mut cur_trail = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(Arc::new(build(true)));
+        let before = (cur_trail.mark(), prop.mark());
+        let mut frame = clk.push_frame_sub_ticks(1_000_000);
+        let res = super::run_prop_fixing_pass(
+            &mut super::ShiftPropCtx {
+                km: &km,
+                st: &st,
+                level_id: problem::objective::LevelId::new(0),
+                obj_coeffs: &[0; 4],
+                relaxed: &[1.0; 4],
+                confidence_order: true,
+            },
+            &mut cur_trail,
+            &mut prop,
+            &mut vec![1; 4],
+            &mut super::PropPassScratch::default(),
+            None,
+            &mut frame,
+        );
+        let _ = frame.finish();
+
+        assert!(res.is_err());
+        assert_eq!((cur_trail.mark(), prop.mark()), before);
+        assert!(cur_trail.entries().is_empty());
+    }
 }

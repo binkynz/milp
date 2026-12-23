@@ -248,14 +248,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     lp_engine.set_projection_work_cap(proj_work_cap);
 
     let mixed_split = (!opts.defer_completion)
-        .then(|| {
-            adapter_budget::split_mixed_integer_frame_budget_with_hint(
-                km,
-                lp_policy,
-                cfg.frame_budget_sub_ticks,
-                cfg.lp_cost_hint_sub_ticks,
-            )
-        })
+        .then(|| adapter_budget::split_pump_frame_budget(km, cfg.frame_budget_sub_ticks))
         .flatten();
 
     // The loaded basis is dual feasible for the original objective only, and tightened boxes leave
@@ -453,7 +446,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             .min((frame_total_budget / 3).max(1));
     let mut mid_repair_spent_sub = 0_u64;
 
-    for restart in 0..2_u32 {
+    'restarts: for restart in 0..2_u32 {
         if best_cand.is_some()
             || !skeletons.is_empty()
             || clock.is_frame_expired()
@@ -513,7 +506,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 skeletons: &mut skeletons,
                 mid_repair_spent_sub: &mut mid_repair_spent_sub,
             };
-            if let Some(cand) = stage::run_pump_stage(
+            match stage::run_pump_stage(
                 &stage_ctx,
                 &stage_budget,
                 &mut stage_mut,
@@ -521,7 +514,11 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 binary_only,
                 clock,
             )? {
-                return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
+                stage::StageEnd::Candidate(cand) => {
+                    return Ok(verify::completion_stage::RuleOutcome::Candidate(cand));
+                }
+                stage::StageEnd::TruncatedProjection => break 'restarts,
+                stage::StageEnd::Finished => {}
             }
         }
     }
@@ -1328,5 +1325,70 @@ mod tests {
         let clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         assert_eq!(super::search_remaining(Some((70, 30)), 0, &clk), Some(70));
         assert_eq!(super::search_remaining(None, 0, &clk), None);
+    }
+
+    #[test]
+    fn a_truncated_projection_ends_the_pump() {
+        for n in [60_usize, 240] {
+            // An odd cycle of `x + y == 1` rows has no integer point, so no rounding ends the
+            // pump; the sliding covers give each projection work to do.
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            let [y0, y1, y2] = [(); 3].map(|()| b.add_binary().expect("y"));
+            let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+            for window in cols.windows(3) {
+                b.add_linear(
+                    window.iter().map(|&c| (c, 2_i64)),
+                    problem::scalar::LinearRange::ge(3_i64),
+                    origin,
+                )
+                .expect("cover");
+            }
+            for (u, v) in [(y0, y1), (y1, y2), (y0, y2)] {
+                b.add_linear(
+                    [(u, 1_i64), (v, 1_i64)],
+                    problem::scalar::LinearRange::eq(1_i64),
+                    origin,
+                )
+                .expect("odd cycle");
+            }
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let rel = milp_core::space::Relaxed::new(vec![0.5; n + 3]);
+            let engine_work = |rounds: u32, cap: policy::DetBudget| {
+                let mut heur_policy = policy::HeurPolicy::default();
+                heur_policy.dive_and_pump.feasibility_pump_rounds =
+                    policy::PositiveCount::const_new(rounds);
+                let mut lp_policy = policy::LpBridgePolicy::default();
+                lp_policy.node_work_cap = cap;
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+                let found = run_feasibility_pump(
+                    &km,
+                    None,
+                    super::PumpRequest {
+                        relaxation: Some(&rel),
+                        heur_policy: &heur_policy,
+                        lp_policy: &lp_policy,
+                        warm_basis: None,
+                        lowered: None,
+                        cfg: super::PumpConfig::default().with_frame_budget(Some(
+                            clock::DetClock::work_units_to_sub_ticks(262_144),
+                        )),
+                    },
+                    None,
+                    &mut clk,
+                )
+                .expect("pump ok");
+                assert!(found.is_none(), "n={n}");
+                clk.family_count(clock::CounterFamily::Engine)
+            };
+            let default_cap = policy::LpBridgePolicy::default().node_work_cap;
+            assert!(
+                engine_work(8, default_cap) > engine_work(1, default_cap),
+                "n={n}: finished projections keep the pump going"
+            );
+            let tiny = policy::DetBudget::from_sub_ticks(1);
+            assert_eq!(engine_work(8, tiny), engine_work(1, tiny), "n={n}");
+        }
     }
 }

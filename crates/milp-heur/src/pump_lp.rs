@@ -52,6 +52,35 @@ pub struct ProjectionMark {
     bound_epoch: u64,
 }
 
+/// Result of one projection LP solve, distinguishing optimal points from budget stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectionStatus {
+    /// The projection solved to optimality.
+    Optimal,
+    /// The projection stopped on its work or pivot budget before proving optimality.
+    Truncated,
+    /// The projection stopped without hitting its work or pivot budget.
+    Stopped,
+}
+
+/// Output of one projection LP solve.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectionSolve {
+    /// Optimal point or last usable iterate when available.
+    pub(crate) point: Option<Vec<f64>>,
+    /// How the simplex solve terminated.
+    pub(crate) status: ProjectionStatus,
+}
+
+impl ProjectionSolve {
+    pub(crate) const fn stopped_none() -> Self {
+        Self {
+            point: None,
+            status: ProjectionStatus::Stopped,
+        }
+    }
+}
+
 /// Persistent warm-started dual-simplex projection LP engine.
 pub struct ProjectionLp {
     lowered: Arc<direct::LoweredModel>,
@@ -300,16 +329,16 @@ impl ProjectionLp {
     /// Replaces the active objective with a convex blend `(1 - alpha) * L1_dist(x, target)`
     /// plus `alpha * normalized_orig_obj` over `active_mask` and solves warm-started.
     ///
-    /// Bounded non-binary integer columns with strictly interior targets use auxiliary
+    /// Non-binary integer columns with strictly interior targets use auxiliary
     /// epigraph variables `d_j >= x_j - t_j`, `d_j >= t_j - x_j` so interior targets
     /// receive exact L1 centering gradients rather than zero slopes or box-extreme pushes.
-    pub fn solve_projection(
+    pub(crate) fn solve_projection(
         &mut self,
         proj: ProjectionObjective<'_>,
         max_pivots: u32,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> Result<Option<Vec<f64>>, heur::HeurError> {
+    ) -> Result<ProjectionSolve, heur::HeurError> {
         let alpha = (f64::from(proj.alpha_ppm.min(1_000)) / 1_000.0).clamp(0.0, 1.0);
         let dist_w = 1.0 - alpha;
         let safe_norm = if proj.obj_norm > 1e-9 {
@@ -333,15 +362,15 @@ impl ProjectionLp {
             work_cap: self.projection_work_cap,
         };
 
-        let has_active_bounded_non_bin =
-            proj.km
-                .columns()
-                .iter()
-                .enumerate()
-                .any(|(col_slot, spec)| {
-                    proj.active_mask.get(col_slot).copied().unwrap_or(false)
-                        && objective::is_bounded_non_binary_int(spec)
-                });
+        let has_active_wide_int = proj
+            .km
+            .columns()
+            .iter()
+            .enumerate()
+            .any(|(col_slot, spec)| {
+                proj.active_mask.get(col_slot).copied().unwrap_or(false)
+                    && objective::is_wide_int(spec)
+            });
         let needs_interior = dist_w > 0.0
             && proj
                 .km
@@ -350,7 +379,7 @@ impl ProjectionLp {
                 .enumerate()
                 .any(|(col_slot, spec)| {
                     if !proj.active_mask.get(col_slot).copied().unwrap_or(false)
-                        || !objective::is_bounded_non_binary_int(spec)
+                        || !objective::is_wide_int(spec)
                         || objective::is_one_sided_lock(proj.locks, spec.id)
                     {
                         return false;
@@ -362,10 +391,8 @@ impl ProjectionLp {
                         spec,
                     );
                     let t_v = proj.target.get(col_slot).copied().unwrap_or(0);
-                    match (live_lo.finite(), live_hi.finite()) {
-                        (Some(lo), Some(hi)) => lo < t_v && t_v < hi,
-                        _ => false,
-                    }
+                    live_lo.finite().is_none_or(|lo| lo < t_v)
+                        && live_hi.finite().is_none_or(|hi| t_v < hi)
                 });
 
         let base_view = interior::BaseSimplexView {
@@ -384,7 +411,7 @@ impl ProjectionLp {
             )?;
         }
 
-        if has_active_bounded_non_bin && self.interior.is_some() {
+        if has_active_wide_int && self.interior.is_some() {
             let base_view = interior::BaseSimplexView {
                 simplex: &self.simplex,
                 col_map: &self.lowered.col_map,
@@ -473,6 +500,7 @@ mod tests {
                 &mut clk,
             )
             .expect("proj")
+            .point
             .expect("proj opt");
         assert!(proj.first().copied().unwrap_or(0.0) >= 0.9);
     }
@@ -526,6 +554,7 @@ mod tests {
                 &mut clk,
             )
             .expect("proj")
+            .point
             .expect("proj opt");
         let l1 = (proj.first().copied().unwrap_or(0.0) - 3.0).abs()
             + (proj.get(1).copied().unwrap_or(0.0) - 4.0).abs();
@@ -533,6 +562,68 @@ mod tests {
             (l1 - 1.0).abs() <= 1e-4,
             "expected minimal interior L1 distance 1.0, got {l1} at {proj:?}"
         );
+    }
+
+    #[test]
+    fn interior_l1_projection_centers_integers_with_open_sides() {
+        for (lower, upper) in [
+            (
+                problem::column::Side::Finite(0),
+                problem::column::Side::Free,
+            ),
+            (
+                problem::column::Side::Free,
+                problem::column::Side::Finite(1_000),
+            ),
+            (problem::column::Side::Free, problem::column::Side::Free),
+        ] {
+            let mut b = problem::builder::Builder::new();
+            let x = b
+                .add_column(
+                    problem::column::Column::sided(
+                        lower,
+                        upper,
+                        problem::column::Integrality::Integer,
+                    )
+                    .expect("column"),
+                )
+                .expect("x");
+            b.add_linear(
+                [(x, 1_i64)],
+                problem::scalar::LinearRange::between(1_i64, 900_i64).expect("range"),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("row");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let mut lp =
+                super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp init");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            // One slope would push `x` from 7.4 past the feasible target 7 to its row's end.
+            let proj = lp
+                .solve_projection(
+                    super::ProjectionObjective {
+                        km: &km,
+                        target: &[7],
+                        prev_lp: &[7.4],
+                        active_mask: &[true],
+                        locks: None,
+                        alpha_ppm: 0,
+                        obj_coeffs: &[0.0],
+                        obj_norm: 1.0,
+                    },
+                    128,
+                    None,
+                    &mut clk,
+                )
+                .expect("proj")
+                .point
+                .expect("proj opt");
+            assert!(
+                (proj.first().copied().unwrap_or(0.0) - 7.0).abs() <= 1e-6,
+                "{lower:?}..{upper:?}: {proj:?}"
+            );
+        }
     }
 
     #[test]
@@ -591,6 +682,7 @@ mod tests {
                 &mut clk,
             )
             .expect("proj")
+            .point
             .expect("proj opt");
         assert!(
             proj.first().copied().unwrap_or(1.0) <= 1e-6,
@@ -690,6 +782,7 @@ mod tests {
                     &mut clk,
                 )
                 .expect("proj")
+                .point
                 .expect("proj opt");
             assert!(
                 proj_l1.first().copied().unwrap_or(0.0) >= 1.0 - 1e-6,
@@ -714,6 +807,7 @@ mod tests {
                     &mut clk,
                 )
                 .expect("proj orig")
+                .point
                 .expect("proj orig opt");
             assert!(
                 proj_orig.first().copied().unwrap_or(1.0) <= 1e-6,
@@ -786,6 +880,7 @@ mod tests {
                         &mut clk,
                     )
                     .expect("proj ok")
+                    .point
                     .expect("proj opt");
                 let sum: f64 = proj.iter().sum();
                 assert!(
@@ -980,6 +1075,7 @@ mod tests {
                 &mut clk,
             )
             .expect("proj ok")
+            .point
             .expect("proj opt");
         assert!(
             proj.first()
@@ -1356,12 +1452,14 @@ mod tests {
         assert!(
             lp.solve_projection(proj, 64, Some(&cancelled), &mut clk)
                 .expect("cancelled")
+                .point
                 .is_none()
         );
         assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::FreshObjective);
         assert!(
             lp.solve_projection(proj, 64, None, &mut clk)
                 .expect("proj")
+                .point
                 .is_some()
         );
         assert_eq!(lp.dispatch, dispatch::ProjectionDispatch::Configured);
@@ -1451,7 +1549,7 @@ mod tests {
                 (orig_sid, 1_i64),
                 (orig_sid, 2_i64),
             ])?;
-            Ok(None)
+            Ok(None::<()>)
         })
         .expect_err("duplicate term must fail");
         assert!(matches!(err, heur::HeurError::LpDirect(_)));
@@ -1548,6 +1646,7 @@ mod tests {
                         &mut clk,
                     )
                     .expect("projection")
+                    .point
                     .expect("iterate");
                 x.windows(3)
                     .map(|w| 1.0 - w.iter().sum::<f64>())
@@ -1620,6 +1719,7 @@ mod tests {
                                 &mut clk,
                             )
                             .expect("proj")
+                            .point
                             .expect("proj opt");
                         cur.iter()
                             .zip(&target)
@@ -1632,5 +1732,173 @@ mod tests {
                 assert!((d - p).abs() <= 1e-6, "n={n}: dual {d} vs primal {p}");
             }
         }
+    }
+
+    #[test]
+    fn open_sided_integer_tightened_to_huge_or_unit_span_skips_epigraph() {
+        for (lo, hi, target) in [
+            (-domain::BOUND_LIMIT + 10, domain::BOUND_LIMIT - 10, 7_i64),
+            (0_i64, 1_i64, 1_i64),
+        ] {
+            let mut b = problem::builder::Builder::new();
+            let x = b
+                .add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Free,
+                        problem::column::Side::Free,
+                        problem::column::Integrality::Integer,
+                    )
+                    .expect("col"),
+                )
+                .expect("x");
+            b.add_linear(
+                [(x, 1_i64)],
+                problem::scalar::LinearRange::between(0_i64, 1_000_i64).expect("range"),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("row");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let mut lp =
+                super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp");
+            lp.tighten_column_bounds(
+                x,
+                domain::Endpoint::Finite(lo),
+                domain::Endpoint::Finite(hi),
+            )
+            .expect("tighten");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let out = lp
+                .solve_projection(
+                    super::ProjectionObjective {
+                        km: &km,
+                        target: &[target],
+                        prev_lp: &[0.4],
+                        active_mask: &[true],
+                        locks: None,
+                        alpha_ppm: 0,
+                        obj_coeffs: &[0.0],
+                        obj_norm: 1.0,
+                    },
+                    64,
+                    None,
+                    &mut clk,
+                )
+                .expect("proj ok");
+            assert_eq!(
+                out.status,
+                super::ProjectionStatus::Optimal,
+                "span {lo}..={hi}: expected Optimal, got {out:?}"
+            );
+            assert!(
+                lp.interior.is_none(),
+                "span {lo}..={hi}: must not allocate epigraph interior session"
+            );
+        }
+    }
+
+    #[test]
+    fn optimal_projection_is_never_truncated_when_interior_build_exceeds_cap() {
+        let mut b = problem::builder::Builder::new();
+        let x = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .expect("col"),
+            )
+            .expect("x");
+        let y: Vec<_> = (0..64)
+            .map(|_| b.add_continuous(0, 10).expect("y"))
+            .collect();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        b.add_linear(
+            [(x, 1_i64)],
+            problem::scalar::LinearRange::between(1_i64, 100_i64).expect("range"),
+            origin,
+        )
+        .expect("x_range");
+        for chunk in y.chunks(4) {
+            b.add_linear(
+                chunk.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::ge(0_i64),
+                origin,
+            )
+            .expect("pad");
+        }
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut lp = super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp");
+        let n = km.num_cols();
+        let mut target = vec![0_i64; n];
+        if let Some(slot) = target.first_mut() {
+            *slot = 5;
+        }
+        let mut prev_lp = vec![0.0_f64; n];
+        if let Some(slot) = prev_lp.first_mut() {
+            *slot = 5.4;
+        }
+        let mut active_mask = vec![false; n];
+        if let Some(slot) = active_mask.first_mut() {
+            *slot = true;
+        }
+        let obj_coeffs = vec![0.0_f64; n];
+
+        // Find a work cap large enough for the simplex solve to finish Optimal, yet smaller than
+        // total call elapsed sub-ticks including `build_interior_session` scan overhead.
+        let mut probe_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut probe_lp =
+            super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("probe lp");
+        let total_out = probe_lp
+            .solve_projection(
+                super::ProjectionObjective {
+                    km: &km,
+                    target: &target,
+                    prev_lp: &prev_lp,
+                    active_mask: &active_mask,
+                    locks: None,
+                    alpha_ppm: 0,
+                    obj_coeffs: &obj_coeffs,
+                    obj_norm: 1.0,
+                },
+                64,
+                None,
+                &mut probe_clk,
+            )
+            .expect("probe ok");
+        assert_eq!(total_out.status, super::ProjectionStatus::Optimal);
+        let total_spent = probe_clk.spent_sub_ticks();
+        let tight_cap = clock::QuantizedCap::from_sub_ticks(total_spent.saturating_sub(1).max(1));
+        lp.set_projection_work_cap(tight_cap);
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out = lp
+            .solve_projection(
+                super::ProjectionObjective {
+                    km: &km,
+                    target: &target,
+                    prev_lp: &prev_lp,
+                    active_mask: &active_mask,
+                    locks: None,
+                    alpha_ppm: 0,
+                    obj_coeffs: &obj_coeffs,
+                    obj_norm: 1.0,
+                },
+                64,
+                None,
+                &mut clk,
+            )
+            .expect("proj ok");
+        let elapsed = clk.spent_sub_ticks();
+        assert_eq!(
+            out.status,
+            super::ProjectionStatus::Optimal,
+            "Optimal solve must never be flagged Truncated (elapsed={elapsed}, cap={})",
+            tight_cap.sub_ticks()
+        );
+        let vals = out.point.expect("optimal point");
+        assert!((vals.first().copied().unwrap_or(0.0) - 5.0).abs() <= 1e-6);
     }
 }

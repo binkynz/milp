@@ -19,6 +19,22 @@ pub(crate) fn split_mixed_integer_frame_budget(
     split_mixed_integer_frame_budget_with_hint(km, lp_policy, frame_budget_sub_ticks, None)
 }
 
+/// Splits a Feasibility Pump frame like [`split_mixed_integer_frame_budget`], but always reserves a
+/// quarter: the pump completes points inside its search share as it finds them, and a larger
+/// reserve only costs it the projections it needs to reach one.
+pub(crate) fn split_pump_frame_budget(
+    km: &model::Model,
+    frame_budget_sub_ticks: Option<u64>,
+) -> Option<(u64, u64)> {
+    let total = frame_budget_sub_ticks?;
+    if !verify::has_continuous_columns(km) || total == 0 {
+        return None;
+    }
+    let reserve = total / 4;
+
+    Some((total.saturating_sub(reserve), reserve))
+}
+
 /// Splits a local rule frame budget using an optional measured `lp_cost_hint_sub_ticks`.
 pub(crate) fn split_mixed_integer_frame_budget_with_hint(
     km: &model::Model,

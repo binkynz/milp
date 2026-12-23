@@ -77,7 +77,7 @@ pub(super) fn build_interior_session(
     let mut pairs: Vec<Option<InteriorPair>> = vec![None; km.num_cols()];
     let mut active_pairs: Vec<(usize, InteriorPair)> = Vec::new();
     for (col_slot, col_spec) in km.columns().iter().enumerate() {
-        if !super::objective::is_bounded_non_binary_int(col_spec) {
+        if !super::objective::is_wide_int(col_spec) {
             continue;
         }
         let base_bounds = base
@@ -86,21 +86,32 @@ pub(super) fn build_interior_session(
             .copied()
             .and_then(|base_sid| base_simplex.bounds(bound::Target::Column(base_sid)));
         let (live_lo, live_hi) = super::objective::live_endpoint_bounds(col_spec, base_bounds);
-        let (Some(lo), Some(hi)) = (live_lo.finite(), live_hi.finite()) else {
-            continue;
+        // The target takes the column's own box, the distance `0..=span` (open with either side).
+        // Skip unit boxes (binary) and spans wider than half `BOUND_LIMIT` so `0..=span` stays
+        // in range and matches `objective::is_wide_int`.
+        let span = match (live_lo.finite(), live_hi.finite()) {
+            (Some(lo), Some(hi)) => match hi.checked_sub(lo) {
+                Some(span) if span > 1 && span <= domain::BOUND_LIMIT / 2 => {
+                    domain::Endpoint::Finite(span)
+                }
+                _ => continue,
+            },
+            _ => domain::Endpoint::Free,
         };
-        if lo >= hi {
-            continue;
-        }
-        let Some(span) = hi.checked_sub(lo) else {
-            continue;
-        };
-        let t_bounds = domain::Bounds::new(lo, hi).map_err(direct::DirectError::from)?;
-        let d_bounds = domain::Bounds::new(0, span).map_err(direct::DirectError::from)?;
-        let Ok(target_col) = pb.steered(t_bounds, simplex_model::column::Steering::NONE) else {
+        let t_bounds =
+            domain::Bounds::steered(live_lo, live_hi).map_err(direct::DirectError::from)?;
+        let t_steering =
+            simplex_model::column::Steering::of(side_role(live_lo), side_role(live_hi));
+        let d_bounds = domain::Bounds::steered(domain::Endpoint::Finite(0), span)
+            .map_err(direct::DirectError::from)?;
+        let d_steering = simplex_model::column::Steering::of(
+            simplex_model::column::SideRole::Owned,
+            side_role(span),
+        );
+        let Ok(target_col) = pb.steered(t_bounds, t_steering) else {
             return Ok(None);
         };
-        let Ok(dist_col) = pb.steered(d_bounds, simplex_model::column::Steering::NONE) else {
+        let Ok(dist_col) = pb.steered(d_bounds, d_steering) else {
             return Ok(None);
         };
         let pair = InteriorPair {
@@ -294,12 +305,12 @@ pub(super) fn build_interior_session(
 /// Runs `f` against `interior_slot`, always rewinding `interior.simplex` back to its entry mark.
 ///
 /// If rewinding fails, `interior_slot` is cleared so leaked per-call target bounds cannot persist.
-pub(super) fn run_with_interior_mark<F>(
+pub(super) fn run_with_interior_mark<T, F>(
     interior_slot: &mut Option<Box<InteriorSession>>,
     f: F,
-) -> Result<Option<Vec<f64>>, heur::HeurError>
+) -> Result<Option<T>, heur::HeurError>
 where
-    F: FnOnce(&mut InteriorSession) -> Result<Option<Vec<f64>>, direct::DirectError>,
+    F: FnOnce(&mut InteriorSession) -> Result<T, direct::DirectError>,
 {
     let Some(interior) = interior_slot.as_mut() else {
         return Ok(None);
@@ -313,7 +324,7 @@ where
     match run {
         Ok(res) => {
             undo_res?;
-            Ok(res)
+            Ok(Some(res))
         }
         Err(err) => Err(super::resolve_interior_unwind(err, undo_res)),
     }

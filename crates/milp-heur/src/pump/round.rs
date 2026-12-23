@@ -310,7 +310,7 @@ pub(super) fn run_projection_step(
     step: ProjectionStep<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<Option<Vec<f64>>, heur::HeurError> {
+) -> Result<pump_lp::ProjectionSolve, heur::HeurError> {
     lp.solve_projection(
         pump_lp::ProjectionObjective {
             km: step.km,

@@ -1,7 +1,7 @@
 //! Propagation-guided rounding and interval-sweep tail completion for dives.
 
 use milp_core::{clock, invariant, problem, util};
-use milp_model::kernel::{model, propagation, structure, trail};
+use milp_model::kernel::{model, propagation, structure, trail, trail_scope};
 use milp_model::policy;
 
 use crate as heur;
@@ -31,7 +31,7 @@ enum TailStepOutcome {
 struct TailDecision {
     t_mark: trail::TrailMark,
     p_mark: propagation::Checkpoint,
-    col: usize,
+    col: problem::column::Id,
     alt_val: i64,
     order_idx: usize,
 }
@@ -79,6 +79,34 @@ fn try_fix_and_propagate_tail(
     )
 }
 
+/// Runs [`try_fix_and_propagate_tail`] in a scope that keeps its changes only when consistent, so
+/// a conflict, an expired budget, or an error leaves trail and propagator as they were.
+///
+/// Also returns the marks captured before the attempt.
+fn attempt_tail_fix(
+    ctx: &mut TailPropCtx<'_>,
+    col_id: problem::column::Id,
+    val: i64,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Result<(TailStepOutcome, trail::TrailMark, propagation::Checkpoint), invariant::Error> {
+    let mut scope = trail_scope::PropagationScope::new(ctx.work_trail, ctx.prop);
+    let t_mark = scope.mark();
+    let p_mark = scope.prop_mark();
+    let (work_trail, prop) = scope.parts();
+    let mut step_ctx = TailPropCtx {
+        km: ctx.km,
+        st: ctx.st,
+        level_id: ctx.level_id,
+        work_trail,
+        prop,
+    };
+    let step = try_fix_and_propagate_tail(&mut step_ctx, col_id, val, frame)?;
+    if step == TailStepOutcome::Consistent {
+        scope.commit();
+    }
+    Ok((step, t_mark, p_mark))
+}
+
 fn backtrack_tail_decisions(
     ctx: &mut TailPropCtx<'_>,
     decisions: &mut Vec<TailDecision>,
@@ -90,24 +118,13 @@ fn backtrack_tail_decisions(
         };
         ctx.work_trail.rollback_to(prev.t_mark);
         ctx.prop.rollback_to(prev.p_mark);
-        let Some(prev_spec) = ctx.km.columns().get(prev.col) else {
-            return Ok(None);
-        };
-        let rec_t_mark = ctx.work_trail.mark();
-        let rec_p_mark = ctx.prop.mark();
-        match try_fix_and_propagate_tail(ctx, prev_spec.id, prev.alt_val, pframe)? {
+        let (step, ..) = attempt_tail_fix(ctx, prev.col, prev.alt_val, pframe)?;
+        match step {
             TailStepOutcome::Consistent => {
                 return Ok(Some(prev.order_idx.saturating_add(1)));
             }
-            TailStepOutcome::BudgetExpired => {
-                ctx.work_trail.rollback_to(rec_t_mark);
-                ctx.prop.rollback_to(rec_p_mark);
-                return Ok(None);
-            }
-            TailStepOutcome::Conflict => {
-                ctx.work_trail.rollback_to(rec_t_mark);
-                ctx.prop.rollback_to(rec_p_mark);
-            }
+            TailStepOutcome::BudgetExpired => return Ok(None),
+            TailStepOutcome::Conflict => {}
         }
     }
 
@@ -216,49 +233,34 @@ fn tail_propagated_round(
             alt_raw
         };
 
-        let t_mark = ctx.work_trail.mark();
-        let p_mark = ctx.prop.mark();
-        match try_fix_and_propagate_tail(ctx, spec.id, primary, &mut pframe)? {
+        let (step, t_mark, p_mark) = attempt_tail_fix(ctx, spec.id, primary, &mut pframe)?;
+        match step {
             TailStepOutcome::Consistent => {
                 if alt != primary {
                     decisions.push(TailDecision {
                         t_mark,
                         p_mark,
-                        col: c,
+                        col: spec.id,
                         alt_val: alt,
                         order_idx: idx,
                     });
                 }
                 idx = idx.saturating_add(1);
             }
-            TailStepOutcome::BudgetExpired => {
-                ctx.work_trail.rollback_to(t_mark);
-                ctx.prop.rollback_to(p_mark);
-                break;
-            }
+            TailStepOutcome::BudgetExpired => break,
             TailStepOutcome::Conflict => {
-                ctx.work_trail.rollback_to(t_mark);
-                ctx.prop.rollback_to(p_mark);
                 if pframe.is_expired() {
                     break;
                 }
                 if alt != primary {
-                    let alt_t_mark = ctx.work_trail.mark();
-                    let alt_p_mark = ctx.prop.mark();
-                    match try_fix_and_propagate_tail(ctx, spec.id, alt, &mut pframe)? {
+                    let (alt_step, ..) = attempt_tail_fix(ctx, spec.id, alt, &mut pframe)?;
+                    match alt_step {
                         TailStepOutcome::Consistent => {
                             idx = idx.saturating_add(1);
                             continue;
                         }
-                        TailStepOutcome::BudgetExpired => {
-                            ctx.work_trail.rollback_to(alt_t_mark);
-                            ctx.prop.rollback_to(alt_p_mark);
-                            break;
-                        }
-                        TailStepOutcome::Conflict => {
-                            ctx.work_trail.rollback_to(alt_t_mark);
-                            ctx.prop.rollback_to(alt_p_mark);
-                        }
+                        TailStepOutcome::BudgetExpired => break,
+                        TailStepOutcome::Conflict => {}
                     }
                 }
                 if let Some(next_idx) = backtrack_tail_decisions(ctx, &mut decisions, &mut pframe)?
@@ -311,29 +313,27 @@ pub(super) fn tail_complete(
     let vals = if inp.sweep_cap != Some(0) {
         let mut frame = clock.push_frame_sub_ticks(inp.sweep_cap.unwrap_or(u64::MAX / 4));
         let mut work_trail = inp.cur_trail.clone();
-        let base_prop = inp.prop.mark();
-        let mut prop_ctx = TailPropCtx {
-            km: inp.km,
-            st: inp.st,
-            level_id: inp.level_id,
-            work_trail: &mut work_trail,
-            prop: inp.prop,
-        };
+        let mut scope = trail_scope::PropagationScope::new(&mut work_trail, inp.prop);
         let avail_sub_ticks = inp
             .sweep_cap
             .unwrap_or_else(|| inp.lp_policy.node_work_cap.sub_ticks());
-        let round_res = tail_propagated_round(
-            &mut prop_ctx,
+        let (round_trail, round_prop) = scope.parts();
+        tail_propagated_round(
+            &mut TailPropCtx {
+                km: inp.km,
+                st: inp.st,
+                level_id: inp.level_id,
+                work_trail: round_trail,
+                prop: round_prop,
+            },
             inp.primal,
             avail_sub_ticks,
             inp.cancel,
             &mut frame,
-        );
-        inp.prop.rollback_to(base_prop);
-        inp.prop.record_pending_work(frame.clock_mut());
-        round_res?;
+        )?;
         let mut rounded =
-            round_values_from_trail(inp.km, &work_trail, inp.primal, frame.clock_mut());
+            round_values_from_trail(inp.km, scope.trail(), inp.primal, frame.clock_mut());
+        scope.rollback_and_record(frame.clock_mut());
         if !frame.is_expired()
             && let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
                 inp.km, &rounded, &mut frame,
@@ -534,5 +534,52 @@ mod tests {
         );
         let _ = frame.finish();
         assert_eq!(ctx.work_trail.entries().len(), before);
+    }
+
+    #[test]
+    fn attempt_tail_fix_restores_trail_and_propagator_on_error() {
+        let two_binaries = || {
+            let mut b = problem::builder::Builder::new();
+            let x0 = b.add_binary().expect("x0");
+            let x1 = b.add_binary().expect("x1");
+            (b, x0, x1)
+        };
+        let (b, x0, _) = two_binaries();
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        // The propagator also knows `x0 <= x2`, so fixing `x0` implies a bound on a column the
+        // trail lacks: propagation fails after the decision is on the trail.
+        let (mut wide, _, _) = two_binaries();
+        let x2 = wide.add_binary().expect("x2");
+        wide.add_linear(
+            [(x0, 1_i64), (x2, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        let wide_km = model::Model::from_problem(&wide.build().expect("prob")).expect("km");
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let mut work_trail = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(std::sync::Arc::new(wide_km));
+        let before = (work_trail.mark(), prop.mark());
+        let mut ctx = super::TailPropCtx {
+            km: &km,
+            st: &st,
+            level_id: problem::objective::LevelId::new(0),
+            work_trail: &mut work_trail,
+            prop: &mut prop,
+        };
+        let mut frame = clk.push_frame_sub_ticks(1_000_000);
+        assert!(super::attempt_tail_fix(&mut ctx, x0, 1, &mut frame).is_err());
+        let _ = frame.finish();
+
+        assert_eq!((work_trail.mark(), prop.mark()), before);
+        assert!(work_trail.entries().is_empty());
+        assert_eq!(
+            work_trail.box_of(x0),
+            trail::Trail::from_model(&km).box_of(x0)
+        );
     }
 }

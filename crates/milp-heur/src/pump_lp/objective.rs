@@ -42,8 +42,8 @@ pub(super) fn solve_interior_projection(
     run: &ProjectionRunParams,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<Option<Vec<f64>>, heur::HeurError> {
-    interior::run_with_interior_mark(interior_slot, |interior| {
+) -> Result<super::ProjectionSolve, heur::HeurError> {
+    let out = interior::run_with_interior_mark(interior_slot, |interior| {
         let mut terms: Vec<(simplex_model::column::Id, i64)> =
             Vec::with_capacity(interior.orig_col_map.len().saturating_mul(2));
 
@@ -73,7 +73,7 @@ pub(super) fn solve_interior_projection(
                         .tighten(pair.target_col, domain::Side::Upper, t_v)
                         .is_err()
                 {
-                    return Ok(None);
+                    return Ok(super::ProjectionSolve::stopped_none());
                 }
                 if is_active_int {
                     match (live_lo.finite(), live_hi.finite()) {
@@ -114,22 +114,23 @@ pub(super) fn solve_interior_projection(
         }
 
         let simplex_terms = simplex_model::term::Terms::from_values(terms)?;
-        let action = {
+        let class = {
             let mut simplex = interior.dispatch.engage(&mut interior.simplex)?;
             if simplex.replace_objective(simplex_terms).is_err() {
-                return Ok(None);
+                return Ok(super::ProjectionSolve::stopped_none());
             }
 
             let req = projection_solve_request(run.max_pivots, run.lp_policy, run.work_cap);
             let out = simplex.solve_with_clock(req, cancel, clock)?;
             classify_outcome(&interior.orig_col_map, out)
         };
-        Ok(finish_primal_extract(
+        Ok(finish_projection_solve(
             &interior.orig_col_map,
             &interior.simplex,
-            action,
+            class,
         ))
-    })
+    })?;
+    Ok(out.unwrap_or_else(super::ProjectionSolve::stopped_none))
 }
 
 pub(super) fn solve_direct_projection(
@@ -139,7 +140,7 @@ pub(super) fn solve_direct_projection(
     run: &ProjectionRunParams,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<Option<Vec<f64>>, heur::HeurError> {
+) -> Result<super::ProjectionSolve, heur::HeurError> {
     let DirectSession {
         simplex,
         col_map,
@@ -172,10 +173,10 @@ pub(super) fn solve_direct_projection(
 
     let simplex_terms =
         simplex_model::term::Terms::from_values(terms).map_err(direct::DirectError::from)?;
-    let action = {
+    let class = {
         let mut simplex = dispatch.engage(simplex)?;
         if simplex.replace_objective(simplex_terms).is_err() {
-            return Ok(None);
+            return Ok(super::ProjectionSolve::stopped_none());
         }
 
         let req = projection_solve_request(run.max_pivots, run.lp_policy, run.work_cap);
@@ -188,7 +189,7 @@ pub(super) fn solve_direct_projection(
         classify_outcome(col_map, out)
     };
 
-    Ok(finish_primal_extract(col_map, simplex, action))
+    Ok(finish_projection_solve(col_map, simplex, class))
 }
 
 pub(super) fn projection_simplex_policy(
@@ -241,15 +242,17 @@ fn projection_solve_request(
         .with_bound(solve::Bound::SteeringOnly)
 }
 
-pub(super) fn is_bounded_non_binary_int(spec: &model::ColumnSpec) -> bool {
+/// Whether an interior target of `spec` needs an auxiliary distance column: a general integer
+/// with a box wider than one, open sides included.
+pub(super) fn is_wide_int(spec: &model::ColumnSpec) -> bool {
     if spec.integrality != problem::column::Integrality::Integer || spec.binary {
         return false;
     }
     match (spec.lower.finite(), spec.upper.finite()) {
-        (Some(lo), Some(hi)) if lo < hi && !(lo >= 0 && hi <= 1) => hi
+        (Some(lo), Some(hi)) => hi
             .checked_sub(lo)
             .is_some_and(|span| span > 1 && span <= domain::BOUND_LIMIT / 2),
-        _ => false,
+        _ => true,
     }
 }
 
@@ -307,53 +310,84 @@ fn linear_orientation(
     }
 }
 
-pub(super) enum PrimalExtract {
-    Ready(Vec<f64>),
-    TryIterate,
-    None,
+pub(super) enum SolveClass {
+    Optimal(Vec<f64>),
+    Truncated,
+    StoppedTryIterate,
+    StoppedNone,
 }
 
 pub(super) fn classify_outcome(
     col_map: &[simplex_model::column::Id],
     out: solve::Outcome<'_>,
-) -> PrimalExtract {
+) -> SolveClass {
     match out {
-        solve::Outcome::Optimal(view) => PrimalExtract::Ready(
+        solve::Outcome::Optimal(view) => SolveClass::Optimal(
             col_map
                 .iter()
                 .map(|&sid| view.value(sid).unwrap_or(0.0))
                 .collect(),
         ),
+        solve::Outcome::Unsolved(u) if matches!(u.cause, solve::Cause::Budget) => {
+            SolveClass::Truncated
+        }
         solve::Outcome::Unsolved(u) if !matches!(u.cause, solve::Cause::Cancelled) => {
-            PrimalExtract::TryIterate
+            SolveClass::StoppedTryIterate
         }
         solve::Outcome::Infeasible(_)
         | solve::Outcome::Cutoff(_)
         | solve::Outcome::Unsolved(_)
-        | _ => PrimalExtract::None,
+        | _ => SolveClass::StoppedNone,
     }
+}
+
+fn extract_iterate(
+    col_map: &[simplex_model::column::Id],
+    simplex: &simplex_session::Session,
+) -> Option<Vec<f64>> {
+    let iter = simplex.iterate()?;
+    let mut vals = Vec::with_capacity(col_map.len());
+    for &sid in col_map {
+        let v = iter.value(sid)?;
+        if !v.is_finite() {
+            return None;
+        }
+        vals.push(v);
+    }
+
+    Some(vals)
 }
 
 pub(super) fn finish_primal_extract(
     col_map: &[simplex_model::column::Id],
     simplex: &simplex_session::Session,
-    action: PrimalExtract,
+    class: SolveClass,
 ) -> Option<Vec<f64>> {
-    match action {
-        PrimalExtract::Ready(vals) => Some(vals),
-        PrimalExtract::TryIterate => {
-            let iter = simplex.iterate()?;
-            let mut vals = Vec::with_capacity(col_map.len());
-            for &sid in col_map {
-                let v = iter.value(sid)?;
-                if !v.is_finite() {
-                    return None;
-                }
-                vals.push(v);
-            }
+    match class {
+        SolveClass::Optimal(vals) => Some(vals),
+        SolveClass::Truncated | SolveClass::StoppedTryIterate => extract_iterate(col_map, simplex),
+        SolveClass::StoppedNone => None,
+    }
+}
 
-            Some(vals)
-        }
-        PrimalExtract::None => None,
+pub(super) fn finish_projection_solve(
+    col_map: &[simplex_model::column::Id],
+    simplex: &simplex_session::Session,
+    class: SolveClass,
+) -> super::ProjectionSolve {
+    match class {
+        SolveClass::Optimal(vals) => super::ProjectionSolve {
+            point: Some(vals),
+            status: super::ProjectionStatus::Optimal,
+        },
+        SolveClass::Truncated => super::ProjectionSolve {
+            point: extract_iterate(col_map, simplex),
+            status: super::ProjectionStatus::Truncated,
+        },
+        SolveClass::StoppedTryIterate => super::ProjectionSolve {
+            point: extract_iterate(col_map, simplex),
+            status: super::ProjectionStatus::Stopped,
+        },
+        SolveClass::StoppedNone => super::ProjectionSolve::stopped_none(),
     }
 }
