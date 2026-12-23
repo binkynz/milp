@@ -11,6 +11,10 @@ use crate::branch::{self, trail};
 
 /// Confirms whether a closing integral leaf has a proven dual bound dominating `target_bound`
 /// (typically the leaf incumbent objective or cutoff bound) or a fixed-singleton column box.
+///
+/// Must not execute under an expiring `StopFrame`: `exact_dual_polish` returns `None` immediately
+/// when `clock.is_frame_expired()`, which degrades a provable leaf into sticky
+/// [`super::LeafClosureProof::Unproved`] and prevents `open_work` from advancing the dual bound.
 pub(super) fn confirm_leaf_closure(
     req: &super::IntegralNodeRequest<'_>,
     target_bound: Option<&number::Rational>,

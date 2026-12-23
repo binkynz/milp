@@ -2,7 +2,7 @@
 //! extraction, dual-bound polish triggers, and relaxation solving with optional tree cuts.
 
 use milp_core::problem::{self, objective};
-use milp_core::space::validity;
+use milp_core::space::{self, validity};
 use milp_core::{clock, domain, row_origin, util};
 use milp_cuts::{control as scheduler, control::tree_policy, exact, pool};
 use milp_exact::number;
@@ -37,6 +37,21 @@ pub fn is_bound_dominated(
     }
 
     lb == inc && prob.tie().entries().is_empty() && position == objective::Position::Last
+}
+
+/// Checks whether `node_lb` is dominated by `incumbent_bound`, preserving equal-bound nodes
+/// whenever `incumbent_rank` is present (so downstream rank components can still improve).
+#[must_use]
+pub(crate) fn is_node_bound_dominated(
+    prob: &problem::Problem,
+    position: objective::Position,
+    node_lb: Option<&number::Rational>,
+    incumbent_bound: Option<&number::Rational>,
+    incumbent_rank: Option<&space::Rank>,
+) -> bool {
+    matches!((node_lb, incumbent_bound), (Some(lb), Some(inc)) if lb > inc)
+        || (incumbent_rank.is_none()
+            && is_bound_dominated(prob, position, node_lb, incumbent_bound))
 }
 
 /// Computes node validity scope given `ctx` and `node` (`Global` at root, `Below(node.id)` below).

@@ -392,30 +392,18 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 }
                 propagation::PropagateOutcome::Invariant(err) => return Err(err.into()),
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
-                    if !verify::completion_stage::setup::setup_fits_frame(
-                        clock,
-                        verify::completion_stage::setup::propagation_setup_ops(
+                    let Some((rebuilt_prop, rebuilt_trail)) =
+                        verify::completion_stage::setup::rebuild_fresh_propagation(
                             km,
-                            Some(&km_arc),
+                            &km_arc,
                             opts.local_boxes,
-                        ),
-                    ) {
-                        return Ok(verify::completion_stage::RuleOutcome::None);
-                    }
-                    let Some(fresh) = verify::completion_stage::setup::trail_from_model_and_boxes(
-                        km,
-                        opts.local_boxes,
-                    )?
+                            clock,
+                        )?
                     else {
                         return Ok(verify::completion_stage::RuleOutcome::None);
                     };
-                    clock.record(
-                        clock::CounterFamily::Scan,
-                        verify::trail_setup_ops(km, opts.local_boxes),
-                    );
-                    fresh_trail = fresh;
-                    fresh_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-                    clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+                    fresh_prop = rebuilt_prop;
+                    fresh_trail = rebuilt_trail;
                 }
             }
         }

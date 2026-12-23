@@ -26,15 +26,6 @@ use milp_model::policy;
 use crate as heur;
 use crate::{adapter, dive, pool, scheduler, sub_presolve, submip, suite_dispatch, verify};
 
-fn scale_sub_ticks(sub_ticks: u64, factor: f64) -> u64 {
-    if sub_ticks == 0 || !factor.is_finite() || factor <= 0.0 {
-        return 0;
-    }
-    ((sub_ticks as f64) * factor)
-        .round()
-        .clamp(0.0, u64::MAX as f64) as u64
-}
-
 /// Request context supplied to [`HeurSuite::run_stage`].
 #[derive(Clone, Copy)]
 pub struct SuiteStageRequest<'a> {

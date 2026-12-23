@@ -273,6 +273,141 @@ fn is_open_in(cur_trail: &trail::Trail, col: problem::column::Id) -> bool {
     })
 }
 
+/// Candidate relaxation state passed to [`score_dive_arm`].
+#[derive(Clone, Copy, Debug)]
+pub struct DiveCandidateState {
+    /// Kernel column identifier.
+    pub col_id: problem::column::Id,
+    /// Kernel column slot index.
+    pub col_slot: usize,
+    /// Current finite LP primal value.
+    pub x: f64,
+    /// Active integer domain lower bound.
+    pub lo: i64,
+    /// Active integer domain upper bound.
+    pub hi: i64,
+    /// Lower integer branch bound (`<= x`).
+    pub fl: i64,
+    /// Upper integer branch bound (`>= x`).
+    pub ce: i64,
+    /// Linear objective coefficient at the active level.
+    pub obj_c: f64,
+    /// Distance from `x` to the nearest integer inside the active box.
+    pub frac: f64,
+}
+
+/// Model metadata and guidance hints passed to [`score_dive_arm`].
+#[derive(Clone, Copy)]
+pub struct DiveArmContext<'a> {
+    /// Kernel model supplying column degrees and cardinality slots.
+    pub km: &'a model::Model,
+    /// Structural metadata supplying locks, cliques, and implications.
+    pub st: &'a structure::Structure,
+    /// Optional root LP primal vector for [`milp_model::kernel::dive::DiveArm::Linesearch`].
+    pub root_point: Option<&'a [f64]>,
+    /// Optional incumbent primal vector for `Guided` and `Linesearch`.
+    pub incumbent: Option<&'a [f64]>,
+    /// Optional `(up, down)` pseudocost estimates (used by `Pseudocost` and `Guided`).
+    pub pseudocosts: Option<(f64, f64)>,
+    /// Whether `Conflict` breaks exact half-integrality ties upward (`>= 0.5` vs `> 0.5`).
+    pub conflict_tie_up: bool,
+}
+
+/// Computes `(score, prefer_up)` for one fractional candidate under `arm` (lower score first).
+#[must_use]
+pub fn score_dive_arm(
+    arm: milp_model::kernel::dive::DiveArm,
+    ctx: &DiveArmContext<'_>,
+    cand: DiveCandidateState,
+) -> (f64, bool) {
+    let locks = ctx.st.locks.get(cand.col_id);
+    let x = cand.x;
+    let obj_c = cand.obj_c;
+    let fl_f = cand.fl as f64;
+    let ce_f = cand.ce as f64;
+    let down_frac = (x - fl_f).clamp(1e-6, 1.0);
+    let up_frac = (ce_f - x).clamp(1e-6, 1.0);
+    let frac = cand.frac;
+    let closer_up = x - fl_f > 0.5;
+    let pseudocost_pair = || {
+        let (up_pc, down_pc) = ctx.pseudocosts.unwrap_or((1.0, 1.0));
+        let du = up_pc * up_frac;
+        let dd = down_pc * down_frac;
+        (du.min(dd), du < dd)
+    };
+
+    match arm {
+        milp_model::kernel::dive::DiveArm::Fractional => (frac, closer_up),
+        milp_model::kernel::dive::DiveArm::Coefficient => {
+            let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
+            (
+                (obj_c.abs() + 1.0) * lock_w * frac,
+                locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
+            )
+        }
+        milp_model::kernel::dive::DiveArm::VectorLength => {
+            let deg = ctx.km.col_linear_entries(cand.col_id).len().max(1) as f64;
+            (deg * (obj_c.abs() + 1.0) * frac, locks.up < locks.down)
+        }
+        milp_model::kernel::dive::DiveArm::Linesearch => {
+            if let Some(r_val) = ctx.root_point.and_then(|rp| rp.get(cand.col_slot).copied()) {
+                let diff = x - r_val;
+                if diff > 1e-6 {
+                    (up_frac / diff, true)
+                } else if diff < -1e-6 {
+                    (down_frac / (-diff), false)
+                } else {
+                    // Prefer variables actively moving along the root-to-LP ray first,
+                    // falling back seamlessly to fractionality when no coordinate moved.
+                    (1e9 + frac, closer_up)
+                }
+            } else if let Some(inc_x) = ctx
+                .incumbent
+                .and_then(|inc| inc.get(cand.col_slot).copied())
+                && (x - inc_x).abs() > 1e-6
+            {
+                let ray = (x - inc_x).abs();
+                (frac / ray.max(0.05), inc_x >= x)
+            } else {
+                (frac, closer_up)
+            }
+        }
+        milp_model::kernel::dive::DiveArm::Guided => {
+            if let Some(inc_x) = ctx
+                .incumbent
+                .and_then(|inc| inc.get(cand.col_slot).copied())
+            {
+                ((x - inc_x).abs(), inc_x >= x)
+            } else if ctx.pseudocosts.is_some() {
+                pseudocost_pair()
+            } else {
+                (frac, closer_up)
+            }
+        }
+        milp_model::kernel::dive::DiveArm::BasisRoom => {
+            let span = (cand.hi - cand.lo).max(1) as f64;
+            let margin = (x - (cand.lo as f64)).min((cand.hi as f64) - x) / span;
+            let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
+            (
+                lock_pen * (1.0 - margin) * (1.0 + obj_c.abs() * 0.01),
+                locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
+            )
+        }
+        milp_model::kernel::dive::DiveArm::Conflict => {
+            let conf_deg = ctx.st.cliques.cliques_of(cand.col_id).len()
+                + ctx.st.implications.edges_of(cand.col_id).len()
+                + ctx.km.col_cardinality_slots(cand.col_id).len();
+            let prefer_up = if ctx.conflict_tie_up {
+                x - fl_f >= 0.5
+            } else {
+                closer_up
+            };
+            (frac / ((conf_deg as f64) + 1.0), prefer_up)
+        }
+        milp_model::kernel::dive::DiveArm::Pseudocost => pseudocost_pair(),
+    }
+}
+
 /// Scores the fractional columns of `open`, first dropping those the trail has since fixed, for
 /// one Scan op per open column plus one per candidate.
 pub(super) fn collect_branch_candidates(
@@ -320,82 +455,39 @@ pub(super) fn collect_branch_candidates(
                 (raw_fl, raw_fl.saturating_add(1))
             }
         };
-        let locks = inp.st.locks.get(spec.id);
         let obj_c = inp.obj_coeffs.get(c).copied().unwrap_or(0.0);
-        let deg = inp.km.col_linear_entries(spec.id).len().max(1) as f64;
-        let down_frac = (x - (fl as f64)).clamp(1e-6, 1.0);
-        let up_frac = ((ce as f64) - x).clamp(1e-6, 1.0);
-        let closer_up = x - (fl as f64) > 0.5;
-
-        let (score, prefer_up) = match inp.arm {
-            milp_model::kernel::dive::DiveArm::Fractional => (frac, closer_up),
-            milp_model::kernel::dive::DiveArm::Coefficient => {
-                let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
-                let s = (obj_c.abs() + 1.0) * lock_w * frac;
-                (
-                    s,
-                    locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
-                )
-            }
-            milp_model::kernel::dive::DiveArm::VectorLength => {
-                let s = deg * (obj_c.abs() + 1.0) * frac;
-                (s, locks.up < locks.down)
-            }
-            milp_model::kernel::dive::DiveArm::Linesearch => {
-                if let Some(r_val) = inp.root_point.and_then(|rp| rp.get(c).copied()) {
-                    let diff = x - r_val;
-                    if diff > 1e-6 {
-                        (up_frac / diff, true)
-                    } else if diff < -1e-6 {
-                        (down_frac / (-diff), false)
-                    } else {
-                        // Prefer variables actively moving along the root-to-LP ray first,
-                        // falling back seamlessly to fractionality when no coordinate moved.
-                        (1e9 + frac, closer_up)
-                    }
-                } else if let Some(inc_x) = inp.incumbent.and_then(|inc| inc.get(c).copied())
-                    && (x - inc_x).abs() > 1e-6
-                {
-                    let ray = (x - inc_x).abs();
-                    (frac / ray.max(0.05), inc_x >= x)
-                } else {
-                    (frac, closer_up)
-                }
-            }
-            milp_model::kernel::dive::DiveArm::Guided => {
-                if let Some(inc_x) = inp.incumbent.and_then(|inc| inc.get(c).copied()) {
-                    ((x - inc_x).abs(), inc_x >= x)
-                } else if inp.has_seeded_pseudocosts {
-                    let du = inp.up_pc.get(c).copied().unwrap_or(1.0) * up_frac;
-                    let dd = inp.down_pc.get(c).copied().unwrap_or(1.0) * down_frac;
-                    (du.min(dd), du < dd)
-                } else {
-                    (frac, closer_up)
-                }
-            }
-            milp_model::kernel::dive::DiveArm::BasisRoom => {
-                let span = (hi - lo).max(1) as f64;
-                let margin = (x - (lo as f64)).min((hi as f64) - x) / span;
-                let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
-                let s = lock_pen * (1.0 - margin) * (1.0 + obj_c.abs() * 0.01);
-                (
-                    s,
-                    locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
-                )
-            }
-            milp_model::kernel::dive::DiveArm::Conflict => {
-                let conf_deg = inp.st.cliques.cliques_of(spec.id).len()
-                    + inp.st.implications.edges_of(spec.id).len()
-                    + inp.km.col_cardinality_slots(spec.id).len();
-                let s = frac / ((conf_deg as f64) + 1.0);
-                (s, x - (fl as f64) >= 0.5)
-            }
-            milp_model::kernel::dive::DiveArm::Pseudocost => {
-                let du = inp.up_pc.get(c).copied().unwrap_or(1.0) * up_frac;
-                let dd = inp.down_pc.get(c).copied().unwrap_or(1.0) * down_frac;
-                (du.min(dd), du < dd)
-            }
+        let pc_pair = if inp.has_seeded_pseudocosts
+            || inp.arm == milp_model::kernel::dive::DiveArm::Pseudocost
+        {
+            Some((
+                inp.up_pc.get(c).copied().unwrap_or(1.0),
+                inp.down_pc.get(c).copied().unwrap_or(1.0),
+            ))
+        } else {
+            None
         };
+        let (score, prefer_up) = score_dive_arm(
+            inp.arm,
+            &DiveArmContext {
+                km: inp.km,
+                st: inp.st,
+                root_point: inp.root_point,
+                incumbent: inp.incumbent,
+                pseudocosts: pc_pair,
+                conflict_tie_up: true,
+            },
+            DiveCandidateState {
+                col_id: spec.id,
+                col_slot: c,
+                x,
+                lo,
+                hi,
+                fl,
+                ce,
+                obj_c,
+                frac,
+            },
+        );
 
         let (primary_side, primary_val, alt_side, alt_val) = if prefer_up {
             (domain::Side::Lower, ce, domain::Side::Upper, fl)

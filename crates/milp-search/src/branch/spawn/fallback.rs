@@ -307,19 +307,13 @@ pub fn resolve_unsolved_continuation(
     clock: &mut clock::DetClock,
 ) -> UnsolvedContinuation {
     let partial_lb = req.node.bound.lower.clone();
-    let strictly_bound_dominated = matches!(
-        (partial_lb.as_ref(), req.incumbent_bound),
-        (Some(lb), Some(inc)) if lb > inc
-    );
-    if strictly_bound_dominated
-        || (req.incumbent_rank.is_none()
-            && eval::is_bound_dominated(
-                &req.ctx.problems.problem,
-                req.ctx.objective.position,
-                partial_lb.as_ref(),
-                req.incumbent_bound,
-            ))
-    {
+    if eval::is_node_bound_dominated(
+        &req.ctx.problems.problem,
+        req.ctx.objective.position,
+        partial_lb.as_ref(),
+        req.incumbent_bound,
+        req.incumbent_rank,
+    ) {
         return UnsolvedContinuation::ClosedDominated;
     }
 

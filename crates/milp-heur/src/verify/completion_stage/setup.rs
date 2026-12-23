@@ -152,6 +152,28 @@ pub(crate) fn trail_from_model_and_boxes(
     Ok(Some(t))
 }
 
+/// Checks whether a fresh propagator and trail rebuild fits the active frame budget and, if so,
+/// rebuilds both from `km` and `local_boxes` while charging their Scan work on `clock`.
+/// Returns `Ok(None)` when the rebuild would exceed the frame budget or `local_boxes` cross.
+pub(crate) fn rebuild_fresh_propagation(
+    km: &model::Model,
+    km_arc: &Arc<model::Model>,
+    local_boxes: Option<&[trail::ColBox]>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<(propagation::Propagation, trail::Trail)>, invariant::Error> {
+    if !setup_fits_frame(clock, propagation_setup_ops(km, Some(km_arc), local_boxes)) {
+        return Ok(None);
+    }
+    let Some(fresh_trail) = trail_from_model_and_boxes(km, local_boxes)? else {
+        return Ok(None);
+    };
+    clock.record(clock::CounterFamily::Scan, trail_setup_ops(km, local_boxes));
+    let fresh_prop = propagation::Propagation::new(Arc::clone(km_arc));
+    clock.record(clock::CounterFamily::Scan, fresh_prop.setup_ops());
+
+    Ok(Some((fresh_prop, fresh_trail)))
+}
+
 /// Elements touched by `trail_from_model_and_boxes`: one per column for the dense
 /// box/meta build in [`trail::Trail::from_model`], plus one per local-box side probed
 /// through [`trail::Trail::propagate`]. Callers record it as Scan work right after the

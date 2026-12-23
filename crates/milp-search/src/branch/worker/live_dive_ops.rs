@@ -3,6 +3,7 @@
 use milp_core::problem::{column, objective};
 use milp_core::space::{self, lazy};
 use milp_core::{clock, domain};
+use milp_heur as heur;
 use milp_model::kernel::{
     dive, propagation, pseudocost as kernel_pc, structure, trail as kernel_trail,
 };
@@ -255,10 +256,6 @@ pub(super) fn fill_live_dive_choices(
             continue;
         }
         let (fl, ce) = kernel_pc::split_bounds_around_lp(x, lo, hi);
-        let down_frac = (x - (fl as f64)).clamp(1e-6, 1.0);
-        let up_frac = ((ce as f64) - x).clamp(1e-6, 1.0);
-        let closer_up = x - (fl as f64) > 0.5;
-        let locks = st.locks.get(spec.id);
         let obj_c = ctx.obj_coeffs.get(c).copied().unwrap_or(0.0);
 
         let (up_pc, down_pc) = ctx.pc_table.entry(spec.id).map_or((1.0, 1.0), |e| {
@@ -275,68 +272,28 @@ pub(super) fn fill_live_dive_choices(
             (u, d)
         });
 
-        let (score, prefer_up) = match ctx.arm {
-            dive::DiveArm::Fractional => (frac, closer_up),
-            dive::DiveArm::Coefficient => {
-                let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
-                (
-                    (obj_c.abs() + 1.0) * lock_w * frac,
-                    locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
-                )
-            }
-            dive::DiveArm::Guided => {
-                if let Some(inc_x) = ctx.incumbent_f64.and_then(|inc| inc.get(c).copied()) {
-                    ((x - inc_x).abs(), inc_x >= x)
-                } else {
-                    let du = up_pc * up_frac;
-                    let dd = down_pc * down_frac;
-                    (du.min(dd), du < dd)
-                }
-            }
-            dive::DiveArm::Pseudocost => {
-                let du = up_pc * up_frac;
-                let dd = down_pc * down_frac;
-                (du.min(dd), du < dd)
-            }
-            dive::DiveArm::VectorLength => {
-                let deg = km.col_linear_entries(spec.id).len().max(1) as f64;
-                (deg * (obj_c.abs() + 1.0) * frac, locks.up < locks.down)
-            }
-            dive::DiveArm::BasisRoom => {
-                let span = (hi - lo).max(1) as f64;
-                let margin = (x - (lo as f64)).min((hi as f64) - x) / span;
-                let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
-                (
-                    lock_pen * (1.0 - margin) * (1.0 + obj_c.abs() * 0.01),
-                    locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
-                )
-            }
-            dive::DiveArm::Conflict => {
-                let conf_deg = st.cliques.cliques_of(spec.id).len()
-                    + st.implications.edges_of(spec.id).len()
-                    + km.col_cardinality_slots(spec.id).len();
-                (frac / ((conf_deg as f64) + 1.0), closer_up)
-            }
-            dive::DiveArm::Linesearch => {
-                if let Some(r_val) = ctx.root_point.and_then(|rp| rp.get(c).copied()) {
-                    let diff = x - r_val;
-                    if diff > 1e-6 {
-                        (up_frac / diff, true)
-                    } else if diff < -1e-6 {
-                        (down_frac / (-diff), false)
-                    } else {
-                        (1e9 + frac, closer_up)
-                    }
-                } else if let Some(inc_x) = ctx.incumbent_f64.and_then(|inc| inc.get(c).copied())
-                    && (x - inc_x).abs() > 1e-6
-                {
-                    let ray = (x - inc_x).abs();
-                    (frac / ray.max(0.05), inc_x >= x)
-                } else {
-                    (frac, closer_up)
-                }
-            }
-        };
+        let (score, prefer_up) = heur::dive::score_dive_arm(
+            ctx.arm,
+            &heur::dive::DiveArmContext {
+                km,
+                st,
+                root_point: ctx.root_point,
+                incumbent: ctx.incumbent_f64,
+                pseudocosts: Some((up_pc, down_pc)),
+                conflict_tie_up: false,
+            },
+            heur::dive::DiveCandidateState {
+                col_id: spec.id,
+                col_slot: c,
+                x,
+                lo,
+                hi,
+                fl,
+                ce,
+                obj_c,
+                frac,
+            },
+        );
 
         let (primary_side, primary_val, alt_side, alt_val) = if prefer_up {
             (domain::Side::Lower, ce, domain::Side::Upper, fl)

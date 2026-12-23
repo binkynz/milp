@@ -1509,3 +1509,72 @@ fn evaluate_integral_node_propagates_lazy_infeasible_and_handles_full_pool() {
     assert!(matches!(disp_full, eval::IntegralNodeDisposition::Rejected));
     assert_eq!(lp2.dynamic_cut_mark(), mark_before);
 }
+
+#[test]
+fn confirm_leaf_closure_stop_frame_degrades_polish_to_unproved() {
+    use milp_core::{clock, domain, problem};
+    use milp_model::lp_bridge::session;
+    use milp_model::policy;
+
+    // Build a 1-integer, 1-continuous model where the integer variable is unfixed ([0, 1]) so
+    // `fixed_singleton` is false, and the LP basis is optimal at x = 1, y = 1 (obj = 1).
+    let mut mb = builder::Builder::new();
+    let x = mb.add_binary().unwrap();
+    let y = mb.add_continuous(0, 2).unwrap();
+    mb.add_linear_domain(
+        vec![(x, 1), (y, 1)],
+        domain::Range::AtLeast(1),
+        problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x, 1), (y, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = Arc::new(mb.build().unwrap());
+    let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None);
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_kernel_model(&ctx.problems.kernel_model, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let lp_out = lp
+        .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+        .unwrap();
+    assert!(matches!(lp_out, session::LpOutcome::Optimal { .. }));
+    let node = store::StoredNode::root(space_node::NodeId::new(0, 41), 0);
+    let tr = crate::branch::test_helpers::trail_from_problem(&prob).unwrap();
+    let target = number::Rational::from(1_i128);
+    let req = eval::IntegralNodeRequest {
+        ctx: &ctx,
+        node: &node,
+        lp_policy: lp_pol,
+        incumbent_bound: None,
+        incumbent_rank: None,
+        held_limits: &[],
+        node_lower: None,
+        own_lower_proven: eval::LeafClosureProof::Unproved,
+        objective_approx: 1.0,
+        cancel: None,
+    };
+
+    // Unstopped closure runs `exact_dual_polish` and certifies `Proven`.
+    let unstopped =
+        super::lp_candidate::confirm_leaf_closure(&req, Some(&target), &tr, &mut lp, &mut clk);
+    assert_eq!(unstopped, eval::LeafClosureProof::Proven);
+
+    // Inside an already-expired StopFrame, `exact_dual_polish` aborts and returns `Unproved`.
+    // This pins the contract warning callers not to wrap `confirm_leaf_closure` in a StopFrame.
+    let mut stop = clk.push_typed_stop_frame_sub_ticks(0);
+    let stopped = super::lp_candidate::confirm_leaf_closure(
+        &req,
+        Some(&target),
+        &tr,
+        &mut lp,
+        stop.clock_mut(),
+    );
+    let _ = stop.finish();
+    assert_eq!(stopped, eval::LeafClosureProof::Unproved);
+}

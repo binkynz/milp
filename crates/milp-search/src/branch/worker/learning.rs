@@ -79,18 +79,13 @@ pub(super) fn is_node_bound_dominated(
     spec: &super::NodeRunSpec<'_>,
     node_lb: Option<&number::Rational>,
 ) -> bool {
-    let strictly_bound_dominated = matches!(
-        (node_lb, spec.incumbent_bound),
-        (Some(lb), Some(inc)) if lb > inc
-    );
-    strictly_bound_dominated
-        || (spec.incumbent_rank.is_none()
-            && eval::is_bound_dominated(
-                &spec.ctx.problems.problem,
-                spec.ctx.objective.position,
-                node_lb,
-                spec.incumbent_bound,
-            ))
+    eval::is_node_bound_dominated(
+        &spec.ctx.problems.problem,
+        spec.ctx.objective.position,
+        node_lb,
+        spec.incumbent_bound,
+        spec.incumbent_rank,
+    )
 }
 
 pub(super) fn paused_or_dominated(

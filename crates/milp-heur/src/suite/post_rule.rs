@@ -303,7 +303,7 @@ impl super::HeurSuite {
         }
         let nnz_u64 = u64::try_from(nnz).unwrap_or(1);
         let gap_factor = (0.25 + 0.75 * req.regime.steering().normalized_gap).clamp(0.25, 1.0);
-        let scaled_nnz_sub = super::scale_sub_ticks(
+        let scaled_nnz_sub = scheduler::account::scale_sub_ticks(
             clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(4)),
             gap_factor,
         );

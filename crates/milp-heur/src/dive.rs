@@ -285,6 +285,8 @@ mod branch;
 mod session_loop;
 mod tail;
 
+pub use self::branch::{DiveArmContext, DiveCandidateState, score_dive_arm};
+
 #[cfg(test)]
 mod tests {
     use milp_core::{clock, domain, problem, util};

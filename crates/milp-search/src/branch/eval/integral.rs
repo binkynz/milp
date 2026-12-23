@@ -161,6 +161,10 @@ pub(crate) struct IntegralScratch {
 /// fixed on the working LP and the LP re-solved warm from the node basis; an interrupted
 /// re-solve pauses the node with its reached basis so the next visit resumes it. All of this
 /// work is charged to `clock`.
+///
+/// Callers must not wrap the [`lp_candidate::confirm_leaf_closure`] phase of this call in a
+/// `StopFrame`: an expired stop frame causes `exact_dual_polish` to return `None`, turning a
+/// provable leaf into sticky [`LeafClosureProof::Unproved`] and freezing the epoch dual bound.
 pub fn evaluate_integral_node(
     req: IntegralNodeRequest<'_>,
     primals: &[f64],
@@ -199,19 +203,13 @@ pub(crate) fn evaluate_integral_node_with_scratch(
     clock: &mut clock::DetClock,
 ) -> Result<IntegralNodeDisposition, branch::BranchError> {
     let prob = &req.ctx.problems.problem;
-    let strictly_bound_dominated = matches!(
-        (req.node_lower, req.incumbent_bound),
-        (Some(lb), Some(inc)) if lb > inc
-    );
-    if strictly_bound_dominated
-        || (req.incumbent_rank.is_none()
-            && eval::is_bound_dominated(
-                prob,
-                req.ctx.objective.position,
-                req.node_lower,
-                req.incumbent_bound,
-            ))
-    {
+    if eval::is_node_bound_dominated(
+        prob,
+        req.ctx.objective.position,
+        req.node_lower,
+        req.incumbent_bound,
+        req.incumbent_rank,
+    ) {
         let closure_proof =
             lp_candidate::confirm_leaf_closure(&req, req.incumbent_bound, trail, lp, clock);
         return Ok(IntegralNodeDisposition::CutoffRejected { closure_proof });
