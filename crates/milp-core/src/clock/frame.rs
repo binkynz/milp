@@ -9,6 +9,7 @@ struct FrameEntry {
 }
 
 impl FrameEntry {
+    #[inline]
     fn deadline_sub_ticks(&self) -> u64 {
         min_deadline(self.budget_deadline_sub_ticks, self.stop_deadline_sub_ticks)
             .unwrap_or(u64::MAX)
@@ -50,11 +51,13 @@ impl ClockStack {
     }
 
     /// Returns the active innermost frame deadline in sub-ticks, or `None` if no frame is open.
+    #[inline]
     pub fn current_deadline(&self) -> Option<u64> {
         self.frames.last().map(FrameEntry::deadline_sub_ticks)
     }
 
     /// Returns `true` when at least one frame is open and `now_sub_ticks >= current_deadline`.
+    #[inline]
     pub fn is_expired(&self, now_sub_ticks: u64) -> bool {
         self.current_deadline()
             .is_some_and(|deadline| now_sub_ticks >= deadline)

@@ -296,8 +296,35 @@ pub(super) fn is_sorted_subset(
     if sub.len() > sup.len() {
         return false;
     }
+    let (Some(sub_first), Some(sub_last)) = (sub.first(), sub.last()) else {
+        return true;
+    };
+    let (Some(sup_first), Some(sup_last)) = (sup.first(), sup.last()) else {
+        return false;
+    };
+    if sub_first < sup_first || sub_last > sup_last {
+        return false;
+    }
     let mut j = 0_usize;
-    for item in sub {
+    for (i, item) in sub.iter().enumerate() {
+        let sub_rem = sub.len().saturating_sub(i);
+        let sup_rem = sup.len().saturating_sub(j);
+        if sub_rem > sup_rem {
+            return false;
+        }
+        if sup_rem >= sub_rem.saturating_mul(4) && sup_rem >= 16 {
+            let hi = sup.len().saturating_sub(sub_rem.saturating_sub(1));
+            let Some(window) = sup.get(j..hi) else {
+                return false;
+            };
+            match window.binary_search(item) {
+                Ok(off) => {
+                    j = j.saturating_add(off).saturating_add(1);
+                }
+                Err(_) => return false,
+            }
+            continue;
+        }
         while let Some(s) = sup.get(j) {
             if s < item {
                 j = j.saturating_add(1);

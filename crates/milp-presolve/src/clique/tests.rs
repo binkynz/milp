@@ -1561,3 +1561,125 @@ fn tighten_row_coefficients_avoids_duplicate_sweep_zero_clock_charge_ladder() {
         assert_eq!(spent, expected_clk.spent_sub_ticks(), "len={len}");
     }
 }
+
+#[test]
+fn find_subsuming_clique_handles_u64_mask_collision() {
+    let lit = |c: u32| kernel::structure::BinaryLiteral {
+        column: problem::column::Id::new(c),
+        polarity: kernel::structure::BinaryPolarity::One,
+    };
+    let mut kept = kernel::structure::CliqueTable::new();
+    // Columns 0 and 32 map to the same bit (`literal_node_id & 63`) since node_id = 2 * col.
+    let sup_members = vec![lit(0), lit(32), lit(1)];
+    let _ = kept.insert(kernel::structure::CliqueRecord {
+        members: sup_members.clone(),
+        sense: kernel::structure::CliqueSense::AtMostOne,
+        support: None,
+        validity: kernel::structure::global_validity(),
+    });
+    let sup_mask = clique::extract_cards::literal_mask(&sup_members);
+    let kept_masks = vec![sup_mask];
+    let mut lit_to_kept: Vec<Vec<usize>> = vec![Vec::new(); 130];
+    for &m in &sup_members {
+        let node = fix::literal_node_id(m) as usize;
+        if let Some(list) = lit_to_kept.get_mut(node) {
+            list.push(0);
+        }
+    }
+    // Register candidate literals 64 and 2 in `lit_to_kept` so lookup proceeds to the mask/subset check.
+    for extra in [lit(64), lit(2)] {
+        if let Some(list) = lit_to_kept.get_mut(fix::literal_node_id(extra) as usize) {
+            list.push(0);
+        }
+    }
+    let cand_miss = vec![lit(0), lit(64)];
+    assert_eq!(
+        clique::extract_cards::literal_mask(&cand_miss) & !sup_mask,
+        0,
+        "fixture must collide on the 64-bit literal mask"
+    );
+    let mut clk = test_clock();
+    assert_eq!(
+        clique::extract_cards::find_subsuming_clique(
+            &cand_miss,
+            clique::extract_cards::literal_mask(&cand_miss),
+            kept.records(),
+            &kept_masks,
+            &lit_to_kept,
+            None,
+            &mut clk,
+        ),
+        None
+    );
+
+    // True subset sharing the colliding mask must still be detected as subsumed.
+    let cand_hit = vec![lit(0), lit(32)];
+    assert_eq!(
+        clique::extract_cards::literal_mask(&cand_hit) & !sup_mask,
+        0
+    );
+    assert_eq!(
+        clique::extract_cards::find_subsuming_clique(
+            &cand_hit,
+            clique::extract_cards::literal_mask(&cand_hit),
+            kept.records(),
+            &kept_masks,
+            &lit_to_kept,
+            None,
+            &mut clk,
+        ),
+        Some(3)
+    );
+
+    // Disjoint non-colliding mask rejects immediately via mask filter.
+    let cand_disjoint = vec![lit(0), lit(2)];
+    assert_ne!(
+        clique::extract_cards::literal_mask(&cand_disjoint) & !sup_mask,
+        0
+    );
+    assert_eq!(
+        clique::extract_cards::find_subsuming_clique(
+            &cand_disjoint,
+            clique::extract_cards::literal_mask(&cand_disjoint),
+            kept.records(),
+            &kept_masks,
+            &lit_to_kept,
+            None,
+            &mut clk,
+        ),
+        None
+    );
+}
+
+#[test]
+fn is_sorted_subset_covers_endpoint_and_binary_search_paths() {
+    let lit = |c: u32| kernel::structure::BinaryLiteral {
+        column: problem::column::Id::new(c),
+        polarity: kernel::structure::BinaryPolarity::One,
+    };
+    let sup: Vec<_> = (10_u32..110).step_by(2).map(lit).collect();
+    // Endpoint rejection (before first and after last).
+    assert!(!clique::extract_cards::is_sorted_subset(
+        &[lit(8), lit(12)],
+        &sup
+    ));
+    assert!(!clique::extract_cards::is_sorted_subset(
+        &[lit(12), lit(110)],
+        &sup
+    ));
+    // Sparse subsets trigger binary-search branch (sup_rem >= 4 * sub_rem and >= 16).
+    assert!(clique::extract_cards::is_sorted_subset(
+        &[lit(10), lit(50), lit(108)],
+        &sup
+    ));
+    assert!(!clique::extract_cards::is_sorted_subset(
+        &[lit(10), lit(51), lit(108)],
+        &sup
+    ));
+    // Dense subset exercises linear branch.
+    let dense_hit: Vec<_> = (20_u32..80).step_by(2).map(lit).collect();
+    assert!(clique::extract_cards::is_sorted_subset(&dense_hit, &sup));
+    let mut dense_miss = dense_hit;
+    dense_miss.push(lit(81));
+    assert!(!clique::extract_cards::is_sorted_subset(&dense_miss, &sup));
+}

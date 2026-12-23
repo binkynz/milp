@@ -152,10 +152,20 @@ fn extract_dedup_cliques(
             validity: root_val,
         };
         let clique_idx = cliques.insert(rec);
-        if let Some(inserted) = cliques.records().get(clique_idx) {
+        let inserted = cliques.records().get(clique_idx);
+        debug_assert!(
+            inserted.is_some(),
+            "inserted clique record must exist at returned index"
+        );
+        if let Some(inserted) = inserted {
             cover.register(clique_idx, &inserted.members, family);
             for &m in &inserted.members {
-                if let Some(list) = lit_to_kept.get_mut(fix::literal_node_id(m) as usize) {
+                let node_id = fix::literal_node_id(m) as usize;
+                debug_assert!(
+                    node_id < lit_to_kept.len(),
+                    "clique literal node id must fit within lit_to_kept"
+                );
+                if let Some(list) = lit_to_kept.get_mut(node_id) {
                     list.push(clique_idx);
                 }
             }

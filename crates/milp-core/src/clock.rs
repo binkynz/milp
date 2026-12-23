@@ -231,6 +231,7 @@ impl CancelToken {
     }
 
     /// Returns `true` once cancellation has been signaled.
+    #[inline]
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
@@ -243,6 +244,7 @@ impl CancelToken {
     }
 
     /// Returns `true` if `cancel` is present and has cancellation signaled.
+    #[inline]
     #[must_use]
     pub fn any_cancelled(cancel: Option<&CancelToken>) -> bool {
         cancel.is_some_and(CancelToken::is_cancelled)
@@ -426,6 +428,7 @@ impl DetClock {
     }
 
     /// Returns `true` if the active innermost [`ClockFrame`] (if any) has reached its deadline.
+    #[inline]
     pub fn is_frame_expired(&self) -> bool {
         self.active.stack.is_expired(self.active.sub_ticks)
     }

@@ -42,16 +42,20 @@ fn push_admitted_term(out: &mut Vec<(u32, i64)>, slot: u32, val: i128) -> bool {
     true
 }
 
+fn is_strictly_sorted_by_slot(terms: &[(u32, i64)]) -> bool {
+    terms.windows(2).all(|w| match (w.first(), w.get(1)) {
+        (Some(&(a, _)), Some(&(b, _))) => a < b,
+        _ => true,
+    })
+}
+
 fn merge_affine_terms(
     terms: &[(u32, i64)],
     target_col: u32,
     rep_col: u32,
     rep_add: Option<i128>,
 ) -> Option<Vec<(u32, i64)>> {
-    let strictly_sorted = terms.windows(2).all(|w| match (w.first(), w.get(1)) {
-        (Some(&(a, _)), Some(&(b, _))) => a < b,
-        _ => true,
-    });
+    let strictly_sorted = is_strictly_sorted_by_slot(terms);
     if !strictly_sorted {
         let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
         for &(s, c) in terms {
@@ -148,15 +152,7 @@ impl working::Working {
                 .saturating_add(new_len);
         }
         if let Some(terms) = self.form.rows.get(r_idx).map(|r| r.terms.as_slice()) {
-            let old_sorted = old_terms.windows(2).all(|w| match (w.first(), w.get(1)) {
-                (Some(&(a, _)), Some(&(b, _))) => a < b,
-                _ => true,
-            });
-            let new_sorted = terms.windows(2).all(|w| match (w.first(), w.get(1)) {
-                (Some(&(a, _)), Some(&(b, _))) => a < b,
-                _ => true,
-            });
-            if old_sorted && new_sorted {
+            if is_strictly_sorted_by_slot(&old_terms) && is_strictly_sorted_by_slot(terms) {
                 // Fast path: skip `row_inc` binary searches for slots already present in `old_terms`.
                 let mut oi = 0_usize;
                 for &(slot, _) in terms {
@@ -605,6 +601,39 @@ mod tests {
         // Replacing row 0 again with x1 must not duplicate 0.
         ws.replace_row_terms(0, vec![(0, 1), (1, 2)]);
         assert_eq!(ws.inc.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn replace_row_terms_unsorted_fallback_keeps_row_inc_sorted_and_deduped() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 5).expect("x0");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let x2 = b.add_integer(0, 5).expect("x2");
+        let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        b.add_linear_domain(vec![(x0, 1)], domain::Range::AtMost(5), origin(0))
+            .expect("r0");
+        b.add_linear_domain(vec![(x1, 1)], domain::Range::AtMost(5), origin(1))
+            .expect("r1");
+        b.add_linear_domain(vec![(x2, 1)], domain::Range::AtMost(5), origin(2))
+            .expect("r2");
+        b.objective(vec![(x0, 1), (x1, 1), (x2, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+
+        // Unsorted replacement terms force the fallback path; row 0 must still be inserted
+        // in sorted position without duplicates.
+        ws.replace_row_terms(0, vec![(2, 1), (0, 1), (1, 3)]);
+        assert_eq!(ws.inc.row_inc.get(x0.slot()).cloned(), Some(vec![0]));
+        assert_eq!(ws.inc.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1]));
+        assert_eq!(ws.inc.row_inc.get(x2.slot()).cloned(), Some(vec![0, 2]));
+
+        // Duplicate slot in `new_terms` also triggers the fallback path without duplicating `row_inc`.
+        ws.replace_row_terms(0, vec![(1, 1), (1, 2), (2, 1)]);
+        assert_eq!(ws.inc.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1]));
+        assert_eq!(ws.inc.row_inc.get(x2.slot()).cloned(), Some(vec![0, 2]));
     }
 
     #[test]
