@@ -10,8 +10,8 @@ use milp_model::policy;
 use milp_simplex::solve as simplex_solve;
 
 use super::{feasibility, ray};
-use crate as search;
 use crate::branch::{candidate, state};
+use crate::{self as search, clock_merge};
 
 /// Work shared by the LP solve and its exact verification.
 #[derive(Clone, Copy)]
@@ -69,10 +69,7 @@ pub(super) fn run_in_stop_frame<T>(
 ) -> T {
     let stop_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
     let res = search::with_optional_stop_frame(work_clock, stop_rem, op);
-    let delta = work_clock.take_delta();
-    if delta.sub_ticks() > 0 {
-        global_clock.merge_deltas([delta]);
-    }
+    clock_merge::merge_pending(work_clock, global_clock);
     res
 }
 

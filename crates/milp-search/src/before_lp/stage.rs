@@ -10,7 +10,7 @@ use milp_model::{ablation, policy};
 
 use super::job;
 use crate::branch::state;
-use crate::{self as search, node_tasks};
+use crate::{self as search, clock_merge, node_tasks};
 
 /// Remaining outer (root stage) cap after `pipeline_spent`. The root stage cap is a policy
 /// constant, so this is a planning budget that never depends on the global work limit.
@@ -351,11 +351,12 @@ fn verify_first(
                 active_clk,
             )
         });
-        let d = eval_clk.take_delta();
-        if d.sub_ticks() > 0 {
-            delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, d.sub_ticks());
-            global_clock.merge_deltas([d]);
-        }
+        clock_merge::charge_phase(
+            &mut eval_clk,
+            global_clock,
+            delta,
+            metrics::Phase::RootHeuristics,
+        );
         if limit_reached(req, global_clock) {
             return None;
         }

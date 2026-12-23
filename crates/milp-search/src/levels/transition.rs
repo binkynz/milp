@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, invariant, problem};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_model::kernel::{conflict, metrics};
@@ -42,6 +42,17 @@ pub(super) struct TransitionOutcome {
     pub(super) trans_sub: u64,
 }
 
+/// Returns the identifier of the level at `lvl_idx` in solve order.
+fn level_id_at(
+    level_defs: &[(problem::objective::LevelId, problem::objective::Level)],
+    lvl_idx: usize,
+) -> Result<problem::objective::LevelId, invariant::Error> {
+    level_defs
+        .get(lvl_idx)
+        .map(|&(id, _)| id)
+        .ok_or_else(|| invariant::Error::new(&"levels::transition::level_id_at"))
+}
+
 pub(super) fn advance_blocks_to_next_level(
     tctx: &TransitionContext<'_>,
     tables: TransitionTables<'_>,
@@ -62,10 +73,7 @@ pub(super) fn advance_blocks_to_next_level(
     }
 
     let next_lvl_idx = tctx.lvl_idx + 1;
-    let next_lvl_id = tctx.level_defs.get(next_lvl_idx).map_or(
-        problem::objective::LevelId::new(u32::try_from(next_lvl_idx).unwrap_or(0)),
-        |(id, _)| *id,
-    );
+    let next_lvl_id = level_id_at(tctx.level_defs, next_lvl_idx)?;
     let next_level_policy =
         decompose::policy_for_level(tctx.mip_policy, tctx.level_overrides, next_lvl_id);
     let next_lex_pol = &next_level_policy.search.lex_hold;
@@ -319,6 +327,30 @@ mod tests {
     use milp_model::policy;
 
     use crate::holds;
+
+    #[test]
+    fn level_id_at_fails_loudly_past_the_last_level() {
+        let mut b = builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let only = b
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("level");
+        let prob = b.build().expect("problem");
+        let level_defs: Vec<_> = prob
+            .objectives()
+            .levels()
+            .map(|(id, lvl)| (id, *lvl))
+            .collect();
+
+        assert_eq!(super::level_id_at(&level_defs, 0), Ok(only));
+        let err = super::level_id_at(&level_defs, 1).unwrap_err();
+        assert_eq!(err.at(), "levels::transition::level_id_at");
+    }
 
     #[test]
     fn non_split_base_problem_infeasible_sets_pending_infeasible() {

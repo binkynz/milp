@@ -8,8 +8,8 @@ use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
 use super::aging;
-use crate as search;
 use crate::branch::{eval, state, store, trail};
+use crate::{self as search, clock_merge};
 
 pub(super) enum ExitPurgeOutcome {
     Continue,
@@ -121,10 +121,7 @@ pub(super) fn flush_clock_and_check(
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
 ) -> clock::CheckOutcome {
-    let clk_delta = det_clock.take_delta();
-    if clk_delta.sub_ticks() > 0 {
-        global_clock.merge_deltas([clk_delta]);
-    }
+    clock_merge::merge_pending(det_clock, global_clock);
     search::check_budget(mip_policy, global_clock, cancel)
 }
 

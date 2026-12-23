@@ -16,7 +16,7 @@ use super::tree_loop;
 use crate::branch::{eval, pseudocost, reduced_costs, state};
 #[cfg(feature = "vipr")]
 use crate::vipr_bridge;
-use crate::{self as search, commit, holds, restart, root};
+use crate::{self as search, clock_merge, commit, holds, restart, root};
 
 /// Restarts the root on the committed global fixings, or resumes the restarted root stage a
 /// previous slice suspended, and resets the tree's root-derived state to the result.
@@ -208,9 +208,8 @@ pub(super) fn run_root_restart(
                 env.mip_policy,
                 &mut restart_sym_clk,
             );
-            let sd = restart_sym_clk.take_delta();
-            global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
-            global_clock.merge_deltas([sd]);
+            let spent = clock_merge::merge_pending(&mut restart_sym_clk, global_clock);
+            global_metrics.record_phase(metrics::Phase::PropagationConflict, spent);
             tree.symmetry.lex_cuts = super::StaticLexEmission::Emitted;
         }
     }
@@ -328,15 +327,9 @@ pub(super) fn maybe_polish_deferred_root_dual_bound(
         }
     }
     let _ = frame.finish();
-    let delta = main_clk.take_delta();
-    let spent = delta.sub_ticks();
-    if spent > 0 {
-        let mut metrics_delta = metrics::MetricsDelta::new();
-        metrics_delta.add_phase_sub_ticks(metrics::Phase::RootLp, spent);
-        metrics_delta.node_lp_sub_ticks = spent;
-        global_metrics.merge_delta(&metrics_delta);
-        global_clock.merge_deltas([delta]);
-    }
+    let mut metrics_delta = metrics::MetricsDelta::new();
+    clock_merge::charge_root_node_lp(&mut main_clk, global_clock, &mut metrics_delta);
+    global_metrics.merge_delta(&metrics_delta);
 
     Ok(())
 }

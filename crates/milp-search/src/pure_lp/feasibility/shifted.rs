@@ -34,13 +34,7 @@ pub(super) fn prove_feasibility_along_ray(
         allowance,
         ..
     } = *dispatch;
-    let num_cols = problem.columns().len();
-    let mut ray_steps = vec![0_i128; num_cols];
-    for &(col, step) in ray.entries() {
-        if let Some(slot) = ray_steps.get_mut(col.slot()) {
-            *slot = step;
-        }
-    }
+    let ray_steps = dense_ray_steps(&ray, problem.columns().len())?;
 
     let mut builder = problem::builder::Builder::new();
     let map_build_err = |err: problem::builder::Error| {
@@ -215,6 +209,18 @@ pub(super) fn prove_feasibility_along_ray(
     }
 }
 
+/// Scatters `ray` over `num_cols` columns, failing loudly when it steps along an unknown column.
+fn dense_ray_steps(ray: &proof::Ray, num_cols: usize) -> Result<Vec<i128>, invariant::Error> {
+    let mut ray_steps = vec![0_i128; num_cols];
+    for &(col, step) in ray.entries() {
+        *ray_steps.get_mut(col.slot()).ok_or_else(|| {
+            invariant::Error::new(&"pure_lp::feasibility::shifted::dense_ray_steps")
+        })? = step;
+    }
+
+    Ok(ray_steps)
+}
+
 /// Returns the step of `col` in the dense `ray_steps`.
 fn ray_step(ray_steps: &[i128], col: problem::column::Id) -> Result<i128, invariant::Error> {
     ray_steps
@@ -283,7 +289,19 @@ fn shifted_point_feasible(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::problem;
+    use milp_core::{problem, proof};
+
+    #[test]
+    fn dense_ray_steps_fails_loudly_for_a_step_outside_the_problem() {
+        let ray = proof::Ray::new(vec![
+            (problem::column::Id::new(0), 3),
+            (problem::column::Id::new(2), -4),
+        ]);
+        assert_eq!(super::dense_ray_steps(&ray, 3), Ok(vec![3, 0, -4]));
+
+        let err = super::dense_ray_steps(&ray, 2).unwrap_err();
+        assert_eq!(err.at(), "pure_lp::feasibility::shifted::dense_ray_steps");
+    }
 
     #[test]
     fn ray_step_fails_loudly_for_a_column_without_a_step() {
