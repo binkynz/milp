@@ -28,6 +28,8 @@ impl session::LpSession {
     /// `request.work` must be a strictly prefix-invariant local cap independent of remaining global
     /// work; any outer global work limit must be enforced by a parent [`clock::DetClock`] stop
     /// frame (`push_stop_frame_sub_ticks`).
+    ///
+    /// Fails with [`session::SessionError::Direct`] when presolve breaks an internal invariant.
     pub fn presolve_warm_start(
         &mut self,
         request: session::LpRequest,
@@ -52,53 +54,36 @@ impl session::LpSession {
         let mut warm_frame = clock.push_frame_sub_ticks(warm_budget_sub);
         let orig_model = self.lowered.simplex_model.as_ref();
         let t_pre = warm_frame.clock_mut().spent_sub_ticks();
-        let not_settled = |clock: &mut clock::DetClock| {
-            let pre_spent = clock.spent_sub_ticks().saturating_sub(t_pre);
-            Ok(session::PresolveWarmOutcome {
-                applied_warm: false,
-                red_pivots: 0,
-                presolve_sub_ticks: pre_spent,
-                status: session::PresolveWarmStatus::NotSettled,
-            })
-        };
-        let presolved = match simplex_presolve::presolve_with_clock(
+        let outcome = simplex_presolve::presolve_with_clock(
             orig_model,
             simplex_presolve::PresolveConfig::default(),
             cancel,
             warm_frame.clock_mut(),
-        ) {
-            simplex_presolve::Outcome::Presolved(p) => p,
-            // Per `Outcome::Fault`'s contract, fall back to solving the unpresolved model.
-            simplex_presolve::Outcome::Fault(_)
-            | simplex_presolve::Outcome::Infeasible
-            | simplex_presolve::Outcome::Cancelled => return not_settled(warm_frame.clock_mut()),
-            _ => return not_settled(warm_frame.clock_mut()),
-        };
+        );
         let pre_spent = warm_frame
             .clock_mut()
             .spent_sub_ticks()
             .saturating_sub(t_pre);
+        let not_settled = session::PresolveWarmOutcome {
+            applied_warm: false,
+            red_pivots: 0,
+            presolve_sub_ticks: pre_spent,
+            status: session::PresolveWarmStatus::NotSettled,
+        };
+        let Some(presolved) = settled_presolve(outcome)? else {
+            return Ok(not_settled);
+        };
         if warm_frame.clock_mut().is_frame_expired()
             || !presolved.stats().reduced()
             || !has_meaningful_presolve_reduction(orig_model, presolved.model(), presolved.stats())
         {
-            return Ok(session::PresolveWarmOutcome {
-                applied_warm: false,
-                red_pivots: 0,
-                presolve_sub_ticks: pre_spent,
-                status: session::PresolveWarmStatus::NotSettled,
-            });
+            return Ok(not_settled);
         }
 
         let red_model = presolved.model();
         if red_model.columns() == 0 && red_model.rows() == 0 {
             let Ok(snap) = simplex_snapshot::Snapshot::from_statuses(red_model, &[]) else {
-                return Ok(session::PresolveWarmOutcome {
-                    applied_warm: false,
-                    red_pivots: 0,
-                    presolve_sub_ticks: pre_spent,
-                    status: session::PresolveWarmStatus::NotSettled,
-                });
+                return Ok(not_settled);
             };
             let empty_primals = Vec::new();
             let applied_warm =
@@ -115,12 +100,7 @@ impl session::LpSession {
         // can certify exact `Safe` bounds (or emit a partial safe bound if reduced LP hits budget).
         let avail_sub = warm_budget_sub.saturating_sub(pre_spent);
         if avail_sub == 0 {
-            return Ok(session::PresolveWarmOutcome {
-                applied_warm: false,
-                red_pivots: 0,
-                presolve_sub_ticks: pre_spent,
-                status: session::PresolveWarmStatus::NotSettled,
-            });
+            return Ok(not_settled);
         }
         let rem_sub = (avail_sub.saturating_mul(3) / 4).max(1);
         let rem_cap = clock::QuantizedCap::from_sub_ticks(rem_sub);
@@ -404,6 +384,18 @@ impl session::LpSession {
         self.diag.presolve_baseline_scale = red_baseline_scale;
 
         true
+    }
+}
+
+/// Returns the reduced model, or `None` when presolve stopped early or proved infeasibility and
+/// the full model is left to decide; an internal fault propagates.
+pub(super) fn settled_presolve(
+    outcome: simplex_presolve::Outcome,
+) -> Result<Option<Box<simplex_presolve::Presolved>>, session::SessionError> {
+    match outcome {
+        simplex_presolve::Outcome::Presolved(presolved) => Ok(Some(presolved)),
+        simplex_presolve::Outcome::Fault(fault) => Err(direct::DirectError::from(fault).into()),
+        _ => Ok(None),
     }
 }
 

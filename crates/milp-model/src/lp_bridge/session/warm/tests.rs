@@ -3,9 +3,69 @@
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{builder, column, constraint, objective};
+use milp_simplex::{model as simplex_model, presolve as simplex_presolve, solve};
 
-use crate::lp_bridge::{basis, session};
+use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
+
+#[test]
+fn settled_presolve_propagates_a_fault_and_declines_unsettled_outcomes() {
+    let mut b = builder::Builder::new();
+    let x = b.add_binary().unwrap();
+    b.add_linear_domain(
+        vec![(x, 1)],
+        domain::Range::AtLeast(1),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    b.add_level(
+        objective::Sense::Minimize,
+        vec![(x, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = b.build().unwrap();
+    let optimal = || {
+        let mut lp =
+            session::LpSession::from_problem(&prob, policy::LpBridgePolicy::default()).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let request = session::LpRequest::from_policy(&policy::LpBridgePolicy::default());
+        assert!(matches!(
+            lp.solve(request, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+        lp
+    };
+
+    // Reading one engine's tableau at another engine's basis position breaks an invariant.
+    let (mut one, mut other) = (optimal(), optimal());
+    let foreign = other.simplex.tableau().unwrap();
+    let (position, _) = foreign.header().into_iter().next().unwrap();
+    let mut row: Vec<(simplex_model::row::Id, f64)> = Vec::new();
+    let fault = one
+        .simplex
+        .tableau()
+        .unwrap()
+        .inverse_row(&position, &mut row)
+        .unwrap_err();
+
+    let err = super::presolve::settled_presolve(simplex_presolve::Outcome::Fault(fault));
+    assert_eq!(
+        err,
+        Err(session::SessionError::Direct {
+            error: direct::DirectError::Simplex {
+                error: solve::Error::Invariant(fault),
+            },
+        })
+    );
+    for unsettled in [
+        simplex_presolve::Outcome::Infeasible,
+        simplex_presolve::Outcome::Cancelled,
+    ] {
+        assert_eq!(super::presolve::settled_presolve(unsettled), Ok(None));
+    }
+}
 
 #[test]
 fn presolve_warm_start_uncrushes_and_certifies_exact_safe_bound_across_ladder() {
