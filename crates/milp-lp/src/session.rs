@@ -6,6 +6,7 @@
 //! simplex session in place and unwind incrementally on [`crate::ExactLpRelaxation::restore`]; full
 //! rebuilds happen only when a fractional tightening forces a column-scale change.
 
+mod farkas;
 pub(crate) mod model;
 mod solve;
 mod surrogate;

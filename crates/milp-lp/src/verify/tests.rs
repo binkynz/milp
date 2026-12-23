@@ -380,9 +380,13 @@ fn sign_and_sub_scaled_den_cover_zero_unit_and_extreme_i64_costs() {
                 super::SideFreedom::Free,
             )
         };
+        let range = match row_status {
+            simplex_snapshot::Status::Upper => domain::Range::AtMost(0),
+            _ => domain::Range::AtLeast(0),
+        };
         let rows = [super::RowInfo {
             terms: &terms,
-            range: Some(domain::Range::AtLeast(0)),
+            range: Some(range),
             box_lower: row_lo,
             box_upper: row_hi,
             free_lower: row_fl,
@@ -482,9 +486,13 @@ fn sign_and_sub_scaled_den_cover_zero_unit_and_extreme_i64_costs() {
                 super::SideFreedom::Free,
             )
         };
+        let range = match row_status {
+            simplex_snapshot::Status::Upper => domain::Range::AtMost(0),
+            _ => domain::Range::AtLeast(0),
+        };
         let rows = [super::RowInfo {
             terms: &terms,
-            range: Some(domain::Range::AtLeast(0)),
+            range: Some(range),
             box_lower: row_lo,
             box_upper: row_hi,
             free_lower: row_fl,
@@ -774,4 +782,69 @@ fn add_mul_i64_and_big_primal_verifiers_handle_i64_min_and_max() {
         &[p0, &p1 + 1_i64],
         &den
     ));
+}
+
+#[test]
+fn implied_row_side_folds_into_reduced_costs_at_both_widths() {
+    let cols = [
+        super::ActiveCol {
+            lower: 0,
+            upper: 9,
+            free_lower: super::SideFreedom::Bounded,
+            free_upper: super::SideFreedom::Bounded,
+        },
+        super::ActiveCol {
+            lower: -4,
+            upper: 0,
+            free_lower: super::SideFreedom::Bounded,
+            free_upper: super::SideFreedom::Bounded,
+        },
+    ];
+    // `2 x0 - 3 x1 <= 50` rests on the activity limit 0 of `x0 >= 0`, `x1 <= 0`.
+    let terms = [(0_usize, 2_i64), (1_usize, -3_i64)];
+    let row = super::make_row_info(&terms, Some(domain::Range::AtMost(50)), &cols).expect("row");
+    assert_eq!((row.box_lower, row.box_upper), (0, 30));
+    let check = |row: super::RowInfo<'_>, y: &num_bigint::BigInt, den: &num_bigint::BigInt| {
+        super::verify_duals(
+            &super::EvalContext {
+                cols: &cols,
+                rows: &[row],
+                costs_min: &[1, -2],
+                offset_min: 0,
+                col_statuses: &[
+                    simplex_snapshot::Status::Basic,
+                    simplex_snapshot::Status::Upper,
+                ],
+                row_statuses: &[simplex_snapshot::Status::Lower],
+                col_to_basic: &[0, u32::MAX],
+                nonbasic_rows: &[0],
+                need_duals: super::NeedDuals::Yes,
+            },
+            std::slice::from_ref(y),
+            den,
+        )
+    };
+    // `y = 1/2` prices `x0` out exactly; folding hands both columns their own cost back. The
+    // factor overflows `i128` in the fold first, then in the shared denominator itself.
+    let factors = [
+        num_bigint::BigInt::from(1),
+        num_bigint::BigInt::from(i128::MAX / 2),
+        num_bigint::BigInt::from(3).pow(100),
+    ];
+    for factor in &factors {
+        let den = factor * 2;
+        assert_eq!(
+            check(row, factor, &den),
+            Some(super::DualCheck::Exact {
+                duals_min: vec![number::Rational::zero()],
+                reduced_costs_min: vec![number::Rational::one(), number::Rational::from(-2_i128)],
+            })
+        );
+        // A side that is neither declared nor the column limit is refused, not reported.
+        let stray = super::RowInfo {
+            box_lower: 1,
+            ..row
+        };
+        assert_eq!(check(stray, factor, &den), None);
+    }
 }

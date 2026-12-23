@@ -24,7 +24,8 @@ impl FarkasProof {
         }
     }
 
-    /// Returns non-zero `(Row, multiplier)` dual weights in ascending row order.
+    /// Returns non-zero `(Row, multiplier)` dual weights in ascending row order, positive on a
+    /// declared lower side and negative on a declared upper side.
     #[must_use]
     pub fn multipliers(&self) -> &[(crate::Row, number::Rational)] {
         &self.multipliers
@@ -390,6 +391,9 @@ impl LpSolution {
     }
 
     /// Returns the exact unscaled dual multiplier of `row` when solved to optimality.
+    ///
+    /// Non-zero only where the row is tight on the declared side it prices: the lower side when
+    /// positive under minimization, the upper side when negative (reversed under maximization).
     #[must_use]
     pub fn dual(&self, row: crate::Row) -> Option<&number::Rational> {
         self.duals.get(row.index())
@@ -401,7 +405,11 @@ impl LpSolution {
         &self.duals
     }
 
-    /// Returns the exact unscaled reduced cost of `var` when solved to optimality.
+    /// Returns the exact unscaled reduced cost `c_j - sum_i a_ij * y_i` of `var` when solved to
+    /// optimality.
+    ///
+    /// Signed like [`Self::dual`] against the bound `var` rests on. A degenerate
+    /// [`crate::BasisStatus::Basic`] variable resting on a bound may carry a non-zero value.
     #[must_use]
     pub fn reduced_cost(&self, var: crate::Var) -> Option<&number::Rational> {
         self.reduced_costs.get(var.index())

@@ -64,7 +64,7 @@ impl super::ExactLpSession {
         }
         let mut phase = match feas_out {
             simplex_solve::Outcome::Infeasible(farkas) => FeasPhase::Infeasible(Box::new(
-                self.infeasible_solution_with_row_ids(&farkas, &feas_row_ids, self.work_units()),
+                self.infeasible_solution(&farkas, &feas_sess, &feas_row_ids)?,
             )),
             simplex_solve::Outcome::Optimal(feas_view) => {
                 if feas_view.vertex_confirmation()
@@ -124,12 +124,11 @@ impl super::ExactLpSession {
                     polish::FeasPolishOutcome::Infeasible { farkas, pivots } => {
                         call_budget.record_pivots(pivots);
                         feas_pivots = feas_pivots.saturating_add(pivots);
-                        phase =
-                            FeasPhase::Infeasible(Box::new(self.infeasible_solution_with_row_ids(
-                                &farkas,
-                                &feas_row_ids,
-                                self.work_units(),
-                            )));
+                        phase = FeasPhase::Infeasible(Box::new(self.infeasible_solution(
+                            &farkas,
+                            &feas_sess,
+                            &feas_row_ids,
+                        )?));
                     }
                     polish::FeasPolishOutcome::Stopped { reason, pivots } => {
                         call_budget.record_pivots(pivots);
@@ -264,11 +263,11 @@ impl super::ExactLpSession {
         self.pivots_offset = self.pivots_offset.saturating_add(rel_pivots);
 
         match rel_res {
-            RelOutcome::Infeasible(farkas) => Ok(Some(self.infeasible_solution_with_row_ids(
+            RelOutcome::Infeasible(farkas) => Ok(Some(self.infeasible_solution(
                 &farkas,
+                &rel_sess,
                 &rel_row_ids,
-                self.work_units(),
-            ))),
+            )?)),
             RelOutcome::ConfirmedOptimal => {
                 let costs_min = vec![0_i64; n];
                 let target = reconstruct::VerifyTarget {

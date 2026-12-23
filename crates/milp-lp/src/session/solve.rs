@@ -5,11 +5,10 @@ use num_traits::ToPrimitive as _;
 use milp_core::{clock, scale as core_scale};
 use milp_exact::number;
 use milp_simplex::{
-    bound as simplex_bound, cert as simplex_cert, model as simplex_model, policy as simplex_policy,
-    session as simplex_session, solve as simplex_solve,
+    bound as simplex_bound, policy as simplex_policy, session as simplex_session,
+    solve as simplex_solve,
 };
 
-use crate::dyadic;
 use crate::outcome;
 use crate::polish;
 use crate::presolve;
@@ -250,7 +249,7 @@ impl super::ExactLpSession {
             }
             simplex_solve::Outcome::Infeasible(farkas) => {
                 self.record_elapsed(clk, call_start_sub);
-                return Ok(self.infeasible_solution(&farkas, self.work_units()));
+                return self.infeasible_solution(&farkas, &self.session, self.model.row_ids());
             }
             simplex_solve::Outcome::Cutoff(safe) => {
                 self.record_elapsed(clk, call_start_sub);
@@ -459,46 +458,6 @@ impl super::ExactLpSession {
                 ray: Some(ray),
                 pivots: self.pivots(),
                 work_units: self.work_units(),
-                ..Default::default()
-            },
-        )
-    }
-
-    pub(super) fn infeasible_solution(
-        &self,
-        farkas: &simplex_cert::Farkas,
-        work_units: u64,
-    ) -> crate::LpSolution {
-        self.infeasible_solution_with_row_ids(farkas, self.model.row_ids(), work_units)
-    }
-
-    pub(super) fn infeasible_solution_with_row_ids(
-        &self,
-        farkas: &simplex_cert::Farkas,
-        row_ids: &[Option<simplex_model::row::Id>],
-        work_units: u64,
-    ) -> crate::LpSolution {
-        let (raw_mults, margin) = dyadic::multiplier_to_rational(farkas);
-        let mut unscaled_mults = Vec::with_capacity(raw_mults.len());
-        for (srow, mult) in raw_mults {
-            if mult.is_zero() {
-                continue;
-            }
-            if let Some(row_slot) = row_ids.iter().position(|opt| *opt == Some(srow))
-                && let Ok(row_u32) = u32::try_from(row_slot)
-                && let Some(row) = self.model.rows().get(row_slot)
-            {
-                unscaled_mults.push((crate::Row::from_slot(row_u32), mult * &row.scale));
-            }
-        }
-        unscaled_mults.sort_by_key(|(r, _)| *r);
-        crate::LpSolution::new(
-            crate::Status::Infeasible,
-            Some(crate::StopReason::Completed),
-            outcome::LpSolutionParts {
-                farkas: Some(crate::FarkasProof::new(unscaled_mults, margin)),
-                pivots: self.pivots(),
-                work_units,
                 ..Default::default()
             },
         )

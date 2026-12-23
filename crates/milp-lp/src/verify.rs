@@ -322,6 +322,18 @@ pub(crate) const fn nonbasic_row_side(
     }
 }
 
+/// Whether a multiplier of sign `sign` on a row boxed by `sides` prices a side `range` declares,
+/// rather than an activity limit implied by the column bounds.
+#[must_use]
+pub(crate) fn is_declared_side(range: domain::Range, sides: (i64, i64), sign: SignClass) -> bool {
+    let (own_lower, own_upper) = range.bounds();
+    match sign {
+        SignClass::Zero => true,
+        SignClass::Positive => own_lower == Some(sides.0),
+        SignClass::Negative => own_upper == Some(sides.1),
+    }
+}
+
 /// Accumulates `x * coeff` into `acc` without allocating a temporary `BigInt` for `0`, `1`, or `-1`.
 #[inline]
 pub(super) fn add_mul_i64(acc: &mut num_bigint::BigInt, x: &num_bigint::BigInt, coeff: i64) {

@@ -2,6 +2,7 @@
 //! and certified weak-duality bound evaluation.
 
 mod acc;
+mod implied;
 
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
@@ -157,6 +158,8 @@ impl DeferredDuals {
 
 /// Verifies dual feasibility of `y_n_nums / y_den` and reduced costs `c - A^T y` without running
 /// `FixedDenomGcd` reduction, keeping unreduced numerators when `ctx.need_duals == NeedDuals::Yes`.
+///
+/// Kept multipliers price declared row sides only; see [`implied`] for the rest.
 #[must_use]
 pub(crate) fn verify_duals_deferred(
     ctx: &super::EvalContext<'_>,
@@ -301,6 +304,7 @@ fn verify_duals_i128_deferred(
     match ctx.need_duals {
         super::NeedDuals::ScaledOnly => super::FastCheck::Verified(DeferredDuals::VerifiedOnly),
         super::NeedDuals::Yes => {
+            let mut rc_nums = rc_nums;
             let mut y_nonbasic = Vec::new();
             for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
                 if y == 0 {
@@ -309,7 +313,19 @@ fn verify_duals_i128_deferred(
                 let Ok(r_idx) = usize::try_from(r_slot) else {
                     return super::FastCheck::Overflow;
                 };
-                y_nonbasic.push((r_idx, y));
+                let Some(row) = ctx.rows.get(r_idx) else {
+                    return super::FastCheck::Overflow;
+                };
+                if implied::prices_declared_side(row, super::SignClass::of_i128(y)) {
+                    y_nonbasic.push((r_idx, y));
+                    continue;
+                }
+                if !implied::rests_on_column_bounds(row, ctx.cols, super::SignClass::of_i128(y)) {
+                    return super::FastCheck::Rejected;
+                }
+                if implied::fold_i128(row, y, &mut rc_nums).is_none() {
+                    return super::FastCheck::Overflow;
+                }
             }
             super::FastCheck::Verified(DeferredDuals::Small {
                 y_nonbasic,
@@ -480,7 +496,16 @@ pub(super) fn verify_duals_big_deferred(
                     continue;
                 }
                 let r_idx = usize::try_from(r_slot).ok()?;
-                y_nonbasic.push((r_idx, y.clone()));
+                let row = ctx.rows.get(r_idx)?;
+                let sign = super::SignClass::of_big(y);
+                if implied::prices_declared_side(row, sign) {
+                    y_nonbasic.push((r_idx, y.clone()));
+                    continue;
+                }
+                if !implied::rests_on_column_bounds(row, ctx.cols, sign) {
+                    return None;
+                }
+                implied::fold_big(row, y, y_den, &mut rc_nums)?;
             }
 
             Some(DeferredDuals::Big {
