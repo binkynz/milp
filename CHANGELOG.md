@@ -52,6 +52,8 @@ never internal refactors, threshold tuning, or private module reorganizations.
   suite and omitting interval sweep prior to the root LP. Exact-basis polishing raised its
   default per-rung pivot ceiling to `200_000` so simplex restart fallbacks complete on larger
   LPs, and Gomory separation charges `DetClock` incrementally with abort-only stop-frame checks.
+  LP duals and Farkas multipliers now only price declared row sides; bound-implied sides are
+  reported through reduced costs.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
