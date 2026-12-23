@@ -89,11 +89,11 @@ Published checkpoint baselines (deterministic `status`, `verdict`, `work`, `node
 `rel_gap`, and integrals; zero `.mps` fixtures committed) live under
 [bench/baselines](https://github.com/binkynz/milp/tree/main/bench/baselines) — see
 [bench/README.md](https://github.com/binkynz/milp/blob/main/bench/README.md) for reproduction
-commands, hardware notes, and phase breakdowns. At commit `f6424b7c`: **109/109 exact** on Netlib
-+ Kennington (`18.33 s`), **185** MIPLIB 2017 (`--budget 16`: `6 proven`, `123 inc`, `181 bnd`,
-`gap_integral=0.8013`, `primal_integral=0.6967`, including a **134-instance untouched holdout
-slice**: `93 inc`, `130 bnd`), **22/22** generated multilevel models (`9 proven`, `41 levels_done`,
-`19.16 s`), and **0 wrong verdicts** across all suites.
+commands, hardware notes, and phase breakdowns. At commit `6dd28b15`: **109/109 exact** on Netlib
++ Kennington (`17.64 s`), **185** MIPLIB 2017 (`--budget 16`: `6 proven`, `126 inc`, `181 bnd`,
+`gap_integral=0.7998`, `primal_integral=0.6950`, including a **134-instance untouched holdout
+slice**: `94 inc`, `130 bnd`), **22/22** generated multilevel models (`9 proven`, `42 levels_done`,
+`10.93 s`), and **0 wrong verdicts** across all suites.
 
 ## Examples & Verification
 
