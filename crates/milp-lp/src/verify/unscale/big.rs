@@ -4,6 +4,7 @@ use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_exact::{number, rational};
 
+use super::single_dual;
 use crate::verify::dual;
 
 pub(super) struct BigPrimalWitness {
@@ -195,20 +196,29 @@ pub(super) fn unscale_big_duals_and_rcs(
     };
 
     let mut out_duals = vec![number::Rational::zero(); rows.len()];
-    for (r_idx, y_num) in y_nonbasic {
+    let mut num_slot = vec![None; rows.len()];
+    for (slot, (r_idx, y_num)) in y_nonbasic.iter().enumerate() {
         if y_num.is_zero() {
             continue;
         }
-        let Some(row) = rows.get(r_idx) else {
+        let Some(row) = rows.get(*r_idx) else {
             continue;
         };
-        if let Some(dst) = out_duals.get_mut(r_idx) {
-            *dst = unscaler.reduce_mul_scale(y_num, &row.scale, inv_sigma, inv_sigma_i128)?;
+        if let (Some(dst), Some(num_dst)) = (out_duals.get_mut(*r_idx), num_slot.get_mut(*r_idx)) {
+            *dst =
+                unscaler.reduce_mul_scale(y_num.clone(), &row.scale, inv_sigma, inv_sigma_i128)?;
+            *num_dst = Some(slot);
         }
     }
 
+    let links = (!unscaler.y_den.is_one())
+        .then(|| single_dual::Links::build(rows, &out_duals, rc_nums.len(), inv_sigma));
+    let y_num_of_row = |row: usize| {
+        let slot = (*num_slot.get(row)?)?;
+        y_nonbasic.get(slot).map(|(_, num)| num)
+    };
     let mut out_rcs = Vec::with_capacity(rc_nums.len());
-    for (entry, cs) in rc_nums.into_iter().zip(col_scales) {
+    for (col, (entry, cs)) in rc_nums.into_iter().zip(col_scales).enumerate() {
         match entry {
             dual::RcEntry::Zero => out_rcs.push(number::Rational::zero()),
             dual::RcEntry::Unperturbed(c) => {
@@ -216,7 +226,13 @@ pub(super) fn unscale_big_duals_and_rcs(
                 out_rcs.push(number::Rational::from(i128::from(c)) * ratio.as_ref());
             }
             dual::RcEntry::Scaled(rc_num) => {
-                out_rcs.push(unscaler.reduce_mul_scale(rc_num, cs, inv_sigma, inv_sigma_i128)?);
+                let pinned = links.as_ref().and_then(|l| {
+                    l.reduce(col, &rc_num, unscaler.y_den, y_num_of_row, cs, inv_sigma)
+                });
+                out_rcs.push(match pinned {
+                    Some(rc) => rc,
+                    None => unscaler.reduce_mul_scale(rc_num, cs, inv_sigma, inv_sigma_i128)?,
+                });
             }
         }
     }

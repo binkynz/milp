@@ -5,6 +5,7 @@
 //! `1 / col_scale`, `sign / sigma`) directly into the single canonical reduction pass.
 
 mod big;
+mod single_dual;
 
 use num_traits::Zero as _;
 
