@@ -57,7 +57,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   ill-conditioned bases, and stale dual pricing or resumed peer iterates after switching simplex
   methods in a session. Parallel root dive workers now seed their heuristic pool from the carried
   incumbent, and accepted leaves without a dual closure proof split their open integers instead of
-  closing unproved.
+  closing unproved. Primal simplex now enforces phase-spanning handoff and stall guards with
+  alternating Bland pricing, idle `Session::undo` calls keep paused sifting stages, and
+  infeasibility rays fall back to small-denominator rounding under exact verification.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
