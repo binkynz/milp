@@ -211,13 +211,7 @@ pub(crate) fn determine_var_shift(
         && cdef.integrality() == column::Integrality::Continuous
     {
         let sides = column_bound_sides(ctx, col)?;
-        let val = ctx
-            .env
-            .relaxation
-            .point
-            .get(col.slot())
-            .copied()
-            .unwrap_or(0.0);
+        let val = ctx.env.relaxation.value(col);
         let vub_sub = find_vub_substitution(
             ctx,
             col,
@@ -266,13 +260,7 @@ pub(crate) fn determine_bound_shift(
             let lo = sides.exact_lower().filter(|&v| v.abs() <= bound_limit);
             let hi = sides.exact_upper().filter(|&v| v.abs() <= bound_limit);
             let status = ctx.statuses.col_statuses.get(col.slot()).copied().flatten();
-            let val = ctx
-                .env
-                .relaxation
-                .point
-                .get(col.slot())
-                .copied()
-                .unwrap_or(0.0);
+            let val = ctx.env.relaxation.value(col);
             pick_shift(lo, hi, status, val)
         }
         TableauVar::ProblemRow(cid) => {
@@ -291,16 +279,7 @@ pub(crate) fn determine_bound_shift(
             let act_val: f64 = act
                 .terms
                 .iter()
-                .map(|&(c, coeff)| {
-                    (coeff as f64)
-                        * ctx
-                            .env
-                            .relaxation
-                            .point
-                            .get(c.slot())
-                            .copied()
-                            .unwrap_or(0.0)
-                })
+                .map(|&(c, coeff)| (coeff as f64) * ctx.env.relaxation.value(c))
                 .sum();
             pick_shift(lo, hi, status, act_val / (act.divisor as f64))
         }
@@ -415,13 +394,7 @@ fn find_vub_substitution(
         if !bin_valid {
             continue;
         }
-        let y_val = ctx
-            .env
-            .relaxation
-            .point
-            .get(entry.binary.slot())
-            .copied()
-            .unwrap_or(0.0);
+        let y_val = ctx.env.relaxation.value(entry.binary);
         // Works uniformly for both `factor > 0` and complemented `factor < 0` (`y_comp = 1 - y`).
         let bound_val = (entry.factor as f64) * y_val + (entry.offset as f64);
         let room = match kind {

@@ -233,7 +233,7 @@ fn collect_active_rows(
                 break;
             }
             max_abs = max_abs.max(c_i64.saturating_abs());
-            act += (c_i64 as f64) * env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            act += (c_i64 as f64) * env.relaxation.value(col);
             terms.push((col, c_i64));
         }
         if !ok || !act.is_finite() {
@@ -292,7 +292,7 @@ fn select_disjunctions(
         if info.integrality() != column::Integrality::Integer {
             continue;
         }
-        let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        let val = env.relaxation.value(col);
         if !val.is_finite() {
             continue;
         }

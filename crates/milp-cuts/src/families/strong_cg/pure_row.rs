@@ -44,12 +44,7 @@ impl PureRow {
                         && let Some((vub, vub_rows, next_val)) =
                             pick_vub_for_elimination(env, col, validity)
                     {
-                        let y_val = env
-                            .relaxation
-                            .point
-                            .get(vub.binary.slot())
-                            .copied()
-                            .unwrap_or(0.0);
+                        let y_val = env.relaxation.value(vub.binary);
                         let vub_val = (vub.factor as f64) * y_val + (vub.offset as f64);
                         let use_fixed_hi =
                             sides.exact_upper().is_some_and(|hi| (hi as f64) < vub_val);
@@ -78,12 +73,7 @@ impl PureRow {
                         && let Some((vlb, vlb_rows, next_val)) =
                             pick_vlb_for_elimination(env, col, validity)
                     {
-                        let y_val = env
-                            .relaxation
-                            .point
-                            .get(vlb.binary.slot())
-                            .copied()
-                            .unwrap_or(0.0);
+                        let y_val = env.relaxation.value(vlb.binary);
                         let vlb_val = (vlb.factor as f64) * y_val + (vlb.offset as f64);
                         let use_fixed_lo =
                             sides.exact_lower().is_some_and(|lo| (lo as f64) > vlb_val);
@@ -137,7 +127,7 @@ impl PureRow {
             .filter(|&(_, c)| c != 0)
             .map(|(col, coeff)| {
                 let sides = env.relaxation.col_sides.get(col.slot())?;
-                let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+                let val = env.relaxation.value(col);
                 exact::shifted::ShiftedIntVar::new(
                     col,
                     sides.exact_lower(),

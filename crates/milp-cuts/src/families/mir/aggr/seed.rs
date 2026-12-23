@@ -48,7 +48,7 @@ pub(super) fn aggregate_seed(
             if partners.is_empty() {
                 continue;
             }
-            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.value(col);
             if let Some((is_unbounded, score)) = continuous_penalty(env, col, coeff, val) {
                 targets.push((is_unbounded, score, col, coeff));
             }

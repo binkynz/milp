@@ -37,7 +37,7 @@ pub(super) fn screen_base_for_mod2<'a>(
     let mut adj_rhs = base.derivation.upper();
 
     for (col, coeff) in base.derivation.terms() {
-        let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        let val = env.relaxation.value(col);
         activity += (coeff as f64) * val;
 
         let cdef = env.model.problem.columns().get(col)?;
@@ -206,7 +206,6 @@ pub(super) fn emit_combined_half_cut(
     )?;
 
     let ok_dyn = cut_obj.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM);
-    let eff = cut_obj.efficacy(env.relaxation.point);
 
-    (ok_dyn && eff.is_finite() && eff >= min_eff).then_some(cut_obj)
+    (ok_dyn && env.relaxation.is_separated_by(&cut_obj, min_eff)).then_some(cut_obj)
 }

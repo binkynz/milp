@@ -440,15 +440,7 @@ fn consider_knapsack_cut(
     let active_norm = cut
         .terms()
         .iter()
-        .filter(|&&(col, _)| {
-            env.relaxation
-                .point
-                .get(col.slot())
-                .copied()
-                .unwrap_or(0.0)
-                .abs()
-                >= fix_tol
-        })
+        .filter(|&&(col, _)| env.relaxation.value(col).abs() >= fix_tol)
         .map(|&(_, coeff)| (coeff as f64).powi(2))
         .sum::<f64>()
         .sqrt()

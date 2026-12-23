@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use milp_core::domain;
 use milp_core::problem::column;
 use milp_core::space::validity;
-use milp_model::kernel::{cut, cut_proof as pf, structure};
+use milp_model::kernel::{cut_proof as pf, structure};
 
 use crate::env as separate;
 use crate::exact;
@@ -207,16 +207,13 @@ pub(super) fn emit_lower_anchored_clique_vub(
     } else {
         return;
     };
-    if let Some(cut) =
-        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)
-        && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
-    {
-        let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
-        let eff = cut.efficacy(env.relaxation.point);
-        if viol.is_finite() && viol >= ctx.min_viol && eff.is_finite() && eff >= ctx.min_eff {
-            ctx.cuts.push(cut);
-        }
-    }
+    ctx.cuts.extend(super::finalize_cut(
+        env,
+        &deriv,
+        proof,
+        ctx.min_viol,
+        ctx.min_eff,
+    ));
 }
 
 pub(super) fn emit_upper_anchored_clique_vub(
@@ -292,21 +289,9 @@ pub(super) fn emit_upper_anchored_clique_vub(
                     ),
                 )
             };
-            if let Some(cut_obj) = separate::finalize_cut_with_fallback(
-                &deriv,
-                cut::SeparatorSlot::Implied,
-                env,
-                &[],
-                proof,
-            ) && cut_obj.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
-            {
-                let viol = cut_obj.activity(env.relaxation.point) - (cut_obj.upper() as f64);
-                let eff = cut_obj.efficacy(env.relaxation.point);
-                if viol.is_finite() && viol >= ctx.min_viol && eff.is_finite() && eff >= ctx.min_eff
-                {
-                    ctx.cuts.push(cut_obj);
-                    return;
-                }
+            if let Some(cut) = super::finalize_cut(env, &deriv, proof, ctx.min_viol, ctx.min_eff) {
+                ctx.cuts.push(cut);
+                return;
             }
         }
     }
@@ -430,16 +415,13 @@ fn emit_upper_pair_split_cut(
         ],
     };
     let proof = pf::CutProof::split(val, pf::SplitProof::new(vec![(lit_a.column, 1)], 0, arms));
-    if let Some(cut) =
-        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)
-        && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
-    {
-        let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
-        let eff = cut.efficacy(env.relaxation.point);
-        if viol.is_finite() && viol >= ctx.min_viol && eff.is_finite() && eff >= ctx.min_eff {
-            ctx.cuts.push(cut);
-        }
-    }
+    ctx.cuts.extend(super::finalize_cut(
+        env,
+        &deriv,
+        proof,
+        ctx.min_viol,
+        ctx.min_eff,
+    ));
 }
 
 #[cfg(test)]

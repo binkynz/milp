@@ -274,9 +274,10 @@ pub(super) fn build_triangle_clique_cut(
     );
     let cut_obj =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Clique, env, &[], proof)?;
-    let eff = cut_obj.efficacy(env.relaxation.point);
 
-    (eff.is_finite() && eff >= min_eff).then_some(cut_obj)
+    env.relaxation
+        .is_separated_by(&cut_obj, min_eff)
+        .then_some(cut_obj)
 }
 
 pub(super) struct CliqueProofSpec<'a> {
@@ -338,9 +339,10 @@ pub(super) fn build_clique_cut(
     );
     let cut_obj =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Clique, env, &[], proof)?;
-    let eff = cut_obj.efficacy(env.relaxation.point);
 
-    (eff.is_finite() && eff >= min_eff).then_some(cut_obj)
+    env.relaxation
+        .is_separated_by(&cut_obj, min_eff)
+        .then_some(cut_obj)
 }
 
 fn build_odd_cycle_cut(
@@ -383,7 +385,8 @@ fn build_odd_cycle_cut(
     );
     let cut_obj =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Clique, env, &[], proof)?;
-    let eff = cut_obj.efficacy(env.relaxation.point);
 
-    (eff.is_finite() && eff >= min_eff).then_some(cut_obj)
+    env.relaxation
+        .is_separated_by(&cut_obj, min_eff)
+        .then_some(cut_obj)
 }

@@ -74,7 +74,7 @@ pub(super) fn collect_aggregated_bases(
         let mut unbounded = false;
         cont_buf.clear();
         for (col, coeff) in base.derivation.terms() {
-            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.value(col);
             act += (coeff as f64) * val;
             if env
                 .model
@@ -187,7 +187,7 @@ pub(super) fn score_aggregated_candidate(
             .get(col)
             .is_some_and(|c| c.integrality() == column::Integrality::Continuous)
         {
-            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.value(col);
             if seed::continuous_penalty(env, col, coeff, val).is_some() {
                 bad_cont = bad_cont.saturating_add(1);
             }

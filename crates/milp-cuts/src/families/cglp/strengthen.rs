@@ -409,7 +409,7 @@ pub(super) fn rationalize_and_strengthen(
         }
         let sides = *env.relaxation.col_sides.get(col.slot())?;
         let (a0, a1) = apply_direct_column_slacks(col, j, (r0, r1), sides, mults, &mut arms.state)?;
-        let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        let val = env.relaxation.value(col);
         let reconciled = reconcile_column(col, a0, a1, sides, val, &mut arms.state)?;
         if reconciled != 0 {
             alpha.push((col, reconciled));
@@ -418,12 +418,7 @@ pub(super) fn rationalize_and_strengthen(
 
     for cand in int_indices {
         let sides = *env.relaxation.col_sides.get(cand.col.slot())?;
-        let x_val = env
-            .relaxation
-            .point
-            .get(cand.col.slot())
-            .copied()
-            .unwrap_or(0.0);
+        let x_val = env.relaxation.value(cand.col);
         let best = select_integer_strengthening(
             &cand,
             sides,

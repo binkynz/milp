@@ -83,6 +83,17 @@ impl<'a> RelaxationState<'a> {
         self.incumbent_point = incumbent_point;
         self
     }
+
+    /// Value of `col` at the relaxation point, `0.0` for a column outside it.
+    pub(crate) fn value(&self, col: column::Id) -> f64 {
+        self.point.get(col.slot()).copied().unwrap_or(0.0)
+    }
+
+    /// Whether `cut` has finite efficacy of at least `min_efficacy` at the relaxation point.
+    pub(crate) fn is_separated_by(&self, cut: &cut::Cut, min_efficacy: f64) -> bool {
+        let efficacy = cut.efficacy(self.point);
+        efficacy.is_finite() && efficacy >= min_efficacy
+    }
 }
 
 /// Level and search-tree scope governing validity of separated inequalities.

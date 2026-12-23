@@ -82,7 +82,7 @@ fn compute_objective_scaling(
 ) -> Option<ObjectiveScaling> {
     let mut max_abs_x = 0.0_f64;
     for &col in cols {
-        let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        let x_val = env.relaxation.value(col);
         if !x_val.is_finite() {
             return None;
         }
@@ -187,7 +187,7 @@ fn build_cglp_model(
     // Objective: minimize beta - alpha^T x* (<=> maximize alpha^T x* - beta).
     let mut obj_terms: Vec<(direct::AuxColId, i64)> = Vec::new();
     for (j, &col) in sub.cols.iter().enumerate() {
-        let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        let x_val = env.relaxation.value(col);
         let scaled = (-x_val * scaling.eff_scale).round();
         let c = i64_within_coeff_limit(scaled)?;
         if c != 0

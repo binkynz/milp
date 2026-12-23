@@ -410,9 +410,8 @@ fn separate_cover(
     let cut =
         separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Flow, env, &[], proof)?;
     let dyn_ok = cut.dynamism().is_some_and(|d| d <= max_dyn);
-    let eff = cut.efficacy(env.relaxation.point);
 
-    (dyn_ok && eff.is_finite() && eff >= min_eff).then_some(cut)
+    (dyn_ok && env.relaxation.is_separated_by(&cut, min_eff)).then_some(cut)
 }
 
 fn push_group_terms(

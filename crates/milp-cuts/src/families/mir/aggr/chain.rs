@@ -171,7 +171,7 @@ pub(crate) fn collect_conservation_chain_bases(
         let mut act = 0.0_f64;
         let mut row_cont = Vec::new();
         for (col, coeff) in upper_base.derivation.terms() {
-            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.value(col);
             act += (coeff as f64) * val;
             if is_continuous_col(env, col) {
                 row_cont.push((col, coeff));
@@ -391,7 +391,7 @@ fn matching_endpoint_bounds(
     let Some(sides) = env.relaxation.col_sides.get(col.slot()) else {
         return out;
     };
-    let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+    let val = env.relaxation.value(col);
     if let Some(lo) = sides.exact_lower()
         && is_near_lower(val, lo)
     {
@@ -411,7 +411,7 @@ pub(super) fn matching_bound_for_coeff(
     coeff: i128,
 ) -> Option<(domain::Side, i64)> {
     let sides = env.relaxation.col_sides.get(col.slot())?;
-    let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+    let val = env.relaxation.value(col);
     if coeff > 0 {
         let lo = sides.exact_lower()?;
         is_near_lower(val, lo).then_some((domain::Side::Lower, lo))

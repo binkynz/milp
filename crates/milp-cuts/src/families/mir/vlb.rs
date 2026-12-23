@@ -40,12 +40,7 @@ pub(super) fn try_resolve_vlb(
         if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vlb.binary) {
             continue;
         }
-        let y_val = env
-            .relaxation
-            .point
-            .get(vlb.binary.slot())
-            .copied()
-            .unwrap_or(0.0);
+        let y_val = env.relaxation.value(vlb.binary);
         // Works uniformly for both `factor > 0` (`y`) and `factor < 0` (`1 - y`).
         let room = term.val - ((vlb.factor as f64) * y_val + (vlb.offset as f64));
         if !room.is_finite() || room < -1e-6 || room.max(0.0) >= term.bound_room {

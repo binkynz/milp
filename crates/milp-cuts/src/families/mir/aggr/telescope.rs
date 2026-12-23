@@ -355,7 +355,7 @@ fn try_record_conservation_base(
         let mag = coeff.unsigned_abs();
         min_abs = min_abs.min(mag);
         max_abs = max_abs.max(mag);
-        let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        let val = env.relaxation.value(col);
         act += (coeff as f64) * val;
         terms.push((col, coeff));
     }

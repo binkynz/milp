@@ -242,7 +242,7 @@ pub(crate) fn separate_session_clocked(
                     if cdef.integrality() != column::Integrality::Integer {
                         continue;
                     }
-                    let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+                    let val = env.relaxation.value(col);
                     let frac = (val - val.round()).abs();
                     if !frac.is_finite() || frac < away {
                         continue;
@@ -284,9 +284,7 @@ pub(crate) fn separate_session_clocked(
                     let div_f = (gcd_u64.max(1)) as f64;
                     let act: f64 = terms
                         .iter()
-                        .map(|&(c, v)| {
-                            (v as f64) * env.relaxation.point.get(c.slot()).copied().unwrap_or(0.0)
-                        })
+                        .map(|&(c, v)| (v as f64) * env.relaxation.value(c))
                         .sum();
                     let scaled = act / div_f;
                     let frac = (scaled - scaled.round()).abs();

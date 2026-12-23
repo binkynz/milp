@@ -264,7 +264,7 @@ fn fill_triplet_targets(
         if partners.is_empty() {
             continue;
         }
-        let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        let val = env.relaxation.value(col);
         let (is_unbounded, score) =
             seed::continuous_penalty(env, col, coeff, val).unwrap_or((false, 0.0));
         ranked.push((is_unbounded, score, coeff.unsigned_abs(), col, coeff));
@@ -288,7 +288,7 @@ fn fractional_binary_cols(
     let mut out = Vec::new();
     for (col, _) in base.derivation.terms() {
         if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
-            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.value(col);
             if val > FRAC_BIN_TOL && val < 1.0 - FRAC_BIN_TOL {
                 out.push(col);
             }

@@ -233,6 +233,8 @@ pub(crate) struct RowSideCache<'a> {
 }
 
 impl<'a> RowSideCache<'a> {
+    /// Starts empty over `problem` and the per-column `bound_sides` that node-scoped proofs cite;
+    /// row sides are relaxed on first use.
     pub(crate) fn new(problem: &'a problem::Problem, bound_sides: &'a [exact::BoundSides]) -> Self {
         Self {
             problem,
@@ -250,34 +252,28 @@ impl<'a> RowSideCache<'a> {
         upper: i128,
         rows: &[(pf::RowPremise, i128)],
     ) -> bool {
-        self.verdict(proof_validity, terms, upper, rows)
-            .unwrap_or_else(|| {
-                let comb =
-                    pf::CombinedProof::new(rows.to_vec(), Vec::new(), 1, pf::RoundMode::Exact);
-                super::is_combined_proof_certifiable(
-                    self.problem,
-                    self.bound_sides,
-                    proof_validity,
-                    terms,
-                    upper,
-                    &comb,
-                )
-            })
-    }
-
-    fn verdict(
-        &mut self,
-        proof_validity: validity::Validity,
-        terms: &[(column::Id, i128)],
-        upper: i128,
-        rows: &[(pf::RowPremise, i128)],
-    ) -> Option<bool> {
-        let (cid, side, multiplier) = single_row(rows)?;
+        if terms.is_empty() {
+            return false;
+        }
         let scope = BoundScope {
             problem: self.problem,
             bound_sides: self.bound_sides,
             is_global: proof_validity.region() == validity::Region::Global,
         };
+        self.verdict(scope, terms, upper, rows).unwrap_or_else(|| {
+            let comb = pf::CombinedProof::new(rows.to_vec(), Vec::new(), 1, pf::RoundMode::Exact);
+            super::rational_verdict(scope, terms, upper, &comb)
+        })
+    }
+
+    fn verdict(
+        &mut self,
+        scope: BoundScope<'a>,
+        terms: &[(column::Id, i128)],
+        upper: i128,
+        rows: &[(pf::RowPremise, i128)],
+    ) -> Option<bool> {
+        let (cid, side, multiplier) = single_row(rows)?;
         self.sides
             .entry((cid, side, scope.is_global))
             .or_insert_with(|| RowSide::new(scope, cid, side))
@@ -612,6 +608,43 @@ mod tests {
         assert!(!build(&[(unit(1), 2), (unit(0), 1)]), "unsorted");
         assert!(!build(&[(unit(0), 1), (unit(0), 2)]), "repeated");
         assert!(!build(&[(unit(0), 1), (unit(77), 2)]), "unknown column");
+    }
+
+    #[test]
+    fn zero_row_coefficients_need_no_bound() {
+        // `x2` is free above, so any nonzero positive share of it would leave the cut unbounded.
+        let fx = small_row();
+        let scope = fx.scope(true);
+        let decide = |terms: &[(column::Id, i64)], cut: &[(column::Id, i128)], upper| {
+            super::RowSide::from_terms(scope, terms, domain::Side::Upper, 4)
+                .and_then(|row| row.verdict(scope, (1, 1), cut, upper))
+        };
+        let padded = [(unit(0), 1), (unit(1), 0), (unit(2), 0)];
+        for (cut, tight) in [
+            (vec![(unit(0), 1)], 4),
+            (vec![(unit(0), 1), (unit(1), 1)], 7),
+            (vec![(unit(0), 1), (unit(2), -1)], 4),
+        ] {
+            assert_eq!(decide(&padded, &cut, tight), Some(true), "{cut:?}");
+            assert_eq!(decide(&padded, &cut, tight - 1), Some(false), "{cut:?}");
+        }
+        let needs_missing = [(unit(0), 1), (unit(2), 1)];
+        assert_eq!(decide(&padded, &needs_missing, 100), Some(false));
+    }
+
+    #[test]
+    fn cache_rejects_empty_cuts_and_decides_unsupported_rows() {
+        let fx = small_row();
+        let mut cache = super::RowSideCache::new(&fx.problem, &fx.sides);
+        let global = fx.validity(true);
+        let upper = |div| pf::RowPremise::problem(fx.row, domain::Side::Upper, div, 4);
+        assert!(!cache.certifies(global, &[], 100, &[(upper(1), 1)]));
+        assert!(!cache.certifies(global, &[], 100, &[]));
+        // Two halves of the row need the rational check, which finds the same tight bound.
+        let halves = [(upper(2), 1), (upper(2), 1)];
+        let cut = [(unit(0), 1), (unit(1), 2), (unit(2), -1)];
+        assert!(cache.certifies(global, &cut, 4, &halves));
+        assert!(!cache.certifies(global, &cut, 3, &halves));
     }
 
     proptest! {

@@ -465,7 +465,7 @@ fn select_bound_link<'a>(
     bounds_index: &'a flow_vub::VarBoundsIndex,
     shared: &SharedLiterals,
 ) -> Option<&'a flow_vub::VarBoundLink> {
-    let x_star = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+    let x_star = env.relaxation.value(col);
     let mut best: Option<(bool, bool, f64, &'a flow_vub::VarBoundLink)> = None;
 
     for link in bounds_index.links(col) {
@@ -547,12 +547,7 @@ fn build_groups(
         if arc.capacity <= 0 {
             continue;
         }
-        let x_star = env
-            .relaxation
-            .point
-            .get(arc.col.slot())
-            .copied()
-            .unwrap_or(0.0);
+        let x_star = env.relaxation.value(arc.col);
         let y_star = separate::literal_value(arc.literal, env.relaxation.point);
         let group = merged.entry(arc.literal).or_insert_with(|| FlowGroup {
             literal: arc.literal,

@@ -162,7 +162,7 @@ impl MirTransformed {
             let Some(sides) = env.relaxation.col_sides.get(col.slot()) else {
                 return BaseTransformOutcome::Failed;
             };
-            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            let val = env.relaxation.value(col);
 
             let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
                 (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
@@ -186,12 +186,7 @@ impl MirTransformed {
                 ) {
                     continue;
                 }
-                let y_val = env
-                    .relaxation
-                    .point
-                    .get(vub.binary.slot())
-                    .copied()
-                    .unwrap_or(0.0);
+                let y_val = env.relaxation.value(vub.binary);
                 // Works uniformly for both `factor > 0` (`y`) and `factor < 0` (`y_comp = 1 - y`).
                 let room = (vub.factor as f64) * y_val + (vub.offset as f64) - val;
                 if !room.is_finite() || room < -1e-6 || room >= bound_room {
@@ -394,7 +389,7 @@ impl MirTransformed {
             .filter(|&(_, c)| c != 0)
             .map(|(col, coeff)| {
                 let sides = env.relaxation.col_sides.get(col.slot())?;
-                let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+                let val = env.relaxation.value(col);
                 exact::shifted::ShiftedIntVar::new(
                     col,
                     sides.exact_lower(),
@@ -570,8 +565,10 @@ impl MirTransformed {
             proof.clone(),
         ) && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
         {
-            let eff = cut.efficacy(env.relaxation.point);
-            return (eff.is_finite() && eff >= super::MIN_EFFICACY).then_some(cut);
+            return env
+                .relaxation
+                .is_separated_by(&cut, super::MIN_EFFICACY)
+                .then_some(cut);
         }
 
         if let Some(cut) = separate::finalize_repaired(
@@ -590,11 +587,9 @@ impl MirTransformed {
             },
             work,
         ) && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
+            && env.relaxation.is_separated_by(&cut, super::MIN_EFFICACY)
         {
-            let eff = cut.efficacy(env.relaxation.point);
-            if eff.is_finite() && eff >= super::MIN_EFFICACY {
-                return Some(cut);
-            }
+            return Some(cut);
         }
 
         *work = work.saturating_add(finalize_ops);
@@ -606,9 +601,10 @@ impl MirTransformed {
             proof,
             super::MAX_DYNAMISM,
         )?;
-        let eff = cut.efficacy(env.relaxation.point);
 
-        (eff.is_finite() && eff >= super::MIN_EFFICACY).then_some(cut)
+        env.relaxation
+            .is_separated_by(&cut, super::MIN_EFFICACY)
+            .then_some(cut)
     }
 }
 

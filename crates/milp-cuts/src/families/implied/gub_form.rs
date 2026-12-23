@@ -380,20 +380,7 @@ fn emit_upper_gub_form(
                 validity_scope,
                 pf::CombinedProof::new(rows.to_vec(), cols, 1, pf::RoundMode::IntegerRounded),
             );
-            if let Some(cut) = separate::finalize_cut_with_fallback(
-                &deriv,
-                cut::SeparatorSlot::Implied,
-                env,
-                &[],
-                proof,
-            ) && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
-            {
-                let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
-                let eff = cut.efficacy(env.relaxation.point);
-                if viol.is_finite() && viol >= min_viol && eff.is_finite() && eff >= min_eff {
-                    found.push(cut);
-                }
-            }
+            found.extend(super::finalize_cut(env, &deriv, proof, min_viol, min_eff));
         }
     }
 
@@ -478,14 +465,5 @@ fn emit_upper_gub_form(
         validity_scope,
         pf::CombinedProof::new(rows.to_vec(), cols, 1, round_mode),
     );
-    if let Some(cut) =
-        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)
-        && cut.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM)
-    {
-        let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
-        let eff = cut.efficacy(env.relaxation.point);
-        if viol.is_finite() && viol >= min_viol && eff.is_finite() && eff >= min_eff {
-            found.push(cut);
-        }
-    }
+    found.extend(super::finalize_cut(env, &deriv, proof, min_viol, min_eff));
 }

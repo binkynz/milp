@@ -99,7 +99,7 @@ pub fn separate(
                 eliminable = false;
                 break;
             };
-            let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            let x_val = env.relaxation.value(col);
             match info.integrality() {
                 column::Integrality::Integer => {
                     max_abs = max_abs.max(coeff.saturating_abs());
@@ -114,12 +114,7 @@ pub fn separate(
                         && let Some((vub, _, _)) =
                             pure_row::pick_vub_for_elimination(env, col, base_val)
                     {
-                        let y_val = env
-                            .relaxation
-                            .point
-                            .get(vub.binary.slot())
-                            .copied()
-                            .unwrap_or(0.0);
+                        let y_val = env.relaxation.value(vub.binary);
                         let vub_val = (vub.factor as f64) * y_val + (vub.offset as f64);
                         if let Some(hi) = sides.exact_upper()
                             && (hi as f64) < vub_val
@@ -134,12 +129,7 @@ pub fn separate(
                         && let Some((vlb, _, _)) =
                             pure_row::pick_vlb_for_elimination(env, col, base_val)
                     {
-                        let y_val = env
-                            .relaxation
-                            .point
-                            .get(vlb.binary.slot())
-                            .copied()
-                            .unwrap_or(0.0);
+                        let y_val = env.relaxation.value(vlb.binary);
                         let vlb_val = (vlb.factor as f64) * y_val + (vlb.offset as f64);
                         if let Some(lo) = sides.exact_lower()
                             && (lo as f64) > vlb_val
