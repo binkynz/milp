@@ -61,11 +61,11 @@ pub struct TightenStep {
 
 /// Folded row sides `(lower, upper)` after removing fixed variable sum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FoldedSides {
+struct FoldedSides {
     /// Residual lower limit.
-    pub lower: Option<i128>,
+    lower: Option<i128>,
     /// Residual upper limit.
-    pub upper: Option<i128>,
+    upper: Option<i128>,
 }
 
 /// Namespace of exact rational-free `i128` row arithmetic operations.
@@ -135,51 +135,6 @@ impl RowMath {
             && bounds.lower().checked_add(1) == Some(bounds.upper())
     }
 
-    /// Sums constant contribution `a_j * v_j` over all fixed columns in `terms`.
-    #[must_use]
-    pub fn fixed_sum(
-        terms: &[(u32, i64)],
-        boxes: &[domain::Bounds],
-        opens: &[math::Open],
-    ) -> Option<i128> {
-        let mut sum = 0_i128;
-        for &(slot, a) in terms {
-            let idx = usize::try_from(slot).ok()?;
-            let bounds = *boxes.get(idx)?;
-            let open = *opens.get(idx)?;
-            if open.both_bounded() && bounds.is_fixed() {
-                sum = sum.checked_add(i128::from(a).checked_mul(i128::from(bounds.lower()))?)?;
-            }
-        }
-
-        Some(sum)
-    }
-
-    /// Computes residual sides `(lower - fixed, upper - fixed)`.
-    #[must_use]
-    pub fn fold_sides(
-        terms: &[(u32, i64)],
-        lower: Option<i128>,
-        upper: Option<i128>,
-        boxes: &[domain::Bounds],
-        opens: &[math::Open],
-    ) -> Option<FoldedSides> {
-        let fixed = Self::fixed_sum(terms, boxes, opens)?;
-        let folded_lower = match lower {
-            Some(lo) => Some(lo.checked_sub(fixed)?),
-            None => None,
-        };
-        let folded_upper = match upper {
-            Some(hi) => Some(hi.checked_sub(fixed)?),
-            None => None,
-        };
-
-        Some(FoldedSides {
-            lower: folded_lower,
-            upper: folded_upper,
-        })
-    }
-
     /// Divides an all-integer row by `gcd(|a_j|)` (tightening integer sides via
     /// ceil/floor), or divides mixed rows when `gcd` divides every finite side evenly.
     #[must_use]
@@ -197,12 +152,9 @@ impl RowMath {
         let mut g = 0_u64;
         let mut unfixed_count = 0_usize;
         let mut all_integral = true;
-        let mut unfixed_terms = Vec::with_capacity(terms.len());
+        let mut fixed_sum: Option<i128> = Some(0_i128);
 
         for &(slot, coeff) in terms {
-            if coeff == 0 {
-                continue;
-            }
             let Ok(idx) = usize::try_from(slot) else {
                 return ScaleResult::Invalid;
             };
@@ -211,19 +163,26 @@ impl RowMath {
             else {
                 return ScaleResult::Invalid;
             };
+            if coeff == 0 {
+                continue;
+            }
             if open.both_bounded() && bounds.is_fixed() {
+                fixed_sum = fixed_sum.and_then(|sum| {
+                    sum.checked_add(i128::from(coeff).checked_mul(i128::from(bounds.lower()))?)
+                });
                 continue;
             }
             if !matches!(kind, problem::column::Integrality::Integer) {
                 all_integral = false;
             }
             unfixed_count = unfixed_count.saturating_add(1);
-            g = integer::gcd_u64(g, coeff.unsigned_abs());
-            unfixed_terms.push((slot, coeff));
+            if g != 1 {
+                g = integer::gcd_u64(g, coeff.unsigned_abs());
+            }
         }
 
         if unfixed_count == 0 {
-            let Some(folded) = Self::fold_sides(terms, lower, upper, boxes, opens) else {
+            let Some(folded) = fold_sides_from_sum(fixed_sum, lower, upper) else {
                 return ScaleResult::Invalid;
             };
             if folded.lower.is_some_and(|lo| lo > 0) || folded.upper.is_some_and(|hi| hi < 0) {
@@ -236,7 +195,7 @@ impl RowMath {
         }
 
         let d_i128 = i128::from(g);
-        let Some(folded) = Self::fold_sides(terms, lower, upper, boxes, opens) else {
+        let Some(folded) = fold_sides_from_sum(fixed_sum, lower, upper) else {
             return ScaleResult::Invalid;
         };
         if !all_integral
@@ -271,8 +230,20 @@ impl RowMath {
             return ScaleResult::Invalid;
         }
 
-        let mut scaled = Vec::with_capacity(unfixed_terms.len());
-        for (slot, coeff) in unfixed_terms {
+        let mut scaled = Vec::with_capacity(unfixed_count);
+        for &(slot, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            let Ok(idx) = usize::try_from(slot) else {
+                return ScaleResult::Invalid;
+            };
+            let (Some(&bounds), Some(&open)) = (boxes.get(idx), opens.get(idx)) else {
+                return ScaleResult::Invalid;
+            };
+            if open.both_bounded() && bounds.is_fixed() {
+                continue;
+            }
             let Ok(new_c) = i64::try_from(i128::from(coeff) / d_i128) else {
                 return ScaleResult::Invalid;
             };
@@ -586,6 +557,27 @@ impl RowMath {
     }
 }
 
+fn fold_sides_from_sum(
+    fixed_sum: Option<i128>,
+    lower: Option<i128>,
+    upper: Option<i128>,
+) -> Option<FoldedSides> {
+    let fixed = fixed_sum?;
+    let folded_lower = match lower {
+        Some(lo) => Some(lo.checked_sub(fixed)?),
+        None => None,
+    };
+    let folded_upper = match upper {
+        Some(hi) => Some(hi.checked_sub(fixed)?),
+        None => None,
+    };
+
+    Some(FoldedSides {
+        lower: folded_lower,
+        upper: folded_upper,
+    })
+}
+
 fn clamp_implied_endpoint(
     rem: i128,
     coeff: i128,
@@ -602,5 +594,158 @@ fn clamp_implied_endpoint(
     match side {
         domain::Side::Lower => (open.lower_open || val > cur.lower()).then_some(val),
         domain::Side::Upper => (open.upper_open || val < cur.upper()).then_some(val),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{domain, problem};
+
+    use crate::math;
+
+    #[test]
+    fn scale_row_handles_gcd_one_scaled_fixed_mixed_and_invalid() {
+        let open = math::Open::default();
+        let boxes = [
+            domain::Bounds::new(0, 10).unwrap(),
+            domain::Bounds::new(0, 10).unwrap(),
+            domain::Bounds::new(3, 3).unwrap(),
+            domain::Bounds::new(domain::BOUND_LIMIT, domain::BOUND_LIMIT).unwrap(),
+        ];
+        let opens = [open, open, open, open];
+        let int_kinds = [
+            problem::column::Integrality::Integer,
+            problem::column::Integrality::Integer,
+            problem::column::Integrality::Integer,
+            problem::column::Integrality::Integer,
+        ];
+        let mixed_kinds = [
+            problem::column::Integrality::Integer,
+            problem::column::Integrality::Continuous,
+            problem::column::Integrality::Integer,
+            problem::column::Integrality::Integer,
+        ];
+
+        assert_eq!(
+            super::RowMath::scale_row(
+                &[(0, 3), (1, 5)],
+                None,
+                Some(10),
+                &boxes,
+                &opens,
+                &int_kinds
+            ),
+            super::ScaleResult::Unchanged
+        );
+        // Invalid slot after a coprime prefix or with zero coeff still reports Invalid.
+        assert_eq!(
+            super::RowMath::scale_row(
+                &[(0, 1), (9, 2)],
+                None,
+                Some(10),
+                &boxes,
+                &opens,
+                &int_kinds
+            ),
+            super::ScaleResult::Invalid
+        );
+        assert_eq!(
+            super::RowMath::scale_row(
+                &[(0, 1), (9, 0)],
+                None,
+                Some(10),
+                &boxes,
+                &opens,
+                &int_kinds
+            ),
+            super::ScaleResult::Invalid
+        );
+        // Integer row with fixed term 2 * 3 = 6 folded out, then divided by gcd = 4 with ceil/floor.
+        assert_eq!(
+            super::RowMath::scale_row(
+                &[(0, 4), (1, -8), (2, 2)],
+                Some(7),
+                Some(17),
+                &boxes,
+                &opens,
+                &int_kinds,
+            ),
+            super::ScaleResult::Scaled {
+                terms: vec![(0, 1), (1, -2)],
+                lower: Some(1),
+                upper: Some(2),
+                gcd: 4,
+            }
+        );
+        // Mixed row declines scaling when gcd does not divide folded side evenly.
+        assert_eq!(
+            super::RowMath::scale_row(
+                &[(0, 4), (1, -8), (2, 2)],
+                Some(7),
+                Some(18),
+                &boxes,
+                &opens,
+                &mixed_kinds,
+            ),
+            super::ScaleResult::Unchanged
+        );
+        // Fixed and continuous terms after gcd already reaches 1 remain Unchanged.
+        assert_eq!(
+            super::RowMath::scale_row(
+                &[(0, 1), (1, 2), (2, 3)],
+                Some(0),
+                Some(10),
+                &boxes,
+                &opens,
+                &mixed_kinds,
+            ),
+            super::ScaleResult::Unchanged
+        );
+        // All-fixed rows classify tautological vs infeasible.
+        assert_eq!(
+            super::RowMath::scale_row(&[(2, 2)], Some(6), Some(6), &boxes, &opens, &int_kinds),
+            super::ScaleResult::Tautological
+        );
+        assert_eq!(
+            super::RowMath::scale_row(&[(2, 2)], Some(7), Some(9), &boxes, &opens, &int_kinds),
+            super::ScaleResult::Infeasible
+        );
+        // fixed_sum overflow: gcd == 1 returns Unchanged; all-fixed and gcd > 1 return Invalid.
+        let mut overflow_all_fixed = vec![(3, i64::MAX - 1); 2049];
+        assert_eq!(
+            super::RowMath::scale_row(
+                &overflow_all_fixed,
+                None,
+                Some(0),
+                &boxes,
+                &opens,
+                &int_kinds
+            ),
+            super::ScaleResult::Invalid
+        );
+        overflow_all_fixed.push((0, 2));
+        assert_eq!(
+            super::RowMath::scale_row(
+                &overflow_all_fixed,
+                None,
+                Some(0),
+                &boxes,
+                &opens,
+                &int_kinds
+            ),
+            super::ScaleResult::Invalid
+        );
+        overflow_all_fixed.push((1, 1));
+        assert_eq!(
+            super::RowMath::scale_row(
+                &overflow_all_fixed,
+                None,
+                Some(0),
+                &boxes,
+                &opens,
+                &int_kinds
+            ),
+            super::ScaleResult::Unchanged
+        );
     }
 }

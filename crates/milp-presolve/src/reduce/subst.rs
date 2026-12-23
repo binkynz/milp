@@ -446,4 +446,73 @@ mod tests {
         );
         let _red2 = emit::emit_reduced(&ws2, &prob2, None, &mut clk2).expect("emit_reduced 2");
     }
+
+    #[test]
+    fn live_degree_memo_populate_all_invalidates_messy_rows() {
+        let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 5).expect("x0");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let x2 = b.add_integer(0, 5).expect("x2");
+        let x3 = b.add_integer(0, 5).expect("x3");
+        let x4 = b.add_integer(0, 5).expect("x4");
+        // r0: clean row disjoint from messy rows.
+        b.add_linear_domain(vec![(x2, 1), (x3, 2)], domain::Range::AtMost(10), origin(0))
+            .expect("r0");
+        // r1: becomes unsorted (out-of-order columns x1, x0).
+        b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtMost(10), origin(1))
+            .expect("r1");
+        // r2: becomes duplicated on column x4.
+        b.add_linear_domain(vec![(x4, 1), (x3, 1)], domain::Range::AtMost(10), origin(2))
+            .expect("r2");
+        // r3: retired (!live) row touching x2 must not contribute to degree.
+        b.add_linear_domain(vec![(x2, 1)], domain::Range::AtMost(5), origin(3))
+            .expect("r3");
+        b.objective(vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1), (x4, 1)])
+            .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let s0 = u32::try_from(x0.slot()).expect("s0");
+        let s1 = u32::try_from(x1.slot()).expect("s1");
+        let s2 = u32::try_from(x2.slot()).expect("s2");
+        let s3 = u32::try_from(x3.slot()).expect("s3");
+        let s4 = u32::try_from(x4.slot()).expect("s4");
+
+        // Replace r1 with out-of-order columns and r2 with sorted duplicate column x4 (after x3).
+        ws.replace_row_terms(1, vec![(s1, 1), (s0, 1)]);
+        ws.replace_row_terms(2, vec![(s3, 1), (s4, 1), (s4, 2)]);
+        assert!(ws.retire_row(3));
+
+        let mut memo = super::LiveDegreeMemo::new();
+        // First lookup triggers populate_all; clean column x2 remains stamped and cached.
+        assert_eq!(memo.degree(&ws, x2.slot(), s2), 1);
+        assert_eq!(memo.stamp.get(x2.slot()).copied(), Some(memo.cur));
+        assert_eq!(memo.degree(&ws, x2.slot(), s2), 1);
+
+        // Columns in unsorted r1 (x0, x1) and duplicate r2 (x3, x4) have stamps invalidated
+        // yet degree() falls back to exact live_degree.
+        for (idx, slot) in [
+            (x0.slot(), s0),
+            (x1.slot(), s1),
+            (x3.slot(), s3),
+            (x4.slot(), s4),
+        ] {
+            assert_eq!(
+                memo.stamp.get(idx).copied(),
+                Some(0),
+                "col {idx} in messy row must have stamp invalidated"
+            );
+            assert_eq!(
+                memo.degree(&ws, idx, slot),
+                super::live_degree(&ws, idx, slot),
+                "col {idx} degree mismatch"
+            );
+        }
+        // Sorted duplicate r2 must count x4 once (1, not 2) and keep x3 exact (2).
+        assert_eq!(memo.degree(&ws, x3.slot(), s3), 2);
+        assert_eq!(memo.degree(&ws, x4.slot(), s4), 1);
+    }
 }

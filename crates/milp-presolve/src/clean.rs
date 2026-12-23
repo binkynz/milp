@@ -217,6 +217,7 @@ fn process_dirty_rows(
 
         // Check exact forcing rows: least == upper (all non-fixed vars forced to their upper/lower minimizing endpoint)
         // or most == lower (all vars forced to their maximizing endpoint).
+        let mut forced = false;
         if let Some(hi) = hi_side
             && span.open_least == 0
             && span.least == hi
@@ -224,6 +225,7 @@ fn process_dirty_rows(
             let terms_copy = row_ref.terms.clone();
             if force_all_terms_at_extreme(ws, &terms_copy, true, orig_id)? {
                 progress = true;
+                forced = true;
             }
         }
         if let Some(lo) = lo_side
@@ -236,6 +238,7 @@ fn process_dirty_rows(
             let terms_copy = row_ref.terms.clone();
             if force_all_terms_at_extreme(ws, &terms_copy, false, orig_id)? {
                 progress = true;
+                forced = true;
             }
         }
 
@@ -246,8 +249,14 @@ fn process_dirty_rows(
         if !row_ref.live {
             continue;
         }
-        let Some(span) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens) else {
-            continue;
+        let span = if forced {
+            let Some(next) = math::Span::over(&row_ref.terms, &ws.cols.boxes, &ws.cols.opens)
+            else {
+                continue;
+            };
+            next
+        } else {
+            span
         };
         math::RowMath::collect_implied_bounds(
             &row_ref.terms,
