@@ -1632,17 +1632,30 @@ fn find_subsuming_clique_handles_u64_mask_collision() {
         Some(4)
     );
 
-    // Truly disjoint non-colliding mask rejects immediately via mask filter.
+    // Disjoint non-colliding candidate exercises the non-matching mask branch.
     let cand_disjoint = vec![lit(3), lit(4)];
+    let disjoint_mask = clique::extract_cards::literal_mask(&cand_disjoint);
     assert!(cand_disjoint.iter().all(|m| !sup_members.contains(m)));
-    assert_ne!(
-        clique::extract_cards::literal_mask(&cand_disjoint) & !sup_mask,
-        0
-    );
+    assert_ne!(disjoint_mask & !sup_mask, 0);
     assert_eq!(
         clique::extract_cards::find_subsuming_clique(
             &cand_disjoint,
-            clique::extract_cards::literal_mask(&cand_disjoint),
+            disjoint_mask,
+            kept.records(),
+            &kept_masks,
+            &lit_to_kept,
+            None,
+            &mut clk,
+        ),
+        None
+    );
+
+    // Passing a true subset with a mismatching mask must still return None, distinguishing a
+    // working mask filter from a disabled one (which would fall through to `is_sorted_subset`).
+    assert_eq!(
+        clique::extract_cards::find_subsuming_clique(
+            &cand_hit,
+            disjoint_mask,
             kept.records(),
             &kept_masks,
             &lit_to_kept,

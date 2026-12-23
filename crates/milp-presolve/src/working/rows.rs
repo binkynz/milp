@@ -747,6 +747,110 @@ mod tests {
     }
 
     #[test]
+    fn remove_columns_from_rows_covers_dirty_order_stale_inc_restore_and_retired_row() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 5).expect("x0");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let x2 = b.add_integer(0, 5).expect("x2");
+        let x3 = b.add_integer(0, 5).expect("x3");
+        let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        // r0: x0 + x3; r1: x1 + x3; r2: x0 + x2; r3: x3 (unrelated); r4: x0 + x1 + x3 (retired); r5: x1 + x3.
+        b.add_linear_domain(vec![(x0, 1), (x3, 1)], domain::Range::AtMost(10), origin(0))
+            .expect("r0");
+        b.add_linear_domain(vec![(x1, 1), (x3, 1)], domain::Range::AtMost(10), origin(1))
+            .expect("r1");
+        b.add_linear_domain(vec![(x0, 1), (x2, 1)], domain::Range::AtMost(10), origin(2))
+            .expect("r2");
+        b.add_linear_domain(vec![(x3, 1)], domain::Range::AtMost(10), origin(3))
+            .expect("r3");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x3, 1)],
+            domain::Range::AtMost(10),
+            origin(4),
+        )
+        .expect("r4");
+        b.add_linear_domain(vec![(x1, 1), (x3, 1)], domain::Range::AtMost(10), origin(5))
+            .expect("r5");
+        b.objective(vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)])
+            .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let s0 = u32::try_from(x0.slot()).expect("s0");
+        let s1 = u32::try_from(x1.slot()).expect("s1");
+        let s2 = u32::try_from(x2.slot()).expect("s2");
+        let s3 = u32::try_from(x3.slot()).expect("s3");
+
+        assert!(ws.retire_row(4));
+        let expected_live_nnz_after_retire = ws
+            .form
+            .rows
+            .iter()
+            .filter(|r| r.live)
+            .map(|r| r.terms.len())
+            .sum::<usize>();
+        assert_eq!(ws.form.live_nnz, expected_live_nnz_after_retire);
+
+        // Single-element batch delegates to remove_column_from_rows, skips stale row 3, and restores row_inc.
+        if let Some(inc) = ws.inc.row_inc.get_mut(x2.slot()) {
+            inc.push(3);
+            inc.push(4);
+        }
+        let expected_inc_x2 = ws.inc.row_inc.get(x2.slot()).cloned().expect("inc x2");
+        ws.dirty.dirty_rows.clear();
+        ws.dirty.row_in_queue.fill(false);
+        ws.remove_columns_from_rows(&[s2]);
+        assert_eq!(ws.inc.row_inc.get(x2.slot()), Some(&expected_inc_x2));
+        assert_eq!(ws.dirty.dirty_rows, vec![2]);
+        assert_eq!(
+            ws.form.rows.get(2).map(|r| r.terms.as_slice()),
+            Some([(s0, 1_i64)].as_slice())
+        );
+
+        // Multi-element batch with stale incidence on x0 pointing to r1 (only contains x1) and r3 (unrelated).
+        // Because x0 is visited before x1, r1 is pushed to dirty_rows before x1's remaining row r5;
+        // stale unrelated row r3 and retired row r4 are excluded from dirty_rows, while r4's terms still drop x0/x1.
+        if let Some(inc) = ws.inc.row_inc.get_mut(x0.slot()) {
+            *inc = vec![0, 1, 2, 3, 4];
+        }
+        let expected_inc_x0 = ws.inc.row_inc.get(x0.slot()).cloned().expect("inc x0");
+        let expected_inc_x1 = ws.inc.row_inc.get(x1.slot()).cloned().expect("inc x1");
+        ws.dirty.dirty_rows.clear();
+        ws.dirty.row_in_queue.fill(false);
+        ws.remove_columns_from_rows(&[s0, s1]);
+        assert_eq!(ws.dirty.dirty_rows, vec![0, 1, 2, 5]);
+        assert_eq!(ws.inc.row_inc.get(x0.slot()), Some(&expected_inc_x0));
+        assert_eq!(ws.inc.row_inc.get(x1.slot()), Some(&expected_inc_x1));
+        assert_eq!(
+            ws.form.rows.get(4).map(|r| r.terms.as_slice()),
+            Some([(s3, 1_i64)].as_slice())
+        );
+        let expected_live_nnz = ws
+            .form
+            .rows
+            .iter()
+            .filter(|r| r.live)
+            .map(|r| r.terms.len())
+            .sum::<usize>();
+        assert_eq!(ws.form.live_nnz, expected_live_nnz);
+
+        // Fresh fixture with reversed batch [s1, s0]: x1's rows [1, 4, 5] are visited before x0's
+        // remaining rows [0, 2, 3], proving dirty_rows follows first-visit order [1, 5, 0, 2]
+        // rather than ascending row index.
+        let mut ws_rev = working::Working::from_problem(&prob, None, &mut clk).expect("ws_rev");
+        assert!(ws_rev.retire_row(4));
+        if let Some(inc) = ws_rev.inc.row_inc.get_mut(x0.slot()) {
+            *inc = vec![0, 1, 2, 3, 4];
+        }
+        ws_rev.dirty.dirty_rows.clear();
+        ws_rev.dirty.row_in_queue.fill(false);
+        ws_rev.remove_columns_from_rows(&[s1, s0]);
+        assert_eq!(ws_rev.dirty.dirty_rows, vec![1, 5, 0, 2]);
+    }
+
+    #[test]
     fn substitute_affine_column_with_objectives_declines_above_coeff_limit_and_i64_max() {
         let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
         let half_limit = 1_i64 << 45;

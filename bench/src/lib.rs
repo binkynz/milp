@@ -283,7 +283,7 @@ pub struct DiffArgs {
 /// Optional solver configuration parsed from `--settings <path>`.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BenchSettings {
     /// Search emphasis regime (`"fast"`, `"balanced"`, `"standard"`, `"feasibility"`,
     /// `"optimality"`, `"best_bound"`, `"thorough"`, `"search_only"`, `"minimal"`).

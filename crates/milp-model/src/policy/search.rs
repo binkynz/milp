@@ -336,8 +336,6 @@ pub struct ParRootPolicy {
     pub dive_max_workers: super::WorkerCount,
     /// Enable parallel auxiliary primal/barrier LP relaxation lanes during root epochs.
     pub aux_lp_enabled: super::Switch,
-    /// Merge parallel root worker deltas strictly in canonical worker-ordinal order.
-    pub canonical_ordinal_merge: super::Switch,
     /// Primary global fixing fraction triggering root restart consideration.
     pub restart_fixing_ratio_per_mille: super::PerMille,
     /// Minor global fixing fraction combined with `restart_fixing_minor_offset`.
@@ -358,7 +356,6 @@ impl Default for ParRootPolicy {
             max_rounds: super::PositiveCount::const_new(10),
             dive_max_workers: super::WorkerCount::const_clamped(4),
             aux_lp_enabled: super::Switch::On,
-            canonical_ordinal_merge: super::Switch::On,
             restart_fixing_ratio_per_mille: super::PerMille::const_clamped(250),
             restart_fixing_minor_per_mille: super::PerMille::const_clamped(10),
             restart_fixing_minor_offset: super::BoundCount::const_new(3),

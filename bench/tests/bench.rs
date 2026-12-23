@@ -1225,3 +1225,43 @@ fn legacy_29_col_baselines_and_31_col_sparsity_rows_round_trip() {
     let bad_max = "miplib\tsynth\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t1000\t1\t5\t10\t-\t1\t1\t5.00\t20.00\t0.000000\theur\troot_heuristics\t100\theur\t0.100000000\t0.200000000\t1.000000\t0.050000\t42\t-1";
     assert!(milp_bench::BenchRow::parse_tsv_line(bad_max, 2).is_err());
 }
+
+#[test]
+fn settings_json_rejects_unknown_top_level_fields() {
+    let dir = temp_dir("settings_unknown_fields");
+    let unwrapped = dir.join("unwrapped_ablation.json");
+    fs::write(&unwrapped, r#"{"disabled": ["cut:gomory"]}"#).unwrap();
+    let err = milp_bench::load_settings_json(&unwrapped).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unknown field") && msg.contains("disabled"),
+        "unexpected error: {msg}"
+    );
+
+    let typo = dir.join("typo.json");
+    fs::write(&typo, r#"{"effort": "standard", "sead": 7}"#).unwrap();
+    let err = milp_bench::load_settings_json(&typo).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unknown field") && msg.contains("sead"),
+        "unexpected error: {msg}"
+    );
+
+    let nested_typo = dir.join("nested_typo.json");
+    fs::write(&nested_typo, r#"{"ablation": {"disbled": ["cut:gomory"]}}"#).unwrap();
+    let err = milp_bench::load_settings_json(&nested_typo).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unknown field") && msg.contains("disbled"),
+        "unexpected error: {msg}"
+    );
+
+    let empty = dir.join("empty.json");
+    fs::write(&empty, r#"{}"#).unwrap();
+    assert_eq!(
+        milp_bench::load_settings_json(&empty).unwrap(),
+        milp_bench::BenchSettings::default()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

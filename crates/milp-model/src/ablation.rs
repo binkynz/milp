@@ -345,7 +345,7 @@ impl<'de> serde::Deserialize<'de> for ComponentId {
 /// default `1.0x` budget and `0` disables the component.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct AblationOverrides {
     /// Components explicitly disabled regardless of effort scale.
     pub disabled: BTreeSet<ComponentId>,
