@@ -70,7 +70,12 @@ never internal refactors, threshold tuning, or private module reorganizations.
   heuristic batches preserve completion headroom, pre-stop incumbents, and serial wave prefixes.
   Exact LP sessions (`milp-lp`) now enable opt-in simplex sharpness refinement (`Sharpness::On`)
   while keeping internal MIP steering at `Sharpness::Off`, and parallel root rounds merge in
-  canonical worker order so pre-stop incumbents are retained.
+  canonical worker order so pre-stop incumbents are retained. Added `VertexConfirmation::Doubted`
+  so an accepted optimum restored after strict sharpening fails is never misreported as
+  `Confirmed`; `shift`, `lock_fixing`, and `rounding` now complete exact integer verification on
+  candidates already found at frame expiry; opening parallel-root LP bursts extend past `2_048`
+  ticks only while the certified dual bound rises; removed the unused `ParRootPolicy::canonical_ordinal_merge`
+  field; and `milp-bench` `--settings` JSON rejects unknown top-level and `ablation` fields.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
