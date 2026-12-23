@@ -51,7 +51,7 @@ python3 scripts/check_clean_room.py # Clean-room, AI-free, jargon-free, path-fre
 
 ```rust
 // (a) Loud typed Err vs silent fallback
-let val = table.get(idx).ok_or(invariant::Error::new(&"mod::site"))?; // GOOD
+let val = table.get(idx).ok_or_else(|| invariant::Error::new(&"mod::site"))?; // GOOD
 let val = table.get(idx).copied().unwrap_or_default();                 // BAD
 
 // (b) Lexical TrailScope (currently unwired primitive) vs manual rollback_to
