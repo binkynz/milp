@@ -133,36 +133,48 @@ fn handle_optimal_node_with_cands(
 
     if cands.is_empty() {
         let lp_policy = worker.policies.mip.lp_bridge;
-        let disp = {
-            let int_req = eval::IntegralNodeRequest {
-                ctx: spec.ctx,
-                node,
-                lp_policy,
-                incumbent_bound: spec.incumbent_bound,
-                incumbent_rank: spec.incumbent_rank,
-                held_limits: spec.held_limits,
-                node_lower: node_lb.as_ref(),
-                own_lower_proven,
-                objective_approx,
-                cancel: tables.cancel,
-            };
-            eval::integral::evaluate_integral_node_with_scratch(
-                int_req,
-                active_primals,
-                &worker.relaxation.trail,
-                &mut worker.relaxation.lp,
-                tables.cut_pool.as_deref_mut(),
-                &mut worker.runtime.node_allocator,
-                &mut worker.scratch.integral,
-                &mut worker.runtime.clock,
-            )?
+        let int_req = eval::IntegralNodeRequest {
+            ctx: spec.ctx,
+            node,
+            lp_policy,
+            incumbent_bound: spec.incumbent_bound,
+            incumbent_rank: spec.incumbent_rank,
+            held_limits: spec.held_limits,
+            node_lower: node_lb.as_ref(),
+            own_lower_proven,
+            objective_approx,
+            cancel: tables.cancel,
         };
+        let disp = eval::integral::evaluate_integral_node_with_scratch(
+            int_req,
+            active_primals,
+            &worker.relaxation.trail,
+            &mut worker.relaxation.lp,
+            tables.cut_pool.as_deref_mut(),
+            &mut worker.runtime.node_allocator,
+            &mut worker.scratch.integral,
+            &mut worker.runtime.clock,
+        )?;
         match disp {
             eval::IntegralNodeDisposition::Accepted {
                 incumbent,
-                children,
+                mut children,
                 closure_proof,
             } => {
+                // Closing without a dual proof would drop every other integer assignment here.
+                if children.is_empty()
+                    && closure_proof == eval::LeafClosureProof::Unproved
+                    && let Some((_, split)) = eval::fallback_branch_rejected_integral(
+                        int_req,
+                        active_primals,
+                        &worker.relaxation.trail,
+                        &mut worker.relaxation.lp,
+                        &mut worker.runtime.node_allocator,
+                        &mut worker.runtime.clock,
+                    )
+                {
+                    children = split;
+                }
                 return Ok(step::OptimalDisposition::Finished(Box::new(
                     super::NodeStepKind::IntegralAccepted {
                         incumbent: *incumbent,
@@ -193,20 +205,8 @@ fn handle_optimal_node_with_cands(
                 let split = if cancelled || resume_basis.is_some() {
                     None
                 } else {
-                    let fb_req = eval::IntegralNodeRequest {
-                        ctx: spec.ctx,
-                        node,
-                        lp_policy,
-                        incumbent_bound: spec.incumbent_bound,
-                        incumbent_rank: spec.incumbent_rank,
-                        held_limits: spec.held_limits,
-                        node_lower: node_lb.as_ref(),
-                        own_lower_proven,
-                        objective_approx,
-                        cancel: tables.cancel,
-                    };
                     eval::fallback_branch_rejected_integral(
-                        fb_req,
+                        int_req,
                         active_primals,
                         &worker.relaxation.trail,
                         &mut worker.relaxation.lp,

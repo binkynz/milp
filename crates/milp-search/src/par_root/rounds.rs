@@ -117,9 +117,7 @@ pub(super) fn run_parallel_rounds(
             lowered: Arc::clone(&lowered_arc),
             initial_basis: best_basis.clone(),
             root_primals: steering_primals.clone(),
-            incumbent_bound: best_incumbent
-                .as_ref()
-                .map(|inc| inc.point.objective.clone()),
+            incumbent: best_incumbent.clone(),
             round_index: round_idx,
             worker_stage_budget_sub_ticks: base_worker_budget,
             worker_stop_sub_ticks,

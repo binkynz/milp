@@ -1637,6 +1637,73 @@ fn run_node_step_preserves_equal_bound_node_when_incumbent_rank_is_present() {
 }
 
 #[test]
+fn accepted_leaf_without_dual_proof_splits_its_open_integers() {
+    use milp_core::problem::column;
+
+    // The leaf bound only ties the accepted value while a later level is open, so closing the
+    // node would drop the other integer assignments without a proof.
+    let mut mb = builder::Builder::new();
+    let x0 = mb
+        .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let y0 = mb
+        .add_column(column::Column::bounded(1, 2, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    for col in [y0, x0] {
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(col, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    }
+    let bundle = state::ProblemBundle::unreduced(Arc::new(mb.build().unwrap())).unwrap();
+    let ctx = state::LevelContext::new(bundle, 0, None);
+    let mip = policy::MipPolicy::default();
+    let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 25, 0).unwrap();
+    let bound = number::Rational::from(1_i64);
+    let rank = milp_core::space::Rank::new(vec![1_i128, 5_i128], Vec::new());
+    let spec = worker::NodeRunSpec {
+        ctx: &ctx,
+        global_fixings: &[],
+        incumbent_bound: Some(&bound),
+        incumbent_rank: Some(&rank),
+        held_limits: &[],
+        topology: worker::ExecutionTopology::SingleWorker,
+        tree_cuts_enabled: policy::Switch::Off,
+        metrics: None,
+        stop_sub_ticks: None,
+    };
+    let mut tables = worker::NodeStepTables {
+        clauses: None,
+        cut_pool: None,
+        cancel: None,
+    };
+    let mut node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+    node.bound.lower = Some(bound.clone());
+
+    let step = worker::run_node_step(&spec, &mut node, &mut w, &mut tables).unwrap();
+    let worker::NodeStepKind::IntegralAccepted {
+        children,
+        closure_proof,
+        ..
+    } = step.kind
+    else {
+        panic!("expected an accepted leaf, got {:?}", step.kind);
+    };
+    assert_eq!(
+        closure_proof,
+        crate::branch::eval::LeafClosureProof::Unproved
+    );
+    assert_eq!(children.len(), 2);
+    for child in &children {
+        assert_eq!(child.tree.last_branch_col, Some(x0));
+        assert_eq!(child.bound.lower.as_ref(), Some(&bound));
+    }
+}
+
+#[test]
 fn unsolved_continuation_preserves_equal_bound_node_when_incumbent_rank_is_present() {
     use crate::branch::spawn;
 

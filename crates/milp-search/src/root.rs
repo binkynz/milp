@@ -14,7 +14,7 @@ use crate as search;
 use crate::branch::{reduced_costs, state, store, trail};
 
 mod budgets;
-mod heur_init;
+pub(crate) mod heur_init;
 mod heur_pass;
 mod parallel;
 pub(crate) mod schedule;

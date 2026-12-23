@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use milp_core::{clock, problem, space};
-use milp_exact::number;
 use milp_heur::{self as heur, scheduler, suite};
 use milp_model::kernel::cut;
 use milp_model::kernel::{metrics, regime};
@@ -51,7 +50,8 @@ pub(crate) struct ParRootEnv {
     pub(crate) lowered: Arc<direct::LoweredModel>,
     pub(crate) initial_basis: Option<basis::BasisState>,
     pub(crate) root_primals: Option<Vec<f64>>,
-    pub(crate) incumbent_bound: Option<number::Rational>,
+    /// Best verified incumbent when the round was dispatched.
+    pub(crate) incumbent: Option<search::IncumbentRecord>,
     pub(crate) round_index: u32,
     pub(crate) worker_stage_budget_sub_ticks: u64,
     pub(crate) worker_stop_sub_ticks: Option<Arc<[u64]>>,
@@ -75,7 +75,7 @@ impl ParRootEnv {
             nnz: self.ctx.problems.kernel_model.total_nnz(),
             round_index: self.round_index,
             dive_share: self.mip_policy.search.root_roles.dive_fractional,
-            has_incumbent: self.incumbent_bound.is_some(),
+            has_incumbent: self.incumbent.is_some(),
             dive_setup_sub_ticks,
             root_stage_cap: self.mip_policy.search.budgets.root_stage_cap,
         }
@@ -298,14 +298,19 @@ fn run_dive_worker_task(
         });
     }
     let mut frame = clk.push_bounded_frame_sub_ticks(stage_cap, stop_cap);
-    let mut suite_driver = Box::new(suite::HeurSuite::new(
-        env.mip_policy.heur,
-        env.mip_policy.lp_bridge,
-    ));
-    suite_driver.set_ablation_overrides(env.heur_scheduler.ablation_overrides().clone());
-    suite_driver.set_shared_model(Some(Arc::clone(&env.ctx.problems.kernel_model)));
-    suite_driver.set_lowered_model(Some(Arc::clone(&env.lowered)));
-    suite_driver.set_warm_basis(env.initial_basis.clone());
+    // Shared with the serial root so workers see the carried incumbent through the pool.
+    let mut suite_driver = search::root::heur_init::init_root_heur_suite(
+        &env.ctx,
+        &env.mip_policy,
+        &env.heur_scheduler,
+        search::root::heur_init::RootHeurSeed {
+            lowered: &env.lowered,
+            root_basis: env.initial_basis.as_ref(),
+            root_point: None,
+            best_incumbent: env.incumbent.as_ref(),
+            root_prop: None,
+        },
+    );
     let relaxed = env
         .root_primals
         .as_ref()
@@ -314,7 +319,7 @@ fn run_dive_worker_task(
         worker_id,
         env.round_index,
         WorkerRuleState {
-            incumbent: if env.incumbent_bound.is_some() {
+            incumbent: if env.incumbent.is_some() {
                 IncumbentPresence::Present
             } else {
                 IncumbentPresence::Absent
@@ -330,7 +335,7 @@ fn run_dive_worker_task(
     let mut m_snap = metrics::Metrics::new();
     m_snap.record_phase(metrics::Phase::RootLp, env.root_lp_sub_ticks);
     let reg = regime::SearchRegime::from_bounds_and_metrics(
-        env.incumbent_bound.as_ref(),
+        env.incumbent.as_ref().map(|inc| &inc.point.objective),
         None,
         None,
         &m_snap,
@@ -519,4 +524,116 @@ fn alternate_aux_lp_policy(
     };
 
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain, space};
+    use milp_exact::number;
+    use milp_heur::{self as heur, scheduler};
+    use milp_model::kernel::metrics;
+    use milp_model::lp_bridge::direct;
+    use milp_model::policy;
+
+    use crate as search;
+    use crate::branch::state;
+
+    /// Odd-cycle vertex cover whose LP optimum is `0.5` everywhere, plus its all-ones cover.
+    fn odd_cycle_cover(n: u32) -> (Arc<state::LevelContext>, search::IncumbentRecord) {
+        let mut mb = builder::Builder::new();
+        let vars: Vec<_> = (0..n).map(|_| mb.add_binary().expect("x")).collect();
+        for (i, &a) in vars.iter().enumerate() {
+            let b = *vars.get((i + 1) % vars.len()).expect("next");
+            mb.add_linear_domain(
+                vec![(a, 1), (b, 1)],
+                domain::Range::AtLeast(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("edge");
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1_i64)).collect::<Vec<_>>(),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(prob).expect("bundle");
+        let obj = number::Rational::from(i64::from(n));
+        let point = heur::PrimalCandidate {
+            values: vec![number::Rational::from(1_i64); vars.len()],
+            objective: obj.clone(),
+            source: heur::CandidateSource::Rounding,
+            rule: None,
+        };
+        let record = search::IncumbentRecord::new(
+            point,
+            0,
+            0,
+            vec![obj],
+            space::lazy::Source::Heuristic,
+            search::Discovery::new(heur::ExecutionStage::PreLp, metrics::Phase::Presolve, 0),
+        );
+        (Arc::new(state::LevelContext::new(bundle, 0, None)), record)
+    }
+
+    fn dive_worker_rules(
+        ctx: &Arc<state::LevelContext>,
+        incumbent: Option<search::IncumbentRecord>,
+        worker: u16,
+    ) -> Vec<heur::RuleFamily> {
+        let mip_policy = policy::MipPolicy::default();
+        let km = &ctx.problems.kernel_model;
+        let env = super::ParRootEnv {
+            ctx: Arc::clone(ctx),
+            mip_policy,
+            lowered: Arc::new(direct::lower_kernel_model(km).expect("lowered")),
+            initial_basis: None,
+            root_primals: Some(vec![0.5; km.columns().len()]),
+            incumbent,
+            round_index: 0,
+            worker_stage_budget_sub_ticks: policy::DetBudget::from_ticks(4_096).sub_ticks(),
+            worker_stop_sub_ticks: None,
+            root_lp_sub_ticks: policy::DetBudget::from_ticks(16).sub_ticks(),
+            heur_scheduler: Box::new(scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur)),
+        };
+        super::run_root_worker_task(
+            clock::WorkerId::new(worker),
+            search::RootTaskRole::DiveWorker,
+            &env,
+            None,
+        )
+        .expect("dive worker")
+        .artifacts
+        .heur_delta
+        .events
+        .iter()
+        .filter_map(|event| match event.lane {
+            scheduler::RuleLane::Rule { rule, .. } => rule,
+            _ => None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn dive_workers_run_improvement_rules_from_the_carried_incumbent() {
+        let (ctx, record) = odd_cycle_cover(21);
+
+        let improving = dive_worker_rules(&ctx, Some(record), 2);
+        for rule in [
+            heur::RuleFamily::CutoffJump,
+            heur::RuleFamily::Rins,
+            heur::RuleFamily::Dins,
+        ] {
+            assert!(improving.contains(&rule), "{rule:?} missing: {improving:?}");
+        }
+
+        let discovering = dive_worker_rules(&ctx, None, 2);
+        assert!(discovering.contains(&heur::RuleFamily::FeasibilityJump));
+        assert!(!discovering.contains(&heur::RuleFamily::Rins));
+    }
 }

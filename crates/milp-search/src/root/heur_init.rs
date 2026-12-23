@@ -9,15 +9,15 @@ use milp_model::policy;
 use crate as search;
 use crate::branch::state;
 
-pub(super) struct RootHeurSeed<'a> {
-    pub(super) lowered: &'a Arc<direct::LoweredModel>,
-    pub(super) root_basis: Option<&'a basis::BasisState>,
-    pub(super) root_point: Option<Vec<f64>>,
-    pub(super) best_incumbent: Option<&'a search::IncumbentRecord>,
-    pub(super) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
+pub(crate) struct RootHeurSeed<'a> {
+    pub(crate) lowered: &'a Arc<direct::LoweredModel>,
+    pub(crate) root_basis: Option<&'a basis::BasisState>,
+    pub(crate) root_point: Option<Vec<f64>>,
+    pub(crate) best_incumbent: Option<&'a search::IncumbentRecord>,
+    pub(crate) root_prop: Option<Arc<heur::RootPropagationSnapshot>>,
 }
 
-pub(super) fn init_root_heur_suite(
+pub(crate) fn init_root_heur_suite(
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,
     heur_scheduler: &heur::scheduler::HeurScheduler,
@@ -31,7 +31,7 @@ pub(super) fn init_root_heur_suite(
     sd.set_warm_basis(seed.root_basis.cloned());
     sd.set_root_point(seed.root_point);
     if let Some(inc) = seed.best_incumbent
-        && let Some(crushed) = super::super::commit::crush_incumbent_for_pool(ctx, inc)
+        && let Some(crushed) = crate::commit::crush_incumbent_for_pool(ctx, inc)
     {
         sd.pool.insert(&ctx.problems.kernel_model, crushed);
     }
