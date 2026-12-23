@@ -3,15 +3,15 @@
 //! The gate first propagates the root domains to collect implied integer fixings (and to
 //! detect infeasibility), then runs a fixed canonical sequence of primal stages:
 //!
-//! 1. [`PreLpStage::BoxRepair`]: cheap box/lock rounding points followed by one-opt
-//!    interval repair;
-//! 2. [`PreLpStage::FixPropagate`]: fix-and-propagate along several priority orders (with
-//!    a partial-fixing sub-MIP) and implication-graph constructive fixing, each order
-//!    drawing at most one priced fixing pass from the job budget;
-//! 3. [`PreLpStage::Constructive`]: rapid clique/cover depth-first search, set-cover
-//!    construction, and shift-and-propagate (the last two are left to
-//!    the root suite when the ceiling below clips the early stages, see
-//!    [`ConstructiveScope`]);
+//! 1. [`PreLpStage::BoxRepair`]: cheap box/lock rounding points (one-opt interval repair is
+//!    skipped before the root LP, see [`EarlyStageScope`]);
+//! 2. [`PreLpStage::FixPropagate`]: fix-and-propagate along several priority orders with
+//!    a partial-fixing sub-MIP (implication-graph fixing is left to the root suite, see
+//!    [`EarlyStageScope`]), each order drawing at most one priced fixing pass from the job
+//!    budget;
+//! 3. [`PreLpStage::Constructive`]: rapid clique/cover depth-first search (LP-guided
+//!    set-cover construction and shift-and-propagate are left to the root suite once duals
+//!    and fractionalities exist, see [`EarlyStageScope`]);
 //! 4. [`PreLpStage::WalkRepair`]: weighted-violation jump/walk local search.
 //!
 //! The sequential phase stops at the first verified incumbent. Every stage owns its own
@@ -151,7 +151,7 @@ pub(crate) struct PreLpPlan {
     pub(crate) propagation_sub_ticks: u64,
     pub(crate) total_cap_sub_ticks: u64,
     pub(crate) stages: [PreLpStagePlan; 4],
-    pub(crate) constructive_scope: ConstructiveScope,
+    pub(crate) early_scope: EarlyStageScope,
     pub(crate) race_workers: usize,
 }
 
@@ -167,25 +167,34 @@ pub(crate) enum BeforeLpMode {
     EarlyOnly,
 }
 
-/// Constructive rules a pre-LP plan runs before the root LP.
+/// Early-stage rules a pre-LP plan runs before the root LP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ConstructiveScope {
-    /// Every rule of [`PreLpStage::Constructive`].
+pub(crate) enum EarlyStageScope {
+    /// Every early-stage rule (also used for deferred walk repair and scope tests).
     All,
-    /// Only rules the LP point does not guide.
+    /// Core pre-LP rules only, omitting low-yield passes before the opening LP.
     ///
-    /// Set-cover construction and shift-and-propagate order their moves by LP duals and
-    /// fractionalities, and the root suite calls both again once these exist. When the pipeline
-    /// ceiling already clips the early stages, their shares go to the root LP instead.
-    LpFree,
+    /// Set-cover construction and shift-and-propagate are LP-guided and rerun in the root
+    /// suite once duals and fractionalities exist; implication-graph fixing also reruns in
+    /// the root suite. Interval sweep is omitted before the root LP. Skipping these rules
+    /// does not enlarge sibling stage-job shares (each job's share still divides by the
+    /// stage's full job count); instead, the saved work flows to the root LP and to the
+    /// deferred walk budget (capped by remaining slack).
+    CoreOnly,
 }
 
-impl ConstructiveScope {
+impl EarlyStageScope {
     /// Whether `rule` runs before the root LP.
     pub(crate) const fn admits(self, rule: heur::RuleFamily) -> bool {
         match self {
             Self::All => true,
-            Self::LpFree => !matches!(rule, heur::RuleFamily::SetCover | heur::RuleFamily::Shift),
+            Self::CoreOnly => !matches!(
+                rule,
+                heur::RuleFamily::SetCover
+                    | heur::RuleFamily::Shift
+                    | heur::RuleFamily::IntervalSweep
+                    | heur::RuleFamily::DepGraph
+            ),
         }
     }
 }
@@ -384,11 +393,7 @@ impl BeforeLpGate {
             propagation_sub_ticks,
             total_cap_sub_ticks,
             stages,
-            constructive_scope: if raw_early_sum <= early_cap_sub_ticks {
-                ConstructiveScope::All
-            } else {
-                ConstructiveScope::LpFree
-            },
+            early_scope: EarlyStageScope::CoreOnly,
             race_workers,
         })
     }
@@ -530,7 +535,7 @@ impl BeforeLpGate {
                     });
             let stage_req = stage::StageRunRequest {
                 ctx: req.ctx,
-                constructive_scope: plan.constructive_scope,
+                early_scope: plan.early_scope,
                 mip_policy,
                 execution: req.execution,
                 race_workers: plan.race_workers,
@@ -629,7 +634,7 @@ impl BeforeLpGate {
         let stage_out = stage::run_stage(
             stage::StageRunRequest {
                 ctx: req.ctx,
-                constructive_scope: ConstructiveScope::All,
+                early_scope: EarlyStageScope::All,
                 mip_policy,
                 execution: req.execution,
                 race_workers: 1,
@@ -1580,8 +1585,8 @@ mod tests {
         // `BeforeLpGate::decide` keeps `total_cap_sub_ticks <= total_work_cap`, keeps
         // `propagation + early stages` within the 88% early share without inflating any stage
         // past its model-local limit or starving any early stage or `WalkRepair` (which retains
-        // its >= 12% share), bounds `WalkRepair` by `total_work_cap`, drops the LP-guided
-        // constructive rules exactly when it clips the early stages, and stays strictly
+        // its >= 12% share), bounds `WalkRepair` by `total_work_cap`, keeps
+        // `EarlyStageScope::CoreOnly` uniformly across sizes, and stays strictly
         // invariant to worker count.
         let mut gate = policy::BeforeLpGatePolicy::default();
         gate.total_work_cap = policy::DetBudget::from_ticks(128);
@@ -1617,23 +1622,13 @@ mod tests {
             assert_eq!(p1.stages, p4.stages);
             assert_eq!(p1.propagation_sub_ticks, p4.propagation_sub_ticks);
             assert!(p1.propagation_sub_ticks <= early_cap_sub);
-            let nnz = util::sat_u64(km.total_nnz());
-            let integers = util::sat_u64(km.num_integer_cols());
-            let clipped = p1.stages.iter().any(|s| {
-                s.stage != before_lp::PreLpStage::WalkRepair
-                    && s.limit_sub_ticks < s.stage.limit(&gate).sub_ticks(nnz, integers)
-            });
-            assert_eq!(p1.constructive_scope, p4.constructive_scope);
+            assert_eq!(p1.early_scope, p4.early_scope);
             assert_eq!(
-                p1.constructive_scope,
-                if clipped {
-                    before_lp::ConstructiveScope::LpFree
-                } else {
-                    before_lp::ConstructiveScope::All
-                },
+                p1.early_scope,
+                before_lp::EarlyStageScope::CoreOnly,
                 "{nrows}x{nbin}"
             );
-            scopes.push(p1.constructive_scope);
+            scopes.push(p1.early_scope);
 
             let early_stage_sum: u64 = p1
                 .stages
@@ -1690,8 +1685,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(scopes.first(), Some(&before_lp::ConstructiveScope::All));
-        assert_eq!(scopes.last(), Some(&before_lp::ConstructiveScope::LpFree));
+        assert!(
+            scopes
+                .iter()
+                .all(|&scope| scope == before_lp::EarlyStageScope::CoreOnly)
+        );
     }
 
     #[test]
@@ -1916,7 +1914,8 @@ mod tests {
                 sched.account(milp_heur::RuleFamily::FeasibilityJump).calls,
                 0
             );
-            assert!(sched.account(milp_heur::RuleFamily::IntervalSweep).calls > 0);
+            assert!(sched.account(milp_heur::RuleFamily::LockFixing).calls > 0);
+            assert_eq!(sched.account(milp_heur::RuleFamily::IntervalSweep).calls, 0);
         }
 
         let mut scaled = ablation::AblationOverrides::default();
@@ -2131,8 +2130,8 @@ mod tests {
         // Each scope runs exactly its admitted rules, and one and four workers spend the same.
         let mut scope_spend = Vec::new();
         for scope in [
-            before_lp::ConstructiveScope::All,
-            before_lp::ConstructiveScope::LpFree,
+            before_lp::EarlyStageScope::All,
+            before_lp::EarlyStageScope::CoreOnly,
         ] {
             for workers in [1_u16, 4] {
                 let before_lp::GateDecision::Run(plan) = before_lp::BeforeLpGate::decide(
@@ -2151,7 +2150,7 @@ mod tests {
                         mip_policy: &base_pol,
                         execution: &pool_execution(workers),
                         decision: before_lp::GateDecision::Run(before_lp::PreLpPlan {
-                            constructive_scope: scope,
+                            early_scope: scope,
                             ..plan
                         }),
                         exact_held: &[],
@@ -2164,7 +2163,12 @@ mod tests {
                 )
                 .expect("scoped early_only ok");
                 let sched = replay_delta(&out.heur_delta);
-                for rule in before_lp::PreLpStage::Constructive.jobs() {
+                for rule in before_lp::PreLpStage::BoxRepair
+                    .jobs()
+                    .iter()
+                    .chain(before_lp::PreLpStage::FixPropagate.jobs())
+                    .chain(before_lp::PreLpStage::Constructive.jobs())
+                {
                     assert_eq!(
                         sched.account(*rule).calls > 0,
                         scope.admits(*rule),
@@ -2174,11 +2178,12 @@ mod tests {
                 scope_spend.push(clk.cumulative_sub_ticks());
             }
         }
-        if let [all_1, all_4, free_1, free_4] = scope_spend.as_slice() {
-            assert_eq!(all_1, all_4);
-            assert_eq!(free_1, free_4);
-            assert!(free_1 < all_1, "deferred rules must release their work");
-        }
+        let [all_1, all_4, core_1, core_4] = scope_spend.as_slice() else {
+            panic!("expected 4 scope spend entries, got {}", scope_spend.len());
+        };
+        assert_eq!(all_1, all_4);
+        assert_eq!(core_1, core_4);
+        assert!(core_1 < all_1, "skipped rules must release their work");
 
         // Zero outer cap must skip deferred WalkRepair without issuing any FeasibilityJump call.
         let zero_deferred = results.first().expect("result").1;

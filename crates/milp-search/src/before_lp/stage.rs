@@ -27,7 +27,7 @@ pub(super) fn clip_to_budget(cap: u64, budget: Option<u64>) -> u64 {
 
 pub(super) struct StageRunRequest<'a> {
     pub(super) ctx: &'a Arc<state::LevelContext>,
-    pub(super) constructive_scope: super::ConstructiveScope,
+    pub(super) early_scope: super::EarlyStageScope,
     pub(super) mip_policy: &'a policy::MipPolicy,
     pub(super) execution: &'a exec::Execution,
     pub(super) race_workers: usize,
@@ -136,7 +136,7 @@ pub(super) fn run_stage(
                 break;
             }
             let view = gate_clk.view();
-            if !req.constructive_scope.admits(rule)
+            if !req.early_scope.admits(rule)
                 || !heur_scheduler.is_rule_enabled(rule)
                 || !heur_manager.can_run(rule, &view)
             {
@@ -185,7 +185,7 @@ pub(super) fn run_stage(
         jobs.iter()
             .enumerate()
             .filter_map(|(idx, &rule)| {
-                (req.constructive_scope.admits(rule)
+                (req.early_scope.admits(rule)
                     && heur_scheduler.is_rule_enabled(rule)
                     && heur_manager.can_run(rule, &stage_view))
                 .then_some(idx)
