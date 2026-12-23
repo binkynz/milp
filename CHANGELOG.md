@@ -83,7 +83,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   refactorizes via direct polish when final duals exceed tolerance; the feasibility pump stops on
   explicit work-cap truncation with a fixed `25%` completion reserve and adds L1 epigraph support
   for half-bounded integers. Added `presolve::Outcome::Fault` so internal simplex presolve faults
-  report typed errors instead of silent fallbacks.
+  report typed errors instead of silent fallbacks; `milp-lp` and `milp-model` now propagate those
+  faults loudly. Exact basis reconstruction in `milp-lp` now peels triangular singleton rows and
+  columns before p-adic lifting.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
