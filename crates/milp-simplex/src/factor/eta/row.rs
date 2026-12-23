@@ -230,7 +230,7 @@ impl super::Etas {
             if value != 0.0 {
                 let line = self.line(head).ok_or(missing)?;
                 touched += line.len() as u64;
-                super::axpy_dense(line, -value, values);
+                super::axpy_dense(line, -value, values)?;
                 wrote = true;
             }
         }
@@ -253,6 +253,11 @@ impl Link {
         eta: u32::MAX,
         next: u32::MAX,
     };
+
+    // An eta or a place in `older` as a link names it, but for the one `NONE` stands for.
+    fn place(at: usize) -> Option<u32> {
+        u32::try_from(at).ok().filter(|&at| at != Link::NONE.eta)
+    }
 }
 
 // The etas with an entry in each row, newest first, brought up to date only by the solves that
@@ -277,23 +282,32 @@ impl RowIndex {
         self.linked_etas = 0;
     }
 
+    // Links every eta not yet linked. A failure leaves the index empty, as links to part of an
+    // eta would be taken for all of it.
     fn sync(&mut self, rows: usize, etas: &super::Etas) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
+        let linked = self.link(rows, etas).ok_or(session::InvariantError {
             at: "eta::row_index",
-        };
+        });
+        if linked.is_err() {
+            self.clear();
+        }
+        linked
+    }
+
+    fn link(&mut self, rows: usize, etas: &super::Etas) -> Option<()> {
         if self.newest.len() < rows {
             self.newest.resize(rows, Link::NONE);
         }
         for eta in self.linked_etas..etas.heads.len() {
-            let eta = u32::try_from(eta).map_err(|_| missing)?;
-            let (_, line) = etas.eta(eta).ok_or(missing)?;
+            let eta = Link::place(eta)?;
+            let (_, line) = etas.eta(eta)?;
             for entry in line {
-                let newest = self.newest.get_mut(entry.row.slot()).ok_or(missing)?;
+                let newest = self.newest.get_mut(entry.row.slot())?;
                 let next = if *newest == Link::NONE {
                     self.linked_rows.push(entry.row);
                     Link::NONE.next
                 } else {
-                    let at = u32::try_from(self.older.len()).map_err(|_| missing)?;
+                    let at = Link::place(self.older.len())?;
                     self.older.push(*newest);
                     at
                 };
@@ -301,6 +315,63 @@ impl RowIndex {
             }
         }
         self.linked_etas = etas.heads.len();
-        Ok(())
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::index::Key as _;
+
+    use crate::factor::eta;
+    use crate::slot;
+    use crate::sparse::scattered;
+
+    // Etas pivoting on row 0 with entries in rows 2 and 9.
+    fn etas() -> eta::Etas {
+        let mut etas = eta::Etas::new();
+        for row in [2, 9] {
+            etas.push(slot::Row::from_slot(row), 1.0);
+        }
+        etas.finish(slot::Row::from_slot(0)).unwrap();
+        etas
+    }
+
+    #[test]
+    fn a_link_names_every_place_but_the_one_that_stands_for_none() {
+        let none = u32::MAX as usize;
+        assert_eq!(super::Link::place(none - 1), Some(u32::MAX - 1));
+        assert_eq!(super::Link::place(none), None);
+        assert_eq!(super::Link::place(none + 1), None);
+    }
+
+    // The entry in row 2 is linked before the one in row 9 is found to be out of range.
+    #[test]
+    fn a_failed_sync_leaves_the_index_empty() {
+        let mut index = super::RowIndex::default();
+
+        assert!(index.sync(5, &etas()).is_err());
+        assert_eq!((index.linked_etas, index.older.len()), (0, 0));
+        assert!(index.linked_rows.is_empty());
+        assert!(index.newest.iter().all(|&link| link == super::Link::NONE));
+        index.sync(10, &etas()).unwrap();
+        assert_eq!((index.linked_etas, index.linked_rows.len()), (1, 2));
+    }
+
+    #[test]
+    fn an_entry_past_a_dense_vector_is_an_invariant_error() {
+        let pivot = slot::Row::from_slot(0);
+        let mut short = scattered::Scattered::new(5);
+        short.add_sparse(pivot, 1.0).unwrap();
+        let mut long = scattered::Scattered::new(10);
+        long.add_sparse(pivot, 1.0).unwrap();
+
+        for solve in [
+            |x: &mut _| etas().btran_row(x, scattered::Mode::Dense),
+            |x: &mut _| etas().ftran_column(x, scattered::Mode::Dense),
+        ] {
+            assert!(solve(&mut short.clone()).is_err());
+            assert!(solve(&mut long.clone()).is_ok());
+        }
     }
 }

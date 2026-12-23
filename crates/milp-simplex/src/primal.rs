@@ -44,11 +44,6 @@ pub(super) const UNPERTURBED_BLAND_STREAK: u32 = 64;
 pub(super) const UNPERTURBED_STALL_LIMIT: u32 = 2_048;
 pub(super) const SAFE_STEER_STEP_CAP: f64 = 1e8;
 
-#[inline]
-pub(super) fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
-    clock::CancelToken::any_cancelled(cancel)
-}
-
 /// Solve environment borrowed from [`session::Session`] when driving primal iterations.
 pub(crate) struct RunEnv<'a> {
     pub(crate) model: &'a model::Model,

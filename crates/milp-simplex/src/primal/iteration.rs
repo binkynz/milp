@@ -44,7 +44,7 @@ impl primal::Primal {
 
         let mut poll_count = 0_u32;
         loop {
-            if (poll_count & 63) == 0 && primal::cancelled(env.cancel) {
+            if (poll_count & 63) == 0 && clock::CancelToken::any_cancelled(env.cancel) {
                 return Ok(dual_iter::Exit::Cancelled);
             }
             poll_count = poll_count.wrapping_add(1);

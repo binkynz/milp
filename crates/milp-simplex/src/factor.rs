@@ -21,17 +21,10 @@ mod submatrix;
 mod upper;
 mod upper_table;
 
-use milp_core::clock;
-
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::factor::route::queue;
 use crate::policy as simplex_policy;
 use crate::slot;
-
-#[inline]
-fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
-    clock::CancelToken::any_cancelled(cancel)
-}
 
 // B = L·U with Forrest-Tomlin row etas R carried between factorisations, and the work its
 // solves and factorisations have done since the last time it was taken.

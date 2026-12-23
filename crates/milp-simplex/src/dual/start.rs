@@ -61,7 +61,7 @@ impl super::Dual {
         budget_trust: BudgetTrust,
     ) -> Result<super::StartOutcome, crate::session::InvariantError> {
         basis.settle_copied(clock);
-        if super::cancelled(cancel) {
+        if clock::CancelToken::any_cancelled(cancel) {
             return Ok(super::StartOutcome::Cancelled);
         }
         let _ = self.step.budget.poll_clock(clock);

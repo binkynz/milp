@@ -38,11 +38,6 @@ use crate::counter::{self, diagnostics as counter_diag};
 use crate::session::rowset;
 use crate::{policy, scale, solve, state};
 
-#[inline]
-fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
-    clock::CancelToken::any_cancelled(cancel)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartOutcome {
     Started,
@@ -351,7 +346,7 @@ impl Dual {
 
         let mut step_count = 0_u32;
         loop {
-            if (step_count & 63) == 0 && cancelled(cancel) {
+            if (step_count & 63) == 0 && clock::CancelToken::any_cancelled(cancel) {
                 return Ok(iteration::Exit::Cancelled);
             }
             step_count = step_count.wrapping_add(1);

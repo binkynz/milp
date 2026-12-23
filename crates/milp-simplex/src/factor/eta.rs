@@ -149,7 +149,7 @@ impl Etas {
                     }
                     let line = self.line(head).ok_or(missing)?;
                     touched += line.len() as u64;
-                    axpy_dense(line, -value, values);
+                    axpy_dense(line, -value, values)?;
                     wrote = true;
                 }
                 if wrote {
@@ -251,12 +251,18 @@ pub(super) fn dot(line: &[Entry], values: &[f64]) -> f64 {
 }
 
 #[inline]
-fn axpy_dense(line: &[Entry], scale: f64, values: &mut [f64]) {
+fn axpy_dense(
+    line: &[Entry],
+    scale: f64,
+    values: &mut [f64],
+) -> Result<(), session::InvariantError> {
+    let missing = session::InvariantError {
+        at: "eta::axpy_dense",
+    };
     for entry in line {
-        if let Some(target) = values.get_mut(entry.row.slot()) {
-            *target += entry.value * scale;
-        }
+        *values.get_mut(entry.row.slot()).ok_or(missing)? += entry.value * scale;
     }
+    Ok(())
 }
 
 #[inline]

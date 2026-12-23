@@ -18,11 +18,6 @@ use crate::factor::{active, elimination_dense, eta, submatrix, upper};
 use crate::{policy, session};
 use crate::{slot, sparse};
 
-#[inline]
-fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
-    clock::CancelToken::any_cancelled(cancel)
-}
-
 pub(super) struct Cancel<'a> {
     flag: Option<&'a clock::CancelToken>,
 }
@@ -30,7 +25,7 @@ pub(super) struct Cancel<'a> {
 impl Cancel<'_> {
     #[inline]
     pub(super) fn poll(&mut self) -> bool {
-        cancelled(self.flag)
+        clock::CancelToken::any_cancelled(self.flag)
     }
 }
 
@@ -122,7 +117,7 @@ impl Elimination {
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         cancel: Option<&clock::CancelToken>,
     ) -> Result<Completion, session::InvariantError> {
-        if cancelled(cancel) {
+        if clock::CancelToken::any_cancelled(cancel) {
             return Ok(Completion::Cancelled);
         }
         let columns = peel::Columns { basic, matrix };

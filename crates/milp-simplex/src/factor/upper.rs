@@ -130,6 +130,7 @@ impl Upper {
         self.entries.nonzeros()
     }
 
+    #[inline]
     pub(crate) fn pivot(
         &mut self,
         row: slot::Row,
@@ -140,6 +141,7 @@ impl Upper {
         self.pivots.set(row, position, rank)
     }
 
+    #[inline]
     pub(crate) fn push(
         &mut self,
         row: slot::Row,
@@ -187,6 +189,7 @@ impl Upper {
 
     // Enters a staged row's entries into U, all but the pivot at `slot`, and visits their positions
     // in order.
+    #[inline]
     pub(crate) fn settle(
         &mut self,
         row: slot::Row,

@@ -55,6 +55,11 @@ impl Inverse {
         self.status = Status::Unfactored;
     }
 
+    /// Unfactored until the next refactorisation, for a factor whose solves are not to be trusted.
+    pub(crate) fn discard(&mut self) {
+        self.status = Status::Unfactored;
+    }
+
     /// What an engine rebuilt on fewer rows keeps of the old one's: the factor's schedule and the
     /// pivoting ladder. Its own factorisation follows.
     pub(crate) fn carry(&mut self, old: &Inverse) {

@@ -50,14 +50,7 @@ impl workspace::Workspace {
             .tableau
             .rho
             .keys()
-            .map(|row| {
-                if state.nonbasic().keeps(row) {
-                    state.nonbasic().row_len(row).unwrap_or(0)
-                } else {
-                    let line = u32::try_from(row.slot()).unwrap_or(u32::MAX);
-                    scaling.by_row().length(line).unwrap_or(0)
-                }
-            })
+            .map(|row| state.nonbasic().row_len(row).unwrap_or(0))
             .sum();
         let total_vars = usize::try_from(scaling.structurals())
             .unwrap_or(usize::MAX)
@@ -139,107 +132,64 @@ impl workspace::Workspace {
                 .windows(2)
                 .all(|w| w.first() < w.get(1))
         );
+        let kept = state.nonbasic();
         let partition = state.partition();
-        let total_vars = usize::try_from(scaling.structurals())
-            .unwrap_or(usize::MAX)
-            .saturating_add(usize::try_from(scaling.rows()).unwrap_or(usize::MAX));
-        let structurals_u32 = scaling.structurals();
+        let sides = partition.side_slice();
+        let structurals = scaling.structurals();
         let mut priced = 0_u64;
+        #[cfg(debug_assertions)]
+        for row in self.tableau.rho.keys() {
+            if !kept.agrees(row, scaling.by_row(), partition)? {
+                return Err(session::InvariantError {
+                    at: "price::price_rows: the nonbasic rows left the partition",
+                });
+            }
+        }
 
         if density == PriceDensity::Dense {
             self.tableau.row.set_lost();
             let row_values = self.tableau.row.values_mut();
-            if row_values.len() < total_vars {
+            if row_values.len() < sides.len() {
                 return Err(missing);
             }
             for (row, rho) in self.tableau.rho.entries() {
-                let (vars, values) = if state.nonbasic().keeps(row) {
-                    #[cfg(debug_assertions)]
-                    if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
-                        return Err(session::InvariantError {
-                            at: "price::price_rows: the nonbasic rows left the partition",
-                        });
-                    }
-                    state.nonbasic().row_slices(row).ok_or(missing)?
-                } else {
-                    let line = u32::try_from(row.slot()).map_err(|_| missing)?;
-                    scaling.by_row().line_slices(line).ok_or(missing)?
-                };
-                priced = priced.saturating_add(len_u64(vars.len()));
-                accumulate_scaled_row_chunked8(vars, values, rho, row_values);
+                let line = kept.line(row).ok_or(missing)?;
+                accumulate_scaled_row_chunked8(line.vars, line.values, rho, row_values);
 
-                priced = priced.saturating_add(1);
+                priced = priced
+                    .saturating_add(len_u64(line.counted))
+                    .saturating_add(1);
                 let logical = scaling.logical_of(row).ok_or(missing)?;
-                if let Some(target) = row_values.get_mut(logical.slot()) {
-                    *target -= rho;
+                if *sides.get(logical.slot()).ok_or(missing)? != 0 {
+                    *row_values.get_mut(logical.slot()).ok_or(missing)? -= rho;
                 }
             }
-            let basics = partition.basic_slice();
-            priced = priced.saturating_add(len_u64(basics.len()));
-            let (basic_chunks, basic_rem) = basics.as_chunks::<8>();
-            for chunk in basic_chunks {
-                for &basic in chunk {
-                    if let Some(target) = row_values.get_mut(basic.slot()) {
-                        *target = 0.0;
-                    }
-                }
-            }
-            for &basic in basic_rem {
-                if let Some(target) = row_values.get_mut(basic.slot()) {
-                    *target = 0.0;
-                }
-            }
+            priced = priced.saturating_add(len_u64(partition.basic_slice().len()));
         } else if !scope.is_restricted() {
             priced = self.price_rows_unscoped(scaling, state)?;
         } else {
-            let sides = partition.side_slice();
             for (row, rho) in self.tableau.rho.entries() {
-                if state.nonbasic().keeps(row) {
-                    #[cfg(debug_assertions)]
-                    if !state.nonbasic().agrees(row, scaling.by_row(), partition)? {
-                        return Err(session::InvariantError {
-                            at: "price::price_rows: the nonbasic rows left the partition",
-                        });
+                let line = kept.line(row).ok_or(missing)?;
+                let (row_values, row_member, row_index) = self.tableau.row.sparse_parts_mut();
+                for (&var, &value) in line.vars.iter().zip(line.values) {
+                    if !scope.allows(var, structurals) {
+                        continue;
                     }
-                    let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
-                    priced = priced.saturating_add(len_u64(vars.len()));
-                    let (row_values, row_member, row_index) = self.tableau.row.sparse_parts_mut();
-                    for (&var, &value) in vars.iter().zip(values) {
-                        if !scope.allows(var, structurals_u32) {
-                            continue;
-                        }
-                        let slot = var.slot();
-                        let target = row_values.get_mut(slot).ok_or(missing)?;
-                        let bit = u32::try_from(slot).unwrap_or(u32::MAX);
-                        if *target == 0.0 && row_member.insert(bit) {
-                            row_index.push(var);
-                        }
-                        *target += rho * value;
+                    let slot = var.slot();
+                    let target = row_values.get_mut(slot).ok_or(missing)?;
+                    let bit = u32::try_from(slot).unwrap_or(u32::MAX);
+                    if *target == 0.0 && row_member.insert(bit) {
+                        row_index.push(var);
                     }
-                } else {
-                    let line = u32::try_from(row.slot()).map_err(|_| missing)?;
-                    let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
-                    priced = priced.saturating_add(len_u64(vars.len()));
-                    let (row_values, row_member, row_index) = self.tableau.row.sparse_parts_mut();
-                    for (&var, &value) in vars.iter().zip(values) {
-                        let slot = var.slot();
-                        if *sides.get(slot).ok_or(missing)? != 0
-                            && scope.allows(var, structurals_u32)
-                        {
-                            let target = row_values.get_mut(slot).ok_or(missing)?;
-                            let bit = u32::try_from(slot).unwrap_or(u32::MAX);
-                            if *target == 0.0 && row_member.insert(bit) {
-                                row_index.push(var);
-                            }
-                            *target += rho * value;
-                        }
-                    }
+                    *target += rho * value;
                 }
 
-                priced = priced.saturating_add(1);
+                priced = priced
+                    .saturating_add(len_u64(line.counted))
+                    .saturating_add(1);
                 let logical = scaling.logical_of(row).ok_or(missing)?;
                 if *sides.get(logical.slot()).ok_or(missing)? != 0
-                    && scope.allows(logical, structurals_u32)
+                    && scope.allows(logical, structurals)
                 {
                     self.tableau.row.add_sparse(logical, -rho)?;
                 }

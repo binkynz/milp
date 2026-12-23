@@ -195,6 +195,12 @@ impl Basis {
         self.maintenance.trust.distrust();
     }
 
+    /// Trusts neither the iterate nor the factor, so that the next start refactorises.
+    pub(crate) fn distrust_factor(&mut self) {
+        self.maintenance.trust.distrust();
+        self.inverse.discard();
+    }
+
     pub(crate) fn distrust_for_load(&mut self) {
         self.maintenance.trust.distrust_for_load();
     }

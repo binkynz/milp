@@ -782,10 +782,7 @@ fn a_confirmed_optimum_with_duals_past_tolerance_is_polished_on_a_fresh_factor()
                 .iterate(bs, &mut st, (&mut dl, &mut pr), env, pivots, &mut clk)
                 .unwrap();
             assert!(matches!(exit, dual_iter::Exit::Optimal), "{exit:?}");
-            (
-                counters.rebuilds.refactors,
-                st.price().y().values().to_vec(),
-            )
+            (counters.rebuilds, st.price().y().values().to_vec())
         };
 
         sifting.outer.stalled = MAX_OUTER_STALL;
@@ -807,7 +804,9 @@ fn a_confirmed_optimum_with_duals_past_tolerance_is_polished_on_a_fresh_factor()
         };
         let (after, duals) = iterate(&mut sifting, &mut bs);
 
-        assert_eq!(after > before, corrupted);
+        // The factor is rebuilt once, as the polish starts, and not on trouble met later.
+        assert_eq!(after.refactors - before.refactors, u64::from(corrupted));
+        assert_eq!(after.numerical, before.numerical);
         for (ours, theirs) in duals.iter().zip(&expected) {
             assert!((ours - theirs).abs() <= 1e-9, "{ours} against {theirs}");
         }

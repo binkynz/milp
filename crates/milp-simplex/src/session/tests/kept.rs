@@ -26,10 +26,10 @@ fn optimum(engine: &mut session::Session) -> f64 {
     }
 }
 
-// Every row of the scaled matrix against the partition: a kept row holds exactly its nonbasic
-// entries with their scaled values, another none, and the whole equals one refilled afresh from
-// the partition, what each slot holds included. PRICE reads a kept row's entries and adds them in
-// the order of ρ_r's rows, so with these equal it gives α_r the full row would.
+// Every row of the scaled matrix against the partition: a row holds exactly its nonbasic entries
+// with their scaled values, and the whole equals one refilled afresh from the partition, what
+// each slot holds included. PRICE reads a row's entries and adds them in the order of ρ_r's rows,
+// so with these equal it gives the α_r that the full rows would.
 fn kept_rows_agree(engine: &session::Session, step: &str) {
     let (state, scaling) = (engine.state(), engine.scaling());
     let by_row = scaling.by_row();

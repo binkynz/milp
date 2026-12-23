@@ -282,7 +282,7 @@ impl Sifting {
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         basis.settle_copied(clock);
         primal.flush_touched_to_clock(basis, clock);
-        if primal::cancelled(cancel) {
+        if clock::CancelToken::any_cancelled(cancel) {
             return Ok(dual::StartOutcome::Cancelled);
         }
         if clock.is_frame_expired() {

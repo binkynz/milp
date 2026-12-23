@@ -20,14 +20,14 @@ impl super::Factor {
                 at: "factor::factorise",
             });
         }
-        if super::cancelled(cancel) {
+        if clock::CancelToken::any_cancelled(cancel) {
             return Ok(super::Factorised::Cancelled);
         }
 
         self.schedule.policy.rebuilding();
         let mut replacements = Vec::new();
         for _ in 0..=self.workspace.elimination.rows() {
-            if super::cancelled(cancel) {
+            if clock::CancelToken::any_cancelled(cancel) {
                 super::Factor::rollback(basic, &replacements)?;
                 self.factors.upper.reset(0);
                 self.factors.lower.clear()?;

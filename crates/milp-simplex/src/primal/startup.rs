@@ -45,7 +45,7 @@ impl super::Primal {
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         basis.settle_copied(clock);
-        if super::cancelled(env.cancel) {
+        if clock::CancelToken::any_cancelled(env.cancel) {
             return Ok(dual::StartOutcome::Cancelled);
         }
         let _ = self.run.budget.poll_clock(clock);
@@ -91,7 +91,7 @@ impl super::Primal {
         clock: &mut clock::DetClock,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
         loop {
-            if super::cancelled(env.cancel) {
+            if clock::CancelToken::any_cancelled(env.cancel) {
                 return Ok(dual::StartOutcome::Cancelled);
             }
             match self.run.populate_stage {

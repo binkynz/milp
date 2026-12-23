@@ -68,11 +68,6 @@ enum StepChoice {
     Unbounded,
 }
 
-#[inline]
-fn cancelled(cancel: Option<&clock::CancelToken>) -> bool {
-    clock::CancelToken::any_cancelled(cancel)
-}
-
 pub(crate) fn solve(
     basis: &mut dual_basis::DualBasis<'_>,
     step: &mut iteration::StepState,
@@ -100,7 +95,7 @@ pub(crate) fn solve(
     let mut allowance = allowance;
 
     while progress.remaining > 0 {
-        if cancelled(cancel) {
+        if clock::CancelToken::any_cancelled(cancel) {
             *progress = Progress::default();
             return Ok(Outcome::Cancelled);
         }

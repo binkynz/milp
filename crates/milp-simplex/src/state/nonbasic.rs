@@ -1,11 +1,13 @@
-//! Row-wise PRICE over the nonbasic part of long rows.
+//! Row-wise PRICE over the nonbasic part of each row.
 //!
-//! Only rows of at least PRICE_DENSE_ROW entries keep a nonbasic copy, kept in step with every basis change, refill, repair, append and hot-start copy; debug cross-check against the partition.
+//! Long rows, of at least PRICE_DENSE_ROW entries, find an entry by index and short ones by a scan; both follow every basis change, refill, repair, append and hot-start copy, with a debug cross-check against the partition.
 //!
 //! # References
 //!
 //! - Achim Koberstein (2005). The dual simplex method, techniques for a fast and stable implementation. Dissertation, Universität Paderborn.
 //! - Robert E. Bixby (2002). Solving real-world linear programs: a decade and more of progress. Operations Research 50(1):3-15.
+
+mod short;
 
 use milp_core::index::Key as _;
 
@@ -13,14 +15,14 @@ use crate::state::partition;
 use crate::{counter, policy, session};
 use crate::{slot, sparse};
 
-// The long rows of the scaled matrix over the nonbasic structurals alone, which PRICE reads
-// instead of every entry of such a row and discarding the basic ones. Only rows of at least
-// `PRICE_DENSE_ROW` entries are kept: a short row costs PRICE little, and keeping it would cost
-// every pivot its entering and leaving columns' entries in it. A kept row holds its nonbasic
-// entries at the front of a block of its full length; an entry leaves by moving the block's last
-// into its slot, so a variable changing sides costs its entries in kept rows. The order within a
-// row changes as entries come and go: PRICE adds each variable's terms in the order of the rows
-// of ρ_r, and the pattern of α_r is tidied after, so that order changes no bit.
+// The rows of the scaled matrix over the nonbasic structurals alone, which PRICE reads instead of
+// every entry of a row and discarding the basic ones. A row of at least `PRICE_DENSE_ROW` entries
+// is kept here, a shorter one in `short`. A kept row holds its nonbasic entries at the front of a
+// block of its full length; an entry leaves by moving the block's last into its slot, so a
+// variable changing sides costs its entries. The order within a row changes as entries come and
+// go: PRICE adds each variable's terms in the order of the rows of ρ_r, and the pattern of α_r is
+// tidied after, so that order changes no bit. The work counted is that of the kept rows alone: a
+// short row counts its whole length when priced and nothing when it changes or is copied.
 #[derive(Debug)]
 pub(crate) struct Nonbasic {
     mode: ActivityMode,
@@ -28,7 +30,17 @@ pub(crate) struct Nonbasic {
     pool: BlockPool,
     entries: Vec<MatrixEntry>,
     columns: ColumnMap,
+    short: short::Rows,
     upkeep: u64,
+}
+
+/// The nonbasic entries of a row, in no particular order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Line<'a> {
+    pub(crate) vars: &'a [slot::Var],
+    pub(crate) values: &'a [f64],
+    /// The entries pricing the row counts, as [`Nonbasic::row_len`] gives them.
+    pub(crate) counted: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +89,7 @@ impl Nonbasic {
     // construction, so a miss here can only skip an entry, which `agrees` would report.
     pub(crate) fn new(by_row: &sparse::Lines<slot::Var, f64>, structurals: u32) -> Nonbasic {
         let row_count = by_row.count();
+        let short = short::Rows::new(by_row, structurals);
         let kept: Vec<RowKept> = (0..row_count)
             .map(|row| {
                 if by_row.length(row).unwrap_or(0) >= policy::PRICE_DENSE_ROW {
@@ -101,6 +114,7 @@ impl Nonbasic {
                 pool: BlockPool::default(),
                 entries: Vec::new(),
                 columns: ColumnMap::default(),
+                short,
                 upkeep: 0,
             };
         }
@@ -182,6 +196,7 @@ impl Nonbasic {
                 start: column_start,
                 entries: column_entries,
             },
+            short,
             upkeep: 0,
         }
     }
@@ -194,25 +209,28 @@ impl Nonbasic {
                 .is_some_and(|block| block.kept == RowKept::Kept)
     }
 
+    // The entries pricing a row counts: the nonbasic ones of a kept row, all of a short one.
     pub(crate) fn row_len(&self, row: slot::Row) -> Option<usize> {
-        if self.mode == ActivityMode::Empty {
-            return Some(0);
+        if self.keeps(row) {
+            self.rows.get(row.slot()).map(|block| block.held as usize)
+        } else {
+            self.short.len(row)
         }
-        self.rows.get(row.slot()).map(|block| block.held as usize)
     }
 
-    // The nonbasic entries of a kept row as contiguous slices, in no particular order.
-    pub(crate) fn row_slices(&self, row: slot::Row) -> Option<(&[slot::Var], &[f64])> {
-        if self.mode == ActivityMode::Empty {
-            return None;
+    pub(crate) fn line(&self, row: slot::Row) -> Option<Line<'_>> {
+        if !self.keeps(row) {
+            return self.short.line(row);
         }
         let block = self.rows.get(row.slot())?;
         let begin = block.start as usize;
         let end = begin + block.held as usize;
-        let vars = self.pool.var.get(begin..end)?;
-        let values = self.pool.value.get(begin..end)?;
 
-        Some((vars, values))
+        Some(Line {
+            vars: self.pool.var.get(begin..end)?,
+            values: self.pool.value.get(begin..end)?,
+            counted: block.held as usize,
+        })
     }
 
     // Holds exactly the nonbasic structurals of the partition again.
@@ -220,6 +238,7 @@ impl Nonbasic {
         &mut self,
         partition: &partition::Partition,
     ) -> Result<(), session::InvariantError> {
+        self.short.refill(partition)?;
         if self.mode == ActivityMode::Empty {
             return Ok(());
         }
@@ -244,6 +263,7 @@ impl Nonbasic {
         entering: slot::Var,
         leaving: slot::Var,
     ) -> Result<(), session::InvariantError> {
+        self.short.exchange(entering, leaving)?;
         if self.mode == ActivityMode::Empty {
             return Ok(());
         }
@@ -299,8 +319,8 @@ impl Nonbasic {
         self.upkeep = 0;
     }
 
-    // The entries a copy of the nonbasic activity writes: its row blocks, the pooled kept
-    // entries, the matrix entries and the column map, every array `clone_from` copies.
+    // The entries a copy of the kept rows writes: their blocks, the pooled entries, the matrix
+    // entries and the column map.
     pub(crate) fn footprint(&self) -> u64 {
         counter::copied([
             self.rows.len(),
@@ -313,8 +333,7 @@ impl Nonbasic {
         ])
     }
 
-    // Whether a kept row holds exactly the entries of the matrix's row whose variable is
-    // nonbasic, and another row none.
+    // Whether a row holds exactly the entries of the matrix's row whose variable is nonbasic.
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn agrees(
         &self,
@@ -326,14 +345,11 @@ impl Nonbasic {
             at: "nonbasic::agrees",
         };
         let line = u32::try_from(row.slot()).map_err(|_| missing)?;
-        let line_entries = by_row.line(line).ok_or(missing)?;
         if !self.keeps(row) {
-            return Ok(self.mode == ActivityMode::Empty
-                || self
-                    .rows
-                    .get(row.slot())
-                    .is_some_and(|block| block.held == 0));
+            let line = by_row.line_slices(line).ok_or(missing)?;
+            return self.short.agrees(row, line, partition);
         }
+        let line_entries = by_row.line(line).ok_or(missing)?;
         let block = self.rows.get(row.slot()).ok_or(missing)?;
         let begin = block.start;
         let next_row = row.slot().checked_add(1).ok_or(missing)?;
@@ -486,6 +502,7 @@ impl PartialEq for Nonbasic {
                 .zip(&other.entries)
                 .all(|(a, b)| a.row == b.row && a.value.to_bits() == b.value.to_bits())
             && self.columns == other.columns
+            && self.short == other.short
             && (0..self.entries.len()).all(|entry| self.content(entry) == other.content(entry))
     }
 }
@@ -500,6 +517,7 @@ impl Clone for Nonbasic {
             pool: self.pool.clone(),
             entries: self.entries.clone(),
             columns: self.columns.clone(),
+            short: self.short.clone(),
             upkeep: 0,
         }
     }
@@ -512,6 +530,7 @@ impl Clone for Nonbasic {
         self.pool.holds.clone_from(&source.pool.holds);
         self.entries.clone_from(&source.entries);
         self.columns.clone_from(&source.columns);
+        self.short.clone_from(&source.short);
     }
 }
 
@@ -567,13 +586,13 @@ mod tests {
         })
     }
 
-    // Random pivots between structurals and logicals keep every long row holding exactly its
-    // nonbasic entries and every short row none, and a refill from the partition holds the same
-    // entries as the history did.
+    // Random pivots between structurals and logicals keep every row, long or short, holding exactly
+    // its nonbasic entries, and a refill from the partition holds the same entries as the history
+    // did.
     #[test]
     fn exchanges_keep_the_rows_of_the_nonbasic_structurals() {
         let mut rng = Rng(3);
-        for (rows, structurals, width) in [(5, 50, 80), (40, 90, 60), (60, 70, 70)] {
+        for (rows, structurals, width) in [(5, 50, 80), (40, 90, 60), (60, 70, 70), (50, 80, 20)] {
             let by_row = matrix(&mut rng, rows, structurals, width);
             let mut partition = partition::Partition::slack(structurals, rows);
             let mut nb = nonbasic::Nonbasic::new(&by_row, structurals);
@@ -592,13 +611,31 @@ mod tests {
                 assert!(agrees_everywhere(&nb, &by_row, &partition));
             }
 
+            // Refilled over every row, then along a few changes, then copied back over those.
             let mut refilled = nonbasic::Nonbasic::new(&by_row, structurals);
             refilled.refill(&partition).unwrap();
             assert!(agrees_everywhere(&refilled, &by_row, &partition));
             assert_eq!(refilled, nb);
+            let held = refilled.clone();
+            let entering = (0..structurals + rows)
+                .map(slot::Var::from_slot)
+                .find(|&var| !partition.is_basic(var).unwrap())
+                .unwrap();
+            let mut moved = partition.clone();
+            moved
+                .exchange(
+                    slot::Position::from_slot(0),
+                    entering,
+                    partition::Status::Lower,
+                )
+                .unwrap();
+            refilled.refill(&moved).unwrap();
+            assert!(agrees_everywhere(&refilled, &by_row, &moved));
+            refilled.clone_from(&held);
+            assert!(agrees_everywhere(&refilled, &by_row, &partition));
             let kept = (0..rows).any(|row| nb.keeps(slot::Row::from_slot(row)));
-            assert!(kept, "{rows} rows, none kept");
-            assert!(nb.take_upkeep() > 0);
+            assert_eq!(kept, width >= 60, "{rows} rows of up to {width}");
+            assert_eq!(nb.take_upkeep() > 0, kept);
             assert_eq!(nb.take_upkeep(), 0);
         }
     }
@@ -607,15 +644,41 @@ mod tests {
     // silent duplicate.
     #[test]
     fn exchanging_a_basic_structural_in_again_is_an_invariant_error() {
-        let by_row = sparse::Lines::from_lines([(0..40)
+        for width in [4, 40] {
+            let by_row = sparse::Lines::from_lines([(0..width)
+                .map(|column| (slot::Var::from_slot(column), 1.0))
+                .collect::<Vec<_>>()]);
+            let mut nb = nonbasic::Nonbasic::new(&by_row, width);
+            let (column, logical) = (slot::Var::from_slot(0), slot::Var::from_slot(width));
+
+            assert_eq!(nb.keeps(slot::Row::from_slot(0)), width == 40);
+            nb.exchange(column, logical).unwrap();
+            assert!(nb.exchange(column, logical).is_err());
+            nb.exchange(logical, column).unwrap();
+            assert!(nb.exchange(logical, column).is_err());
+        }
+    }
+
+    // A short row counts its whole length when priced, however few of its entries are nonbasic,
+    // and its changes count no upkeep.
+    #[test]
+    fn a_short_row_counts_its_whole_length_and_no_upkeep() {
+        let by_row = sparse::Lines::from_lines([(0..4)
             .map(|column| (slot::Var::from_slot(column), 1.0))
             .collect::<Vec<_>>()]);
-        let mut nb = nonbasic::Nonbasic::new(&by_row, 40);
-        let (column, logical) = (slot::Var::from_slot(0), slot::Var::from_slot(40));
+        let mut nb = nonbasic::Nonbasic::new(&by_row, 4);
+        let row = slot::Row::from_slot(0);
 
-        assert!(nb.keeps(slot::Row::from_slot(0)));
-        nb.exchange(column, logical).unwrap();
-        assert!(nb.exchange(column, logical).is_err());
+        nb.exchange(slot::Var::from_slot(1), slot::Var::from_slot(4))
+            .unwrap();
+        let line = nb.line(row).unwrap();
+        assert_eq!(
+            (line.vars.len(), line.values.len(), line.counted),
+            (3, 3, 4)
+        );
+        assert!(!line.vars.contains(&slot::Var::from_slot(1)));
+        assert_eq!(nb.row_len(row), Some(4));
+        assert_eq!(nb.take_upkeep(), 0);
     }
 
     // Equality reads what the slots hold, not only which entries are held: a slot holding the wrong

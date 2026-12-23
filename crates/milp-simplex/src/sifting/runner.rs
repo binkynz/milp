@@ -22,7 +22,7 @@ impl super::Sifting {
         clock: &mut clock::DetClock,
     ) -> Result<dual_iter::Exit, session::InvariantError> {
         loop {
-            if primal::cancelled(env.cancel) {
+            if clock::CancelToken::any_cancelled(env.cancel) {
                 return Ok(dual_iter::Exit::Cancelled);
             }
             let stage = std::mem::replace(&mut self.stage, super::SiftStage::Idle);
@@ -301,6 +301,7 @@ impl super::Sifting {
                                     // direct polish refactorises and prices them again.
                                     let residual = basis.recompute_duals(state, env.scaling)?;
                                     if residual == maintenance::Residual::Beyond {
+                                        basis.distrust_factor();
                                         self.divert_to_direct(basis, state, primal, clock);
                                         continue;
                                     }

@@ -119,6 +119,7 @@ impl Entries {
         self.rows.compact_ordered(order, RowEntry::filler(), 2)
     }
 
+    #[inline]
     pub(super) fn push(
         &mut self,
         (row, rank): (slot::Row, u32),
@@ -152,6 +153,7 @@ impl Entries {
         self.rows.filled()
     }
 
+    #[inline]
     pub(super) fn settle(
         &mut self,
         (row, rank): (slot::Row, u32),
@@ -489,6 +491,7 @@ impl Order {
         &self.sequence
     }
 
+    #[inline]
     pub(super) fn append(
         &mut self,
         row: slot::Row,
