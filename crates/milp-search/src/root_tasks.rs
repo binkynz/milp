@@ -581,11 +581,11 @@ mod tests {
         (Arc::new(state::LevelContext::new(bundle, 0, None)), record)
     }
 
-    fn dive_worker_rules(
+    fn run_dive_worker(
         ctx: &Arc<state::LevelContext>,
         incumbent: Option<search::IncumbentRecord>,
         worker: u16,
-    ) -> Vec<heur::RuleFamily> {
+    ) -> (Vec<heur::RuleFamily>, Vec<heur::PrimalCandidate>) {
         let mip_policy = policy::MipPolicy::default();
         let km = &ctx.problems.kernel_model;
         let env = super::ParRootEnv {
@@ -601,29 +601,32 @@ mod tests {
             root_lp_sub_ticks: policy::DetBudget::from_ticks(16).sub_ticks(),
             heur_scheduler: Box::new(scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur)),
         };
-        super::run_root_worker_task(
+        let out = super::run_root_worker_task(
             clock::WorkerId::new(worker),
             search::RootTaskRole::DiveWorker,
             &env,
             None,
         )
         .expect("dive worker")
-        .artifacts
-        .heur_delta
-        .events
-        .iter()
-        .filter_map(|event| match event.lane {
-            scheduler::RuleLane::Rule { rule, .. } => rule,
-            _ => None,
-        })
-        .collect()
+        .artifacts;
+        let rules = out
+            .heur_delta
+            .events
+            .iter()
+            .filter_map(|event| match event.lane {
+                scheduler::RuleLane::Rule { rule, .. } => rule,
+                _ => None,
+            })
+            .collect();
+        (rules, out.candidates)
     }
 
     #[test]
     fn dive_workers_run_improvement_rules_from_the_carried_incumbent() {
         let (ctx, record) = odd_cycle_cover(21);
+        let carried_obj = record.point.objective.clone();
 
-        let improving = dive_worker_rules(&ctx, Some(record), 2);
+        let (improving, candidates) = run_dive_worker(&ctx, Some(record), 2);
         for rule in [
             heur::RuleFamily::CutoffJump,
             heur::RuleFamily::Rins,
@@ -631,8 +634,16 @@ mod tests {
         ] {
             assert!(improving.contains(&rule), "{rule:?} missing: {improving:?}");
         }
+        // Without the pool incumbent, CutoffJump falls back to target 0 (infeasible on C_21);
+        // finding a strictly better vertex cover proves it received the carried objective (21).
+        assert!(
+            candidates.iter().any(|cand| {
+                cand.rule == Some(heur::RuleFamily::CutoffJump) && cand.objective < carried_obj
+            }),
+            "CutoffJump did not improve carried incumbent {carried_obj}: {candidates:?}"
+        );
 
-        let discovering = dive_worker_rules(&ctx, None, 2);
+        let (discovering, _) = run_dive_worker(&ctx, None, 2);
         assert!(discovering.contains(&heur::RuleFamily::FeasibilityJump));
         assert!(!discovering.contains(&heur::RuleFamily::Rins));
     }

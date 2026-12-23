@@ -1700,7 +1700,21 @@ fn accepted_leaf_without_dual_proof_splits_its_open_integers() {
     for child in &children {
         assert_eq!(child.tree.last_branch_col, Some(x0));
         assert_eq!(child.bound.lower.as_ref(), Some(&bound));
+        assert_eq!(child.payload.deltas.len(), 1);
     }
+    let split_deltas: Vec<_> = children
+        .iter()
+        .filter_map(|child| child.payload.deltas.first().copied())
+        .map(|d| (d.column, d.side, d.value))
+        .collect();
+    assert!(
+        split_deltas.contains(&(x0, domain::Side::Upper, 0)),
+        "missing down split x0 <= 0 in {split_deltas:?}"
+    );
+    assert!(
+        split_deltas.contains(&(x0, domain::Side::Lower, 1)),
+        "missing up split x0 >= 1 in {split_deltas:?}"
+    );
 }
 
 #[test]
