@@ -79,7 +79,7 @@ impl SolveDriver {
         }
 
         let warmth = session.warmth();
-        let continuation = session.history.continuation;
+        let mut continuation = session.history.continuation;
         let start_basis = session.body.basis.start_basis();
 
         let is_warm_dual_fast = continuation == Continuation::Fresh
@@ -95,13 +95,13 @@ impl SolveDriver {
         }
 
         let before_pivots = session.stats.counters.pivots;
-        let active = Self::select_and_prepare(
-            session,
-            warmth,
-            continuation,
-            start_basis,
-            frame.clock_mut(),
-        )?;
+        let active = session.select_engine(frame.clock_mut())?;
+        // Only the engine that stopped can go on from its own iterate; another one starts afresh.
+        if active != session.last_engine {
+            continuation = Continuation::Fresh;
+            session.history.continuation = continuation;
+        }
+        Self::prepare(session, active, warmth, continuation, start_basis)?;
 
         let mut ended = Self::run_once(session, active, request, cancel, frame.clock_mut());
 
@@ -233,16 +233,15 @@ impl SolveDriver {
         Self::conclude_and_flush(session, ended, frame)
     }
 
-    fn select_and_prepare(
+    fn prepare(
         session: &mut session::Session,
+        active: session::ActiveEngine,
         warmth: auto::BasisWarmth,
         continuation: Continuation,
         start_basis: shared_basis::StartBasis,
-        clock: &mut clock::DetClock,
-    ) -> Result<session::ActiveEngine, session::InvariantError> {
+    ) -> Result<(), session::InvariantError> {
         let prev_engine = session.last_engine;
         let prev_effective = session.effective_last_engine();
-        let active = session.select_engine(clock)?;
         let fresh = continuation == Continuation::Fresh;
         if fresh && active != session::ActiveEngine::Primal {
             session.body.engines.invalidate_primal_from_peer();
@@ -265,7 +264,7 @@ impl SolveDriver {
                 .state
                 .reposition_for_primal_cold(session.spec.problem.model())?;
         }
-        Ok(active)
+        Ok(())
     }
 
     fn needs_crash_fallback(
@@ -436,6 +435,9 @@ impl SolveDriver {
         let binding = cert::Binding::new(session.history.trail.mark(), session.history.version);
         let continuation = session.history.continuation;
         let body = &mut *session.body;
+        if continuation == Continuation::Fresh && active != session::ActiveEngine::Dual {
+            body.engines.invalidate_dual_from_peer();
+        }
         let mut ctx = engine::EngineCtx {
             model: session.spec.problem.model(),
             scaling: &body.scaling,

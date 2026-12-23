@@ -414,7 +414,7 @@ impl Recompute {
 
     /// Moves every nonbasic the current `d` leaves dual infeasible to the bound its sign selects;
     /// returns how many moved.
-    fn flip_infeasible(
+    pub(super) fn flip_infeasible(
         &mut self,
         state: &mut state::State,
         tolerances: &policy::SimplexPolicy,

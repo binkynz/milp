@@ -380,34 +380,15 @@ impl super::Basis {
                             attempt = rechecked;
                             continue;
                         }
-                        if health == maintenance::Health::Residual
-                            && options.adjust == maintenance::NonbasicAdjust::Preserve
-                        {
-                            self.maintenance.recompute.refine_primals(
+                        if health == maintenance::Health::Residual {
+                            let refined = self.maintenance.recompute.check_refined(
                                 &mut self.inverse,
                                 env.scaling,
                                 env.state,
+                                &self.tolerances,
+                                (options.adjust, options.scope),
                             )?;
-                            let refined = self.maintenance.recompute.primal_residual(
-                                env.scaling,
-                                env.state,
-                                self.tolerances.acceptance.residual,
-                            )?;
-                            let dual = self.maintenance.recompute.refine_duals_scoped(
-                                &mut self.inverse,
-                                env.scaling,
-                                env.state,
-                                self.tolerances.acceptance.residual,
-                                options.scope,
-                            )?;
-                            let solve = self.maintenance.recompute.solve_error(
-                                &mut self.inverse,
-                                env.scaling,
-                                env.state,
-                                self.tolerances.acceptance.solve_error,
-                            )?;
-                            let refined_health = maintenance::Health::of(refined.and(dual), solve);
-                            if !matches!(refined_health, maintenance::Health::Residual) {
+                            if refined != maintenance::Health::Residual {
                                 return Ok(Verified::Trusted(moved));
                             }
                         }
@@ -528,7 +509,7 @@ impl super::Basis {
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::clock;
+    use milp_core::{clock, index::Key as _};
 
     use crate::basis::{self, maintenance, verify};
     use crate::counter;
@@ -536,6 +517,7 @@ mod tests {
     use crate::model::{
         row, {builder, fixture},
     };
+    use crate::state::partition;
     use crate::{policy, scale, session, slot, solve, state};
 
     struct DummyPricing(Vec<f64>);
@@ -615,10 +597,84 @@ mod tests {
         );
     }
 
+    // B links two [[1000, 999], [999, 998]] blocks, so |y| reaches ~1e12: rounding
+    // alone leaves c_B - Bᵀy far beyond the residual limit at every LU threshold. The factor is
+    // sound, and refining y must show it to the dual simplex as it does to the primal simplex.
+    #[test]
+    fn dual_verification_refines_large_duals_before_giving_up() {
+        let mut build = builder::Builder::new();
+        let cols: [_; 4] = std::array::from_fn(|_| build.column(fixture::bounds(0, 10)).unwrap());
+        let [x0, x1, x2, x3] = cols;
+        let rows = [
+            vec![(x0, 1000), (x1, 999), (x2, 1000)],
+            vec![(x0, 999), (x1, 998)],
+            vec![(x2, 1000), (x3, 999)],
+            vec![(x2, 999), (x3, 998)],
+        ]
+        .map(|terms| {
+            build
+                .row(fixture::terms(terms), row::Range::Equal(1))
+                .unwrap()
+        });
+        let (build, _) = build
+            .objective(fixture::terms([(x0, 1), (x1, 3), (x2, 1), (x3, 7)]))
+            .unwrap();
+        let model = build.build();
+        let scaling = scale::Scaling::new(&model);
+
+        for adjust in [
+            maintenance::NonbasicAdjust::FlipDualInfeasible,
+            maintenance::NonbasicAdjust::Preserve,
+        ] {
+            let mut st = state::State::slack(&model, &scaling);
+            let mut partition = st.partition().clone();
+            for (row, var) in rows.into_iter().zip(cols) {
+                let row: slot::Row = row.into();
+                partition
+                    .exchange(
+                        slot::Position::from_slot(row.slot() as u32),
+                        var.into(),
+                        partition::Status::Lower,
+                    )
+                    .unwrap();
+            }
+            st.placement().restore(partition).unwrap();
+
+            let mut basis = basis::Basis::new(&scaling, policy::SimplexPolicy::default());
+            let mut counters = counter::Counters::default();
+            let mut pricing = DummyPricing(vec![1.0; 4]);
+            let mut budget =
+                basis::work::Budget::new(solve::Pivots::new(64), basis::work::Work::NONE);
+            basis.begin();
+            let env = verify::VerifyEnv {
+                state: &mut st,
+                scaling: &scaling,
+                counters: &mut counters,
+                cancel: None,
+            };
+            let reason = factor_policy::Reason::UpdateLimit;
+            let verified = match adjust {
+                maintenance::NonbasicAdjust::FlipDualInfeasible => {
+                    basis.rebuild(env, &mut pricing, &mut budget, reason)
+                }
+                maintenance::NonbasicAdjust::Preserve => {
+                    basis.verify_primal(env, &mut pricing, &mut budget, reason)
+                }
+            };
+            assert_eq!(
+                verified.unwrap(),
+                verify::Verified::Trusted(verify::Moved::Refactored),
+                "{adjust:?}"
+            );
+            assert!(
+                counters.rebuilds.refactors > 1,
+                "{adjust:?} met the limit unrefined"
+            );
+        }
+    }
+
     #[test]
     fn routine_refactor_with_altered_costs_uses_check_routine_fast_path() {
-        use milp_core::index::Key as _;
-
         let mut build = builder::Builder::new();
         let x0 = build.column(fixture::bounds(1, 5)).unwrap();
         let x1 = build.column(fixture::bounds(1, 5)).unwrap();

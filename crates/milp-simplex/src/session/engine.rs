@@ -187,6 +187,12 @@ impl EngineBank {
         }
     }
 
+    // A peer engine moves x_B and takes up the recorded moves, neither of which the dual's list of
+    // infeasible rows hears of.
+    pub(super) fn invalidate_dual_from_peer(&mut self) {
+        self.dual.invalidate_pricing();
+    }
+
     pub(super) fn apply_policy(
         &mut self,
         scaling: &scale::Scaling,

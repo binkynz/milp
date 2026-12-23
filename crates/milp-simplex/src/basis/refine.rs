@@ -13,9 +13,39 @@ use crate::basis::{inverse, maintenance, recompute};
 use crate::factor::route;
 use crate::sparse::scattered;
 use crate::state::{self, partition};
-use crate::{counter, scale, session, slot};
+use crate::{counter, policy, scale, session, slot};
 
 impl recompute::Recompute {
+    /// Refines the `x`, `y` and `d` a full check just found beyond their residual limits on the
+    /// strictest factor, and checks them again; under
+    /// [`maintenance::NonbasicAdjust::FlipDualInfeasible`] the nonbasics whose refined `d` changed
+    /// sides are flipped, as the full check does.
+    pub(crate) fn check_refined(
+        &mut self,
+        inverse: &mut inverse::Inverse,
+        scaling: &scale::Scaling,
+        state: &mut state::State,
+        tolerances: &policy::SimplexPolicy,
+        (adjust, scope): (
+            maintenance::NonbasicAdjust,
+            partition::scope::ColumnScope<'_>,
+        ),
+    ) -> Result<maintenance::Health, session::InvariantError> {
+        let limit = tolerances.acceptance.residual;
+        self.refine_primals(inverse, scaling, state)?;
+        let mut primal = self.primal_residual(scaling, state, limit)?;
+        let dual = self.refine_duals_scoped(inverse, scaling, state, limit, scope)?;
+        if adjust == maintenance::NonbasicAdjust::FlipDualInfeasible
+            && self.flip_infeasible(state, tolerances)? > 0
+        {
+            self.primal(inverse, scaling, state)?;
+            self.refine_primals(inverse, scaling, state)?;
+            primal = self.primal_residual(scaling, state, limit)?;
+        }
+        let solve = self.solve_error(inverse, scaling, state, tolerances.acceptance.solve_error)?;
+        Ok(maintenance::Health::of(primal.and(dual), solve))
+    }
+
     /// Applies bounded compensated iterative refinement (`r = -([A −I] x)`, `dx_B = B⁻¹ r`,
     /// `x_B += dx_B`) on the current clean factor so extreme-scale or borderline-conditioned
     /// vertices satisfy strict unscaled activity bounds without disturbing [`recompute::Recompute::primal`].

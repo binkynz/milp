@@ -1273,3 +1273,66 @@ fn a_cutoff_is_judged_in_the_active_objective() {
         other => panic!("{other:?}"),
     }
 }
+
+// Four rows x_i + z_i ≥ 1 at costs 1 and 2, solved by the dual simplex at x_i = 1. Capping each
+// basic x_i at 0 then leaves every row infeasible, and the optimum takes z_i = 1 instead. `solves`
+// between the cap and the last dual solve run `method` with those pivots, moving x_B and taking up
+// the recorded moves.
+fn dual_after_stopped(method: policy::Method, solves: &[u32]) -> f64 {
+    let mut builder = builder::Builder::new();
+    let pairs: [[column::Id; 2]; 4] = std::array::from_fn(|_| {
+        std::array::from_fn(|_| builder.column(fixture::bounds(0, 10)).unwrap())
+    });
+    for [x, z] in pairs {
+        builder
+            .row(fixture::terms([(x, 1), (z, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+    }
+    let costs = pairs.iter().flat_map(|&[x, z]| [(x, 1), (z, 2)]);
+    let (builder, _) = builder.objective(fixture::terms(costs)).unwrap();
+    let mut settings = policy::SimplexPolicy::default();
+    settings.dispatch.method = policy::Method::Dual;
+    let mut engine = session::Session::new(Arc::new(builder.build()), settings);
+    assert_eq!(objective(&mut engine), 4.0);
+
+    for [x, _] in pairs {
+        let _ = engine.tighten(x, bound::Side::Upper, 0).unwrap();
+    }
+    engine.set_method(method).unwrap();
+    for &pivots in solves {
+        let stopped = engine
+            .solve(solve::Request {
+                budget: solve::Budget::new(solve::Pivots::new(pivots)),
+                ..super::request(None)
+            })
+            .unwrap();
+        assert!(matches!(stopped, solve::Outcome::Unsolved(_)));
+    }
+    engine.set_method(policy::Method::Dual).unwrap();
+    objective(&mut engine)
+}
+
+// The dual's list of infeasible rows is not told of the moves another engine makes: a dual solve
+// after one must look at every row again, or it misses rows and stops short of the optimum.
+#[test]
+fn dual_prices_every_infeasible_row_after_another_engine_moved_the_basics() {
+    for method in [policy::Method::Primal, policy::Method::Sifting] {
+        for pivots in 1..=3 {
+            assert_eq!(
+                dual_after_stopped(method, &[pivots]),
+                8.0,
+                "{method:?} {pivots}"
+            );
+        }
+    }
+}
+
+// A solve another engine stopped on its budget is not the dual's to go on with: stopped before its
+// first pivot, the primal simplex leaves its phase-one reduced costs, which are not dual feasible.
+#[test]
+fn dual_starts_afresh_after_another_engine_stopped_on_its_budget() {
+    for method in [policy::Method::Primal, policy::Method::Sifting] {
+        assert_eq!(dual_after_stopped(method, &[0]), 8.0, "{method:?}");
+        assert_eq!(dual_after_stopped(method, &[0, 1]), 8.0, "{method:?}");
+    }
+}
