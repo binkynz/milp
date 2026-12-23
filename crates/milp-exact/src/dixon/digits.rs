@@ -2,9 +2,10 @@
 //!
 //! Supports p-adic lifting following John D. Dixon (1982), "Exact solution of linear equations
 //! using p-adic expansions", Numerische Mathematik 40(1):137-141, with stack-buffered 64-digit
-//! leaves and 4-way output-blocked multiplication modulo 61-bit primes `P_1 = 2^61 - 1` and
-//! `P_2 = 2^61 - 31`.
+//! leaves, division-free radix-`2^61` `eval_slice` leaves up to 512 digits, and 4-way output-blocked
+//! multiplication modulo 61-bit primes `P_1 = 2^61 - 1` and `P_2 = 2^61 - 31`.
 
+mod horner;
 pub(super) mod karatsuba;
 
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
@@ -366,6 +367,9 @@ fn eval_slice_range<P: modular::PrimeSpec>(
     }
     if len <= EVAL_LEAF {
         return eval_slice_leaf::<P>(digits);
+    }
+    if len <= horner::LEAF {
+        return horner::eval::<P>(digits);
     }
 
     let bit = (usize::BITS - 1 - (len - 1).leading_zeros()) as usize;
