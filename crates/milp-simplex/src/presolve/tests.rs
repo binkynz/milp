@@ -2116,3 +2116,46 @@ fn col_cost_reports_out_of_bounds_instead_of_zero() {
         Some(fault)
     );
 }
+
+#[test]
+fn substitutions_report_a_missing_objective_offset_instead_of_zero() {
+    let mut b = builder::Builder::new();
+    let free = b
+        .steered(fixture::bounds(-100, 100), column::Steering::BOTH)
+        .unwrap();
+    let x = b.column(fixture::bounds(0, 5)).unwrap();
+    // free + x == 6
+    b.row(fixture::terms([(free, 1), (x, 1)]), row::Range::Equal(6))
+        .unwrap();
+    let (b, _) = b
+        .objectives([
+            fixture::terms([(free, 2), (x, 3)]),
+            fixture::terms([(free, 1), (x, -1)]),
+        ])
+        .unwrap();
+    let model = b.build();
+    let config = presolve::PresolveConfig::default();
+    let mut clock = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+    let mut intact = presolve::working::Working::from_model(&model);
+    assert!(intact.eliminate_free_col_singletons().is_ok());
+    assert_eq!(intact.stats.columns.free_col_singletons, 1);
+    assert_eq!(intact.obj_offset_at(0), Ok(12));
+    assert_eq!(intact.obj_offset_at(1), Ok(6));
+
+    let broken = || {
+        let mut working = presolve::working::Working::from_model(&model);
+        working.extra_offsets.clear();
+        working
+    };
+    let fault = broken().obj_offset_at(1).unwrap_err();
+    assert_eq!(fault.at(), "working::obj_offset_at");
+    assert_eq!(broken().eliminate_free_col_singletons(), Err(fault));
+    assert_eq!(
+        broken()
+            .aggregate_equalities(config, None, &mut clock)
+            .err(),
+        Some(fault)
+    );
+    assert_eq!(broken().run(config, None, &mut clock).err(), Some(fault));
+}

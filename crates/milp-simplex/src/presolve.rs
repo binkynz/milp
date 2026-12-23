@@ -69,7 +69,8 @@ pub enum Outcome {
     Infeasible,
     /// Cooperative cancellation was requested via `cancel`.
     Cancelled,
-    /// An internal presolve invariant failed; the model is still to be solved as given.
+    /// An internal presolve invariant failed; callers must propagate the error, never fall back to
+    /// solving the unpresolved model.
     Fault(session::InvariantError),
 }
 

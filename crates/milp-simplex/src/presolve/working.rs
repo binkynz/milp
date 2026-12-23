@@ -154,6 +154,19 @@ impl Working {
     }
 
     #[inline]
+    pub(super) fn obj_offset_at(&self, obj_idx: usize) -> Result<i128, session::InvariantError> {
+        if obj_idx == 0 {
+            return Ok(self.obj_offset);
+        }
+        self.extra_offsets
+            .get(obj_idx - 1)
+            .copied()
+            .ok_or(session::InvariantError {
+                at: "working::obj_offset_at",
+            })
+    }
+
+    #[inline]
     pub(super) fn set_col_cost(&mut self, obj_idx: usize, col_idx: usize, value: i128) {
         if obj_idx == 0 {
             if let Some(col) = self.cols.get_mut(col_idx) {

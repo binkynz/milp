@@ -463,11 +463,7 @@ impl working::Working {
                 return Ok(false);
             }
             let scale = col_cost / a_i128;
-            let cur_offset = if obj_idx == 0 {
-                self.obj_offset
-            } else {
-                self.extra_offsets.get(obj_idx - 1).copied().unwrap_or(0)
-            };
+            let cur_offset = self.obj_offset_at(obj_idx)?;
             let Some(new_offset) = scale
                 .checked_mul(i128::from(rhs))
                 .and_then(|term| cur_offset.checked_add(term))
