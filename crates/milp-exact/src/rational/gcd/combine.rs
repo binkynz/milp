@@ -309,12 +309,29 @@ fn fused_sub_mul_wide(args: &WideArgs<'_>, out: &mut [u64]) -> usize {
     pos
 }
 
+/// Writes the low words of `x * kx - y * ky` over the common length into `out`, returning the
+/// signed high carry.
+///
+/// Requires `x.len() == y.len() == out.len()` and `kx, ky < 2^63`. Keeping one row per loop lets
+/// both coefficients and all slice pointers stay in registers without spilling.
+#[inline(never)]
+fn sub_mul_row(x: &[u64], y: &[u64], kx: u64, ky: u64, out: &mut [u64]) -> i64 {
+    debug_assert_eq!(x.len(), y.len());
+    debug_assert_eq!(x.len(), out.len());
+    let kx_u = u128::from(kx);
+    let ky_u = u128::from(ky);
+    let mut carry = 0_i128;
+    for ((&xi, &yi), dst) in x.iter().zip(y).zip(out.iter_mut()) {
+        let acc = (u128::from(xi) * kx_u) as i128 - (u128::from(yi) * ky_u) as i128 + carry;
+        *dst = acc as u64;
+        carry = acc >> 64;
+    }
+    carry as i64
+}
+
 /// Writes the low words of `x * k[0] - y * k[1]` and `y * k[2] - x * k[3]` over the common length
 /// into `out_x` and `out_y`, returning both signed carries.
-///
-/// Requires `x.len() == y.len() == out_x.len() == out_y.len()` and every `k[j] < 2^63`.
-/// Kept out of line and unrolled by two so the four coefficients stay in registers.
-#[inline(never)]
+#[inline]
 fn cross_rows(
     x: &[u64],
     y: &[u64],
@@ -322,44 +339,10 @@ fn cross_rows(
     out_x: &mut [u64],
     out_y: &mut [u64],
 ) -> (i64, i64) {
-    debug_assert_eq!(x.len(), y.len());
-    debug_assert_eq!(x.len(), out_x.len());
-    debug_assert_eq!(x.len(), out_y.len());
-    let [k0, k1, k2, k3] = k.map(u128::from);
-    let mut carry_x = 0_i128;
-    let mut carry_y = 0_i128;
-    let mut step = |xi: u64, yi: u64, dx: &mut u64, dy: &mut u64| {
-        let x_u = u128::from(xi);
-        let y_u = u128::from(yi);
-        let acc_x = (x_u * k0) as i128 - (y_u * k1) as i128 + carry_x;
-        let acc_y = (y_u * k2) as i128 - (x_u * k3) as i128 + carry_y;
-        *dx = acc_x as u64;
-        *dy = acc_y as u64;
-        carry_x = acc_x >> 64;
-        carry_y = acc_y >> 64;
-    };
-    let (x_pairs, x_rest) = x.as_chunks::<2>();
-    let (y_pairs, y_rest) = y.as_chunks::<2>();
-    let (ox_pairs, ox_rest) = out_x.as_chunks_mut::<2>();
-    let (oy_pairs, oy_rest) = out_y.as_chunks_mut::<2>();
-    for ((([x0, x1], [y0, y1]), [dx0, dx1]), [dy0, dy1]) in x_pairs
-        .iter()
-        .zip(y_pairs)
-        .zip(ox_pairs.iter_mut())
-        .zip(oy_pairs.iter_mut())
-    {
-        step(*x0, *y0, dx0, dy0);
-        step(*x1, *y1, dx1, dy1);
-    }
-    for (((&xi, &yi), dx), dy) in x_rest
-        .iter()
-        .zip(y_rest)
-        .zip(ox_rest.iter_mut())
-        .zip(oy_rest.iter_mut())
-    {
-        step(xi, yi, dx, dy);
-    }
-    (carry_x as i64, carry_y as i64)
+    let [k0, k1, k2, k3] = k;
+    let cx = sub_mul_row(x, y, k0, k1, out_x);
+    let cy = sub_mul_row(y, x, k2, k3, out_y);
+    (cx, cy)
 }
 
 /// Writes both rows of `m` applied to `(a, b)` into `na` and `nb` as magnitudes, returning their

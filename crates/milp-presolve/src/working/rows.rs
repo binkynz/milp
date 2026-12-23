@@ -132,14 +132,14 @@ impl working::Working {
 
     /// Replaces linear row terms in place while preserving sorted incidence links and exact `live_nnz`.
     pub fn replace_row_terms(&mut self, r_idx: usize, new_terms: Vec<(u32, i64)>) {
-        let Some((was_live, old_len)) = self.form.rows.get_mut(r_idx).map(|r| {
-            let old_len = r.terms.len();
-            r.terms = new_terms;
-            (r.live, old_len)
+        let Some((was_live, old_terms, new_len)) = self.form.rows.get_mut(r_idx).map(|r| {
+            let new_len = new_terms.len();
+            let old_terms = std::mem::replace(&mut r.terms, new_terms);
+            (r.live, old_terms, new_len)
         }) else {
             return;
         };
-        let new_len = self.form.rows.get(r_idx).map_or(0, |r| r.terms.len());
+        let old_len = old_terms.len();
         if was_live {
             self.form.live_nnz = self
                 .form
@@ -147,9 +147,36 @@ impl working::Working {
                 .saturating_sub(old_len)
                 .saturating_add(new_len);
         }
-        if let Some(terms) = self.form.rows.get(r_idx).map(|r| &r.terms) {
-            for &(slot, _) in terms {
-                insert_row_inc(&mut self.inc.row_inc, slot, r_idx);
+        if let Some(terms) = self.form.rows.get(r_idx).map(|r| r.terms.as_slice()) {
+            let old_sorted = old_terms.windows(2).all(|w| match (w.first(), w.get(1)) {
+                (Some(&(a, _)), Some(&(b, _))) => a < b,
+                _ => true,
+            });
+            let new_sorted = terms.windows(2).all(|w| match (w.first(), w.get(1)) {
+                (Some(&(a, _)), Some(&(b, _))) => a < b,
+                _ => true,
+            });
+            if old_sorted && new_sorted {
+                // Fast path: skip `row_inc` binary searches for slots already present in `old_terms`.
+                let mut oi = 0_usize;
+                for &(slot, _) in terms {
+                    while let Some(&(old_slot, _)) = old_terms.get(oi) {
+                        if old_slot < slot {
+                            oi += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if old_terms.get(oi).is_some_and(|&(o, _)| o == slot) {
+                        oi += 1;
+                        continue;
+                    }
+                    insert_row_inc(&mut self.inc.row_inc, slot, r_idx);
+                }
+            } else {
+                for &(slot, _) in terms {
+                    insert_row_inc(&mut self.inc.row_inc, slot, r_idx);
+                }
             }
         }
         self.mark_row_dirty(r_idx);

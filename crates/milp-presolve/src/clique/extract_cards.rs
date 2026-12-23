@@ -1,7 +1,6 @@
 //! Knapsack and cardinality clique extraction and subsumption checks.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem};
 use milp_model::kernel;
@@ -236,39 +235,52 @@ pub(super) fn extract_cardinality_cliques(
     }
 }
 
+pub(super) fn literal_mask(members: &[kernel::structure::BinaryLiteral]) -> u64 {
+    let mut mask = 0_u64;
+    for &lit in members {
+        mask |= 1_u64 << (fix::literal_node_id(lit) & 63);
+    }
+    mask
+}
+
 pub(super) fn find_subsuming_clique(
     members: &[kernel::structure::BinaryLiteral],
-    kept: &[(
-        Vec<kernel::structure::BinaryLiteral>,
-        kernel::structure::CliqueSense,
-        Option<problem::constraint::Id>,
-    )],
-    lit_to_kept: &BTreeMap<u32, Vec<usize>>,
+    cand_mask: u64,
+    kept: &[kernel::structure::CliqueRecord],
+    kept_masks: &[u64],
+    lit_to_kept: &[Vec<usize>],
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<usize> {
     let mut best_list: Option<&[usize]> = None;
     for &lit in members {
-        let list = lit_to_kept.get(&fix::literal_node_id(lit))?;
+        let list = lit_to_kept.get(fix::literal_node_id(lit) as usize)?;
+        if list.is_empty() {
+            return None;
+        }
         if best_list.is_none_or(|cur| list.len() < cur.len()) {
             best_list = Some(list.as_slice());
         }
     }
     let candidates = best_list?;
+    let charge = u64::try_from(members.len().div_ceil(8)).unwrap_or(1);
     for &k_idx in candidates {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return None;
         }
-        let Some((sup, _, _)) = kept.get(k_idx) else {
+        let Some(rec) = kept.get(k_idx) else {
             continue;
         };
+        let sup = &rec.members;
         if sup.len() < members.len() {
             continue;
         }
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(members.len().div_ceil(8)).unwrap_or(1),
-        );
+        clock.record(clock::CounterFamily::Detection, charge);
+        if let Some(&sup_mask) = kept_masks.get(k_idx)
+            && (cand_mask & !sup_mask) != 0
+        {
+            continue;
+        }
         if is_sorted_subset(members, sup) {
             return Some(sup.len());
         }

@@ -19,7 +19,7 @@
 //! - Vašek Chvátal and Peter L. Hammer (1977). Aggregation of inequalities in integer
 //!   programming. Annals of Discrete Mathematics 1:145-162.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use milp_core::{clock, domain, problem, space};
 use milp_model::kernel;
@@ -64,11 +64,6 @@ pub struct CliqueAnalysis {
 /// Extracts deduplicated cliques from `ws` without mutating `ws` or `cover`/`gubs`.
 struct ExtractedCliques {
     cliques: kernel::structure::CliqueTable,
-    kept_cliques: Vec<(
-        Vec<kernel::structure::BinaryLiteral>,
-        kernel::structure::CliqueSense,
-        Option<problem::constraint::Id>,
-    )>,
     gubs: kernel::structure::GubTable,
     cover: cover_index::CoverIndex,
     retired_rows: Vec<usize>,
@@ -88,6 +83,14 @@ fn extract_dedup_cliques(
 
     extract::extract_linear_cliques(ws, &mut raw_cliques, &mut cover, cancel, clock);
     extract_cards::extract_cardinality_cliques(ws, &mut raw_cliques, cancel, clock);
+    if raw_cliques.is_empty() {
+        return ExtractedCliques {
+            cliques,
+            gubs,
+            cover,
+            retired_rows: Vec::new(),
+        };
+    }
 
     // Subsumption filter: keep maximal packing/partitioning cliques deterministically,
     // breaking same-length ties in favor of `ExactlyOne` over `AtMostOne`.
@@ -102,12 +105,9 @@ fn extract_dedup_cliques(
             })
             .then_with(|| a.members.cmp(&b.members))
     });
-    let mut kept_cliques: Vec<(
-        Vec<kernel::structure::BinaryLiteral>,
-        kernel::structure::CliqueSense,
-        Option<problem::constraint::Id>,
-    )> = Vec::new();
-    let mut lit_to_kept: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let lit_count = ws.cols.boxes.len().saturating_mul(2);
+    let mut lit_to_kept: Vec<Vec<usize>> = vec![Vec::new(); lit_count];
+    let mut kept_masks: Vec<u64> = Vec::new();
     let mut retired_rows: Vec<usize> = Vec::new();
 
     for cand in raw_cliques {
@@ -117,9 +117,12 @@ fn extract_dedup_cliques(
         if cand.members.len() < 2 {
             continue;
         }
+        let cand_mask = extract_cards::literal_mask(&cand.members);
         if let Some(subsuming_len) = extract_cards::find_subsuming_clique(
             &cand.members,
-            &kept_cliques,
+            cand_mask,
+            cliques.records(),
+            &kept_masks,
             &lit_to_kept,
             cancel,
             clock,
@@ -139,36 +142,39 @@ fn extract_dedup_cliques(
             }
         }
         let cid_opt = cand.orig_id;
+        let sense = cand.sense;
+        let family = cand.family;
+        let first_col = cand.members.first().map(|m| m.column);
         let rec = kernel::structure::CliqueRecord {
-            members: cand.members.clone(),
-            sense: cand.sense,
+            members: cand.members,
+            sense,
             support: cid_opt,
             validity: root_val,
         };
         let clique_idx = cliques.insert(rec);
-        cover.register(clique_idx, &cand.members, cand.family);
-        for &m in &cand.members {
-            lit_to_kept
-                .entry(fix::literal_node_id(m))
-                .or_default()
-                .push(kept_cliques.len());
+        if let Some(inserted) = cliques.records().get(clique_idx) {
+            cover.register(clique_idx, &inserted.members, family);
+            for &m in &inserted.members {
+                if let Some(list) = lit_to_kept.get_mut(fix::literal_node_id(m) as usize) {
+                    list.push(clique_idx);
+                }
+            }
         }
-        if matches!(cand.sense, kernel::structure::CliqueSense::ExactlyOne)
-            && let Some(first) = cand.members.first()
+        kept_masks.push(cand_mask);
+        if matches!(sense, kernel::structure::CliqueSense::ExactlyOne)
+            && let Some(target) = first_col
         {
             gubs.insert(kernel::structure::GubLink {
-                target: first.column,
+                target,
                 clique_index: kernel::structure::CliqueId::new(clique_idx),
                 support: cid_opt,
                 validity: root_val,
             });
         }
-        kept_cliques.push((cand.members, cand.sense, cand.orig_id));
     }
 
     ExtractedCliques {
         cliques,
-        kept_cliques,
         gubs,
         cover,
         retired_rows,
@@ -186,7 +192,6 @@ pub(super) fn run(
     let can_retire_rows = !matches!(acceptance, space::Acceptance::Refusing);
     let ExtractedCliques {
         cliques,
-        kept_cliques,
         gubs,
         mut cover,
         retired_rows,
@@ -217,7 +222,7 @@ pub(super) fn run(
         .log
         .counts
         .cliques_extracted
-        .saturating_add(kept_cliques.len());
+        .saturating_add(cliques.records().len());
 
     cover.seal(clock);
 
@@ -227,7 +232,10 @@ pub(super) fn run(
     let mut seen_imps: BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)> = BTreeSet::new();
     let lit_count = ws.cols.boxes.len().saturating_mul(2);
     let mut next_aux_node = u32::try_from(lit_count).unwrap_or(u32::MAX);
-    for (members, sense, orig_id) in &kept_cliques {
+    for rec in cliques.records() {
+        let members = &rec.members;
+        let sense = rec.sense;
+        let orig_id = rec.support;
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
@@ -250,7 +258,7 @@ pub(super) fn run(
                 kernel::structure::ImplicationEdge {
                     trigger: cover_index::binary_lit_to_trail(lit_a),
                     implied: cover_index::binary_lit_to_trail(fix::negated_literal(lit_b)),
-                    support: *orig_id,
+                    support: orig_id,
                     validity: root_val,
                 },
             );
@@ -260,7 +268,7 @@ pub(super) fn run(
                 kernel::structure::ImplicationEdge {
                     trigger: cover_index::binary_lit_to_trail(lit_b),
                     implied: cover_index::binary_lit_to_trail(fix::negated_literal(lit_a)),
-                    support: *orig_id,
+                    support: orig_id,
                     validity: root_val,
                 },
             );
@@ -273,7 +281,7 @@ pub(super) fn run(
                     kernel::structure::ImplicationEdge {
                         trigger: cover_index::binary_lit_to_trail(fix::negated_literal(lit_a)),
                         implied: cover_index::binary_lit_to_trail(lit_b),
-                        support: *orig_id,
+                        support: orig_id,
                         validity: root_val,
                     },
                 );
@@ -283,7 +291,7 @@ pub(super) fn run(
                     kernel::structure::ImplicationEdge {
                         trigger: cover_index::binary_lit_to_trail(fix::negated_literal(lit_b)),
                         implied: cover_index::binary_lit_to_trail(lit_a),
-                        support: *orig_id,
+                        support: orig_id,
                         validity: root_val,
                     },
                 );

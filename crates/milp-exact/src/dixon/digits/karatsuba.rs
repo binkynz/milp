@@ -62,7 +62,7 @@ pub(crate) fn mul_mod_pk_le_into<P: modular::PrimeSpec>(
         out.fill(0);
         return;
     }
-    if rhs.len() <= KARA_LEAF || k < 2 * KARA_LEAF {
+    if rhs.len() <= KARA_LEAF || k <= KARA_LEAF {
         schoolbook_base_p_le::<P>(lhs, rhs, out);
         return;
     }
@@ -96,7 +96,7 @@ fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
         out.fill(0);
         return;
     }
-    if rhs.len() <= KARA_LEAF || k < 2 * KARA_LEAF {
+    if rhs.len() <= KARA_LEAF || k <= KARA_LEAF {
         schoolbook_base_p_le::<P>(lhs, rhs, out);
         return;
     }
