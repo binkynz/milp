@@ -2081,3 +2081,38 @@ fn a_cost_missing_from_a_later_objective_is_an_invariant_error() {
     let ran = working.run(presolve::PresolveConfig::default(), None, &mut clock);
     assert_eq!(ran.err(), Some(fault));
 }
+
+#[test]
+fn col_cost_reports_out_of_bounds_instead_of_zero() {
+    let mut b = builder::Builder::new();
+    let x = b.column(fixture::bounds(0, 10)).unwrap();
+    let y = b.column(fixture::bounds(0, 10)).unwrap();
+    b.row(fixture::terms([(x, 1)]), row::Range::AtMost(5))
+        .unwrap();
+    let (b, _) = b
+        .objectives([fixture::terms([(x, 2)]), fixture::terms([(y, -3)])])
+        .unwrap();
+    let model = b.build();
+
+    let mut working = presolve::working::Working::from_model(&model);
+    assert_eq!(working.col_cost(0, 0), Ok(2));
+    assert_eq!(working.col_cost(1, 1), Ok(-3));
+    assert_eq!(
+        working.col_cost(0, 2).unwrap_err().at(),
+        "working::col_cost"
+    );
+    assert_eq!(
+        working.col_cost(2, 0).unwrap_err().at(),
+        "working::col_cost"
+    );
+
+    working.extra_costs.first_mut().unwrap().truncate(1);
+    let fault = working.col_cost(1, 1).unwrap_err();
+    assert_eq!(fault.at(), "working::col_cost");
+    assert_eq!(working.reduce_objective_gcd(), Err(fault));
+    assert_eq!(working.try_fix_var(1, 0, None).err(), Some(fault));
+    assert_eq!(
+        working.into_presolved(&model).transpose().err(),
+        Some(fault)
+    );
+}

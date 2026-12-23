@@ -317,11 +317,10 @@ impl Ray {
         };
         // Exact edge extraction never consumes search budget ticks.
         let mut allowance = kernel::LARGEST;
-        let Some(solved) = kernel::solve(
-            &equations,
-            basic_count,
-            (&mut allowance, &mut effort::Effort::default()),
-        ) else {
+        let mut effort = effort::Effort::default();
+        let solved = kernel::solve(&equations, basic_count, (&mut allowance, &mut effort));
+        effort.sound()?;
+        let Some(solved) = solved else {
             return Ok(None);
         };
         let mut values: Vec<(u32, integer::Fraction<wide::Wide>)> = basic

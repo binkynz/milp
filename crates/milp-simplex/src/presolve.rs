@@ -297,8 +297,8 @@ pub fn presolve_with_clock(
         return Outcome::Presolved(Box::new(unchanged(model)));
     }
 
-    match working.into_presolved(model) {
-        Some(presolved) => {
+    match working.into_presolved(model).transpose() {
+        Ok(Some(presolved)) => {
             let emit_ops = presolved
                 .model()
                 .nonzeros()
@@ -307,7 +307,8 @@ pub fn presolve_with_clock(
             clock.record(clock::CounterFamily::Scan, emit_ops);
             Outcome::Presolved(Box::new(presolved))
         }
-        None => Outcome::Presolved(Box::new(unchanged(model))),
+        Ok(None) => Outcome::Presolved(Box::new(unchanged(model))),
+        Err(fault) => Outcome::Fault(fault),
     }
 }
 

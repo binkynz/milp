@@ -7,6 +7,7 @@
 
 use crate::model::{column, row, term};
 use crate::presolve::{self, working};
+use crate::session;
 
 /// Precomputed total activity bounds and side-freedom counts for a single linear row.
 pub(super) struct RowActivitySummary {
@@ -179,7 +180,7 @@ impl RowActivitySummary {
 }
 
 impl working::Working {
-    pub(super) fn eliminate_free_col_singletons(&mut self) -> u64 {
+    pub(super) fn eliminate_free_col_singletons(&mut self) -> Result<u64, session::InvariantError> {
         let mut scanned = 0_u64;
         let coeff_limit = i128::from(term::Coefficient::LIMIT);
         for c_idx in 0..self.cols.len() {
@@ -238,18 +239,20 @@ impl working::Working {
                 rhs,
                 presolve::RowRestSide::Lower,
                 coeff_limit,
-            ) {
+            )? {
                 continue;
             }
             self.stats.columns.free_col_singletons =
                 self.stats.columns.free_col_singletons.saturating_add(1);
         }
-        scanned
+        Ok(scanned)
     }
 
-    pub(super) fn eliminate_inequality_col_singletons(&mut self) -> u64 {
+    pub(super) fn eliminate_inequality_col_singletons(
+        &mut self,
+    ) -> Result<u64, session::InvariantError> {
         if !self.is_single_objective() {
-            return 0;
+            return Ok(0);
         }
         let mut scanned = 0_u64;
         let coeff_limit = i128::from(term::Coefficient::LIMIT);
@@ -352,7 +355,7 @@ impl working::Working {
                         rhs,
                         row_side,
                         coeff_limit,
-                    )
+                    )?
                 {
                     self.stats.columns.dual_col_singletons =
                         self.stats.columns.dual_col_singletons.saturating_add(1);
@@ -407,14 +410,14 @@ impl working::Working {
                         rhs,
                         row_side,
                         coeff_limit,
-                    )
+                    )?
                 {
                     self.stats.columns.dual_col_singletons =
                         self.stats.columns.dual_col_singletons.saturating_add(1);
                 }
             }
         }
-        scanned
+        Ok(scanned)
     }
 
     fn sole_live_row_for_col(&self, c_idx: usize, c_u32: u32) -> (Option<u32>, u64) {
@@ -446,18 +449,18 @@ impl working::Working {
         rhs: i64,
         row_side: presolve::RowRestSide,
         coeff_limit: i128,
-    ) -> bool {
+    ) -> Result<bool, session::InvariantError> {
         let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
-            return false;
+            return Ok(false);
         };
         let a_i128 = i128::from(a_col);
         let num_objs = self.num_objectives();
         let mut obj_scales = Vec::with_capacity(num_objs);
         let mut obj_new_offsets = Vec::with_capacity(num_objs);
         for obj_idx in 0..num_objs {
-            let col_cost = self.col_cost(obj_idx, c_u32 as usize);
+            let col_cost = self.col_cost(obj_idx, c_u32 as usize)?;
             if col_cost % a_i128 != 0 {
-                return false;
+                return Ok(false);
             }
             let scale = col_cost / a_i128;
             let cur_offset = if obj_idx == 0 {
@@ -469,7 +472,7 @@ impl working::Working {
                 .checked_mul(i128::from(rhs))
                 .and_then(|term| cur_offset.checked_add(term))
             else {
-                return false;
+                return Ok(false);
             };
             obj_scales.push(scale);
             obj_new_offsets.push(new_offset);
@@ -482,24 +485,24 @@ impl working::Working {
                 continue;
             }
             let Some(k_col) = self.cols.get(k as usize) else {
-                return false;
+                return Ok(false);
             };
             if !k_col.status.is_alive() {
                 continue;
             }
             let Ok(coeff_k) = term::Coefficient::try_from(a_k) else {
-                return false;
+                return Ok(false);
             };
             for (obj_idx, &scale) in obj_scales.iter().enumerate() {
-                let k_cost = self.col_cost(obj_idx, k as usize);
+                let k_cost = self.col_cost(obj_idx, k as usize)?;
                 let Some(new_c) = scale
                     .checked_mul(i128::from(a_k))
                     .and_then(|sub| k_cost.checked_sub(sub))
                 else {
-                    return false;
+                    return Ok(false);
                 };
                 if new_c.abs() > coeff_limit {
-                    return false;
+                    return Ok(false);
                 }
                 if new_c != k_cost {
                     cost_updates.push((obj_idx, k as usize, new_c));
@@ -530,7 +533,7 @@ impl working::Working {
         self.steps.push(build_substitution_reduction(
             c_u32, r_u32, row_side, a_col, rhs, terms,
         ));
-        true
+        Ok(true)
     }
 }
 

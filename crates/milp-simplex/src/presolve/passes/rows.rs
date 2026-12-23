@@ -4,9 +4,12 @@ use milp_core::clock;
 
 use crate::model::column;
 use crate::presolve::{aggregate, working};
+use crate::session;
 
 impl working::Working {
-    pub(in crate::presolve) fn process_rows(&mut self) -> (working::WorkingStatus, u64) {
+    pub(in crate::presolve) fn process_rows(
+        &mut self,
+    ) -> Result<(working::WorkingStatus, u64), session::InvariantError> {
         let mut scanned = 0_u64;
         let mut forcing_scratch: Vec<(u32, i64)> = Vec::new();
         for r_idx in 0..self.rows.len() {
@@ -41,7 +44,7 @@ impl working::Working {
 
             if entry_len == 0 {
                 if row_lo.is_some_and(|lo| lo > 0) || row_hi.is_some_and(|hi| hi < 0) {
-                    return (working::WorkingStatus::Infeasible, scanned);
+                    return Ok((working::WorkingStatus::Infeasible, scanned));
                 }
                 if let Some(row) = self.rows.get_mut(r_idx) {
                     row.status = working::EntityStatus::Eliminated;
@@ -53,7 +56,7 @@ impl working::Working {
             if let (Some(lo), Some(hi)) = (row_lo, row_hi)
                 && lo > hi
             {
-                return (working::WorkingStatus::Infeasible, scanned);
+                return Ok((working::WorkingStatus::Infeasible, scanned));
             }
 
             if row_lo.is_none() && row_hi.is_none() {
@@ -66,9 +69,9 @@ impl working::Working {
                 if let Some((col_idx, coeff)) = singleton
                     && coeff != 0
                 {
-                    match self.try_singleton_row(r_idx, col_idx, coeff, row_lo, row_hi) {
+                    match self.try_singleton_row(r_idx, col_idx, coeff, row_lo, row_hi)? {
                         working::SingletonOutcome::Infeasible => {
-                            return (working::WorkingStatus::Infeasible, scanned);
+                            return Ok((working::WorkingStatus::Infeasible, scanned));
                         }
                         working::SingletonOutcome::Eliminated | working::SingletonOutcome::Kept => {
                         }
@@ -83,7 +86,7 @@ impl working::Working {
                     || act.lower_freedom.is_bounded()
                         && row_hi.is_some_and(|hi| act.min > i128::from(hi))
                 {
-                    return (working::WorkingStatus::Infeasible, scanned);
+                    return Ok((working::WorkingStatus::Infeasible, scanned));
                 }
                 let lo_redundant = row_lo
                     .is_none_or(|lo| act.lower_freedom.is_bounded() && act.min >= i128::from(lo));
@@ -112,7 +115,7 @@ impl working::Working {
                         };
                         let pick_upper = (forced_max && a > 0) || (forced_min && a < 0);
                         let target = if pick_upper { col.upper } else { col.lower };
-                        if self.try_fix_var(c_u32, target, None) == super::FixOutcome::Skipped {
+                        if self.try_fix_var(c_u32, target, None)? == super::FixOutcome::Skipped {
                             all_fixed = false;
                         }
                     }
@@ -124,7 +127,7 @@ impl working::Working {
                 }
             }
         }
-        (working::WorkingStatus::Ready, scanned)
+        Ok((working::WorkingStatus::Ready, scanned))
     }
 
     fn try_singleton_row(
@@ -134,7 +137,7 @@ impl working::Working {
         coeff: i64,
         row_lo: Option<i64>,
         row_hi: Option<i64>,
-    ) -> working::SingletonOutcome {
+    ) -> Result<working::SingletonOutcome, session::InvariantError> {
         let a = i128::from(coeff);
         let div_exact = |side: i64| -> working::BoundUpdate<i64> {
             let v = i128::from(side);
@@ -159,7 +162,7 @@ impl working::Working {
             Some(side) => match div_exact(side) {
                 working::BoundUpdate::Finite(q) => Some(q),
                 working::BoundUpdate::Unbounded => None,
-                working::BoundUpdate::Rejected => return working::SingletonOutcome::Kept,
+                working::BoundUpdate::Rejected => return Ok(working::SingletonOutcome::Kept),
             },
             None => None,
         };
@@ -167,13 +170,13 @@ impl working::Working {
             Some(side) => match div_exact(side) {
                 working::BoundUpdate::Finite(q) => Some(q),
                 working::BoundUpdate::Unbounded => None,
-                working::BoundUpdate::Rejected => return working::SingletonOutcome::Kept,
+                working::BoundUpdate::Rejected => return Ok(working::SingletonOutcome::Kept),
             },
             None => None,
         };
 
         let Some(col) = self.cols.get_mut(col_idx as usize) else {
-            return working::SingletonOutcome::Kept;
+            return Ok(working::SingletonOutcome::Kept);
         };
         let mut updated = *col;
         if let Some(lo) = cand_lo {
@@ -196,10 +199,10 @@ impl working::Working {
             && !updated.steering.upper.is_steering()
             && updated.lower > updated.upper
         {
-            return working::SingletonOutcome::Infeasible;
+            return Ok(working::SingletonOutcome::Infeasible);
         }
         if aggregate::keep_steered_strict(&mut updated) == working::StrictBounds::Infeasible {
-            return working::SingletonOutcome::Kept;
+            return Ok(working::SingletonOutcome::Kept);
         }
         *col = updated;
 
@@ -210,9 +213,9 @@ impl working::Working {
         self.eliminate_row(r_idx);
         self.stats.rows.singleton_rows = self.stats.rows.singleton_rows.saturating_add(1);
         if let Some(val) = fixed_val {
-            let _ = self.try_fix_var(col_idx, val, None);
+            let _ = self.try_fix_var(col_idx, val, None)?;
         }
-        working::SingletonOutcome::Eliminated
+        Ok(working::SingletonOutcome::Eliminated)
     }
 
     pub(in crate::presolve) fn propagate_activity_bounds(
@@ -220,7 +223,7 @@ impl working::Working {
         max_passes: u32,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> working::WorkingStatus {
+    ) -> Result<working::WorkingStatus, session::InvariantError> {
         let div_floor_i128 = |num: i128, den: i128| -> Option<i128> {
             let q = num.checked_div(den)?;
             let r = num.checked_rem(den)?;
@@ -238,7 +241,7 @@ impl working::Working {
         let mut settled = vec![false; self.rows.len()];
         for _pass in 0..max_passes {
             if clock::CancelToken::any_cancelled(cancel) {
-                return working::WorkingStatus::Cancelled;
+                return Ok(working::WorkingStatus::Cancelled);
             }
             if clock.is_frame_expired() {
                 break;
@@ -394,7 +397,7 @@ impl working::Working {
                                     .is_some_and(|max_term| rem > max_term)
                             {
                                 clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return working::WorkingStatus::Infeasible;
+                                return Ok(working::WorkingStatus::Infeasible);
                             }
                             if !col.steering.lower.is_steering()
                                 && floor_exceeds(rem, a_i128, col.lower)
@@ -416,7 +419,7 @@ impl working::Working {
                                     .is_some_and(|max_term| rem > max_term)
                             {
                                 clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return working::WorkingStatus::Infeasible;
+                                return Ok(working::WorkingStatus::Infeasible);
                             }
                             if !col.steering.upper.is_steering()
                                 && let Some(neg_rem) = rem.checked_neg()
@@ -436,7 +439,7 @@ impl working::Working {
                                 && updated.lower > updated.upper
                             {
                                 clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return working::WorkingStatus::Infeasible;
+                                return Ok(working::WorkingStatus::Infeasible);
                             }
                             if aggregate::keep_steered_strict(&mut updated)
                                 == working::StrictBounds::Infeasible
@@ -458,7 +461,7 @@ impl working::Working {
                                 && !updated.steering.upper.is_steering()
                                 && updated.lower == updated.upper
                             {
-                                let _ = self.try_fix_var(c_u32, updated.lower, None);
+                                let _ = self.try_fix_var(c_u32, updated.lower, None)?;
                             }
                         }
                     }
@@ -507,7 +510,7 @@ impl working::Working {
                                     .is_some_and(|min_term| rem < min_term)
                             {
                                 clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return working::WorkingStatus::Infeasible;
+                                return Ok(working::WorkingStatus::Infeasible);
                             }
                             if !col.steering.upper.is_steering()
                                 && ceil_undercuts(rem, a_i128, col.upper)
@@ -529,7 +532,7 @@ impl working::Working {
                                     .is_some_and(|min_term| rem < min_term)
                             {
                                 clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return working::WorkingStatus::Infeasible;
+                                return Ok(working::WorkingStatus::Infeasible);
                             }
                             if !col.steering.lower.is_steering()
                                 && let Some(neg_rem) = rem.checked_neg()
@@ -549,7 +552,7 @@ impl working::Working {
                                 && updated.lower > updated.upper
                             {
                                 clock.record(clock::CounterFamily::Scan, pass_scan);
-                                return working::WorkingStatus::Infeasible;
+                                return Ok(working::WorkingStatus::Infeasible);
                             }
                             if aggregate::keep_steered_strict(&mut updated)
                                 == working::StrictBounds::Infeasible
@@ -571,7 +574,7 @@ impl working::Working {
                                 && !updated.steering.upper.is_steering()
                                 && updated.lower == updated.upper
                             {
-                                let _ = self.try_fix_var(c_u32, updated.lower, None);
+                                let _ = self.try_fix_var(c_u32, updated.lower, None)?;
                             }
                         }
                     }
@@ -584,7 +587,7 @@ impl working::Working {
                 break;
             }
         }
-        working::WorkingStatus::Ready
+        Ok(working::WorkingStatus::Ready)
     }
 }
 

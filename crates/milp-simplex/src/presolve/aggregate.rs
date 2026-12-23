@@ -11,6 +11,7 @@ use milp_core::clock;
 
 use crate::model::column;
 use crate::presolve::{self, singletons, working};
+use crate::session;
 
 mod pivot;
 
@@ -63,7 +64,7 @@ impl working::Working {
         config: presolve::PresolveConfig,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> working::WorkingStatus {
+    ) -> Result<working::WorkingStatus, session::InvariantError> {
         clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(self.col_deg.len()).unwrap_or(u64::MAX),
@@ -93,7 +94,7 @@ impl working::Working {
         let mut candidates: Vec<PivotCandidate> = Vec::new();
         for r_idx in 0..self.rows.len() {
             if clock::CancelToken::any_cancelled(cancel) {
-                return working::WorkingStatus::Cancelled;
+                return Ok(working::WorkingStatus::Cancelled);
             }
             clock.record(clock::CounterFamily::Scan, 1);
             if clock.is_frame_expired() {
@@ -144,11 +145,17 @@ impl working::Working {
                     continue;
                 }
                 let a_i128 = i128::from(a_e);
-                let obj_divisible = a_e.unsigned_abs() == 1
-                    || (0..num_objs).all(|obj_idx| {
-                        let cost = self.col_cost(obj_idx, e_u32 as usize);
-                        cost == 0 || cost % a_i128 == 0
-                    });
+                let mut obj_divisible = a_e.unsigned_abs() == 1;
+                if !obj_divisible {
+                    obj_divisible = true;
+                    for obj_idx in 0..num_objs {
+                        let cost = self.col_cost(obj_idx, e_u32 as usize)?;
+                        if cost != 0 && cost % a_i128 != 0 {
+                            obj_divisible = false;
+                            break;
+                        }
+                    }
+                }
                 if !obj_divisible {
                     continue;
                 }
@@ -199,7 +206,7 @@ impl working::Working {
                     remaining_fill_budget,
                     initial_max_abs,
                 };
-                match self.substitute_equality_pivot(pivot) {
+                match self.substitute_equality_pivot(pivot)? {
                     PivotOutcome::Eliminated {
                         added_nnz,
                         prop_ops,
@@ -216,12 +223,12 @@ impl working::Working {
                         }
                     }
                     PivotOutcome::Infeasible => {
-                        return working::WorkingStatus::Infeasible;
+                        return Ok(working::WorkingStatus::Infeasible);
                     }
                 }
             }
         }
-        working::WorkingStatus::Ready
+        Ok(working::WorkingStatus::Ready)
     }
 }
 

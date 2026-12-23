@@ -134,15 +134,22 @@ impl Working {
     }
 
     #[inline]
-    pub(super) fn col_cost(&self, obj_idx: usize, col_idx: usize) -> i128 {
+    pub(super) fn col_cost(
+        &self,
+        obj_idx: usize,
+        col_idx: usize,
+    ) -> Result<i128, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "working::col_cost",
+        };
         if obj_idx == 0 {
-            self.cols.get(col_idx).map_or(0, |c| c.cost)
+            self.cols.get(col_idx).map(|c| c.cost).ok_or(missing)
         } else {
             self.extra_costs
                 .get(obj_idx - 1)
                 .and_then(|row| row.get(col_idx))
                 .copied()
-                .unwrap_or(0)
+                .ok_or(missing)
         }
     }
 
@@ -249,7 +256,7 @@ impl Working {
             let before = self.stats;
             if self.pending_fixes == PendingFixes::Needed {
                 self.pending_fixes = PendingFixes::Clear;
-                let (fix_status, fix_scan) = self.fix_initially_fixed_vars();
+                let (fix_status, fix_scan) = self.fix_initially_fixed_vars()?;
                 if fix_scan > 0 {
                     clock.record(clock::CounterFamily::Scan, fix_scan);
                 }
@@ -264,7 +271,7 @@ impl Working {
                 }
             }
 
-            let (row_status, row_scan) = self.process_rows();
+            let (row_status, row_scan) = self.process_rows()?;
             if row_scan > 0 {
                 clock.record(clock::CounterFamily::Scan, row_scan);
             }
@@ -278,7 +285,7 @@ impl Working {
                 break;
             }
 
-            let free_scan = self.eliminate_free_col_singletons();
+            let free_scan = self.eliminate_free_col_singletons()?;
             if free_scan > 0 {
                 clock.record(clock::CounterFamily::Scan, free_scan);
             }
@@ -290,7 +297,7 @@ impl Working {
             }
 
             if self.is_single_objective() {
-                let ineq_scan = self.eliminate_inequality_col_singletons();
+                let ineq_scan = self.eliminate_inequality_col_singletons()?;
                 if ineq_scan > 0 {
                     clock.record(clock::CounterFamily::Scan, ineq_scan);
                 }
@@ -302,7 +309,8 @@ impl Working {
                 }
             }
 
-            let prop_status = self.propagate_activity_bounds(config.activity_passes, cancel, clock);
+            let prop_status =
+                self.propagate_activity_bounds(config.activity_passes, cancel, clock)?;
             if prop_status == WorkingStatus::Infeasible {
                 return Ok(WorkingStatus::Infeasible);
             }
@@ -334,12 +342,12 @@ impl Working {
                     clock.record(clock::CounterFamily::Scan, empty_scan);
                 }
                 if self.is_single_objective() && !clock.is_frame_expired() {
-                    let dual_scan = self.dual_fix_cols();
+                    let dual_scan = self.dual_fix_cols()?;
                     if dual_scan > 0 {
                         clock.record(clock::CounterFamily::Scan, dual_scan);
                     }
                     if !clock.is_frame_expired() {
-                        let par_scan = self.reduce_parallel_cols();
+                        let par_scan = self.reduce_parallel_cols()?;
                         if par_scan > 0 {
                             clock.record(clock::CounterFamily::Scan, par_scan);
                         }
@@ -354,7 +362,7 @@ impl Working {
                 break;
             }
 
-            let aggr_status = self.aggregate_equalities(config, cancel, clock);
+            let aggr_status = self.aggregate_equalities(config, cancel, clock)?;
             if aggr_status == WorkingStatus::Infeasible {
                 return Ok(WorkingStatus::Infeasible);
             }
@@ -369,7 +377,7 @@ impl Working {
         }
 
         if !clock.is_frame_expired() {
-            let obj_scan = self.reduce_objective_gcd();
+            let obj_scan = self.reduce_objective_gcd()?;
             if obj_scan > 0 {
                 clock.record(clock::CounterFamily::Scan, obj_scan);
             }

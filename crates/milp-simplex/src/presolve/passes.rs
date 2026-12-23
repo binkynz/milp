@@ -88,7 +88,7 @@ impl working::Working {
         scanned
     }
 
-    pub(super) fn reduce_objective_gcd(&mut self) -> u64 {
+    pub(super) fn reduce_objective_gcd(&mut self) -> Result<u64, session::InvariantError> {
         let mut scanned = 0_u64;
         let num_objs = self.num_objectives();
         for obj_idx in 0..num_objs {
@@ -98,7 +98,7 @@ impl working::Working {
                 if !col.status.is_alive() {
                     continue;
                 }
-                let cost = self.col_cost(obj_idx, c_idx);
+                let cost = self.col_cost(obj_idx, c_idx)?;
                 if cost != 0 {
                     g = integer::gcd_u128(g, cost.unsigned_abs());
                     if g == 1 {
@@ -113,18 +113,22 @@ impl working::Working {
                 continue;
             };
             let coeff_limit = i128::from(term::Coefficient::LIMIT);
-            let all_fit = self.cols.iter().enumerate().all(|(c_idx, c)| {
-                !c.status.is_alive() || {
-                    let q = self.col_cost(obj_idx, c_idx) / g_i128;
-                    q.abs() <= coeff_limit
+            let mut all_fit = true;
+            for (c_idx, c) in self.cols.iter().enumerate() {
+                if c.status.is_alive() {
+                    let q = self.col_cost(obj_idx, c_idx)? / g_i128;
+                    if q.abs() > coeff_limit {
+                        all_fit = false;
+                        break;
+                    }
                 }
-            });
+            }
             if !all_fit {
                 continue;
             }
             for c_idx in 0..self.cols.len() {
                 let alive = self.cols.get(c_idx).is_some_and(|c| c.status.is_alive());
-                let cost = self.col_cost(obj_idx, c_idx);
+                let cost = self.col_cost(obj_idx, c_idx)?;
                 if alive && cost != 0 {
                     self.set_col_cost(obj_idx, c_idx, cost / g_i128);
                 }
@@ -136,10 +140,12 @@ impl working::Working {
                 *slot = g_i128;
             }
         }
-        scanned
+        Ok(scanned)
     }
 
-    pub(super) fn fix_initially_fixed_vars(&mut self) -> (working::WorkingStatus, u64) {
+    pub(super) fn fix_initially_fixed_vars(
+        &mut self,
+    ) -> Result<(working::WorkingStatus, u64), session::InvariantError> {
         let mut scanned = 0_u64;
         for c_slot in 0..self.cols.len() {
             scanned = scanned.saturating_add(1);
@@ -156,11 +162,11 @@ impl working::Working {
             let Ok(c_u32) = u32::try_from(c_slot) else {
                 continue;
             };
-            if self.try_fix_var(c_u32, col.lower, None) == FixOutcome::Skipped {
+            if self.try_fix_var(c_u32, col.lower, None)? == FixOutcome::Skipped {
                 self.pending_fixes = working::PendingFixes::Needed;
             }
         }
-        (working::WorkingStatus::Ready, scanned)
+        Ok((working::WorkingStatus::Ready, scanned))
     }
 
     pub(super) fn try_fix_var(
@@ -168,14 +174,14 @@ impl working::Working {
         c_slot: u32,
         val: i64,
         partner: Option<u32>,
-    ) -> FixOutcome {
+    ) -> Result<FixOutcome, session::InvariantError> {
         let Some(col) = self.cols.get(c_slot as usize).copied() else {
-            return FixOutcome::Skipped;
+            return Ok(FixOutcome::Skipped);
         };
         if !col.status.is_alive() {
-            return FixOutcome::Skipped;
+            return Ok(FixOutcome::Skipped);
         }
-        let outcome = self.try_fix_var_inner(c_slot, col, val, partner);
+        let outcome = self.try_fix_var_inner(c_slot, col, val, partner)?;
         if outcome == FixOutcome::Skipped
             && !col.steering.lower.is_steering()
             && !col.steering.upper.is_steering()
@@ -183,7 +189,7 @@ impl working::Working {
         {
             self.pending_fixes = working::PendingFixes::Needed;
         }
-        outcome
+        Ok(outcome)
     }
 
     fn try_fix_var_inner(
@@ -192,33 +198,33 @@ impl working::Working {
         col: working::ColState,
         val: i64,
         partner: Option<u32>,
-    ) -> FixOutcome {
+    ) -> Result<FixOutcome, session::InvariantError> {
         if (!col.steering.lower.is_steering() && val < col.lower)
             || (!col.steering.upper.is_steering() && val > col.upper)
         {
-            return FixOutcome::Skipped;
+            return Ok(FixOutcome::Skipped);
         }
         let Some(new_offset) = col
             .cost
             .checked_mul(i128::from(val))
             .and_then(|term| self.obj_offset.checked_add(term))
         else {
-            return FixOutcome::Skipped;
+            return Ok(FixOutcome::Skipped);
         };
         let mut new_extra_offsets = Vec::with_capacity(self.extra_offsets.len());
         for (extra_idx, &offset) in self.extra_offsets.iter().enumerate() {
-            let cost = self.col_cost(extra_idx + 1, c_slot as usize);
+            let cost = self.col_cost(extra_idx + 1, c_slot as usize)?;
             let Some(next) = cost
                 .checked_mul(i128::from(val))
                 .and_then(|term| offset.checked_add(term))
             else {
-                return FixOutcome::Skipped;
+                return Ok(FixOutcome::Skipped);
             };
             new_extra_offsets.push(next);
         }
 
         let Some(row_list) = self.col_rows.get(c_slot as usize).cloned() else {
-            return FixOutcome::Skipped;
+            return Ok(FixOutcome::Skipped);
         };
         let mut updates: Vec<RowBoundShift> = Vec::new();
         for r_slot in row_list {
@@ -232,19 +238,19 @@ impl working::Working {
                 continue;
             };
             let Some(delta) = i128::from(a).checked_mul(i128::from(val)) else {
-                return FixOutcome::Skipped;
+                return Ok(FixOutcome::Skipped);
             };
             let new_lo = match row.lower {
                 None => None,
                 Some(lo) => {
                     let Some(shifted) = i128::from(lo).checked_sub(delta) else {
-                        return FixOutcome::Skipped;
+                        return Ok(FixOutcome::Skipped);
                     };
                     if delta != 0 && !column::Bounds::admits(shifted) {
-                        return FixOutcome::Skipped;
+                        return Ok(FixOutcome::Skipped);
                     }
                     let Ok(lo) = i64::try_from(shifted) else {
-                        return FixOutcome::Skipped;
+                        return Ok(FixOutcome::Skipped);
                     };
                     Some(lo)
                 }
@@ -253,13 +259,13 @@ impl working::Working {
                 None => None,
                 Some(hi) => {
                     let Some(shifted) = i128::from(hi).checked_sub(delta) else {
-                        return FixOutcome::Skipped;
+                        return Ok(FixOutcome::Skipped);
                     };
                     if delta != 0 && !column::Bounds::admits(shifted) {
-                        return FixOutcome::Skipped;
+                        return Ok(FixOutcome::Skipped);
                     }
                     let Ok(hi) = i64::try_from(shifted) else {
-                        return FixOutcome::Skipped;
+                        return Ok(FixOutcome::Skipped);
                     };
                     Some(hi)
                 }
@@ -305,7 +311,7 @@ impl working::Working {
                 self.stats.columns.fixed_vars = self.stats.columns.fixed_vars.saturating_add(1);
             }
         }
-        FixOutcome::Applied
+        Ok(FixOutcome::Applied)
     }
 
     pub(super) fn eliminate_empty_cols(&mut self) -> Result<u64, session::InvariantError> {
@@ -341,13 +347,13 @@ impl working::Working {
                 None
             };
             if let Some(val) = target {
-                let _ = self.try_fix_var(c_u32, val, None);
+                let _ = self.try_fix_var(c_u32, val, None)?;
             }
         }
         Ok(u64::try_from(self.cols.len()).unwrap_or(u64::MAX))
     }
 
-    pub(super) fn dual_fix_cols(&mut self) -> u64 {
+    pub(super) fn dual_fix_cols(&mut self) -> Result<u64, session::InvariantError> {
         let mut scanned = 0_u64;
         for c_idx in 0..self.cols.len() {
             scanned = scanned.saturating_add(1);
@@ -393,11 +399,11 @@ impl working::Working {
                 }
             }
             if lock_lower {
-                let _ = self.try_fix_var(c_u32, col.lower, None);
+                let _ = self.try_fix_var(c_u32, col.lower, None)?;
             } else if lock_upper {
-                let _ = self.try_fix_var(c_u32, col.upper, None);
+                let _ = self.try_fix_var(c_u32, col.upper, None)?;
             }
         }
-        scanned
+        Ok(scanned)
     }
 }

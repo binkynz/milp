@@ -3,7 +3,7 @@
 use milp_core::index::Key as _;
 
 use crate::model::{self, builder, column, objective, row, term};
-use crate::{presolve, slot};
+use crate::{presolve, session, slot};
 
 impl super::Working {
     pub(in crate::presolve) fn from_model(model: &model::Model) -> super::Working {
@@ -121,7 +121,7 @@ impl super::Working {
     pub(in crate::presolve) fn into_presolved(
         self,
         orig_model: &model::Model,
-    ) -> Option<presolve::Presolved> {
+    ) -> Option<Result<presolve::Presolved, session::InvariantError>> {
         let orig_columns = orig_model.columns();
         let orig_rows = orig_model.rows();
         let mut built = builder::Builder::new();
@@ -188,26 +188,33 @@ impl super::Working {
         }
 
         let num_objs = self.num_objectives();
-        let build_obj_terms = |obj_idx: usize| -> Option<term::Terms> {
-            let mut pairs = Vec::new();
-            for (c_idx, col) in self.cols.iter().enumerate() {
-                if !col.status.is_alive() {
-                    continue;
+        let build_obj_terms =
+            |obj_idx: usize| -> Option<Result<term::Terms, session::InvariantError>> {
+                let mut pairs = Vec::new();
+                for (c_idx, col) in self.cols.iter().enumerate() {
+                    if !col.status.is_alive() {
+                        continue;
+                    }
+                    let raw = match self.col_cost(obj_idx, c_idx) {
+                        Ok(raw) => raw,
+                        Err(fault) => return Some(Err(fault)),
+                    };
+                    if raw == 0 {
+                        continue;
+                    }
+                    let id = col_ids.get(c_idx).copied().flatten()?;
+                    let cost = i64::try_from(raw).ok()?;
+                    pairs.push((id, cost));
                 }
-                let raw = self.col_cost(obj_idx, c_idx);
-                if raw == 0 {
-                    continue;
-                }
-                let id = col_ids.get(c_idx).copied().flatten()?;
-                let cost = i64::try_from(raw).ok()?;
-                pairs.push((id, cost));
-            }
-            term::Terms::from_values(pairs).ok()
-        };
+                term::Terms::from_values(pairs).ok().map(Ok)
+            };
 
         let mut all_terms = Vec::with_capacity(num_objs);
         for obj_idx in 0..num_objs {
-            all_terms.push(build_obj_terms(obj_idx)?);
+            match build_obj_terms(obj_idx)? {
+                Ok(terms) => all_terms.push(terms),
+                Err(fault) => return Some(Err(fault)),
+            }
         }
         let built = built.objectives(all_terms).ok()?.0;
 
@@ -218,7 +225,7 @@ impl super::Working {
         objective_offsets.push(self.obj_offset);
         objective_offsets.extend(self.extra_offsets);
 
-        Some(presolve::Presolved {
+        Some(Ok(presolve::Presolved {
             model: built.build(),
             stack: presolve::PostsolveStack {
                 orig_columns,
@@ -234,6 +241,6 @@ impl super::Working {
             stats: self.stats,
             reduced_columns,
             reduced_rows,
-        })
+        }))
     }
 }

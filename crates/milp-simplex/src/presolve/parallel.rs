@@ -12,13 +12,14 @@ use milp_exact::integer;
 
 use crate::model::{column, row, term};
 use crate::presolve::{self, signature, working};
+use crate::session;
 
 impl working::Working {
-    pub(super) fn reduce_parallel_cols(&mut self) -> u64 {
+    pub(super) fn reduce_parallel_cols(&mut self) -> Result<u64, session::InvariantError> {
         let (signatures, mut scanned) = self.column_signatures();
         let lines = signatures.lines();
         if lines.len() < 2 {
-            return scanned.saturating_add(u64::try_from(self.cols.len()).unwrap_or(u64::MAX));
+            return Ok(scanned.saturating_add(u64::try_from(self.cols.len()).unwrap_or(u64::MAX)));
         }
         scanned = scanned.saturating_add(u64::try_from(lines.len()).unwrap_or(u64::MAX));
         let mut candidates: Vec<signature::Line> = lines
@@ -89,12 +90,12 @@ impl working::Working {
                     } else {
                         presolve::ParallelKind::Scaled(scale)
                     };
-                    self.try_parallel_pair(partner, cand.owner, kind);
+                    self.try_parallel_pair(partner, cand.owner, kind)?;
                 }
             }
             start = end;
         }
-        scanned
+        Ok(scanned)
     }
 
     // Every live column's entries in live rows, normalised, and the entries read.
@@ -148,36 +149,41 @@ impl working::Working {
         (signatures, scanned)
     }
 
-    fn try_parallel_pair(&mut self, partner: u32, col: u32, kind: presolve::ParallelKind) {
+    fn try_parallel_pair(
+        &mut self,
+        partner: u32,
+        col: u32,
+        kind: presolve::ParallelKind,
+    ) -> Result<(), session::InvariantError> {
         let Some(p_state) = self.cols.get(partner as usize).copied() else {
-            return;
+            return Ok(());
         };
         let Some(c_state) = self.cols.get(col as usize).copied() else {
-            return;
+            return Ok(());
         };
         if !p_state.status.is_alive() || !c_state.status.is_alive() {
-            return;
+            return Ok(());
         }
         let scale = match kind {
             presolve::ParallelKind::Exact => 1_i128,
             presolve::ParallelKind::Scaled(s) => i128::from(s.get()),
         };
         let Some(scaled_p_cost) = p_state.cost.checked_mul(scale) else {
-            return;
+            return Ok(());
         };
         if p_state.steering.upper.is_steering()
             && !c_state.steering.lower.is_steering()
             && scaled_p_cost <= c_state.cost
         {
-            let _ = self.try_fix_var(col, c_state.lower, Some(partner));
-            return;
+            let _ = self.try_fix_var(col, c_state.lower, Some(partner))?;
+            return Ok(());
         }
         if p_state.steering.lower.is_steering()
             && !c_state.steering.upper.is_steering()
             && scaled_p_cost >= c_state.cost
         {
-            let _ = self.try_fix_var(col, c_state.upper, Some(partner));
-            return;
+            let _ = self.try_fix_var(col, c_state.upper, Some(partner))?;
+            return Ok(());
         }
         if !p_state.steering.any()
             && !c_state.steering.any()
@@ -235,6 +241,7 @@ impl working::Working {
             }
             self.stats.columns.parallel_cols = self.stats.columns.parallel_cols.saturating_add(1);
         }
+        Ok(())
     }
 
     pub(super) fn reduce_parallel_rows(
