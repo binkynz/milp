@@ -160,6 +160,7 @@ impl Root {
         for stage in &efforts {
             proof::Proof::record_evaluation_clock(counter::Pass::NONE, stage, clock);
         }
+        efforts.iter().try_for_each(effort::Effort::sound)?;
         diagnostics.shifted(outcome.as_ref().map(|_| ()).map_err(|declined| *declined));
         let Ok((value, shifted)) = outcome else {
             return Ok(None);

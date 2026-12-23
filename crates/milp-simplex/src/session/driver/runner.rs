@@ -119,7 +119,7 @@ fn sharpen<E: engine::SimplexEngine>(
     judged(ctx, pass);
     match sharpness::doubt(ctx.state, ctx.scaling)? {
         Some(doubt) if ctx.basis.sharpen(doubt) => {
-            super::accepted::Accepted::keep(ctx, engine.vertex_confirmation());
+            super::accepted::Accepted::keep(ctx, engine.lifecycle().vertex_confirmation);
             Ok(started(engine.sharpen(ctx, doubt)?))
         }
         Some(_) | None => Ok(Step::Optimal),
@@ -163,7 +163,7 @@ fn resolve_stopped_bound<E: engine::SimplexEngine>(
                 policy,
                 ctx.clock,
             )?;
-            let (value, held) = unscaled::Held::better(current, engine.held(binding));
+            let (value, held) = unscaled::Held::better(current, engine.lifecycle().held(binding));
             if held {
                 proof.unbind();
             }
@@ -190,7 +190,7 @@ fn step_engine<E: engine::SimplexEngine>(
                 ctx.scaling,
                 ctx.state,
                 ctx.counters,
-                engine.scope(),
+                engine.lifecycle().scope(),
             )?;
             let settled = match fit {
                 vertex::Fit::Within => verification::Settlement::Settled,
@@ -204,11 +204,11 @@ fn step_engine<E: engine::SimplexEngine>(
                     },
                     unscaled::Ruling::Recheck => Step::Continue,
                     unscaled::Ruling::Retry(exponent) => {
-                        if !engine.retrying() {
+                        if !engine.lifecycle().retrying() {
                             let value =
                                 proof.leaving(ctx.model, ctx.scaling, ctx.state, ctx.counters)?;
                             let held = value.map(|value| unscaled::Held::new(value, binding));
-                            engine.hold_bound(held);
+                            engine.lifecycle_mut().hold(held);
                         }
                         started(engine.retry(ctx, exponent, cutoff)?)
                     }

@@ -342,8 +342,8 @@ fn a_capped_retry_keeps_the_rejected_optimums_bound_when_it_is_the_larger() {
     let mark = engine.mark();
     let first = unsolved(engine.solve(request(2)).unwrap());
     assert_eq!(first.cause, solve::Cause::Budget);
-    assert!(engine.dual().retrying());
-    let rejected = engine.dual().held(engine.binding()).unwrap();
+    assert!(engine.dual().lifecycle().retrying());
+    let rejected = engine.dual().lifecycle().held(engine.binding()).unwrap();
     assert_eq!(rejected.approximate(), -80.0);
     // The iterate two pivots on proves more, so it is the bound, with its multipliers.
     assert_eq!(first.bound.unwrap().value().approximate(), -77.0);
@@ -396,7 +396,7 @@ fn holding_the_rejected_optimums_bound_counts_no_pass() {
     let mut engine = steered();
     let pass = engine.spec.problem.model().pass().count();
     let _ = unsolved(engine.solve(request(2)).unwrap());
-    assert!(engine.dual().held(engine.binding()).is_some());
+    assert!(engine.dual().lifecycle().held(engine.binding()).is_some());
     assert_eq!(engine.stats.counters.touched.passes.bound, pass);
     assert_eq!(engine.stats.counters.proofs.unbounded_bounds, 0);
     assert_eq!(engine.stats.counters.proofs.safe_bound_overflows, 0);
@@ -407,13 +407,13 @@ fn holding_the_rejected_optimums_bound_counts_no_pass() {
 fn a_fresh_solve_holds_no_earlier_bound() {
     let mut engine = steered();
     let _ = unsolved(engine.solve(request(2)).unwrap());
-    assert!(engine.dual().held(engine.binding()).is_some());
+    assert!(engine.dual().lifecycle().held(engine.binding()).is_some());
 
     let body = &mut *engine.body;
     body.engines
         .dual_mut()
         .begin(&mut body.basis, solve::Pivots::new(1), None);
-    assert!(engine.dual().held(engine.binding()).is_none());
+    assert!(engine.dual().lifecycle().held(engine.binding()).is_none());
 }
 
 fn engine() -> session::Session {

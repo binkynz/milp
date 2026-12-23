@@ -17,6 +17,7 @@
 use milp_core::clock;
 
 use crate::model::{self, column, row, term};
+use crate::session;
 
 mod aggregate;
 mod parallel;
@@ -68,6 +69,8 @@ pub enum Outcome {
     Infeasible,
     /// Cooperative cancellation was requested via `cancel`.
     Cancelled,
+    /// An internal presolve invariant failed; the model is still to be solved as given.
+    Fault(session::InvariantError),
 }
 
 /// Reduced column metadata emitted alongside [`Presolved::model`].
@@ -254,7 +257,7 @@ pub fn presolve_with_clock(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Outcome {
-    if working::cancel_state(cancel) == working::CancelState::Cancelled {
+    if clock::CancelToken::any_cancelled(cancel) {
         return Outcome::Cancelled;
     }
     let setup_ops = u64::from(model.rows()).saturating_add(u64::from(model.columns()));
@@ -275,15 +278,19 @@ pub fn presolve_with_clock(
 
     let mut working = working::Working::from_model(model);
     match working.run(config, cancel, clock) {
-        working::WorkingStatus::Infeasible => {
+        Ok(working::WorkingStatus::Infeasible) => {
             record_presolve_work(clock, &working.stats);
             return Outcome::Infeasible;
         }
-        working::WorkingStatus::Cancelled => {
+        Ok(working::WorkingStatus::Cancelled) => {
             record_presolve_work(clock, &working.stats);
             return Outcome::Cancelled;
         }
-        working::WorkingStatus::Ready => {}
+        Ok(working::WorkingStatus::Ready) => {}
+        Err(fault) => {
+            record_presolve_work(clock, &working.stats);
+            return Outcome::Fault(fault);
+        }
     }
     record_presolve_work(clock, &working.stats);
     if !working.stats.reduced() {

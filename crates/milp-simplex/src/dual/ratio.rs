@@ -419,9 +419,11 @@ pub(crate) mod tests {
             ..ratio::Ratio::default()
         };
         let excluded = |var: slot::Var| excluded != 0 && var.slot() % excluded as usize == 1;
-        let choice = ratio.walk(&scaling(), slope, limits(retry), excluded);
+        let choice = ratio
+            .walk(&scaling(), slope, limits(retry), excluded)
+            .unwrap();
         ratio.gain = match choice {
-            ratio::Choice::Enter { step, .. } => ratio.gained(slope, step),
+            ratio::Choice::Enter { step, .. } => ratio.gained(slope, step).unwrap(),
             _ => 0.0,
         };
         (ratio, choice)
@@ -644,5 +646,39 @@ pub(crate) mod tests {
         assert_eq!(r_win.group(), r_full.group());
         assert_eq!(r_win.gain().to_bits(), r_full.gain().to_bits());
         assert_eq!(r_win.tally, r_full.tally);
+    }
+
+    // A group past the candidates is a fault of the walk, not a group without members, which would
+    // read as a blocked row.
+    #[test]
+    fn a_group_past_the_candidates_is_an_invariant_error() {
+        let candidates = [0.5, 1.0].map(|step| {
+            breakpoint::Candidate::new(
+                slot::Var::from_slot(0),
+                1.0,
+                1.0,
+                (step, 1.0),
+                policy::numerical::DUAL_FEASIBILITY,
+                1.0,
+            )
+        });
+        let mut ratio = ratio::Ratio {
+            breakpoints: breakpoint::Breakpoints::of(
+                candidates.to_vec(),
+                breakpoint::tests::EagerSort::Eager,
+            ),
+            ..ratio::Ratio::default()
+        };
+
+        assert!(matches!(
+            ratio.enter(0..2, &|_| false),
+            Ok(ratio::Choice::Enter { .. })
+        ));
+        assert_eq!(ratio.enter(0..0, &|_| false), Ok(ratio::Choice::Blocked));
+        let fault = ratio.enter(1..3, &|_| false).unwrap_err();
+        assert_eq!(fault.at(), "breakpoints::members");
+
+        ratio.flips = vec![slot::Var::from_slot(0); 3];
+        assert_eq!(ratio.gained(1.0, 1.0), Err(fault));
     }
 }

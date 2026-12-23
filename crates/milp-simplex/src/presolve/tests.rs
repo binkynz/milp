@@ -265,6 +265,7 @@ fn check_random_sparse_lp_presolve_matches_direct_solve(seed: u64, ncols: usize,
                 "presolve reported infeasible while direct solve was {orig_out:?}"
             );
         }
+        presolve::Outcome::Fault(fault) => panic!("{fault}"),
         presolve::Outcome::Presolved(presolved) => {
             let red = Arc::new(presolved.model().clone());
             let mut red_eng =
@@ -2052,4 +2053,31 @@ fn restore_basis_carries_adapted_weights_and_reweighs_only_unmapped_basics_acros
             direct_view.safe().unwrap().unwrap().value()
         );
     }
+}
+
+#[test]
+fn a_cost_missing_from_a_later_objective_is_an_invariant_error() {
+    let mut b = builder::Builder::new();
+    let x = b.column(fixture::bounds(0, 10)).unwrap();
+    let y = b.column(fixture::bounds(0, 10)).unwrap();
+    b.row(fixture::terms([(x, 1)]), row::Range::AtMost(5))
+        .unwrap();
+    let (b, _) = b
+        .objectives([fixture::terms([(x, 1)]), fixture::terms([(y, -3)])])
+        .unwrap();
+    let model = b.build();
+    let y = 1;
+
+    let mut working = presolve::working::Working::from_model(&model);
+    assert_eq!(working.first_nonzero_cost(y), Ok(-3));
+    assert!(working.first_nonzero_cost(y + 1).is_err());
+
+    working.extra_costs.first_mut().unwrap().truncate(y);
+    let fault = working.first_nonzero_cost(y).unwrap_err();
+    assert_eq!(fault.at(), "working::first_nonzero_cost");
+    assert_eq!(working.eliminate_empty_cols(), Err(fault));
+
+    let mut clock = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let ran = working.run(presolve::PresolveConfig::default(), None, &mut clock);
+    assert_eq!(ran.err(), Some(fault));
 }

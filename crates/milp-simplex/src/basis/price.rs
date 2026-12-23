@@ -287,8 +287,7 @@ impl workspace::Workspace {
             priced = priced.saturating_add(1);
             let logical = scaling.logical_of(row).ok_or(missing)?;
             let slot = logical.slot();
-            if sides.get(slot).copied().unwrap_or(0) != 0 && scope.allows(logical, structurals_u32)
-            {
+            if *sides.get(slot).ok_or(missing)? != 0 && scope.allows(logical, structurals_u32) {
                 let val = -rho;
                 if val.abs() >= policy::ZERO || val.is_nan() {
                     *row_values.get_mut(slot).ok_or(missing)? = val;
@@ -687,6 +686,49 @@ mod tests {
                     .collect::<Vec<_>>(),
                 "price_columns chunked8 mismatch at width n={n}"
             );
+        }
+    }
+
+    #[test]
+    fn pricing_columns_past_the_partition_or_the_scaling_is_an_invariant_error() {
+        let boxed = |columns: u32, rows: u32| {
+            let mut b = builder::Builder::new();
+            let vars: Vec<_> = (0..columns)
+                .map(|_| b.column(fixture::bounds(0, 10)).unwrap())
+                .collect();
+            let first = *vars.first().unwrap();
+            for _ in 0..rows {
+                b.row(fixture::terms([(first, 1)]), row::Range::AtMost(5))
+                    .unwrap();
+            }
+            let (b, _) = b.objective(fixture::terms([(first, 1)])).unwrap();
+            let model = b.build();
+            let scaling = scale::Scaling::new(&model);
+            let state = state::State::slack(&model, &scaling);
+            (scaling, state)
+        };
+        let (scaling, state) = boxed(3, 2);
+        let price = |state: &state::State, row| {
+            let (wide, _) = boxed(3, 4);
+            let mut workspace = workspace::Workspace::new(&wide);
+            workspace
+                .tableau
+                .rho
+                .add(slot::Row::from_slot(row), 1.0, scattered::Mode::Sparse)
+                .unwrap();
+            workspace.tableau.rho.tidy();
+            workspace.price_columns(
+                &scaling,
+                state.partition(),
+                price::ColumnOutput::Listed,
+                partition::scope::ColumnScope::All,
+            )
+        };
+
+        assert_eq!(price(&state, 1), Ok(()));
+        let (_, short) = boxed(3, 1);
+        for fault in [price(&short, 1), price(&state, 2)] {
+            assert_eq!(fault.unwrap_err().at(), "price::price_columns");
         }
     }
 }

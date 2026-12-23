@@ -388,7 +388,7 @@ fn chunked(pivots: u32) -> (Vec<u64>, counter::Counters, u64, u64) {
             }) => {
                 assert_eq!(engine.continuation(), driver::Continuation::Continuing);
                 unsolved += 1;
-                if engine.dual().retrying() {
+                if engine.dual().lifecycle().retrying() {
                     inside += 1;
                 }
             }

@@ -1,5 +1,6 @@
 //! Short rows of the scaled matrix with the entries of their nonbasic structurals in front.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use milp_core::index::Key as _;
@@ -15,7 +16,8 @@ pub(super) struct Rows {
     blocks: Vec<Block>,
     var: Vec<slot::Var>,
     value: Vec<f64>,
-    // The side the rows hold each structural on: 0 for a basic one, as the partition has it.
+    // The side of the border the rows hold each structural on: 0 for a basic one, 1 for a
+    // nonbasic one, whichever bound it rests at.
     sides: Vec<i8>,
     columns: Arc<Columns>,
 }
@@ -227,12 +229,14 @@ impl Rows {
             }
             block.held = u32::try_from(held - begin).map_err(|_| Rows::MISSING)?;
         }
-        self.sides.copy_from_slice(sides);
+        for (held, &side) in self.sides.iter_mut().zip(sides) {
+            *held = i8::from(side != 0);
+        }
         Ok(())
     }
 
-    // Whether a row holds in front exactly the entries of the matrix's row whose variable is
-    // nonbasic.
+    // Whether a row holds the entries of the matrix's row, those whose variable is nonbasic in
+    // front and the rest behind.
     #[cfg(any(test, debug_assertions))]
     pub(super) fn agrees(
         &self,
@@ -240,26 +244,39 @@ impl Rows {
         (vars, values): (&[slot::Var], &[f64]),
         partition: &partition::Partition,
     ) -> Result<bool, session::InvariantError> {
-        let mut expected = Vec::with_capacity(vars.len());
+        let (mut front, mut behind) = (Vec::new(), Vec::new());
         for (&var, &value) in vars.iter().zip(values) {
-            if !partition.is_basic(var)? {
-                expected.push((var, value.to_bits()));
-            }
+            let side = if partition.is_basic(var)? {
+                &mut behind
+            } else {
+                &mut front
+            };
+            side.push((var, value.to_bits()));
         }
-        expected.sort_unstable();
-        Ok(self.len(row) == Some(vars.len()) && self.sorted(row) == Some(expected))
+        front.sort_unstable();
+        behind.sort_unstable();
+        Ok(self.sorted(row) == Some([front, behind]))
     }
 
-    fn sorted(&self, row: slot::Row) -> Option<Vec<(slot::Var, u64)>> {
-        let line = self.line(row)?;
-        let mut held: Vec<_> = line
-            .vars
-            .iter()
-            .zip(line.values)
-            .map(|(&var, &value)| (var, value.to_bits()))
-            .collect();
-        held.sort_unstable();
-        Some(held)
+    // The entries on each side of a row's border, the front first, in the variables' order.
+    fn sorted(&self, row: slot::Row) -> Option<[Vec<(slot::Var, u64)>; 2]> {
+        let block = self.blocks.get(row.slot())?;
+        let begin = block.start as usize;
+        let border = begin + block.held as usize;
+        let side = |range: Range<usize>| {
+            let (vars, values) = (self.var.get(range.clone())?, self.value.get(range)?);
+            let mut held: Vec<_> = vars
+                .iter()
+                .zip(values)
+                .map(|(&var, &value)| (var, value.to_bits()))
+                .collect();
+            held.sort_unstable();
+            Some(held)
+        };
+        Some([
+            side(begin..border)?,
+            side(border..begin + block.len as usize)?,
+        ])
     }
 }
 
@@ -332,13 +349,75 @@ impl Clone for Rows {
     }
 }
 
-// The same rows hold the same entries in front, whatever order the history left them in.
+// The same rows hold the same entries on each side, whatever order the history left them in.
 impl PartialEq for Rows {
     fn eq(&self, other: &Rows) -> bool {
         self.blocks.len() == other.blocks.len()
             && (0_u32..).zip(&self.blocks).all(|(row, _)| {
                 let row = slot::Row::from_slot(row);
-                self.len(row) == other.len(row) && self.sorted(row) == other.sorted(row)
+                self.sorted(row) == other.sorted(row)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::index::Key as _;
+
+    use crate::state::nonbasic::short;
+    use crate::state::partition;
+    use crate::{slot, sparse};
+
+    // One row over four structurals.
+    fn matrix() -> sparse::Lines<slot::Var, f64> {
+        sparse::Lines::from_lines([(0..4)
+            .map(|column| (slot::Var::from_slot(column), f64::from(column) + 1.0))
+            .collect::<Vec<_>>()])
+    }
+
+    // The entries of basic structurals are read again once they turn nonbasic, so a wrong one is
+    // found while it is still behind the border.
+    #[test]
+    fn a_wrong_entry_behind_the_border_neither_agrees_nor_is_equal() {
+        let by_row = matrix();
+        let row = slot::Row::from_slot(0);
+        let line = by_row.line_slices(0).unwrap();
+        let mut partition = partition::Partition::slack(4, 1);
+        partition
+            .exchange(
+                slot::Position::from_slot(0),
+                slot::Var::from_slot(1),
+                partition::Status::Lower,
+            )
+            .unwrap();
+        let mut rows = short::Rows::new(&by_row, 4);
+        rows.refill(&partition).unwrap();
+        assert!(rows.agrees(row, line, &partition).unwrap());
+
+        let mut valued = rows.clone();
+        *valued.value.last_mut().unwrap() = -1.0;
+        let mut named = rows.clone();
+        *named.var.last_mut().unwrap() = slot::Var::from_slot(0);
+        for wrong in [valued, named] {
+            assert!(!wrong.agrees(row, line, &partition).unwrap());
+            assert_ne!(wrong, rows);
+        }
+    }
+
+    // A pass over every row and a move of one structural record a side alike, though the
+    // partition tells the two bounds apart.
+    #[test]
+    fn a_nonbasic_side_is_recorded_alike_at_either_bound() {
+        let mut rows = short::Rows::new(&matrix(), 4);
+        rows.follow(&[-1, 0, 1, 0]).unwrap();
+        assert_eq!(rows.sides, [1, 0, 1, 0]);
+        rows.follow(&[1, 0, -1, 0]).unwrap();
+        assert_eq!(rows.sides, [1, 0, 1, 0]);
+
+        rows.partition(&[-1, 0, -1, -1]).unwrap();
+        assert_eq!(rows.sides, [1, 0, 1, 1]);
+        rows.shift(slot::Var::from_slot(1), short::Side::Nonbasic)
+            .unwrap();
+        assert_eq!(rows.sides, [1; 4]);
     }
 }

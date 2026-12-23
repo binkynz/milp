@@ -1,7 +1,7 @@
 use milp_exact::wide;
 
 use crate::bound::vertex;
-use crate::model::{builder, fixture};
+use crate::model::{self, builder, fixture};
 use crate::{scale, state};
 
 impl vertex::Vertex {
@@ -46,6 +46,38 @@ fn checked(lower: i64, upper: i64) -> vertex::Fit {
 #[test]
 fn a_vertex_within_every_box_fits() {
     assert_eq!(checked(0, 1), vertex::Fit::Within);
+}
+
+// Columns in [0, 1] and as many rows over the first of them, none of which the origin violates.
+fn boxed(columns: u32, rows: u32) -> model::Model {
+    let mut builder = builder::Builder::new();
+    let columns: Vec<_> = (0..columns)
+        .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
+        .collect();
+    let first = *columns.first().unwrap();
+    for _ in 0..rows {
+        builder
+            .row(fixture::terms([(first, 1)]), fixture::between(0, 1))
+            .unwrap();
+    }
+    let (builder, _) = builder.objective(fixture::terms([(first, 1)])).unwrap();
+    builder.build()
+}
+
+#[test]
+fn a_scaling_short_of_the_models_columns_or_rows_is_an_invariant_error() {
+    let model = boxed(2, 2);
+    let state = state::State::slack(&model, &scale::Scaling::new(&model));
+    let check = |columns, rows| {
+        let scaling = scale::Scaling::new(&boxed(columns, rows));
+        vertex::Vertex::new().check(&model, &scaling, &state)
+    };
+
+    assert_eq!(check(2, 2), Ok(vertex::Fit::Within));
+    for (columns, rows) in [(1, 2), (2, 1)] {
+        let fault = check(columns, rows).unwrap_err();
+        assert_eq!(fault.at(), "vertex::check", "{columns} by {rows}");
+    }
 }
 
 // The basic logical's own value is not consulted: the activity comes from the structurals.

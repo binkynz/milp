@@ -1,10 +1,6 @@
 //! `SimplexEngine` trait implementations for dual, primal, and sifting drivers.
 
-use milp_exact::value;
-
-use crate::basis::{self as shared_basis, sharpness, unscaled, verification};
-use crate::bound::vertex;
-use crate::cert;
+use crate::basis::{self as shared_basis, lifecycle, sharpness, unscaled, verification};
 use crate::counter::diagnostics as counter_diag;
 use crate::dual::{self, iteration};
 use crate::{primal, session, sifting, slot, solve};
@@ -61,24 +57,12 @@ impl super::SimplexEngine for dual::Dual {
         dual::Dual::leave(self, ctx.basis, ctx.state, ctx.counters, ending, ctx.clock);
     }
 
-    fn scope(&self) -> vertex::Scope {
-        dual::Dual::scope(self)
+    fn lifecycle(&self) -> &lifecycle::Lifecycle {
+        dual::Dual::lifecycle(self)
     }
 
-    fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
-        dual::Dual::vertex_confirmation(self)
-    }
-
-    fn retrying(&self) -> bool {
-        dual::Dual::retrying(self)
-    }
-
-    fn held(&self, binding: cert::Binding) -> Option<value::Value> {
-        dual::Dual::held(self, binding)
-    }
-
-    fn hold_bound(&mut self, held: Option<unscaled::Held>) {
-        dual::Dual::hold(self, held);
+    fn lifecycle_mut(&mut self) -> &mut lifecycle::Lifecycle {
+        dual::Dual::lifecycle_mut(self)
     }
 
     fn check(
@@ -199,24 +183,12 @@ impl super::SimplexEngine for primal::Primal {
         primal::Primal::leave(self, ctx.basis, ctx.state, ctx.counters, ctx.clock);
     }
 
-    fn scope(&self) -> vertex::Scope {
-        primal::Primal::scope(self)
+    fn lifecycle(&self) -> &lifecycle::Lifecycle {
+        primal::Primal::lifecycle(self)
     }
 
-    fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
-        primal::Primal::vertex_confirmation(self)
-    }
-
-    fn retrying(&self) -> bool {
-        primal::Primal::retrying(self)
-    }
-
-    fn held(&self, binding: cert::Binding) -> Option<value::Value> {
-        primal::Primal::held(self, binding)
-    }
-
-    fn hold_bound(&mut self, held: Option<unscaled::Held>) {
-        primal::Primal::hold(self, held);
+    fn lifecycle_mut(&mut self) -> &mut lifecycle::Lifecycle {
+        primal::Primal::lifecycle_mut(self)
     }
 
     fn check(
@@ -321,6 +293,15 @@ impl<'a> SiftingDriver<'a> {
     fn uses_dual_terminal(&self) -> bool {
         self.sifting.terminal_family() == session::ActiveEngine::Dual
     }
+
+    // The engine that ends the solve, which every step past the sifting rounds goes to.
+    fn terminal(&mut self) -> &mut dyn super::SimplexEngine {
+        if self.uses_dual_terminal() {
+            &mut *self.dual
+        } else {
+            &mut *self.primal
+        }
+    }
 }
 
 impl super::SimplexEngine for SiftingDriver<'_> {
@@ -376,73 +357,33 @@ impl super::SimplexEngine for SiftingDriver<'_> {
     }
 
     fn leave(&mut self, ctx: &mut super::EngineCtx<'_>, ending: Option<counter_diag::Ending>) {
+        self.terminal().leave(ctx, ending);
+    }
+
+    fn lifecycle(&self) -> &lifecycle::Lifecycle {
         if self.uses_dual_terminal() {
-            super::SimplexEngine::leave(self.dual, ctx, ending);
+            self.dual.lifecycle()
         } else {
-            super::SimplexEngine::leave(self.primal, ctx, ending);
+            self.primal.lifecycle()
         }
     }
 
-    fn scope(&self) -> vertex::Scope {
-        if self.uses_dual_terminal() {
-            self.dual.scope()
-        } else {
-            self.primal.scope()
-        }
-    }
-
-    fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
-        if self.uses_dual_terminal() {
-            self.dual.vertex_confirmation()
-        } else {
-            self.primal.vertex_confirmation()
-        }
-    }
-
-    fn retrying(&self) -> bool {
-        if self.uses_dual_terminal() {
-            self.dual.retrying()
-        } else {
-            self.primal.retrying()
-        }
-    }
-
-    fn held(&self, binding: cert::Binding) -> Option<value::Value> {
-        if self.uses_dual_terminal() {
-            self.dual.held(binding)
-        } else {
-            self.primal.held(binding)
-        }
-    }
-
-    fn hold_bound(&mut self, held: Option<unscaled::Held>) {
-        if self.uses_dual_terminal() {
-            self.dual.hold(held);
-        } else {
-            self.primal.hold(held);
-        }
+    fn lifecycle_mut(&mut self) -> &mut lifecycle::Lifecycle {
+        self.terminal().lifecycle_mut()
     }
 
     fn check(
         &mut self,
         ctx: &mut super::EngineCtx<'_>,
     ) -> Result<unscaled::Ruling, session::InvariantError> {
-        if self.uses_dual_terminal() {
-            super::SimplexEngine::check(self.dual, ctx)
-        } else {
-            super::SimplexEngine::check(self.primal, ctx)
-        }
+        self.terminal().check(ctx)
     }
 
     fn unconfirmed(
         &mut self,
         ctx: &mut super::EngineCtx<'_>,
     ) -> Result<verification::Settlement, session::InvariantError> {
-        if self.uses_dual_terminal() {
-            super::SimplexEngine::unconfirmed(self.dual, ctx)
-        } else {
-            super::SimplexEngine::unconfirmed(self.primal, ctx)
-        }
+        self.terminal().unconfirmed(ctx)
     }
 
     fn retry(
@@ -451,11 +392,7 @@ impl super::SimplexEngine for SiftingDriver<'_> {
         exponent: i32,
         cutoff: Option<i64>,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
-        if self.uses_dual_terminal() {
-            super::SimplexEngine::retry(self.dual, ctx, exponent, cutoff)
-        } else {
-            super::SimplexEngine::retry(self.primal, ctx, exponent, cutoff)
-        }
+        self.terminal().retry(ctx, exponent, cutoff)
     }
 
     fn sharpen(
@@ -463,11 +400,7 @@ impl super::SimplexEngine for SiftingDriver<'_> {
         ctx: &mut super::EngineCtx<'_>,
         doubt: sharpness::Doubt,
     ) -> Result<dual::StartOutcome, session::InvariantError> {
-        if self.uses_dual_terminal() {
-            super::SimplexEngine::sharpen(self.dual, ctx, doubt)
-        } else {
-            super::SimplexEngine::sharpen(self.primal, ctx, doubt)
-        }
+        self.terminal().sharpen(ctx, doubt)
     }
 
     fn uncertified(
@@ -475,10 +408,6 @@ impl super::SimplexEngine for SiftingDriver<'_> {
         ctx: &mut super::EngineCtx<'_>,
         position: slot::Position,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
-        if self.uses_dual_terminal() {
-            super::SimplexEngine::uncertified(self.dual, ctx, position)
-        } else {
-            super::SimplexEngine::uncertified(self.primal, ctx, position)
-        }
+        self.terminal().uncertified(ctx, position)
     }
 }

@@ -11,8 +11,7 @@ pub(super) mod impls;
 use milp_core::clock;
 use milp_exact::value;
 
-use crate::basis::{self as shared_basis, sharpness, unscaled, verification};
-use crate::bound::vertex;
+use crate::basis::{self as shared_basis, lifecycle, sharpness, unscaled, verification};
 use crate::cert;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{self, iteration};
@@ -58,15 +57,9 @@ pub(super) trait SimplexEngine {
 
     fn leave(&mut self, ctx: &mut EngineCtx<'_>, ending: Option<counter_diag::Ending>);
 
-    fn scope(&self) -> vertex::Scope;
+    fn lifecycle(&self) -> &lifecycle::Lifecycle;
 
-    fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation;
-
-    fn retrying(&self) -> bool;
-
-    fn held(&self, binding: cert::Binding) -> Option<value::Value>;
-
-    fn hold_bound(&mut self, held: Option<unscaled::Held>);
+    fn lifecycle_mut(&mut self) -> &mut lifecycle::Lifecycle;
 
     fn check(
         &mut self,
@@ -258,32 +251,38 @@ impl EngineBank {
         self.invalidate_dual_from_peer();
         self.invalidate_primal_from_peer();
         self.invalidate_sifting_stage();
-        match effective {
-            session::ActiveEngine::Dual => self.dual.confirm_vertex(confirmation),
+        let lifecycle = match effective {
+            session::ActiveEngine::Dual => self.dual.lifecycle_mut(),
             session::ActiveEngine::Primal | session::ActiveEngine::Sifting => self
                 .primal
                 .as_deref_mut()
                 .ok_or(session::InvariantError {
                     at: "engine::stand_restored",
                 })?
-                .confirm_vertex(confirmation),
-        }
+                .lifecycle_mut(),
+        };
+        lifecycle.vertex_confirmation = confirmation;
         Ok(())
+    }
+
+    // Where the verification of `effective` stands; none for an engine that never ran.
+    fn lifecycle(&self, effective: session::ActiveEngine) -> Option<&lifecycle::Lifecycle> {
+        match effective {
+            session::ActiveEngine::Dual => Some(self.dual.lifecycle()),
+            session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
+                self.primal.as_deref().map(primal::Primal::lifecycle)
+            }
+        }
     }
 
     pub(super) fn vertex_confirmation(
         &self,
         effective: session::ActiveEngine,
     ) -> solve::solution::VertexConfirmation {
-        match effective {
-            session::ActiveEngine::Dual => self.dual.vertex_confirmation(),
-            session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                self.primal.as_deref().map_or(
-                    solve::solution::VertexConfirmation::Confirmed,
-                    primal::Primal::vertex_confirmation,
-                )
-            }
-        }
+        self.lifecycle(effective).map_or(
+            solve::solution::VertexConfirmation::Confirmed,
+            |lifecycle| lifecycle.vertex_confirmation,
+        )
     }
 
     pub(super) fn held(
@@ -291,12 +290,7 @@ impl EngineBank {
         effective: session::ActiveEngine,
         binding: cert::Binding,
     ) -> Option<value::Value> {
-        match effective {
-            session::ActiveEngine::Dual => self.dual.held(binding),
-            session::ActiveEngine::Primal | session::ActiveEngine::Sifting => {
-                self.primal.as_ref().and_then(|primal| primal.held(binding))
-            }
-        }
+        self.lifecycle(effective)?.held(binding)
     }
 
     pub(super) fn flush_touched(
@@ -340,6 +334,11 @@ impl EngineBank {
 
     pub(crate) fn primal_footprint(&self) -> u64 {
         self.primal.as_deref().map_or(0, primal::Primal::footprint)
+    }
+
+    /// The entries a copy of the engines `dispatch` may run writes.
+    pub(super) fn footprint(&self, dispatch: policy::DispatchPolicy) -> u64 {
+        dispatched_footprint(dispatch, self.dual.footprint(), self.primal_footprint())
     }
 
     pub(super) fn capture_primal_hold(&self) -> Option<primal::HeldPrimal> {
@@ -397,6 +396,20 @@ impl EngineBank {
     }
 }
 
+/// The footprint of the engines `dispatch` may run, out of the `dual`'s and the `primal`'s.
+pub(super) fn dispatched_footprint(
+    dispatch: policy::DispatchPolicy,
+    dual: u64,
+    primal: u64,
+) -> u64 {
+    match (dispatch.method, dispatch.warm_method) {
+        (policy::Method::Dual, _)
+        | (policy::Method::Auto, policy::WarmMethod::PreferDualOnWarm) => dual,
+        (policy::Method::Primal, _) => primal,
+        (policy::Method::Sifting | policy::Method::Auto, _) => dual.saturating_add(primal),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::model::{builder, fixture};
@@ -439,5 +452,30 @@ mod tests {
             bank.stand_restored(engine, doubted).unwrap();
             assert_eq!(bank.vertex_confirmation(engine), doubted);
         }
+    }
+
+    #[test]
+    fn a_copy_counts_the_engines_its_dispatch_may_run() {
+        let count = |method, warm_method| {
+            let dispatch = policy::DispatchPolicy {
+                method,
+                warm_method,
+                ..policy::SimplexPolicy::default().dispatch
+            };
+            super::dispatched_footprint(dispatch, 2, 3)
+        };
+        for warm in [
+            policy::WarmMethod::PreferDualOnWarm,
+            policy::WarmMethod::Strict,
+        ] {
+            assert_eq!(count(policy::Method::Dual, warm), 2);
+            assert_eq!(count(policy::Method::Primal, warm), 3);
+            assert_eq!(count(policy::Method::Sifting, warm), 5);
+        }
+        assert_eq!(
+            count(policy::Method::Auto, policy::WarmMethod::PreferDualOnWarm),
+            2
+        );
+        assert_eq!(count(policy::Method::Auto, policy::WarmMethod::Strict), 5);
     }
 }

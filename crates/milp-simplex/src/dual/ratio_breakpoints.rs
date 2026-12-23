@@ -13,7 +13,7 @@ use std::ops::Range;
 use milp_core::index::Key as _;
 
 use crate::policy;
-use crate::{scale, slot};
+use crate::{scale, session, slot};
 
 // The largest count·ε for which `Breakpoints::clear_of` takes γ_{count−1} as (count − 1)·ε/2.
 const CLEAR_COUNT_SHARE: f64 = 1.0 / 1_048_576.0;
@@ -76,6 +76,16 @@ pub(crate) enum NextWithin {
 impl Breakpoints {
     pub(crate) fn candidates(&self) -> &[Candidate] {
         &self.candidates
+    }
+
+    // The candidates of `group`, which never reaches past them.
+    pub(crate) fn members(
+        &self,
+        group: Range<usize>,
+    ) -> Result<&[Candidate], session::InvariantError> {
+        self.candidates.get(group).ok_or(session::InvariantError {
+            at: "breakpoints::members",
+        })
     }
 
     // The length of the group that starts at `start`, None once every candidate is in one.

@@ -164,6 +164,7 @@ impl super::Evaluated {
             correction,
             budget,
         );
+        self.evaluation.effort().sound()?;
         self.reading = Some(reading);
         Ok(reading)
     }

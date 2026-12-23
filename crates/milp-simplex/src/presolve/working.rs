@@ -11,7 +11,7 @@ use milp_core::clock;
 use milp_exact::{value, wide};
 
 use crate::model::column;
-use crate::presolve;
+use crate::{presolve, session};
 
 mod model;
 
@@ -24,21 +24,6 @@ pub(super) enum BoundUpdate<T> {
     Finite(T),
     /// Endpoint failed exactness, divisibility, or domain-range checks.
     Rejected,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CancelState {
-    Running,
-    Cancelled,
-}
-
-#[inline]
-pub(super) fn cancel_state(cancel: Option<&clock::CancelToken>) -> CancelState {
-    if clock::CancelToken::any_cancelled(cancel) {
-        CancelState::Cancelled
-    } else {
-        CancelState::Running
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,19 +173,22 @@ impl Working {
         }
     }
 
-    #[inline]
-    pub(super) fn first_nonzero_cost(&self, col_idx: usize) -> i128 {
-        let primary = self.col_cost(0, col_idx);
-        if primary != 0 {
-            return primary;
-        }
+    /// The column's cost in the first objective that has one, zero where none does.
+    pub(super) fn first_nonzero_cost(
+        &self,
+        col_idx: usize,
+    ) -> Result<i128, session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "working::first_nonzero_cost",
+        };
+        let mut cost = self.cols.get(col_idx).ok_or(missing)?.cost;
         for row in &self.extra_costs {
-            let val = row.get(col_idx).copied().unwrap_or(0);
-            if val != 0 {
-                return val;
+            if cost != 0 {
+                break;
             }
+            cost = *row.get(col_idx).ok_or(missing)?;
         }
-        0
+        Ok(cost)
     }
 
     pub(super) fn eliminate_row(&mut self, r_idx: usize) {
@@ -241,16 +229,16 @@ impl Working {
         config: presolve::PresolveConfig,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> WorkingStatus {
+    ) -> Result<WorkingStatus, session::InvariantError> {
         let gcd_scan = self.reduce_row_gcds();
         if gcd_scan > 0 {
             clock.record(clock::CounterFamily::Scan, gcd_scan);
         }
-        if cancel_state(cancel) == CancelState::Cancelled {
-            return WorkingStatus::Cancelled;
+        if clock::CancelToken::any_cancelled(cancel) {
+            return Ok(WorkingStatus::Cancelled);
         }
         if clock.is_frame_expired() {
-            return WorkingStatus::Ready;
+            return Ok(WorkingStatus::Ready);
         }
 
         let mut last_row_elims = 0_u64;
@@ -266,10 +254,10 @@ impl Working {
                     clock.record(clock::CounterFamily::Scan, fix_scan);
                 }
                 if fix_status == WorkingStatus::Infeasible {
-                    return WorkingStatus::Infeasible;
+                    return Ok(WorkingStatus::Infeasible);
                 }
-                if cancel_state(cancel) == CancelState::Cancelled {
-                    return WorkingStatus::Cancelled;
+                if clock::CancelToken::any_cancelled(cancel) {
+                    return Ok(WorkingStatus::Cancelled);
                 }
                 if clock.is_frame_expired() {
                     break;
@@ -281,10 +269,10 @@ impl Working {
                 clock.record(clock::CounterFamily::Scan, row_scan);
             }
             if row_status == WorkingStatus::Infeasible {
-                return WorkingStatus::Infeasible;
+                return Ok(WorkingStatus::Infeasible);
             }
-            if cancel_state(cancel) == CancelState::Cancelled {
-                return WorkingStatus::Cancelled;
+            if clock::CancelToken::any_cancelled(cancel) {
+                return Ok(WorkingStatus::Cancelled);
             }
             if clock.is_frame_expired() {
                 break;
@@ -294,8 +282,8 @@ impl Working {
             if free_scan > 0 {
                 clock.record(clock::CounterFamily::Scan, free_scan);
             }
-            if cancel_state(cancel) == CancelState::Cancelled {
-                return WorkingStatus::Cancelled;
+            if clock::CancelToken::any_cancelled(cancel) {
+                return Ok(WorkingStatus::Cancelled);
             }
             if clock.is_frame_expired() {
                 break;
@@ -306,8 +294,8 @@ impl Working {
                 if ineq_scan > 0 {
                     clock.record(clock::CounterFamily::Scan, ineq_scan);
                 }
-                if cancel_state(cancel) == CancelState::Cancelled {
-                    return WorkingStatus::Cancelled;
+                if clock::CancelToken::any_cancelled(cancel) {
+                    return Ok(WorkingStatus::Cancelled);
                 }
                 if clock.is_frame_expired() {
                     break;
@@ -316,12 +304,11 @@ impl Working {
 
             let prop_status = self.propagate_activity_bounds(config.activity_passes, cancel, clock);
             if prop_status == WorkingStatus::Infeasible {
-                return WorkingStatus::Infeasible;
+                return Ok(WorkingStatus::Infeasible);
             }
-            if prop_status == WorkingStatus::Cancelled
-                || cancel_state(cancel) == CancelState::Cancelled
+            if prop_status == WorkingStatus::Cancelled || clock::CancelToken::any_cancelled(cancel)
             {
-                return WorkingStatus::Cancelled;
+                return Ok(WorkingStatus::Cancelled);
             }
             if clock.is_frame_expired() {
                 break;
@@ -329,12 +316,12 @@ impl Working {
 
             let par_row_status = self.reduce_parallel_rows(cancel, clock);
             if par_row_status == WorkingStatus::Infeasible {
-                return WorkingStatus::Infeasible;
+                return Ok(WorkingStatus::Infeasible);
             }
             if par_row_status == WorkingStatus::Cancelled
-                || cancel_state(cancel) == CancelState::Cancelled
+                || clock::CancelToken::any_cancelled(cancel)
             {
-                return WorkingStatus::Cancelled;
+                return Ok(WorkingStatus::Cancelled);
             }
             if clock.is_frame_expired() {
                 break;
@@ -342,7 +329,7 @@ impl Working {
 
             let curr_row_elims = Working::row_elimination_count(&self.stats);
             if round == 0 || curr_row_elims > last_row_elims {
-                let empty_scan = self.eliminate_empty_cols();
+                let empty_scan = self.eliminate_empty_cols()?;
                 if empty_scan > 0 {
                     clock.record(clock::CounterFamily::Scan, empty_scan);
                 }
@@ -360,8 +347,8 @@ impl Working {
                 }
                 last_row_elims = Working::row_elimination_count(&self.stats);
             }
-            if cancel_state(cancel) == CancelState::Cancelled {
-                return WorkingStatus::Cancelled;
+            if clock::CancelToken::any_cancelled(cancel) {
+                return Ok(WorkingStatus::Cancelled);
             }
             if clock.is_frame_expired() {
                 break;
@@ -369,12 +356,11 @@ impl Working {
 
             let aggr_status = self.aggregate_equalities(config, cancel, clock);
             if aggr_status == WorkingStatus::Infeasible {
-                return WorkingStatus::Infeasible;
+                return Ok(WorkingStatus::Infeasible);
             }
-            if aggr_status == WorkingStatus::Cancelled
-                || cancel_state(cancel) == CancelState::Cancelled
+            if aggr_status == WorkingStatus::Cancelled || clock::CancelToken::any_cancelled(cancel)
             {
-                return WorkingStatus::Cancelled;
+                return Ok(WorkingStatus::Cancelled);
             }
 
             if self.stats == before || clock.is_frame_expired() {
@@ -388,7 +374,7 @@ impl Working {
                 clock.record(clock::CounterFamily::Scan, obj_scan);
             }
         }
-        WorkingStatus::Ready
+        Ok(WorkingStatus::Ready)
     }
 
     pub(super) fn row_activity(&self, entries: &[(u32, i64)]) -> Option<Activity> {

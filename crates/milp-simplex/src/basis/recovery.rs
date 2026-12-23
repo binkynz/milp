@@ -35,6 +35,16 @@ pub(crate) enum RebuildStop {
     Cancelled,
 }
 
+impl RebuildStop {
+    /// Why the solve stops with it.
+    pub(crate) fn cause(self) -> solve::Cause {
+        match self {
+            RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
+            RebuildStop::Cancelled => solve::Cause::Cancelled,
+        }
+    }
+}
+
 /// What one solve has learnt to avoid: pivots that went wrong or led back to a recent basis, the
 /// rows they block, and leaving rows whose rays failed certification.
 #[derive(Clone, Debug, PartialEq, Eq)]

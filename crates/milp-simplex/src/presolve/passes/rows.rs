@@ -237,7 +237,7 @@ impl working::Working {
         // visit would tighten nothing either, so it is only counted.
         let mut settled = vec![false; self.rows.len()];
         for _pass in 0..max_passes {
-            if working::cancel_state(cancel) == working::CancelState::Cancelled {
+            if clock::CancelToken::any_cancelled(cancel) {
                 return working::WorkingStatus::Cancelled;
             }
             if clock.is_frame_expired() {

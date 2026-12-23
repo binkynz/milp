@@ -12,7 +12,7 @@
 use milp_core::clock;
 use milp_core::index::Key as _;
 
-use crate::basis::{self, inverse, unscaled, verification};
+use crate::basis::{self, inverse, lifecycle, unscaled, verification};
 use crate::factor::policy as factor_policy;
 use crate::primal::{perturbation, phase, pricing};
 use crate::state::{domain, partition};
@@ -233,21 +233,15 @@ pub(crate) fn check_unscaled(
     basis: &basis::Basis,
     state: &mut state::State,
     scaling: &scale::Scaling,
-    retry: &verification::Retry,
+    lifecycle: &lifecycle::Lifecycle,
     unscaled: &mut unscaled::Unscaled,
 ) -> Result<unscaled::Ruling, session::InvariantError> {
     let tolerance = basis.tolerances().numerical.feasibility.dual;
-    let retry_pass = if retry.exponent().is_some() {
-        unscaled::RetryPass::Retrying
-    } else {
-        unscaled::RetryPass::Initial
-    };
-    let ruling = unscaled.check(
-        state,
-        scaling,
+    let ruling = lifecycle.check(
+        unscaled,
+        (state, scaling),
         tolerance,
         verification::CarryOrigin::Full,
-        retry_pass,
     )?;
     if let unscaled::Ruling::Retry(_) = ruling
         && !basis

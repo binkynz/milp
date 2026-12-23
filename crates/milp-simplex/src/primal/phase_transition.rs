@@ -3,7 +3,6 @@
 use milp_core::clock;
 use milp_core::index::Key as _;
 
-use crate::basis::recovery;
 use crate::dual::iteration as dual_iter;
 use crate::factor::policy as factor_policy;
 use crate::primal::{self, acceptance, phase};
@@ -76,7 +75,7 @@ impl primal::Primal {
         clock: &mut clock::DetClock,
     ) -> Result<(), session::InvariantError> {
         let primal_tol = basis.tolerances().numerical.feasibility.primal;
-        let allowance = self.verify.strictness.allowance(primal_tol);
+        let allowance = self.lifecycle.strictness.allowance(primal_tol);
         basis.recompute_primals(env.scaling, state)?;
         if self
             .core
@@ -218,10 +217,7 @@ impl primal::Primal {
             scope,
         )?;
         if let Some(stop) = basis.recovery_mut().rebuilt(verified, state.partition()) {
-            return Ok(Some(match stop {
-                recovery::RebuildStop::Trouble(trouble) => dual_iter::Exit::Trouble(trouble),
-                recovery::RebuildStop::Cancelled => dual_iter::Exit::Cancelled,
-            }));
+            return Ok(Some(dual_iter::Exit::from_stop(stop)));
         }
         if matches!(
             verified,

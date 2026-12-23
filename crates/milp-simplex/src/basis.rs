@@ -19,6 +19,7 @@ use crate::state::{partition, primal};
 use crate::{policy, scale, session, slot, state};
 
 pub(crate) mod inverse;
+pub(crate) mod lifecycle;
 pub(crate) mod maintenance;
 pub(crate) mod price;
 pub(crate) mod recompute;

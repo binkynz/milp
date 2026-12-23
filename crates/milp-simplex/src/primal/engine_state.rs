@@ -1,7 +1,7 @@
 //! Borrow-cadence state sub-structs owned by [`super::Primal`] and [`super::HeldPrimal`].
 
-use crate::basis::{self, unscaled, verification};
-use crate::counter::{self, diagnostics as counter_diag};
+use crate::basis::{self, unscaled};
+use crate::counter::diagnostics as counter_diag;
 use crate::primal;
 use crate::primal::long_step;
 use crate::primal::perturbation;
@@ -9,7 +9,6 @@ use crate::primal::phase;
 use crate::primal::pricing;
 use crate::primal::ratio;
 use crate::primal::stall;
-use crate::solve;
 use crate::state;
 
 /// Core algorithmic state shared with [`super::HeldPrimal`] checkpoints.
@@ -19,7 +18,6 @@ pub(super) struct PrimalCore {
     pub(super) pricing: pricing::Pricing,
     pub(super) expand: ratio::ExpandState,
     pub(super) perturbation: perturbation::Perturbation,
-    pub(super) debt: crate::basis::work::Debt,
 }
 
 impl PrimalCore {
@@ -28,20 +26,15 @@ impl PrimalCore {
         self.pricing.clone_from(&src.pricing);
         self.expand = src.expand;
         self.perturbation.clone_from(&src.perturbation);
-        self.debt = src.debt;
     }
 }
 
-/// Verification, tolerance retry, and deferred-bound state held across checkpoints.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Verification state of the primal alone, held across checkpoints beside its lifecycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct VerifyState {
-    pub(super) strictness: verification::Strictness,
     pub(super) refine_attempts: u8,
-    pub(super) vertex_confirmation: solve::solution::VertexConfirmation,
-    pub(super) retry: verification::Retry,
     pub(super) unscaled: unscaled::Unscaled,
     pub(super) pending_diagnostics: counter_diag::Diagnostics,
-    pub(super) held: Option<unscaled::Held>,
 }
 
 /// Degeneracy, Bland-burst, and Phase I dual-scale tracking held across checkpoints.
@@ -90,11 +83,4 @@ pub(super) struct RunState {
     pub(super) col_tabu_retried: primal::ColTabuRetry,
     pub(super) populate_stage: primal::PopulateStage,
     pub(super) startup_populate: primal::StartupPopulate,
-}
-
-/// Pending clock-attributed touched counters and factor work deltas.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct ClockedStats {
-    pub(super) touched: counter::Touched,
-    pub(super) work: counter::touched::ClockWorkDeltas,
 }

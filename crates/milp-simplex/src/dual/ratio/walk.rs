@@ -28,18 +28,14 @@ impl super::Ratio {
                 if !group.is_empty() {
                     match self.breakpoints.cross(group.clone(), params.slope) {
                         breakpoint::Crossing::Turns => {
-                            let members = self
-                                .breakpoints
-                                .candidates()
-                                .get(group.clone())
-                                .unwrap_or_default();
+                            let members = self.breakpoints.members(group.clone())?;
                             if members
                                 .iter()
                                 .any(|candidate| candidate.absorbs(scaling, params.slope))
                             {
                                 self.tally.widely();
                             }
-                            self.turn(group, None, &excluded)
+                            self.turn(group, None, &excluded)?
                         }
                         breakpoint::Crossing::Passes { drop } => {
                             let pass2 = self.breakpoints.collect_windowed(
@@ -59,7 +55,7 @@ impl super::Ratio {
                                         scaling,
                                         params.limits,
                                         &excluded,
-                                    ) {
+                                    )? {
                                         WalkWithin::Found(found) => found,
                                         WalkWithin::Exhausted(cursor) => {
                                             self.breakpoints.merge_overflow();
@@ -69,7 +65,7 @@ impl super::Ratio {
                                                 scaling,
                                                 params.limits,
                                                 &excluded,
-                                            ) {
+                                            )? {
                                                 WalkWithin::Found(found) => found,
                                                 WalkWithin::Exhausted(cursor2) => self
                                                     .finish_window_fallback(
@@ -90,7 +86,7 @@ impl super::Ratio {
                                         scaling,
                                         params.limits,
                                         &excluded,
-                                    ) {
+                                    )? {
                                         WalkWithin::Found(found) => found,
                                         WalkWithin::Exhausted(cursor) => self
                                             .finish_window_fallback(
@@ -101,7 +97,7 @@ impl super::Ratio {
                                             )?,
                                     }
                                 }
-                                _ => self.walk(scaling, params.slope, params.limits, excluded),
+                                _ => self.walk(scaling, params.slope, params.limits, excluded)?,
                             }
                         }
                     }
@@ -109,12 +105,12 @@ impl super::Ratio {
                     self.hidden =
                         self.breakpoints
                             .collect(row, state, params.direction, params.limits)?;
-                    self.walk(scaling, params.slope, params.limits, excluded)
+                    self.walk(scaling, params.slope, params.limits, excluded)?
                 }
             }
             breakpoint::ScanMode::Window(limit) => {
                 let initial = WalkCursor::start(params.slope);
-                match self.walk_within(initial, limit, scaling, params.limits, &excluded) {
+                match self.walk_within(initial, limit, scaling, params.limits, &excluded)? {
                     WalkWithin::Found(found) => found,
                     WalkWithin::Exhausted(cursor) => self.finish_window_fallback(
                         (row, state, scaling),
@@ -124,10 +120,10 @@ impl super::Ratio {
                     )?,
                 }
             }
-            _ => self.walk(scaling, params.slope, params.limits, excluded),
+            _ => self.walk(scaling, params.slope, params.limits, excluded)?,
         };
         self.gain = match choice {
-            super::Choice::Enter { step, .. } => self.gained(params.slope, step),
+            super::Choice::Enter { step, .. } => self.gained(params.slope, step)?,
             _ => 0.0,
         };
         Ok(choice)
@@ -146,7 +142,7 @@ impl super::Ratio {
     ) -> Result<super::Choice, session::InvariantError> {
         self.breakpoints
             .collect_above(row, state, params.direction, params.limits, limit)?;
-        Ok(self.walk_from(cursor, scaling, params.limits, excluded))
+        self.walk_from(cursor, scaling, params.limits, excluded)
     }
 
     fn walk_within(
@@ -156,21 +152,17 @@ impl super::Ratio {
         scaling: &scale::Scaling,
         limits: super::Limits,
         excluded: &impl Fn(slot::Var) -> bool,
-    ) -> WalkWithin {
+    ) -> Result<WalkWithin, session::InvariantError> {
         loop {
             let length = match self.breakpoints.next_within(cursor.start, limit) {
                 breakpoint::NextWithin::Group(len) => len,
                 breakpoint::NextWithin::ExceedsLimit | breakpoint::NextWithin::Done => {
-                    return WalkWithin::Exhausted(cursor);
+                    return Ok(WalkWithin::Exhausted(cursor));
                 }
             };
             let group = cursor.start..cursor.start + length;
             let crossing = self.breakpoints.cross(group.clone(), cursor.slope);
-            let members = self
-                .breakpoints
-                .candidates()
-                .get(group.clone())
-                .unwrap_or_default();
+            let members = self.breakpoints.members(group.clone())?;
 
             let breakpoint::Crossing::Passes { drop } = crossing else {
                 for _ in 0..cursor.passed_groups {
@@ -182,7 +174,9 @@ impl super::Ratio {
                 {
                     self.tally.widely();
                 }
-                return WalkWithin::Found(self.turn(group, cursor.strongest, excluded));
+                return self
+                    .turn(group, cursor.strongest, excluded)
+                    .map(WalkWithin::Found);
             };
 
             let flips_before = self.flips.len();
@@ -209,7 +203,7 @@ impl super::Ratio {
         slope: f64,
         limits: super::Limits,
         excluded: impl Fn(slot::Var) -> bool,
-    ) -> super::Choice {
+    ) -> Result<super::Choice, session::InvariantError> {
         self.walk_from(WalkCursor::start(slope), scaling, limits, &excluded)
     }
 
@@ -219,7 +213,7 @@ impl super::Ratio {
         scaling: &scale::Scaling,
         limits: super::Limits,
         excluded: &impl Fn(slot::Var) -> bool,
-    ) -> super::Choice {
+    ) -> Result<super::Choice, session::InvariantError> {
         for _ in 0..cursor.passed_groups {
             self.tally.passed();
         }
@@ -229,11 +223,7 @@ impl super::Ratio {
         while let Some(length) = self.breakpoints.next(start) {
             let group = start..start + length;
             let crossing = self.breakpoints.cross(group.clone(), slope);
-            let members = self
-                .breakpoints
-                .candidates()
-                .get(group.clone())
-                .unwrap_or_default();
+            let members = self.breakpoints.members(group.clone())?;
 
             let breakpoint::Crossing::Passes { drop } = crossing else {
                 if members
@@ -268,31 +258,27 @@ impl super::Ratio {
 
         let passed = !self.flips.is_empty();
         self.flips.clear();
-        match (rounding, passed) {
+        Ok(match (rounding, passed) {
             (true, true) => super::Choice::Blocked,
             (true, false) if self.hidden > 0.0 => super::Choice::Hidden,
             _ => super::Choice::Ray,
-        }
+        })
     }
 
     // The dual objective's gain along the step: each flipped breakpoint, in the order the walk
     // passed them, lowers the slope from where it lies, and the step itself ends the last piece.
-    pub(super) fn gained(&self, slope: f64, step: f64) -> f64 {
+    pub(super) fn gained(&self, slope: f64, step: f64) -> Result<f64, session::InvariantError> {
         let mut slope = slope;
         let mut at = 0.0_f64;
         let mut gain = 0.0;
-        let flipped = self
-            .breakpoints
-            .candidates()
-            .get(..self.flips.len())
-            .unwrap_or_default();
+        let flipped = self.breakpoints.members(0..self.flips.len())?;
         for candidate in flipped {
             let next = candidate.step().max(at);
             gain += (next - at) * slope;
             slope -= candidate.lowering();
             at = next;
         }
-        gain + (step.max(at) - at) * slope
+        Ok(gain + (step.max(at) - at) * slope)
     }
 
     // The slope turns in `group`: its chosen member that may enter does, or failing one the
@@ -302,14 +288,10 @@ impl super::Ratio {
         group: Range<usize>,
         strongest: Option<Strongest>,
         excluded: &impl Fn(slot::Var) -> bool,
-    ) -> super::Choice {
+    ) -> Result<super::Choice, session::InvariantError> {
         let (group, flips) = match strongest {
             Some(strongest) => {
-                let members = self
-                    .breakpoints
-                    .candidates()
-                    .get(group.clone())
-                    .unwrap_or_default();
+                let members = self.breakpoints.members(group.clone())?;
                 let has_eligible = members
                     .iter()
                     .any(|candidate| !excluded(candidate.var()) && candidate.alpha().abs() > 0.0);
@@ -330,30 +312,30 @@ impl super::Ratio {
         group: Range<usize>,
         flips: usize,
         excluded: &impl Fn(slot::Var) -> bool,
-    ) -> super::Choice {
+    ) -> Result<super::Choice, session::InvariantError> {
         self.flips.truncate(flips);
         self.enter(group, excluded)
     }
 
-    fn enter(
+    pub(super) fn enter(
         &mut self,
         group: Range<usize>,
         excluded: &impl Fn(slot::Var) -> bool,
-    ) -> super::Choice {
-        let group = self.breakpoints.candidates().get(group).unwrap_or_default();
+    ) -> Result<super::Choice, session::InvariantError> {
+        let group = self.breakpoints.members(group)?;
         let Some((&chosen, tie)) = Selection::chosen_and_tie(group, excluded) else {
             self.flips.clear();
-            return super::Choice::Blocked;
+            return Ok(super::Choice::Blocked);
         };
         self.tally.entered(chosen.alpha().abs(), tie);
 
         self.group
             .extend(group.iter().map(breakpoint::Candidate::var));
-        super::Choice::Enter {
+        Ok(super::Choice::Enter {
             var: chosen.var(),
             alpha: chosen.alpha(),
             step: chosen.step(),
-        }
+        })
     }
 }
 

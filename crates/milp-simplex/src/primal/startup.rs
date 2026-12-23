@@ -133,7 +133,7 @@ impl super::Primal {
                 }
                 super::PopulateStage::PhaseAndDuals => {
                     let allowance = self
-                        .verify
+                        .lifecycle
                         .strictness
                         .allowance(basis.tolerances().numerical.feasibility.primal);
                     let in_phase1 = self

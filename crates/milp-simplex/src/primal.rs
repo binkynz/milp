@@ -30,9 +30,7 @@ pub(crate) mod weights;
 
 use milp_core::clock;
 
-use crate::basis::{self, unscaled, verification};
-use crate::bound::vertex;
-use crate::cert as certificate;
+use crate::basis::{self, lifecycle, verification};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::iteration as dual_iter;
 use crate::model;
@@ -84,10 +82,11 @@ enum StartupPopulate {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Primal {
     core: engine_state::PrimalCore,
+    lifecycle: lifecycle::Lifecycle,
     verify: engine_state::VerifyState,
     stall: engine_state::StallState,
     run: engine_state::RunState,
-    clocked: engine_state::ClockedStats,
+    clocked: lifecycle::Clocked,
 }
 
 /// Lean snapshot of the primal solver state restored by a hold, omitting ratio scratch,
@@ -95,6 +94,7 @@ pub(crate) struct Primal {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeldPrimal {
     core: engine_state::PrimalCore,
+    lifecycle: lifecycle::Lifecycle,
     verify: engine_state::VerifyState,
     stall: engine_state::StallState,
 }
@@ -114,17 +114,9 @@ impl Primal {
                 pricing: pricing::Pricing::new(total_vars, settings.pricing.primal_pricing),
                 expand: ratio::ExpandState::new(settings.numerical.feasibility.primal),
                 perturbation: perturbation::Perturbation::new(settings.perturbation),
-                debt: crate::basis::work::Debt::default(),
             },
-            verify: engine_state::VerifyState {
-                strictness: verification::Strictness::Loose,
-                refine_attempts: 0,
-                vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
-                retry: verification::Retry::default(),
-                unscaled: unscaled::Unscaled::default(),
-                pending_diagnostics: counter_diag::Diagnostics::default(),
-                held: None,
-            },
+            lifecycle: lifecycle::Lifecycle::new(verification::Strictness::Loose),
+            verify: engine_state::VerifyState::default(),
             stall: engine_state::StallState::new(),
             run: engine_state::RunState {
                 ratio_scratch: long_step::RatioScratch::default(),
@@ -136,7 +128,7 @@ impl Primal {
                 populate_stage: PopulateStage::SeedWeights { next_idx: 0 },
                 startup_populate: StartupPopulate::Full,
             },
-            clocked: engine_state::ClockedStats::default(),
+            clocked: lifecycle::Clocked::default(),
         }
     }
 
@@ -218,6 +210,7 @@ impl Primal {
     pub(crate) fn capture_hold(&self) -> HeldPrimal {
         HeldPrimal {
             core: self.core.clone(),
+            lifecycle: self.lifecycle,
             verify: self.verify,
             stall: self.stall,
         }
@@ -225,65 +218,45 @@ impl Primal {
 
     pub(crate) fn overwrite_hold(&self, held: &mut HeldPrimal) {
         held.core.clone_from_core(&self.core);
+        held.lifecycle = self.lifecycle;
         held.verify = self.verify;
         held.stall = self.stall;
     }
 
     pub(crate) fn resume_hold(&mut self, held: &HeldPrimal) {
         self.core.clone_from_core(&held.core);
+        self.lifecycle = held.lifecycle;
         self.verify = held.verify;
         self.stall = held.stall;
         self.reset_populate();
     }
 
     pub(crate) fn carry(&mut self, old: &Primal) {
-        let mut owed = old.core.debt;
-        self.core.debt.owe(owed.settle());
+        self.lifecycle.carry(&old.lifecycle);
     }
 
-    pub(crate) fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
-        self.verify.vertex_confirmation
+    pub(crate) fn lifecycle(&self) -> &lifecycle::Lifecycle {
+        &self.lifecycle
     }
 
-    pub(crate) fn confirm_vertex(&mut self, confirmation: solve::solution::VertexConfirmation) {
-        self.verify.vertex_confirmation = confirmation;
-    }
-
-    pub(crate) fn scope(&self) -> vertex::Scope {
-        match self.verify.retry {
-            verification::Retry::Idle { .. } => vertex::Scope::ByWidth,
-            verification::Retry::Active { .. } => vertex::Scope::Always,
-        }
-    }
-
-    pub(crate) fn held(&self, binding: certificate::Binding) -> Option<milp_exact::value::Value> {
-        self.verify.held.and_then(|held| held.value(binding))
-    }
-
-    pub(crate) fn hold(&mut self, held: Option<unscaled::Held>) {
-        self.verify.held = held;
-    }
-
-    pub(crate) fn retrying(&self) -> bool {
-        self.verify.retry.exponent().is_some()
+    pub(crate) fn lifecycle_mut(&mut self) -> &mut lifecycle::Lifecycle {
+        &mut self.lifecycle
     }
 
     pub(crate) fn begin(&mut self, basis: &mut basis::Basis, pivots: solve::Pivots) {
         basis.begin();
-        self.run.budget = basis::work::Budget::new(pivots, self.core.debt.settle());
+        self.run.budget = self.lifecycle.budget(pivots);
         self.core
             .expand
             .reset(basis.tolerances().numerical.feasibility.primal);
         self.core.perturbation.begin();
-        self.verify.strictness = if basis.tolerances().numerical.feasibility.primal <= 1e-10 {
+        let tight = basis.tolerances().numerical.feasibility.primal <= 1e-10;
+        self.lifecycle.begin(if tight {
             verification::Strictness::Strict
         } else {
             verification::Strictness::Loose
-        };
+        });
         self.verify.refine_attempts = 0;
-        self.verify.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.verify.retry = verification::Retry::default();
-        self.verify.held = None;
         self.stall = engine_state::StallState::new();
         self.run.previous_basis_fingerprint = state::partition::Fingerprint::default();
         self.run.rebuilds_since_polish = 0;
@@ -302,8 +275,8 @@ impl Primal {
         counters: &mut counter::Counters,
         pivots: solve::Pivots,
     ) {
-        self.run.budget = basis::work::Budget::new(pivots, self.core.debt.settle());
-        self.verify.retry.resume(state, counters);
+        self.run.budget = self.lifecycle.budget(pivots);
+        self.lifecycle.retry.resume(state, counters);
     }
 
     pub(crate) fn iterate(
@@ -328,8 +301,8 @@ impl Primal {
         let before = env.counters.pivots;
         let mut env = env;
         let exit = self.pivots(basis, state, &mut env, scope, clock)?;
-        self.verify.retry = self
-            .verify
+        self.lifecycle.retry = self
+            .lifecycle
             .retry
             .pivoted(env.counters.pivots.saturating_sub(before));
 
@@ -422,7 +395,7 @@ impl Primal {
     ) {
         self.flush_touched_to_clock(basis, clock);
         let _ = self.run.budget.poll_clock(clock);
-        self.verify.retry.leave(state, counters);
+        self.lifecycle.retry.leave(state, counters);
         let diagnostics = self.drain_diagnostics(basis);
         self.verify.pending_diagnostics.absorb(&diagnostics);
     }
@@ -437,17 +410,8 @@ impl Primal {
     }
 
     pub(crate) fn take_touched(&mut self, basis: &mut basis::Basis) -> counter::Touched {
-        let mut out = std::mem::take(&mut self.clocked.touched);
-        let mut raw = basis.take_touched();
-        let ops = self.core.pricing.take_work_ops();
-        let scan_ph = self.core.phase.take_scan_work();
-        raw.linear.chuzr = raw
-            .linear
-            .chuzr
-            .saturating_add(ops.chuzr_scans)
-            .saturating_add(scan_ph);
-        out.absorb(raw);
-        out
+        let (raw, _, _) = self.drain_touched(basis);
+        self.clocked.take_touched(raw)
     }
 
     pub(crate) fn flush_touched_to_clock(
@@ -456,6 +420,22 @@ impl Primal {
         clock: &mut clock::DetClock,
     ) {
         basis.settle_copied(clock);
+        let (raw, ops, phase_scan) = self.drain_touched(basis);
+        let priced = lifecycle::Priced {
+            engine: ops.unclocked_scans,
+            scan: ops.unclocked_scans.saturating_add(phase_scan),
+            update: ops.updates,
+        };
+        self.clocked
+            .flush(raw, basis.take_clock_work_deltas(), priced, clock);
+    }
+
+    // The counters since the last drain, their CHUZR scans filled in from the pricing's operations
+    // and the phase's scans, which come with them.
+    fn drain_touched(
+        &mut self,
+        basis: &mut basis::Basis,
+    ) -> (counter::Touched, pricing::WorkOps, u64) {
         let mut raw = basis.take_touched();
         let ops = self.core.pricing.take_work_ops();
         let phase_scan = self.core.phase.take_scan_work();
@@ -464,31 +444,7 @@ impl Primal {
             .chuzr
             .saturating_add(ops.chuzr_scans)
             .saturating_add(phase_scan);
-        let deltas = basis.take_clock_work_deltas();
-
-        self.clocked.touched.absorb(raw);
-        self.clocked.work.absorb(deltas);
-
-        let engine_ops = raw
-            .solves()
-            .saturating_add(raw.linear.kernel)
-            .saturating_add(raw.passes.recomputed)
-            .saturating_add(ops.unclocked_scans);
-        if engine_ops > 0 {
-            clock.record(clock::CounterFamily::Engine, engine_ops);
-        }
-        let clock_scan_ops = ops.unclocked_scans.saturating_add(phase_scan);
-        if clock_scan_ops > 0 {
-            clock.record(clock::CounterFamily::Scan, clock_scan_ops);
-        }
-        let factor_ops = deltas.factor_ops();
-        if factor_ops > 0 {
-            clock.record(clock::CounterFamily::Factorisation, factor_ops);
-        }
-        let update_ops = deltas.update_ops().saturating_add(ops.updates);
-        if update_ops > 0 {
-            clock.record(clock::CounterFamily::Update, update_ops);
-        }
+        (raw, ops, phase_scan)
     }
 
     fn drain_diagnostics(&mut self, basis: &mut basis::Basis) -> counter_diag::Diagnostics {

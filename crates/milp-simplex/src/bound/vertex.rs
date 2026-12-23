@@ -157,7 +157,7 @@ impl Vertex {
             let slot_u = slot as usize;
             let var = slot::Var::from_slot(slot);
             let raw_value = *primal_vals.get(slot_u).ok_or(missing)?;
-            let col_exp = col_exps.get(slot_u).copied().unwrap_or(0);
+            let col_exp = *col_exps.get(slot_u).ok_or(missing)?;
             let value = if raw_value == 0.0 {
                 0.0
             } else if col_exp == 0 {
@@ -280,14 +280,10 @@ impl Vertex {
             if bound_sides == BoundSides::None {
                 continue;
             }
+            let row_exp = *row_exps.get(row_u).ok_or(missing)?;
+            let raw_exp = *row_raw_exps.get(row_u).ok_or(missing)?;
             let primal_exp = policy::VERTEX_EXPONENT
-                + row_exps.get(row_u).copied().unwrap_or(0).min(
-                    row_raw_exps
-                        .get(row_u)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_add(policy::STRICT_COLUMN_LIMIT),
-                );
+                + row_exp.min(raw_exp.saturating_add(policy::STRICT_COLUMN_LIMIT));
             let fit = match activity {
                 RowActivity::Whole(whole) => {
                     Vertex::fits_whole_direct(bound_sides, lower, upper, primal_exp, whole)

@@ -16,31 +16,12 @@ use crate::{counter, scale, slot};
 impl dual::Dual {
     // Back to a held dual state, what is owed for it, and the held ending.
     pub(crate) fn resume(&mut self, held: &dual::Dual) {
-        self.pricing.clone_from(&held.pricing);
-        self.pricing.clear_shortlist();
-        self.step.perturbation = held.step.perturbation.ruled(self.step.perturbation.rule());
-        self.session = dual::session::Session {
-            acceptance: self.session.acceptance,
-            ..held.session
-        };
+        self.resume_hold(&held.capture_hold());
     }
 
     // Whether everything `resume` copies is equal.
     pub(crate) fn resumes_as(&self, other: &dual::Dual) -> bool {
-        self.pricing == other.pricing
-            && (
-                self.step.perturbation,
-                self.session.debt,
-                self.session.strictness,
-                self.session.retry,
-                self.session.held,
-            ) == (
-                other.step.perturbation,
-                other.session.debt,
-                other.session.strictness,
-                other.session.retry,
-                other.session.held,
-            )
+        self.capture_hold() == other.capture_hold()
     }
 
     pub(crate) fn pricing_mut(&mut self) -> &mut pricing::Pricing {
@@ -1934,15 +1915,15 @@ mod remedies {
         let (_, scaling) = core::covering();
         let settings = policy::SimplexPolicy::default();
         let mut held = dual::Dual::new(&scaling, settings);
-        held.session.retry = verification::Retry::default().pivoted(40).round(17);
+        held.lifecycle.retry = verification::Retry::default().pivoted(40).round(17);
 
         let mut resumed = dual::Dual::new(&scaling, settings);
         assert!(!resumed.resumes_as(&held));
         resumed.resume(&held);
         assert!(resumed.resumes_as(&held));
-        assert!(resumed.retrying());
+        assert!(resumed.lifecycle.retrying());
 
-        resumed.session.retry = verification::Retry::default().pivoted(40).round(16);
+        resumed.lifecycle.retry = verification::Retry::default().pivoted(40).round(16);
         assert!(!resumed.resumes_as(&held));
     }
 
@@ -2068,11 +2049,11 @@ mod remedies {
             .unwrap();
         assert_eq!(outcome, verification::Settlement::Continue);
         assert!(!basis.inverse().stale());
-        assert_eq!(dual.session.strictness, verification::Strictness::Strict);
+        assert_eq!(dual.lifecycle.strictness, verification::Strictness::Strict);
 
         // Going on past an accepted optimum gives a used-up retreat back.
-        dual.session.strictness = verification::Strictness::Retreated;
-        dual.confirm_vertex(solve::solution::VertexConfirmation::SteeredSurrogate);
+        dual.lifecycle.strictness = verification::Strictness::Retreated;
+        dual.lifecycle.vertex_confirmation = solve::solution::VertexConfirmation::SteeredSurrogate;
         let started = dual
             .sharpen(
                 &mut basis,
@@ -2082,9 +2063,9 @@ mod remedies {
             )
             .unwrap();
         assert_eq!(started, dual::StartOutcome::Started);
-        assert_eq!(dual.session.strictness, verification::Strictness::Strict);
+        assert_eq!(dual.lifecycle.strictness, verification::Strictness::Strict);
         assert_eq!(
-            dual.vertex_confirmation(),
+            dual.lifecycle.vertex_confirmation,
             solve::solution::VertexConfirmation::Confirmed
         );
     }

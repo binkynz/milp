@@ -57,7 +57,7 @@ impl primal::Primal {
                 return Ok(dual_iter::Exit::Trouble(trouble));
             }
 
-            let allowance = self.verify.strictness.allowance(primal_tol);
+            let allowance = self.lifecycle.strictness.allowance(primal_tol);
             let polish = self.active_polish_mode(primal_tol);
             let pick =
                 self.pick_next_entering(state, (env.scaling, dual_tol, polish, scope), clock)?;
@@ -163,7 +163,7 @@ impl primal::Primal {
             dual_tol
         };
         let retry_guard = (self.core.phase.mode() == phase::PhaseMode::PhaseII
-            && self.verify.retry.exponent().is_some())
+            && self.lifecycle.retrying())
         .then(|| unscaled::RetryDualGuard::new(state, scaling));
         self.core.pricing.pick_entering(
             pricing::PickEnv {
@@ -273,7 +273,7 @@ impl primal::Primal {
             };
         }
 
-        let dual_scope = if self.verify.retry.exponent().is_some() {
+        let dual_scope = if self.lifecycle.retrying() {
             acceptance::DualCheckScope::RetryUnscaled
         } else {
             acceptance::DualCheckScope::Working

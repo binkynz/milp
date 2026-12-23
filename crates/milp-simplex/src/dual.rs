@@ -33,7 +33,7 @@ mod telemetry;
 
 use milp_core::clock;
 
-use crate::basis::{self as shared_basis, inverse, unscaled, verification};
+use crate::basis::{self as shared_basis, inverse, lifecycle, unscaled, verification};
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::session::rowset;
 use crate::{policy, scale, solve, state};
@@ -60,20 +60,20 @@ enum WarmProbeMode {
 pub(crate) struct Dual {
     pricing: pricing::Pricing,
     step: iteration::StepState,
-    session: session::Session,
+    lifecycle: lifecycle::Lifecycle,
+    acceptance: acceptance::Acceptance,
     telemetry: iteration::Telemetry,
-    clocked_touched: counter::Touched,
-    clocked_work: counter::touched::ClockWorkDeltas,
+    clocked: lifecycle::Clocked,
     warm_probe: WarmProbeMode,
 }
 
 /// Lean snapshot of the dual solver state restored by a hold, omitting ratio-test scratch,
-/// progress counters, telemetry samples, and pending clock deltas.
+/// progress counters, acceptance rounds, telemetry samples, and pending clock deltas.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HeldDual {
     pricing: pricing::Pricing,
     perturbation: perturbation::Perturbation,
-    session: session::Session,
+    lifecycle: lifecycle::Lifecycle,
 }
 
 impl HeldDual {
@@ -101,14 +101,8 @@ impl Dual {
                 ),
                 progress: iteration::Progress::new(),
             },
-            session: session::Session {
-                debt: crate::basis::work::Debt::default(),
-                acceptance: acceptance::Acceptance::new(settings.acceptance.cleanup_rounds),
-                strictness: verification::Strictness::Loose,
-                vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
-                retry: verification::Retry::default(),
-                held: None,
-            },
+            lifecycle: lifecycle::Lifecycle::new(verification::Strictness::Loose),
+            acceptance: acceptance::Acceptance::new(settings.acceptance.cleanup_rounds),
             telemetry: iteration::Telemetry {
                 tally: perturbation::Tally::default(),
                 trace: trace::Trace::new(),
@@ -116,8 +110,7 @@ impl Dual {
                 unscaled: unscaled::Unscaled::default(),
                 retried: counter_diag::Retried::default(),
             },
-            clocked_touched: counter::Touched::default(),
-            clocked_work: counter::touched::ClockWorkDeltas::default(),
+            clocked: lifecycle::Clocked::default(),
             warm_probe: WarmProbeMode::Standard,
         }
     }
@@ -131,24 +124,21 @@ impl Dual {
         HeldDual {
             pricing: self.pricing.clone(),
             perturbation: self.step.perturbation,
-            session: self.session,
+            lifecycle: self.lifecycle,
         }
     }
 
     pub(crate) fn overwrite_hold(&self, held: &mut HeldDual) {
         held.pricing.clone_from(&self.pricing);
         held.perturbation = self.step.perturbation;
-        held.session = self.session;
+        held.lifecycle = self.lifecycle;
     }
 
     pub(crate) fn resume_hold(&mut self, held: &HeldDual) {
         self.pricing.clone_from(&held.pricing);
         self.pricing.clear_shortlist();
         self.step.perturbation = held.perturbation.ruled(self.step.perturbation.rule());
-        self.session = session::Session {
-            acceptance: self.session.acceptance,
-            ..held.session
-        };
+        self.lifecycle = held.lifecycle;
     }
 
     // Every later solve waits for its raise by `rule`.
@@ -171,8 +161,7 @@ impl Dual {
     // An engine rebuilt on fewer rows from `old`, before its basis is loaded: the factor's
     // schedule and pivoting ladder go on, and what `old` owed is owed here.
     pub(crate) fn carry(&mut self, old: &Dual) {
-        let mut owed = old.session.debt;
-        self.session.debt.owe(owed.settle());
+        self.lifecycle.carry(&old.lifecycle);
     }
 
     pub(crate) fn pricing_crossover(&self) -> pricing::CrossoverSnapshot {
@@ -183,12 +172,12 @@ impl Dual {
         self.pricing.restore_crossover(snapshot);
     }
 
-    pub(crate) fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
-        self.session.vertex_confirmation
+    pub(crate) fn lifecycle(&self) -> &lifecycle::Lifecycle {
+        &self.lifecycle
     }
 
-    pub(crate) fn confirm_vertex(&mut self, confirmation: solve::solution::VertexConfirmation) {
-        self.session.vertex_confirmation = confirmation;
+    pub(crate) fn lifecycle_mut(&mut self) -> &mut lifecycle::Lifecycle {
+        &mut self.lifecycle
     }
 
     pub(crate) fn arm_warm_probe(&mut self) {
@@ -207,15 +196,12 @@ impl Dual {
         cutoff: Option<f64>,
     ) {
         basis.begin();
-        self.step.budget = crate::basis::work::Budget::new(pivots, self.session.debt.settle());
+        self.step.budget = self.lifecycle.budget(pivots);
         self.step.progress.begin(cutoff);
         self.step.perturbation.begin();
-        self.session.acceptance.begin();
+        self.acceptance.begin();
         self.telemetry.trace.rebase();
-        self.session.strictness = verification::Strictness::Loose;
-        self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        self.session.retry = verification::Retry::default();
-        self.session.held = None;
+        self.lifecycle.begin(verification::Strictness::Loose);
     }
 
     pub(crate) fn proceed(
@@ -225,8 +211,8 @@ impl Dual {
         pivots: solve::Pivots,
         cutoff: Option<i64>,
     ) {
-        self.step.budget = crate::basis::work::Budget::new(pivots, self.session.debt.settle());
-        self.session.retry.resume(state, counters);
+        self.step.budget = self.lifecycle.budget(pivots);
+        self.lifecycle.retry.resume(state, counters);
         self.step
             .progress
             .retarget(verification::Retry::scaled_cutoff(state, cutoff));
@@ -244,7 +230,7 @@ impl Dual {
         let owed = self
             .dual_basis(basis)
             .load(state, scaling, counters, carried)?;
-        self.session.debt.owe(owed);
+        self.lifecycle.debt.owe(owed);
         Ok(())
     }
 
@@ -256,7 +242,7 @@ impl Dual {
         counters: &mut counter::Counters,
     ) -> Result<(), crate::session::InvariantError> {
         let owed = self.dual_basis(basis).append(state, scaling, counters)?;
-        self.session.debt.owe(owed);
+        self.lifecycle.debt.owe(owed);
         self.telemetry.sample.grow(scaling.rows());
         Ok(())
     }
@@ -273,7 +259,7 @@ impl Dual {
         let owed =
             self.dual_basis(basis)
                 .extend(state, scaling, counters, (count, nonzeros), charge)?;
-        self.session.debt.owe(owed);
+        self.lifecycle.debt.owe(owed);
         self.telemetry.sample.grow(scaling.rows());
         Ok(())
     }
@@ -316,8 +302,8 @@ impl Dual {
     ) -> Result<iteration::Exit, crate::session::InvariantError> {
         let before = counters.pivots;
         let exit = self.pivots(basis, (state, scaling, counters), before, cancel, clock)?;
-        self.session.retry = self
-            .session
+        self.lifecycle.retry = self
+            .lifecycle
             .retry
             .pivoted(counters.pivots.saturating_sub(before));
 
@@ -340,7 +326,7 @@ impl Dual {
         clock: &mut clock::DetClock,
     ) -> Result<iteration::Exit, crate::session::InvariantError> {
         let allowance = self
-            .session
+            .lifecycle
             .strictness
             .allowance(basis.tolerances().numerical.feasibility.primal);
 
@@ -356,7 +342,7 @@ impl Dual {
                 return Ok(iteration::Exit::Budget);
             }
             if self
-                .session
+                .lifecycle
                 .retry
                 .capped(counters.pivots.saturating_sub(before))
             {
@@ -371,7 +357,7 @@ impl Dual {
                     return Ok(iteration::Exit::Trouble(basis.recovery().trouble()));
                 }
                 let db = basis::DualBasis::new(basis, &mut self.pricing);
-                let verdict = self.session.acceptance.accept(
+                let verdict = self.acceptance.accept(
                     db,
                     &mut self.step,
                     (state, scaling, counters),
@@ -400,14 +386,14 @@ impl Dual {
 
     fn iteration<'d>(&'d mut self, basis: &'d mut shared_basis::Basis) -> iteration::Iteration<'d> {
         let allowance = self
-            .session
+            .lifecycle
             .strictness
             .allowance(basis.tolerances().numerical.feasibility.primal);
         iteration::Iteration::new(
             basis::DualBasis::new(basis, &mut self.pricing),
             &mut self.step,
             &mut self.telemetry,
-            self.session.acceptance.relaxation(),
+            self.acceptance.relaxation(),
             allowance,
         )
     }

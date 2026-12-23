@@ -374,22 +374,7 @@ impl session::Session {
             .state
             .footprint()
             .saturating_add(self.body.basis.footprint());
-        let engine_fp = match self.spec.settings.dispatch.method {
-            policy::Method::Dual => common.saturating_add(self.body.engines.dual().footprint()),
-            policy::Method::Primal => common.saturating_add(self.body.engines.primal_footprint()),
-            policy::Method::Sifting => common
-                .saturating_add(self.body.engines.dual().footprint())
-                .saturating_add(self.body.engines.primal_footprint()),
-            policy::Method::Auto => {
-                if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
-                    common.saturating_add(self.body.engines.dual().footprint())
-                } else {
-                    common
-                        .saturating_add(self.body.engines.dual().footprint())
-                        .saturating_add(self.body.engines.primal_footprint())
-                }
-            }
-        };
+        let engine_fp = common.saturating_add(self.engine_footprint());
         if include_matrix_scan {
             let scaling = &self.body.scaling;
             let vars = u64::from(scaling.structurals()).saturating_add(u64::from(scaling.rows()));

@@ -7,6 +7,7 @@
 use milp_exact::integer;
 
 use crate::bound::effort;
+use crate::session;
 
 // An upper bound on a product of squared norms, mantissa · 2^exponent, each factor rounded up to
 // its leading 64 bits, so the bound is decided in integers alone.
@@ -152,15 +153,19 @@ pub(super) struct Residue;
 impl Residue {
     pub(super) const PRIME: u64 = integer::MERSENNE_61;
 
+    const MISSING: session::InvariantError = session::InvariantError {
+        at: "screen::residue entry",
+    };
+
     // `lift` reads a matrix entry as I.
     pub(super) fn contradicts_indexed<T, I: integer::Integer>(
         (matrix, lift): (&[T], impl Fn(&T) -> I),
         nz_bits: &[u64],
         (row_count, width, words): (usize, usize, usize),
         effort: &mut effort::Effort,
-    ) -> bool {
+    ) -> Result<bool, session::InvariantError> {
         if width == 0 || row_count < width {
-            return false;
+            return Ok(false);
         }
         effort.integer::<I>(effort::Effort::count(matrix.len()));
         let mut rows: Vec<Vec<u64>> = vec![vec![0_u64; width]; row_count];
@@ -175,51 +180,59 @@ impl Residue {
                     let bit = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     let col = word_idx * 64 + bit;
-                    if let (Some(entry), Some(slot)) = (line.get(col), out.get_mut(col)) {
-                        *slot = lift(entry).residue(Residue::PRIME);
-                    }
+                    let entry = line.get(col).ok_or(Residue::MISSING)?;
+                    *out.get_mut(col).ok_or(Residue::MISSING)? =
+                        lift(entry).residue(Residue::PRIME);
                 }
             }
         }
+        Residue::independent(&mut rows, width, effort)
+    }
 
-        let mut rank = 0;
+    // Whether each of the `width` columns finds a pivot row of its own.
+    fn independent(
+        rows: &mut [Vec<u64>],
+        width: usize,
+        effort: &mut effort::Effort,
+    ) -> Result<bool, session::InvariantError> {
         let mut lead_nz: Vec<(usize, u64)> = Vec::with_capacity(width);
         for column in 0..width {
-            let Some(found) = (rank..rows.len()).find(|&row| {
-                rows.get(row)
-                    .and_then(|line| line.get(column))
-                    .is_some_and(|&entry| entry != 0)
-            }) else {
-                return false;
+            let mut found = None;
+            for (row, line) in rows.iter().enumerate().skip(column) {
+                let entry = *line.get(column).ok_or(Residue::MISSING)?;
+                if entry != 0 {
+                    found = Some((row, entry));
+                    break;
+                }
+            }
+            let Some((found, pivot)) = found else {
+                return Ok(false);
             };
-            rows.swap(rank, found);
+            rows.swap(column, found);
+            let (above, below) = rows.split_at_mut(column + 1);
+            let lead = above.last().ok_or(Residue::MISSING)?;
             lead_nz.clear();
-            let Some(lead) = rows.get(rank) else {
-                return false;
-            };
-            let piv_val = lead.get(column).copied().unwrap_or(0);
             for (col, &val) in lead.iter().enumerate().skip(column) {
                 if val != 0 {
                     lead_nz.push((col, val));
                 }
             }
-            let inverse = Residue::power(piv_val, Residue::PRIME - 2);
-            for line in rows.iter_mut().skip(rank + 1) {
-                let factor = Residue::product(line.get(column).copied().unwrap_or(0), inverse);
+            let inverse = Residue::inverse(pivot)?;
+            for line in below {
+                let entry = *line.get(column).ok_or(Residue::MISSING)?;
+                let factor = Residue::product(entry, inverse);
                 if factor == 0 {
                     continue;
                 }
                 effort.scanned(effort::Effort::count(width));
                 for &(col, above) in &lead_nz {
-                    if let Some(entry) = line.get_mut(col) {
-                        let less = Residue::product(factor, above);
-                        *entry = Residue::sub_mod(*entry, less);
-                    }
+                    let entry = line.get_mut(col).ok_or(Residue::MISSING)?;
+                    let less = Residue::product(factor, above);
+                    *entry = Residue::sub_mod(*entry, less);
                 }
             }
-            rank += 1;
         }
-        true
+        Ok(true)
     }
 
     #[inline]
@@ -234,6 +247,16 @@ impl Residue {
     #[inline]
     fn product(a: u64, b: u64) -> u64 {
         integer::mul_mod_mersenne(a, b)
+    }
+
+    // By Fermat's little theorem; zero has none.
+    fn inverse(value: u64) -> Result<u64, session::InvariantError> {
+        if value == 0 {
+            return Err(session::InvariantError {
+                at: "screen::residue pivot",
+            });
+        }
+        Ok(Residue::power(value, Residue::PRIME - 2))
     }
 
     fn power(base: u64, exponent: u64) -> u64 {
@@ -253,7 +276,7 @@ impl Residue {
 
 #[cfg(test)]
 mod tests {
-    use milp_exact::integer;
+    use milp_exact::{integer, wide};
 
     use crate::bound::effort;
 
@@ -317,6 +340,46 @@ mod tests {
                 (row_count, width, words),
                 effort,
             )
+            .unwrap()
         }
+    }
+
+    #[test]
+    fn a_nonzero_outside_the_matrix_is_an_invariant_error() {
+        let effort = &mut effort::Effort::default();
+        let mut screen = |nz_bits: [u64; 2]| {
+            let matrix = [1_i64, 2, 3, 4];
+            super::Residue::contradicts_indexed(
+                (&matrix[..], |&entry: &i64| {
+                    wide::Wide::from_i128(i128::from(entry))
+                }),
+                &nz_bits,
+                (2, 2, 1),
+                effort,
+            )
+        };
+
+        assert_eq!(screen([0b11, 0b11]), Ok(true));
+        assert_eq!(screen([0b11, 0b111]), Err(super::Residue::MISSING));
+    }
+
+    #[test]
+    fn a_ragged_row_or_a_zero_pivot_is_an_invariant_error() {
+        let effort = &mut effort::Effort::default();
+        let mut independent =
+            |mut rows: Vec<Vec<u64>>| super::Residue::independent(&mut rows, 2, effort);
+
+        assert_eq!(independent(vec![vec![1, 2], vec![3, 4]]), Ok(true));
+        assert_eq!(independent(vec![vec![1, 2], vec![2, 4]]), Ok(false));
+        for ragged in [
+            vec![vec![1, 2], vec![]],
+            vec![vec![1, 2], vec![3]],
+            vec![vec![0], vec![3, 4]],
+        ] {
+            assert_eq!(independent(ragged), Err(super::Residue::MISSING));
+        }
+
+        assert_eq!(super::Residue::inverse(1), Ok(1));
+        assert!(super::Residue::inverse(0).is_err());
     }
 }

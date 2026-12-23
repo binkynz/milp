@@ -9,6 +9,7 @@ use milp_exact::integer;
 
 use crate::model::{column, term};
 use crate::presolve::{self, working};
+use crate::session;
 
 mod rows;
 
@@ -307,7 +308,7 @@ impl working::Working {
         FixOutcome::Applied
     }
 
-    pub(super) fn eliminate_empty_cols(&mut self) -> u64 {
+    pub(super) fn eliminate_empty_cols(&mut self) -> Result<u64, session::InvariantError> {
         for c_idx in 0..self.cols.len() {
             if self.col_deg.get(c_idx).copied().unwrap_or(0) != 0 {
                 continue;
@@ -321,7 +322,7 @@ impl working::Working {
             let Ok(c_u32) = u32::try_from(c_idx) else {
                 continue;
             };
-            let eff_cost = self.first_nonzero_cost(c_idx);
+            let eff_cost = self.first_nonzero_cost(c_idx)?;
             let target = if eff_cost > 0 && !col.steering.lower.is_steering() {
                 Some(col.lower)
             } else if eff_cost < 0 && !col.steering.upper.is_steering() {
@@ -343,7 +344,7 @@ impl working::Working {
                 let _ = self.try_fix_var(c_u32, val, None);
             }
         }
-        u64::try_from(self.cols.len()).unwrap_or(u64::MAX)
+        Ok(u64::try_from(self.cols.len()).unwrap_or(u64::MAX))
     }
 
     pub(super) fn dual_fix_cols(&mut self) -> u64 {

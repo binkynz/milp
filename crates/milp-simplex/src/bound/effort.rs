@@ -3,7 +3,7 @@
 use milp_core::clock;
 use milp_exact::integer;
 
-use crate::counter;
+use crate::{counter, session};
 
 pub(crate) const C384_INT_WEIGHT: u64 = 3;
 pub(crate) const C384_KERNEL_WEIGHT: u64 = 12;
@@ -152,6 +152,8 @@ pub(crate) struct Effort {
     narrow: WidthOps,
     wide: WidthOps,
     refusal: Option<Refusal>,
+    // The first broken invariant of a step, which reads as refused until its evaluation ends.
+    fault: Option<session::InvariantError>,
 }
 
 // The exit that refused a correction: a kernel past the size cap or past the work its rounds
@@ -204,6 +206,16 @@ impl Effort {
     // A step refused, the latest exit replacing any earlier one.
     pub(crate) fn refuse(&mut self, refusal: Refusal) {
         self.refusal = Some(refusal);
+    }
+
+    // An invariant broken by a step, for the evaluation to end on once its exits unwind.
+    pub(crate) fn fail(&mut self, fault: session::InvariantError) {
+        self.fault = self.fault.or(Some(fault));
+    }
+
+    // The first broken invariant, if a step met one.
+    pub(crate) fn sound(&self) -> Result<(), session::InvariantError> {
+        self.fault.map_or(Ok(()), Err)
     }
 
     // What `step` gave, or the refusal it made itself: none where an exact value left the integer's
@@ -338,7 +350,7 @@ mod tests {
     use milp_exact::wide;
 
     use crate::bound::effort;
-    use crate::counter;
+    use crate::{counter, session};
 
     fn clock() -> clock::DetClock {
         clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
@@ -387,5 +399,21 @@ mod tests {
         let budget = effort::Budget::from_clock(frame.clock_mut()).unwrap();
         assert!(budget.ends(counter::Pass::NONE, &refused));
         assert!(effort::Budget::stop_from_clock(frame.clock_mut()).is_none());
+    }
+
+    #[test]
+    fn a_fault_outlives_later_ones_and_every_refusal() {
+        let fault = |at| session::InvariantError { at };
+        let mut effort = effort::Effort::default();
+        assert_eq!(effort.sound(), Ok(()));
+
+        let refused = effort.caused(|effort| {
+            effort.fail(fault("first"));
+            None::<()>
+        });
+        assert_eq!(refused, Err(None));
+        effort.fail(fault("second"));
+        effort.unrefused();
+        assert_eq!(effort.sound(), Err(fault("first")));
     }
 }

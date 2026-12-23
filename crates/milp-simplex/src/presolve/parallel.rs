@@ -245,7 +245,7 @@ impl working::Working {
         let mut signatures = signature::Signatures::with_capacity(self.rows.len(), 0);
 
         for (r_idx, row) in self.rows.iter().enumerate() {
-            if working::cancel_state(cancel) == working::CancelState::Cancelled {
+            if clock::CancelToken::any_cancelled(cancel) {
                 return working::WorkingStatus::Cancelled;
             }
             clock.record(clock::CounterFamily::Scan, 1);
@@ -280,7 +280,7 @@ impl working::Working {
             .chain(std::iter::once(None));
         for (bucket, before) in buckets.zip(singles) {
             for _ in 0..before {
-                if working::cancel_state(cancel) == working::CancelState::Cancelled {
+                if clock::CancelToken::any_cancelled(cancel) {
                     return working::WorkingStatus::Cancelled;
                 }
                 clock.record(clock::CounterFamily::Scan, 1);
@@ -291,7 +291,7 @@ impl working::Working {
             let Some(bucket) = bucket else {
                 break;
             };
-            if working::cancel_state(cancel) == working::CancelState::Cancelled {
+            if clock::CancelToken::any_cancelled(cancel) {
                 return working::WorkingStatus::Cancelled;
             }
             clock.record(clock::CounterFamily::Scan, 1);
@@ -306,7 +306,7 @@ impl working::Working {
             let sigma_1 = head.sign;
 
             for other in bucket.iter().skip(1) {
-                if working::cancel_state(cancel) == working::CancelState::Cancelled {
+                if clock::CancelToken::any_cancelled(cancel) {
                     return working::WorkingStatus::Cancelled;
                 }
                 clock.record(clock::CounterFamily::Scan, 1);

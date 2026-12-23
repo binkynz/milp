@@ -235,11 +235,17 @@ impl<I: integer::Integer> System<I> {
                 effort,
             ),
         };
-        if contradicts {
-            effort.refuse(effort::Refusal::Contradiction);
-            return None;
+        match contradicts {
+            Ok(false) => Some(()),
+            Ok(true) => {
+                effort.refuse(effort::Refusal::Contradiction);
+                None
+            }
+            Err(fault) => {
+                effort.fail(fault);
+                None
+            }
         }
-        Some(())
     }
 
     // Every step, in i128 as far as they fit and in I from there.

@@ -3,7 +3,7 @@
 use milp_core::clock;
 
 use super::acceptance;
-use crate::basis::{self, inverse, recovery, unscaled, verification};
+use crate::basis::{self, inverse, unscaled, verification};
 use crate::factor::policy as factor_policy;
 use crate::state::{self, domain, partition};
 use crate::{dual, model, scale, session, slot, solve};
@@ -21,7 +21,7 @@ impl super::Primal {
             basis,
             state,
             scaling,
-            &self.verify.retry,
+            &self.lifecycle,
             &mut self.verify.unscaled,
         )?;
         if ruling == unscaled::Ruling::Recheck {
@@ -43,7 +43,7 @@ impl super::Primal {
         self.run
             .budget
             .charge(basis::work::Work::entries(pass.count()));
-        self.verify.retry = self.verify.retry.round(exponent);
+        self.lifecycle.retry = self.lifecycle.retry.round(exponent);
         basis.recompute_duals(state, env.scaling)?;
         self.core.pricing.invalidate_shortlist(vars);
         self.core.perturbation.disable_for_polish();
@@ -75,10 +75,9 @@ impl super::Primal {
         }
         basis.refine_primals(env.scaling, state)?;
         basis.recompute_duals(state, env.scaling)?;
-        self.verify.strictness = self.verify.strictness.resumed();
+        self.lifecycle.sharpen();
         self.verify.refine_attempts = 0;
-        self.verify.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
-        let allowance = self.verify.strictness.allowance(primal_tol);
+        let allowance = self.lifecycle.strictness.allowance(primal_tol);
         if self
             .core
             .phase
@@ -107,14 +106,14 @@ impl super::Primal {
         let tolerances = basis.tolerances();
         let vars = state.partition().vars();
         let mut env = env;
-        match self.verify.strictness {
+        match self.lifecycle.strictness {
             verification::Strictness::Loose | verification::Strictness::Strict => {
-                self.verify.strictness = verification::Strictness::Strict;
+                self.lifecycle.strictness = verification::Strictness::Strict;
                 if let Some(cancel_stop) = self.refactor_clean_for_vertex(basis, state, &mut env)? {
                     return Ok(cancel_stop);
                 }
                 let allowance = self
-                    .verify
+                    .lifecycle
                     .strictness
                     .allowance(tolerances.numerical.feasibility.primal);
                 if self
@@ -141,24 +140,32 @@ impl super::Primal {
                     tolerances.numerical.feasibility.dual,
                 )?;
                 if retreat.moved > 0 {
-                    self.verify.strictness = verification::Strictness::Retreated;
+                    self.lifecycle.strictness = verification::Strictness::Retreated;
                     basis.recompute_primals(env.scaling, state)?;
                     basis.refine_primals(env.scaling, state)?;
                     basis.recompute_duals(state, env.scaling)?;
                     self.core.pricing.invalidate_shortlist(vars);
                     return Ok(verification::Settlement::Continue);
                 }
-                self.settle_steered_vertex(env.model, state, tolerances.numerical.feasibility.dual)
+                self.lifecycle.settle_steered(
+                    env.model,
+                    state,
+                    tolerances.numerical.feasibility.dual,
+                )
             }
             verification::Strictness::Retreated => {
                 let allowance = self
-                    .verify
+                    .lifecycle
                     .strictness
                     .allowance(tolerances.numerical.feasibility.primal);
                 if let Some(settled) = self.refine_for_vertex(basis, state, &mut env, allowance)? {
                     return Ok(settled);
                 }
-                self.settle_steered_vertex(env.model, state, tolerances.numerical.feasibility.dual)
+                self.lifecycle.settle_steered(
+                    env.model,
+                    state,
+                    tolerances.numerical.feasibility.dual,
+                )
             }
         }
     }
@@ -290,10 +297,7 @@ impl super::Primal {
                 let verified =
                     basis.verify_primal(verify_env, &mut adapter, &mut self.run.budget, reason)?;
                 if let Some(stop) = basis.recovery_mut().rebuilt(verified, state.partition()) {
-                    return Ok(Some(match stop {
-                        recovery::RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
-                        recovery::RebuildStop::Cancelled => solve::Cause::Cancelled,
-                    }));
+                    return Ok(Some(stop.cause()));
                 }
                 if matches!(
                     verified,
@@ -303,7 +307,7 @@ impl super::Primal {
                 }
                 basis.refine_primals(scaling, state)?;
                 let primal_tol = basis.tolerances().numerical.feasibility.primal;
-                let allowance = self.verify.strictness.allowance(primal_tol);
+                let allowance = self.lifecycle.strictness.allowance(primal_tol);
                 if !self
                     .core
                     .phase
@@ -334,19 +338,6 @@ impl super::Primal {
                 Ok(None)
             }
         }
-    }
-
-    fn settle_steered_vertex(
-        &mut self,
-        model: &model::Model,
-        state: &state::State,
-        dual_tol: f64,
-    ) -> Result<verification::Settlement, session::InvariantError> {
-        let settled = verification::settle_steered(model, state, dual_tol)?;
-        if settled == verification::Settlement::Settled {
-            self.verify.vertex_confirmation = solve::solution::VertexConfirmation::SteeredSurrogate;
-        }
-        Ok(settled)
     }
 }
 
@@ -419,9 +410,9 @@ mod tests {
             let mut bs = basis::Basis::new(&scaling, pol);
             let mut counters = counter::Counters::default();
             let mut engine = primal::Primal::new(&scaling, pol);
-            engine.verify.strictness = before;
+            engine.lifecycle.strictness = before;
             engine.verify.refine_attempts = super::MAX_UNCONFIRMED_REFINES;
-            engine.verify.vertex_confirmation =
+            engine.lifecycle.vertex_confirmation =
                 solve::solution::VertexConfirmation::SteeredSurrogate;
 
             let env = primal::RunEnv {
@@ -432,10 +423,10 @@ mod tests {
             };
             let started = engine.sharpen(&mut bs, &mut st, env).unwrap();
             assert_eq!(started, dual::StartOutcome::Started);
-            assert_eq!(engine.verify.strictness, after);
+            assert_eq!(engine.lifecycle.strictness, after);
             assert_eq!(engine.verify.refine_attempts, 0);
             assert_eq!(
-                engine.vertex_confirmation(),
+                engine.lifecycle.vertex_confirmation,
                 solve::solution::VertexConfirmation::Confirmed
             );
         }

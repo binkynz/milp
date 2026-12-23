@@ -92,7 +92,7 @@ impl working::Working {
         let mut row_terms: Vec<(u32, i64)> = Vec::new();
         let mut candidates: Vec<PivotCandidate> = Vec::new();
         for r_idx in 0..self.rows.len() {
-            if working::cancel_state(cancel) == working::CancelState::Cancelled {
+            if clock::CancelToken::any_cancelled(cancel) {
                 return working::WorkingStatus::Cancelled;
             }
             clock.record(clock::CounterFamily::Scan, 1);
