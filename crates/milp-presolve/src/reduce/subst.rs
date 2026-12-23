@@ -86,7 +86,43 @@ impl LiveDegreeMemo {
         }
     }
 
+    fn populate_all(&mut self, ws: &working::Working, min_len: usize) {
+        let n_cols = ws.cols.boxes.len().max(min_len);
+        self.stamp.clear();
+        self.stamp.resize(n_cols, self.cur);
+        self.degrees.clear();
+        self.degrees.resize(n_cols, 0);
+        for row in &ws.form.rows {
+            if !row.live {
+                continue;
+            }
+            let mut prev: Option<u32> = None;
+            let mut strictly_sorted = true;
+            for &(s, c) in &row.terms {
+                if c != 0
+                    && let Some(d) = self.degrees.get_mut(s as usize)
+                {
+                    *d = d.saturating_add(1);
+                }
+                if prev.is_some_and(|p| s <= p) {
+                    strictly_sorted = false;
+                }
+                prev = Some(s);
+            }
+            if !strictly_sorted {
+                for &(s, _) in &row.terms {
+                    if let Some(st) = self.stamp.get_mut(s as usize) {
+                        *st = 0;
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
+        if self.stamp.is_empty() {
+            self.populate_all(ws, idx.saturating_add(1));
+        }
         if self.stamp.get(idx).copied() == Some(self.cur)
             && let Some(&deg) = self.degrees.get(idx)
         {

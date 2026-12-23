@@ -170,6 +170,8 @@ impl working::Working {
                     insert_row_inc(&mut self.inc.row_inc, slot, r_idx);
                 }
             } else {
+                // Unsorted or duplicate terms: still keep `row_inc` sorted and deduplicated while
+                // leaving `r.terms` stored verbatim.
                 for &(slot, _) in terms {
                     insert_row_inc(&mut self.inc.row_inc, slot, r_idx);
                 }
@@ -214,29 +216,89 @@ impl working::Working {
 
     /// Removes `col_slot` from all linear rows on its incidence list while keeping `live_nnz` exact.
     pub fn remove_column_from_rows(&mut self, col_slot: u32) {
-        let inc_len = self.inc.row_inc.get(col_slot as usize).map_or(0, Vec::len);
-        for pos in 0..inc_len {
-            let Some(r_idx) = self
-                .inc
-                .row_inc
-                .get(col_slot as usize)
-                .and_then(|v| v.get(pos))
-                .copied()
-            else {
-                continue;
-            };
-            if let Some(row_mut) = self.form.rows.get_mut(r_idx) {
+        let Some(inc_rows) = self
+            .inc
+            .row_inc
+            .get_mut(col_slot as usize)
+            .map(std::mem::take)
+        else {
+            return;
+        };
+        for &r_idx in &inc_rows {
+            let changed = if let Some(row_mut) = self.form.rows.get_mut(r_idx) {
                 let old_len = row_mut.terms.len();
                 row_mut.terms.retain(|&(s, _)| s != col_slot);
-                if row_mut.live {
+                let new_len = row_mut.terms.len();
+                if new_len != old_len && row_mut.live {
                     self.form.live_nnz = self
                         .form
                         .live_nnz
                         .saturating_sub(old_len)
-                        .saturating_add(row_mut.terms.len());
+                        .saturating_add(new_len);
+                }
+                new_len != old_len
+            } else {
+                false
+            };
+            if changed {
+                self.mark_row_dirty(r_idx);
+            }
+        }
+        if let Some(slot_inc) = self.inc.row_inc.get_mut(col_slot as usize) {
+            *slot_inc = inc_rows;
+        }
+    }
+
+    /// Removes all columns in `col_slots` from their incident linear rows in one pass per row.
+    pub(crate) fn remove_columns_from_rows(&mut self, col_slots: &[u32]) {
+        if col_slots.is_empty() {
+            return;
+        }
+        if let [only] = col_slots {
+            self.remove_column_from_rows(*only);
+            return;
+        }
+        let n_cols = self.cols.boxes.len();
+        let mut removed = vec![false; n_cols];
+        let mut seen_row = vec![false; self.form.rows.len()];
+        let mut touched_rows = Vec::new();
+        for &col_slot in col_slots {
+            let c_idx = col_slot as usize;
+            if let Some(flag) = removed.get_mut(c_idx) {
+                *flag = true;
+            }
+            if let Some(inc_rows) = self.inc.row_inc.get(c_idx) {
+                for &r_idx in inc_rows {
+                    if let Some(seen) = seen_row.get_mut(r_idx)
+                        && !*seen
+                    {
+                        *seen = true;
+                        touched_rows.push(r_idx);
+                    }
                 }
             }
-            self.mark_row_dirty(r_idx);
+        }
+        for r_idx in touched_rows {
+            let changed = if let Some(row_mut) = self.form.rows.get_mut(r_idx) {
+                let old_len = row_mut.terms.len();
+                row_mut
+                    .terms
+                    .retain(|&(s, _)| !removed.get(s as usize).copied().unwrap_or(false));
+                let new_len = row_mut.terms.len();
+                if new_len != old_len && row_mut.live {
+                    self.form.live_nnz = self
+                        .form
+                        .live_nnz
+                        .saturating_sub(old_len)
+                        .saturating_add(new_len);
+                }
+                new_len != old_len
+            } else {
+                false
+            };
+            if changed {
+                self.mark_row_dirty(r_idx);
+            }
         }
     }
 
@@ -623,17 +685,65 @@ mod tests {
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
         let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
 
-        // Unsorted replacement terms force the fallback path; row 0 must still be inserted
-        // in sorted position without duplicates.
-        ws.replace_row_terms(0, vec![(2, 1), (0, 1), (1, 3)]);
+        // Unsorted replacement terms force the fallback path; `row_inc` stays sorted and
+        // deduplicated while `row.terms` itself is stored verbatim.
+        let unsorted = vec![(2, 1), (0, 1), (1, 3)];
+        ws.replace_row_terms(0, unsorted.clone());
+        assert_eq!(
+            ws.form.rows.first().map(|r| r.terms.as_slice()),
+            Some(unsorted.as_slice())
+        );
         assert_eq!(ws.inc.row_inc.get(x0.slot()).cloned(), Some(vec![0]));
         assert_eq!(ws.inc.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1]));
         assert_eq!(ws.inc.row_inc.get(x2.slot()).cloned(), Some(vec![0, 2]));
 
-        // Duplicate slot in `new_terms` also triggers the fallback path without duplicating `row_inc`.
-        ws.replace_row_terms(0, vec![(1, 1), (1, 2), (2, 1)]);
+        // Duplicate slot in `new_terms` also triggers the fallback path without duplicating `row_inc`
+        // while keeping `row.terms` verbatim.
+        let duped = vec![(1, 1), (1, 2), (2, 1)];
+        ws.replace_row_terms(0, duped.clone());
+        assert_eq!(
+            ws.form.rows.first().map(|r| r.terms.as_slice()),
+            Some(duped.as_slice())
+        );
         assert_eq!(ws.inc.row_inc.get(x1.slot()).cloned(), Some(vec![0, 1]));
         assert_eq!(ws.inc.row_inc.get(x2.slot()).cloned(), Some(vec![0, 2]));
+    }
+
+    #[test]
+    fn remove_columns_from_rows_batches_updates_and_preserves_live_nnz() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 5).expect("x0");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let x2 = b.add_integer(0, 5).expect("x2");
+        let origin = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 2), (x2, 3)],
+            domain::Range::AtMost(10),
+            origin(0),
+        )
+        .expect("r0");
+        b.add_linear_domain(vec![(x1, 1), (x2, 4)], domain::Range::AtMost(8), origin(1))
+            .expect("r1");
+        b.objective(vec![(x0, 1), (x1, 1), (x2, 1)]).expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        assert_eq!(ws.form.live_nnz, 5);
+        ws.remove_columns_from_rows(&[
+            u32::try_from(x0.slot()).expect("x0"),
+            u32::try_from(x2.slot()).expect("x2"),
+        ]);
+        assert_eq!(ws.form.live_nnz, 2);
+        assert_eq!(
+            ws.form.rows.first().map(|r| r.terms.as_slice()),
+            Some([(1_u32, 2_i64)].as_slice())
+        );
+        assert_eq!(
+            ws.form.rows.get(1).map(|r| r.terms.as_slice()),
+            Some([(1_u32, 1_i64)].as_slice())
+        );
     }
 
     #[test]

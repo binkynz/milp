@@ -102,6 +102,7 @@ pub(crate) fn merge_parallel_cols(
 
     let mut progress = false;
     let mut invalidated_probe_cols = BTreeSet::new();
+    let mut absorbed_slots = Vec::new();
     for cols in sig_groups.into_values() {
         if cols.len() < 2 {
             continue;
@@ -153,8 +154,8 @@ pub(crate) fn merge_parallel_cols(
         ws.dirty.binary_dirty = true;
 
         for (absorbed, absorbed_lower, absorbed_upper, rep_lower) in absorbed_list {
-            // Remove absorbed column from all live linear rows & objectives cleanly (`rep` represents sum!).
-            ws.remove_column_from_rows(absorbed);
+            // Collect absorbed columns to strip from linear rows in one batch (`rep` represents sum).
+            absorbed_slots.push(absorbed);
             for obj in &mut ws.form.objectives {
                 obj.terms.remove(&absorbed);
             }
@@ -179,6 +180,9 @@ pub(crate) fn merge_parallel_cols(
             progress = true;
         }
         ws.mark_col_rows_dirty(rep);
+    }
+    if !absorbed_slots.is_empty() {
+        ws.remove_columns_from_rows(&absorbed_slots);
     }
     if !invalidated_probe_cols.is_empty() && !ws.log.probe_observations.is_empty() {
         ws.log

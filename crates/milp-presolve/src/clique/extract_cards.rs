@@ -289,6 +289,7 @@ pub(super) fn find_subsuming_clique(
     None
 }
 
+/// Returns whether strictly sorted `sub` is a subset of strictly sorted `sup`.
 pub(super) fn is_sorted_subset(
     sub: &[kernel::structure::BinaryLiteral],
     sup: &[kernel::structure::BinaryLiteral],
@@ -312,7 +313,7 @@ pub(super) fn is_sorted_subset(
         if sub_rem > sup_rem {
             return false;
         }
-        if sup_rem >= sub_rem.saturating_mul(4) && sup_rem >= 16 {
+        if sup_rem >= sub_rem.saturating_mul(64) && sup_rem >= 16 {
             let hi = sup.len().saturating_sub(sub_rem.saturating_sub(1));
             let Some(window) = sup.get(j..hi) else {
                 return false;

@@ -1569,8 +1569,9 @@ fn find_subsuming_clique_handles_u64_mask_collision() {
         polarity: kernel::structure::BinaryPolarity::One,
     };
     let mut kept = kernel::structure::CliqueTable::new();
-    // Columns 0 and 32 map to the same bit (`literal_node_id & 63`) since node_id = 2 * col.
-    let sup_members = vec![lit(0), lit(32), lit(1)];
+    // Columns 0 and 32 map to the same bit (`literal_node_id & 63`) since node_id = 2 * col;
+    // column 65 exercises members beyond column 64 while keeping `sup_members` strictly sorted.
+    let sup_members = vec![lit(0), lit(1), lit(32), lit(65)];
     let _ = kept.insert(kernel::structure::CliqueRecord {
         members: sup_members.clone(),
         sense: kernel::structure::CliqueSense::AtMostOne,
@@ -1579,15 +1580,15 @@ fn find_subsuming_clique_handles_u64_mask_collision() {
     });
     let sup_mask = clique::extract_cards::literal_mask(&sup_members);
     let kept_masks = vec![sup_mask];
-    let mut lit_to_kept: Vec<Vec<usize>> = vec![Vec::new(); 130];
+    let mut lit_to_kept: Vec<Vec<usize>> = vec![Vec::new(); 132];
     for &m in &sup_members {
         let node = fix::literal_node_id(m) as usize;
         if let Some(list) = lit_to_kept.get_mut(node) {
             list.push(0);
         }
     }
-    // Register candidate literals 64 and 2 in `lit_to_kept` so lookup proceeds to the mask/subset check.
-    for extra in [lit(64), lit(2)] {
+    // Register candidate literals in `lit_to_kept` so lookup proceeds to the mask/subset check.
+    for extra in [lit(64), lit(3), lit(4)] {
         if let Some(list) = lit_to_kept.get_mut(fix::literal_node_id(extra) as usize) {
             list.push(0);
         }
@@ -1628,11 +1629,12 @@ fn find_subsuming_clique_handles_u64_mask_collision() {
             None,
             &mut clk,
         ),
-        Some(3)
+        Some(4)
     );
 
-    // Disjoint non-colliding mask rejects immediately via mask filter.
-    let cand_disjoint = vec![lit(0), lit(2)];
+    // Truly disjoint non-colliding mask rejects immediately via mask filter.
+    let cand_disjoint = vec![lit(3), lit(4)];
+    assert!(cand_disjoint.iter().all(|m| !sup_members.contains(m)));
     assert_ne!(
         clique::extract_cards::literal_mask(&cand_disjoint) & !sup_mask,
         0
@@ -1657,23 +1659,44 @@ fn is_sorted_subset_covers_endpoint_and_binary_search_paths() {
         column: problem::column::Id::new(c),
         polarity: kernel::structure::BinaryPolarity::One,
     };
-    let sup: Vec<_> = (10_u32..110).step_by(2).map(lit).collect();
+    let lit_zero = |c: u32| kernel::structure::BinaryLiteral {
+        column: problem::column::Id::new(c),
+        polarity: kernel::structure::BinaryPolarity::Zero,
+    };
+    let sup: Vec<_> = (10_u32..410).step_by(2).map(lit).collect();
+    // Empty and single-element edge cases.
+    assert!(clique::extract_cards::is_sorted_subset(&[], &sup));
+    assert!(clique::extract_cards::is_sorted_subset(&[], &[]));
+    assert!(!clique::extract_cards::is_sorted_subset(&[lit(10)], &[]));
+    assert!(clique::extract_cards::is_sorted_subset(&[lit(10)], &sup));
+    assert!(!clique::extract_cards::is_sorted_subset(&[lit(11)], &sup));
+    // Mixed polarity must not match same column with opposite polarity.
+    let mut mixed_sup = vec![lit_zero(10), lit(10), lit_zero(12), lit(14)];
+    mixed_sup.sort();
+    assert!(clique::extract_cards::is_sorted_subset(
+        &[lit_zero(10), lit(14)],
+        &mixed_sup
+    ));
+    assert!(!clique::extract_cards::is_sorted_subset(
+        &[lit_zero(10), lit(12)],
+        &mixed_sup
+    ));
     // Endpoint rejection (before first and after last).
     assert!(!clique::extract_cards::is_sorted_subset(
         &[lit(8), lit(12)],
         &sup
     ));
     assert!(!clique::extract_cards::is_sorted_subset(
-        &[lit(12), lit(110)],
+        &[lit(12), lit(410)],
         &sup
     ));
-    // Sparse subsets trigger binary-search branch (sup_rem >= 4 * sub_rem and >= 16).
+    // Sparse subsets trigger binary-search branch (sup_rem >= 64 * sub_rem and >= 16).
     assert!(clique::extract_cards::is_sorted_subset(
-        &[lit(10), lit(50), lit(108)],
+        &[lit(10), lit(200), lit(408)],
         &sup
     ));
     assert!(!clique::extract_cards::is_sorted_subset(
-        &[lit(10), lit(51), lit(108)],
+        &[lit(10), lit(201), lit(408)],
         &sup
     ));
     // Dense subset exercises linear branch.

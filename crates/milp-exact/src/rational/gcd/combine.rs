@@ -313,20 +313,40 @@ fn fused_sub_mul_wide(args: &WideArgs<'_>, out: &mut [u64]) -> usize {
 /// signed high carry.
 ///
 /// Requires `x.len() == y.len() == out.len()` and `kx, ky < 2^63`. Keeping one row per loop lets
-/// both coefficients and all slice pointers stay in registers without spilling.
+/// both coefficients and all slice pointers stay in registers without spilling; unrolling by two
+/// hides multiply latency and keeps the loop less sensitive to instruction fetch alignment.
 #[inline(never)]
 fn sub_mul_row(x: &[u64], y: &[u64], kx: u64, ky: u64, out: &mut [u64]) -> i64 {
     debug_assert_eq!(x.len(), y.len());
     debug_assert_eq!(x.len(), out.len());
+    let n = x.len().min(y.len()).min(out.len());
+    let (Some(x), Some(y), Some(out)) = (x.get(..n), y.get(..n), out.get_mut(..n)) else {
+        return 0;
+    };
     let kx_u = u128::from(kx);
     let ky_u = u128::from(ky);
-    let mut carry = 0_i128;
-    for ((&xi, &yi), dst) in x.iter().zip(y).zip(out.iter_mut()) {
-        let acc = (u128::from(xi) * kx_u) as i128 - (u128::from(yi) * ky_u) as i128 + carry;
-        *dst = acc as u64;
-        carry = acc >> 64;
+    let mut carry = 0_i64;
+    let (x_chunks, x_rem) = x.as_chunks::<2>();
+    let (y_chunks, y_rem) = y.as_chunks::<2>();
+    let (out_chunks, out_rem) = out.as_chunks_mut::<2>();
+    for ((&[x0, x1], &[y0, y1]), [o0, o1]) in
+        x_chunks.iter().zip(y_chunks).zip(out_chunks.iter_mut())
+    {
+        let d0 = (u128::from(x0) * kx_u) as i128 - (u128::from(y0) * ky_u) as i128;
+        let d1 = (u128::from(x1) * kx_u) as i128 - (u128::from(y1) * ky_u) as i128;
+        let a0 = d0 + i128::from(carry);
+        *o0 = a0 as u64;
+        let a1 = d1 + i128::from((a0 >> 64) as i64);
+        *o1 = a1 as u64;
+        carry = (a1 >> 64) as i64;
     }
-    carry as i64
+    if let (Some(&xi), Some(&yi), Some(dst)) = (x_rem.first(), y_rem.first(), out_rem.first_mut()) {
+        let acc =
+            (u128::from(xi) * kx_u) as i128 - (u128::from(yi) * ky_u) as i128 + i128::from(carry);
+        *dst = acc as u64;
+        carry = (acc >> 64) as i64;
+    }
+    carry
 }
 
 /// Writes the low words of `x * k[0] - y * k[1]` and `y * k[2] - x * k[3]` over the common length
