@@ -5,168 +5,6 @@ const LEHMER_PAIR_LIMIT_U64: u64 = 1_u64 << 63;
 const LOW_64_MASK: u128 = 0xffff_ffff_ffff_ffff;
 
 #[inline]
-pub(super) fn sub_mul_u128_u64(x: u128, kx: u64, y: u128, ky: u64) -> u128 {
-    let kx_u = u128::from(kx);
-    let ky_u = u128::from(ky);
-    let low = (u128::from(x as u64) * kx_u) as i128 - (u128::from(y as u64) * ky_u) as i128;
-    let r0 = low as u64;
-    let carry = low >> 64;
-    let high = (u128::from((x >> 64) as u64) * kx_u) as i128
-        - (u128::from((y >> 64) as u64) * ky_u) as i128
-        + carry;
-    debug_assert!((high >> 64) == 0);
-    u128::from(r0) | (u128::from(high as u64) << 64)
-}
-
-#[inline]
-fn lehmer_quot_u64(
-    u: u64,
-    v: u64,
-    u_lo: u64,
-    v_hi: u64,
-    u_hi: u64,
-    v_lo: u64,
-) -> Option<(u64, u64)> {
-    if u_lo < v_hi {
-        return None;
-    }
-    let u_hi_1 = u_hi - v_lo;
-    if u_hi_1 < v_lo {
-        return Some((1, u - v));
-    }
-    let u_lo_1 = u_lo - v_hi;
-    if u_lo_1 < v_hi {
-        return None;
-    }
-    let u_hi_2 = u_hi_1 - v_lo;
-    if u_hi_2 < v_lo {
-        return Some((2, u - (v << 1)));
-    }
-    let u_lo_2 = u_lo_1 - v_hi;
-    if u_lo_2 < v_hi {
-        return None;
-    }
-    let u_hi_3 = u_hi_2 - v_lo;
-    if u_hi_3 < v_lo {
-        return Some((3, u - v - (v << 1)));
-    }
-    let q = u_lo / v_hi;
-    if q == 0 {
-        return None;
-    }
-    let pv = q.checked_mul(v_lo)?;
-    if pv > u_hi || u_hi - pv >= v_lo {
-        return None;
-    }
-    Some((q, u - q * v))
-}
-
-#[inline]
-fn lehmer_advance_u64(
-    a0: u64,
-    b0: u64,
-    a1: u64,
-    b1: u64,
-    q: u64,
-    limit: u64,
-) -> Option<(u64, u64)> {
-    let (na, nb) = if q <= 3 {
-        // `a0, b0, a1, b1 < 2^31`, so `a0 + 3 * a1 < 2^33` cannot overflow `u64`.
-        (a0 + q * a1, b0 + q * b1)
-    } else {
-        (
-            a0.saturating_add(q.saturating_mul(a1)),
-            b0.saturating_add(q.saturating_mul(b1)),
-        )
-    };
-    (na < limit && nb < limit).then_some((na, nb))
-}
-
-#[inline]
-pub(super) fn lehmer_u64_stage(
-    mut u: u64,
-    mut v: u64,
-    limit: u64,
-    symmetric_err: bool,
-) -> Option<super::LehmerMatrix> {
-    if v == 0 {
-        return None;
-    }
-    let (mut a0, mut b0, mut a1, mut b1) = (1_u64, 0_u64, 0_u64, 1_u64);
-    let mut steps = 0_u32;
-
-    if symmetric_err {
-        loop {
-            let e = (a0 + b0) << 1;
-            let f = (a1 + b1) << 1;
-            if u < e || v <= f {
-                break;
-            }
-            let Some((q, nu)) = lehmer_quot_u64(u, v, u - e, v + f, u + e, v - f) else {
-                break;
-            };
-            let Some((na, nb)) = lehmer_advance_u64(a0, b0, a1, b1, q, limit) else {
-                break;
-            };
-            a0 = a1;
-            b0 = b1;
-            a1 = na;
-            b1 = nb;
-            u = v;
-            v = nu;
-            steps += 1;
-        }
-    } else {
-        // Unroll one even/odd pair per iteration to eliminate parity branches.
-        loop {
-            // Even step: `u_true in [u - b0, u + a0]`, `v_true in [v - a1, v + b1]`.
-            if u < b0 || v <= a1 {
-                break;
-            }
-            let Some((q, nu)) = lehmer_quot_u64(u, v, u - b0, v + b1, u + a0, v - a1) else {
-                break;
-            };
-            let Some((na, nb)) = lehmer_advance_u64(a0, b0, a1, b1, q, limit) else {
-                break;
-            };
-            a0 = a1;
-            b0 = b1;
-            a1 = na;
-            b1 = nb;
-            u = v;
-            v = nu;
-            steps += 1;
-
-            // Odd step: `u_true in [u - a0, u + b0]`, `v_true in [v - b1, v + a1]`.
-            if u < a0 || v <= b1 {
-                break;
-            }
-            let Some((q, nu)) = lehmer_quot_u64(u, v, u - a0, v + a1, u + b0, v - b1) else {
-                break;
-            };
-            let Some((na, nb)) = lehmer_advance_u64(a0, b0, a1, b1, q, limit) else {
-                break;
-            };
-            a0 = a1;
-            b0 = b1;
-            a1 = na;
-            b1 = nb;
-            u = v;
-            v = nu;
-            steps += 1;
-        }
-    }
-
-    (steps > 0).then_some(super::LehmerMatrix {
-        a: a0,
-        b: b0,
-        c: a1,
-        d: b1,
-        even: (steps & 1) == 0,
-    })
-}
-
-#[inline]
 pub(super) fn compose_lehmer(
     m1: super::LehmerMatrix,
     m2: super::LehmerMatrix,
@@ -471,7 +309,9 @@ fn fused_sub_mul_wide(args: &WideArgs<'_>, out: &mut [u64]) -> usize {
     pos
 }
 
-#[inline]
+/// Writes both rows of `m` applied to `(a, b)` into `na` and `nb` as magnitudes, returning their
+/// trimmed limb lengths. Requires cofactors below `2^63`.
+#[inline(never)]
 pub(super) fn lehmer_combine_pair(
     a: &[u64],
     b: &[u64],
@@ -502,12 +342,8 @@ pub(super) fn lehmer_combine_pair(
         .split_at_mut_checked(common)
         .unwrap_or((&mut [], &mut []));
     let tail_len = n - common;
-    let (na_hi, na_tail) = na_rest
-        .split_at_mut_checked(tail_len)
-        .unwrap_or((&mut [], &mut []));
-    let (nb_hi, nb_tail) = nb_rest
-        .split_at_mut_checked(tail_len)
-        .unwrap_or((&mut [], &mut []));
+    let na_hi = na_rest.get_mut(..tail_len).unwrap_or(&mut []);
+    let nb_hi = nb_rest.get_mut(..tail_len).unwrap_or(&mut []);
     let mut carry_a = 0_i64;
     let mut carry_b = 0_i64;
     if m.even {
@@ -585,23 +421,36 @@ pub(super) fn lehmer_combine_pair(
             }
         }
     }
-    debug_assert!(carry_a >= 0 && carry_b >= 0);
-    let mut len_a = n;
-    if carry_a > 0
-        && let Some(slot) = na_tail.first_mut()
-    {
-        *slot = carry_a as u64;
-        len_a += 1;
-    }
-    let mut len_b = n;
-    if carry_b > 0
-        && let Some(slot) = nb_tail.first_mut()
-    {
-        *slot = carry_b as u64;
-        len_b += 1;
-    }
     (
-        trim_len_slice(na.get(..len_a).unwrap_or(&[])),
-        trim_len_slice(nb.get(..len_b).unwrap_or(&[])),
+        finish_abs_row(na, n, carry_a),
+        finish_abs_row(nb, n, carry_b),
     )
+}
+
+/// Completes a combined row whose low `n` limbs are in `out` and whose signed high word is `top`,
+/// replacing a negative value by its magnitude, and returns the trimmed limb length.
+///
+/// Callers apply unimodular matrices, so `|row|` keeps the GCD; certified matrices never yield a
+/// negative row, while half-word-rule matrices may overshoot by one quotient.
+#[inline]
+fn finish_abs_row(out: &mut [u64], n: usize, top: i64) -> usize {
+    let high = if top < 0 {
+        let mut carry = true;
+        for w in out.iter_mut().take(n) {
+            let (nw, c) = (!*w).overflowing_add(u64::from(carry));
+            *w = nw;
+            carry = c;
+        }
+        (!(top as u64)).wrapping_add(u64::from(carry))
+    } else {
+        top as u64
+    };
+    let mut len = n;
+    if high != 0
+        && let Some(slot) = out.get_mut(n)
+    {
+        *slot = high;
+        len += 1;
+    }
+    trim_len_slice(out.get(..len).unwrap_or(&[]))
 }

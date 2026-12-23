@@ -2,6 +2,8 @@
 //! modular reduction helpers for Dixon linear system solving.
 
 mod limbs;
+#[cfg(test)]
+mod tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -233,10 +235,12 @@ pub(super) fn is_checkpoint(step: usize, max_steps: usize) -> bool {
     }
     let msb_shift = usize::BITS - 1 - (k - 1).leading_zeros();
     let base = 1_usize << msb_shift;
+    // Above the limit, eight checkpoints per doubling bound overshoot to `k / 8` extra lifting
+    // steps; a failed attempt is cheap next to that many solves.
     let stride = if base <= SMALL_CHECKPOINT_STRIDE_LIMIT {
         base / 2
     } else {
-        base / 4
+        base / 8
     };
     (k - base).is_multiple_of(stride)
 }

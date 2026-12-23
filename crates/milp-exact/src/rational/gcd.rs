@@ -1,12 +1,14 @@
-//! Multi-limb greatest common divisor using 127-bit Lehmer reduction and recursive Half-GCD.
+//! Multi-limb greatest common divisor using Lehmer reduction and recursive Half-GCD.
 //!
 //! Lehmer reduction follows Donald E. Knuth (1997), *The Art of Computer Programming*, Volume 2:
-//! Seminumerical Algorithms, 3rd edition, Section 4.5.2, extended to 127-bit (`u128`) leading
-//! approximations with `u64` cofactors `< 2^62`. For large operands, recursive Half-GCD lives in
-//! the sibling `hgcd` module.
+//! Seminumerical Algorithms, 3rd edition, Section 4.5.2. Plain GCD takes `u64` cofactors `< 2^62`
+//! from the sibling `half` module; bounded reductions certify each quotient on 127-bit (`u128`)
+//! leading approximations. For large operands, recursive Half-GCD lives in the sibling `hgcd`
+//! module.
 
 mod combine;
 mod exact_div;
+mod half;
 mod hgcd;
 mod small_ratio;
 #[cfg(test)]
@@ -20,7 +22,6 @@ use num_traits::{One as _, Zero as _};
 use crate::integer;
 
 const LEHMER_COFACTOR_LIMIT: u128 = 1_u128 << 62;
-const LEHMER_HALF_LIMIT: u64 = (1_u64 << 31) - 1;
 
 /// Reusable limb workspace eliminating per-call heap allocations across repeated
 /// arbitrary-precision GCD reductions (e.g., common-denominator rational vectors).
@@ -321,47 +322,6 @@ pub(crate) fn fused_sub_mul_limbs(x: &[u64], kx: u64, y: &[u64], ky: u64, out: &
     combine::fused_sub_mul_limbs(x, kx, y, ky, out);
 }
 
-fn lehmer_cofactors_limbs(a: &[u64], b: &[u64], a_bits: u64) -> Option<LehmerMatrix> {
-    if a_bits > 128 {
-        let shift = a_bits - 127;
-        let u = shift_right_top_u128_limbs(a, shift);
-        let v = shift_right_top_u128_limbs(b, shift);
-        if v == 0 {
-            return None;
-        }
-        let uh = (u >> 64) as u64;
-        let vh = (v >> 64) as u64;
-        if let Some(m1) = combine::lehmer_u64_stage(uh, vh, LEHMER_HALF_LIMIT, false) {
-            let (nu, nv) = if m1.even {
-                (
-                    combine::sub_mul_u128_u64(u, m1.a, v, m1.b),
-                    combine::sub_mul_u128_u64(v, m1.d, u, m1.c),
-                )
-            } else {
-                (
-                    combine::sub_mul_u128_u64(v, m1.b, u, m1.a),
-                    combine::sub_mul_u128_u64(u, m1.c, v, m1.d),
-                )
-            };
-            if nu >= nv && nv > 0 {
-                let nu_bits = 128 - nu.leading_zeros();
-                let sh2 = nu_bits.saturating_sub(63);
-                if sh2 >= 31 {
-                    let u2 = (nu >> sh2) as u64;
-                    let v2 = (nv >> sh2) as u64;
-                    if let Some(m2) = combine::lehmer_u64_stage(u2, v2, LEHMER_HALF_LIMIT, true)
-                        && let Some(composed) = combine::compose_lehmer(m1, m2)
-                    {
-                        return Some(composed);
-                    }
-                }
-            }
-            return Some(m1);
-        }
-    }
-    lehmer_cofactors_limbs_inner(a, b, a_bits, None)
-}
-
 pub(crate) fn lehmer_cofactors_limbs_bounded(
     a: &[u64],
     b: &[u64],
@@ -553,6 +513,10 @@ pub(super) fn gcd_odd_limbs_with_scratch(
             mem::swap(&mut scratch.a, &mut scratch.b);
             mem::swap(&mut a_len, &mut b_len);
         }
+        // An overshooting half-word step may zero the first row; the other row is then the GCD.
+        if b_len == 0 {
+            break;
+        }
         let a_sl = scratch.a.get(..a_len).unwrap_or(&[]);
         let b_sl = scratch.b.get(..b_len).unwrap_or(&[]);
         if is_one_limbs(b_sl) {
@@ -566,16 +530,27 @@ pub(super) fn gcd_odd_limbs_with_scratch(
         }
         let a_bits = limbs_bit_len(a_sl);
         let b_bits = limbs_bit_len(b_sl);
-        if a_bits.saturating_sub(b_bits) <= 64
-            && let Some(m) = lehmer_cofactors_limbs(a_sl, b_sl, a_bits)
+        let reduced = if a_bits.saturating_sub(b_bits) <= 31
+            && let Some(m) = half::half_cofactors(a_sl, b_sl, a_bits)
         {
-            let (new_a_len, new_b_len) =
+            let lens =
                 combine::lehmer_combine_pair(a_sl, b_sl, m, &mut scratch.na, &mut scratch.nb);
+            let na_bits = limbs_bit_len(scratch.na.get(..lens.0).unwrap_or(&[]));
+            let nb_bits = limbs_bit_len(scratch.nb.get(..lens.1).unwrap_or(&[]));
+            // A half-word-rule matrix may overshoot; require strict shrinkage so the loop
+            // terminates, and otherwise take an exact division step.
+            (na_bits.max(nb_bits) < a_bits).then_some(lens)
+        } else {
+            None
+        };
+        if let Some((new_a_len, new_b_len)) = reduced {
             mem::swap(&mut scratch.a, &mut scratch.na);
             mem::swap(&mut scratch.b, &mut scratch.nb);
             a_len = new_a_len;
             b_len = new_b_len;
         } else {
+            let a_sl = scratch.a.get(..a_len).unwrap_or(&[]);
+            let b_sl = scratch.b.get(..b_len).unwrap_or(&[]);
             let rem = limbs_to_biguint(a_sl) % limbs_to_biguint(b_sl);
             mem::swap(&mut scratch.a, &mut scratch.b);
             a_len = b_len;

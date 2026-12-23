@@ -12,7 +12,10 @@ use std::mem;
 use num_traits::{One as _, Zero as _};
 
 /// Minimum odd bit length for both operands to engage recursive Half-GCD.
-pub(super) const HGCD_THRESHOLD: u64 = 65_536;
+///
+/// Measured against the Lehmer path on random odd pairs, Half-GCD costs at least 1.3x as much
+/// from 2,048 to 131,072 bits and only breaks even near 262,144 bits.
+pub(super) const HGCD_THRESHOLD: u64 = 262_144;
 
 /// Base-case bit length below which `hgcd` runs bounded `u128` Lehmer steps directly.
 pub(super) const HGCD_BASE_BITS: u64 = 8192;

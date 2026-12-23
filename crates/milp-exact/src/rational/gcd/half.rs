@@ -1,0 +1,130 @@
+//! Lehmer cofactors for plain GCD from exact single-word Euclid with a half-word stop rule.
+//!
+//! Plain GCD needs only a unimodular reduction, not a certified prefix of the quotient sequence:
+//! any integer matrix with `det = +/-1` maps `(a, b)` to a pair with the same GCD. Each stage runs
+//! exact Euclid on 64 leading bits and keeps only remainders of at least half a word, the
+//! single-limb rule of Niels Möller (2008), "On Schönhage's algorithm and subquadratic integer GCD
+//! computation", *Mathematics of Computation* 77(261):589–607. The caller takes absolute values
+//! after combining and falls back to a division step without progress, so an over-eager final
+//! quotient costs speed, never exactness. Wang reconstruction and Half-GCD keep the
+//! interval-checked kernels, which certify every quotient.
+
+#[cfg(test)]
+mod tests;
+
+/// Remainders kept by each stage stay at or above `2^32`, so stage cofactors stay below `2^32`.
+const STAGE_STOP: u64 = 1_u64 << 32;
+
+/// Composed cofactors stay below `2^62`, as required by `combine::lehmer_combine_pair`.
+const COFACTOR_LIMIT: u64 = 1_u64 << 62;
+
+/// Runs exact Euclid on `u >= v`, keeping only steps whose remainder is at least `STAGE_STOP` and
+/// whose cofactors stay below `limit`.
+///
+/// Every cofactor `t_k` of Euclid on `(u, v)` satisfies `t_k * r_(k-1) <= u < 2^64`, and every
+/// kept remainder is `>= 2^32`, so cofactors and quotients stay below `2^32` and the updates never
+/// overflow. Quotients always use the hardware divider: the remainder chain is then bound by
+/// divide latency rather than by mispredicted small-quotient branches.
+#[inline]
+fn euclid_u64(mut u: u64, mut v: u64, limit: u64) -> Option<super::LehmerMatrix> {
+    debug_assert!(u >= v);
+    let (mut a0, mut b0, mut a1, mut b1) = (1_u64, 0_u64, 0_u64, 1_u64);
+    let mut steps = 0_u32;
+    while v >= STAGE_STOP {
+        let (q, r) = (u / v, u % v);
+        if r < STAGE_STOP {
+            break;
+        }
+        let na = a0 + q * a1;
+        let nb = b0 + q * b1;
+        if (na | nb) >= limit {
+            break;
+        }
+        a0 = a1;
+        b0 = b1;
+        a1 = na;
+        b1 = nb;
+        u = v;
+        v = r;
+        steps += 1;
+    }
+    (steps > 0).then_some(super::LehmerMatrix {
+        a: a0,
+        b: b0,
+        c: a1,
+        d: b1,
+        even: steps & 1 == 0,
+    })
+}
+
+/// Returns the 192-bit product `x * k` as `(high word, low 128 bits)`.
+#[inline]
+fn mul_u128_u64(x: u128, k: u64) -> (u64, u128) {
+    let k = u128::from(k);
+    let lo = (x & u128::from(u64::MAX)) * k;
+    let hi = (x >> 64) * k + (lo >> 64);
+    ((hi >> 64) as u64, (hi << 64) | (lo & u128::from(u64::MAX)))
+}
+
+/// Computes `kx * x - ky * y`, or `None` when it is negative or does not fit in `u128`.
+#[inline]
+fn sub_mul_checked(x: u128, kx: u64, y: u128, ky: u64) -> Option<u128> {
+    let (px_hi, px_lo) = mul_u128_u64(x, kx);
+    let (py_hi, py_lo) = mul_u128_u64(y, ky);
+    let (lo, borrow) = px_lo.overflowing_sub(py_lo);
+    let hi = px_hi.checked_sub(py_hi)?.checked_sub(u64::from(borrow))?;
+    (hi == 0).then_some(lo)
+}
+
+/// Applies `m` to the leading 128-bit pair `(u, v)`, or returns `None` if a row goes negative.
+#[inline]
+fn apply_u128(m: super::LehmerMatrix, u: u128, v: u128) -> Option<(u128, u128)> {
+    if m.even {
+        Some((
+            sub_mul_checked(u, m.a, v, m.b)?,
+            sub_mul_checked(v, m.d, u, m.c)?,
+        ))
+    } else {
+        Some((
+            sub_mul_checked(v, m.b, u, m.a)?,
+            sub_mul_checked(u, m.c, v, m.d)?,
+        ))
+    }
+}
+
+/// Computes a unimodular matrix with cofactors below `2^62` reducing `a >= b` (where `a` has
+/// `a_bits` significant bits) by about 57 bits, or `None` when `a_bits <= 128` or the leading
+/// words admit no Euclid step above the half-word stop.
+pub(super) fn half_cofactors(a: &[u64], b: &[u64], a_bits: u64) -> Option<super::LehmerMatrix> {
+    if a_bits <= 128 {
+        return None;
+    }
+    let shift = a_bits - 128;
+    let u = super::shift_right_top_u128_limbs(a, shift);
+    let v = super::shift_right_top_u128_limbs(b, shift);
+    let m1 = euclid_u64((u >> 64) as u64, (v >> 64) as u64, u64::MAX)?;
+    let Some((nu, nv)) = apply_u128(m1, u, v) else {
+        return Some(m1);
+    };
+    // Exchanging the rows of `m1` keeps it unimodular and orders the reduced pair.
+    let (m1, nu, nv) = if nu < nv {
+        let swapped = super::LehmerMatrix {
+            a: m1.c,
+            b: m1.d,
+            c: m1.a,
+            d: m1.b,
+            even: !m1.even,
+        };
+        (swapped, nv, nu)
+    } else {
+        (m1, nu, nv)
+    };
+    // Bounding the second stage by `2^61 / max(m1)` keeps every composed entry
+    // `x2 * y1 + z2 * w1` below `2^62`.
+    let m1_max = m1.a.max(m1.b).max(m1.c).max(m1.d).max(1);
+    let sh = (128 - nu.leading_zeros()).saturating_sub(64);
+    let limit2 = (COFACTOR_LIMIT >> 1) / m1_max;
+    let composed = euclid_u64((nu >> sh) as u64, (nv >> sh) as u64, limit2)
+        .and_then(|m2| super::combine::compose_lehmer(m1, m2));
+    Some(composed.unwrap_or(m1))
+}

@@ -176,10 +176,10 @@ fn hgcd_end_to_end_above_threshold_fib_coprime_and_shared_factor() {
     let one = num_bigint::BigUint::one();
     let mut scratch = rational::GcdScratch::new();
     let threshold = super::hgcd::HGCD_THRESHOLD;
-    assert_eq!(threshold, 65_536);
+    assert_eq!(threshold, 262_144);
 
-    // 1. Odd Fibonacci pair > HGCD_THRESHOLD bits (96001 % 3 == 1 => both F(96001), F(96002) odd).
-    let (f0, f1) = fib_pair(96_001);
+    // 1. Odd Fibonacci pair > HGCD_THRESHOLD bits (384001 % 3 == 1 => both F(384001), F(384002) odd).
+    let (f0, f1) = fib_pair(384_001);
     assert_eq!(f0.trailing_zeros(), Some(0));
     assert_eq!(f1.trailing_zeros(), Some(0));
     assert!(f0.bits() > threshold && f1.bits() > threshold);
@@ -195,9 +195,9 @@ fn hgcd_end_to_end_above_threshold_fib_coprime_and_shared_factor() {
     assert_eq!(fixed_fib.gcd(&f0), one);
     assert_eq!(fixed_fib.gcd(&(&one << 130_u32)), one);
 
-    // 2. Coprime large-difference odd pair > HGCD_THRESHOLD bits: 3^42000 and 5^28670 (~66,568 bits).
-    let cp_a = num_bigint::BigUint::from(3_u64).pow(42_000);
-    let cp_b = num_bigint::BigUint::from(5_u64).pow(28_670);
+    // 2. Coprime large-difference odd pair > HGCD_THRESHOLD bits: 3^168000 and 5^114680 (~266,270 bits).
+    let cp_a = num_bigint::BigUint::from(3_u64).pow(168_000);
+    let cp_b = num_bigint::BigUint::from(5_u64).pow(114_680);
     assert_eq!(cp_a.trailing_zeros(), Some(0));
     assert_eq!(cp_b.trailing_zeros(), Some(0));
     assert!(cp_a.bits() > threshold && cp_b.bits() > threshold);
@@ -218,9 +218,9 @@ fn hgcd_end_to_end_above_threshold_fib_coprime_and_shared_factor() {
     let mut fixed_cp = super::FixedDenomGcd::new(&cp_b);
     assert_eq!(fixed_cp.gcd(&cp_a), one);
 
-    // 3. Shared-factor odd pair > HGCD_THRESHOLD bits: g * p, g * q (~67,400 bits each).
-    let (p, q) = fib_pair(51_001);
-    let shared = (&one << 32_000_u32) + 123_456_789_u64;
+    // 3. Shared-factor odd pair > HGCD_THRESHOLD bits: g * p, g * q (~269,600 bits each).
+    let (p, q) = fib_pair(204_001);
+    let shared = (&one << 128_000_u32) + 123_456_789_u64;
     let ga = &p * &shared;
     let gb = &q * &shared;
     assert_eq!(ga.trailing_zeros(), Some(0));

@@ -2,7 +2,10 @@
 
 use super::modular;
 
-const KARA_LEAF: usize = 32;
+/// Largest operand handled by schoolbook leaves. Each output digit then sums at most 64 products
+/// of digits at most `2^61 - 2`, so `64 (2^61 - 2)^2 = 2^128 - 2^69 + 2^8` plus a carry below
+/// `2^67` never overflows a `u128` accumulator.
+const KARA_LEAF: usize = 64;
 
 pub(crate) fn mul_mod_pk_le_into<P: modular::PrimeSpec>(
     a: &[u64],

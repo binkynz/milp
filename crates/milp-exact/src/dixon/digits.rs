@@ -532,6 +532,26 @@ mod tests {
                 "case ({len_a}, {len_b}, {k})"
             );
         }
+        // Maximal digits on both sides of the leaf and first-split sizes.
+        for (len_a, len_b, k) in [
+            (64, 64, 64),
+            (65, 64, 128),
+            (129, 65, 129),
+            (200, 128, 130),
+            (256, 64, 256),
+        ] {
+            let a = vec![P::PRIME - 1; len_a];
+            let b = vec![P::PRIME - 1; len_b];
+            let mut out = vec![0_u64; k];
+            mul_mod_pk_le::<P>(&a, &b, &mut out);
+            let modulus = digits::modulus_pow(k, &mut p_powers);
+            assert_eq!(
+                digits::eval_slice::<P>(&out, &p_powers),
+                (digits::eval_slice::<P>(&a, &p_powers) * digits::eval_slice::<P>(&b, &p_powers))
+                    % modulus,
+                "leaf boundary ({len_a}, {len_b}, {k})"
+            );
+        }
         // Carry cascade of all PRIME - 1 digits.
         let a = vec![P::PRIME - 1; 100];
         let b = vec![P::PRIME - 1; 90];

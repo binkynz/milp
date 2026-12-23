@@ -316,16 +316,10 @@ pub(super) fn update_residual_i64<P: modular::PrimeSpec>(
             let mut ok = true;
             for &(col, coeff) in row {
                 let d_j = *d.get(col as usize)?;
-                if d_j == 0 {
-                    continue;
-                }
                 // `i64 * u64` fits unconditionally in `i128`:
                 // `i64::MIN * u64::MAX = -2^127 + 2^63`, `i64::MAX * u64::MAX < 2^127`.
-                let next = match coeff {
-                    1 => acc.checked_sub(i128::from(d_j)),
-                    -1 => acc.checked_add(i128::from(d_j)),
-                    _ => acc.checked_sub(i128::from(coeff) * i128::from(d_j)),
-                };
+                // One multiply per term beats branching on `+/-1` coefficients.
+                let next = acc.checked_sub(i128::from(coeff) * i128::from(d_j));
                 if let Some(val) = next {
                     acc = val;
                 } else {
