@@ -24,7 +24,7 @@ mod upper_table;
 use milp_core::clock;
 
 use crate::counter::{self, diagnostics as counter_diag};
-use crate::factor::route as reach;
+use crate::factor::route::queue;
 use crate::policy as simplex_policy;
 use crate::slot;
 
@@ -99,7 +99,7 @@ impl Factor {
             workspace: Workspace {
                 elimination: elimination::Elimination::new(rows, structurals, dense_bump),
                 scratch: scratch::Scratch::new(rows),
-                queue: reach::Queue::new(),
+                queue: queue::Queue::new(),
             },
             schedule: Schedule {
                 policy: policy::Policy::new(trigger, rows),
@@ -137,13 +137,8 @@ impl Factor {
         self.schedule.density.restore(snapshot);
     }
 
-    // From here on the solves count their work on `extent`'s rows. Solves on leading rows stand
-    // for solves on a factor just built, so their searches start afresh.
+    // From here on the solves count their work on `extent`'s rows.
     pub(crate) fn count_as(&mut self, extent: route::Extent) {
-        if let route::Extent::Leading(_) = extent {
-            self.factors.upper.rewind();
-            self.factors.lower.rewind();
-        }
         self.schedule.extent = extent;
     }
 
@@ -319,7 +314,7 @@ struct Factors {
 struct Workspace {
     elimination: elimination::Elimination,
     scratch: scratch::Scratch,
-    queue: reach::Queue,
+    queue: queue::Queue,
 }
 
 // Refactorisation policy, hypersparse routing density, and row extent.

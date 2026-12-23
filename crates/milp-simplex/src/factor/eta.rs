@@ -9,7 +9,6 @@ mod row;
 
 use milp_core::index::Key as _;
 
-use crate::factor::route;
 use crate::sparse::{bitmap, scattered};
 use crate::{session, slot};
 
@@ -89,19 +88,6 @@ impl Etas {
         self.pivot.get(eta.slot()).copied()
     }
 
-    // The eta's rows as a search through L reads them.
-    #[inline]
-    pub(crate) fn eta_line(&self, eta: slot::Eta) -> Option<route::Line<'_, slot::Row>> {
-        let begin = *self.start.get(eta.slot())? as usize;
-        let end = *self.start.get(eta.slot() + 1)? as usize;
-
-        Some(route::Line {
-            pool: &self.index,
-            begin,
-            length: end.checked_sub(begin)?,
-        })
-    }
-
     pub(crate) fn eta_slices(&self, eta: slot::Eta) -> Option<(slot::Row, &[slot::Row], &[f64])> {
         let pivot = self.pivot(eta)?;
         let (rows, values) = self.eta_entries(eta)?;
@@ -173,65 +159,6 @@ impl Etas {
                     let (begin, end) = (begin as usize, end as usize);
                     let rows = self.index.get(begin..end).ok_or(missing)?;
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                    if !rows.is_empty() {
-                        let neg_value = -value;
-                        touched += rows.len() as u64;
-                        for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                            if let Some(dst) = values.get_mut(row.slot()) {
-                                *dst += multiplier * neg_value;
-                            }
-                        }
-                        wrote = true;
-                    }
-                }
-                if wrote {
-                    x.set_lost();
-                }
-            }
-        }
-        Ok(touched)
-    }
-
-    pub(crate) fn ftran_column_at(
-        &self,
-        etas: impl Iterator<Item = slot::Eta>,
-        x: &mut scattered::Scattered<slot::Row>,
-        mode: scattered::Mode,
-    ) -> Result<u64, session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "eta::ftran_column",
-        };
-        let mut touched: u64 = 0;
-
-        match mode {
-            scattered::Mode::Sparse => {
-                let (x_values, x_member, x_index) = x.sparse_parts_mut();
-                for eta in etas {
-                    let pivot = self.pivot(eta).ok_or(missing)?;
-                    let value = *x_values.get(pivot.slot()).ok_or(missing)?;
-                    touched += 1;
-                    if value == 0.0 {
-                        continue;
-                    }
-
-                    let (rows, multipliers) = self.eta_entries(eta).ok_or(missing)?;
-                    let neg_value = -value;
-                    touched += rows.len() as u64;
-                    axpy_sparse(rows, multipliers, neg_value, x_values, x_member, x_index)?;
-                }
-            }
-            scattered::Mode::Dense => {
-                let mut wrote = false;
-                let values = x.values_mut();
-                for eta in etas {
-                    let pivot = self.pivot(eta).ok_or(missing)?;
-                    let value = *values.get(pivot.slot()).ok_or(missing)?;
-                    touched += 1;
-                    if value == 0.0 {
-                        continue;
-                    }
-
-                    let (rows, multipliers) = self.eta_entries(eta).ok_or(missing)?;
                     if !rows.is_empty() {
                         let neg_value = -value;
                         touched += rows.len() as u64;

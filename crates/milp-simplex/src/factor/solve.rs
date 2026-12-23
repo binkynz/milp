@@ -3,7 +3,8 @@
 use milp_core::clock;
 use milp_core::index;
 
-use crate::factor::{elimination, policy, route as reach};
+use crate::factor::route::{self as reach, queue};
+use crate::factor::{elimination, policy};
 use crate::sparse::{self, scattered};
 use crate::{session, slot};
 
@@ -220,7 +221,7 @@ impl super::Factor {
         touched = touched.saturating_sub(match route {
             reach::Route::Reach => 0,
             reach::Route::Walk if walked => {
-                reach::Queue::words(all).saturating_sub(reach::Queue::words(rows))
+                queue::Queue::words(all).saturating_sub(queue::Queue::words(rows))
             }
             reach::Route::Sweep(scattered::Mode::Dense)
                 if result.tracking() != scattered::Index::Lost =>

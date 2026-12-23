@@ -1,6 +1,6 @@
 //! L etas linked for hypersparse solves.
 //!
-//! Links rebuilt with L, guarded forward and backward bitset walks (`Route::Walk`) and a reached-set ordering that keep every route bit-identical to a sweep.
+//! Links rebuilt with L, ordered forward and backward passes over the etas a sparse right-hand side reaches, bit-identical to a sweep, and guarded walks (`Route::Walk`) that stop where a sweep would read less.
 //!
 //! # References
 //!
@@ -9,20 +9,18 @@
 
 use milp_core::index::{self, Key as _};
 
-use crate::factor::route as reach;
-use crate::factor::{eta, route};
+use crate::factor::eta;
+use crate::factor::route::{self, queue};
 use crate::sparse::scattered;
 use crate::{session, slot};
 
 // L as the column etas factorising produced, with the links that let a sparse right-hand side
-// find the etas it reaches and the search that follows them. The links always describe the etas:
-// only a rebuild writes either.
+// find the etas it reaches. The links always describe the etas: only a rebuild writes either.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Lower {
     rows: u32,
     etas: eta::Etas,
     links: Links,
-    reach: reach::Reach,
 }
 
 impl Lower {
@@ -31,7 +29,6 @@ impl Lower {
             rows: 0,
             etas: eta::Etas::new(),
             links: Links::new(),
-            reach: reach::Reach::new(),
         }
     }
 
@@ -53,7 +50,6 @@ impl Lower {
 
         self.rows = rows;
         self.links.build(&self.etas, rows)?;
-        self.reach.reset(rows);
         filled
     }
 
@@ -61,20 +57,14 @@ impl Lower {
         self.etas.clear();
         self.rows = 0;
         self.links.build(&self.etas, 0)?;
-        self.reach.reset(0);
         Ok(())
-    }
-
-    // The search starts afresh, as after `rebuild`.
-    pub(crate) fn rewind(&mut self) {
-        self.reach.rewind();
     }
 
     pub(crate) fn ftran(
         &mut self,
         x: &mut scattered::Scattered<slot::Row>,
         route: route::Route,
-        queue: &mut reach::Queue,
+        queue: &mut queue::Queue,
     ) -> Result<u64, session::InvariantError> {
         match route {
             route::Route::Reach => {}
@@ -86,34 +76,67 @@ impl Lower {
             }
         }
 
-        let by_pivot = self.links.by_pivot_slice();
-        // A row that pivots no eta leads nowhere and is still counted as searched.
-        let enter = |row: slot::Row| {
-            let &eta = by_pivot.get(row.slot())?;
-            Some(reach::Visit {
-                row,
-                node: eta,
-                place: eta,
-            })
-        };
-        let etas = &self.etas;
-        let searched = self.reach.explore(
-            x.keys_slice().iter().map(|&row| enter(row)),
-            |node| {
-                if node == Links::NONE {
-                    Some(reach::Line::EMPTY)
-                } else {
-                    etas.eta_line(slot::Eta::from_slot(node))
-                }
-            },
-            enter,
-        )?;
-        self.reach
-            .sort(reach::Direction::Forward, self.etas.count())?;
+        let missing = session::InvariantError { at: "lower::ftran" };
+        let places = self.links.places;
+        if queue::Queue::is_deep(places) {
+            queue.pass(places, |pass| self.ftran_pass::<true, false>(x, pass))
+        } else {
+            queue.pass(places, |pass| self.ftran_pass::<false, false>(x, pass))
+        }
+        .ok_or(missing)
+    }
 
-        let reached = self.reach.places().map(slot::Eta::from_slot);
-        let applied = self.etas.ftran_column_at(reached, x, route.mode())?;
-        Ok(searched + applied)
+    // The pass over the etas `x` reaches, oldest first. A walk counts the etas it takes and the
+    // entries it applies; otherwise every row led to is counted too, whether or not a zero leads
+    // there, as a search ahead of the solve would.
+    #[inline]
+    fn ftran_pass<const DEEP: bool, const WALK: bool>(
+        &self,
+        x: &mut scattered::Scattered<slot::Row>,
+        mut pass: queue::Pass<'_, true, DEEP>,
+    ) -> Option<u64> {
+        let etas = self.links.etas;
+        let places = self.links.place.values();
+        let (values, member, listed) = x.sparse_parts_mut();
+        for &row in listed.iter() {
+            let place = *places.get(row.slot())?;
+            if !WALK || place < etas {
+                pass.seed(place)?;
+            }
+        }
+        let mut touched = 0_u64;
+        while let Some(place) = pass.take() {
+            if !WALK && place >= etas {
+                touched += 1 + pass.take_rest();
+                break;
+            }
+            let (pivot, rows, multipliers) = self.etas.eta_slices(slot::Eta::from_slot(place))?;
+            touched += if WALK { 1 } else { 2 + rows.len() as u64 };
+            let value = *values.get(pivot.slot())?;
+            if value == 0.0 {
+                if !WALK {
+                    for &row in rows {
+                        pass.mark(*places.get(row.slot())?)?;
+                    }
+                }
+                continue;
+            }
+            touched += rows.len() as u64;
+            let scale = -value;
+            for (&row, &multiplier) in rows.iter().zip(multipliers) {
+                let target = values.get_mut(row.slot())?;
+                // A nonzero slot is already a member, and a member was marked when it became one.
+                if *target == 0.0 && member.insert(u32::try_from(row.slot()).ok()?) {
+                    listed.push(row);
+                    let place = *places.get(row.slot())?;
+                    if !WALK || place < etas {
+                        pass.mark(place)?;
+                    }
+                }
+                *target += multiplier * scale;
+            }
+        }
+        pass.is_ordered().then_some(touched)
     }
 
     // L x = y oldest eta first, taking only the etas whose pivot row enters the pattern as the
@@ -124,87 +147,26 @@ impl Lower {
     fn ftran_walked(
         &self,
         x: &mut scattered::Scattered<slot::Row>,
-        queue: &mut reach::Queue,
+        queue: &mut queue::Queue,
     ) -> Result<u64, session::InvariantError> {
-        let count = self.etas.count();
+        let count = self.links.etas;
         if count == 0 {
             return Ok(0);
         }
-        let words = reach::Queue::words(count);
+        let words = queue::Queue::words(count);
         if (x.count() as u64).saturating_add(words) >= u64::from(count) / 2 {
             return self.etas.ftran_column(x, scattered::Mode::Sparse);
         }
-        let missing = session::InvariantError {
-            at: "lower::ftran_walked",
-        };
-        queue.open(count);
-        let mut touched = x.count() as u64;
-        if queue.is_flat() {
-            for &row in x.keys_slice() {
-                if let Some(eta) = self.links.pivoted(row) {
-                    let slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
-                    queue.insert_forward_flat(slot)?;
-                }
-            }
-            let (x_values, x_member, x_index) = x.sparse_parts_mut();
-            while let Some(slot) = queue.pop_forward_flat() {
-                let eta = slot::Eta::from_slot(slot);
-                let (pivot, rows, multipliers) = self.etas.eta_slices(eta).ok_or(missing)?;
-                let value = *x_values.get(pivot.slot()).ok_or(missing)?;
-                touched += 1;
-                if value == 0.0 {
-                    continue;
-                }
-                let neg_value = -value;
-                touched += rows.len() as u64;
-                for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                    let row_slot = row.slot();
-                    if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
-                        x_index.push(row);
-                        if let Some(next) = self.links.pivoted(row) {
-                            let next_slot = u32::try_from(next.slot()).map_err(|_| missing)?;
-                            queue.insert_forward_flat(next_slot)?;
-                        }
-                    }
-                    if let Some(dst) = x_values.get_mut(row_slot) {
-                        *dst += multiplier * neg_value;
-                    }
-                }
-            }
+        let touched = x.count() as u64;
+        let walked = if queue::Queue::is_deep(count) {
+            queue.pass(count, |pass| self.ftran_pass::<true, true>(x, pass))
         } else {
-            for &row in x.keys_slice() {
-                if let Some(eta) = self.links.pivoted(row) {
-                    let slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
-                    queue.insert_forward(slot)?;
-                }
-            }
-            let (x_values, x_member, x_index) = x.sparse_parts_mut();
-            while let Some(slot) = queue.pop_forward() {
-                let eta = slot::Eta::from_slot(slot);
-                let (pivot, rows, multipliers) = self.etas.eta_slices(eta).ok_or(missing)?;
-                let value = *x_values.get(pivot.slot()).ok_or(missing)?;
-                touched += 1;
-                if value == 0.0 {
-                    continue;
-                }
-                let neg_value = -value;
-                touched += rows.len() as u64;
-                for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                    let row_slot = row.slot();
-                    if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
-                        x_index.push(row);
-                        if let Some(next) = self.links.pivoted(row) {
-                            let next_slot = u32::try_from(next.slot()).map_err(|_| missing)?;
-                            queue.insert_forward(next_slot)?;
-                        }
-                    }
-                    if let Some(dst) = x_values.get_mut(row_slot) {
-                        *dst += multiplier * neg_value;
-                    }
-                }
-            }
+            queue.pass(count, |pass| self.ftran_pass::<false, true>(x, pass))
         }
-        Ok(touched + queue.close())
+        .ok_or(session::InvariantError {
+            at: "lower::ftran_walked",
+        })?;
+        Ok(touched + walked + words)
     }
 
     // A walk through L reads links incrementally against the full sweep budget before falling
@@ -213,7 +175,7 @@ impl Lower {
         &mut self,
         x: &mut scattered::Scattered<slot::Row>,
         route: route::Route,
-        queue: &mut reach::Queue,
+        queue: &mut queue::Queue,
     ) -> Result<u64, session::InvariantError> {
         match route {
             route::Route::Reach => {}
@@ -225,31 +187,55 @@ impl Lower {
             }
         }
 
-        let by_pivot = self.links.by_pivot_slice();
-        let links = &self.links;
-        let searched = self.reach.explore(
-            x.keys_slice().iter().map(|&row| {
-                Some(reach::Visit {
-                    row,
-                    node: u32::try_from(row.slot()).ok()?,
-                    place: *by_pivot.get(row.slot())?,
-                })
-            }),
-            |node| links.line(slot::Row::from_slot(node)),
-            |(eta, pivot)| {
-                Some(reach::Visit {
-                    row: pivot,
-                    node: u32::try_from(pivot.slot()).ok()?,
-                    place: Lower::place(eta),
-                })
-            },
-        )?;
-        self.reach
-            .sort(reach::Direction::Backward, self.etas.count())?;
+        let missing = session::InvariantError { at: "lower::btran" };
+        let etas = self.links.etas;
+        if queue::Queue::is_deep(etas) {
+            queue.pass(etas, |pass| self.btran_pass::<true>(x, pass))
+        } else {
+            queue.pass(etas, |pass| self.btran_pass::<false>(x, pass))
+        }
+        .ok_or(missing)
+    }
 
-        let reached = self.reach.places().map(slot::Eta::from_slot);
-        let applied = self.etas.btran_column_at(reached, x, route.mode())?;
-        Ok(searched + applied)
+    // The pass over the etas with an entry in a row `x` reaches, newest first, counted like the
+    // FTRAN's. A row leads to the etas it has an entry in, all older than the one it pivots.
+    #[inline]
+    fn btran_pass<const DEEP: bool>(
+        &self,
+        x: &mut scattered::Scattered<slot::Row>,
+        mut pass: queue::Pass<'_, false, DEEP>,
+    ) -> Option<u64> {
+        let places = self.links.place.values();
+        let (values, member, listed) = x.sparse_parts_mut();
+        let mut touched = 0_u64;
+        for &row in listed.iter() {
+            let place = *places.get(row.slot())?;
+            if place < self.links.etas {
+                pass.seed(place)?;
+                continue;
+            }
+            let containing = self.links.containing(row)?;
+            touched += 1 + containing.len() as u64;
+            for &eta in containing {
+                pass.seed(u32::try_from(eta.slot()).ok()?)?;
+            }
+        }
+        while let Some(place) = pass.take() {
+            let (pivot, rows, multipliers) = self.etas.eta_slices(slot::Eta::from_slot(place))?;
+            let containing = self.links.containing(pivot)?;
+            touched += 2 + (containing.len() + rows.len()) as u64;
+            for &eta in containing {
+                pass.mark(u32::try_from(eta.slot()).ok()?)?;
+            }
+            let sum = eta::dot_rows(rows, multipliers, values);
+            if sum != 0.0 {
+                if member.insert(u32::try_from(pivot.slot()).ok()?) {
+                    listed.push(pivot);
+                }
+                *values.get_mut(pivot.slot())? += -sum;
+            }
+        }
+        pass.is_ordered().then_some(touched)
     }
 
     // Lᵀ x = y newest eta first, taking only the etas with an entry in a row the pattern holds,
@@ -262,134 +248,89 @@ impl Lower {
     fn btran_walked(
         &self,
         x: &mut scattered::Scattered<slot::Row>,
-        queue: &mut reach::Queue,
+        queue: &mut queue::Queue,
     ) -> Result<u64, session::InvariantError> {
-        if self.etas.count() == 0 || x.count() == 0 {
+        let count = self.links.etas;
+        if count == 0 || x.count() == 0 {
             return Ok(0);
         }
-        let swept = u64::from(self.etas.count()) + self.etas.nonzeros() as u64;
-        let missing = session::InvariantError {
+        let touched = x.count() as u64 + queue::Queue::words(count);
+        let walked = if queue::Queue::is_deep(count) {
+            queue.pass(count, |pass| self.btran_walk_pass::<true>(x, pass))
+        } else {
+            queue.pass(count, |pass| self.btran_walk_pass::<false>(x, pass))
+        }
+        .ok_or(session::InvariantError {
             at: "lower::btran_walked",
+        })?;
+        let swept = match walked.sweep_from {
+            None => 0,
+            Some(end) if end == count => self.etas.btran_column(x, scattered::Mode::Sparse)?,
+            Some(end) => {
+                let rest = (0..end).rev().map(slot::Eta::from_slot);
+                self.etas
+                    .btran_column_at(rest, x, scattered::Mode::Sparse)?
+            }
         };
-
-        queue.open(self.etas.count());
-        let mut touched = x.count() as u64;
-        let mut links: u64 = 0;
-        let mut overflow_init = false;
-        let init_budget = swept / 4;
-        for row in x.keys() {
-            let containing = self.links.containing(row).ok_or(missing)?;
-            let more = containing.len() as u64;
-            if links.saturating_add(more) > init_budget {
-                overflow_init = true;
-                break;
-            }
-            links = links.saturating_add(more);
-            for &(eta, _) in containing {
-                let slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
-                queue.insert_backward(slot)?;
-            }
-        }
-        if overflow_init {
-            let closed = queue.close();
-            return Ok(touched
-                + links
-                + closed
-                + self.etas.btran_column(x, scattered::Mode::Sparse)?);
-        }
-        let mut overflow_slot = None;
-        {
-            let (x_values, x_member, x_index) = x.sparse_parts_mut();
-            if queue.is_flat() {
-                while let Some(slot) = queue.pop_backward_flat() {
-                    let (pivot, rows, multipliers) = self
-                        .etas
-                        .eta_slices(slot::Eta::from_slot(slot))
-                        .ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = x_values.get(row.slot()) {
-                            sum += multiplier * v;
-                        }
-                    }
-                    touched += 1 + rows.len() as u64;
-                    if sum == 0.0 {
-                        continue;
-                    }
-                    let pivot_slot = pivot.slot();
-                    let added = x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX));
-                    if added {
-                        x_index.push(pivot);
-                    }
-                    *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
-                    if !added {
-                        continue;
-                    }
-                    let containing = self.links.containing(pivot).ok_or(missing)?;
-                    let more = containing.len() as u64;
-                    if links.saturating_add(more) > swept {
-                        overflow_slot = Some(slot);
-                        break;
-                    }
-                    links = links.saturating_add(more);
-                    for &(eta, _) in containing {
-                        let eta_slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
-                        queue.insert_backward_flat(eta_slot)?;
-                    }
-                }
-            } else {
-                while let Some(slot) = queue.pop_backward() {
-                    let (pivot, rows, multipliers) = self
-                        .etas
-                        .eta_slices(slot::Eta::from_slot(slot))
-                        .ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = x_values.get(row.slot()) {
-                            sum += multiplier * v;
-                        }
-                    }
-                    touched += 1 + rows.len() as u64;
-                    if sum == 0.0 {
-                        continue;
-                    }
-                    let pivot_slot = pivot.slot();
-                    let added = x_member.insert(u32::try_from(pivot_slot).unwrap_or(u32::MAX));
-                    if added {
-                        x_index.push(pivot);
-                    }
-                    *x_values.get_mut(pivot_slot).ok_or(missing)? += -sum;
-                    if !added {
-                        continue;
-                    }
-                    let containing = self.links.containing(pivot).ok_or(missing)?;
-                    let more = containing.len() as u64;
-                    if links.saturating_add(more) > swept {
-                        overflow_slot = Some(slot);
-                        break;
-                    }
-                    links = links.saturating_add(more);
-                    for &(eta, _) in containing {
-                        let eta_slot = u32::try_from(eta.slot()).map_err(|_| missing)?;
-                        queue.insert_backward(eta_slot)?;
-                    }
-                }
-            }
-        }
-        if let Some(slot) = overflow_slot {
-            let rest = (0..slot).rev().map(slot::Eta::from_slot);
-            touched += self
-                .etas
-                .btran_column_at(rest, x, scattered::Mode::Sparse)?;
-            return Ok(touched + links + queue.close());
-        }
-        Ok(touched + links + queue.close())
+        Ok(touched + walked.touched + swept)
     }
 
-    // An eta's place in L's order is its slot; a row that pivots no eta has none, and the
-    // solve applies nothing for it.
-    fn place(eta: slot::Eta) -> u32 {
-        u32::try_from(eta.slot()).unwrap_or(u32::MAX)
+    #[inline]
+    fn btran_walk_pass<const DEEP: bool>(
+        &self,
+        x: &mut scattered::Scattered<slot::Row>,
+        mut pass: queue::Pass<'_, false, DEEP>,
+    ) -> Option<Walked> {
+        let budget = u64::from(self.links.etas) + self.etas.nonzeros() as u64;
+        let (values, member, listed) = x.sparse_parts_mut();
+        let mut touched = 0_u64;
+        let mut links = 0_u64;
+        for &row in listed.iter() {
+            let containing = self.links.containing(row)?;
+            let more = links.saturating_add(containing.len() as u64);
+            if more > budget / 4 {
+                pass.take_rest();
+                return Some(Walked {
+                    touched: links,
+                    sweep_from: Some(self.links.etas),
+                });
+            }
+            links = more;
+            for &eta in containing {
+                pass.seed(u32::try_from(eta.slot()).ok()?)?;
+            }
+        }
+        while let Some(place) = pass.take() {
+            let (pivot, rows, multipliers) = self.etas.eta_slices(slot::Eta::from_slot(place))?;
+            let sum = eta::dot_rows(rows, multipliers, values);
+            touched += 1 + rows.len() as u64;
+            if sum == 0.0 {
+                continue;
+            }
+            let added = member.insert(u32::try_from(pivot.slot()).ok()?);
+            *values.get_mut(pivot.slot())? += -sum;
+            if !added {
+                continue;
+            }
+            listed.push(pivot);
+            let containing = self.links.containing(pivot)?;
+            let more = links.saturating_add(containing.len() as u64);
+            if more > budget {
+                pass.take_rest();
+                return Some(Walked {
+                    touched: touched + links,
+                    sweep_from: Some(place),
+                });
+            }
+            links = more;
+            for &eta in containing {
+                pass.mark(u32::try_from(eta.slot()).ok()?)?;
+            }
+        }
+        pass.is_ordered().then_some(Walked {
+            touched: touched + links,
+            sweep_from: None,
+        })
     }
 }
 
@@ -400,7 +341,6 @@ impl Clone for Lower {
             rows: self.rows,
             etas: self.etas.clone(),
             links: self.links.clone(),
-            reach: self.reach.clone(),
         }
     }
 
@@ -408,26 +348,37 @@ impl Clone for Lower {
         self.rows = source.rows;
         self.etas.clone_from(&source.etas);
         self.links.clone_from(&source.links);
-        self.reach.clone_from(&source.reach);
     }
+}
+
+// What a backward walk read, and the eta before which a sweep must take over, if it gave up.
+struct Walked {
+    touched: u64,
+    sweep_from: Option<u32>,
 }
 
 // L's column etas looked up both ways, which a solve needs to find what a sparse right-hand
 // side reaches: the eta each row pivots, and the etas each row has an entry in.
 #[derive(Debug, PartialEq, Eq)]
 struct Links {
-    by_pivot: index::Vec<slot::Row, u32>,
+    // The eta each row pivots; a row that pivots none has a place of its own past every eta's word,
+    // so that a pass meets it last. `etas` tells the two apart and `places` counts both.
+    place: index::Vec<slot::Row, u32>,
+    etas: u32,
+    places: u32,
     start: Vec<u32>,
-    entries: Vec<(slot::Eta, slot::Row)>,
+    entries: Vec<slot::Eta>,
     cursor: Vec<u32>,
 }
 
 impl Links {
-    const NONE: u32 = reach::NO_PLACE;
+    const NONE: u32 = u32::MAX;
 
     fn new() -> Links {
         Links {
-            by_pivot: index::Vec::new(),
+            place: index::Vec::new(),
+            etas: 0,
+            places: 0,
             start: vec![0],
             entries: Vec::new(),
             cursor: Vec::new(),
@@ -437,15 +388,27 @@ impl Links {
     fn build(&mut self, lower: &eta::Etas, rows: u32) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "links::build" };
 
-        self.by_pivot.fill(rows, Links::NONE);
+        self.place.fill(rows, Links::NONE);
         self.cursor.clear();
         self.cursor.resize(rows as usize + 1, 0);
         for eta in lower.all() {
             let (pivot, entries) = lower.eta(eta).ok_or(missing)?;
-            *self.by_pivot.get_mut(pivot).ok_or(missing)? =
+            *self.place.get_mut(pivot).ok_or(missing)? =
                 u32::try_from(eta.slot()).map_err(|_| missing)?;
             for (row, _) in entries {
                 *self.cursor.get_mut(row.slot() + 1).ok_or(missing)? += 1;
+            }
+        }
+
+        self.etas = lower.count();
+        self.places = self
+            .etas
+            .checked_next_multiple_of(u64::BITS)
+            .ok_or(missing)?;
+        for place in self.place.values_mut() {
+            if *place == Links::NONE {
+                *place = self.places;
+                self.places = self.places.checked_add(1).ok_or(missing)?;
             }
         }
 
@@ -456,15 +419,12 @@ impl Links {
         }
         self.start.clone_from(&self.cursor);
         self.entries.clear();
-        self.entries.resize(
-            total as usize,
-            (slot::Eta::from_slot(0), slot::Row::from_slot(0)),
-        );
+        self.entries.resize(total as usize, slot::Eta::from_slot(0));
         for eta in lower.all() {
-            let (pivot, entries) = lower.eta(eta).ok_or(missing)?;
+            let (_, entries) = lower.eta(eta).ok_or(missing)?;
             for (row, _) in entries {
                 let next = self.cursor.get_mut(row.slot()).ok_or(missing)?;
-                *self.entries.get_mut(*next as usize).ok_or(missing)? = (eta, pivot);
+                *self.entries.get_mut(*next as usize).ok_or(missing)? = eta;
                 *next += 1;
             }
         }
@@ -472,40 +432,13 @@ impl Links {
         Ok(())
     }
 
-    // The eta whose pivot is the row, if it has one.
+    // The etas with an entry in the row, in creation order.
     #[inline]
-    fn pivoted(&self, row: slot::Row) -> Option<slot::Eta> {
-        let slot = *self.by_pivot.get(row)?;
-        (slot != Links::NONE).then(|| slot::Eta::from_slot(slot))
-    }
-
-    #[inline]
-    fn by_pivot_slice(&self) -> &[u32] {
-        self.by_pivot.values()
-    }
-
-    #[inline]
-    fn line(&self, row: slot::Row) -> Option<reach::Line<'_, (slot::Eta, slot::Row)>> {
+    fn containing(&self, row: slot::Row) -> Option<&[slot::Eta]> {
         let begin = *self.start.get(row.slot())? as usize;
         let end = *self.start.get(row.slot() + 1)? as usize;
 
-        Some(reach::Line {
-            pool: &self.entries,
-            begin,
-            length: end.checked_sub(begin)?,
-        })
-    }
-
-    // The `(eta, pivot_row)` pairs with an entry in the row, in creation order.
-    #[inline]
-    fn containing(&self, row: slot::Row) -> Option<&[(slot::Eta, slot::Row)]> {
-        let reach::Line {
-            pool,
-            begin,
-            length,
-        } = self.line(row)?;
-
-        pool.get(begin..begin + length)
+        self.entries.get(begin..end)
     }
 }
 
@@ -513,7 +446,9 @@ impl Links {
 impl Clone for Links {
     fn clone(&self) -> Links {
         Links {
-            by_pivot: self.by_pivot.clone(),
+            place: self.place.clone(),
+            etas: self.etas,
+            places: self.places,
             start: self.start.clone(),
             entries: self.entries.clone(),
             cursor: Vec::new(),
@@ -521,7 +456,9 @@ impl Clone for Links {
     }
 
     fn clone_from(&mut self, source: &Links) {
-        self.by_pivot.clone_from(&source.by_pivot);
+        self.place.clone_from(&source.place);
+        self.etas = source.etas;
+        self.places = source.places;
         self.start.clone_from(&source.start);
         self.entries.clone_from(&source.entries);
         self.cursor.clear();
@@ -532,7 +469,8 @@ impl Clone for Links {
 mod tests {
     use milp_core::index::Key as _;
 
-    use crate::factor::{lower as factor_lower, route};
+    use crate::factor::route::{self, queue};
+    use crate::factor::{lower as factor_lower, tests};
     use crate::slot;
     use crate::sparse::scattered;
 
@@ -591,9 +529,9 @@ mod tests {
             x.add(slot::Row::from_slot(row), value, scattered::Mode::Sparse)
                 .unwrap();
         }
-        let mut queue = route::Queue::new();
+        let mut queue = queue::Queue::new();
         let touched = lower.btran(&mut x, route, &mut queue).unwrap();
-        assert_eq!(queue, route::Queue::new());
+        assert_eq!(queue, queue::Queue::new());
 
         let values = (0..rows)
             .map(|row| x.value(slot::Row::from_slot(row)).unwrap().to_bits())
@@ -606,6 +544,69 @@ mod tests {
         (values, pattern, touched)
     }
 
+    // L's etas as a plain search reads them: the rows each row's eta fills, and the rows whose etas
+    // have an entry in each row.
+    struct Leads {
+        fills: Vec<Vec<u32>>,
+        filled_by: Vec<Vec<u32>>,
+    }
+
+    impl Leads {
+        fn new(lower: &factor_lower::Lower, rows: u32) -> Leads {
+            let mut leads = Leads {
+                fills: vec![Vec::new(); rows as usize],
+                filled_by: vec![Vec::new(); rows as usize],
+            };
+            for eta in lower.etas.all() {
+                let (pivot, filled, _) = lower.etas.eta_slices(eta).unwrap();
+                for &row in filled {
+                    leads
+                        .fills
+                        .get_mut(pivot.slot())
+                        .unwrap()
+                        .push(row.slot() as u32);
+                    leads
+                        .filled_by
+                        .get_mut(row.slot())
+                        .unwrap()
+                        .push(pivot.slot() as u32);
+                }
+            }
+            leads
+        }
+
+        fn reached(lines: &[Vec<u32>], rhs: &[(u32, f64)]) -> (u64, Vec<usize>) {
+            let lead = |row: u32| lines.get(row as usize).unwrap().as_slice();
+            let met = tests::reached(rhs.iter().map(|&(row, _)| row), lead);
+            let searched = met.iter().map(|&row| 1 + lead(row).len() as u64).sum();
+            (searched, met.into_iter().map(|row| row as usize).collect())
+        }
+
+        fn pivots(lower: &factor_lower::Lower, row: usize) -> bool {
+            lower.links.place.values().get(row).unwrap() < &lower.links.etas
+        }
+
+        // What the reached route reads: the search, the value of each eta reached, and the entries
+        // applied, which are the sweep's.
+        fn ftran(&self, lower: &factor_lower::Lower, rhs: &[(u32, f64)], sweep: u64) -> u64 {
+            let (searched, met) = Leads::reached(&self.fills, rhs);
+            let etas = met.iter().filter(|&&row| Leads::pivots(lower, row)).count();
+            searched + etas as u64 + sweep - u64::from(lower.etas.count())
+        }
+
+        // Transposed, each eta reached is read whole.
+        fn btran(&self, lower: &factor_lower::Lower, rhs: &[(u32, f64)]) -> u64 {
+            let (searched, met) = Leads::reached(&self.filled_by, rhs);
+            let read = |row: usize| {
+                Leads::pivots(lower, row).then(|| 1 + self.fills.get(row).unwrap().len() as u64)
+            };
+            searched + met.into_iter().filter_map(read).sum::<u64>()
+        }
+    }
+
+    // Flat and deep factors, with fewer cases on the large one.
+    const SHAPES: [(u32, u32, u32); 4] = [(40, 3, 60), (300, 4, 60), (300, 12, 60), (66_000, 4, 6)];
+
     // The walk applies only the etas the pattern reaches, newest first, and gives the bits and the
     // pattern of the sweep over every eta and of the reached route, while reading less than the sweep
     // on a sparse right-hand side. Entries of opposite sign that cancel exactly leave rows in the
@@ -614,9 +615,10 @@ mod tests {
     fn walking_l_gives_the_sweeps_bits_and_reads_less() {
         let mut rng = Rng(5);
         let (mut walked, mut swept) = (0, 0);
-        for (rows, entries) in [(40, 3), (300, 4), (300, 12)] {
+        for (rows, entries, cases) in SHAPES {
             let mut lower = lower(&mut rng, rows, entries);
-            for case in 0..60 {
+            let leads = Leads::new(&lower, rows);
+            for case in 0..cases {
                 let mut rhs: Vec<(u32, f64)> = (0..=rng.below(4))
                     .map(|_| (rng.below(rows), rng.unit()))
                     .collect();
@@ -635,6 +637,7 @@ mod tests {
                 let reach = solve(&mut lower, &rhs, rows, route::Route::Reach);
                 assert_eq!((&walk.0, &walk.1), (&sweep.0, &sweep.1), "{rows} {case}");
                 assert_eq!((&reach.0, &reach.1), (&sweep.0, &sweep.1), "{rows} {case}");
+                assert_eq!(reach.2, leads.btran(&lower, &rhs), "{rows} {case}");
                 walked += walk.2;
                 swept += sweep.2;
             }
@@ -653,9 +656,9 @@ mod tests {
             x.add(slot::Row::from_slot(row), value, scattered::Mode::Sparse)
                 .unwrap();
         }
-        let mut queue = route::Queue::new();
+        let mut queue = queue::Queue::new();
         let touched = lower.ftran(&mut x, route, &mut queue).unwrap();
-        assert_eq!(queue, route::Queue::new());
+        assert_eq!(queue, queue::Queue::new());
 
         let values = (0..rows)
             .map(|row| x.value(slot::Row::from_slot(row)).unwrap().to_bits())
@@ -674,9 +677,10 @@ mod tests {
     fn walking_l_ftran_gives_the_sweeps_bits_and_reads_less() {
         let mut rng = Rng(11);
         let (mut walked, mut swept) = (0, 0);
-        for (rows, entries) in [(40, 3), (300, 4), (300, 12)] {
+        for (rows, entries, cases) in SHAPES {
             let mut lower = lower(&mut rng, rows, entries);
-            for case in 0..60 {
+            let leads = Leads::new(&lower, rows);
+            for case in 0..cases {
                 let mut rhs: Vec<(u32, f64)> = (0..=rng.below(4))
                     .map(|_| (rng.below(rows), rng.unit()))
                     .collect();
@@ -695,6 +699,7 @@ mod tests {
                 let reach = solve_ftran(&mut lower, &rhs, rows, route::Route::Reach);
                 assert_eq!((&walk.0, &walk.1), (&sweep.0, &sweep.1), "{rows} {case}");
                 assert_eq!((&reach.0, &reach.1), (&sweep.0, &sweep.1), "{rows} {case}");
+                assert_eq!(reach.2, leads.ftran(&lower, &rhs, sweep.2), "{rows} {case}");
                 walked += walk.2;
                 swept += sweep.2;
             }

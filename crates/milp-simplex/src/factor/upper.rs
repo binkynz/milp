@@ -1,6 +1,6 @@
 //! Row-wise U with Forrest-Tomlin replacement.
 //!
-//! Rank order with holes, zero-bitmap FTRAN/BTRAN sweeps with lazy reverse-order column packing on dense sweeps, and a bitset walk over U's rows that gives the same bits as a sweep.
+//! Rank order with holes, zero-bitmap FTRAN/BTRAN sweeps with lazy reverse-order column packing on dense sweeps, and ordered passes over the rows a sparse right-hand side reaches that give the same bits as a sweep.
 //!
 //! # References
 //!
@@ -15,7 +15,7 @@ use std::collections::BinaryHeap;
 
 use milp_core::index::{self, Key as _};
 
-use crate::factor::{eta, route, upper_table as table};
+use crate::factor::{eta, upper_table as table};
 use crate::slot;
 use crate::sparse::scattered;
 use crate::{policy, session};
@@ -26,8 +26,7 @@ enum PackState {
     Packed,
 }
 
-// U by rows: its off-diagonal entries, each row's pivot, the order the rows pivot in, and the
-// search a sparse right-hand side's solve follows through them.
+// U by rows: its off-diagonal entries, each row's pivot, and the order the rows pivot in.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Upper {
     entries: table::Entries,
@@ -35,7 +34,6 @@ pub(crate) struct Upper {
     order: table::Order,
     pending: Vec<Reverse<u32>>,
     small_pending: Vec<u32>,
-    reach: route::Reach,
     columns_packed: PackState,
     rows_packed: PackState,
 }
@@ -58,7 +56,6 @@ impl Upper {
             order: table::Order::new(),
             pending: Vec::new(),
             small_pending: Vec::new(),
-            reach: route::Reach::new(),
             columns_packed: PackState::Unpacked,
             rows_packed: PackState::Unpacked,
         }
@@ -68,7 +65,6 @@ impl Upper {
         self.entries.reset(size);
         self.pivots.reset(size);
         self.order.reset(size);
-        self.reach.reset(size);
         self.columns_packed = PackState::Unpacked;
         self.rows_packed = PackState::Unpacked;
     }
@@ -111,11 +107,6 @@ impl Upper {
             self.rows_packed = PackState::Packed;
         }
         Ok(())
-    }
-
-    // The search starts afresh, as after `reset`.
-    pub(crate) fn rewind(&mut self) {
-        self.reach.rewind();
     }
 
     pub(crate) fn nonzeros(&self) -> usize {
@@ -224,7 +215,7 @@ impl Upper {
 
         if self.entries.row_keys(leaving).ok_or(missing)?.is_empty() {
             let rank = self.order.move_to_end(leaving, position, diagonal)?;
-            self.pivots.set_rank(leaving, position, rank)?;
+            self.pivots.set_rank(position, rank)?;
             return Ok(Replaced {
                 diagonal,
                 spike: spike_norm,
@@ -327,7 +318,7 @@ impl Upper {
 
         entries = entries.saturating_add(self.entries.remove_row(leaving)?);
         let rank = self.order.move_to_end(leaving, position, diagonal)?;
-        self.pivots.set_rank(leaving, position, rank)?;
+        self.pivots.set_rank(position, rank)?;
 
         Ok(Replaced {
             diagonal,
@@ -346,7 +337,6 @@ impl Clone for Upper {
             order: self.order.clone(),
             pending: self.pending.clone(),
             small_pending: self.small_pending.clone(),
-            reach: self.reach.clone(),
             columns_packed: self.columns_packed,
             rows_packed: self.rows_packed,
         }
@@ -358,7 +348,6 @@ impl Clone for Upper {
         self.order.clone_from(&source.order);
         self.pending.clone_from(&source.pending);
         self.small_pending.clone_from(&source.small_pending);
-        self.reach.clone_from(&source.reach);
         self.columns_packed = source.columns_packed;
         self.rows_packed = source.rows_packed;
     }
@@ -372,7 +361,8 @@ mod tests {
 
     use milp_core::index::Key as _;
 
-    use crate::factor::route;
+    use crate::factor::route::{self, queue};
+    use crate::factor::tests;
     use crate::sparse::scattered;
     use crate::{session, slot};
 
@@ -468,7 +458,7 @@ mod tests {
         size: u32,
         rhs: &[(u32, f64)],
         route: route::Route,
-        queue: &mut route::Queue,
+        queue: &mut queue::Queue,
     ) -> Result<(Vec<u64>, u64), session::InvariantError> {
         let mut y = scattered::Scattered::new(size);
         let mut x = scattered::Scattered::new(size);
@@ -483,9 +473,44 @@ mod tests {
         ))
     }
 
+    // The transposed solve, with the right-hand side by rank and the solution's bits by row.
+    fn solve_transposed(
+        upper: &mut super::Upper,
+        size: u32,
+        rhs: &[(u32, f64)],
+        route: route::Route,
+        queue: &mut queue::Queue,
+    ) -> Result<(Vec<u64>, u64), session::InvariantError> {
+        let mut w = scattered::Scattered::new(size);
+        let mut z = scattered::Scattered::new(size);
+        for &(rank, value) in rhs {
+            w.add_sparse(position(rank), value)?;
+        }
+        let touched = upper.btran(&mut w, &mut z, route, queue, size)?;
+        assert!(w.values().iter().all(|value| *value == 0.0));
+        Ok((
+            z.values().iter().map(|value| value.to_bits()).collect(),
+            touched,
+        ))
+    }
+
+    // What a reached solve reads beyond the entries it applies: a search of every rank `rhs` leads
+    // to, and then each one's value.
+    fn search(size: u32, rhs: &[(u32, f64)], edges: impl Iterator<Item = (u32, u32)>) -> u64 {
+        let mut leads = vec![Vec::new(); size as usize];
+        for (from, to) in edges {
+            leads.get_mut(from as usize).unwrap().push(to);
+        }
+        let lead = |rank: u32| leads.get(rank as usize).unwrap().as_slice();
+        tests::reached(rhs.iter().map(|&(rank, _)| rank), lead)
+            .into_iter()
+            .map(|rank| 2 + lead(rank).len() as u64)
+            .sum()
+    }
+
     #[test]
-    fn a_walk_rejects_an_entry_below_the_diagonal_and_leaves_the_queue_clear() {
-        let mut queue = route::Queue::new();
+    fn a_pass_rejects_an_entry_below_the_diagonal_and_leaves_the_queue_clear() {
+        let mut queue = queue::Queue::new();
         // Column 1 fills rank 70, solved before it, in a later word; column 1 fills rank 5 in its
         // own; and column 5 closes a cycle.
         for entries in [
@@ -493,17 +518,11 @@ mod tests {
             &[(5, 1, 1.0)][..],
             &[(5, 1, 1.0), (1, 5, 1.0)][..],
         ] {
-            let mut broken = factor(100, entries);
-            assert!(
-                solve(
-                    &mut broken,
-                    100,
-                    &[(1, 1.0)],
-                    route::Route::Walk,
-                    &mut queue
-                )
-                .is_err()
-            );
+            for route in [route::Route::Walk, route::Route::Reach] {
+                let mut broken = factor(100, entries);
+                assert!(solve(&mut broken, 100, &[(1, 1.0)], route, &mut queue).is_err());
+                assert_eq!(queue, queue::Queue::new());
+            }
 
             let mut sound = factor(100, &[]);
             let (bits, touched) =
@@ -540,15 +559,33 @@ mod tests {
                 .map(|(rank, value)| (rank % size, f64::from(value)))
                 .collect();
             let mut upper = factor(size, &entries);
-            let mut queue = route::Queue::new();
+            let mut queue = queue::Queue::new();
 
             let walk = solve(&mut upper, size, &rhs, route::Route::Walk, &mut queue)?;
-            prop_assert_eq!(&queue, &route::Queue::new());
+            prop_assert_eq!(&queue, &queue::Queue::new());
             for mode in [scattered::Mode::Sparse, scattered::Mode::Dense] {
                 let sweep = solve(&mut upper, size, &rhs, route::Route::Sweep(mode), &mut queue)?;
                 prop_assert_eq!(&walk.0, &sweep.0);
                 prop_assert!(walk.1 <= sweep.1 + u64::from(size.div_ceil(64)));
             }
+
+            // The sweep reads every pivot, and both apply the same entries.
+            let sparse = route::Route::Sweep(scattered::Mode::Sparse);
+            let sweep = solve(&mut upper, size, &rhs, sparse, &mut queue)?;
+            let reach = solve(&mut upper, size, &rhs, route::Route::Reach, &mut queue)?;
+            let searched = search(size, &rhs, entries.iter().map(|&(row, column, _)| (column, row)));
+            prop_assert_eq!(&reach.0, &sweep.0);
+            prop_assert_eq!(reach.1, searched + sweep.1 - u64::from(size));
+
+            let sweep = solve_transposed(&mut upper, size, &rhs, sparse, &mut queue)?;
+            let reach = solve_transposed(&mut upper, size, &rhs, route::Route::Reach, &mut queue)?;
+            let walk = solve_transposed(&mut upper, size, &rhs, route::Route::Walk, &mut queue)?;
+            let searched = search(size, &rhs, entries.iter().map(|&(row, column, _)| (row, column)));
+            prop_assert_eq!(&reach.0, &sweep.0);
+            prop_assert_eq!(&walk.0, &sweep.0);
+            prop_assert_eq!(reach.1, searched + sweep.1 - u64::from(size));
+            prop_assert!(walk.1 <= sweep.1 + u64::from(size.div_ceil(64)));
+            prop_assert_eq!(&queue, &queue::Queue::new());
         }
     }
 }

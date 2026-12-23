@@ -7,12 +7,29 @@ mod repair;
 mod routes_residuals;
 mod updates;
 
+use std::collections::BTreeSet;
+
 use milp_core::index;
 
 use crate::factor;
 use crate::session;
 use crate::slot;
 use crate::sparse;
+
+// Every node a plain search from `seeds` meets, `leads` listing what each one leads to.
+pub(super) fn reached<'a>(
+    seeds: impl IntoIterator<Item = u32>,
+    leads: impl Fn(u32) -> &'a [u32],
+) -> BTreeSet<u32> {
+    let mut met = BTreeSet::new();
+    let mut waiting: Vec<u32> = seeds.into_iter().collect();
+    while let Some(node) = waiting.pop() {
+        if met.insert(node) {
+            waiting.extend(leads(node));
+        }
+    }
+    met
+}
 
 impl factor::Factor {
     pub(crate) fn factorise(

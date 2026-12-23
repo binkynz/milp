@@ -296,8 +296,9 @@ impl super::Price {
         let (side_blocks, side_rem) = sides.as_chunks::<DENSE_BLOCK>();
         let (d_blocks, d_rem) = reduced.as_chunks_mut::<DENSE_BLOCK>();
         for ((alpha_block, side_block), ds) in alpha_blocks.iter().zip(side_blocks).zip(d_blocks) {
-            // One flat pass moves the block and only notes whether anything crossed, which is
-            // rare: the crossed entries are then read back from the moved values.
+            // One flat pass moves the block and only notes whether anything crossed; a second reads
+            // the crossed entries back from the moved values as a mask, since where they lie follows
+            // no pattern a branch could.
             let mut crossings = 0_u64;
             for ((&alpha, &side), d) in alpha_block.iter().zip(side_block).zip(ds.iter_mut()) {
                 let next = *d - theta * alpha;
@@ -306,12 +307,20 @@ impl super::Price {
                 crossings |= u64::from(active & (f64::from(side) * next < neg_tol));
             }
             if crossings != 0 {
-                for (offset, ((&alpha, &side), &d)) in
-                    (0_u32..).zip(alpha_block.iter().zip(side_block).zip(ds.iter()))
+                let mut mask = 0_u64;
+                for (offset, ((&alpha, &side), &d)) in alpha_block
+                    .iter()
+                    .zip(side_block)
+                    .zip(ds.iter())
+                    .enumerate()
                 {
-                    if alpha != 0.0 && side != 0 && f64::from(side) * d < neg_tol {
-                        crossed.push(slot::Var::from_slot(base.saturating_add(offset)));
-                    }
+                    let active = (alpha != 0.0) & (side != 0);
+                    mask |= u64::from(active & (f64::from(side) * d < neg_tol)) << offset;
+                }
+                while mask != 0 {
+                    let offset = mask.trailing_zeros();
+                    mask &= mask - 1;
+                    crossed.push(slot::Var::from_slot(base.saturating_add(offset)));
                 }
             }
             base = base.saturating_add(DENSE_BLOCK_SLOTS);

@@ -2,7 +2,7 @@
 
 use milp_core::index::Key as _;
 
-use crate::factor::route;
+use crate::factor::route::{self, queue};
 use crate::sparse::scattered;
 use crate::{policy, session, slot};
 
@@ -17,7 +17,7 @@ impl super::Upper {
         y: &mut scattered::Scattered<slot::Row>,
         x: &mut scattered::Scattered<slot::Position>,
         route: route::Route,
-        queue: &mut route::Queue,
+        queue: &mut queue::Queue,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError { at: "upper::ftran" };
         let mut touched: u64 = 0;
@@ -68,194 +68,83 @@ impl super::Upper {
             route::Route::Walk if y.tracking() != scattered::Index::Exact => {
                 return self.ftran_sweep_sparse(y, x);
             }
-            route::Route::Walk => {
-                queue.open(self.order.ranks());
-                let cols = self.entries.columns_view();
-                let seq = self.order.sequence_slice();
-                let order_ranks = self.order.rank_slice();
-                for &row in y.keys_slice() {
-                    let rank = *order_ranks.get(row.slot()).ok_or(missing)?;
-                    queue.insert_backward(rank)?;
-                }
-                let y_values = y.values_mut();
-                let limit = y_values.len().min(order_ranks.len());
-                let y_bounded = y_values.get_mut(..limit).ok_or(missing)?;
-                let ranks_bounded = order_ranks.get(..limit).ok_or(missing)?;
-                let (x_values, x_index) = x.listed_parts_mut();
-                if let Some(waiting) = queue.take_flat() {
-                    // A row an entry fills has a rank below the one being solved, so its bit lands
-                    // in this word or a lower one.
-                    let route::Waiting {
-                        words,
-                        mut low,
-                        high,
-                    } = waiting;
-                    let mut at = high;
-                    let mut misplaced = false;
-                    loop {
-                        while let Some(word) = words.get_mut(at)
-                            && *word != 0
-                        {
-                            let bit = 63 - word.leading_zeros();
-                            *word ^= 1_u64 << bit;
-                            let rank = (at << 6) + bit as usize;
-                            let Some(pivot) = seq.get(rank).copied().filter(|p| !p.is_hole())
-                            else {
-                                words.fill(0);
-                                return Err(missing);
-                            };
-                            let Some(y_slot) = y_bounded.get_mut(pivot.row.slot()) else {
-                                words.fill(0);
-                                return Err(missing);
-                            };
-                            let value = *y_slot;
-                            *y_slot = 0.0;
-                            if value.abs() < policy::ZERO {
-                                touched += 1;
-                                continue;
-                            }
-                            let solved = value / pivot.diagonal;
-                            if solved.abs() >= policy::ZERO || solved.is_nan() {
-                                let Some(slot) = x_values.get_mut(pivot.position.slot()) else {
-                                    words.fill(0);
-                                    return Err(missing);
-                                };
-                                *slot = solved;
-                                x_index.push(pivot.position);
-                            }
-                            let neg_solved = -solved;
-                            let Some((rows, values)) = cols.line(pivot.position.slot()) else {
-                                words.fill(0);
-                                return Err(missing);
-                            };
-                            touched += 1 + rows.len() as u64;
-                            for (&above, &entry) in rows.iter().zip(values) {
-                                let above_slot = above.slot();
-                                if let Some(dst) = y_bounded.get_mut(above_slot) {
-                                    let prev = *dst;
-                                    let next = prev + entry * neg_solved;
-                                    *dst = next;
-                                    if prev == 0.0
-                                        && next != 0.0
-                                        && let Some(&above_rank) = ranks_bounded.get(above_slot)
-                                    {
-                                        let above_rank = above_rank as usize;
-                                        let word = above_rank >> 6;
-                                        misplaced |= above_rank >= rank;
-                                        low = low.min(word);
-                                        match words.get_mut(word) {
-                                            Some(bits) => *bits |= 1_u64 << (above_rank & 63),
-                                            None => misplaced = true,
-                                        }
-                                    }
-                                }
-                            }
-                            if misplaced {
-                                words.fill(0);
-                                return Err(missing);
-                            }
-                        }
-                        if at <= low {
-                            break;
-                        }
-                        at -= 1;
-                    }
-                } else {
-                    while let Some(rank) = queue.pop_backward() {
-                        let Some(pivot) = seq.get(rank as usize).copied().filter(|p| !p.is_hole())
-                        else {
-                            return Err(missing);
-                        };
-                        let Some(y_slot) = y_bounded.get_mut(pivot.row.slot()) else {
-                            return Err(missing);
-                        };
-                        let value = *y_slot;
-                        *y_slot = 0.0;
-                        if value.abs() < policy::ZERO {
-                            touched += 1;
-                            continue;
-                        }
-                        let solved = value / pivot.diagonal;
-                        if solved.abs() >= policy::ZERO || solved.is_nan() {
-                            *x_values.get_mut(pivot.position.slot()).ok_or(missing)? = solved;
-                            x_index.push(pivot.position);
-                        }
-                        let neg_solved = -solved;
-                        let Some((rows, values)) = cols.line(pivot.position.slot()) else {
-                            return Err(missing);
-                        };
-                        touched += 1 + rows.len() as u64;
-                        for (&above, &entry) in rows.iter().zip(values) {
-                            let above_slot = above.slot();
-                            if let Some(dst) = y_bounded.get_mut(above_slot) {
-                                let prev = *dst;
-                                let next = prev + entry * neg_solved;
-                                *dst = next;
-                                if prev == 0.0
-                                    && next != 0.0
-                                    && let Some(&above_rank) = ranks_bounded.get(above_slot)
-                                {
-                                    queue.insert_backward(above_rank)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(touched + queue.close());
-            }
+            route::Route::Walk => {}
             route::Route::Reach => {}
         }
 
-        let by_row = self.pivots.by_row_slice();
-        let cols = self.entries.columns_view();
-        let enter = |row: slot::Row| {
-            let &(position, place) = by_row.get(row.slot())?;
-            Some(route::Visit {
-                row,
-                node: u32::try_from(position.slot()).ok()?,
-                place,
-            })
+        let ranks = self.order.ranks();
+        let walk = route == route::Route::Walk;
+        let solved = match (queue::Queue::is_deep(ranks), walk) {
+            (false, false) => queue.pass(ranks, |pass| self.ftran_pass::<false, false>(y, x, pass)),
+            (false, true) => queue.pass(ranks, |pass| self.ftran_pass::<false, true>(y, x, pass)),
+            (true, false) => queue.pass(ranks, |pass| self.ftran_pass::<true, false>(y, x, pass)),
+            (true, true) => queue.pass(ranks, |pass| self.ftran_pass::<true, true>(y, x, pass)),
         };
-        touched += self.reach.explore(
-            y.keys_slice().iter().map(|&row| enter(row)),
-            |node| cols.successors(node as usize),
-            enter,
-        )?;
-        self.reach
-            .sort(route::Direction::Backward, self.order.ranks())?;
-        let seq = self.order.sequence_slice();
-        let y_values = y.values_mut();
-        let (x_values, x_index) = x.listed_parts_mut();
-        for rank in self.reach.places() {
-            let Some(pivot) = seq.get(rank as usize).copied().filter(|p| !p.is_hole()) else {
-                return Err(missing);
-            };
-            let Some(y_slot) = y_values.get_mut(pivot.row.slot()) else {
-                return Err(missing);
-            };
+        let scanned = if walk { queue::Queue::words(ranks) } else { 0 };
+        Ok(solved.ok_or(missing)? + scanned)
+    }
+
+    // The pass over the rows `y` reaches. A walk marks a row when an entry fills it and counts what
+    // it applies; otherwise every entry's row is marked and counted, zero or not, as a search ahead
+    // of the solve would.
+    #[inline]
+    fn ftran_pass<const DEEP: bool, const WALK: bool>(
+        &self,
+        y: &mut scattered::Scattered<slot::Row>,
+        x: &mut scattered::Scattered<slot::Position>,
+        mut pass: queue::Pass<'_, false, DEEP>,
+    ) -> Option<u64> {
+        let ranks = self.order.rank_slice();
+        let sequence = self.order.sequence_slice();
+        let columns = self.entries.columns_view();
+        for &row in y.keys_slice() {
+            pass.seed(*ranks.get(row.slot())?)?;
+        }
+        let y = y.values_mut();
+        let ranks = ranks.get(..y.len())?;
+        let (x, listed) = x.listed_parts_mut();
+        let mut touched = 0_u64;
+        while let Some(rank) = pass.take() {
+            let pivot = *sequence
+                .get(rank as usize)
+                .filter(|pivot| !pivot.is_hole())?;
+            let y_slot = y.get_mut(pivot.row.slot())?;
             let value = *y_slot;
             *y_slot = 0.0;
+            touched += 1;
             if value.abs() < policy::ZERO {
-                touched += 1;
+                if !WALK {
+                    let (rows, _) = columns.line(pivot.position.slot())?;
+                    touched += 1 + rows.len() as u64;
+                    for &above in rows {
+                        pass.mark(*ranks.get(above.slot())?)?;
+                    }
+                }
                 continue;
             }
             let solved = value / pivot.diagonal;
             if solved.abs() >= policy::ZERO || solved.is_nan() {
-                *x_values.get_mut(pivot.position.slot()).ok_or(missing)? = solved;
-                x_index.push(pivot.position);
+                *x.get_mut(pivot.position.slot())? = solved;
+                listed.push(pivot.position);
             }
-            let neg_solved = -solved;
-            let Some((rows, values)) = cols.line(pivot.position.slot()) else {
-                return Err(missing);
+            let scale = -solved;
+            let (rows, values) = columns.line(pivot.position.slot())?;
+            touched += if WALK {
+                rows.len() as u64
+            } else {
+                1 + 2 * rows.len() as u64
             };
-            touched += 1 + rows.len() as u64;
             for (&above, &entry) in rows.iter().zip(values) {
-                if let Some(dst) = y_values.get_mut(above.slot()) {
-                    *dst += entry * neg_solved;
+                let target = y.get_mut(above.slot())?;
+                let before = *target;
+                let after = before + entry * scale;
+                *target = after;
+                if !WALK || (before == 0.0 && after != 0.0) {
+                    pass.mark(*ranks.get(above.slot())?)?;
                 }
             }
         }
-        Ok(touched)
+        pass.is_ordered().then_some(touched)
     }
 
     fn ftran_sweep_sparse(

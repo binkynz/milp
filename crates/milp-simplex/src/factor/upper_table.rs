@@ -200,23 +200,20 @@ impl Clone for Entries {
     }
 }
 
-// Each row's basis position and rank, and each position's row and rank in the elimination order.
+// Each position's row and rank in the elimination order.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Pivots {
-    by_row: index::Vec<slot::Row, (slot::Position, u32)>,
     by_position: index::Vec<slot::Position, (slot::Row, u32)>,
 }
 
 impl Pivots {
     pub(super) fn new() -> Pivots {
         Pivots {
-            by_row: index::Vec::new(),
             by_position: index::Vec::new(),
         }
     }
 
     pub(super) fn reset(&mut self, size: u32) {
-        self.by_row.fill(size, (slot::Position::from_slot(0), 0));
         self.by_position.fill(size, (slot::Row::from_slot(0), 0));
     }
 
@@ -228,28 +225,20 @@ impl Pivots {
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "pivots::set" };
 
-        *self.by_row.get_mut(row).ok_or(missing)? = (position, rank);
         *self.by_position.get_mut(position).ok_or(missing)? = (row, rank);
         Ok(())
     }
 
     pub(super) fn set_rank(
         &mut self,
-        row: slot::Row,
         position: slot::Position,
         rank: u32,
     ) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "pivots::set_rank",
         };
-        self.by_row.get_mut(row).ok_or(missing)?.1 = rank;
         self.by_position.get_mut(position).ok_or(missing)?.1 = rank;
         Ok(())
-    }
-
-    #[inline]
-    pub(super) fn by_row_slice(&self) -> &[(slot::Position, u32)] {
-        self.by_row.values()
     }
 
     pub(super) fn row(&self, position: slot::Position) -> Option<slot::Row> {
@@ -266,13 +255,11 @@ impl Pivots {
 impl Clone for Pivots {
     fn clone(&self) -> Pivots {
         Pivots {
-            by_row: self.by_row.clone(),
             by_position: self.by_position.clone(),
         }
     }
 
     fn clone_from(&mut self, source: &Pivots) {
-        self.by_row.clone_from(&source.by_row);
         self.by_position.clone_from(&source.by_position);
     }
 }
