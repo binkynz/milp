@@ -15,6 +15,8 @@ never internal refactors, threshold tuning, or private module reorganizations.
 - **Exact arbitrary-precision & fixed-width arithmetic (`milp-exact`):** Checked 384-bit and
   3,584-bit integer/rational primitives with zero default dependencies, plus optional `bigint`
   rationals, dyadic arithmetic, multi-prime Dixon lifting, and sparse rational Markowitz solving.
+  Plain GCD uses half-word unimodular reductions with sign-safe combining, and Dixon lifting uses
+  finer checkpointing past 256 steps with wider Karatsuba leaves.
 - **Deterministic problem IR & exact checker (`milp-core`):** Immutable `Problem` IR supporting
   `Linear`, native `Indicator`, and native `Cardinality` constraints, `DetClock` deterministic work
   accounting, bounded parallel execution, and exact rational feasibility/objective verification.
@@ -23,6 +25,8 @@ never internal refactors, threshold tuning, or private module reorganizations.
   shared `util` helpers. `ThreadPool::next_solve_id` now allocates above the `u32` range to avoid
   colliding with caller-chosen IDs; cancelled or aborted pool epochs release tasks before returning;
   and building models with rational coefficients no longer emits spurious internal error logs.
+  Common-denominator exact verification scales its bit limit with the widest coordinate denominator
+  and accumulates rows without per-term big-integer allocations.
 - **Exact-certified simplex LP engine (`milp-simplex`):** Dual simplex, two-phase primal simplex,
   and in-place sifting solvers with steepest-edge/Devex pricing, bound-flipping ratio tests, and
   unforgeable primal/dual/Farkas/ray certificates. Cold automatic LP solves may race an
@@ -31,7 +35,8 @@ never internal refactors, threshold tuning, or private module reorganizations.
   Added `Session::with_method` (RAII guard) and `Session::apply_config`; a failed
   `Session::set_scaling` now preserves the previous scaling. Barrier solves use minimum-fill
   ordering, 8-column dense kernels, and merged panels. Added opt-in `EarlyStart` on
-  `RaceBudget::early` (default `None`) for early barrier racing.
+  `RaceBudget::early` (default `None`) for early barrier racing. Basis refactorization peels
+  column singletons directly into upper storage before loading any remaining active submatrix.
 - **Exact LP/MIP session execution wiring (`milp-lp`, `milp-model`, `milp-search`):** Added
   `LpSession::set_execution`, `LpSession::race_report`, and `ExactLpSession::set_execution` with
   results independent of execution mode. Concurrent solves sharing one `ThreadPool` no longer
@@ -39,7 +44,9 @@ never internal refactors, threshold tuning, or private module reorganizations.
   `milp_core::row_origin::StampedPoolRef` and added `ActiveDynamicCutRow::row_ref`. Added
   `LpSolver::set_execution` and `LpOptions::with_duals`; pure-LP `Model` solves now honor
   `Options::execution` and skip unused dual reduction, and exact LP solves defer safe-bound
-  evaluation until basis verification fails.
+  evaluation until basis verification fails. Pre-LP primal search now runs only core rules before
+  the opening LP, leaving set-cover, shift-and-propagate, and implication-graph fixing for the root
+  suite and omitting interval sweep prior to the root LP.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
