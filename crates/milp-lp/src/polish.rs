@@ -12,8 +12,8 @@ use milp_simplex::{
 use crate::recession;
 use crate::reconstruct;
 
-/// Default per-rung simplex pivot ceiling for tight-tolerance polishing.
-const POLISH_PIVOTS: u32 = 20_000;
+/// Default per-rung simplex pivot ceiling for tight-tolerance polishing and restart fallbacks.
+const POLISH_PIVOTS: u32 = 200_000;
 
 /// Exhausted budget passed when a caller's finite pivot or work budget is spent so polishing
 /// refuses to run instead of interpreting `None` as unlimited.

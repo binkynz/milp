@@ -70,40 +70,32 @@ pub(super) enum Standing {
     Barrier(Box<session::Session>, u64),
 }
 
-/// How far the simplex goes for every horizon, which counts the work of the barrier.
+/// How far the simplex goes for every horizon, which counts the work of the barrier: it waits until
+/// the barrier has caught up or is `lead` sub-ticks ahead, and stays as much behind.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Course {
     // What the simplex had worked when the barrier started.
     start: u64,
-    // Work of the barrier for each of the simplex until the barrier has caught up; without one,
-    // the simplex waits.
-    pace: Option<u64>,
+    lead: u64,
 }
 
 impl Course {
-    pub(super) fn new(start: u64, pace: Option<u32>) -> Course {
-        Course {
-            start,
-            pace: pace.map(|pace| u64::from(pace.max(1))),
-        }
+    pub(super) fn new(start: u64, lead: u64) -> Course {
+        Course { start, lead }
     }
 
     // The simplex count that goes with `horizon`.
     fn simplex(self, horizon: u64) -> u64 {
-        let walked = self.pace.map_or(0, |pace| horizon / pace);
-
-        self.start.saturating_add(walked).max(horizon)
+        self.start.max(horizon.saturating_sub(self.lead))
     }
 
     // The first horizon the simplex count of which reaches `count`.
     fn horizon(self, count: u64) -> u64 {
-        let ahead = count.saturating_sub(self.start);
-        if ahead == 0 {
-            return 0;
+        if count <= self.start {
+            0
+        } else {
+            count.saturating_add(self.lead)
         }
-
-        self.pace
-            .map_or(count, |pace| ahead.saturating_mul(pace).min(count))
     }
 }
 
@@ -391,8 +383,8 @@ mod tests {
     #[test]
     fn a_count_is_reached_at_its_horizon_and_not_before() {
         for start in [0, 1, 5, 40] {
-            for pace in [None, Some(0), Some(1), Some(2), Some(7), Some(u32::MAX)] {
-                let course = Course::new(start, pace);
+            for lead in [0, 1, 30] {
+                let course = Course::new(start, lead);
                 assert_eq!(course.simplex(0), start);
                 for count in 0..200 {
                     let due = course.horizon(count);
@@ -405,7 +397,7 @@ mod tests {
                 }
                 for horizon in 1..200 {
                     assert!(course.simplex(horizon) >= course.simplex(horizon - 1));
-                    assert!(course.simplex(horizon) >= horizon);
+                    assert!(course.simplex(horizon) >= horizon.saturating_sub(lead));
                 }
             }
         }
@@ -435,7 +427,7 @@ mod tests {
             panic!("no frame is active");
         };
         let barrier = arm::Arm::new(stepper, step, (Arc::clone(&model), settings));
-        let mut heat = Heat::new(Course::new(1, None), barrier, step);
+        let mut heat = Heat::new(Course::new(1, 0), barrier, step);
         heat.ended = Some(driver::Ended::Unsolved(solve::Unsolved {
             cause: solve::Cause::Numerical(solve::Trouble::Vertex),
             bound: None,

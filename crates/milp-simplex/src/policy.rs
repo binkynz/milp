@@ -322,7 +322,8 @@ impl Polish {
         }
     }
 
-    /// `base` with this pass's perturbation, scaling, and feasibility tolerances.
+    /// `base` with this pass's perturbation, scaling, and feasibility tolerances, and without a
+    /// race: a pass re-solves what an earlier solve got wrong.
     #[must_use]
     pub const fn apply(self, mut base: SimplexPolicy) -> SimplexPolicy {
         base.perturbation.mode = self.perturbation;
@@ -330,6 +331,7 @@ impl Polish {
             base.scaling.mode = scaling;
         }
         base.numerical.feasibility = self.feasibility;
+        base.race = RacePolicy::Off;
         base
     }
 

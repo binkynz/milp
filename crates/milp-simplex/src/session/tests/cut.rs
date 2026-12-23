@@ -349,8 +349,9 @@ fn a_capped_retry_keeps_the_rejected_optimums_bound_when_it_is_the_larger() {
     assert_eq!(first.bound.unwrap().value().approximate(), -77.0);
     assert!(engine.multipliers().is_some());
 
-    engine.engines.dual_mut().spend_retry();
+    engine.body.engines.dual_mut().spend_retry();
     engine
+        .body
         .state
         .set_dual(slot::Row::from_slot(0), -1.0)
         .unwrap();
@@ -366,8 +367,8 @@ fn a_capped_retry_keeps_the_rejected_optimums_bound_when_it_is_the_larger() {
         .proof
         .leaving(
             engine.spec.problem.model(),
-            engine.spec.problem.scaling(),
-            &engine.state,
+            &engine.body.scaling,
+            &engine.body.state,
             &mut crate::counter::Counters::default(),
         )
         .unwrap();
@@ -408,10 +409,10 @@ fn a_fresh_solve_holds_no_earlier_bound() {
     let _ = unsolved(engine.solve(request(2)).unwrap());
     assert!(engine.dual().held(engine.binding()).is_some());
 
-    engine
-        .engines
+    let body = &mut *engine.body;
+    body.engines
         .dual_mut()
-        .begin(&mut engine.basis, solve::Pivots::new(1), None);
+        .begin(&mut body.basis, solve::Pivots::new(1), None);
     assert!(engine.dual().held(engine.binding()).is_none());
 }
 
@@ -772,11 +773,12 @@ fn mid_factorisation_cancellation_invalidates_lu_and_recovers_on_next_solve() {
     // basis away from slack, followed by `solve_with_cancel`'s state-reset contract.
     let flag = clock::CancelToken::new();
     flag.cancel();
-    let scaling = engine.spec.problem.scaling().clone();
-    let factorised = engine
+    let scaling = engine.body.scaling.clone();
+    let body = &mut *engine.body;
+    let factorised = body
         .basis
         .inverse_mut()
-        .refactor(&mut engine.state, &scaling, Some(&flag))
+        .refactor(&mut body.state, &scaling, Some(&flag))
         .unwrap();
     assert_eq!(factorised, factor::Factorised::Cancelled);
     assert_eq!(
@@ -786,13 +788,14 @@ fn mid_factorisation_cancellation_invalidates_lu_and_recovers_on_next_solve() {
     engine.history.continuation = driver::Continuation::Fresh;
     engine.conclude(shared_basis::Optimum::Lost);
 
+    let body = &mut *engine.body;
     // Also verify `Dual::start` directly honours cancellation during initial factorization.
-    let started = engine
+    let started = body
         .engines
         .dual_mut()
         .start(
-            &mut engine.basis,
-            &mut engine.state,
+            &mut body.basis,
+            &mut body.state,
             &scaling,
             &mut engine.stats.counters,
             Some(&flag),
@@ -926,16 +929,17 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
 
     let direct_flag = clock::CancelToken::new();
     direct_flag.cancel();
-    let scaling = direct_engine.spec.problem.scaling().clone();
+    let scaling = &direct_engine.body.scaling.clone();
     let mut det_clock =
         clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-    let direct_exit = direct_engine
+    let body = &mut *direct_engine.body;
+    let direct_exit = body
         .engines
         .dual_mut()
         .iterate(
-            &mut direct_engine.basis,
-            &mut direct_engine.state,
-            &scaling,
+            &mut body.basis,
+            &mut body.state,
+            scaling,
             &mut direct_engine.stats.counters,
             Some(&direct_flag),
             &mut det_clock,
@@ -943,11 +947,11 @@ fn mid_solve_cancellation_in_dual_iterate_and_crashed_zero_pivot_cancel_recover(
         .unwrap();
     assert_eq!(direct_exit, dual::iteration::Exit::Cancelled);
     assert_eq!(
-        direct_engine.basis.trust().standing(),
+        direct_engine.body.basis.trust().standing(),
         shared_basis::maintenance::Standing::Unverified
     );
     assert_eq!(
-        direct_engine.basis.trust().trigger(),
+        direct_engine.body.basis.trust().trigger(),
         shared_basis::maintenance::CheckTrigger::ResidualOrDrift
     );
 

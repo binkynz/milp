@@ -3,6 +3,7 @@
 //! Assemble the stateful simplex [`Session`] around its model, scaling, iterate, solver engines, proofs, history, and deterministic counters, because keeping lifecycle state and cross-cutting accessors in one root module lets private submodules share invariants cleanly.
 
 pub(crate) mod auto;
+mod body;
 mod checkpoint;
 pub mod crossover;
 pub(crate) mod driver;
@@ -22,7 +23,7 @@ pub mod trail;
 
 pub use modify::{MethodGuard, PolishBackup, PolishBasisSource};
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use milp_core::clock;
 use milp_core::index::Key as _;
@@ -32,7 +33,7 @@ use crate::bound::proof;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::model::{self, column, row};
-use crate::{dual, policy, primal, scale, slot, state};
+use crate::{dual, policy, scale, slot, state};
 
 /// Which simplex engine (`Dual`, `Primal`, or `Sifting`) executes or most recently executed a solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,9 +83,7 @@ impl InvariantError {
 #[derive(Debug)]
 pub struct Session {
     spec: Spec,
-    state: state::State,
-    basis: shared_basis::Basis,
-    engines: engine::EngineBank,
+    body: body::Lazy,
     last_engine: ActiveEngine,
     proofs: Proofs,
     history: History,
@@ -123,11 +122,17 @@ pub enum RenewError {
 impl Session {
     /// Creates a new dual simplex engine over `model` with `settings`, starting from the slack
     /// basis or a lower-triangular crash basis according to `settings.dispatch.crash`.
+    ///
+    /// The matrix is scaled and the start built when something first needs them, at the latest by
+    /// the first solve, which also reports a fault found on the way.
     pub fn new(model: Arc<model::Model>, settings: policy::SimplexPolicy) -> Session {
-        Session::over(
-            Problem::new(model, settings.scaling.mode, settings.scaling.equilibration),
-            settings,
-        )
+        let body = body::Body::deferred(Arc::clone(&model), settings);
+        let problem = Problem {
+            model,
+            mode: settings.scaling.mode,
+        };
+
+        Session::assembled(problem, body, (settings, ActiveEngine::default()))
     }
 
     /// Returns the active [`policy::SimplexPolicy`] configuration for this session.
@@ -142,7 +147,7 @@ impl Session {
 
     /// Returns the identifier of the currently active minimization objective.
     pub fn active_objective(&self) -> model::objective::Id {
-        self.state.costs().objective()
+        self.body.state.costs().objective()
     }
 
     /// Returns `true` when the engine is standing at a verified optimal basis and no state
@@ -158,19 +163,26 @@ impl Session {
     /// to [`policy::Method::Primal`], repositions non-steered finite nonbasic variables closer to
     /// `0` for an efficient Phase I start.
     pub fn set_method(&mut self, method: policy::Method) -> Result<(), InvariantError> {
-        if let Some(err) = self.history.init_fault {
+        // A start that is not built yet has no fault to report.
+        if let Some(err) = LazyLock::get(&self.body).and_then(|body| body.fault) {
             return Err(err);
         }
         if matches!(method, policy::Method::Primal | policy::Method::Sifting)
             && self.stats.counters.solves == 0
             && self.history.continuation == driver::Continuation::Fresh
-            && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
-            && let Err(err) = self
+            && self.body.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
+        {
+            if let Some(err) = self.body.fault {
+                return Err(err);
+            }
+            if let Err(err) = self
+                .body
                 .state
                 .reposition_for_primal_cold(self.spec.problem.model())
-        {
-            self.history.init_fault = Some(err);
-            return Err(err);
+            {
+                self.body.fault = Some(err);
+                return Err(err);
+            }
         }
         self.spec.settings.dispatch.method = method;
         Ok(())
@@ -180,19 +192,22 @@ impl Session {
     /// solve's reduced work onto an equivalent full-matrix resolve cost baseline (`1.0` when direct).
     #[must_use]
     pub fn last_solve_baseline_scale(&self) -> f64 {
-        self.engines.last_solve_baseline_scale(self.last_engine)
+        self.body
+            .engines
+            .last_solve_baseline_scale(self.last_engine)
     }
 
     /// Returns `true` if `row` is currently deactivated on this engine.
     pub fn row_deactivated(&self, row: row::Id) -> bool {
-        self.state.rows().deactivated(slot::Row::from(row))
+        self.body.state.rows().deactivated(slot::Row::from(row))
     }
 
     /// Iterates over the currently basic structural column identifiers in basis-position order.
     pub fn basic_columns(&self) -> impl Iterator<Item = column::Id> + '_ {
         let model = self.spec.problem.model();
         let structurals = model.columns();
-        self.state
+        self.body
+            .state
             .partition()
             .basic_slice()
             .iter()
@@ -237,21 +252,21 @@ impl Session {
     /// Records on `clock` the copies a hold, resume, load or renewal owes, which the next solve
     /// would otherwise pay.
     pub fn settle_copies(&mut self, clock: &mut clock::DetClock) {
-        self.basis.settle_copied(clock);
+        self.body.basis.settle_copied(clock);
     }
 
     /// Returns unsettled copied-entry work currently owed by this session's basis.
     #[must_use]
     pub fn pending_copies(&self) -> u64 {
-        self.basis.pending_copied()
+        self.body.basis.pending_copied()
     }
 
     /// Captures an opaque [`crossover::CrossoverSnapshot`] of the engine's adaptive crossover
     /// selectors (solve traversal routes, pricing mode, and CHUZR regime).
     pub fn crossover_snapshot(&self) -> crossover::CrossoverSnapshot {
         crossover::CrossoverSnapshot::new(
-            self.basis.inverse().route_snapshot(),
-            self.engines.dual().pricing_crossover(),
+            self.body.basis.inverse().route_snapshot(),
+            self.body.engines.dual().pricing_crossover(),
         )
     }
 
@@ -261,18 +276,22 @@ impl Session {
     /// transferring the saved arms, phases, hold backoffs, and EWMA statistics across lexicographic
     /// levels or rebuilds.
     pub fn restore_crossover(&mut self, snapshot: &crossover::CrossoverSnapshot) {
-        self.basis.inverse_mut().restore_route(snapshot.route());
-        self.engines
+        self.body
+            .basis
+            .inverse_mut()
+            .restore_route(snapshot.route());
+        self.body
+            .engines
             .dual_mut()
             .restore_pricing_crossover(snapshot.pricing());
     }
 
     pub(crate) fn state(&self) -> &state::State {
-        &self.state
+        &self.body.state
     }
 
     pub(crate) fn dual(&self) -> &dual::Dual {
-        self.engines.dual()
+        self.body.engines.dual()
     }
 
     pub(crate) fn last_engine(&self) -> ActiveEngine {
@@ -280,7 +299,7 @@ impl Session {
     }
 
     pub(crate) fn effective_last_engine(&self) -> ActiveEngine {
-        self.engines.effective_engine(self.last_engine)
+        self.body.engines.effective_engine(self.last_engine)
     }
 
     pub(crate) fn last_optimum(&self) -> shared_basis::Optimum {
@@ -288,7 +307,8 @@ impl Session {
     }
 
     pub(crate) fn last_vertex_confirmation(&self) -> crate::solve::solution::VertexConfirmation {
-        self.engines
+        self.body
+            .engines
             .vertex_confirmation(self.effective_last_engine())
     }
 
@@ -296,48 +316,54 @@ impl Session {
         &self,
         binding: certificate::Binding,
     ) -> Option<milp_exact::value::Value> {
-        self.engines.held(self.effective_last_engine(), binding)
+        self.body
+            .engines
+            .held(self.effective_last_engine(), binding)
     }
 
     pub(crate) fn conclude(&mut self, optimum: shared_basis::Optimum) {
         self.history.optimum = optimum;
         if optimum == shared_basis::Optimum::Lost {
-            self.engines.invalidate_sifting_stage();
+            self.body.engines.invalidate_sifting_stage();
         }
     }
 
     pub(crate) fn flush_effective_touched(&mut self, clock: &mut clock::DetClock) {
         let effective = self.effective_last_engine();
-        self.engines
-            .flush_touched(effective, &mut self.basis, clock);
+        let body = &mut *self.body;
+        body.engines
+            .flush_touched(effective, &mut body.basis, clock);
     }
 
     pub(crate) fn select_engine(
         &self,
         clock: &mut clock::DetClock,
     ) -> Result<ActiveEngine, InvariantError> {
-        let warmth = if self.stats.counters.solves > 0 || self.history.warm_loaded {
-            auto::BasisWarmth::Warm
-        } else {
-            auto::BasisWarmth::Cold
-        };
         auto::select_engine(
             self.spec.problem.model(),
-            &self.state,
-            &self.basis,
+            &self.body.state,
+            &self.body.basis,
             &self.spec.settings,
             (
                 self.history.continuation,
                 self.last_engine,
                 self.effective_last_engine(),
-                warmth,
+                self.warmth(),
             ),
             clock,
         )
     }
 
+    fn warmth(&self) -> auto::BasisWarmth {
+        if self.stats.counters.solves > self.history.restarted_at || self.history.warm_loaded {
+            auto::BasisWarmth::Warm
+        } else {
+            auto::BasisWarmth::Cold
+        }
+    }
+
     pub(crate) fn scaling(&self) -> &scale::Scaling {
-        self.spec.problem.scaling()
+        &self.body.scaling
     }
 
     pub(crate) fn proof(&self) -> &proof::Proof {
@@ -364,17 +390,18 @@ impl Session {
         let workspace = self.tableau_workspace.as_mut().ok_or(InvariantError {
             at: "engine::tableau_parts",
         })?;
+        let body = &mut *self.body;
         Ok((
-            self.spec.problem.scaling(),
-            &self.state,
-            &mut self.basis,
+            &body.scaling,
+            &body.state,
+            &mut body.basis,
             &mut self.stats.counters,
             workspace,
         ))
     }
 
     pub(crate) fn prepare_tableau_workspace(&mut self) {
-        let scaling = self.spec.problem.scaling();
+        let scaling = &self.body.scaling;
         match self.tableau_workspace.as_mut() {
             Some(ws) => ws.prepare_tableau(scaling),
             None => {
@@ -387,85 +414,14 @@ impl Session {
         self.tableau_workspace.as_deref()
     }
 
-    // Initial basis on creation, chosen from settings.
-    fn over(problem: Problem, settings: policy::SimplexPolicy) -> Session {
-        let (model, scaling) = (problem.model(), problem.scaling());
-        let mut init_fault: Option<InvariantError> = None;
-        let mut state = match settings.dispatch.crash {
-            policy::Crash::Off => state::State::slack(model, scaling),
-            policy::Crash::Triangular => match state::State::try_crash(model, scaling) {
-                Ok(st) => st,
-                Err(err) => {
-                    init_fault = Some(err);
-                    state::State::slack(model, scaling)
-                }
-            },
-            policy::Crash::Auto => match state::State::try_crash_auto(model, scaling) {
-                Ok(st) => st,
-                Err(err) => {
-                    init_fault = Some(err);
-                    state::State::slack(model, scaling)
-                }
-            },
-        };
-        if init_fault.is_none()
-            && settings.dispatch.method == policy::Method::Primal
-            && let Err(err) = state.reposition_for_primal_cold(model)
-        {
-            init_fault = Some(err);
-            state = state::State::slack(model, scaling);
-        }
-        let mut basis = shared_basis::Basis::new(scaling, settings);
-        let mut dual = Box::new(dual::Dual::new(scaling, settings));
-        if state.partition().has_structurals(model.columns()) {
-            dual.mark_unweighed();
-            basis.mark_crashed();
-        }
-
-        let mut session = Session::assembled(
-            problem,
-            state,
-            basis,
-            (dual, None),
-            (settings, ActiveEngine::default()),
-        );
-        session.history.init_fault = init_fault;
-        session
-    }
-
-    // Fresh engine on the all-logical slack basis (for rebuild/repair paths).
-    fn from_slack(
-        problem: Problem,
-        settings: policy::SimplexPolicy,
-    ) -> Result<Session, InvariantError> {
-        let (model, scaling) = (problem.model(), problem.scaling());
-        let mut state = state::State::slack(model, scaling);
-        if settings.dispatch.method == policy::Method::Primal {
-            state.reposition_for_primal_cold(model)?;
-        }
-        let basis = shared_basis::Basis::new(scaling, settings);
-        let dual = Box::new(dual::Dual::new(scaling, settings));
-
-        Ok(Session::assembled(
-            problem,
-            state,
-            basis,
-            (dual, None),
-            (settings, ActiveEngine::default()),
-        ))
-    }
-
-    // An engine of its own around an iterate and engine bank: a new identity, an empty trail,
+    // An engine of its own around a body: a new identity, an empty trail,
     // no proof, hot start, continuation or counters yet.
     fn assembled(
         problem: Problem,
-        state: state::State,
-        basis: shared_basis::Basis,
-        (dual, primal): (Box<dual::Dual>, Option<Box<primal::Primal>>),
+        body: body::Lazy,
         (settings, last_engine): (policy::SimplexPolicy, ActiveEngine),
     ) -> Session {
         let identity = slot::Identity::fresh();
-        let engines = engine::EngineBank::from_parts(dual, primal);
 
         Session {
             proofs: Proofs {
@@ -473,9 +429,7 @@ impl Session {
                 root: root::Root::default(),
             },
             spec: Spec { problem, settings },
-            state,
-            basis,
-            engines,
+            body,
             last_engine,
             history: History {
                 trail: trail::Trail::new(identity),
@@ -483,8 +437,8 @@ impl Session {
                 continuation: driver::Continuation::Fresh,
                 optimum: shared_basis::Optimum::Lost,
                 warm_loaded: false,
+                restarted_at: 0,
                 version: row::Version::new(identity),
-                init_fault: None,
             },
             stats: Stats::default(),
             lanes: race::Lanes::default(),
@@ -496,13 +450,14 @@ impl Session {
     // into the diagnostics, with the factorisations' and updates' entries among it counted in the
     // counters too.
     pub(super) fn tally(&mut self) {
-        self.engines.tally_into(
-            &mut self.basis,
+        let body = &mut *self.body;
+        body.engines.tally_into(
+            &mut body.basis,
             &mut self.stats.counters,
             &mut self.stats.diagnostics,
         );
         let mut upkeep = counter::Touched::default();
-        upkeep.linear.price = self.state.take_upkeep();
+        upkeep.linear.price = body.state.take_upkeep();
         self.stats.counters.touched.absorb(upkeep);
     }
 }
@@ -530,8 +485,9 @@ struct History {
     continuation: driver::Continuation,
     optimum: shared_basis::Optimum,
     warm_loaded: bool,
+    // Solves behind the last return to a cold start.
+    restarted_at: u64,
     version: row::Version,
-    init_fault: Option<InvariantError>,
 }
 
 // Deterministic work counters and floating-point diagnostic measurements.
@@ -541,78 +497,41 @@ struct Stats {
     diagnostics: Box<counter_diag::Diagnostics>,
 }
 
-// The model as this engine solves it, with the scaled copies of its matrix, which change
-// together when a cut is appended. The engine's copy of the model is copied on its first cut,
-// so the caller's stays as built.
+// The model as this engine solves it and the mode its matrix is scaled in. The engine's copy of the
+// model is copied on its first cut, so the caller's stays as built.
 #[derive(Debug)]
 struct Problem {
     model: Arc<model::Model>,
-    scaling: scale::Scaling,
     mode: policy::Scaling,
 }
 
 impl Problem {
-    fn new(
-        model: Arc<model::Model>,
-        mode: policy::Scaling,
-        equilibration: policy::Equilibration,
-    ) -> Problem {
-        let scaling = match mode {
-            policy::Scaling::BoxRow => scale::Scaling::new(&model),
-            policy::Scaling::Equilibrated => {
-                scale::Scaling::equilibrated_with(&model, equilibration)
-            }
-        };
-        Problem {
-            model,
-            scaling,
-            mode,
-        }
-    }
-
-    fn with_scaling(
-        model: Arc<model::Model>,
-        scaling: scale::Scaling,
-        mode: policy::Scaling,
-    ) -> Problem {
-        Problem {
-            model,
-            scaling,
-            mode,
-        }
-    }
-
     fn model(&self) -> &model::Model {
         &self.model
     }
 
-    fn scaling(&self) -> &scale::Scaling {
-        &self.scaling
-    }
-
-    // The scaling grows with the row rather than being built again: it is the scaling `new`
-    // would build over the grown model.
-    fn append(&mut self, checked: rowset::Checked) -> row::Id {
+    // The scaling grows with the row rather than being built again: it is the scaling
+    // `scale::Scaling::of` would build over the grown model.
+    fn append(&mut self, scaling: &mut scale::Scaling, checked: rowset::Checked) -> row::Id {
         let row = Arc::make_mut(&mut self.model).append(checked);
-        self.scaling.append(&self.model);
-        debug_assert!(
-            self.mode != policy::Scaling::BoxRow
-                || self.scaling == scale::Scaling::new(&self.model)
-        );
+        self.grow(scaling);
         row
     }
 
     // A batch's rows, the scaling grown by them at once: each row's exponent reads only its own
     // coefficients and the column exponents, which only the column boxes set, so it is the
     // scaling the rows appended one by one would end at.
-    fn extend(&mut self, accepted: rowset::Accepted) -> Vec<row::Id> {
+    fn extend(&mut self, scaling: &mut scale::Scaling, accepted: rowset::Accepted) -> Vec<row::Id> {
         let rows = Arc::make_mut(&mut self.model).extend(accepted.into_rows());
-        self.scaling.append(&self.model);
-        debug_assert!(
-            self.mode != policy::Scaling::BoxRow
-                || self.scaling == scale::Scaling::new(&self.model)
-        );
+        self.grow(scaling);
         rows
+    }
+
+    fn grow(&self, scaling: &mut scale::Scaling) {
+        scaling.append(&self.model);
+        debug_assert!(
+            self.mode != policy::Scaling::BoxRow || *scaling == scale::Scaling::new(&self.model)
+        );
     }
 
     fn replace_objective(
@@ -656,11 +575,11 @@ pub(crate) mod tests {
 
     impl session::Session {
         pub(crate) fn shared_basis(&self) -> &shared_basis::Basis {
-            &self.basis
+            &self.body.basis
         }
 
         pub(crate) fn shared_basis_mut(&mut self) -> &mut shared_basis::Basis {
-            &mut self.basis
+            &mut self.body.basis
         }
 
         pub(super) fn continuation(&self) -> super::driver::Continuation {
@@ -775,15 +694,17 @@ pub(crate) mod tests {
             assert!(matches!(outcome, solve::Outcome::Optimal(_)), "{columns}");
 
             let held = engine
+                .body
                 .state
                 .footprint()
-                .saturating_add(engine.basis.footprint())
-                .saturating_add(engine.engines.dual().footprint());
+                .saturating_add(engine.body.basis.footprint())
+                .saturating_add(engine.body.engines.dual().footprint());
             let resumed = engine
+                .body
                 .state
-                .resumed_footprint(&engine.state)
-                .saturating_add(engine.basis.footprint())
-                .saturating_add(engine.engines.dual().footprint());
+                .resumed_footprint(&engine.body.state)
+                .saturating_add(engine.body.basis.footprint())
+                .saturating_add(engine.body.engines.dual().footprint());
             let hold = engine.hold();
             engine.resume(&hold).unwrap();
             assert!(held > held_before, "{columns}: {held} after {held_before}");

@@ -78,13 +78,9 @@ impl SolveDriver {
             }));
         }
 
-        let warmth = if session.stats.counters.solves > 0 || session.history.warm_loaded {
-            auto::BasisWarmth::Warm
-        } else {
-            auto::BasisWarmth::Cold
-        };
+        let warmth = session.warmth();
         let continuation = session.history.continuation;
-        let start_basis = session.basis.start_basis();
+        let start_basis = session.body.basis.start_basis();
 
         let is_warm_dual_fast = continuation == Continuation::Fresh
             && session.last_engine == session::ActiveEngine::Dual
@@ -118,7 +114,7 @@ impl SolveDriver {
                 }))
             );
         if !cancelled_pre_pivot {
-            session.basis.clear_start_basis();
+            session.body.basis.clear_start_basis();
         }
 
         if Self::needs_crash_fallback(
@@ -160,39 +156,40 @@ impl SolveDriver {
         // perturbation setup when warm dual feasibility already holds, retrying directly with Dual
         // from a clean trust state if numerical trouble stops before certification.
         let dual_tol = session.spec.settings.numerical.feasibility.dual;
-        let warm_dual_feasible = session.basis.inverse().status()
+        let warm_dual_feasible = session.body.basis.inverse().status()
             == shared_basis::inverse::Status::Factored
-            && session.basis.trust().trigger()
+            && session.body.basis.trust().trigger()
                 == shared_basis::maintenance::CheckTrigger::FreshOrLoad
-            && !session.state.costs().altered()
-            && session.state.crossed(dual_tol) == Ok(false);
+            && !session.body.state.costs().altered()
+            && session.body.state.crossed(dual_tol) == Ok(false);
         if warm_dual_feasible {
-            session.engines.dual_mut().arm_warm_probe();
+            session.body.engines.dual_mut().arm_warm_probe();
         } else {
-            session.engines.dual_mut().disarm_warm_probe();
+            session.body.engines.dual_mut().disarm_warm_probe();
         }
 
         let binding = cert::Binding::new(session.history.trail.mark(), session.history.version);
-        session.engines.invalidate_primal_from_peer();
+        session.body.engines.invalidate_primal_from_peer();
         let mut ended = {
+            let body = &mut *session.body;
             let mut ctx = engine::EngineCtx {
                 model: session.spec.problem.model(),
-                scaling: session.spec.problem.scaling(),
-                state: &mut session.state,
-                basis: &mut session.basis,
+                scaling: &body.scaling,
+                state: &mut body.state,
+                basis: &mut body.basis,
                 counters: &mut session.stats.counters,
                 cancel,
                 clock: frame.clock_mut(),
             };
             runner::execute_engine(
-                session.engines.dual_mut(),
+                body.engines.dual_mut(),
                 &mut ctx,
                 (&mut session.proofs.proof, binding),
                 request,
                 Continuation::Fresh,
             )
         };
-        session.engines.dual_mut().disarm_warm_probe();
+        session.body.engines.dual_mut().disarm_warm_probe();
 
         if warm_dual_feasible
             && let Ok(Ended::Unsolved(solve::Unsolved {
@@ -208,8 +205,8 @@ impl SolveDriver {
             && !frame.clock_mut().is_frame_expired()
         {
             session.flush_effective_touched(frame.clock_mut());
-            session.basis.distrust_from_trouble();
-            session.engines.invalidate_sifting_stage();
+            session.body.basis.distrust_from_trouble();
+            session.body.engines.invalidate_sifting_stage();
             session.history.continuation = Continuation::Fresh;
 
             session.last_engine = session::ActiveEngine::Dual;
@@ -248,11 +245,11 @@ impl SolveDriver {
         let active = session.select_engine(clock)?;
         let fresh = continuation == Continuation::Fresh;
         if fresh && active != session::ActiveEngine::Primal {
-            session.engines.invalidate_primal_from_peer();
+            session.body.engines.invalidate_primal_from_peer();
         }
         let switching_engine = fresh && active != prev_engine && active != prev_effective;
         if switching_engine {
-            session.basis.distrust();
+            session.body.basis.distrust();
         }
         session.last_engine = active;
 
@@ -260,10 +257,11 @@ impl SolveDriver {
             && active == session::ActiveEngine::Primal
             && session.spec.settings.dispatch.method == policy::Method::Auto
             && fresh
-            && session.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
+            && session.body.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
             && start_basis == shared_basis::StartBasis::Slack
         {
             session
+                .body
                 .state
                 .reposition_for_primal_cold(session.spec.problem.model())?;
         }
@@ -300,8 +298,8 @@ impl SolveDriver {
     ) -> Result<Ended, solve::Error> {
         session.flush_effective_touched(clock);
         session.tally();
-        let (model, scaling) = (session.spec.problem.model(), session.spec.problem.scaling());
-        let mut renewed = state::State::renewed(model, scaling, &session.state)?;
+        let (model, scaling) = (session.spec.problem.model(), &session.body.scaling);
+        let mut renewed = state::State::renewed(model, scaling, &session.body.state)?;
         if active == session::ActiveEngine::Primal {
             renewed.reposition_for_primal_cold(model)?;
         }
@@ -312,10 +310,8 @@ impl SolveDriver {
                 .diagnostics
                 .absorb(&session.proofs.proof.tallied());
         });
-        let scaling = session.spec.problem.scaling();
-        session.state = renewed;
-        session.basis = shared_basis::Basis::new(scaling, session.spec.settings);
-        session.engines = engine::EngineBank::new(scaling, session.spec.settings);
+        session.body.state = renewed;
+        session.body.refresh(session.spec.settings);
         *session.proofs.proof = proof::Proof::new();
         session.history.hot.forget();
         session.history.continuation = Continuation::Fresh;
@@ -362,12 +358,12 @@ impl SolveDriver {
         session.flush_effective_touched(clock);
         let complement = active.other();
         if complement != session::ActiveEngine::Primal {
-            session.engines.invalidate_primal_from_peer();
+            session.body.engines.invalidate_primal_from_peer();
         }
-        session.engines.invalidate_sifting_stage();
+        session.body.engines.invalidate_sifting_stage();
         session.last_engine = complement;
         session.history.continuation = Continuation::Fresh;
-        session.basis.distrust();
+        session.body.basis.distrust();
         let mut ended = Self::run_once(session, complement, request, cancel, clock);
         if let Ok(Ended::Unsolved(ref mut second)) = ended {
             second.bound = merge_retry_bound(first_bound, second);
@@ -400,7 +396,7 @@ impl SolveDriver {
         };
         session.conclude(optimum);
         session.flush_effective_touched(frame.clock_mut());
-        let upkeep = session.state.take_upkeep();
+        let upkeep = session.body.state.take_upkeep();
         if upkeep > 0 {
             frame
                 .clock_mut()
@@ -439,11 +435,12 @@ impl SolveDriver {
         let settings = session.spec.settings;
         let binding = cert::Binding::new(session.history.trail.mark(), session.history.version);
         let continuation = session.history.continuation;
+        let body = &mut *session.body;
         let mut ctx = engine::EngineCtx {
             model: session.spec.problem.model(),
-            scaling: session.spec.problem.scaling(),
-            state: &mut session.state,
-            basis: &mut session.basis,
+            scaling: &body.scaling,
+            state: &mut body.state,
+            basis: &mut body.basis,
             counters: &mut session.stats.counters,
             cancel,
             clock,
@@ -451,21 +448,21 @@ impl SolveDriver {
         let proof_pair = (&mut *session.proofs.proof, binding);
         match active {
             session::ActiveEngine::Dual => runner::execute_engine(
-                session.engines.dual_mut(),
+                body.engines.dual_mut(),
                 &mut ctx,
                 proof_pair,
                 request,
                 continuation,
             ),
             session::ActiveEngine::Primal => runner::execute_engine(
-                session.engines.primal_mut(ctx.scaling, settings),
+                body.engines.primal_mut(ctx.scaling, settings),
                 &mut ctx,
                 proof_pair,
                 request,
                 continuation,
             ),
             session::ActiveEngine::Sifting => {
-                let mut driver = session.engines.sifting_driver(ctx.scaling, settings);
+                let mut driver = body.engines.sifting_driver(ctx.scaling, settings);
                 runner::execute_engine(&mut driver, &mut ctx, proof_pair, request, continuation)
             }
         }

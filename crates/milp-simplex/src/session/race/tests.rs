@@ -46,20 +46,20 @@ fn racing(steps: u32) -> policy::RacePolicy {
     })
 }
 
-// Races on the forecast alone, as soon as the analysis is done with.
-fn forecast(pace: u32) -> policy::RacePolicy {
-    let policy::RacePolicy::Auto(budget) = racing(1 << 20) else {
+// Races on the forecast alone, as soon as the analysis is done with. The simplex waits until the
+// barrier has taken `steps`.
+fn forecast(steps: u32) -> policy::RacePolicy {
+    let policy::RacePolicy::Auto(budget) = racing(steps) else {
         unreachable!();
     };
 
     policy::RacePolicy::Auto(policy::RaceBudget {
         early: Some(policy::EarlyStart {
+            column_nonzeros: 1,
             pivots: 1_000,
             steps: 1,
             analysis_share: 1.0,
-            pace,
         }),
-        epochs: 1 << 18,
         ..budget
     })
 }
@@ -144,10 +144,10 @@ fn a_race_ends_the_same_on_any_number_of_threads() {
         (PLANTED.banded(4), racing(1)),
         (PLANTED.banded(12), racing(64)),
         (fixture::transport(20, 20, 7), racing(1)),
-        (PLANTED.program(), forecast(2)),
-        (PLANTED.banded(12), forecast(1)),
+        (PLANTED.program(), forecast(64)),
         (PLANTED.banded(12), forecast(2)),
-        (fixture::transport(20, 20, 7), forecast(3)),
+        (PLANTED.banded(12), forecast(64)),
+        (fixture::transport(20, 20, 7), forecast(64)),
     ] {
         let optimum = program.optimum;
         let model = Arc::new(program.model);
@@ -171,7 +171,7 @@ fn a_race_ends_the_same_on_any_number_of_threads() {
 // What the caller has left may cut a race short, never change what it did up to there.
 #[test]
 fn a_stop_cuts_a_race_short_without_steering_it() {
-    for race in [racing(8), forecast(2)] {
+    for race in [racing(8), forecast(4), forecast(64)] {
         cut_short(race);
     }
 }
@@ -281,29 +281,107 @@ fn heavy_fill_keeps_the_barrier_out_before_anything_is_factored() {
 }
 
 #[test]
-fn a_forecast_starts_the_barrier_while_the_simplex_works_on() {
+fn a_forecast_gives_the_barrier_a_bounded_head_start() {
     let program = PLANTED.banded(12);
     let model = Arc::new(program.model);
     let alone = seen(&mut session(&model, racing(1 << 20)), u64::MAX);
     assert_eq!(alone.report.unwrap().barrier_sub_ticks, 0);
 
-    let [still, level] = [u32::MAX, 1].map(|pace| {
-        let run = seen(&mut session(&model, forecast(pace)), u64::MAX);
+    let [ample, scant] = [1 << 20, 1].map(|steps| {
+        let run = seen(&mut session(&model, forecast(steps)), u64::MAX);
         assert!(close(f64::from_bits(run.optimum.unwrap()), program.optimum));
         run.report.unwrap()
     });
     assert!(
-        matches!(still.finish, Some((race::Arm::Barrier, _))),
-        "{still:?}"
+        matches!(ample.finish, Some((race::Arm::Barrier, _))),
+        "{ample:?}"
     );
-    assert!(level.barrier_sub_ticks > 0, "{level:?}");
+    assert!(scant.barrier_sub_ticks > 0, "{scant:?}");
     assert!(
-        level.simplex_sub_ticks > still.simplex_sub_ticks,
-        "{level:?} {still:?}"
+        scant.simplex_sub_ticks > ample.simplex_sub_ticks,
+        "{scant:?} {ample:?}"
     );
 }
 
-// Neither pivots nor passes that promise too little let the analysis begin before its time.
+// The barrier has no vertex to end at, so its head start comes to nothing.
+#[test]
+fn a_barrier_that_gives_up_leaves_the_solve_to_the_simplex() {
+    let model = Arc::new(fixture::transport(20, 20, 21).model);
+    for execution in executions() {
+        let mut session = session(&model, forecast(1 << 20));
+        session.set_execution(execution);
+        let outcome = session.solve(request()).unwrap();
+        assert!(
+            matches!(outcome, solve::Outcome::Infeasible(_)),
+            "{outcome:?}"
+        );
+        let report = session.race_report().unwrap();
+
+        assert!(report.barrier_sub_ticks > 0, "{report:?}");
+        assert_eq!(report.finish, None, "{report:?}");
+    }
+}
+
+// A vertex that strict tolerances do not mend is replaced by what the simplex finds on its own.
+#[test]
+fn a_rejected_vertex_restarts_the_simplex() {
+    let program = PLANTED.banded(12);
+    let model = Arc::new(program.model);
+    let [strict, next, ..] = policy::Polish::LADDER;
+    let mut alone = session(&model, policy::RacePolicy::Off);
+    let own = seen(&mut alone, u64::MAX);
+
+    for (race, restarts) in [(forecast(1 << 20), true), (racing(1 << 20), false)] {
+        let mut session = session(&model, race);
+        let _ = seen(&mut session, u64::MAX);
+        let mut backup = session.begin_polish();
+        session
+            .apply_polish_step(strict, &mut backup, session::PolishBasisSource::Live)
+            .unwrap();
+        let _ = seen(&mut session, u64::MAX);
+
+        let before = session.counters().pivots;
+        session
+            .apply_polish_step(
+                next,
+                &mut backup,
+                session::PolishBasisSource::RestoreInitial,
+            )
+            .unwrap();
+        let again = seen(&mut session, u64::MAX);
+        assert!(close(
+            f64::from_bits(again.optimum.unwrap()),
+            program.optimum
+        ));
+        assert_eq!(again.pivots - before == own.pivots, restarts, "{again:?}");
+        if restarts {
+            assert_eq!(again.basis, own.basis);
+        }
+
+        // The rung after the restart polishes what the simplex found.
+        let before = session.counters().pivots;
+        session
+            .apply_polish_step(
+                next,
+                &mut backup,
+                session::PolishBasisSource::RestoreInitial,
+            )
+            .unwrap();
+        let polished = seen(&mut session, u64::MAX);
+        assert!(polished.pivots - before < own.pivots / 2, "{polished:?}");
+        session
+            .finish_polish(backup, None, &mut fixture::clock())
+            .unwrap();
+        assert_eq!(
+            session.policy().race,
+            race,
+            "the race is the caller's again"
+        );
+    }
+}
+
+// Neither pivots nor passes that promise too little, nor sparse columns, let the analysis begin
+// before its time.
 #[test]
 fn a_short_forecast_changes_nothing() {
     let model = Arc::new(PLANTED.banded(12).model);
@@ -311,8 +389,9 @@ fn a_short_forecast_changes_nothing() {
         unreachable!();
     };
     let without = seen(&mut session(&model, racing(24)), u64::MAX);
-    for (pivots, steps) in [(0, 1), (2, u32::MAX)] {
+    for (column_nonzeros, pivots, steps) in [(1, 0, 1), (1, 2, u32::MAX), (1 << 20, 1_000, 1)] {
         let early = policy::EarlyStart {
+            column_nonzeros,
             pivots,
             steps,
             ..policy::EarlyStart::default()
@@ -765,12 +844,12 @@ fn a_start_the_caller_stops_keeps_its_analysis() {
 
     let mut clock = fixture::clock();
     let mut frame = clock.push_stop_frame_sub_ticks(1);
-    let stage = race.start(&session, analysed, Some(3), &mut frame).unwrap();
+    let stage = race.start(&session, analysed, 3, &mut frame).unwrap();
     let lost = frame.finish();
     let race::Stage::Priced {
         analysed,
         until,
-        pace: Some(3),
+        lead: 3,
     } = stage
     else {
         panic!("{stage:?}");
@@ -780,9 +859,7 @@ fn a_start_the_caller_stops_keeps_its_analysis() {
     assert_eq!(until, 1_000 + lost);
 
     let mut frame = clock.push_stop_frame_sub_ticks(u64::MAX);
-    let stage = race
-        .start(&session, *analysed, Some(3), &mut frame)
-        .unwrap();
+    let stage = race.start(&session, *analysed, 3, &mut frame).unwrap();
     assert!(matches!(stage, race::Stage::Racing(_)));
 }
 
@@ -834,7 +911,7 @@ fn an_epoch_cancelled_before_it_runs_hands_both_arms_back() {
         let mut session = session(&model, racing(8));
         session.set_execution(execution);
         let (arm, step) = arm(&model);
-        let heat = race::epoch::Heat::new(race::epoch::Course::new(0, None), arm, step);
+        let heat = race::epoch::Heat::new(race::epoch::Course::new(0, 0), arm, step);
         let mut clock = fixture::clock();
         let mut frame = clock.push_stop_frame_sub_ticks(u64::MAX);
         let (heat, standing) = heat

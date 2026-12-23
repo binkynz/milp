@@ -114,7 +114,10 @@ fn ended(engine: &mut session::Session) -> String {
 
 // Every part a solve reads or writes, bit for bit.
 fn same(ours: &session::Session, theirs: &session::Session, at: &str) {
-    assert!(ours.state == theirs.state, "{at}: the iterates differ");
+    assert!(
+        ours.body.state == theirs.body.state,
+        "{at}: the iterates differ"
+    );
     assert!(ours.dual() == theirs.dual(), "{at}: the duals differ");
 }
 
@@ -542,10 +545,11 @@ fn mid_loop_reweigh_budget_retains_computed_weights_and_load_adapts_to_devex() {
     let est = policy::estimated_dse_init_work(rows, factor_nnz);
     assert!(est < est.saturating_mul(2));
     let mid_budget = est.saturating_add(40);
-    let outcome = engine
+    let body = &mut *engine.body;
+    let outcome = body
         .engines
         .dual_mut()
-        .dual_basis(&mut engine.basis)
+        .dual_basis(&mut body.basis)
         .test_reweigh_within_budget(rows, mid_budget)
         .unwrap();
     let crate::dual::devex_weight::ReweighOutcome::BudgetExhausted(work) = outcome else {
@@ -760,7 +764,8 @@ fn a_refreshed_weight_is_the_reweighed_weight_bit_for_bit() {
             solve::Outcome::Optimal(_)
         ));
 
-        let mut basis = engine.engines.dual_mut().dual_basis(&mut engine.basis);
+        let body = &mut *engine.body;
+        let mut basis = body.engines.dual_mut().dual_basis(&mut body.basis);
         let rows = u32::try_from(basis.pricing.weights().values().len()).unwrap();
         let mut nontrivial = 0;
         for slot in 0..rows {

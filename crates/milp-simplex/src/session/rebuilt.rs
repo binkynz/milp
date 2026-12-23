@@ -7,9 +7,9 @@ use milp_core::index::Key as _;
 use crate::basis::{inverse, workspace};
 use crate::dual::devex_weight as weight;
 use crate::model::row;
-use crate::session::{self, snapshot};
+use crate::session::{self, body, engine, snapshot};
 use crate::state::partition;
-use crate::{counter, policy, slot};
+use crate::{counter, policy, scale, slot};
 
 /// Result of [`session::Session::rebuild`], bundling the compacted engine, old-to-new row
 /// [`row::Renumbering`], and how the basis was initialized ([`Start`]).
@@ -56,7 +56,7 @@ impl Rebuilt {
         drop: &[row::Id],
         weights: snapshot::Weights,
     ) -> Result<Rebuilt, session::RebuildError> {
-        if let Some(err) = old.history.init_fault {
+        if let Some(err) = old.body.fault {
             return Err(err.into());
         }
         let model = old.spec.problem.model();
@@ -77,18 +77,14 @@ impl Rebuilt {
                 .is_some_and(|row| !kept.get(row as usize).copied().unwrap_or(true))
         };
         let all_kept = kept.iter().all(|&kept| kept);
-        let problem = if all_kept {
-            session::Problem::with_scaling(
-                Arc::new(model.compacted(&kept)),
-                old.spec.problem.scaling().clone(),
-                old.spec.settings.scaling.mode,
-            )
+        let problem = session::Problem {
+            model: Arc::new(model.compacted(&kept)),
+            mode: old.spec.settings.scaling.mode,
+        };
+        let scaling = if all_kept {
+            old.body.scaling.clone()
         } else {
-            session::Problem::new(
-                Arc::new(model.compacted(&kept)),
-                old.spec.settings.scaling.mode,
-                old.spec.settings.scaling.equilibration,
-            )
+            scale::Scaling::of(problem.model(), old.spec.settings.scaling)
         };
         let renumbering = row::Renumbering::new(&kept);
         // Nothing to drop: the compacted model has the old rows in their order, and so the old
@@ -96,27 +92,38 @@ impl Rebuilt {
         // its schedule and densities, the weights, the trust, the recorded moves, the last
         // solve's ending and a budget stop's continuation all fit it as they are, so the next
         // solve takes the pivots the old engine's would, a continued one included.
-        if weights == snapshot::Weights::Keep
-            && all_kept
-            && problem.scaling() == old.spec.problem.scaling()
-        {
+        if weights == snapshot::Weights::Keep && all_kept && scaling == old.body.scaling {
+            let body = body::Body {
+                scaling,
+                state: old.body.state.clone(),
+                basis: old.body.basis.clone(),
+                engines: engine::EngineBank::from_parts(
+                    old.body.engines.clone_dual(),
+                    old.body.engines.clone_primal(),
+                ),
+                fault: None,
+            };
             let mut engine = session::Session::assembled(
                 problem,
-                old.state.clone(),
-                old.basis.clone(),
-                (old.engines.clone_dual(), old.engines.clone_primal()),
+                body.ready(),
                 (old.spec.settings, old.last_engine),
             );
             engine.history.continuation = old.lanes.continuation(old.history.continuation);
             engine.history.optimum = old.history.optimum;
+            engine.lanes.set_landed(old.lanes.landed());
             return Ok(Rebuilt {
                 engine,
                 renumbering,
                 start: Start::Whole,
             });
         }
-        let mut fresh = session::Session::from_slack(problem, old.spec.settings)?;
-        fresh.basis.owe_copied(old.basis.pending_copied());
+        let body = body::Body::slack(problem.model(), scaling, old.spec.settings)?;
+        let mut fresh = session::Session::assembled(
+            problem,
+            body.ready(),
+            (old.spec.settings, session::ActiveEngine::default()),
+        );
+        fresh.body.basis.owe_copied(old.body.basis.pending_copied());
 
         let carries = state
             .partition()
@@ -149,12 +156,7 @@ impl Rebuilt {
             )?;
             let carried = match weights {
                 snapshot::Weights::Keep => {
-                    if fresh
-                        .spec
-                        .problem
-                        .scaling()
-                        .same_for_kept(old.spec.problem.scaling(), &kept)
-                    {
+                    if fresh.body.scaling.same_for_kept(&old.body.scaling, &kept) {
                         Rebuilt::carried(old, &dropped, &repair)
                     } else {
                         None
@@ -173,18 +175,17 @@ impl Rebuilt {
             // The factor's schedule and densities and what the old engine owed go on; the factor
             // itself is new, since it cannot drop rows.
             if weights == snapshot::Weights::Keep {
-                fresh.basis.carry(&old.basis);
-                fresh.engines.carry_from(
-                    &old.engines,
-                    fresh.spec.problem.scaling(),
-                    fresh.spec.settings,
-                );
+                fresh.body.basis.carry(&old.body.basis);
+                let body = &mut *fresh.body;
+                body.engines
+                    .carry_from(&old.body.engines, &body.scaling, fresh.spec.settings);
             }
-            fresh.state.placement().restore(partition)?;
-            fresh.engines.dual_mut().load(
-                &mut fresh.basis,
-                &mut fresh.state,
-                fresh.spec.problem.scaling(),
+            let body = &mut *fresh.body;
+            body.state.placement().restore(partition)?;
+            body.engines.dual_mut().load(
+                &mut body.basis,
+                &mut body.state,
+                &body.scaling,
                 &mut fresh.stats.counters,
                 carried.as_ref(),
             )?;
@@ -227,7 +228,7 @@ impl Rebuilt {
             (weight::Provenance::Exact, weight::Pending::Nothing) => weight::Provenance::Exact,
             _ if policy::estimated_dse_init_work(
                 old.state().partition().rows(),
-                old.basis.inverse().factor_nonzeros(),
+                old.body.basis.inverse().factor_nonzeros(),
             ) <= policy::DSE_INIT_WORK_BUDGET =>
             {
                 return None;
@@ -308,7 +309,7 @@ impl Repair {
         dropped: &impl Fn(slot::Var) -> bool,
         counters: &mut counter::Counters,
     ) -> Result<Option<Repair>, session::InvariantError> {
-        let source = old.basis.inverse();
+        let source = old.body.basis.inverse();
         if source.status() != inverse::Status::Factored {
             return Ok(None);
         }

@@ -66,6 +66,15 @@ impl Scaling {
         f64::from_bits(biased << 52)
     }
 
+    pub(crate) fn of(model: &model::Model, policy: policy::ScalingPolicy) -> Scaling {
+        match policy.mode {
+            policy::Scaling::BoxRow => Scaling::new(model),
+            policy::Scaling::Equilibrated => {
+                Scaling::equilibrated_with(model, policy.equilibration)
+            }
+        }
+    }
+
     pub(crate) fn new(model: &model::Model) -> Scaling {
         let width = Width::of(model);
         let columns = Columns::new(model, width);

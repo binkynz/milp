@@ -48,15 +48,16 @@ impl super::Session {
         })?;
         check_append_scaling(
             self.spec.problem.model(),
-            self.spec.problem.scaling(),
+            &self.body.scaling,
             count,
             "rowset::append_rows logical",
             "rowset::append_rows scaling",
         )?;
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
-        let ids = self.spec.problem.extend(accepted);
-        let scaling = self.spec.problem.scaling();
+        let body = &mut *self.body;
+        let ids = self.spec.problem.extend(&mut body.scaling, accepted);
+        let scaling = &body.scaling;
 
         let logicals: Vec<(column::Bounds, f64, f64)> = ids
             .iter()
@@ -73,7 +74,7 @@ impl super::Session {
                 Ok((bounds, factor, strict))
             })
             .collect::<Result<Vec<_>, session::InvariantError>>()?;
-        self.state.extend(&logicals, scaling, charge)?;
+        body.state.extend(&logicals, scaling, charge)?;
         self.proofs.proof.forget(&mut self.stats.counters);
         *self.proofs.proof = proof::Proof::new();
         self.history.hot.forget();
@@ -81,15 +82,15 @@ impl super::Session {
             Charge::Batch => self.history.version.following(),
             Charge::Rows => (0..count).fold(self.history.version, |version, _| version.following()),
         };
-        self.engines.dual_mut().extend(
-            &mut self.basis,
-            &mut self.state,
+        body.engines.dual_mut().extend(
+            &mut body.basis,
+            &mut body.state,
             scaling,
             &mut self.stats.counters,
             (count, nonzeros),
             charge,
         )?;
-        self.engines.grow(scaling);
+        body.engines.grow(scaling);
         self.tally();
         Ok(ids)
     }
@@ -102,9 +103,9 @@ impl super::Session {
     /// [`row::DeactivationError::Unrepresentable`] (without mutating the engine) if a row's
     /// activity range exceeds [`column::Bounds::LIMIT`].
     pub fn deactivate(&mut self, rows: &[row::Id]) -> Result<row::Version, row::DeactivationError> {
-        let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
+        let (model, body) = (self.spec.problem.model(), &mut *self.body);
 
-        if self.state.deactivate(model, scaling, rows)? {
+        if body.state.deactivate(model, &body.scaling, rows)? {
             self.reshaped();
         }
         Ok(self.history.version)
@@ -116,9 +117,9 @@ impl super::Session {
     /// Not trailed. Advances [`Session::version`](session::Session::version) only when at least one
     /// row changes state. Fails with [`row::DeactivationError::UnknownRow`] if any row is unknown.
     pub fn reactivate(&mut self, rows: &[row::Id]) -> Result<row::Version, row::DeactivationError> {
-        let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
+        let (model, body) = (self.spec.problem.model(), &mut *self.body);
 
-        if self.state.reactivate(model, scaling, rows)? {
+        if body.state.reactivate(model, &body.scaling, rows)? {
             self.reshaped();
         }
         Ok(self.history.version)
@@ -145,15 +146,16 @@ impl super::Session {
         let bounds = checked.bounds();
         check_append_scaling(
             self.spec.problem.model(),
-            self.spec.problem.scaling(),
+            &self.body.scaling,
             1,
             "rowset::append_checked logical",
             "rowset::append_checked scaling",
         )?;
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
-        let row = self.spec.problem.append(checked);
-        let scaling = self.spec.problem.scaling();
+        let body = &mut *self.body;
+        let row = self.spec.problem.append(&mut body.scaling, checked);
+        let scaling = &body.scaling;
 
         let row_slot = slot::Row::from(row);
         let logical = scaling
@@ -165,18 +167,18 @@ impl super::Session {
         let factor = scaling.factor(row_slot).ok_or(session::InvariantError {
             at: "rowset::append_checked scaling",
         })?;
-        self.state.append(bounds, factor, strict, scaling)?;
+        body.state.append(bounds, factor, strict, scaling)?;
         self.proofs.proof.forget(&mut self.stats.counters);
         *self.proofs.proof = proof::Proof::new();
         self.history.hot.forget();
         self.history.version = self.history.version.following();
-        self.engines.dual_mut().append(
-            &mut self.basis,
-            &mut self.state,
+        body.engines.dual_mut().append(
+            &mut body.basis,
+            &mut body.state,
             scaling,
             &mut self.stats.counters,
         )?;
-        self.engines.grow(scaling);
+        body.engines.grow(scaling);
         self.tally();
         Ok(row)
     }
@@ -190,7 +192,7 @@ impl super::Session {
         self.proofs.proof.unbind();
         self.history.hot.forget();
         self.history.version = self.history.version.following();
-        self.engines.invalidate_primal_primals_for_box_change();
+        self.body.engines.invalidate_primal_primals_for_box_change();
     }
 }
 

@@ -289,7 +289,7 @@ fn weights_that_are_no_norms_are_weighed_afresh_on_a_small_basis() {
         ..policy::SimplexPolicy::default()
     };
     let mut recalled = solved(Arc::clone(&model), policy::SimplexPolicy::default());
-    recalled.engines.dual_mut().pricing_mut().recall();
+    recalled.body.engines.dual_mut().pricing_mut().recall();
     for engine in [
         Box::new(stopped(Arc::clone(&model), devex)),
         Box::new(recalled),
@@ -1076,6 +1076,7 @@ fn replace_objective_preserves_primal_weights_and_factored_basis() {
         }
 
         let weights_before = sess
+            .body
             .engines
             .primal()
             .expect("primal engine active")
@@ -1088,7 +1089,8 @@ fn replace_objective_preserves_primal_weights_and_factored_basis() {
         let scaled_obj = fixture::terms([(x0, -10), (x1, -8), (x2, -4), (x3, -2)]);
         sess.replace_objective(scaled_obj).unwrap();
         assert!(
-            sess.engines
+            sess.body
+                .engines
                 .primal()
                 .expect("primal engine active")
                 .preserves_weights_next_begin()
@@ -1103,7 +1105,8 @@ fn replace_objective_preserves_primal_weights_and_factored_basis() {
         ));
         assert_eq!(sess.counters().pivots, pivots_before);
         assert_eq!(
-            sess.engines
+            sess.body
+                .engines
                 .primal()
                 .expect("primal engine active")
                 .edge_weights(),
@@ -1219,9 +1222,9 @@ fn set_perturbation_seed_updates_basis_tolerances_on_dual_session() {
     let new_seed = initial_seed.wrapping_add(12345);
     let mut sess = session::Session::new(model, policy);
 
-    assert_eq!(sess.basis.tolerances().perturbation.seed, initial_seed);
+    assert_eq!(sess.body.basis.tolerances().perturbation.seed, initial_seed);
     sess.set_perturbation_seed(new_seed);
-    assert_eq!(sess.basis.tolerances().perturbation.seed, new_seed);
+    assert_eq!(sess.body.basis.tolerances().perturbation.seed, new_seed);
     assert_eq!(sess.spec.settings.perturbation.seed, new_seed);
 }
 
@@ -1258,7 +1261,7 @@ fn apply_polish_step_warm_same_scaling_invalidates_hot_hold() {
     assert_eq!(sess.resume(&hold), Err(session::hold::Error::Stale));
     assert_eq!(sess.policy(), polish_policy);
     assert_eq!(
-        sess.basis.tolerances().numerical.feasibility,
+        sess.body.basis.tolerances().numerical.feasibility,
         polish_policy.numerical.feasibility
     );
 }
@@ -1296,11 +1299,11 @@ fn finish_polish_target_matches_live_invalidates_hot_hold() {
         solve::Outcome::Optimal(_)
     ));
     assert_eq!(
-        sess.basis.inverse().status(),
+        sess.body.basis.inverse().status(),
         crate::basis::inverse::Status::Factored
     );
     assert_eq!(
-        sess.basis.tolerances().numerical.feasibility,
+        sess.body.basis.tolerances().numerical.feasibility,
         polish_policy.numerical.feasibility
     );
 
@@ -1315,12 +1318,12 @@ fn finish_polish_target_matches_live_invalidates_hot_hold() {
 
     assert_eq!(sess.policy(), base);
     assert_eq!(
-        sess.basis.tolerances().numerical.feasibility,
+        sess.body.basis.tolerances().numerical.feasibility,
         base.numerical.feasibility
     );
     assert_eq!(sess.resume(&hold), Err(session::hold::Error::Stale));
     assert_eq!(
-        sess.basis.tolerances().numerical.feasibility,
+        sess.body.basis.tolerances().numerical.feasibility,
         base.numerical.feasibility
     );
 }
@@ -1367,12 +1370,12 @@ fn finish_polish_fallback_none_rejects_polish_hold_and_preserves_base_tolerances
 
     assert_eq!(sess.policy(), base);
     assert_eq!(
-        sess.basis.tolerances().numerical.feasibility,
+        sess.body.basis.tolerances().numerical.feasibility,
         base.numerical.feasibility
     );
     assert_eq!(sess.resume(&hold), Err(session::hold::Error::Stale));
     assert_eq!(
-        sess.basis.tolerances().numerical.feasibility,
+        sess.body.basis.tolerances().numerical.feasibility,
         base.numerical.feasibility
     );
 }
@@ -1417,7 +1420,7 @@ fn base_hold_survives_warm_same_scaling_polish_round_trip() {
         assert_eq!(sess.resume(&hold), Ok(()));
         assert_eq!(sess.policy(), base);
         assert_eq!(
-            sess.basis.tolerances().numerical.feasibility,
+            sess.body.basis.tolerances().numerical.feasibility,
             base.numerical.feasibility
         );
     }
@@ -1447,6 +1450,6 @@ fn set_perturbation_seed_invalidates_hot_hold() {
     let hold = sess.hold();
     sess.set_perturbation_seed(new_seed);
     assert_eq!(sess.resume(&hold), Err(session::hold::Error::Stale));
-    assert_eq!(sess.basis.tolerances().perturbation.seed, new_seed);
+    assert_eq!(sess.body.basis.tolerances().perturbation.seed, new_seed);
     assert_eq!(sess.spec.settings.perturbation.seed, new_seed);
 }

@@ -146,15 +146,16 @@ fn a_corrupted_entry_of_u_is_refactorised_away_at_acceptance() {
     let mut budget =
         shared_basis::work::Budget::new(solve::Pivots::new(64), shared_basis::work::Work::NONE);
     let verified = {
+        let body = &mut *ours.body;
         let env = shared_basis::verify::VerifyEnv {
-            state: &mut ours.state,
-            scaling: ours.spec.problem.scaling(),
+            state: &mut body.state,
+            scaling: &body.scaling,
             counters: &mut ours.stats.counters,
             cancel: None,
         };
-        ours.basis.rebuild(
+        body.basis.rebuild(
             env,
-            ours.engines.dual_mut().pricing_mut(),
+            body.engines.dual_mut().pricing_mut(),
             &mut budget,
             factor_policy::Reason::PossiblyOptimal,
         )

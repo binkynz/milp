@@ -13,7 +13,7 @@ pub use method::MethodGuard;
 use crate::basis as shared_basis;
 use crate::model::{self, column, objective, row, term};
 use crate::session::{self, driver, snapshot, trail};
-use crate::{bound, policy, slot};
+use crate::{bound, policy, scale, slot};
 
 /// Saved pre-polish policy, problem scaling, and initial basis snapshot captured by
 /// [`session::Session::begin_polish`].
@@ -21,8 +21,19 @@ use crate::{bound, policy, slot};
 #[derive(Debug)]
 pub struct PolishBackup {
     base_policy: policy::SimplexPolicy,
-    saved_problem: Option<session::Problem>,
+    saved_scaling: Option<(policy::Scaling, scale::Scaling)>,
     init_snap: snapshot::Snapshot,
+    origin: Origin,
+}
+
+// What reached the vertex a polish works on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Simplex,
+    // If strict tolerances do not mend it, the simplex solves on its own before anything else.
+    Barrier,
+    // The simplex is solving on its own; its optimum is the one to polish from then on.
+    Restarted,
 }
 
 /// Whether [`session::Session::apply_polish_step`] runs from the current live basis or reloads
@@ -31,7 +42,9 @@ pub struct PolishBackup {
 pub enum PolishBasisSource {
     /// Keep the current live basis (used on the initial polish rung).
     Live,
-    /// Reload the pre-polish snapshot saved in [`PolishBackup`] after a prior rung failed.
+    /// Reload the pre-polish snapshot saved in [`PolishBackup`] after a prior rung failed. If a
+    /// barrier reached that vertex, the simplex solves from scratch under the pre-polish policy in
+    /// place of the first such rung, and the later ones polish its optimum.
     RestoreInitial,
 }
 
@@ -41,7 +54,7 @@ impl session::Session {
     pub fn bounds(&self, target: bound::Target) -> Option<column::Bounds> {
         let var = self.var(target).ok()?;
 
-        self.state.domain().bounds(var).ok()
+        self.body.state.domain().bounds(var).ok()
     }
 
     /// Captures a copyable [`trail::Mark`] at the current position of the undo trail.
@@ -100,7 +113,7 @@ impl session::Session {
         let model = self.model().bounds(var).ok_or(session::InvariantError {
             at: "engine::relax",
         })?;
-        let current = self.state.domain().bounds(var)?;
+        let current = self.body.state.domain().bounds(var)?;
 
         match column::relax_bounds(current, side, value, model)? {
             Some(next) => {
@@ -122,7 +135,7 @@ impl session::Session {
             return Err(objective::Error::Unknown(objective));
         }
 
-        let previous = self.state.costs().objective();
+        let previous = self.body.state.costs().objective();
         if objective == previous {
             return Ok(());
         }
@@ -141,7 +154,7 @@ impl session::Session {
     /// held hot start or prior proof bindings. Fails without mutating state if any column in
     /// `terms` does not belong to the model.
     pub fn replace_objective(&mut self, terms: term::Terms) -> Result<(), objective::Error> {
-        let obj_id = self.state.costs().objective();
+        let obj_id = self.body.state.costs().objective();
         let ncols = self.spec.problem.model().columns();
         let mut entries = Vec::with_capacity(terms.len());
         for (col, coeff) in terms.iter() {
@@ -160,12 +173,11 @@ impl session::Session {
         self.proofs.root.clear();
         self.history.version = self.history.version.following();
 
+        let body = &mut *self.body;
         if !self.spec.problem.replace_objective(obj_id, entries)
-            || !self.state.activate(
-                self.spec.problem.model(),
-                self.spec.problem.scaling(),
-                obj_id,
-            )
+            || !body
+                .state
+                .activate(self.spec.problem.model(), &body.scaling, obj_id)
         {
             return Err(objective::Error::Unknown(obj_id));
         }
@@ -177,30 +189,24 @@ impl session::Session {
             && self.spec.settings.dispatch.warm_method == policy::WarmMethod::Strict
             && was_optimal);
         let basis_factored =
-            self.basis.inverse().status() == shared_basis::inverse::Status::Factored;
+            self.body.basis.inverse().status() == shared_basis::inverse::Status::Factored;
         if keep_primal_feasibility {
-            self.basis.distrust();
+            self.body.basis.distrust();
             if basis_factored {
-                let _ = self
-                    .basis
-                    .recompute_duals(&mut self.state, self.spec.problem.scaling())?;
+                self.body.recompute_duals()?;
             }
         } else {
-            self.engines.dual_mut().reprice(
-                &mut self.basis,
-                &mut self.state,
-                self.spec.problem.scaling(),
-            )?;
+            self.body.reprice()?;
         }
         if keep_primal_feasibility
             && basis_factored
             && self.last_engine == super::ActiveEngine::Primal
         {
-            self.engines
-                .preserve_primal_for_objective_replace(self.spec.problem.scaling());
+            let body = &mut *self.body;
+            body.engines
+                .preserve_primal_for_objective_replace(&body.scaling);
         } else {
-            self.engines
-                .invalidate_non_dual(self.spec.problem.scaling());
+            self.body.invalidate_non_dual();
         }
         self.tally();
         Ok(())
@@ -217,41 +223,39 @@ impl session::Session {
             self.history.continuation = driver::Continuation::Fresh;
         }
         let method = self.spec.settings.dispatch.method;
-        let (problem, state, basis, engines) = (
-            &self.spec.problem,
-            &mut self.state,
-            &mut self.basis,
-            &mut self.engines,
-        );
+        let (problem, body) = (&self.spec.problem, &mut *self.body);
 
         self.history.trail.unwind(mark, |entry| match entry {
             trail::Entry::Box { var, previous } => {
-                state.unwind_box(var, previous, problem.scaling())
+                body.state.unwind_box(var, previous, &body.scaling)
             }
             trail::Entry::Objective { previous } => {
-                if !state.activate(problem.model(), problem.scaling(), previous) {
+                if !body
+                    .state
+                    .activate(problem.model(), &body.scaling, previous)
+                {
                     return Err(super::InvariantError {
                         at: "engine::undo objective",
                     });
                 }
                 if matches!(method, policy::Method::Primal | policy::Method::Sifting) {
-                    basis.distrust();
-                    if basis.inverse().status() == shared_basis::inverse::Status::Factored {
-                        let _ = basis.recompute_duals(state, problem.scaling())?;
+                    body.basis.distrust();
+                    if body.basis.inverse().status() == shared_basis::inverse::Status::Factored {
+                        body.recompute_duals()?;
                     }
                     Ok(())
                 } else {
-                    engines.dual_mut().reprice(basis, state, problem.scaling())
+                    body.reprice()
                 }
             }
         })?;
-        engines.invalidate_non_dual(problem.scaling());
+        body.invalidate_non_dual();
         self.tally();
         Ok(())
     }
 
     fn var(&self, target: bound::Target) -> Result<slot::Var, bound::Error> {
-        target.var(self.spec.problem.model(), self.spec.problem.scaling())
+        target.var(self.spec.problem.model(), &self.body.scaling)
     }
 
     // A box that may change: a deactivated row's range stays as it is until it is reactivated.
@@ -259,7 +263,7 @@ impl session::Session {
         let var = self.var(target)?;
 
         match target {
-            bound::Target::Row(row) if self.state.rows().saved(var).is_some() => {
+            bound::Target::Row(row) if self.body.state.rows().saved(var).is_some() => {
                 Err(bound::Error::Deactivated(row))
             }
             _ => Ok(var),
@@ -273,7 +277,7 @@ impl session::Session {
         value: i64,
     ) -> Result<bound::Tightened, bound::Error> {
         let var = self.open(target)?;
-        let current = self.state.domain().bounds(var)?;
+        let current = self.body.state.domain().bounds(var)?;
 
         Ok(match column::tighten_bounds(current, side, value)? {
             bound::Tightening::Narrowed(next) => {
@@ -293,10 +297,9 @@ impl session::Session {
     ) -> Result<(), bound::Error> {
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
-        self.state
-            .placement()
-            .reshape(var, next, self.spec.problem.scaling())?;
-        self.engines.invalidate_primal_primals_for_box_change();
+        let body = &mut *self.body;
+        body.state.placement().reshape(var, next, &body.scaling)?;
+        body.engines.invalidate_primal_primals_for_box_change();
         self.history.trail.push(trail::Entry::Box { var, previous });
         Ok(())
     }
@@ -307,11 +310,11 @@ impl session::Session {
         let was_optimal = self.is_optimal();
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
-        if !self.state.activate(
-            self.spec.problem.model(),
-            self.spec.problem.scaling(),
-            objective,
-        ) {
+        let body = &mut *self.body;
+        if !body
+            .state
+            .activate(self.spec.problem.model(), &body.scaling, objective)
+        {
             return Err(objective::Error::Unknown(objective));
         }
 
@@ -323,30 +326,24 @@ impl session::Session {
             && self.spec.settings.dispatch.warm_method == policy::WarmMethod::Strict
             && was_optimal);
         let basis_factored =
-            self.basis.inverse().status() == shared_basis::inverse::Status::Factored;
+            self.body.basis.inverse().status() == shared_basis::inverse::Status::Factored;
         if keep_primal_feasibility {
-            self.basis.distrust();
+            self.body.basis.distrust();
             if basis_factored {
-                let _ = self
-                    .basis
-                    .recompute_duals(&mut self.state, self.spec.problem.scaling())?;
+                self.body.recompute_duals()?;
             }
         } else {
-            self.engines.dual_mut().reprice(
-                &mut self.basis,
-                &mut self.state,
-                self.spec.problem.scaling(),
-            )?;
+            self.body.reprice()?;
         }
         if keep_primal_feasibility
             && basis_factored
             && self.last_engine == super::ActiveEngine::Primal
         {
-            self.engines
-                .preserve_primal_for_objective_replace(self.spec.problem.scaling());
+            let body = &mut *self.body;
+            body.engines
+                .preserve_primal_for_objective_replace(&body.scaling);
         } else {
-            self.engines
-                .invalidate_non_dual(self.spec.problem.scaling());
+            self.body.invalidate_non_dual();
         }
         self.tally();
         Ok(())

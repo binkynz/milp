@@ -209,10 +209,11 @@ fn primal_hold_footprint_excludes_dual_and_charges_once() {
     assert_eq!(
         fp,
         pr_sess
+            .body
             .state
             .footprint()
-            .saturating_add(pr_sess.basis.footprint())
-            .saturating_add(pr_sess.engines.primal_footprint())
+            .saturating_add(pr_sess.body.basis.footprint())
+            .saturating_add(pr_sess.body.engines.primal_footprint())
     );
     let held = pr_sess.hold();
     pr_sess.resume(&held).unwrap();
@@ -242,47 +243,47 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
 
     for pol in policies {
         let mut sess = session::Session::new(Arc::clone(&model), pol);
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         assert!(matches!(
             sess.solve(req).unwrap(),
             solve::Outcome::Optimal(_)
         ));
         assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         let mark = sess.mark();
         let hold = sess.hold();
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         let col0 = column::Id::new(0);
         let bounds0 = sess.bounds(bound::Target::Column(col0)).unwrap();
         let _ = sess
             .tighten(col0, bound::Side::Lower, bounds0.lower().saturating_add(1))
             .unwrap();
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         let _ = sess.solve(req).unwrap();
         assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         sess.undo(mark).unwrap();
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         sess.resume(&hold).unwrap();
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         let snap = sess.basis(session::snapshot::Weights::Keep);
         sess.load(&snap).unwrap();
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         let _ = sess
             .append_rows(
@@ -293,16 +294,16 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
                 session::rowset::Charge::Rows,
             )
             .unwrap();
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
 
         assert!(matches!(
             sess.solve(req).unwrap(),
             solve::Outcome::Optimal(_)
         ));
         assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
-        assert!(sess.engines.primal().is_none());
-        assert!(sess.engines.sifting().is_none());
+        assert!(sess.body.engines.primal().is_none());
+        assert!(sess.body.engines.sifting().is_none());
     }
 
     // Explicitly switching to Primal allocates only Primal; switching to Sifting allocates both
@@ -321,27 +322,27 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
         sess.solve(req).unwrap(),
         solve::Outcome::Optimal(_)
     ));
-    assert!(sess.engines.primal().is_none());
-    assert!(sess.engines.sifting().is_none());
+    assert!(sess.body.engines.primal().is_none());
+    assert!(sess.body.engines.sifting().is_none());
 
     sess.set_method(policy::Method::Primal).unwrap();
-    assert!(sess.engines.primal().is_none());
-    assert!(sess.engines.sifting().is_none());
+    assert!(sess.body.engines.primal().is_none());
+    assert!(sess.body.engines.sifting().is_none());
     assert!(matches!(
         sess.solve(req).unwrap(),
         solve::Outcome::Optimal(_)
     ));
-    assert!(sess.engines.primal().is_some());
-    assert!(sess.engines.sifting().is_none());
+    assert!(sess.body.engines.primal().is_some());
+    assert!(sess.body.engines.sifting().is_none());
 
     sess.set_method(policy::Method::Sifting).unwrap();
-    assert!(sess.engines.sifting().is_none());
+    assert!(sess.body.engines.sifting().is_none());
     assert!(matches!(
         sess.solve(req).unwrap(),
         solve::Outcome::Optimal(_)
     ));
-    assert!(sess.engines.primal().is_some());
-    assert!(sess.engines.sifting().is_some());
+    assert!(sess.body.engines.primal().is_some());
+    assert!(sess.body.engines.sifting().is_some());
 
     let mut sift_only = session::Session::new(
         model,
@@ -353,14 +354,14 @@ fn lazy_engine_bank_never_allocates_primal_or_sifting_on_dual_and_warm_mip_solve
             ..policy::SimplexPolicy::default()
         },
     );
-    assert!(sift_only.engines.primal().is_none());
-    assert!(sift_only.engines.sifting().is_none());
+    assert!(sift_only.body.engines.primal().is_none());
+    assert!(sift_only.body.engines.sifting().is_none());
     assert!(matches!(
         sift_only.solve(req).unwrap(),
         solve::Outcome::Optimal(_)
     ));
-    assert!(sift_only.engines.primal().is_some());
-    assert!(sift_only.engines.sifting().is_some());
+    assert!(sift_only.body.engines.primal().is_some());
+    assert!(sift_only.body.engines.sifting().is_some());
 }
 
 #[test]
@@ -394,7 +395,7 @@ fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
             solve::Outcome::Optimal(_)
         ));
         assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
-        assert!(sess.engines.primal().is_none());
+        assert!(sess.body.engines.primal().is_none());
 
         let root_mark = sess.mark();
         let root_hold = sess.hold();
@@ -473,8 +474,8 @@ fn warm_dual_fast_path_and_inplace_hold_reuse_match_fresh_solve_bit_exact() {
                 "branch {idx} sub-tick work mismatch"
             );
             assert_eq!(sess.last_engine(), session::ActiveEngine::Dual);
-            assert!(sess.engines.primal().is_none());
-            assert!(sess.engines.sifting().is_none());
+            assert!(sess.body.engines.primal().is_none());
+            assert!(sess.body.engines.sifting().is_none());
         }
     }
 
@@ -641,38 +642,38 @@ fn resume_before_primal_allocation_drops_primal_footprint_and_matches_fresh_dete
     let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));
 
     let mut sess = session::Session::new(Arc::clone(&model), primal_pol);
-    assert!(sess.engines.primal().is_none());
-    assert!(sess.engines.sifting().is_none());
-    assert_eq!(sess.engines.primal_footprint(), 0);
+    assert!(sess.body.engines.primal().is_none());
+    assert!(sess.body.engines.sifting().is_none());
+    assert_eq!(sess.body.engines.primal_footprint(), 0);
     let pre_hold_fp = sess.hold_footprint();
     let pre_resume_fp = sess.resume_footprint();
 
     // Capture a hold before Primal (or Sifting) is ever allocated.
     let hold_before_primal = sess.hold();
-    assert!(sess.engines.capture_primal_hold().is_none());
+    assert!(sess.body.engines.capture_primal_hold().is_none());
 
     // Allocate and mutate Primal state via a Primal solve, then resume to the pre-Primal hold.
     assert!(matches!(
         sess.solve(req).unwrap(),
         solve::Outcome::Optimal(_)
     ));
-    assert!(sess.engines.primal().is_some());
-    assert!(sess.engines.primal_footprint() > 0);
+    assert!(sess.body.engines.primal().is_some());
+    assert!(sess.body.engines.primal_footprint() > 0);
     assert!(sess.hold_footprint() > pre_hold_fp);
 
     sess.resume(&hold_before_primal).unwrap();
-    assert!(sess.engines.primal().is_none());
-    assert!(sess.engines.sifting().is_none());
-    assert_eq!(sess.engines.primal_footprint(), 0);
+    assert!(sess.body.engines.primal().is_none());
+    assert!(sess.body.engines.sifting().is_none());
+    assert_eq!(sess.body.engines.primal_footprint(), 0);
     assert_eq!(sess.hold_footprint(), pre_hold_fp);
     assert_eq!(sess.resume_footprint(), pre_resume_fp);
-    assert!(sess.engines.capture_primal_hold().is_none());
+    assert!(sess.body.engines.capture_primal_hold().is_none());
 
     // Subsequent hold() must still capture None for Primal.
     let hold_after_resume = sess.hold();
-    assert!(sess.engines.capture_primal_hold().is_none());
+    assert!(sess.body.engines.capture_primal_hold().is_none());
     sess.resume(&hold_after_resume).unwrap();
-    assert!(sess.engines.primal().is_none());
+    assert!(sess.body.engines.primal().is_none());
 
     // Also verify Sifting allocation before resuming a pre-allocation hold drops both engines.
     sess.set_method(policy::Method::Sifting).unwrap();
@@ -680,13 +681,13 @@ fn resume_before_primal_allocation_drops_primal_footprint_and_matches_fresh_dete
         sess.solve(req).unwrap(),
         solve::Outcome::Optimal(_)
     ));
-    assert!(sess.engines.primal().is_some());
-    assert!(sess.engines.sifting().is_some());
+    assert!(sess.body.engines.primal().is_some());
+    assert!(sess.body.engines.sifting().is_some());
     sess.set_method(policy::Method::Primal).unwrap();
     sess.resume(&hold_after_resume).unwrap();
-    assert!(sess.engines.primal().is_none());
-    assert!(sess.engines.sifting().is_none());
-    assert_eq!(sess.engines.primal_footprint(), 0);
+    assert!(sess.body.engines.primal().is_none());
+    assert!(sess.body.engines.sifting().is_none());
+    assert_eq!(sess.body.engines.primal_footprint(), 0);
 
     // Drain accumulated hold/resume copy debt and compare a resumed Primal solve bit-for-bit
     // against a fresh session from the same initial state.
@@ -733,10 +734,10 @@ fn set_method_failure_keeps_method_and_records_init_fault() {
     let snap = sess.basis(session::snapshot::Weights::Drop);
     assert_eq!(sess.policy().dispatch.method, policy::Method::Dual);
 
-    sess.state.drop_primal_for_fault_test();
+    sess.body.state.drop_primal_for_fault_test();
     let err = sess.set_method(policy::Method::Primal).unwrap_err();
     assert_eq!(sess.policy().dispatch.method, policy::Method::Dual);
-    assert_eq!(sess.history.init_fault, Some(err));
+    assert_eq!(sess.body.fault, Some(err));
     assert!(matches!(
         sess.solve(request(None)),
         Err(solve::Error::Invariant(found)) if found == err
@@ -745,7 +746,7 @@ fn set_method_failure_keeps_method_and_records_init_fault() {
     assert_eq!(sess.policy().dispatch.method, policy::Method::Dual);
 
     sess.renew(mark, &snap).unwrap();
-    assert!(sess.history.init_fault.is_none());
+    assert!(sess.body.fault.is_none());
     assert!(matches!(
         sess.solve(request(None)).unwrap(),
         solve::Outcome::Optimal(_)
@@ -760,7 +761,7 @@ fn rebuild_cannot_bypass_init_fault_and_only_renew_recovers() {
     let fault = session::InvariantError {
         at: "test::init_fault",
     };
-    sess.history.init_fault = Some(fault);
+    sess.body.fault = Some(fault);
 
     assert!(matches!(
         sess.solve(request(None)),
@@ -776,7 +777,7 @@ fn rebuild_cannot_bypass_init_fault_and_only_renew_recovers() {
     ));
 
     sess.renew(mark, &snap).unwrap();
-    assert!(sess.history.init_fault.is_none());
+    assert!(sess.body.fault.is_none());
     assert!(matches!(
         sess.solve(request(None)).unwrap(),
         solve::Outcome::Optimal(_)
@@ -801,7 +802,7 @@ fn append_row_and_append_rows_leave_session_untouched_on_scaling_mismatch() {
     let first_col = *cols.first().unwrap();
     let (empty, _) = empty.objective(fixture::terms([(first_col, 1)])).unwrap();
     let empty_model = empty.build();
-    sess.spec.problem.scaling = crate::scale::Scaling::new(&empty_model);
+    sess.body.scaling = crate::scale::Scaling::new(&empty_model);
 
     let cut_col = sess.model().column_id(0).unwrap();
     let terms = fixture::terms([(cut_col, 1)]);
@@ -846,7 +847,7 @@ fn append_row_and_append_rows_leave_session_untouched_on_scaling_mismatch() {
     let (one_row, _) = one_row
         .objective(fixture::terms([(first_one_col, 1)]))
         .unwrap();
-    zero_row_sess.spec.problem.scaling = crate::scale::Scaling::new(&one_row.build());
+    zero_row_sess.body.scaling = crate::scale::Scaling::new(&one_row.build());
     let zero_col = zero_row_sess.model().column_id(0).unwrap();
     assert!(matches!(
         zero_row_sess.append_rows(
@@ -884,15 +885,15 @@ fn resume_resets_proof_cache_before_re_evaluation() {
 
     sess.undo(mark).unwrap();
     sess.resume(&hold).unwrap();
-    assert_eq!(sess.state.costs().objective(), obj0);
+    assert_eq!(sess.body.state.costs().objective(), obj0);
     // Resuming must have cleared obj1's cached evaluation and re-armed obj0's optimum slot.
     let eval = sess
         .proofs
         .proof
         .optimum(
             sess.spec.problem.model(),
-            sess.spec.problem.scaling(),
-            &sess.state,
+            &sess.body.scaling,
+            &sess.body.state,
         )
         .unwrap()
         .expect("resumed factored optimum re-armed");
@@ -910,15 +911,15 @@ fn renew_leaves_session_and_init_fault_intact_on_invalid_mark_or_snapshot() {
     let fault = session::InvariantError {
         at: "test::renew_fault",
     };
-    sess.history.init_fault = Some(fault);
+    sess.body.fault = Some(fault);
 
     let err_mark = sess.renew(foreign_mark, &own_snap).unwrap_err();
     assert!(matches!(err_mark, session::RenewError::Trail(_)));
-    assert_eq!(sess.history.init_fault, Some(fault));
+    assert_eq!(sess.body.fault, Some(fault));
 
     let err_snap = sess.renew(own_mark, &foreign_snap).unwrap_err();
     assert!(matches!(err_snap, session::RenewError::Basis(_)));
-    assert_eq!(sess.history.init_fault, Some(fault));
+    assert_eq!(sess.body.fault, Some(fault));
 }
 
 #[test]

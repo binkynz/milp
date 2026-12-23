@@ -70,7 +70,7 @@ fn a_method_guard_solves_as_a_switched_session_and_gives_the_method_back() {
 fn a_method_guard_gives_the_method_back_when_the_work_under_it_fails() {
     fn fail(engine: &mut session::Session) -> Result<(), solve::Error> {
         let mut guard = engine.with_method(policy::Method::Primal)?;
-        guard.history.init_fault = Some(FAULT);
+        guard.body.fault = Some(FAULT);
         let _ = guard.solve(super::request(None))?;
         Ok(())
     }
@@ -89,11 +89,11 @@ fn a_method_guard_gives_the_method_back_when_the_work_under_it_fails() {
 fn a_method_guard_that_cannot_switch_leaves_the_method() {
     let mut engine = super::choose_three();
     let configured = engine.policy().dispatch.method;
-    engine.state.drop_primal_for_fault_test();
+    engine.body.state.drop_primal_for_fault_test();
 
     let fault = engine.with_method(policy::Method::Primal).unwrap_err();
     assert_eq!(engine.policy().dispatch.method, configured);
-    assert_eq!(engine.history.init_fault, Some(fault));
+    assert_eq!(engine.body.fault, Some(fault));
 }
 
 #[test]
@@ -152,7 +152,10 @@ fn a_configuration_that_fails_changes_no_setting_and_stands_until_renewal() {
     let (mark, basis) = (engine.mark(), engine.basis(snapshot::Weights::Drop));
     let before = settings(&engine);
     let scaling = other_scaling(&engine);
-    let sound = std::mem::replace(&mut engine.state, foreign_state(&super::choose_three()));
+    let sound = std::mem::replace(
+        &mut engine.body.state,
+        foreign_state(&super::choose_three()),
+    );
 
     let Err(snapshot::Error::Invariant(fault)) =
         engine.apply_config(policy::Method::Auto, scaling, before.3.wrapping_add(1))
@@ -165,7 +168,7 @@ fn a_configuration_that_fails_changes_no_setting_and_stands_until_renewal() {
         Err(solve::Error::Invariant(found)) if found == fault
     ));
 
-    engine.state = sound;
+    engine.body.state = sound;
     engine.renew(mark, &basis).unwrap();
     engine
         .apply_config(policy::Method::Auto, scaling, before.3)

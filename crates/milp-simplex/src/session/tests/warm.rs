@@ -205,8 +205,8 @@ fn resume_restores_the_held_iterate_bitwise() {
     let mut engine = super::choose_three();
     objective(&mut engine);
     let held = (
-        engine.state.clone(),
-        engine.basis.clone(),
+        engine.body.state.clone(),
+        engine.body.basis.clone(),
         engine.dual().clone(),
     );
     let hold = engine.hold();
@@ -219,8 +219,8 @@ fn resume_restores_the_held_iterate_bitwise() {
     engine.undo(mark).unwrap();
     engine.resume(&hold).unwrap();
 
-    assert_eq!(&engine.state, &held.0);
-    assert!(engine.basis.resumes_as(&held.1));
+    assert_eq!(&engine.body.state, &held.0);
+    assert!(engine.body.basis.resumes_as(&held.1));
     assert!(engine.dual().resumes_as(&held.2));
     assert_eq!(engine.resume(&hold), Ok(()));
 }
@@ -398,7 +398,9 @@ pub(super) fn cold_exact(
         Arc::new(engine.model().clone()),
         policy::SimplexPolicy::default(),
     );
-    fresh.activate(engine.state.costs().objective()).unwrap();
+    fresh
+        .activate(engine.body.state.costs().objective())
+        .unwrap();
     for &column in columns {
         let model = fresh.bounds(bound::Target::Column(column)).unwrap();
         let current = engine.bounds(bound::Target::Column(column)).unwrap();
@@ -447,7 +449,7 @@ fn basic_only_bound_changes_skip_ftran_and_keep_tracking_past_the_nonbasic_limit
             .copied()
             .filter(|&column| {
                 let var = slot::Var::from(column);
-                engine.state.partition().is_basic(var).unwrap()
+                engine.body.state.partition().is_basic(var).unwrap()
                     && engine
                         .bounds(bound::Target::Column(column))
                         .unwrap()
@@ -464,21 +466,24 @@ fn basic_only_bound_changes_skip_ftran_and_keep_tracking_past_the_nonbasic_limit
                 .tighten(column, bound::Side::Upper, bounds.upper() - 1)
                 .unwrap();
         }
-        assert_eq!(engine.state.moved().tracking(), primal::Tracking::Tracked);
-        assert!(!engine.state.moved().has_nonbasics());
+        assert_eq!(
+            engine.body.state.moved().tracking(),
+            primal::Tracking::Tracked
+        );
+        assert!(!engine.body.state.moved().has_nonbasics());
 
         let before = engine.counters();
-        engine
-            .engines
+        let body = &mut *engine.body;
+        body.engines
             .dual_mut()
-            .begin(&mut engine.basis, BUDGET.pivots, None);
-        engine
-            .engines
+            .begin(&mut body.basis, BUDGET.pivots, None);
+        let body = &mut *engine.body;
+        body.engines
             .dual_mut()
             .start(
-                &mut engine.basis,
-                &mut engine.state,
-                engine.spec.problem.scaling(),
+                &mut body.basis,
+                &mut body.state,
+                &body.scaling,
                 &mut engine.stats.counters,
                 None,
                 &mut milp_core::clock::DetClock::new(
@@ -522,6 +527,7 @@ fn cancelling_nonbasic_moves_across_undo_skip_ftran_completely() {
         .copied()
         .filter(|&column| {
             !engine
+                .body
                 .state
                 .partition()
                 .is_basic(slot::Var::from(column))
@@ -537,12 +543,18 @@ fn cancelling_nonbasic_moves_across_undo_skip_ftran_completely() {
             .tighten(column, bound::Side::Lower, bounds.lower() + 1)
             .unwrap();
     }
-    assert_eq!(engine.state.moved().tracking(), primal::Tracking::Tracked);
-    assert!(engine.state.moved().has_nonbasics());
+    assert_eq!(
+        engine.body.state.moved().tracking(),
+        primal::Tracking::Tracked
+    );
+    assert!(engine.body.state.moved().has_nonbasics());
 
     engine.undo(mark).unwrap();
-    assert_eq!(engine.state.moved().tracking(), primal::Tracking::Tracked);
-    assert!(engine.state.moved().is_empty());
+    assert_eq!(
+        engine.body.state.moved().tracking(),
+        primal::Tracking::Tracked
+    );
+    assert!(engine.body.state.moved().is_empty());
 
     let before = engine.counters();
     let again = exact_outcome(&mut engine, request(None));
@@ -587,7 +599,14 @@ fn repeated_bound_changes_match_forced_from_scratch_and_reduce_touched_entries()
     let bought: Vec<column::Id> = columns
         .iter()
         .copied()
-        .filter(|&column| warm.state.primal().value(slot::Var::from(column)).unwrap() > 0.5)
+        .filter(|&column| {
+            warm.body
+                .state
+                .primal()
+                .value(slot::Var::from(column))
+                .unwrap()
+                > 0.5
+        })
         .take(8)
         .collect();
     assert!(bought.len() >= 6);
@@ -740,32 +759,33 @@ fn nonbasic_only_cost_restoration_skips_full_reprice_and_matches_cold() {
     let nonbasics: Vec<slot::Var> = columns
         .iter()
         .map(|&column| slot::Var::from(column))
-        .filter(|&var| !engine.state.partition().is_basic(var).unwrap())
+        .filter(|&var| !engine.body.state.partition().is_basic(var).unwrap())
         .take(4)
         .collect();
     assert_eq!(nonbasics.len(), 4);
     for (step, &var) in nonbasics.iter().enumerate() {
-        let sign = match engine.state.partition().status(var).unwrap() {
+        let sign = match engine.body.state.partition().status(var).unwrap() {
             partition::Status::Lower => 1.0,
             partition::Status::Upper => -1.0,
             partition::Status::Basic(_) => unreachable!(),
         };
         engine
+            .body
             .state
             .perturb(var, sign * 1e-6 * (step as f64 + 1.0))
             .unwrap();
     }
 
-    let y_before = engine.state.price().y().clone();
+    let y_before = engine.body.state.price().y().clone();
     let before = engine.counters();
+    let body = &mut *engine.body;
     assert_eq!(
-        engine
-            .basis
-            .restore_carried(&mut engine.state, engine.spec.problem.scaling())
+        body.basis
+            .restore_carried(&mut body.state, &body.scaling)
             .unwrap(),
         shared_basis::verify::Restored::Carried
     );
-    assert_eq!(engine.state.price().y(), &y_before);
+    assert_eq!(engine.body.state.price().y(), &y_before);
     engine.tally();
     let after_restore = engine.counters();
     assert_eq!(
@@ -785,6 +805,7 @@ fn nonbasic_only_cost_restoration_skips_full_reprice_and_matches_cold() {
         .copied()
         .find(|&column| {
             engine
+                .body
                 .state
                 .partition()
                 .is_basic(slot::Var::from(column))
@@ -808,28 +829,28 @@ fn basic_cost_alteration_falls_back_cleanly_to_full_reprice() {
     let nonbasics: Vec<slot::Var> = columns
         .iter()
         .map(|&column| slot::Var::from(column))
-        .filter(|&var| !engine.state.partition().is_basic(var).unwrap())
+        .filter(|&var| !engine.body.state.partition().is_basic(var).unwrap())
         .take(5)
         .collect();
     for &var in &nonbasics {
-        engine.state.perturb(var, 1e-6).unwrap();
+        engine.body.state.perturb(var, 1e-6).unwrap();
     }
     let basic = columns
         .iter()
         .map(|&column| slot::Var::from(column))
-        .find(|&var| engine.state.partition().is_basic(var).unwrap())
+        .find(|&var| engine.body.state.partition().is_basic(var).unwrap())
         .unwrap();
-    engine.state.perturb(basic, 1e-5).unwrap();
-    let snapshot_state = engine.state.clone();
+    engine.body.state.perturb(basic, 1e-5).unwrap();
+    let snapshot_state = engine.body.state.clone();
     let before = engine.counters();
+    let body = &mut *engine.body;
     assert_eq!(
-        engine
-            .basis
-            .restore_carried(&mut engine.state, engine.spec.problem.scaling())
+        body.basis
+            .restore_carried(&mut body.state, &body.scaling)
             .unwrap(),
         shared_basis::verify::Restored::Fallback
     );
-    assert_eq!(engine.state, snapshot_state);
+    assert_eq!(engine.body.state, snapshot_state);
     engine.tally();
     let after = engine.counters();
     assert_eq!(
@@ -863,56 +884,50 @@ fn cancelling_shifts_and_absorbed_wide_shifts_restore_bitwise_with_reprice() {
     let _ = exact_outcome(&mut engine, request(None));
 
     // Lower objective exponent to 0 so `base[wide] = 2^40` (ulp = 2^-12 >> 1e-6).
-    let _ = engine.state.rescale_costs(0);
-    engine
-        .engines
+    let _ = engine.body.state.rescale_costs(0);
+    let body = &mut *engine.body;
+    body.engines
         .dual_mut()
-        .reprice(
-            &mut engine.basis,
-            &mut engine.state,
-            engine.spec.problem.scaling(),
-        )
+        .reprice(&mut body.basis, &mut body.state, &body.scaling)
         .unwrap();
 
     let var = slot::Var::from(wide);
-    assert!(!engine.state.partition().is_basic(var).unwrap());
-    let original_d = engine.state.price().reduced(var).unwrap();
+    assert!(!engine.body.state.partition().is_basic(var).unwrap());
+    let original_d = engine.body.state.price().reduced(var).unwrap();
 
     // Shift +1e-6, -1e-6, +1e-6: absorbed into `working == base`, and listed once.
-    engine.state.set_reduced(var, -1e-6).unwrap();
-    let _ = engine.state.shift_to_zero(var).unwrap();
-    engine.state.set_reduced(var, 1e-6).unwrap();
-    let _ = engine.state.shift_to_zero(var).unwrap();
-    engine.state.set_reduced(var, -1e-6).unwrap();
-    let _ = engine.state.shift_to_zero(var).unwrap();
-    assert_eq!(engine.state.costs().altered_count(), 1);
+    engine.body.state.set_reduced(var, -1e-6).unwrap();
+    let _ = engine.body.state.shift_to_zero(var).unwrap();
+    engine.body.state.set_reduced(var, 1e-6).unwrap();
+    let _ = engine.body.state.shift_to_zero(var).unwrap();
+    engine.body.state.set_reduced(var, -1e-6).unwrap();
+    let _ = engine.body.state.shift_to_zero(var).unwrap();
+    assert_eq!(engine.body.state.costs().altered_count(), 1);
 
+    let body = &mut *engine.body;
     // Simulate a mid-solve `Recompute::duals` reading `working` (which absorbed the 1e-6 shift).
-    engine
-        .basis
-        .reprice(&mut engine.state, engine.spec.problem.scaling())
-        .unwrap();
+    body.basis.reprice(&mut body.state, &body.scaling).unwrap();
     assert_eq!(
-        engine.state.price().reduced(var).unwrap().to_bits(),
+        engine.body.state.price().reduced(var).unwrap().to_bits(),
         original_d.to_bits()
     );
 
-    let mut reference_state = engine.state.clone();
+    let mut reference_state = engine.body.state.clone();
     let mut reference_basis = engine.shared_basis().clone();
     reference_state.restore_costs();
     reference_basis
-        .reprice(&mut reference_state, engine.spec.problem.scaling())
+        .reprice(&mut reference_state, &engine.body.scaling)
         .unwrap();
 
+    let body = &mut *engine.body;
     assert_eq!(
-        engine
-            .basis
-            .restore_carried(&mut engine.state, engine.spec.problem.scaling())
+        body.basis
+            .restore_carried(&mut body.state, &body.scaling)
             .unwrap(),
         shared_basis::verify::Restored::Carried
     );
     assert_eq!(
-        engine.state.price().reduced(var).unwrap().to_bits(),
+        engine.body.state.price().reduced(var).unwrap().to_bits(),
         reference_state.price().reduced(var).unwrap().to_bits()
     );
 }
@@ -938,17 +953,17 @@ fn level_switch_prices_once_without_duplicate_reprice_in_start() {
     );
 
     let before_start = engine.counters();
-    engine
-        .engines
+    let body = &mut *engine.body;
+    body.engines
         .dual_mut()
-        .begin(&mut engine.basis, BUDGET.pivots, None);
-    engine
-        .engines
+        .begin(&mut body.basis, BUDGET.pivots, None);
+    let body = &mut *engine.body;
+    body.engines
         .dual_mut()
         .start(
-            &mut engine.basis,
-            &mut engine.state,
-            engine.spec.problem.scaling(),
+            &mut body.basis,
+            &mut body.state,
+            &body.scaling,
             &mut engine.stats.counters,
             None,
             &mut milp_core::clock::DetClock::new(
@@ -1011,9 +1026,9 @@ fn full_acceptance_after_altered_costs_skips_redundant_primal_when_no_nonbasic_f
     let nonbasic = columns
         .iter()
         .map(|&column| slot::Var::from(column))
-        .find(|&var| !engine.state.partition().is_basic(var).unwrap())
+        .find(|&var| !engine.body.state.partition().is_basic(var).unwrap())
         .unwrap();
-    let sign = match engine.state.partition().status(nonbasic).unwrap() {
+    let sign = match engine.body.state.partition().status(nonbasic).unwrap() {
         partition::Status::Lower => 1.0,
         partition::Status::Upper => -1.0,
         partition::Status::Basic(_) => unreachable!(),
@@ -1023,6 +1038,7 @@ fn full_acceptance_after_altered_costs_skips_redundant_primal_when_no_nonbasic_f
         .copied()
         .find(|&column| {
             engine
+                .body
                 .state
                 .partition()
                 .is_basic(slot::Var::from(column))
@@ -1030,7 +1046,7 @@ fn full_acceptance_after_altered_costs_skips_redundant_primal_when_no_nonbasic_f
         })
         .unwrap();
     let _ = engine.tighten(basic, bound::Side::Upper, 0).unwrap();
-    engine.state.perturb(nonbasic, sign * 1e-6).unwrap();
+    engine.body.state.perturb(nonbasic, sign * 1e-6).unwrap();
 
     let before = engine.counters();
     let warm = exact_outcome(&mut engine, request(None));

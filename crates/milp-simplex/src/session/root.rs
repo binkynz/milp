@@ -814,7 +814,7 @@ mod tests {
             .unwrap();
         let (b, _) = b.objective(fixture::terms([(x, 1)])).unwrap();
         let mut sess = session::Session::new(Arc::new(b.build()), policy::SimplexPolicy::default());
-        let obj_id = sess.state.costs().objective();
+        let obj_id = sess.body.state.costs().objective();
         sess.proofs.root.found = Some(super::CachedInterior {
             objective: obj_id,
             result: Err(shift::Declined::Unverified),

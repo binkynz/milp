@@ -902,6 +902,7 @@ fn snapshot_and_restore_preserve_crossover_arms_and_statistics() {
 
     let mut barred = session::Session::new(Arc::clone(&model), adaptive);
     barred
+        .body
         .engines
         .dual_mut()
         .pricing_mut()

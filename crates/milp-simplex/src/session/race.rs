@@ -3,8 +3,8 @@
 //! The simplex works alone until it has spent enough to pay for analysing the normal equations,
 //! and on until it has spent what the analysis expects of the barrier. Then the barrier starts,
 //! catches up, and both arms advance to a shared horizon, one epoch at a time, each on a clock of
-//! its own. If the pace of its pivots says that the simplex has much more than that ahead of it,
-//! the barrier starts at once, and the simplex works on more slowly while the barrier catches up.
+//! its own. If the price of its pivots says that the simplex has much more than that ahead of it,
+//! the barrier starts at once, and the simplex waits until it is overdue or gives up.
 //! The first arm to finish by the horizon wins, ties going to the simplex; a finish beyond the
 //! horizon waits until the horizon passes it, so the winner does not depend on the order or the
 //! threads the arms ran on.
@@ -62,6 +62,8 @@ pub(super) struct Lanes {
     execution: exec::Execution,
     paused: Option<Box<Race>>,
     report: Option<Report>,
+    // Whether the barrier reached where the last solve ended.
+    landed: bool,
 }
 
 impl Default for Lanes {
@@ -70,11 +72,21 @@ impl Default for Lanes {
             execution: exec::Execution::Inline,
             paused: None,
             report: None,
+            landed: false,
         }
     }
 }
 
 impl Lanes {
+    /// Whether the last solve ended at a vertex of the barrier's.
+    pub(super) fn landed(&self) -> bool {
+        self.landed
+    }
+
+    pub(super) fn set_landed(&mut self, landed: bool) {
+        self.landed = landed;
+    }
+
     /// Where the engines of a session whose own mark is `marked` go on from: a paused race keeps
     /// the session `Continuing` even if its simplex arm has ended or never started.
     pub(super) fn continuation(&self, marked: driver::Continuation) -> driver::Continuation {
@@ -108,12 +120,12 @@ enum Stage {
         until: u64,
         plan: Option<Box<stepper::Plan>>,
     },
-    // The barrier is priced and starts once the simplex has worked this much. With a pace, the
-    // simplex works on while the barrier catches up.
+    // The barrier is priced and starts once the simplex has worked this much, to be that far ahead
+    // before the simplex goes on.
     Priced {
         analysed: Box<stepper::Analysed>,
         until: u64,
-        pace: Option<u32>,
+        lead: u64,
     },
     Racing(Box<epoch::Heat>),
 }
@@ -162,6 +174,7 @@ impl Race {
         let marked = session.history.continuation;
         let own = session.lanes.continuation(marked);
         let paused = session.lanes.paused.take();
+        session.lanes.landed = false;
         if marked == driver::Continuation::Continuing {
             session.history.continuation = own;
             return paused;
@@ -308,8 +321,8 @@ impl Race {
                     }
                 }
                 Stage::Solo { until, plan } => self.price(session, until, plan, frame)?,
-                Stage::Priced { analysed, pace, .. } => {
-                    self.start(session, *analysed, pace, frame)?
+                Stage::Priced { analysed, lead, .. } => {
+                    self.start(session, *analysed, lead, frame)?
                 }
                 Stage::Racing(heat) => {
                     let (before, _) = heat.spent();
@@ -353,7 +366,7 @@ impl Race {
         &self,
         session: &session::Session,
         analysed: stepper::Analysed,
-        pace: Option<u32>,
+        lead: u64,
         frame: &mut clock::ClockFrame<'_>,
     ) -> Result<Stage, solve::Error> {
         let clock = frame.clock_mut();
@@ -366,7 +379,7 @@ impl Race {
                 return Ok(Stage::Priced {
                     analysed,
                     until: self.report.simplex_sub_ticks.saturating_add(lost),
-                    pace,
+                    lead,
                 });
             }
         };
@@ -374,7 +387,7 @@ impl Race {
         let barrier = arm::Arm::new(stepper, step, (model, session.spec.settings));
         let expected = step.saturating_mul(u64::from(self.budget.steps));
         let quantum = expected / u64::from(self.budget.epochs.max(1));
-        let course = epoch::Course::new(self.report.simplex_sub_ticks, pace);
+        let course = epoch::Course::new(self.report.simplex_sub_ticks, lead);
 
         Ok(Stage::Racing(Box::new(epoch::Heat::new(
             course,
@@ -387,6 +400,10 @@ impl Race {
     // have.
     fn forecast(&self, session: &session::Session, early: policy::EarlyStart) -> Grant {
         let model = session.model();
+        let full = u64::from(model.columns()).saturating_mul(u64::from(early.column_nonzeros));
+        if model.nonzeros() < full {
+            return Grant::NONE;
+        }
         let made = session.stats.counters.pivots.saturating_sub(self.pivots);
         let expected =
             u64::from(model.rows().min(model.columns())).saturating_mul(u64::from(early.pivots));
@@ -420,12 +437,8 @@ impl Race {
             step: doubled / u64::from(self.budget.steps.max(1)),
             analysis: (self.budget.analysis_share * self.report.simplex_sub_ticks as f64) as u64,
         };
-        let early = self
-            .budget
-            .early
-            .map(|early| (self.forecast(session, early), early.pace));
-        let grants = [Some(due), early.map(|(grant, _)| grant)];
-        for grant in grants.into_iter().flatten() {
+        let early = self.budget.early.map(|early| self.forecast(session, early));
+        for grant in [Some(due), early].into_iter().flatten() {
             let allowance = grant.analysis.saturating_sub(self.analysis);
             if allowance == 0 || passes > grant.step {
                 continue;
@@ -443,17 +456,18 @@ impl Race {
                     self.report.factor_operations = Some(analysed.factor_operations());
                     let step = analysed.step_sub_ticks(weights);
                     let due = step.saturating_mul(u64::from(self.budget.steps));
-                    // Once the simplex has worked as long as the barrier may take, it stands still.
-                    let pace = early
-                        .filter(|(grant, _)| {
-                            step <= grant.step && self.report.simplex_sub_ticks < due
-                        })
-                        .map(|(_, pace)| pace);
+                    // Once the simplex has worked as long as the barrier may take, it owes no lead.
+                    let leads = early.is_some_and(|early| step <= early.step)
+                        && self.report.simplex_sub_ticks < due;
 
                     return Ok(Stage::Priced {
                         analysed: Box::new(analysed),
-                        until: if pace.is_some() { until } else { due },
-                        pace,
+                        until: if leads { until } else { due },
+                        lead: if leads {
+                            due.saturating_sub(self.report.simplex_sub_ticks)
+                        } else {
+                            0
+                        },
                     });
                 }
                 stepper::Analysis::Expired(rest) => {
@@ -479,6 +493,13 @@ impl Race {
 struct Grant {
     step: u64,
     analysis: u64,
+}
+
+impl Grant {
+    const NONE: Grant = Grant {
+        step: 0,
+        analysis: 0,
+    };
 }
 
 // Goes on with the analysis of `plan`, or poses the model first.
@@ -522,9 +543,7 @@ fn adopt(session: &mut session::Session, settled: session::Session) {
     session.preserve_trace_path(|session| {
         session.stats.diagnostics.absorb(&settled.stats.diagnostics);
     });
-    session.state = settled.state;
-    session.basis = settled.basis;
-    session.engines = settled.engines;
+    session.body = settled.body;
     session.last_engine = settled.last_engine;
     session.proofs.proof = settled.proofs.proof;
     // What it was proved against is numbered by the other session.
@@ -532,6 +551,7 @@ fn adopt(session: &mut session::Session, settled: session::Session) {
     session.history.hot.forget();
     session.history.continuation = driver::Continuation::Fresh;
     session.conclude(settled.history.optimum);
+    session.lanes.landed = true;
 }
 
 // `request` with the pivots the session has made since `before` taken off, and no bound until the

@@ -43,27 +43,31 @@ pub struct RaceBudget {
 
 /// A start of the barrier on the forecast that the simplex has a long way to go.
 ///
-/// The forecast multiplies what a pivot has taken so far by the pivots a solve typically makes.
+/// The forecast multiplies what a pivot has taken so far by the pivots a solve may make. The
+/// simplex then waits until the barrier has worked as long as [`RaceBudget::steps`] expects of it
+/// or has given up, and works beside it from there, so a wrong forecast costs at most a fixed
+/// multiple of one barrier step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EarlyStart {
-    /// Pivots the simplex is expected to make per row or per column, whichever are fewer.
+    /// Least mean nonzeros per column. Pivots on sparser columns are too cheap to forecast from
+    /// the first of them.
+    pub column_nonzeros: u32,
+    /// Pivots the simplex may make per row or per column, whichever are fewer, at the cost of the
+    /// first ones.
     pub pivots: u32,
     /// Estimated barrier steps the simplex must be expected to have left.
     pub steps: u32,
     /// Largest share of the forecast that posing and analysing may take in all.
     pub analysis_share: f64,
-    /// How many times as fast as the simplex the barrier works until it has caught up, so that a
-    /// wrong forecast costs little when the simplex ends soon; `0` counts as `1`.
-    pub pace: u32,
 }
 
 impl Default for EarlyStart {
     fn default() -> EarlyStart {
         EarlyStart {
-            pivots: 2,
+            column_nonzeros: 8,
+            pivots: 4,
             steps: 48,
             analysis_share: 0.075,
-            pace: 2,
         }
     }
 }
@@ -76,7 +80,7 @@ impl Default for RaceBudget {
             analysis_share: 0.05,
             steps: 64,
             epochs: 16,
-            early: None,
+            early: Some(EarlyStart::default()),
         }
     }
 }

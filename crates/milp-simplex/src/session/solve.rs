@@ -36,7 +36,7 @@ impl super::Session {
 
         Ok(proof::Verification::farkas(
             self.model(),
-            &self.state,
+            &self.body.state,
             farkas.multipliers(),
         )?)
     }
@@ -86,7 +86,7 @@ impl super::Session {
             cert.binding(),
             self.model(),
             self.scaling(),
-            &self.state,
+            &self.body.state,
         )
     }
 
@@ -101,7 +101,7 @@ impl super::Session {
 
         Ok(proof::Verification::farkas_guarded(
             self.model(),
-            &self.state,
+            &self.body.state,
             farkas.multipliers(),
             clock,
         )?)
@@ -135,7 +135,7 @@ impl super::Session {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<solve::Outcome<'_>, solve::Error> {
-        if let Some(err) = self.history.init_fault {
+        if let Some(err) = self.body.fault {
             return Err(solve::Error::Invariant(err));
         }
         match race::Race::enter(self, &request) {
@@ -212,8 +212,8 @@ impl super::Session {
 
         let binding = cert::Binding::new(self.history.trail.mark(), self.history.version);
         let current = self.proofs.proof.current_with_clock(
-            (self.spec.problem.model(), self.spec.problem.scaling()),
-            &self.state,
+            (self.spec.problem.model(), &self.body.scaling),
+            &self.body.state,
             binding,
             &mut self.stats.counters,
             correction,
@@ -253,12 +253,12 @@ impl super::Session {
     ) -> Result<Option<bound::Safe>, solve::Error> {
         self.proofs.root.forget();
         let binding = self.binding();
-        let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
+        let (model, scaling) = (self.spec.problem.model(), &self.body.scaling);
         let evaluated = match self.last_optimum() {
             shared_basis::Optimum::Factored => {
                 self.proofs
                     .proof
-                    .optimum_with_clock(model, scaling, &self.state, clock)?
+                    .optimum_with_clock(model, scaling, &self.body.state, clock)?
             }
             shared_basis::Optimum::Stopped | shared_basis::Optimum::Troubled => {
                 self.proofs.proof.last(binding)
@@ -271,7 +271,7 @@ impl super::Session {
 
         let value = self.proofs.root.bound(
             evaluated,
-            (model, scaling, &self.state),
+            (model, scaling, &self.body.state),
             (cap, binding),
             (&mut self.stats.counters, &mut self.stats.diagnostics),
             clock,
@@ -327,8 +327,8 @@ impl super::Session {
         deferred: &bound::deferred::Deferred,
     ) -> Result<Option<bound::Safe>, solve::Error> {
         let (reading, effort) = deferred.evaluate(
-            (self.spec.problem.model(), self.spec.problem.scaling()),
-            &self.state,
+            (self.spec.problem.model(), &self.body.scaling),
+            &self.body.state,
             &self.history.trail,
             self.history.version,
         )?;
@@ -394,8 +394,8 @@ impl super::Session {
     ) -> Option<(bound::Safe, Option<correction::Correction>)> {
         let bound = proof::Proof::duals(
             self.spec.problem.model(),
-            self.spec.problem.scaling(),
-            &self.state,
+            &self.body.scaling,
+            &self.body.state,
             duals,
             &mut self.stats.counters,
         );
@@ -417,8 +417,8 @@ impl super::Session {
             shared_basis::Optimum::Factored | shared_basis::Optimum::Lost => None,
         };
         bound::deferred::Deferred::capture(
-            (self.spec.problem.model(), self.spec.problem.scaling()),
-            &self.state,
+            (self.spec.problem.model(), &self.body.scaling),
+            &self.body.state,
             &self.history.trail,
             since,
             (binding, held),

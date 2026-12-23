@@ -67,9 +67,9 @@ fn same(ours: f64, theirs: f64) {
 
 // x_B, the residuals and d as carried, against a recomputation from scratch.
 fn audited(engine: &mut session::Session) {
-    let (state, scaling) = (&engine.state, engine.spec.problem.scaling());
+    let body = &mut *engine.body;
 
-    engine.basis.audit(state, scaling).unwrap();
+    body.basis.audit(&body.state, &body.scaling).unwrap();
 }
 
 // A child one bound away from a checked optimum: y and d stand, x_B follows the moved column
@@ -220,29 +220,37 @@ fn accepted_again(drift: f64, error: f64) -> u64 {
     let basic = columns
         .iter()
         .copied()
-        .find(|&column| engine.state.partition().is_basic(column.into()).unwrap())
+        .find(|&column| {
+            engine
+                .body
+                .state
+                .partition()
+                .is_basic(column.into())
+                .unwrap()
+        })
         .unwrap();
-    engine.state.perturb(basic.into(), 1e-3).unwrap();
+    engine.body.state.perturb(basic.into(), 1e-3).unwrap();
     let mut basics = scattered::Scattered::new(engine.model().rows());
-    for (position, var) in engine.state.partition().positions() {
+    for (position, var) in engine.body.state.partition().positions() {
         let by = if var == basic.into() { drift } else { 0.0 };
-        let value = engine.state.primal().value(var).unwrap() + by;
+        let value = engine.body.state.primal().value(var).unwrap() + by;
         basics
             .add(position, value, scattered::Mode::Sparse)
             .unwrap();
     }
-    engine.state.load_basics(&basics).unwrap();
+    engine.body.state.load_basics(&basics).unwrap();
     let inverse = engine.shared_basis_mut().inverse_mut();
     inverse.corrupt(1.0 + error).unwrap();
     let before = engine.counters();
 
-    let dual = engine.engines.dual_mut();
-    dual.begin(&mut engine.basis, BUDGET.pivots, None);
+    let body = &mut *engine.body;
+    let dual = body.engines.dual_mut();
+    dual.begin(&mut body.basis, BUDGET.pivots, None);
     let exit = dual
         .iterate(
-            &mut engine.basis,
-            &mut engine.state,
-            engine.spec.problem.scaling(),
+            &mut body.basis,
+            &mut body.state,
+            &body.scaling,
             &mut engine.stats.counters,
             None,
             &mut milp_core::clock::DetClock::new(
@@ -281,17 +289,17 @@ fn a_solve_from_a_checked_optimum_starts_unperturbed() {
     };
 
     let _ = engine.tighten(column, bound::Side::Upper, 0).unwrap();
-    engine
-        .engines
+    let body = &mut *engine.body;
+    body.engines
         .dual_mut()
-        .begin(&mut engine.basis, BUDGET.pivots, None);
-    engine
-        .engines
+        .begin(&mut body.basis, BUDGET.pivots, None);
+    let body = &mut *engine.body;
+    body.engines
         .dual_mut()
         .start(
-            &mut engine.basis,
-            &mut engine.state,
-            engine.spec.problem.scaling(),
+            &mut body.basis,
+            &mut body.state,
+            &body.scaling,
             &mut engine.stats.counters,
             None,
             &mut milp_core::clock::DetClock::new(
@@ -301,8 +309,8 @@ fn a_solve_from_a_checked_optimum_starts_unperturbed() {
         )
         .unwrap();
 
-    assert!(!engine.state.costs().altered());
-    assert!(!engine.state.costs().differs());
+    assert!(!engine.body.state.costs().altered());
+    assert!(!engine.body.state.costs().differs());
 }
 
 // Twenty blocks x_i + z_i + z_(i−1) ≤ 1 and x_i − w_i ≤ 1, x_i at cost −1 beside z_i at cost
@@ -410,7 +418,7 @@ fn a_retry_cut_into_chunks_pivots_as_one_solve() {
     assert_eq!(unsolved, 0);
     let (engine, _, _) = hiding(COST, policy::SimplexPolicy::default());
     let pass = engine.model().pass().count();
-    let vars = u64::from(engine.state.partition().vars());
+    let vars = u64::from(engine.body.state.partition().vars());
     let rows = u64::from(engine.model().rows());
     // Leaving rescales the costs and scales y and d; going back does both again.
     let boundary = 2 * (vars + rows + vars);

@@ -3,7 +3,7 @@
 use crate::basis as shared_basis;
 use crate::bound::proof;
 use crate::policy;
-use crate::session::{self, driver, engine, hold, snapshot, trail};
+use crate::session::{self, driver, hold, snapshot, trail};
 use crate::state;
 
 impl session::Session {
@@ -16,8 +16,8 @@ impl session::Session {
         };
         snapshot::Snapshot::capture(
             self.model(),
-            self.state.partition(),
-            self.engines.dual().pricing(),
+            self.body.state.partition(),
+            self.body.engines.dual().pricing(),
             weights,
         )
     }
@@ -40,45 +40,45 @@ impl session::Session {
     ) -> Result<(), snapshot::Error> {
         self.history.continuation = driver::Continuation::Fresh;
         self.conclude(shared_basis::Optimum::Lost);
-        self.state.placement().restore(partition)?;
-        self.engines.dual_mut().load(
-            &mut self.basis,
-            &mut self.state,
-            self.spec.problem.scaling(),
+        let body = &mut *self.body;
+        body.state.placement().restore(partition)?;
+        body.engines.dual_mut().load(
+            &mut body.basis,
+            &mut body.state,
+            &body.scaling,
             &mut self.stats.counters,
             weights,
         )?;
-        self.engines
-            .invalidate_non_dual(self.spec.problem.scaling());
+        body.invalidate_non_dual();
         self.history.warm_loaded = true;
         // The restore rewrote the partition, the nonbasic values and activity, and x; the load
         // reset the pricing's weights.
         let common = [
-            self.state.partition().footprint(),
-            self.state.nonbasic().footprint(),
-            self.state.primal().footprint(),
+            self.body.state.partition().footprint(),
+            self.body.state.nonbasic().footprint(),
+            self.body.state.primal().footprint(),
         ]
         .into_iter()
         .fold(0, u64::saturating_add);
         let restored = match self.spec.settings.dispatch.method {
             policy::Method::Dual => {
-                common.saturating_add(self.engines.dual().pricing().footprint())
+                common.saturating_add(self.body.engines.dual().pricing().footprint())
             }
-            policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
+            policy::Method::Primal => common.saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Sifting => common
-                .saturating_add(self.engines.dual().pricing().footprint())
-                .saturating_add(self.engines.primal_footprint()),
+                .saturating_add(self.body.engines.dual().pricing().footprint())
+                .saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Auto => {
                 if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
-                    common.saturating_add(self.engines.dual().pricing().footprint())
+                    common.saturating_add(self.body.engines.dual().pricing().footprint())
                 } else {
                     common
-                        .saturating_add(self.engines.dual().pricing().footprint())
-                        .saturating_add(self.engines.primal_footprint())
+                        .saturating_add(self.body.engines.dual().pricing().footprint())
+                        .saturating_add(self.body.engines.primal_footprint())
                 }
             }
         };
-        self.basis.owe_copied(restored);
+        self.body.basis.owe_copied(restored);
         self.tally();
         Ok(())
     }
@@ -99,8 +99,8 @@ impl session::Session {
         let partition = snapshot.partition(self.spec.problem.model())?;
         let state = state::State::renewed(
             self.spec.problem.model(),
-            self.spec.problem.scaling(),
-            &self.state,
+            &self.body.scaling,
+            &self.body.state,
         )?;
         self.tally();
 
@@ -111,40 +111,39 @@ impl session::Session {
                 .diagnostics
                 .absorb(&session.proofs.proof.tallied());
         });
-        let scaling = self.spec.problem.scaling();
-        self.state = state;
-        self.basis = shared_basis::Basis::new(scaling, self.spec.settings);
-        self.engines = engine::EngineBank::new(scaling, self.spec.settings);
+        self.body.state = state;
+        self.body.refresh(self.spec.settings);
         self.last_engine = super::ActiveEngine::default();
         *self.proofs.proof = proof::Proof::new();
         self.history.hot.forget();
         self.history.continuation = driver::Continuation::Fresh;
         self.history.optimum = shared_basis::Optimum::Lost;
         self.history.warm_loaded = false;
-        self.history.init_fault = None;
+        self.body.fault = None;
         // The renewed iterate and the fresh basis were built entry by entry, owed with the
         // load's own restore to the next solve.
         let common = self
+            .body
             .state
             .footprint()
-            .saturating_add(self.basis.footprint());
+            .saturating_add(self.body.basis.footprint());
         let built = match self.spec.settings.dispatch.method {
-            policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
-            policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
+            policy::Method::Dual => common.saturating_add(self.body.engines.dual().footprint()),
+            policy::Method::Primal => common.saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Sifting => common
-                .saturating_add(self.engines.dual().footprint())
-                .saturating_add(self.engines.primal_footprint()),
+                .saturating_add(self.body.engines.dual().footprint())
+                .saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Auto => {
                 if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
-                    common.saturating_add(self.engines.dual().footprint())
+                    common.saturating_add(self.body.engines.dual().footprint())
                 } else {
                     common
-                        .saturating_add(self.engines.dual().footprint())
-                        .saturating_add(self.engines.primal_footprint())
+                        .saturating_add(self.body.engines.dual().footprint())
+                        .saturating_add(self.body.engines.primal_footprint())
                 }
             }
         };
-        self.basis.owe_copied(built);
+        self.body.basis.owe_copied(built);
         self.undo(mark)?;
         self.load_partition(partition, snapshot.weights())?;
         Ok(())
@@ -153,22 +152,23 @@ impl session::Session {
     /// Entries a [`Self::hold`] of the current state copies.
     pub fn hold_footprint(&self) -> u64 {
         let common = self
+            .body
             .state
             .footprint()
-            .saturating_add(self.basis.footprint());
+            .saturating_add(self.body.basis.footprint());
         match self.spec.settings.dispatch.method {
-            policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
-            policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
+            policy::Method::Dual => common.saturating_add(self.body.engines.dual().footprint()),
+            policy::Method::Primal => common.saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Sifting => common
-                .saturating_add(self.engines.dual().footprint())
-                .saturating_add(self.engines.primal_footprint()),
+                .saturating_add(self.body.engines.dual().footprint())
+                .saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Auto => {
                 if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
-                    common.saturating_add(self.engines.dual().footprint())
+                    common.saturating_add(self.body.engines.dual().footprint())
                 } else {
                     common
-                        .saturating_add(self.engines.dual().footprint())
-                        .saturating_add(self.engines.primal_footprint())
+                        .saturating_add(self.body.engines.dual().footprint())
+                        .saturating_add(self.body.engines.primal_footprint())
                 }
             }
         }
@@ -177,22 +177,23 @@ impl session::Session {
     /// Entries a [`Self::resume`] to a hold of the current state copies.
     pub fn resume_footprint(&self) -> u64 {
         let common = self
+            .body
             .state
-            .resumed_footprint(&self.state)
-            .saturating_add(self.basis.footprint());
+            .resumed_footprint(&self.body.state)
+            .saturating_add(self.body.basis.footprint());
         match self.spec.settings.dispatch.method {
-            policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
-            policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
+            policy::Method::Dual => common.saturating_add(self.body.engines.dual().footprint()),
+            policy::Method::Primal => common.saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Sifting => common
-                .saturating_add(self.engines.dual().footprint())
-                .saturating_add(self.engines.primal_footprint()),
+                .saturating_add(self.body.engines.dual().footprint())
+                .saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Auto => {
                 if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
-                    common.saturating_add(self.engines.dual().footprint())
+                    common.saturating_add(self.body.engines.dual().footprint())
                 } else {
                     common
-                        .saturating_add(self.engines.dual().footprint())
-                        .saturating_add(self.engines.primal_footprint())
+                        .saturating_add(self.body.engines.dual().footprint())
+                        .saturating_add(self.body.engines.primal_footprint())
                 }
             }
         }
@@ -207,12 +208,12 @@ impl session::Session {
         let hold = self.history.hot.hold(
             self.history.trail.mark(),
             self.spec.settings,
-            &self.state,
-            &self.basis,
-            &self.engines,
+            &self.body.state,
+            &self.body.basis,
+            &self.body.engines,
             (self.effective_last_engine(), self.history.optimum),
         );
-        self.basis.owe_copied(copied);
+        self.body.basis.owe_copied(copied);
         hold
     }
 
@@ -230,6 +231,7 @@ impl session::Session {
 
         self.history.continuation = driver::Continuation::Fresh;
         let common = self
+            .body
             .state
             .resumed_hold_footprint(saved.state())
             .saturating_add(saved.basis().footprint());
@@ -252,10 +254,11 @@ impl session::Session {
                 }
             }
         };
-        self.state.resume_hold(saved.state())?;
-        self.basis.resume_hold(saved.basis());
-        self.engines.resume_from(
-            self.spec.problem.scaling(),
+        self.body.state.resume_hold(saved.state())?;
+        self.body.basis.resume_hold(saved.basis());
+        let body = &mut *self.body;
+        body.engines.resume_from(
+            &body.scaling,
             self.spec.settings,
             saved.dual(),
             saved.primal(),
@@ -268,7 +271,7 @@ impl session::Session {
         if saved.optimum() == shared_basis::Optimum::Factored {
             self.proofs.proof.settle(&mut self.stats.counters);
         }
-        self.basis.owe_copied(copied);
+        self.body.basis.owe_copied(copied);
         Ok(())
     }
 }

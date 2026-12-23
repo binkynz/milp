@@ -1,13 +1,13 @@
 //! Session policy reconfiguration, primal refinement, and polish ladder transitions.
 
-use std::sync::Arc;
+use std::sync::LazyLock;
 
 use milp_core::clock;
 
 use crate::basis as shared_basis;
 use crate::bound::proof;
-use crate::session::{self, driver, engine, snapshot};
-use crate::{policy, state};
+use crate::session::{self, driver, snapshot};
+use crate::{policy, scale, state};
 
 impl session::Session {
     /// Updates the perturbation [`policy::Raise`] rule for subsequent solves and any
@@ -27,7 +27,7 @@ impl session::Session {
             },
             ..self.spec.settings
         };
-        self.engines.dual_mut().set_raise(raise);
+        self.body.engines.dual_mut().set_raise(raise);
         self.history.continuation = driver::Continuation::Fresh;
     }
 
@@ -46,8 +46,8 @@ impl session::Session {
             },
             ..self.spec.settings
         };
-        self.basis.set_tolerances(self.spec.settings);
-        if let Some(primal) = &mut self.engines.primal {
+        self.body.basis.set_tolerances(self.spec.settings);
+        if let Some(primal) = &mut self.body.engines.primal {
             primal.set_perturbation(self.spec.settings.perturbation);
         }
         self.history.hot.forget();
@@ -75,31 +75,28 @@ impl session::Session {
         };
         let cold = self.stats.counters.solves == 0
             && self.history.continuation == driver::Continuation::Fresh
-            && self.basis.inverse().status() == shared_basis::inverse::Status::Unfactored;
+            && LazyLock::get(&self.body).is_none_or(|body| {
+                body.basis.inverse().status() == shared_basis::inverse::Status::Unfactored
+            });
         let saved_snap = (!cold).then(|| self.basis(snapshot::Weights::Drop));
-        let problem = session::Problem::new(
-            Arc::clone(&self.spec.problem.model),
-            mode,
-            next.scaling.equilibration,
-        );
+        let scaling = scale::Scaling::of(self.spec.problem.model(), next.scaling);
         let crash_mode = if cold {
             next.dispatch.crash
         } else {
             policy::Crash::Off
         };
-        let replaced = session::Spec {
-            problem: std::mem::replace(&mut self.spec.problem, problem),
-            settings: self.spec.settings,
-        };
+        let settings = self.spec.settings;
+        let replaced = self.exchange_scaling((mode, scaling));
         let rebuilt = self
             .rebuild_polish_session(next, crash_mode, true)
             .map_err(snapshot::Error::from)
             .and_then(|()| saved_snap.map_or(Ok(()), |snap| self.load(&snap)));
         if let Err(err) = rebuilt {
             // The iterate may already be the new scaling's.
-            self.spec = replaced;
+            let _ = self.exchange_scaling(replaced);
+            self.spec.settings = settings;
             if let snapshot::Error::Invariant(fault) = err {
-                self.history.init_fault = Some(fault);
+                self.body.fault = Some(fault);
             }
         }
         rebuilt
@@ -129,18 +126,18 @@ impl session::Session {
         &mut self,
         clock: &mut clock::DetClock,
     ) -> Result<bool, session::InvariantError> {
-        if self.basis.inverse().status() != shared_basis::inverse::Status::Factored {
+        if self.body.basis.inverse().status() != shared_basis::inverse::Status::Factored {
             return Ok(false);
         }
-        self.basis
-            .refine_primals(self.spec.problem.scaling(), &mut self.state)?;
-        self.engines.dual_mut().invalidate_pricing();
+        let body = &mut *self.body;
+        body.basis.refine_primals(&body.scaling, &mut body.state)?;
+        self.body.engines.dual_mut().invalidate_pricing();
         self.flush_basis_touched_to_clock(clock);
         Ok(true)
     }
 
     fn flush_basis_touched_to_clock(&mut self, clock: &mut clock::DetClock) {
-        let touched = self.basis.take_touched();
+        let touched = self.body.basis.take_touched();
         let ops = touched.solves().saturating_add(touched.passes.recomputed);
         if ops > 0 {
             clock.record(clock::CounterFamily::Engine, ops);
@@ -153,8 +150,13 @@ impl session::Session {
     pub fn begin_polish(&self) -> super::PolishBackup {
         super::PolishBackup {
             base_policy: self.spec.settings,
-            saved_problem: None,
+            saved_scaling: None,
             init_snap: self.basis(snapshot::Weights::Keep),
+            origin: if self.lanes.landed() && self.is_optimal() {
+                super::Origin::Barrier
+            } else {
+                super::Origin::Simplex
+            },
         }
     }
 
@@ -167,32 +169,35 @@ impl session::Session {
         backup: &mut super::PolishBackup,
         source: super::PolishBasisSource,
     ) -> Result<(), snapshot::Error> {
+        if source == super::PolishBasisSource::RestoreInitial {
+            if backup.origin == super::Origin::Barrier {
+                self.restart(backup)?;
+                backup.origin = super::Origin::Restarted;
+                return Ok(());
+            }
+            self.keep_restarted(backup);
+        }
         let next = polish.apply(backup.base_policy);
         let scaling_changed = next.scaling.mode != self.spec.problem.mode;
         let cold = polish.start() == policy::PolishStart::Cold;
 
         if !cold && !scaling_changed {
             if source == super::PolishBasisSource::RestoreInitial {
-                if self.state.costs().altered() {
-                    self.state.restore_costs();
+                if self.body.state.costs().altered() {
+                    self.body.state.restore_costs();
                 }
                 self.load(&backup.init_snap)?;
-            } else if self.state.costs().altered()
+            } else if self.body.state.costs().altered()
                 && next.perturbation.mode == policy::Perturbation::Off
             {
-                self.state.restore_costs();
-                self.engines.dual_mut().reprice(
-                    &mut self.basis,
-                    &mut self.state,
-                    self.spec.problem.scaling(),
-                )?;
-                self.basis.distrust_for_load();
+                self.body.state.restore_costs();
+                self.body.reprice()?;
+                self.body.basis.distrust_for_load();
             } else {
-                self.basis.distrust_for_load();
+                self.body.basis.distrust_for_load();
             }
             self.spec.settings = next;
-            self.basis.set_tolerances(next);
-            self.engines.apply_policy(self.spec.problem.scaling(), next);
+            self.body.apply_policy(next);
             self.history.continuation = driver::Continuation::Fresh;
             self.conclude(shared_basis::Optimum::Lost);
             return Ok(());
@@ -200,24 +205,18 @@ impl session::Session {
 
         let new_scaling_built = if scaling_changed {
             if backup
-                .saved_problem
+                .saved_scaling
                 .as_ref()
-                .is_some_and(|p| p.mode == next.scaling.mode)
+                .is_some_and(|&(mode, _)| mode == next.scaling.mode)
             {
-                if let Some(orig) = backup.saved_problem.take() {
-                    self.spec.problem = orig;
+                if let Some(orig) = backup.saved_scaling.take() {
+                    let _ = self.exchange_scaling(orig);
                 }
                 false
             } else {
-                let next_problem = session::Problem::new(
-                    Arc::clone(&self.spec.problem.model),
-                    next.scaling.mode,
-                    next.scaling.equilibration,
-                );
-                let prev = std::mem::replace(&mut self.spec.problem, next_problem);
-                if backup.saved_problem.is_none() {
-                    backup.saved_problem = Some(prev);
-                }
+                let scaling = scale::Scaling::of(self.spec.problem.model(), next.scaling);
+                let prev = self.exchange_scaling((next.scaling.mode, scaling));
+                backup.saved_scaling.get_or_insert(prev);
                 true
             }
         } else {
@@ -249,9 +248,10 @@ impl session::Session {
         optimal_snap: Option<&snapshot::Snapshot>,
         clock: &mut clock::DetClock,
     ) -> Result<(), snapshot::Error> {
+        self.keep_restarted(&mut backup);
         let base = backup.base_policy;
-        if let Some(orig) = backup.saved_problem.take() {
-            self.spec.problem = orig;
+        if let Some(orig) = backup.saved_scaling.take() {
+            let _ = self.exchange_scaling(orig);
             self.rebuild_polish_session(base, policy::Crash::Off, false)?;
             match optimal_snap {
                 Some(snap) => self.load(&snap.without_weights())?,
@@ -262,38 +262,65 @@ impl session::Session {
         }
 
         let target_matches_live = optimal_snap.is_some_and(|snap| {
-            self.basis.inverse().status() == shared_basis::inverse::Status::Factored
+            self.body.basis.inverse().status() == shared_basis::inverse::Status::Factored
                 && self.basis(snapshot::Weights::Drop).statuses_match(snap)
         });
         if optimal_snap.is_some() && target_matches_live {
-            if self.state.costs().altered() {
-                self.state.restore_costs();
-                self.engines.dual_mut().reprice(
-                    &mut self.basis,
-                    &mut self.state,
-                    self.spec.problem.scaling(),
-                )?;
+            if self.body.state.costs().altered() {
+                self.body.state.restore_costs();
+                self.body.reprice()?;
                 self.flush_basis_touched_to_clock(clock);
             }
             self.spec.settings = base;
-            self.basis.set_tolerances(base);
-            self.engines.apply_policy(self.spec.problem.scaling(), base);
-            self.basis.distrust_for_load();
+            self.body.apply_policy(base);
+            self.body.basis.distrust_for_load();
             self.history.continuation = driver::Continuation::Fresh;
             self.conclude(shared_basis::Optimum::Lost);
             self.settle_copies(clock);
             return Ok(());
         }
 
-        if self.state.costs().altered() {
-            self.state.restore_costs();
+        if self.body.state.costs().altered() {
+            self.body.state.restore_costs();
         }
         self.spec.settings = base;
-        self.basis.set_tolerances(base);
-        self.engines.apply_policy(self.spec.problem.scaling(), base);
+        self.body.apply_policy(base);
         self.load(optimal_snap.unwrap_or(&backup.init_snap))?;
         self.settle_copies(clock);
         Ok(())
+    }
+
+    // Back to a cold start under the pre-polish policy, for a simplex that solves without a race.
+    fn restart(&mut self, backup: &mut super::PolishBackup) -> Result<(), session::InvariantError> {
+        if let Some(orig) = backup.saved_scaling.take() {
+            let _ = self.exchange_scaling(orig);
+        }
+        let alone = policy::SimplexPolicy {
+            race: policy::RacePolicy::Off,
+            ..backup.base_policy
+        };
+        self.rebuild_polish_session(alone, alone.dispatch.crash, true)?;
+        self.history.restarted_at = self.stats.counters.solves;
+        Ok(())
+    }
+
+    // Once the simplex solved from its restart, its optimum takes the place of the barrier's.
+    fn keep_restarted(&self, backup: &mut super::PolishBackup) {
+        if backup.origin == super::Origin::Restarted && self.is_optimal() {
+            backup.init_snap = self.basis(snapshot::Weights::Keep);
+            backup.origin = super::Origin::Simplex;
+        }
+    }
+
+    // Swaps the scaled matrix and its mode for `next`; the caller rebuilds what reads them.
+    fn exchange_scaling(
+        &mut self,
+        (mode, scaling): (policy::Scaling, scale::Scaling),
+    ) -> (policy::Scaling, scale::Scaling) {
+        (
+            std::mem::replace(&mut self.spec.problem.mode, mode),
+            std::mem::replace(&mut self.body.scaling, scaling),
+        )
     }
 
     fn rebuild_polish_session(
@@ -303,11 +330,11 @@ impl session::Session {
         include_matrix_scan: bool,
     ) -> Result<(), session::InvariantError> {
         self.tally();
-        let prev_copied = self.basis.pending_copied();
+        let prev_copied = self.body.basis.pending_copied();
         self.spec.settings = next;
-        let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
+        let (model, scaling) = (self.spec.problem.model(), &self.body.scaling);
         let (mut renewed, crashed) =
-            state::State::renewed_with_crash(model, scaling, &self.state, crash)?;
+            state::State::renewed_with_crash(model, scaling, &self.body.state, crash)?;
         if matches!(
             next.dispatch.method,
             policy::Method::Primal | policy::Method::Sifting
@@ -322,13 +349,11 @@ impl session::Session {
                 .diagnostics
                 .absorb(&session.proofs.proof.tallied());
         });
-        let scaling = self.spec.problem.scaling();
-        self.state = renewed;
-        self.basis = shared_basis::Basis::new(scaling, next);
-        self.engines = engine::EngineBank::new(scaling, next);
+        self.body.state = renewed;
+        self.body.refresh(next);
         if crashed {
-            self.engines.dual_mut().mark_unweighed();
-            self.basis.mark_crashed();
+            self.body.engines.dual_mut().mark_unweighed();
+            self.body.basis.mark_crashed();
         }
         self.last_engine = session::ActiveEngine::default();
         *self.proofs.proof = proof::Proof::new();
@@ -337,34 +362,36 @@ impl session::Session {
         self.history.warm_loaded = false;
         self.conclude(shared_basis::Optimum::Lost);
         let setup_cost = self.polish_setup_footprint(include_matrix_scan || crashed);
-        self.basis
+        self.body
+            .basis
             .owe_copied(prev_copied.saturating_add(setup_cost));
         Ok(())
     }
 
     fn polish_setup_footprint(&self, include_matrix_scan: bool) -> u64 {
         let common = self
+            .body
             .state
             .footprint()
-            .saturating_add(self.basis.footprint());
+            .saturating_add(self.body.basis.footprint());
         let engine_fp = match self.spec.settings.dispatch.method {
-            policy::Method::Dual => common.saturating_add(self.engines.dual().footprint()),
-            policy::Method::Primal => common.saturating_add(self.engines.primal_footprint()),
+            policy::Method::Dual => common.saturating_add(self.body.engines.dual().footprint()),
+            policy::Method::Primal => common.saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Sifting => common
-                .saturating_add(self.engines.dual().footprint())
-                .saturating_add(self.engines.primal_footprint()),
+                .saturating_add(self.body.engines.dual().footprint())
+                .saturating_add(self.body.engines.primal_footprint()),
             policy::Method::Auto => {
                 if self.spec.settings.dispatch.warm_method == policy::WarmMethod::PreferDualOnWarm {
-                    common.saturating_add(self.engines.dual().footprint())
+                    common.saturating_add(self.body.engines.dual().footprint())
                 } else {
                     common
-                        .saturating_add(self.engines.dual().footprint())
-                        .saturating_add(self.engines.primal_footprint())
+                        .saturating_add(self.body.engines.dual().footprint())
+                        .saturating_add(self.body.engines.primal_footprint())
                 }
             }
         };
         if include_matrix_scan {
-            let scaling = self.spec.problem.scaling();
+            let scaling = &self.body.scaling;
             let vars = u64::from(scaling.structurals()).saturating_add(u64::from(scaling.rows()));
             let nnz = u64::try_from(scaling.by_column().nonzeros()).unwrap_or(u64::MAX);
             engine_fp.saturating_add(vars).saturating_add(nnz)
