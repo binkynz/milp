@@ -236,7 +236,7 @@ pub(super) fn prove_primal_feasibility(
                 ));
             }
             if let completion::CompletionStatus::OptimalExact { values } = cert_status {
-                let ctx = state::LevelContext::new(bundle, zero_level.slot(), None);
+                let ctx = state::LevelContext::new(bundle, zero_level.slot(), None)?;
                 let eval_req = candidate::EvalRequest {
                     ctx: &ctx,
                     lp_policy: &mip_policy.lp_bridge,

@@ -5,7 +5,7 @@ use milp_core::clock;
 use milp_exact::number;
 use milp_model::lp_bridge::session;
 
-use crate as search;
+use crate::{self as search, clock_merge};
 
 mod pass1;
 mod pass2;
@@ -100,4 +100,21 @@ fn certify_stopped_bound_with_budget(
         primary_lp.certify_stopped_bound(cancel, active_clk)
     })
     .0
+}
+
+/// Certifies the bound of the stopped root LP within the remaining work and charges that work.
+fn certify_and_charge_stopped_bound(
+    req_in: &super::ParRootRequest<'_>,
+    targets: &mut super::ParRootTargets<'_>,
+) -> Result<Option<milp_simplex::bound::Safe>, session::SessionError> {
+    let cert_rem = search::remaining_work_sub_ticks(req_in.mip_policy, targets.global_clock);
+    let bound = certify_stopped_bound_with_budget(
+        targets.primary_lp,
+        cert_rem,
+        req_in.cancel,
+        targets.det_clock,
+    )?;
+    clock_merge::charge_root_node_lp(targets.det_clock, targets.global_clock, targets.delta);
+
+    Ok(bound)
 }

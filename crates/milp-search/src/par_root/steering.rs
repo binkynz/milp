@@ -11,7 +11,7 @@ use milp_model::lp_bridge::{direct, session};
 use milp_model::policy;
 
 use crate::branch::state;
-use crate::{self as search, commit, node_tasks, pure_lp};
+use crate::{self as search, clock_merge, commit, node_tasks, pure_lp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pass2ResumeOutcome {
@@ -450,11 +450,12 @@ pub(super) fn run_single_thread_steering_heuristics(
                     active_clk,
                 )
             });
-            let e_clk = det_clock.take_delta();
-            if e_clk.sub_ticks() > 0 {
-                delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, e_clk.sub_ticks());
-                global_clock.merge_deltas([e_clk]);
-            }
+            clock_merge::charge_phase(
+                det_clock,
+                global_clock,
+                delta,
+                metrics::Phase::RootHeuristics,
+            );
             if matches!(
                 search::check_budget(mip_policy, global_clock, cancel),
                 clock::CheckOutcome::Stop(_)
@@ -567,11 +568,6 @@ pub(super) fn detect_ray_budgeted(
             active_clk,
         )
     });
-    let ray_clk = det_clock.take_delta();
-    let ray_sub = ray_clk.sub_ticks();
-    if ray_sub > 0 {
-        delta.add_phase_sub_ticks(metrics::Phase::RootLp, ray_sub);
-        global_clock.merge_deltas([ray_clk]);
-    }
+    clock_merge::charge_phase(det_clock, global_clock, delta, metrics::Phase::RootLp);
     res
 }

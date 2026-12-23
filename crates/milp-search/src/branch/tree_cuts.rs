@@ -433,7 +433,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
         let tr =
             crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).expect("trail");
@@ -573,7 +573,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
         let tr =
             crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).expect("trail");

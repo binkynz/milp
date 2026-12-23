@@ -496,7 +496,7 @@ mod tests {
             .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mut mip = policy::MipPolicy::default();
         mip.search.par_root.nonbin_cut_guard = policy::Switch::On;
         mip.search.par_root.nonbin_cut_max_shift = policy::ShiftCap::new(4).unwrap();
@@ -603,7 +603,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(b.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
         let mip = policy::MipPolicy::default();
 
         let make_node = |id: u64, lb: Option<i64>| {

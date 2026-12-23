@@ -344,7 +344,7 @@ fn exact_sb_dominance_tie_pruning_and_disjunctive_lifting_across_ladder() {
         ))
         .unwrap();
     let grid_prob = mb_grid.build().unwrap();
-    let obj_grid = state::ObjectiveState::from_problem(&grid_prob, 0);
+    let obj_grid = state::ObjectiveState::from_problem(&grid_prob, 0).unwrap();
     assert_eq!(obj_grid.objective_grid, Some(2));
     let lp_ctx = select::LpSelectContext::new(0.0, None, 0).with_objective(obj_grid);
     let mut proof_bounds = select::StrongBranchProofBounds::default();

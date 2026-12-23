@@ -569,7 +569,10 @@ mod tests {
             space::lazy::Source::Heuristic,
             search::Discovery::new(heur::ExecutionStage::PreLp, metrics::Phase::Presolve, 0),
         );
-        (Arc::new(state::LevelContext::new(bundle, 0, None)), record)
+        (
+            Arc::new(state::LevelContext::new(bundle, 0, None).unwrap()),
+            record,
+        )
     }
 
     fn run_dive_worker(

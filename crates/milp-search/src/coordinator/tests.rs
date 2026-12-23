@@ -52,7 +52,7 @@ fn deferred_root_polish_lifts_near_integer_bound_once_incumbent_enters_window() 
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let ctx_arc = Arc::new(branch::state::LevelContext::new(bundle, 0, None));
+    let ctx_arc = Arc::new(branch::state::LevelContext::new(bundle, 0, None).unwrap());
     let lowered =
         Arc::new(super::direct::lower_kernel_model(&ctx_arc.problems.kernel_model).unwrap());
     let mip_policy = policy::MipPolicy::default();
@@ -202,7 +202,7 @@ fn deferred_root_polish_aborts_on_crossed_delta_without_updating_dual_bound() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let ctx_arc = Arc::new(branch::state::LevelContext::new(bundle, 0, None));
+    let ctx_arc = Arc::new(branch::state::LevelContext::new(bundle, 0, None).unwrap());
     let lowered =
         Arc::new(super::direct::lower_kernel_model(&ctx_arc.problems.kernel_model).unwrap());
     let mip_policy = policy::MipPolicy::default();
@@ -394,7 +394,7 @@ fn retain_tables_requires_empty_orig_fixings_under_only_when_identity() {
     .expect("lvl");
     let prob = Arc::new(mb.build().expect("prob"));
     let bundle = branch::state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = branch::state::LevelContext::new(bundle, 0, None);
+    let ctx = branch::state::LevelContext::new(bundle, 0, None).unwrap();
     assert!(ctx.problems.postsolve.is_identity());
 
     let baked = branch::reduced_costs::GlobalFixing::new(

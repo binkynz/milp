@@ -648,7 +648,7 @@ mod tests {
         let prob = Arc::new(base.with_families(lazy::Families::new(vec![fam])).unwrap());
 
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let lp_pol = policy::LpBridgePolicy::default();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
 
@@ -715,7 +715,7 @@ mod tests {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let lp_pol = policy::LpBridgePolicy::default();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
 
@@ -884,7 +884,7 @@ mod tests {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let lp_pol = policy::LpBridgePolicy::default();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
 

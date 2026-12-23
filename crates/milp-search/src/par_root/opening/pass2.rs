@@ -233,24 +233,7 @@ pub(super) fn run_opening_pass2(
                 && cause != milp_simplex::solve::Cause::Cancelled
                 && best_safe_bound.is_none()
             {
-                let cert_rem = search::remaining_work_sub_ticks(mip_policy, targets.global_clock);
-                let sb = super::certify_stopped_bound_with_budget(
-                    targets.primary_lp,
-                    cert_rem,
-                    cancel,
-                    targets.det_clock,
-                )?;
-                let cert_clk = targets.det_clock.take_delta();
-                let cert_sub = cert_clk.sub_ticks();
-                if cert_sub > 0 {
-                    targets
-                        .delta
-                        .add_phase_sub_ticks(metrics::Phase::RootLp, cert_sub);
-                    targets.delta.node_lp_sub_ticks =
-                        targets.delta.node_lp_sub_ticks.saturating_add(cert_sub);
-                    targets.global_clock.merge_deltas([cert_clk]);
-                }
-                sb.map(|s| s.value())
+                super::certify_and_charge_stopped_bound(req_in, targets)?.map(|sb| sb.value())
             } else {
                 None
             };

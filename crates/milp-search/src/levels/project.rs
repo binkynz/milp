@@ -1,6 +1,6 @@
 //! Column-map composition, incumbent/hold/warm-start projection, and unconstrained-slice folding.
 
-use milp_core::{check, problem};
+use milp_core::{check, invariant, problem};
 use milp_exact::number;
 use milp_heur as heur;
 use milp_presolve::component;
@@ -65,13 +65,48 @@ pub(super) fn project_incumbent_to_slice(
     )
 }
 
+/// Returns the fixed objective offset of the level at `slot`.
+pub(super) fn level_offset(offsets: &[i128], slot: usize) -> Result<i128, invariant::Error> {
+    offsets
+        .get(slot)
+        .copied()
+        .ok_or_else(|| invariant::Error::new(&"levels::project::level_offset"))
+}
+
+/// Parent hold paired with the objective offset folded out of its level by a split.
+pub(super) struct FoldedHold<'a> {
+    pub(super) level: problem::objective::LevelId,
+    pub(super) limit: &'a number::Rational,
+    pub(super) folded_delta: i128,
+}
+
+/// Pairs every parent hold with the change of its level offset from `before` to `after`.
+pub(super) fn fold_parent_holds<'a>(
+    parent_holds: &'a [(problem::objective::LevelId, number::Rational)],
+    before: &[i128],
+    after: &[i128],
+) -> Result<Vec<FoldedHold<'a>>, invariant::Error> {
+    parent_holds
+        .iter()
+        .map(|&(level, ref limit)| {
+            let slot = level.slot();
+            let folded_delta = level_offset(after, slot)?
+                .checked_sub(level_offset(before, slot)?)
+                .ok_or_else(|| invariant::Error::new(&"levels::project::folded_delta"))?;
+            Ok(FoldedHold {
+                level,
+                limit,
+                folded_delta,
+            })
+        })
+        .collect()
+}
+
 pub(super) struct HoldProjectionInput<'a> {
     pub(super) parent_prob: &'a problem::Problem,
-    pub(super) parent_holds: &'a [(problem::objective::LevelId, number::Rational)],
+    pub(super) parent_holds: &'a [FoldedHold<'a>],
     pub(super) kept_slices: &'a [component::ProblemSlice],
     pub(super) child_incs: &'a [search::IncumbentRecord],
-    pub(super) offsets_before: &'a [i128],
-    pub(super) offsets_after: &'a [i128],
     pub(super) current_lvl_id: problem::objective::LevelId,
     pub(super) exact_hold_satisfied: bool,
     pub(super) last_reading: Option<&'a number::Rational>,
@@ -85,20 +120,18 @@ pub(super) fn project_holds_to_slices(
         parent_holds,
         kept_slices,
         child_incs,
-        offsets_before,
-        offsets_after,
         current_lvl_id,
         exact_hold_satisfied,
         last_reading,
     } = input;
     let mut per_slice = vec![Vec::with_capacity(parent_holds.len()); kept_slices.len()];
-    for &(h_lvl, ref h_lim) in parent_holds {
+    for &FoldedHold {
+        level: h_lvl,
+        limit: h_lim,
+        folded_delta,
+    } in parent_holds
+    {
         let h_slot = h_lvl.slot();
-        let folded_delta = offsets_after
-            .get(h_slot)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(offsets_before.get(h_slot).copied().unwrap_or(0));
         let folded_rat = number::Rational::from(folded_delta);
 
         let mut slice_vals = Vec::with_capacity(kept_slices.len());
@@ -188,24 +221,24 @@ pub(super) fn try_fold_unconstrained_slice(
     parent_orig_map: Option<&[problem::column::Id]>,
     fixed_parent_cols: &mut [Option<i64>],
     all_fixed_obj_offsets: &mut [i128],
-) -> bool {
+) -> Result<bool, invariant::Error> {
     let prob = &slice.problem;
     if !prob.constraints().is_empty() || !prob.tie().entries().is_empty() {
-        return false;
+        return Ok(false);
     }
 
     let levels: Vec<problem::objective::Level> =
         prob.objectives().levels().map(|(_, l)| *l).collect();
     let num_levels = levels.len();
     if num_levels != all_fixed_obj_offsets.len() {
-        return false;
+        return Ok(false);
     }
     for (i, lvl) in levels.iter().enumerate() {
         if i >= start_lvl_idx
             && i + 1 < num_levels
             && !matches!(lvl.rule(), problem::objective::HoldRule::Exact)
         {
-            return false;
+            return Ok(false);
         }
     }
 
@@ -213,17 +246,17 @@ pub(super) fn try_fold_unconstrained_slice(
     let mut per_col_terms: Vec<Vec<(usize, i64)>> = vec![Vec::new(); ncols];
     for (lvl_slot, lvl) in levels.iter().enumerate() {
         let Some(obj) = prob.objectives().objective(lvl.objective()) else {
-            return false;
+            return Ok(false);
         };
         for &(cid, coeff) in obj.terms() {
             if coeff == 0 {
                 continue;
             }
             if lvl_slot < start_lvl_idx {
-                return false;
+                return Ok(false);
             }
             let Some(slot_terms) = per_col_terms.get_mut(cid.slot()) else {
-                return false;
+                return Ok(false);
             };
             slot_terms.push((lvl_slot, coeff));
         }
@@ -237,17 +270,17 @@ pub(super) fn try_fold_unconstrained_slice(
             .map_or(0, |&(_, c)| c);
         let val = if first_coeff > 0 {
             let Some(lo) = col.lower().finite() else {
-                return false;
+                return Ok(false);
             };
             lo
         } else if first_coeff < 0 {
             let Some(hi) = col.upper().finite() else {
-                return false;
+                return Ok(false);
             };
             hi
         } else {
             let Some(bounds) = col.finite() else {
-                return false;
+                return Ok(false);
             };
             if bounds.lower() <= 0 && 0 <= bounds.upper() {
                 0
@@ -258,28 +291,12 @@ pub(super) fn try_fold_unconstrained_slice(
         chosen_vals.push(val);
     }
 
-    let mut level_deltas: Vec<i128> = levels
-        .iter()
-        .map(problem::objective::Level::offset)
-        .collect();
-    for (local_idx, terms) in per_col_terms.iter().enumerate() {
-        let val = i128::from(chosen_vals.get(local_idx).copied().unwrap_or(0));
-        for &(lvl_slot, coeff) in terms {
-            let Some(prod) = i128::from(coeff).checked_mul(val) else {
-                return false;
-            };
-            let Some(dst) = level_deltas.get_mut(lvl_slot) else {
-                return false;
-            };
-            let Some(next) = dst.checked_add(prod) else {
-                return false;
-            };
-            *dst = next;
-        }
-    }
+    let Some(level_deltas) = fixed_level_deltas(&levels, &per_col_terms, &chosen_vals)? else {
+        return Ok(false);
+    };
     for (dst, &delta) in all_fixed_obj_offsets.iter_mut().zip(level_deltas.iter()) {
         if dst.checked_add(delta).is_none() {
-            return false;
+            return Ok(false);
         }
     }
 
@@ -302,29 +319,55 @@ pub(super) fn try_fold_unconstrained_slice(
         *dst = dst.saturating_add(delta);
     }
 
-    true
+    Ok(true)
+}
+
+/// Sums each level's offset and the objective terms of columns fixed at `chosen_vals`, or
+/// returns `None` when a sum overflows. Fails when a column has no chosen value.
+fn fixed_level_deltas(
+    levels: &[problem::objective::Level],
+    per_col_terms: &[Vec<(usize, i64)>],
+    chosen_vals: &[i64],
+) -> Result<Option<Vec<i128>>, invariant::Error> {
+    let mut level_deltas: Vec<i128> = levels
+        .iter()
+        .map(problem::objective::Level::offset)
+        .collect();
+    for (local_idx, terms) in per_col_terms.iter().enumerate() {
+        let val = chosen_vals
+            .get(local_idx)
+            .copied()
+            .map(i128::from)
+            .ok_or_else(|| invariant::Error::new(&"levels::project::fixed_level_deltas"))?;
+        for &(lvl_slot, coeff) in terms {
+            let Some(dst) = level_deltas.get_mut(lvl_slot) else {
+                return Ok(None);
+            };
+            let Some(next) = i128::from(coeff)
+                .checked_mul(val)
+                .and_then(|prod| dst.checked_add(prod))
+            else {
+                return Ok(None);
+            };
+            *dst = next;
+        }
+    }
+
+    Ok(Some(level_deltas))
 }
 
 pub(super) fn adjust_single_child_holds(
-    parent_holds: &[(problem::objective::LevelId, number::Rational)],
-    offsets_before: &[i128],
-    offsets_after: &[i128],
+    parent_holds: &[FoldedHold<'_>],
 ) -> Vec<(problem::objective::LevelId, number::Rational)> {
     parent_holds
         .iter()
-        .map(|&(lvl_id, ref val)| {
-            let slot = lvl_id.slot();
-            let folded_delta = offsets_after
-                .get(slot)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(offsets_before.get(slot).copied().unwrap_or(0));
-            let next_val = if folded_delta == 0 {
-                val.clone()
+        .map(|hold| {
+            let next_limit = if hold.folded_delta == 0 {
+                hold.limit.clone()
             } else {
-                val - &number::Rational::from(folded_delta)
+                hold.limit - &number::Rational::from(hold.folded_delta)
             };
-            (lvl_id, next_val)
+            (hold.level, next_limit)
         })
         .collect()
 }
@@ -397,5 +440,75 @@ pub(super) fn set_local_hold(
         *existing = limit;
     } else {
         holds.push((lvl_id, limit));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::objective;
+    use milp_exact::number;
+
+    fn hold(level: u32, limit: i128) -> (objective::LevelId, number::Rational) {
+        (
+            objective::LevelId::new(level),
+            number::Rational::from(limit),
+        )
+    }
+
+    #[test]
+    fn level_offset_fails_loudly_past_the_last_level() {
+        assert_eq!(super::level_offset(&[3, -5], 1), Ok(-5));
+
+        let err = super::level_offset(&[3, -5], 2).unwrap_err();
+        assert_eq!(err.at(), "levels::project::level_offset");
+    }
+
+    #[test]
+    fn single_child_holds_subtract_the_offset_folded_at_their_own_level() {
+        let holds = [hold(0, 10), hold(1, 20)];
+        let folded = super::fold_parent_holds(&holds, &[1, 2], &[1, 9]).unwrap();
+        assert_eq!(
+            super::adjust_single_child_holds(&folded),
+            vec![hold(0, 10), hold(1, 13)]
+        );
+    }
+
+    #[test]
+    fn folding_holds_fails_loudly_on_missing_or_overflowing_offsets() {
+        let holds = [hold(0, 10), hold(1, 20)];
+        for (before, after, site) in [
+            (vec![0], vec![0, 0], "levels::project::level_offset"),
+            (vec![0, 0], vec![0], "levels::project::level_offset"),
+            (
+                vec![0, 1],
+                vec![0, i128::MIN],
+                "levels::project::folded_delta",
+            ),
+        ] {
+            let err = super::fold_parent_holds(&holds, &before, &after)
+                .err()
+                .unwrap();
+            assert_eq!(err.at(), site);
+        }
+    }
+
+    #[test]
+    fn fixed_level_deltas_fail_loudly_for_a_column_without_a_value() {
+        let level = objective::Level::new(
+            objective::ObjectiveId::new(0),
+            7,
+            None,
+            objective::HoldRule::exact(),
+            None,
+            objective::Position::Last,
+        );
+        let terms = [vec![(0, 2)], vec![(0, -3)]];
+
+        let deltas = |vals: &[i64]| super::fixed_level_deltas(&[level], &terms, vals);
+        assert_eq!(deltas(&[5, 1]), Ok(Some(vec![14])));
+        assert_eq!(
+            deltas(&[5]).unwrap_err().at(),
+            "levels::project::fixed_level_deltas"
+        );
     }
 }

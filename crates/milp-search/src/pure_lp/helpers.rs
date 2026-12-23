@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{check, clock, problem, proof, space};
+use milp_core::{check, clock, invariant, problem, proof, space};
 use milp_exact::{number, rational};
 use milp_model::lp_bridge::{basis, completion, session};
 use milp_model::policy;
@@ -179,7 +179,7 @@ pub(super) fn try_settle_unbounded_ray(
             }
         };
         if let completion::CompletionStatus::OptimalExact { values } = cert_status {
-            let ctx = state::LevelContext::new(bundle, active_level.slot(), None);
+            let ctx = state::LevelContext::new(bundle, active_level.slot(), None)?;
             let eval_req = candidate::EvalRequest {
                 ctx: &ctx,
                 lp_policy: &mip_policy.lp_bridge,
@@ -299,10 +299,10 @@ pub(super) fn exact_bound_to_rational(
     problem: &problem::Problem,
     level: problem::objective::LevelId,
     safe: milp_simplex::bound::Safe,
-) -> number::Rational {
-    let obj_state = state::ObjectiveState::from_problem(problem, level.slot());
+) -> Result<number::Rational, invariant::Error> {
+    let obj_state = state::ObjectiveState::from_problem(problem, level.slot())?;
 
-    obj_state.bound_from_safe(safe.value())
+    Ok(obj_state.bound_from_safe(safe.value()))
 }
 
 pub(super) fn verify_or_convert_primals(

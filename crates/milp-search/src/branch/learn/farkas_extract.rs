@@ -12,6 +12,7 @@ use milp_model::kernel::conflict;
 use milp_model::lp_bridge::session;
 
 use super::farkas;
+use crate::bigint_math;
 use crate::branch::trail;
 
 pub(super) fn extract_farkas_narrow(
@@ -431,7 +432,7 @@ pub(super) fn extract_farkas_wide(
         clock.record(clock::CounterFamily::CorrectionWide, ops.max(1));
         return None;
     }
-    let final_rhs = farkas::floor_div_bigint(&rhs, &g);
+    let final_rhs = bigint_math::floor_div(&rhs, &g);
 
     let mut min_act = num_bigint::BigInt::from(0_i64);
     let mut candidates = Vec::new();

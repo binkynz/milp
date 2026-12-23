@@ -67,7 +67,7 @@ fn run_integral_node_with(
 
     let prob = Arc::clone(prob);
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let lp_pol = policy::LpBridgePolicy::default();
     let mut lp = session::LpSession::from_kernel_model(&ctx.problems.kernel_model, lp_pol).unwrap();
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
@@ -303,7 +303,7 @@ fn integral_node_early_cutoff_and_pure_int_fastpath() {
             .unwrap();
         let pure_prob = Arc::new(mb_pure.build().unwrap());
         let pure_bundle = state::ProblemBundle::unreduced(Arc::clone(&pure_prob)).unwrap();
-        let pure_ctx = state::LevelContext::new(pure_bundle, 0, None);
+        let pure_ctx = state::LevelContext::new(pure_bundle, 0, None).unwrap();
         let lp_pol = policy::LpBridgePolicy::default();
         let mut pure_lp =
             session::LpSession::from_kernel_model(&pure_ctx.problems.kernel_model, lp_pol).unwrap();
@@ -498,7 +498,7 @@ fn integral_node_early_cutoff_and_pure_int_fastpath() {
             .unwrap();
         let mix_prob = Arc::new(mb_mix.build().unwrap());
         let mix_bundle = state::ProblemBundle::unreduced(Arc::clone(&mix_prob)).unwrap();
-        let mix_ctx = state::LevelContext::new(mix_bundle, 0, None);
+        let mix_ctx = state::LevelContext::new(mix_bundle, 0, None).unwrap();
         let mut mix_lp =
             session::LpSession::from_kernel_model(&mix_ctx.problems.kernel_model, lp_pol).unwrap();
         let mix_primals = match mix_lp
@@ -714,7 +714,7 @@ fn integral_node_rounded_unfixed_held_limits_and_rank_ties_guard() {
         .unwrap();
     let round_prob = Arc::new(mb_round.build().unwrap());
     let round_bundle = state::ProblemBundle::unreduced(Arc::clone(&round_prob)).unwrap();
-    let round_ctx = state::LevelContext::new(round_bundle, 0, None);
+    let round_ctx = state::LevelContext::new(round_bundle, 0, None).unwrap();
     let lp_pol = policy::LpBridgePolicy::default();
     let mut round_lp =
         session::LpSession::from_kernel_model(&round_ctx.problems.kernel_model, lp_pol).unwrap();
@@ -777,7 +777,7 @@ fn integral_node_rounded_unfixed_held_limits_and_rank_ties_guard() {
         .unwrap();
     let multi_prob = Arc::new(mb_multi.build().unwrap());
     let multi_bundle = state::ProblemBundle::unreduced(Arc::clone(&multi_prob)).unwrap();
-    let multi_ctx = state::LevelContext::new(multi_bundle, 1, None);
+    let multi_ctx = state::LevelContext::new(multi_bundle, 1, None).unwrap();
     let mut multi_lp =
         session::LpSession::from_kernel_model(&multi_ctx.problems.kernel_model, lp_pol).unwrap();
     let multi_node = store::StoredNode::root(space_node::NodeId::new(0, 11), 0);
@@ -861,7 +861,7 @@ fn integral_node_rounded_unfixed_held_limits_and_rank_ties_guard() {
         .unwrap();
     let tie_prob = Arc::new(mb_tie.build().unwrap());
     let tie_bundle = state::ProblemBundle::unreduced(Arc::clone(&tie_prob)).unwrap();
-    let tie_ctx = state::LevelContext::new(tie_bundle, 0, None);
+    let tie_ctx = state::LevelContext::new(tie_bundle, 0, None).unwrap();
     let mut tie_lp =
         session::LpSession::from_kernel_model(&tie_ctx.problems.kernel_model, lp_pol).unwrap();
     assert_eq!(
@@ -937,7 +937,7 @@ fn fallback_branch_rejected_integral_picks_largest_tiny_fractionality() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let lp_pol = policy::LpBridgePolicy::default();
     let mut lp = session::LpSession::from_kernel_model(&ctx.problems.kernel_model, lp_pol).unwrap();
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
@@ -969,9 +969,80 @@ fn fallback_branch_rejected_integral_picks_largest_tiny_fractionality() {
         &mut alloc,
         &mut clk,
     )
+    .expect("fallback branch")
     .expect("fallback branch children");
     assert_eq!(children.len(), 2);
     assert_eq!(step.selected_col, x2);
+}
+
+#[test]
+fn fallback_branch_fails_loudly_when_an_indicator_literal_has_no_column() {
+    use milp_core::clock;
+    use milp_model::lp_bridge::session;
+    use milp_model::policy;
+
+    let build = |with_indicator: bool| {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        if with_indicator {
+            let lit = mb.add_binary().unwrap();
+            mb.add_indicator(
+                lit,
+                constraint::ActiveOn::One,
+                constraint::IndicatorMode::If,
+                vec![(x, 1_i64)],
+                milp_core::problem::scalar::LinearRange::ge(1_i64),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        state::ProblemBundle::unreduced(Arc::new(mb.build().unwrap())).unwrap()
+    };
+    // The kernel model carries an indicator on a second column the problem does not have.
+    let mut bundle = build(false);
+    bundle.kernel_model = build(true).kernel_model;
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
+
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mut lp = session::LpSession::from_problem(&ctx.problems.problem, lp_pol).unwrap();
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let node = store::StoredNode::root(space_node::NodeId::new(0, 21), 0);
+    let br_trail = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
+    let mut alloc = store::NodeAllocator::new(0, 2);
+    let req = eval::IntegralNodeRequest {
+        ctx: &ctx,
+        node: &node,
+        lp_policy: lp_pol,
+        incumbent_bound: None,
+        incumbent_rank: None,
+        held_limits: &[],
+        node_lower: None,
+        own_lower_proven: eval::LeafClosureProof::Proven,
+        objective_approx: 0.0,
+        cancel: None,
+    };
+
+    let err = eval::fallback_branch_rejected_integral(
+        req,
+        &[0.0],
+        &br_trail,
+        &mut lp,
+        &mut alloc,
+        &mut clk,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::branch::BranchError::Invariant(e)
+            if e.at() == "eval::integral::fallback::indicator_literal"
+    ));
 }
 
 #[test]
@@ -1010,7 +1081,7 @@ fn confirm_leaf_closure_requires_strict_bound_when_ties_or_later_levels_remain_o
         .unwrap();
     let tie_prob = Arc::new(mb_tie.build().unwrap());
     let tie_bundle = state::ProblemBundle::unreduced(Arc::clone(&tie_prob)).unwrap();
-    let tie_ctx = state::LevelContext::new(tie_bundle, 0, None);
+    let tie_ctx = state::LevelContext::new(tie_bundle, 0, None).unwrap();
     let mut tie_lp =
         session::LpSession::from_kernel_model(&tie_ctx.problems.kernel_model, lp_pol).unwrap();
     let tie_node = store::StoredNode::root(space_node::NodeId::new(0, 30), 0);
@@ -1109,7 +1180,7 @@ fn confirm_leaf_closure_requires_strict_bound_when_ties_or_later_levels_remain_o
         .unwrap();
     let ctrl_prob = Arc::new(mb_ctrl.build().unwrap());
     let ctrl_bundle = state::ProblemBundle::unreduced(Arc::clone(&ctrl_prob)).unwrap();
-    let ctrl_ctx = state::LevelContext::new(ctrl_bundle, 0, None);
+    let ctrl_ctx = state::LevelContext::new(ctrl_bundle, 0, None).unwrap();
     let mut ctrl_lp =
         session::LpSession::from_kernel_model(&ctrl_ctx.problems.kernel_model, lp_pol).unwrap();
     let ctrl_node = store::StoredNode::root(space_node::NodeId::new(0, 32), 0);
@@ -1174,7 +1245,7 @@ fn confirm_leaf_closure_requires_strict_bound_when_ties_or_later_levels_remain_o
         .unwrap();
     let lex_prob = Arc::new(mb_lex.build().unwrap());
     let lex_bundle = state::ProblemBundle::unreduced(Arc::clone(&lex_prob)).unwrap();
-    let lex_ctx = state::LevelContext::new(lex_bundle, 0, None);
+    let lex_ctx = state::LevelContext::new(lex_bundle, 0, None).unwrap();
     let mut lex_lp =
         session::LpSession::from_kernel_model(&lex_ctx.problems.kernel_model, lp_pol).unwrap();
     let _ = lex_lp.tighten_column(bx, domain::Side::Lower, 1).unwrap();
@@ -1395,7 +1466,8 @@ fn evaluate_integral_node_propagates_lazy_infeasible_and_handles_full_pool() {
         state::ProblemBundle::unreduced(Arc::clone(&prob_infeas)).unwrap(),
         0,
         None,
-    );
+    )
+    .unwrap();
     let lp_pol = milp_model::policy::LpBridgePolicy::default();
     let mut lp = milp_model::lp_bridge::session::LpSession::from_kernel_model(
         &ctx_infeas.problems.kernel_model,
@@ -1465,7 +1537,8 @@ fn evaluate_integral_node_propagates_lazy_infeasible_and_handles_full_pool() {
         state::ProblemBundle::unreduced(Arc::clone(&prob_cut)).unwrap(),
         0,
         None,
-    );
+    )
+    .unwrap();
     let mut full_pool = milp_cuts::pool::CutPool::with_capacity(1);
     let blocker_row = constraint::LinearConstraint::new(vec![(x0, 1)], domain::Range::AtMost(2));
     let blocker = crate::branch::candidate_lazy::lazy_rows_to_cuts(
@@ -1536,7 +1609,7 @@ fn confirm_leaf_closure_stop_frame_degrades_polish_to_unproved() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let lp_pol = policy::LpBridgePolicy::default();
     let mut lp = session::LpSession::from_kernel_model(&ctx.problems.kernel_model, lp_pol).unwrap();
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());

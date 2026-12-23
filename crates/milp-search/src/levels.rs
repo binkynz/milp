@@ -103,7 +103,7 @@ pub(crate) fn solve_all_levels_with_ablation(
         mut all_fixed_obj_offsets,
         cumulative_sub_ticks,
         cumulative_stats,
-    ) = match decompose::build_initial_blocks(problem, &level_defs, first_policy, warm_starts) {
+    ) = match decompose::build_initial_blocks(problem, &level_defs, first_policy, warm_starts)? {
         InitialBlocks::Infeasible => {
             return Ok(level_events::infeasible_outcome(first_id, 0, 0));
         }
@@ -202,7 +202,7 @@ pub(crate) fn solve_all_levels_with_ablation(
         });
 
         let num_blocks = blocks.len();
-        let fixed_offset_here = all_fixed_obj_offsets.get(lvl_idx).copied().unwrap_or(0);
+        let fixed_offset_here = project::level_offset(&all_fixed_obj_offsets, lvl_idx)?;
         let single_unmapped_parent = num_blocks == 1
             && blocks.first().is_some_and(|b| b.orig_col_map.is_none())
             && fixed_parent_cols.iter().all(Option::is_none);
@@ -1305,7 +1305,7 @@ mod tests {
         let level_defs: Vec<_> = prob.objectives().levels().map(|(id, l)| (id, *l)).collect();
 
         let super::InitialBlocks::Ready { blocks, .. } =
-            super::decompose::build_initial_blocks(&prob, &level_defs, &mip_policy, &[])
+            super::decompose::build_initial_blocks(&prob, &level_defs, &mip_policy, &[]).unwrap()
         else {
             panic!("expected Ready initial blocks");
         };

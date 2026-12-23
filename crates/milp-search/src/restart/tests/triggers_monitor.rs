@@ -29,7 +29,7 @@ fn restart_work_interval_scales_smoothly_with_sqrt_cols_without_node_floor() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
 
     let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
@@ -91,7 +91,7 @@ fn tree_entry_restart_follows_the_fixing_fraction_without_a_work_delay_across_la
         .expect("obj");
         let prob = Arc::new(b.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
         let coord_with = |fixed: usize| {
             let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
@@ -165,7 +165,7 @@ fn clairvoyant_stall_ema_restart_triggers_on_divergence_and_escalates_cleanly() 
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
 
     // 16 cols -> cols_sqrt = 4, sqrt_scale = 150 -> base_min_work = 4 * 150 * 8 = 4_800 WU.
@@ -430,7 +430,7 @@ fn clairvoyant_stall_scaling_ladder_and_end_to_end_solve() {
         .expect("obj");
         let prob = Arc::new(b.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(prob).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
 
         let cols_sqrt = milp_core::util::integer_sqrt(cols_n as u64).max(1);
         let sqrt_scale = u64::from(mip.search.epoch.restart.sqrt_scale_per_mille.get());

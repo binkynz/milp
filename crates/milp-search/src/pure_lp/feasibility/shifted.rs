@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, proof};
+use milp_core::{clock, domain, invariant, problem, proof};
 use milp_exact::number;
 use milp_lp::recession as lp_recession;
 use milp_model::lp_bridge::{basis, completion, direct, session};
@@ -47,7 +47,7 @@ pub(super) fn prove_feasibility_along_ray(
         search::SearchError::from(presolve_record::PresolveError::ModelBuild(err))
     };
     for (col_id, col) in problem.columns().iter() {
-        let step = ray_steps.get(col_id.slot()).copied().unwrap_or(0);
+        let step = ray_step(&ray_steps, col_id)?;
         let relaxed_col = if step == 0 {
             *col
         } else {
@@ -69,7 +69,7 @@ pub(super) fn prove_feasibility_along_ray(
         };
         let mut dot_r = Some(0_i128);
         for &(col, coeff) in lin.terms() {
-            let step = ray_steps.get(col.slot()).copied().unwrap_or(0);
+            let step = ray_step(&ray_steps, col)?;
             if step == 0 || coeff == 0 {
                 continue;
             }
@@ -180,7 +180,7 @@ pub(super) fn prove_feasibility_along_ray(
                 )));
             }
             if let completion::CompletionStatus::OptimalExact { values } = cert_status
-                && shifted_point_feasible(problem, &values, &ray_steps)
+                && shifted_point_feasible(problem, &values, &ray_steps)?
             {
                 return Ok(Some(super::unbounded_pure_lp_result(
                     active_level,
@@ -215,6 +215,14 @@ pub(super) fn prove_feasibility_along_ray(
     }
 }
 
+/// Returns the step of `col` in the dense `ray_steps`.
+fn ray_step(ray_steps: &[i128], col: problem::column::Id) -> Result<i128, invariant::Error> {
+    ray_steps
+        .get(col.slot())
+        .copied()
+        .ok_or_else(|| invariant::Error::new(&"pure_lp::feasibility::shifted::ray_step"))
+}
+
 /// Checks in exact `BigRational` arithmetic that there exists `t >= 0` (integral when any ray
 /// coordinate moves an integer column) such that `base_vals + t * ray_steps` satisfies every
 /// original column bound and linear constraint of `problem`.
@@ -222,9 +230,9 @@ fn shifted_point_feasible(
     problem: &problem::Problem,
     base_vals: &[number::Rational],
     ray_steps: &[i128],
-) -> bool {
+) -> Result<bool, invariant::Error> {
     if base_vals.len() != problem.columns().len() || ray_steps.len() != problem.columns().len() {
-        return false;
+        return Ok(false);
     }
     let big_base: Vec<num_rational::BigRational> = base_vals
         .iter()
@@ -238,12 +246,12 @@ fn shifted_point_feasible(
     let mut prime_bounds = Vec::with_capacity(problem.columns().len());
     for (cid, col) in problem.columns().iter() {
         let Some(x0) = big_base.get(cid.slot()) else {
-            return false;
+            return Ok(false);
         };
-        let dr = ray_steps.get(cid.slot()).copied().unwrap_or(0);
+        let dr = ray_step(ray_steps, cid)?;
         if dr == 0 && col.integrality() == problem::column::Integrality::Integer && !x0.is_integer()
         {
-            return false;
+            return Ok(false);
         }
         prime_bounds.push((col.lower().finite(), col.upper().finite()));
     }
@@ -252,7 +260,7 @@ fn shifted_point_feasible(
     let mut rows = Vec::with_capacity(problem.constraints().len());
     for (_, con) in problem.constraints().iter() {
         let Some(lin) = con.as_linear() else {
-            return false;
+            return Ok(false);
         };
         rows.push(milp_lp::MirrorRow {
             terms: lin
@@ -265,5 +273,24 @@ fn shifted_point_feasible(
         });
     }
 
-    lp_recession::shifted_point_feasible(&prime_bounds, &rows, &big_base, &big_ray)
+    Ok(lp_recession::shifted_point_feasible(
+        &prime_bounds,
+        &rows,
+        &big_base,
+        &big_ray,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem;
+
+    #[test]
+    fn ray_step_fails_loudly_for_a_column_without_a_step() {
+        let steps = [0_i128, -4];
+        assert_eq!(super::ray_step(&steps, problem::column::Id::new(1)), Ok(-4));
+
+        let err = super::ray_step(&steps, problem::column::Id::new(2)).unwrap_err();
+        assert_eq!(err.at(), "pure_lp::feasibility::shifted::ray_step");
+    }
 }

@@ -2,11 +2,11 @@
 
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
-use milp_core::{domain, problem};
+use milp_core::{domain, problem, util};
 use milp_exact::{integer, number};
 
 use super::face_fixings;
-use crate as search;
+use crate::{self as search, bigint_math};
 
 pub(super) fn lower_single_hold(
     source: &problem::Problem,
@@ -58,17 +58,7 @@ pub(super) fn lower_single_hold(
         && let Some(col) = cols.get(col_id.slot())
     {
         let exact_singleton = if col.integrality() == problem::column::Integrality::Integer {
-            Some(if coeff > 0 {
-                (
-                    domain::Side::Upper,
-                    floor_div_i128(i128::from(rhs_i64), i128::from(coeff)),
-                )
-            } else {
-                (
-                    domain::Side::Lower,
-                    ceil_div_i128(-i128::from(rhs_i64), -i128::from(coeff)),
-                )
-            })
+            integer_singleton_bound(i128::from(rhs_i64), coeff)
         } else if i128::from(rhs_i64) % i128::from(coeff) == 0 {
             let bound_128 = i128::from(rhs_i64) / i128::from(coeff);
             Some(if coeff > 0 {
@@ -107,6 +97,17 @@ pub(super) fn lower_single_hold(
     )));
 
     Ok(true)
+}
+
+/// Integer bound on `x` implied by `coeff * x <= rhs`: an upper bound when `coeff > 0`, a lower
+/// bound when `coeff < 0`, and `None` when `coeff == 0` or the bound overflows `i128`.
+pub(super) fn integer_singleton_bound(rhs: i128, coeff: i64) -> Option<(domain::Side, i128)> {
+    let den = i128::from(coeff);
+    if coeff > 0 {
+        util::floor_div_i128(rhs, den).map(|bound| (domain::Side::Upper, bound))
+    } else {
+        util::ceil_div_i128(rhs, den).map(|bound| (domain::Side::Lower, bound))
+    }
 }
 
 fn clear_level_rows(
@@ -212,7 +213,7 @@ fn try_elide_attached_row(
             .is_some_and(|col| col.integrality() == problem::column::Integrality::Integer)
     });
     let adj_ub_big = if unfixed_all_int {
-        floor_div_bigint(&rhs_num, &rhs_den)
+        bigint_math::floor_div(&rhs_num, &rhs_den)
     } else if (&rhs_num % &rhs_den).is_zero() {
         &rhs_num / &rhs_den
     } else {
@@ -287,7 +288,7 @@ fn simplify_integer_hold_row(
     let rhs_floor = floor_big_rational(rhs_rat);
     let g = gcd_coeffs_bigint(terms);
     let div_rhs = if g > num_bigint::BigInt::from(1_i64) {
-        floor_div_bigint(&rhs_floor, &g)
+        bigint_math::floor_div(&rhs_floor, &g)
     } else {
         rhs_floor
     };
@@ -381,34 +382,24 @@ fn gcd_coeffs_bigint(terms: &[(problem::column::Id, i64)]) -> num_bigint::BigInt
 }
 
 fn floor_big_rational(r: &num_rational::BigRational) -> num_bigint::BigInt {
-    floor_div_bigint(r.numer(), r.denom())
+    bigint_math::floor_div(r.numer(), r.denom())
 }
 
-fn floor_div_bigint(num: &num_bigint::BigInt, den: &num_bigint::BigInt) -> num_bigint::BigInt {
-    let (q, rem) = (num / den, num % den);
-    if !rem.is_zero() && (num.is_negative() != den.is_negative()) {
-        q - 1_i64
-    } else {
-        q
-    }
-}
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
 
-pub(super) const fn floor_div_i128(num: i128, den: i128) -> i128 {
-    let q = num / den;
-    let r = num % den;
-    if r != 0 && ((num < 0) != (den < 0)) {
-        q - 1
-    } else {
-        q
-    }
-}
+    #[test]
+    fn integer_singleton_bound_rounds_inward_and_rejects_undefined_quotients() {
+        let bound = super::integer_singleton_bound;
 
-pub(super) const fn ceil_div_i128(num: i128, den: i128) -> i128 {
-    let q = num / den;
-    let r = num % den;
-    if r != 0 && ((num > 0) == (den > 0)) {
-        q + 1
-    } else {
-        q
+        // 3x <= 7, 3x <= -7, -3x <= 7, -3x <= -7.
+        assert_eq!(bound(7, 3), Some((domain::Side::Upper, 2)));
+        assert_eq!(bound(-7, 3), Some((domain::Side::Upper, -3)));
+        assert_eq!(bound(7, -3), Some((domain::Side::Lower, -2)));
+        assert_eq!(bound(-7, -3), Some((domain::Side::Lower, 3)));
+
+        assert_eq!(bound(7, 0), None);
+        assert_eq!(bound(i128::MIN, -1), None);
     }
 }

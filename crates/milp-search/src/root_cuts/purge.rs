@@ -417,7 +417,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mut mip = policy::MipPolicy::default();
         mip.execution.work_limit = work_limit.map(policy::DetBudget::from_sub_ticks);
         let lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
@@ -630,7 +630,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mut mip = policy::MipPolicy::default();
         mip.search.cut_loop.defer_purge_to_next_round = policy::Switch::On;
         let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");

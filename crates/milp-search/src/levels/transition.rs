@@ -225,7 +225,7 @@ pub(super) fn advance_blocks_to_next_level(
                 fixed_parent_cols,
                 all_fixed_obj_offsets,
                 &mut trans_clk,
-            ) {
+            )? {
                 decompose::SplitAction::Infeasible => {
                     pending_infeasible = true;
                 }

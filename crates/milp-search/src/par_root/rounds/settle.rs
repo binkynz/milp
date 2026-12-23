@@ -6,7 +6,7 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, completion_working, session, verify};
 use milp_model::policy;
 
-use crate::{self as search, branch};
+use crate::{self as search, branch, clock_merge};
 
 pub(super) struct AuxAdoptState<'a> {
     pub(super) best_incumbent: &'a Option<search::IncumbentRecord>,
@@ -75,13 +75,7 @@ pub(super) fn try_settle_or_adopt_aux(
     delta.simplex_pivots = delta
         .simplex_pivots
         .saturating_add(primary_lp.last_solve_pivots());
-    let extra_delta = det_clock.take_delta();
-    let extra_sub = extra_delta.sub_ticks();
-    if extra_sub > 0 {
-        delta.add_phase_sub_ticks(metrics::Phase::RootLp, extra_sub);
-        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(extra_sub);
-        global_clock.merge_deltas([extra_delta]);
-    }
+    clock_merge::charge_root_node_lp(det_clock, global_clock, delta);
 
     match decision {
         completion_working::SettleDecision::AdoptedAux(adopted) => {

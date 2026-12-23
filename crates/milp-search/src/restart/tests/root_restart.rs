@@ -135,7 +135,7 @@ fn clean_frontier_restart_preserves_tables_and_requires_high_or_eq_fixings() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
 
     let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
@@ -278,7 +278,7 @@ fn run_restarted_root_propagates_unbounded_with_ray() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
     let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
     frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
@@ -380,16 +380,22 @@ fn run_restarted_root_infeasible_with_incumbent_rebuilds_worker_slots() {
     .expect("obj2");
     let old_prob = Arc::new(b2.build().expect("old prob"));
 
-    let old_ctx = Arc::new(state::LevelContext::new(
-        state::ProblemBundle::unreduced(Arc::clone(&old_prob)).expect("old bundle"),
-        0,
-        None,
-    ));
-    let mut new_ctx = Arc::new(state::LevelContext::new(
-        state::ProblemBundle::unreduced(Arc::clone(&infeas_prob)).expect("new bundle"),
-        0,
-        None,
-    ));
+    let old_ctx = Arc::new(
+        state::LevelContext::new(
+            state::ProblemBundle::unreduced(Arc::clone(&old_prob)).expect("old bundle"),
+            0,
+            None,
+        )
+        .unwrap(),
+    );
+    let mut new_ctx = Arc::new(
+        state::LevelContext::new(
+            state::ProblemBundle::unreduced(Arc::clone(&infeas_prob)).expect("new bundle"),
+            0,
+            None,
+        )
+        .unwrap(),
+    );
     let mip = policy::MipPolicy::default();
     let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
     frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
@@ -496,7 +502,7 @@ fn run_restarted_root_preserves_stopped_and_suspended_under_par_root_worker_stop
     .expect("obj");
     let prob = Arc::new(mb.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"));
 
     let mut mip = policy::MipPolicy::default();

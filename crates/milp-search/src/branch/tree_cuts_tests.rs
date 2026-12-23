@@ -35,7 +35,7 @@ fn tree_cut_controller_persists_streaks_and_cools_down_per_family_and_work_share
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
     let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
@@ -200,7 +200,7 @@ fn tree_cut_round_passes_live_tableau_to_separate_gomory_cuts() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
     let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
@@ -271,7 +271,7 @@ fn tree_cuts_gate_uses_eligibility_and_work_share_without_node_count_cliff() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
     let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
@@ -413,7 +413,7 @@ fn adaptive_tree_cuts_allow_deep_bound_defining_nodes_and_throttle_distant_shall
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mut mip = policy::MipPolicy::default();
     mip.cuts.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
@@ -516,7 +516,7 @@ fn tree_cut_controller_advances_global_bound_avoids_nnz_ratchet_and_respects_all
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
@@ -667,7 +667,7 @@ fn dominated_and_disabled_nodes_pay_zero_tree_cut_scan_ticks() {
     .unwrap();
     let prob = Arc::new(b.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let tr = crate::branch::test_helpers::trail_from_problem(&ctx.problems.problem).unwrap();
     let mut lp = session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();

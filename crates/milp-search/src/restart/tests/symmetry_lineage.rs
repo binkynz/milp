@@ -75,7 +75,7 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
         mip.symmetry.trigger = trigger;
 
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let mut ctx_val = state::LevelContext::new(bundle, 0, None);
+        let mut ctx_val = state::LevelContext::new(bundle, 0, None).unwrap();
         let mut sym_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
         let det = coordinator::records::run_bounded_symmetry(
@@ -223,7 +223,7 @@ fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() 
         mip.symmetry.trigger = policy::SymmetryTrigger::Root;
         mip.symmetry.orbital_gate = policy::SymmetryGate::Always;
         let bundle = state::ProblemBundle::unreduced(orb_prob).expect("bundle");
-        let mut ctx_val = state::LevelContext::new(bundle, 0, None);
+        let mut ctx_val = state::LevelContext::new(bundle, 0, None).unwrap();
         let mut sym_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
         let det = coordinator::records::run_bounded_symmetry(
@@ -510,7 +510,7 @@ fn suspended_restart_root_preserves_pre_restart_symmetry_across_resume() {
     let mut clk = clock::GlobalClock::new(mip.execution.family_weights());
     let mut met = metrics::Metrics::new();
 
-    let mut ctx_absent = Arc::new(state::LevelContext::new(bundle.clone(), 0, None));
+    let mut ctx_absent = Arc::new(state::LevelContext::new(bundle.clone(), 0, None).unwrap());
     let st_absent = root_restart::detect_restarted_symmetry_if_due(
         &mut ctx_absent,
         &mip,
@@ -523,7 +523,7 @@ fn suspended_restart_root_preserves_pre_restart_symmetry_across_resume() {
     assert_eq!(st_absent, super::super::SymmetryDetectionStatus::Pending);
     assert!(ctx_absent.symmetry.is_none());
 
-    let mut ctx_present = Arc::new(state::LevelContext::new(bundle.clone(), 0, None));
+    let mut ctx_present = Arc::new(state::LevelContext::new(bundle.clone(), 0, None).unwrap());
     let st_present = root_restart::detect_restarted_symmetry_if_due(
         &mut ctx_present,
         &mip,
@@ -538,7 +538,7 @@ fn suspended_restart_root_preserves_pre_restart_symmetry_across_resume() {
 
     // 2. Suspend root stage mid-restart and resume through RestartRootResume::Suspended
     //    under both PreRestartSymmetry::Present and PreRestartSymmetry::Absent.
-    let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let make_suspended_stage = |ctx_ref: &Arc<state::LevelContext>| {
         let mut cut_pool = pool::CutPool::with_capacity(64);
         let mut fixings = reduced_costs::GlobalFixingTable::new();

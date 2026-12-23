@@ -626,7 +626,7 @@ mod tests {
         });
         let prob = Arc::new(base.with_families(lazy::Families::new(vec![fam])).unwrap());
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
 
         let mut w = crate::branch::test_helpers::worker_from_context(
@@ -761,7 +761,7 @@ mod tests {
             .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
         let mut w = crate::branch::test_helpers::worker_from_context(
             &ctx,

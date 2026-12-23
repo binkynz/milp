@@ -171,7 +171,7 @@ fn handle_optimal_node_with_cands(
                         &mut worker.relaxation.lp,
                         &mut worker.runtime.node_allocator,
                         &mut worker.runtime.clock,
-                    )
+                    )?
                 {
                     children = split;
                 }
@@ -212,7 +212,7 @@ fn handle_optimal_node_with_cands(
                         &mut worker.relaxation.lp,
                         &mut worker.runtime.node_allocator,
                         &mut worker.runtime.clock,
-                    )
+                    )?
                 };
                 let kind = match split {
                     Some((_, children)) => super::NodeStepKind::Branched { children },
@@ -331,7 +331,7 @@ fn handle_optimal_node_with_cands(
                         &mut worker.relaxation.lp,
                         &mut worker.runtime.node_allocator,
                         &mut worker.runtime.clock,
-                    ) {
+                    )? {
                         super::NodeStepKind::Branched { children }
                     } else {
                         super::NodeStepKind::IntegralRejected {

@@ -608,7 +608,7 @@ mod tests {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(prob.clone()).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
 
         let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).unwrap();

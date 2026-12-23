@@ -791,7 +791,7 @@ mod tests {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
 
         let mut tr = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
@@ -1387,7 +1387,7 @@ mod tests {
             .unwrap();
             let prob = Arc::new(mb.build().unwrap());
             let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-            let ctx = state::LevelContext::new(bundle, 0, None);
+            let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
             let mip = policy::MipPolicy::default();
             let mut tr = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
             let mut lp =

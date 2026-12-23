@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use num_traits::{ToPrimitive as _, Zero as _};
+use num_traits::ToPrimitive as _;
 
 use milp_core::clock;
 use milp_core::domain;
@@ -443,19 +443,4 @@ pub(super) fn accumulate_farkas_row(
     }
 
     Some(())
-}
-
-pub(super) fn floor_div_bigint(
-    num: &num_bigint::BigInt,
-    den: &num_bigint::BigInt,
-) -> num_bigint::BigInt {
-    let q = num / den;
-    let r = num % den;
-    if !r.is_zero()
-        && ((num.sign() == num_bigint::Sign::Minus) != (den.sign() == num_bigint::Sign::Minus))
-    {
-        q - num_bigint::BigInt::from(1_i8)
-    } else {
-        q
-    }
 }

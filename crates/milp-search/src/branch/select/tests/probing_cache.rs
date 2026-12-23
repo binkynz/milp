@@ -527,7 +527,7 @@ fn probe_arm_estimate_snaps_integer_and_grid_objectives() {
     ))
     .unwrap();
     let prob = mb.build().unwrap();
-    let obj_state = state::ObjectiveState::from_problem(&prob, 0);
+    let obj_state = state::ObjectiveState::from_problem(&prob, 0).unwrap();
 
     let arm = probe::ProbeArmOutcome::Optimal {
         objective_approx: 1.5,

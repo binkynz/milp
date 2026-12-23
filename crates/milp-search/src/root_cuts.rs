@@ -561,7 +561,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
         let mut lp =
             session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).expect("lp");
@@ -687,7 +687,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
         let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
         let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
@@ -758,7 +758,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
         let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
         let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
@@ -815,7 +815,7 @@ mod tests {
             .expect("obj");
             let prob = Arc::new(mb.build().expect("prob"));
             let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-            let ctx = state::LevelContext::new(bundle, 0, None);
+            let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
             let mip = policy::MipPolicy::default();
             let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
             let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
@@ -877,7 +877,7 @@ mod tests {
         .expect("lvl1");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mut root_trail = trail::BranchTrail::from_model(&ctx.problems.kernel_model);
 
         // Entry 0: prior to any ObjectiveCutoff -> AllLevels.
@@ -1060,7 +1060,7 @@ mod tests {
                 .expect("families"),
         );
         let bundle = state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mut mip = policy::MipPolicy::default();
         mip.cuts.enabled = policy::Switch::Off;
         let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");

@@ -51,7 +51,8 @@ fn node_validity_scopes_non_root_nodes_below_self() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let expected_global = prob.validity();
-    let ctx = state::LevelContext::new(state::ProblemBundle::unreduced(prob).unwrap(), 0, None);
+    let ctx =
+        state::LevelContext::new(state::ProblemBundle::unreduced(prob).unwrap(), 0, None).unwrap();
 
     let root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
     assert_eq!(eval::node_validity(&ctx, &root), expected_global);
@@ -147,7 +148,7 @@ fn post_cut_lp_resolve_respects_remaining_frame_budget() {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mut mip = policy::MipPolicy::default();
         mip.cuts.family_bits = 1_u32 << cut::SeparatorSlot::Gomory.bit();
         let mut lp =

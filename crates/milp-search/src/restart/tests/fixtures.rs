@@ -42,7 +42,7 @@ pub(super) fn restart_fixture(
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut fixings = reduced_costs::GlobalFixingTable::new();

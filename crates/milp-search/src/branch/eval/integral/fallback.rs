@@ -1,14 +1,19 @@
 //! Fallback branching for LP-integral relaxation points rejected by exact checks.
 
-use milp_core::clock;
 use milp_core::problem::{column, constraint};
+use milp_core::{clock, invariant};
 use milp_model::kernel::model;
 use milp_model::lp_bridge::{basis, session};
 
 use crate::branch::{self, spawn, store, trail};
 
+/// Fallback branching step together with the children it spawned.
+pub type FallbackSplit = (Box<branch::BranchStep>, Vec<store::StoredNode>);
+
 /// Spawns midpoint branching children when an LP-integral relaxation point failed feasibility or
 /// indicator checks while unfixed discrete variables remain open in `trail`.
+///
+/// Fails when an indicator literal of the kernel model has no column in the problem.
 pub fn fallback_branch_rejected_integral(
     req: super::IntegralNodeRequest<'_>,
     primals: &[f64],
@@ -16,7 +21,7 @@ pub fn fallback_branch_rejected_integral(
     lp: &mut session::LpSession,
     node_allocator: &mut store::NodeAllocator,
     clock: &mut clock::DetClock,
-) -> Option<(Box<branch::BranchStep>, Vec<store::StoredNode>)> {
+) -> Result<Option<FallbackSplit>, branch::BranchError> {
     let prob = &req.ctx.problems.problem;
     let km = &req.ctx.problems.kernel_model;
     let vals: Vec<i128> = prob
@@ -41,7 +46,10 @@ pub fn fallback_branch_rejected_integral(
 
     // Prefer branching directly on unfixed indicator literals (or payload integers) for violated indicators.
     for (slot, ind) in km.indicators().iter().enumerate() {
-        let lit_val = vals.get(ind.literal.slot()).copied().unwrap_or(0);
+        let lit_val = vals
+            .get(ind.literal.slot())
+            .copied()
+            .ok_or_else(|| invariant::Error::new(&"eval::integral::fallback::indicator_literal"))?;
         let lit_active = lit_val == i128::from(ind.active_on.value());
         let has_continuous_payload = km.indicator_terms(slot).iter().any(|t| {
             prob.columns()
@@ -73,7 +81,7 @@ pub fn fallback_branch_rejected_integral(
             clock,
         ) {
             let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
-            return Some((Box::new(step), children));
+            return Ok(Some((Box::new(step), children)));
         }
         for term in km.indicator_terms(slot) {
             if let Some(children) = spawn::split_column_children(
@@ -85,7 +93,7 @@ pub fn fallback_branch_rejected_integral(
                 clock,
             ) {
                 let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
-                return Some((Box::new(step), children));
+                return Ok(Some((Box::new(step), children)));
             }
         }
     }
@@ -137,18 +145,20 @@ pub fn fallback_branch_rejected_integral(
             clock,
         ) {
             let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
-            return Some((Box::new(step), children));
+            return Ok(Some((Box::new(step), children)));
         }
     }
 
-    let children = spawn::fallback_branch_children(
+    let Some(children) = spawn::fallback_branch_children(
         fb_req,
         req.node,
         Some(&parent_basis),
         node_allocator,
         clock,
-    )?;
+    ) else {
+        return Ok(None);
+    };
     let step = spawn::fallback_branch_step(&children, req.node_lower.cloned());
 
-    Some((Box::new(step), children))
+    Ok(Some((Box::new(step), children)))
 }

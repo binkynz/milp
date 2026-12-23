@@ -66,7 +66,8 @@ fn par_root_resume_executes_carried_deferred_walk_after_lp_settles() {
     let prob = std::sync::Arc::new(mb.build().expect("prob"));
     let bundle =
         crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).expect("b");
-    let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+    let ctx =
+        std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None).unwrap());
     let wu = clock::DetClock::work_units_to_sub_ticks;
     let deferred_plan = crate::before_lp::DeferredWalkPlan {
         stage_plan: crate::before_lp::PreLpStagePlan {
@@ -378,7 +379,8 @@ fn resumable_root_cuts_persist_lp_session_and_controller_without_re_solve_on_res
     let prob = std::sync::Arc::new(mb.build().unwrap());
     let bundle =
         crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).unwrap();
-    let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+    let ctx =
+        std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None).unwrap());
     let mut mip_policy = policy::MipPolicy::default();
     mip_policy.search.par_root.enabled = policy::Switch::Off;
     let execution = exec::Execution::Inline;
@@ -1265,7 +1267,8 @@ fn stage4_suspends_resumably_on_work_limit_under_resumable_schedule() {
     let prob = std::sync::Arc::new(mb.build().unwrap());
     let bundle =
         crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).unwrap();
-    let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+    let ctx =
+        std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None).unwrap());
     let mut mip_policy = policy::MipPolicy::default();
     mip_policy.cuts.enabled = policy::Switch::Off;
     mip_policy.search.par_root.enabled = policy::Switch::Off;
@@ -1391,7 +1394,8 @@ fn stage4_dispatches_identically_under_single_and_double_work_budget() {
     let prob = std::sync::Arc::new(mb.build().unwrap());
     let bundle =
         crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).unwrap();
-    let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+    let ctx =
+        std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None).unwrap());
     let lowered = std::sync::Arc::new(
         milp_model::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model).unwrap(),
     );
@@ -1529,7 +1533,8 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
     let prob = std::sync::Arc::new(mb.build().expect("prob"));
     let bundle =
         crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob)).expect("b");
-    let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+    let ctx =
+        std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None).unwrap());
     let lowered = std::sync::Arc::new(
         milp_model::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"),
     );
@@ -1818,7 +1823,8 @@ impl LazyRoundingBatch {
         );
         let bundle = crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::clone(&prob))
             .expect("bundle");
-        let ctx = std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None));
+        let ctx =
+            std::sync::Arc::new(crate::branch::state::LevelContext::new(bundle, 0, None).unwrap());
         let lowered = std::sync::Arc::new(
             milp_model::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model)
                 .expect("low"),

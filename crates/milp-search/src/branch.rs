@@ -583,7 +583,7 @@ mod tests {
     fn worker_pipeline_exports_1uip_clauses_and_enforces_prefix_determinism() {
         let prob = build_branching_problem();
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let mip = policy::MipPolicy::default();
 
         let run_once = || {

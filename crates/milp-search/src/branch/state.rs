@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use num_traits::ToPrimitive as _;
 
+use milp_core::invariant;
 use milp_core::problem::{self, column, objective};
 use milp_core::space::{self, lazy, validity};
 use milp_exact::{number, value};
@@ -93,10 +94,15 @@ pub struct ObjectiveState {
 }
 
 impl ObjectiveState {
-    /// Builds objective metadata from `prob` at level slot `active_slot`.
-    #[must_use]
-    pub fn from_problem(prob: &problem::Problem, active_slot: usize) -> Self {
-        let active_level = objective::LevelId::new(u32::try_from(active_slot).unwrap_or(0));
+    /// Builds objective metadata from `prob` at level slot `active_slot`, or an invariant error
+    /// when no [`objective::LevelId`] can represent the slot.
+    pub fn from_problem(
+        prob: &problem::Problem,
+        active_slot: usize,
+    ) -> Result<Self, invariant::Error> {
+        let active_level = u32::try_from(active_slot)
+            .map(objective::LevelId::new)
+            .map_err(|_| invariant::Error::new(&"branch::state::from_problem::active_slot"))?;
         let (position, hold_rule, offset, obj_terms_all_int, objective_grid) = if let Some(lvl) =
             prob.objectives().level(active_level)
         {
@@ -136,23 +142,23 @@ impl ObjectiveState {
             )
         };
 
-        Self {
+        Ok(Self {
             active_level,
             active_slot,
             position,
             hold_rule,
             offset,
-            base_validity: match active_slot.checked_sub(1) {
+            base_validity: match active_level.get().checked_sub(1) {
                 None => prob.validity(),
-                Some(held_slot) => objective::View::new(
-                    objective::LevelId::new(u32::try_from(held_slot).unwrap_or(0)),
+                Some(held) => objective::View::new(
+                    objective::LevelId::new(held),
                     objective::Position::Earlier,
                 )
                 .after(),
             },
             all_integer_objective: obj_terms_all_int,
             objective_grid,
-        }
+        })
     }
 
     /// Converts a low-level exact [`value::Value`] safe dual bound into canonical [`number::Rational`],
@@ -287,20 +293,20 @@ pub struct LevelContext {
 }
 
 impl LevelContext {
-    /// Creates a [`LevelContext`] for `problems` targeting `active_slot`.
-    #[must_use]
+    /// Creates a [`LevelContext`] for `problems` targeting `active_slot`, failing as
+    /// [`ObjectiveState::from_problem`] does.
     pub fn new(
         problems: ProblemBundle,
         active_slot: usize,
         symmetry: Option<Arc<symmetry::propagate::SymmetryPropagator>>,
-    ) -> Self {
-        let objective = ObjectiveState::from_problem(&problems.problem, active_slot);
+    ) -> Result<Self, invariant::Error> {
+        let objective = ObjectiveState::from_problem(&problems.problem, active_slot)?;
 
-        Self {
+        Ok(Self {
             problems,
             objective,
             symmetry,
-        }
+        })
     }
 }
 
@@ -493,7 +499,7 @@ mod tests {
             }
             let prob = Arc::new(mb.build().unwrap());
             for slot in 0..usize::try_from(levels).unwrap() {
-                let obj = state::ObjectiveState::from_problem(&prob, slot);
+                let obj = state::ObjectiveState::from_problem(&prob, slot).unwrap();
                 let reach = obj.base_validity.reach();
                 assert!(reach.holds_at(obj.active_level), "slot {slot} of {levels}");
                 for later in obj.active_level.get()..levels.saturating_add(2) {
@@ -509,6 +515,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unrepresentable_level_slot_fails_loudly_instead_of_targeting_level_zero() {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let site = "branch::state::from_problem::active_slot";
+
+        let err = state::ObjectiveState::from_problem(&prob, usize::MAX).unwrap_err();
+        assert_eq!(err.at(), site);
+
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let err = state::LevelContext::new(bundle, usize::MAX, None)
+            .err()
+            .unwrap();
+        assert_eq!(err.at(), site);
     }
 
     #[test]
@@ -532,7 +562,7 @@ mod tests {
         let prob = Arc::new(mb.build().unwrap());
 
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         assert!(ctx.objective.all_integer_objective);
 
         // At Last level with empty ties and integer objective, inc = 5 -> cutoff = 4 (lb > 4 implies lb >= 5).
@@ -568,7 +598,7 @@ mod tests {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         assert_eq!(ctx.objective.objective_grid, Some(2));
 
         // safe = 5 -> raw = 7 -> snapped up to multiple of 2 = 8.

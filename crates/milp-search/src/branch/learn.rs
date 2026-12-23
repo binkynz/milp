@@ -722,7 +722,7 @@ mod tests {
         let f_ray = f_lp.last_farkas_ray().expect("farkas ray").clone();
         let f_bundle =
             crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(f_prob)).unwrap();
-        let f_ctx = crate::branch::state::LevelContext::new(f_bundle, 0, None);
+        let f_ctx = crate::branch::state::LevelContext::new(f_bundle, 0, None).unwrap();
         let f_node = crate::branch::store::StoredNode::root(node_id, 0);
         let mut f_store = conflict::ConflictStore::with_limits(64, 16);
         let mut f_metrics = milp_model::kernel::metrics::MetricsDelta::default();
@@ -791,7 +791,7 @@ mod tests {
             .unwrap();
         let bundle =
             crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob)).unwrap();
-        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None);
+        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None).unwrap();
         let node = crate::branch::store::StoredNode::root(node_id, 0);
         let l_ctx = learn::build_learn_context(&ctx, &node, policy::MipPolicy::default());
         let store = conflict::ConflictStore::with_limits(64, 16);
@@ -921,7 +921,7 @@ mod tests {
         };
         let bundle =
             crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob)).unwrap();
-        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None);
+        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None).unwrap();
         let node = crate::branch::store::StoredNode::root(node_id, 0);
         let l_ctx = learn::build_learn_context(&ctx, &node, policy::MipPolicy::default());
         let store = conflict::ConflictStore::with_limits(64, 16);
@@ -1048,7 +1048,7 @@ mod tests {
                 let bundle =
                     crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob))
                         .unwrap();
-                let ctx = crate::branch::state::LevelContext::new(bundle, 0, None);
+                let ctx = crate::branch::state::LevelContext::new(bundle, 0, None).unwrap();
                 let node = crate::branch::store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
                 let l_ctx = learn::build_learn_context(&ctx, &node, policy::MipPolicy::default());
                 let store = conflict::ConflictStore::with_limits(64, 16);
@@ -1118,7 +1118,7 @@ mod tests {
 
         let bundle =
             crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob)).unwrap();
-        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None);
+        let ctx = crate::branch::state::LevelContext::new(bundle, 0, None).unwrap();
         let node = crate::branch::store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
         let l_ctx = learn::build_learn_context(&ctx, &node, policy::MipPolicy::default());
         let store = conflict::ConflictStore::with_limits(64, 16);
@@ -1224,7 +1224,7 @@ mod tests {
         let km1 = model::Model::from_problem(&prob1).unwrap();
         let bundle1 =
             crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob1)).unwrap();
-        let ctx1 = crate::branch::state::LevelContext::new(bundle1, 0, None);
+        let ctx1 = crate::branch::state::LevelContext::new(bundle1, 0, None).unwrap();
         let mut node1 = crate::branch::store::StoredNode::root(root_id, 0);
         node1.id = node_id;
         node1.tree.lineage = node1.tree.lineage.child(node_id);
@@ -1346,7 +1346,7 @@ mod tests {
         let km2 = model::Model::from_problem(&prob2).unwrap();
         let bundle2 =
             crate::branch::state::ProblemBundle::unreduced(std::sync::Arc::new(prob2)).unwrap();
-        let ctx2 = crate::branch::state::LevelContext::new(bundle2, 0, None);
+        let ctx2 = crate::branch::state::LevelContext::new(bundle2, 0, None).unwrap();
         let node2 = crate::branch::store::StoredNode::root(root_id, 0);
 
         let mut store2 = conflict::ConflictStore::with_limits(64, 16);

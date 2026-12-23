@@ -548,7 +548,7 @@ mod tests {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
         let mip = policy::MipPolicy::default();
         let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).unwrap());
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).unwrap());
@@ -612,7 +612,7 @@ mod tests {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
         let mip = policy::MipPolicy::default();
         let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).unwrap());
 
@@ -691,7 +691,7 @@ mod tests {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
         let mip = policy::MipPolicy::default();
         let km = &ctx.problems.kernel_model;
         let none = metrics::Metrics::new();

@@ -6,7 +6,7 @@ use milp_model::kernel::metrics;
 use milp_model::lp_bridge::{basis, session, verify};
 
 use crate::par_root::{self, steering};
-use crate::{self as search, commit, node_tasks, root_tasks, waves};
+use crate::{self as search, clock_merge, commit, node_tasks, root_tasks, waves};
 
 /// Live LP of the furthest `CutLoop` worker, carried across rounds.
 #[derive(Default)]
@@ -123,14 +123,12 @@ impl RoundMerge<'_, '_, '_> {
                     active_clk,
                 )
             });
-            let eval_clk = det_clock.take_delta();
-            let eval_sub = eval_clk.sub_ticks();
-            if eval_sub > 0 {
-                self.targets
-                    .delta
-                    .add_phase_sub_ticks(metrics::Phase::RootHeuristics, eval_sub);
-                global_clock.merge_deltas([eval_clk]);
-            }
+            clock_merge::charge_phase(
+                det_clock,
+                global_clock,
+                self.targets.delta,
+                metrics::Phase::RootHeuristics,
+            );
             if !self.within_budget() {
                 break;
             }

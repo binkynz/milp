@@ -87,7 +87,7 @@ fn worker_resolves_sb_forced_fixings_to_close_root_optimum() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
@@ -142,7 +142,7 @@ fn worker_pauses_cleanly_when_cancelled_during_strong_branching() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
@@ -230,7 +230,7 @@ fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
 
     let mut inc_w =
@@ -485,7 +485,7 @@ fn worker_records_child_lp_pseudocost_observation_and_inference_gains() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mut mip = policy::MipPolicy::default();
     mip.branch.probe.max_pivots = policy::PositiveCount::const_new(4);
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 7, 0).unwrap();
@@ -610,7 +610,7 @@ fn worker_objective_cutoff_tightens_vub_chain_and_prunes_dominated_node() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
@@ -664,7 +664,7 @@ fn worker_sync_symmetry_installs_propagator_after_none_init() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
 
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
@@ -702,7 +702,7 @@ fn strict_rc_cutoff_subtracts_grid_only_for_last_untied_integer_level() {
     ))
     .unwrap();
     let prob = mb.build().unwrap();
-    let obj_last = state::ObjectiveState::from_problem(&prob, 0);
+    let obj_last = state::ObjectiveState::from_problem(&prob, 0).unwrap();
     let inc = number::Rational::from(9_i128);
 
     // Last level, empty ties, grid = 3 -> strict improvement cutoff is 9 - 3 = 6.
@@ -746,7 +746,7 @@ fn live_node_dive_finds_incumbent_and_restores_trail_and_warm_lp() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 11, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
@@ -853,7 +853,7 @@ fn live_node_dive_verifies_mixed_integer_completion_with_reserve() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 13, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
@@ -926,7 +926,7 @@ fn live_node_dive_replays_global_fixings_and_deltas_cleanly_after_lp_rebuild() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
@@ -1036,7 +1036,7 @@ fn live_node_dive_prefix_determinism_under_l_and_2l_budgets() {
         .unwrap();
         let prob = Arc::new(mb.build().unwrap());
         let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-        state::LevelContext::new(bundle, 0, None)
+        state::LevelContext::new(bundle, 0, None).unwrap()
     };
     let mip = policy::MipPolicy::default();
     let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -1104,7 +1104,7 @@ fn live_node_dive_conflict_arm_rounds_half_down() {
     )
     .unwrap();
     let bundle = state::ProblemBundle::unreduced(Arc::new(mb.build().unwrap())).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let spec = worker::NodeRunSpec {
         ctx: &ctx,
         global_fixings: &[],
@@ -1172,7 +1172,7 @@ fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let spec = worker::NodeRunSpec {
         ctx: &ctx,
@@ -1293,7 +1293,7 @@ fn active_path_caches_frames_and_bounds_rollback_work_across_budget_expired_plun
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
 
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
@@ -1399,7 +1399,7 @@ fn closed_node_immediately_prunes_below_clauses_and_keeps_global_clauses() {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
     let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
@@ -1496,7 +1496,7 @@ fn node_step_and_live_dive_cleanup_run_all_unwind_steps_and_preserve_primary_err
         .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
 
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 19, 0).unwrap();
@@ -1612,7 +1612,7 @@ fn run_node_step_preserves_equal_bound_node_when_incumbent_rank_is_present() {
     assert!(prob.tie().entries().is_empty());
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
     // Use `Position::Last` with empty `prob.tie()` to exercise the exact tie-pruning gate.
-    let mut ctx = state::LevelContext::new(bundle, 0, None);
+    let mut ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     ctx.objective.position = objective::Position::Last;
     assert!(!ctx.objective.all_integer_objective);
 
@@ -1715,7 +1715,7 @@ fn accepted_leaf_without_dual_proof_splits_its_open_integers() {
         .unwrap();
     }
     let bundle = state::ProblemBundle::unreduced(Arc::new(mb.build().unwrap())).unwrap();
-    let ctx = state::LevelContext::new(bundle, 0, None);
+    let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     let mip = policy::MipPolicy::default();
     let mut w = test_helpers::worker_from_context(&ctx, mip, clock::WorkerId::MAIN, 25, 0).unwrap();
     let bound = number::Rational::from(1_i64);
@@ -1808,7 +1808,7 @@ fn unsolved_continuation_preserves_equal_bound_node_when_incumbent_rank_is_prese
     let prob = Arc::new(mb.build().unwrap());
     assert!(prob.tie().entries().is_empty());
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
-    let mut ctx = state::LevelContext::new(bundle, 0, None);
+    let mut ctx = state::LevelContext::new(bundle, 0, None).unwrap();
     ctx.objective.position = objective::Position::Last;
 
     let mip = policy::MipPolicy::default();
@@ -1962,7 +1962,7 @@ fn stop_test_context() -> state::LevelContext {
     .unwrap();
     let prob = Arc::new(mb.build().unwrap());
     let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-    state::LevelContext::new(bundle, 0, None)
+    state::LevelContext::new(bundle, 0, None).unwrap()
 }
 
 #[test]

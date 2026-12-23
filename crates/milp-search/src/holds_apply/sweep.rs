@@ -170,28 +170,16 @@ pub(super) fn re_elide_level_rows(
             && let Some(&(col_id, coeff)) = kept.first()
             && let Some(col) = cols.get(col_id.slot())
             && col.integrality() == problem::column::Integrality::Integer
+            && let Some((side, val128)) = lower_hold::integer_singleton_bound(u, coeff)
+            && let Ok(v64) = i64::try_from(val128)
+            && domain::Bounds::admits(val128)
+            && let Some(col_mut) = cols.get_mut(col_id.slot())
         {
-            let (side, val128) = if coeff > 0 {
-                (
-                    domain::Side::Upper,
-                    lower_hold::floor_div_i128(u, i128::from(coeff)),
-                )
-            } else {
-                (
-                    domain::Side::Lower,
-                    lower_hold::ceil_div_i128(-u, -i128::from(coeff)),
-                )
-            };
-            if let Ok(v64) = i64::try_from(val128)
-                && domain::Bounds::admits(val128)
-                && let Some(col_mut) = cols.get_mut(col_id.slot())
-            {
-                if !face_fixings::tighten_column_side(col_mut, side, v64)? {
-                    return Ok(false);
-                }
-                *slot = None;
-                continue;
+            if !face_fixings::tighten_column_side(col_mut, side, v64)? {
+                return Ok(false);
             }
+            *slot = None;
+            continue;
         }
 
         let lower_redundant = adj_lo.is_none_or(|l| !open_min && span_min >= l);

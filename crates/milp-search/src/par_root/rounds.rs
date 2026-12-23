@@ -285,7 +285,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lo"));
 
         // Zero remaining budget skips ray detection completely without advancing clocks.
@@ -385,7 +385,7 @@ mod tests {
         .expect("obj");
         let prob = Arc::new(mb.build().expect("prob"));
         let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-        let ctx = state::LevelContext::new(bundle, 0, None);
+        let ctx = state::LevelContext::new(bundle, 0, None).unwrap();
         let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lo"));
 
         let run_settle = |global_rem: Option<u64>| {

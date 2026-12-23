@@ -11,7 +11,7 @@ use milp_model::policy;
 
 use super::budgets;
 use crate::branch::{reduced_costs, state};
-use crate::{self as search, commit, node_tasks, pure_lp};
+use crate::{self as search, clock_merge, commit, node_tasks, pure_lp};
 
 pub(super) fn try_certify_unbounded_at_incumbent(
     ctx: &state::LevelContext,
@@ -38,10 +38,7 @@ pub(super) fn try_certify_unbounded_at_incumbent(
             active_clk,
         )
     });
-    let d = main_clk.take_delta();
-    if d.sub_ticks() > 0 {
-        global_clock.merge_deltas([d]);
-    }
+    clock_merge::merge_pending(main_clk, global_clock);
     Ok(res?.ok())
 }
 
@@ -200,11 +197,8 @@ pub(super) fn run_root_heur_pass(
                 active_clk,
             )
         });
-        let eval_clk = main_clk.take_delta();
-        if eval_clk.sub_ticks() > 0 {
-            global_metrics.record_phase(metrics::Phase::RootHeuristics, eval_clk.sub_ticks());
-            global_clock.merge_deltas([eval_clk]);
-        }
+        let eval_sub = clock_merge::merge_pending(main_clk, global_clock);
+        global_metrics.record_phase(metrics::Phase::RootHeuristics, eval_sub);
         let eval_budget_ok = matches!(
             search::check_budget(pass.mip_policy, global_clock, pass.cancel),
             clock::CheckOutcome::Continue

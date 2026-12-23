@@ -1,6 +1,6 @@
 //! Per-level policy resolution, initial component block building, and inter-level splitting.
 
-use milp_core::{clock, domain, problem, util};
+use milp_core::{clock, domain, invariant, problem, util};
 use milp_exact::number;
 use milp_model::kernel::cert_policy;
 use milp_model::policy;
@@ -66,7 +66,7 @@ pub(super) fn build_initial_blocks(
     level_defs: &[(problem::objective::LevelId, problem::objective::Level)],
     mip_policy: &policy::MipPolicy,
     warm_starts: &[Vec<number::Rational>],
-) -> super::InitialBlocks {
+) -> Result<super::InitialBlocks, invariant::Error> {
     let n_orig = problem.columns().len();
     let num_levels = level_defs.len();
     let mut fixed_parent_cols = vec![None; n_orig];
@@ -75,7 +75,9 @@ pub(super) fn build_initial_blocks(
 
     if can_auto_split_from(problem, level_defs, mip_policy, 0) {
         match component::decompose_macro_problem(problem, &mut prep_clk) {
-            component::ProblemDecomposition::Infeasible => return super::InitialBlocks::Infeasible,
+            component::ProblemDecomposition::Infeasible => {
+                return Ok(super::InitialBlocks::Infeasible);
+            }
             component::ProblemDecomposition::AllFixed {
                 fixed,
                 fixed_obj_offsets,
@@ -88,13 +90,13 @@ pub(super) fn build_initial_blocks(
                 let delta = prep_clk.take_delta();
                 let mut gc = clock::GlobalClock::new(mip_policy.execution.family_weights());
                 gc.merge_deltas([delta]);
-                return super::InitialBlocks::Ready {
+                return Ok(super::InitialBlocks::Ready {
                     blocks: Vec::new(),
                     fixed_parent_cols,
                     all_fixed_obj_offsets: fixed_obj_offsets,
                     prep_sub_ticks: gc.cumulative_sub_ticks(),
                     prep_stats: gc.cumulative_stats(),
-                };
+                });
             }
             component::ProblemDecomposition::Components {
                 slices,
@@ -123,7 +125,7 @@ pub(super) fn build_initial_blocks(
                             None,
                             &mut cand_fixed,
                             &mut folded_offsets,
-                        ) {
+                        )? {
                             continue;
                         }
                         let child_ws = project::project_warm_starts(warm_starts, &slice.orig_cols);
@@ -143,13 +145,13 @@ pub(super) fn build_initial_blocks(
                     let delta = prep_clk.take_delta();
                     let mut gc = clock::GlobalClock::new(mip_policy.execution.family_weights());
                     gc.merge_deltas([delta]);
-                    return super::InitialBlocks::Ready {
+                    return Ok(super::InitialBlocks::Ready {
                         blocks,
                         fixed_parent_cols: cand_fixed,
                         all_fixed_obj_offsets: folded_offsets,
                         prep_sub_ticks: gc.cumulative_sub_ticks(),
                         prep_stats: gc.cumulative_stats(),
-                    };
+                    });
                 }
             }
             component::ProblemDecomposition::Bypassed => {}
@@ -169,13 +171,13 @@ pub(super) fn build_initial_blocks(
         settled_optimal: false,
     };
 
-    super::InitialBlocks::Ready {
+    Ok(super::InitialBlocks::Ready {
         blocks: vec![block],
         fixed_parent_cols,
         all_fixed_obj_offsets: vec![0; num_levels],
         prep_sub_ticks: 0,
         prep_stats: clock::UnweightedStats::default(),
-    }
+    })
 }
 
 pub(super) struct SplitContext<'a> {
@@ -197,12 +199,12 @@ pub(super) fn try_split_block_after_level(
     fixed_parent_cols: &mut [Option<i64>],
     all_fixed_obj_offsets: &mut [i128],
     trans_clk: &mut clock::DetClock,
-) -> SplitAction {
+) -> Result<SplitAction, invariant::Error> {
     let parent_n_cols = block.working.base_problem.columns().len();
     let parent_n_cons = block.working.base_problem.constraints().len();
 
     match component::decompose_macro_problem(&block.working.base_problem, trans_clk) {
-        component::ProblemDecomposition::Infeasible => SplitAction::Infeasible,
+        component::ProblemDecomposition::Infeasible => Ok(SplitAction::Infeasible),
         component::ProblemDecomposition::AllFixed {
             fixed,
             fixed_obj_offsets,
@@ -214,7 +216,7 @@ pub(super) fn try_split_block_after_level(
             {
                 *dst = dst.saturating_add(add);
             }
-            SplitAction::Children(Vec::new())
+            Ok(SplitAction::Children(Vec::new()))
         }
         component::ProblemDecomposition::Components {
             slices,
@@ -228,7 +230,7 @@ pub(super) fn try_split_block_after_level(
                         && s.problem.constraints().len() == parent_n_cons
                 });
             if unchanged_single || slices.is_empty() {
-                return SplitAction::Unsplit(Box::new(block));
+                return Ok(SplitAction::Unsplit(Box::new(block)));
             }
 
             let mut cand_fixed = fixed_parent_cols.to_vec();
@@ -243,7 +245,7 @@ pub(super) fn try_split_block_after_level(
                     block.orig_col_map.as_deref(),
                     &mut cand_fixed,
                     &mut cand_offsets,
-                ) {
+                )? {
                     kept_slices.push(slice);
                 }
             }
@@ -251,17 +253,19 @@ pub(super) fn try_split_block_after_level(
             if kept_slices.is_empty() {
                 fixed_parent_cols.copy_from_slice(&cand_fixed);
                 all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
-                return SplitAction::Children(Vec::new());
+                return Ok(SplitAction::Children(Vec::new()));
             }
 
+            let parent_holds = project::fold_parent_holds(
+                &block.local_exact_holds,
+                &cand_offsets_before_fold,
+                &cand_offsets,
+            )?;
+
             if kept_slices.len() == 1 {
-                let child_holds = project::adjust_single_child_holds(
-                    &block.local_exact_holds,
-                    &cand_offsets_before_fold,
-                    &cand_offsets,
-                );
+                let child_holds = project::adjust_single_child_holds(&parent_holds);
                 let Some(slice) = kept_slices.into_iter().next() else {
-                    return SplitAction::Unsplit(Box::new(block));
+                    return Ok(SplitAction::Unsplit(Box::new(block)));
                 };
                 let composed_map =
                     project::compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
@@ -278,7 +282,7 @@ pub(super) fn try_split_block_after_level(
 
                 fixed_parent_cols.copy_from_slice(&cand_fixed);
                 all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
-                return SplitAction::Children(vec![super::ActiveBlock {
+                return Ok(SplitAction::Children(vec![super::ActiveBlock {
                     orig_col_map: Some(composed_map),
                     working,
                     warm_starts: child_ws,
@@ -289,11 +293,11 @@ pub(super) fn try_split_block_after_level(
                     cached_reduced: None,
                     resumable: None,
                     settled_optimal: false,
-                }]);
+                }]));
             }
 
             let Some(parent_inc) = block.working.carried_incumbent.as_ref() else {
-                return SplitAction::Unsplit(Box::new(block));
+                return Ok(SplitAction::Unsplit(Box::new(block)));
             };
             let fixed_match = fixed.iter().all(|fc| {
                 parent_inc
@@ -304,7 +308,7 @@ pub(super) fn try_split_block_after_level(
                     == Some(i128::from(fc.value))
             });
             if !fixed_match {
-                return SplitAction::Unsplit(Box::new(block));
+                return Ok(SplitAction::Unsplit(Box::new(block)));
             }
 
             let mut child_ws_list = Vec::with_capacity(kept_slices.len());
@@ -318,7 +322,7 @@ pub(super) fn try_split_block_after_level(
                     split_ctx.next_lvl_idx,
                     &mut child_ws,
                 ) else {
-                    return SplitAction::Unsplit(Box::new(block));
+                    return Ok(SplitAction::Unsplit(Box::new(block)));
                 };
                 child_ws_list.push(child_ws);
                 child_incs.push(child_inc);
@@ -327,17 +331,15 @@ pub(super) fn try_split_block_after_level(
             let Some(per_slice_holds) =
                 project::project_holds_to_slices(project::HoldProjectionInput {
                     parent_prob: &block.working.base_problem,
-                    parent_holds: &block.local_exact_holds,
+                    parent_holds: &parent_holds,
                     kept_slices: &kept_slices,
                     child_incs: &child_incs,
-                    offsets_before: &cand_offsets_before_fold,
-                    offsets_after: &cand_offsets,
                     current_lvl_id: split_ctx.lvl_id,
                     exact_hold_satisfied: split_ctx.exact_hold_satisfied,
                     last_reading: block.last_reading.as_ref(),
                 })
             else {
-                return SplitAction::Unsplit(Box::new(block));
+                return Ok(SplitAction::Unsplit(Box::new(block)));
             };
 
             let mut out = Vec::with_capacity(kept_slices.len());
@@ -366,9 +368,9 @@ pub(super) fn try_split_block_after_level(
 
             fixed_parent_cols.copy_from_slice(&cand_fixed);
             all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
-            SplitAction::Children(out)
+            Ok(SplitAction::Children(out))
         }
-        component::ProblemDecomposition::Bypassed => SplitAction::Unsplit(Box::new(block)),
+        component::ProblemDecomposition::Bypassed => Ok(SplitAction::Unsplit(Box::new(block))),
     }
 }
 

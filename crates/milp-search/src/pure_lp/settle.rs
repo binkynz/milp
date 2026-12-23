@@ -42,8 +42,9 @@ pub(super) fn settle(
             safe_bound, primal, ..
         } => {
             if clock::CancelToken::any_cancelled(cancel) {
-                let dual =
-                    safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+                let dual = safe_bound
+                    .map(|b| helpers::exact_bound_to_rational(problem, active_level, b))
+                    .transpose()?;
                 return Ok(helpers::stopped_result(
                     active_level,
                     clock::StopReason::Cancelled,
@@ -56,8 +57,9 @@ pub(super) fn settle(
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, global_clock, cancel)
             {
-                let dual =
-                    safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+                let dual = safe_bound
+                    .map(|b| helpers::exact_bound_to_rational(problem, active_level, b))
+                    .transpose()?;
                 return Ok(helpers::stopped_result(
                     active_level,
                     reason,
@@ -87,8 +89,9 @@ pub(super) fn settle(
             if lp.last_vertex_confirmation()
                 != simplex_solve::solution::VertexConfirmation::Confirmed
             {
-                let dual =
-                    safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+                let dual = safe_bound
+                    .map(|b| helpers::exact_bound_to_rational(problem, active_level, b))
+                    .transpose()?;
                 let stop = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
                 return Ok(helpers::stopped_result(
                     active_level,
@@ -127,7 +130,8 @@ pub(super) fn settle(
                         search::check_budget(mip_policy, global_clock, cancel)
                     {
                         let dual = safe_bound
-                            .map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+                            .map(|b| helpers::exact_bound_to_rational(problem, active_level, b))
+                            .transpose()?;
                         return Ok(helpers::stopped_result(
                             active_level,
                             reason,
@@ -141,7 +145,7 @@ pub(super) fn settle(
                     )?)
                 }
             };
-            let ctx = state::LevelContext::new(bundle, active_level.slot(), None);
+            let ctx = state::LevelContext::new(bundle, active_level.slot(), None)?;
             let eval_req = candidate::EvalRequest {
                 ctx: &ctx,
                 lp_policy: &mip_policy.lp_bridge,
@@ -161,8 +165,9 @@ pub(super) fn settle(
                 },
             );
 
-            let safe_rat =
-                safe_bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+            let safe_rat = safe_bound
+                .map(|b| helpers::exact_bound_to_rational(problem, active_level, b))
+                .transpose()?;
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, global_clock, cancel)
             {
@@ -347,7 +352,7 @@ pub(super) fn settle(
             reduced_costs: None,
         }),
         session::LpOutcome::Cutoff { safe_bound } => {
-            let dual = helpers::exact_bound_to_rational(problem, active_level, safe_bound);
+            let dual = helpers::exact_bound_to_rational(problem, active_level, safe_bound)?;
             Ok(helpers::stopped_result(
                 active_level,
                 clock::StopReason::WorkLimit,
@@ -357,7 +362,9 @@ pub(super) fn settle(
             ))
         }
         session::LpOutcome::Unsolved { cause, bound } => {
-            let dual = bound.map(|b| helpers::exact_bound_to_rational(problem, active_level, b));
+            let dual = bound
+                .map(|b| helpers::exact_bound_to_rational(problem, active_level, b))
+                .transpose()?;
             let reason = match cause {
                 simplex_solve::Cause::Cancelled => clock::StopReason::Cancelled,
                 simplex_solve::Cause::Budget => clock::StopReason::WorkLimit,

@@ -609,5 +609,6 @@ pub(crate) fn build_level_ctx(
 ) -> Result<state::LevelContext, search::SearchError> {
     let km = Arc::new(model::Model::from_problem(&problem_arc)?);
     let bundle = state::ProblemBundle::new(problem_arc, orig_arc, km, Arc::new(st), Arc::new(ps));
-    Ok(state::LevelContext::new(bundle, active_slot, None))
+
+    Ok(state::LevelContext::new(bundle, active_slot, None)?)
 }

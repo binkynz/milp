@@ -106,7 +106,7 @@ fn worker_cut_sync_detects_pool_eviction_and_generation_reuse_cleanly() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
@@ -211,7 +211,7 @@ fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
     let wu = clock::DetClock::work_units_to_sub_ticks;
 
@@ -384,7 +384,7 @@ fn single_worker_execute_preserves_plunge_child_order() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
@@ -510,7 +510,7 @@ fn worker_cut_sync_retains_root_cuts_in_generation_order_before_tree_cuts() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     // Base cap = base_rows.div_ceil(2).max(32) = 32; 32 active root cuts remain retained.
@@ -651,7 +651,7 @@ fn worker_cut_sync_scales_past_256_active_root_cuts_without_thrashing() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut shared_pool = pool::CutPool::with_capacity(512);
@@ -751,7 +751,7 @@ fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mut mip = policy::MipPolicy::default();
     mip.heur.submip.submip_work_cap = policy::DetBudget::from_ticks(2_048);
     let wu = clock::DetClock::work_units_to_sub_ticks;
@@ -872,7 +872,7 @@ fn eval_relaxed_obj_uses_active_lex_level_slot() {
     .expect("lvl1");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = state::LevelContext::new(bundle, 1, None);
+    let ctx = state::LevelContext::new(bundle, 1, None).unwrap();
     let primals = [1.0_f64, 0.5_f64];
 
     let val = super::live_dive::eval_relaxed_obj_f64(
@@ -907,7 +907,7 @@ fn node_batch_executes_credit_gated_live_node_dive_without_tree_heur_slot() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
@@ -1067,7 +1067,7 @@ fn live_node_dive_not_suppressed_by_tie_bound_on_earlier_lex_level() {
     .expect("l1");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
@@ -1186,7 +1186,7 @@ fn worker_tree_heur_candidate_sets_found_candidate_and_skips_redundant_live_dive
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
@@ -1295,7 +1295,7 @@ fn live_dive_does_not_refill_after_restart_slot_rebuild_and_scales_across_worker
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let wu = clock::DetClock::work_units_to_sub_ticks;
 
     let mut m = metrics::Metrics::new();
@@ -1439,7 +1439,7 @@ fn tree_lns_assignments_do_not_inherit_local_boxes_while_standard_and_deferred_d
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
     let view = super::EpochSharedView {
         ctx,
@@ -1561,7 +1561,7 @@ fn worker_assignment_prunes_dead_below_clauses_and_preserves_global_clauses() {
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
 
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
@@ -1725,7 +1725,7 @@ fn cut_sync_skips_diverged_local_pool_when_table_is_none_and_syncs_coord_pool() 
     .expect("obj");
     let prob = Arc::new(b.build().expect("prob"));
     let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
-    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+    let ctx = Arc::new(state::LevelContext::new(bundle, 0, None).unwrap());
     let mip = policy::MipPolicy::default();
     let mut slot = new_worker_slot(clock::WorkerId::MAIN, &ctx, &mip, 1).expect("slot");
 
