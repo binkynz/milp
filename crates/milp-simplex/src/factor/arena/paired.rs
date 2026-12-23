@@ -2,6 +2,7 @@
 
 use milp_core::index;
 
+use crate::factor::route;
 use crate::session;
 
 // Growable per-line paired key/value storage with spare slots and automatic compaction.
@@ -37,11 +38,13 @@ impl<'a, K, V> LineView<'a, K, V> {
     }
 
     #[inline]
-    pub(crate) fn keys(&self, slot: usize) -> Option<&'a [K]> {
+    pub(crate) fn successors(&self, slot: usize) -> Option<route::Line<'a, K>> {
         let span = self.spans.get(slot)?;
-        let begin = span.start as usize;
-        let end = begin + span.length as usize;
-        self.keys.get(begin..end)
+        Some(route::Line {
+            pool: self.keys,
+            begin: span.start as usize,
+            length: span.length as usize,
+        })
     }
 }
 

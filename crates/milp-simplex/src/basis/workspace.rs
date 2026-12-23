@@ -24,6 +24,8 @@ pub(crate) struct Workspace {
     pub(super) tableau: TableauVectors,
     basis: BasisVectors,
     pub(super) rho_bits: Vec<u64>,
+    // Room for every variable, past the end of which PRICE writes those it may list.
+    pub(super) listed: Vec<slot::Var>,
     pub(super) priced: u64,
 }
 
@@ -61,6 +63,7 @@ impl Workspace {
                 rhs: scattered::Scattered::new(rows),
             },
             rho_bits: Vec::new(),
+            listed: Vec::new(),
             priced: 0,
         }
     }
@@ -80,6 +83,7 @@ impl Workspace {
                 rhs: scattered::Scattered::new(0),
             },
             rho_bits: Vec::new(),
+            listed: Vec::new(),
             priced: 0,
         }
     }

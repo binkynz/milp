@@ -170,9 +170,7 @@ impl super::Upper {
                             return Err(missing);
                         };
                         let value = *y_slot;
-                        if value.to_bits() != 0 {
-                            *y_slot = 0.0;
-                        }
+                        *y_slot = 0.0;
                         if value.abs() < policy::ZERO {
                             touched += 1;
                             continue;
@@ -220,7 +218,7 @@ impl super::Upper {
         };
         touched += self.reach.explore(
             y.keys_slice().iter().map(|&row| enter(row)),
-            |node| cols.keys(node as usize),
+            |node| cols.successors(node as usize),
             enter,
         )?;
         self.reach
@@ -236,9 +234,7 @@ impl super::Upper {
                 return Err(missing);
             };
             let value = *y_slot;
-            if value.to_bits() != 0 {
-                *y_slot = 0.0;
-            }
+            *y_slot = 0.0;
             if value.abs() < policy::ZERO {
                 touched += 1;
                 continue;

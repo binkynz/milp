@@ -101,9 +101,9 @@ impl Lower {
             x.keys_slice().iter().map(|&row| enter(row)),
             |node| {
                 if node == Links::NONE {
-                    Some(&[])
+                    Some(reach::Line::EMPTY)
                 } else {
-                    etas.eta_rows(slot::Eta::from_slot(node))
+                    etas.eta_line(slot::Eta::from_slot(node))
                 }
             },
             enter,
@@ -235,7 +235,7 @@ impl Lower {
                     place: *by_pivot.get(row.slot())?,
                 })
             }),
-            |node| links.containing(slot::Row::from_slot(node)),
+            |node| links.line(slot::Row::from_slot(node)),
             |(eta, pivot)| {
                 Some(reach::Visit {
                     row: pivot,
@@ -484,13 +484,28 @@ impl Links {
         self.by_pivot.values()
     }
 
-    // The `(eta, pivot_row)` pairs with an entry in the row, in creation order.
     #[inline]
-    fn containing(&self, row: slot::Row) -> Option<&[(slot::Eta, slot::Row)]> {
+    fn line(&self, row: slot::Row) -> Option<reach::Line<'_, (slot::Eta, slot::Row)>> {
         let begin = *self.start.get(row.slot())? as usize;
         let end = *self.start.get(row.slot() + 1)? as usize;
 
-        self.entries.get(begin..end)
+        Some(reach::Line {
+            pool: &self.entries,
+            begin,
+            length: end.checked_sub(begin)?,
+        })
+    }
+
+    // The `(eta, pivot_row)` pairs with an entry in the row, in creation order.
+    #[inline]
+    fn containing(&self, row: slot::Row) -> Option<&[(slot::Eta, slot::Row)]> {
+        let reach::Line {
+            pool,
+            begin,
+            length,
+        } = self.line(row)?;
+
+        pool.get(begin..begin + length)
     }
 }
 

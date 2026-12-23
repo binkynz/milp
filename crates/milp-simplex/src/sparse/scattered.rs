@@ -228,41 +228,6 @@ impl<I: milp_core::index::Key + Ord> Scattered<I> {
         Ok(())
     }
 
-    // Adds `value * scale` for each `(key, value)` pair in sparse mode, lifting the pattern flag
-    // and buffer borrows outside the loop.
-    #[inline]
-    pub(crate) fn add_scaled_slice(
-        &mut self,
-        keys: &[I],
-        values: &[f64],
-        scale: f64,
-    ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "scattered::add_scaled_slice",
-        };
-        if keys.len() != values.len() {
-            return Err(missing);
-        }
-        self.pattern = Pattern::Dirty;
-        if !keys.is_empty() {
-            self.restore_member();
-            self.member_state = MemberBitmap::Populated;
-        }
-        let slot_values = &mut self.value;
-        let member = &mut self.member;
-        let index = &mut self.index;
-
-        for (&key, &value) in keys.iter().zip(values) {
-            let slot = slot_values.get_mut(key.slot()).ok_or(missing)?;
-            // A nonzero slot is already a member, so only a zero one needs the bitmap.
-            if *slot == 0.0 && member.insert(Scattered::<I>::bit(key)) {
-                index.push(key);
-            }
-            *slot += value * scale;
-        }
-        Ok(())
-    }
-
     pub(crate) fn sparse_parts_mut(&mut self) -> (&mut [f64], &mut bitmap::Bitmap, &mut Vec<I>) {
         self.restore_member();
         self.pattern = Pattern::Dirty;

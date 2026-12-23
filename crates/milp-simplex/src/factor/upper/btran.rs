@@ -95,9 +95,7 @@ impl super::Upper {
                             return Err(missing);
                         };
                         let value = *w_slot;
-                        if value.to_bits() != 0 {
-                            *w_slot = 0.0;
-                        }
+                        *w_slot = 0.0;
                         if value.abs() < policy::ZERO {
                             touched += 1;
                             continue;
@@ -137,9 +135,7 @@ impl super::Upper {
                             return Err(missing);
                         };
                         let value = *w_slot;
-                        if value.to_bits() != 0 {
-                            *w_slot = 0.0;
-                        }
+                        *w_slot = 0.0;
                         if value.abs() < policy::ZERO {
                             touched += 1;
                             continue;
@@ -187,7 +183,7 @@ impl super::Upper {
         };
         touched += self.reach.explore(
             w.keys_slice().iter().map(|&position| enter(position)),
-            |node| rows_view.keys(node as usize),
+            |node| rows_view.successors(node as usize),
             enter,
         )?;
         self.reach
@@ -203,9 +199,7 @@ impl super::Upper {
                 .ok_or(missing)?;
             let w_slot = w_values.get_mut(pivot.position.slot()).ok_or(missing)?;
             let value = *w_slot;
-            if value.to_bits() != 0 {
-                *w_slot = 0.0;
-            }
+            *w_slot = 0.0;
             if value.abs() < policy::ZERO {
                 touched += 1;
                 continue;

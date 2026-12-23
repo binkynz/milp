@@ -511,6 +511,23 @@ pub(crate) struct Visit {
 
 pub(crate) const NO_PLACE: u32 = u32::MAX;
 
+// A node's successors: `length` of the pool's keys from `begin`. An empty line may start anywhere,
+// as long as every key of the pool is one the search can look up.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Line<'a, K> {
+    pub(crate) pool: &'a [K],
+    pub(crate) begin: usize,
+    pub(crate) length: usize,
+}
+
+impl<K> Line<'_, K> {
+    pub(crate) const EMPTY: Self = Line {
+        pool: &[],
+        begin: 0,
+        length: 0,
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueueIndex {
     Flat,
@@ -587,13 +604,18 @@ mod reach_tests {
                 starts
                     .iter()
                     .map(|&start| enter(slot::Row::from_slot(start))),
+                // An empty line starts past the pool's end, as a last one may.
                 |node| {
-                    let next = node as usize + 1;
-                    if node % 3 == 0 && node + 1 < rows {
-                        every.get(next..=next)
-                    } else {
-                        Some(&[])
-                    }
+                    let leads = node % 3 == 0 && node + 1 < rows;
+                    Some(super::Line {
+                        pool: &every,
+                        begin: if leads {
+                            node as usize + 1
+                        } else {
+                            every.len()
+                        },
+                        length: usize::from(leads),
+                    })
                 },
                 enter,
             )
@@ -854,14 +876,21 @@ mod reach_tests {
         }
         assert!(reach.sort(super::Direction::Backward, 20).is_err());
 
-        // HierBitmap path rejects duplicate place and still leaves `order` clean for reuse.
-        reach.start_explore();
-        for p in 0_u32..70 {
-            reach.found.push(p);
+        // The flat pass and the summary path reject a duplicate and a misplaced place and still
+        // leave `order` clean for reuse.
+        for places in [200_u32, 20_000] {
+            for wrong in [17, places] {
+                for direction in [super::Direction::Forward, super::Direction::Backward] {
+                    reach.start_explore();
+                    for p in 0_u32..70 {
+                        reach.found.push(p);
+                    }
+                    reach.found.push(wrong);
+                    assert!(reach.sort(direction, places).is_err());
+                    assert!(reach.order.is_clean_empty());
+                }
+            }
         }
-        reach.found.push(17);
-        assert!(reach.sort(super::Direction::Forward, 200).is_err());
-        assert!(reach.order.is_clean_empty());
 
         // Reuse after error must succeed with clean state.
         reach.start_explore();

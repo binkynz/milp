@@ -184,6 +184,33 @@ impl HierBitmap {
         self.max_summary = 0;
     }
 
+    // Puts `slots` in the direction's order on an empty set, by a pass over every word below `size`
+    // that leaves the summary out of it, and leaves the set empty. `false` if a slot is not below
+    // `size` or is there twice.
+    pub(crate) fn order_dense(
+        &mut self,
+        direction: reach::Direction,
+        size: u32,
+        slots: &mut [u32],
+    ) -> bool {
+        let Some(words) = self.words.get_mut(..Bitmap::words_for(size)) else {
+            return false;
+        };
+        let mut sound = true;
+        for &slot in slots.iter() {
+            sound &= slot < size;
+            if let Some(word) = words.get_mut((slot / Bitmap::BITS) as usize) {
+                sound &= *word & Bitmap::bit(slot) == 0;
+                *word |= Bitmap::bit(slot);
+            }
+        }
+        match direction {
+            reach::Direction::Forward => list_words(words, slots.iter_mut()),
+            reach::Direction::Backward => list_words(words, slots.iter_mut().rev()),
+        }
+        sound
+    }
+
     pub(crate) fn drain(&mut self, direction: reach::Direction, mut each: impl FnMut(u32)) {
         if self.min_summary > self.max_summary {
             return;
@@ -258,6 +285,22 @@ impl HierBitmap {
                 }
             }
         }
+    }
+}
+
+// Writes the slots the words hold to `lanes`, lowest first, and empties the words.
+#[inline]
+fn list_words<'a>(words: &mut [u64], mut lanes: impl Iterator<Item = &'a mut u32>) {
+    let mut base = 0_u32;
+    for word in words {
+        let mut bits = std::mem::take(word);
+        while bits != 0 {
+            if let Some(lane) = lanes.next() {
+                *lane = base.wrapping_add(bits.trailing_zeros());
+            }
+            bits &= bits - 1;
+        }
+        base = base.wrapping_add(Bitmap::BITS);
     }
 }
 

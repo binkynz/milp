@@ -42,12 +42,15 @@ impl super::Reach {
     // Searches breadth first from `seeds` through `successors` of each node, `enter` telling what
     // each one leads to, and lists the places found. Returns the nodes visited and the successors
     // read. Whether a row is already marked follows no pattern a processor can predict, so every
-    // visit is written at the frontier's end and only a fresh one moves the end past it.
+    // visit is written at the frontier's end and only a fresh one moves the end past it. Nor does
+    // whether a node leads to none or to one, as most do, so the first successor is read without
+    // asking: an empty line reads whatever its start points at, and leaves the mark and the end as
+    // they were.
     #[inline]
     pub(crate) fn explore<'a, K: Copy + 'a>(
         &mut self,
         seeds: impl Iterator<Item = Option<super::Visit>>,
-        successors: impl Fn(u32) -> Option<&'a [K]>,
+        successors: impl Fn(u32) -> Option<super::Line<'a, K>>,
         enter: impl Fn(K) -> Option<super::Visit>,
     ) -> Result<u64, session::InvariantError> {
         let missing = session::InvariantError {
@@ -81,9 +84,34 @@ impl super::Reach {
         while head < end {
             let node = frontier.get(head).ok_or(missing)?.node;
             head += 1;
-            let reached = successors(node).ok_or(missing)?;
-            read = read.saturating_add(1 + reached.len() as u64);
-            for &successor in reached {
+            let super::Line {
+                pool,
+                begin,
+                length,
+            } = successors(node).ok_or(missing)?;
+            read = read.saturating_add(1 + length as u64);
+            let Some(last) = pool.len().checked_sub(1) else {
+                if length == 0 && begin == 0 {
+                    continue;
+                }
+                return Err(missing);
+            };
+            let leads = length != 0;
+            let visit = enter(*pool.get(begin.min(last)).ok_or(missing)?).ok_or(missing)?;
+            let mark = marks.get_mut(visit.row.slot()).ok_or(missing)?;
+            *frontier.get_mut(end).ok_or(missing)? = visit;
+            end += usize::from(leads & (*mark != generation));
+            *mark = if leads { generation } else { *mark };
+            let span_end = begin.checked_add(length).ok_or(missing)?;
+            if length < 2 {
+                // The line was read through a clamped start.
+                if span_end > pool.len() {
+                    return Err(missing);
+                }
+                continue;
+            }
+            let span_start = begin.checked_add(1).ok_or(missing)?;
+            for &successor in pool.get(span_start..span_end).ok_or(missing)? {
                 let visit = enter(successor).ok_or(missing)?;
                 let mark = marks.get_mut(visit.row.slot()).ok_or(missing)?;
                 *frontier.get_mut(end).ok_or(missing)? = visit;
@@ -102,8 +130,9 @@ impl super::Reach {
     }
 
     // Puts the places found in the direction's order. Each row has a place of its own, so the
-    // order is the same however it is made: by a pass over a 2-level summary bitmap when enough
-    // places exist relative to summary words, else by an unstable sort. A place beyond `places`,
+    // order is the same however it is made: by a pass over a bitmap's words when there are at least
+    // as many places, over its 2-level summary when enough places exist relative to summary words,
+    // else by an unstable sort. A place beyond `places`,
     // or one found twice, is an invariant error.
     pub(crate) fn sort(
         &mut self,
@@ -139,6 +168,13 @@ impl super::Reach {
         }
 
         self.order.reserve(places);
+        if bitmap::Bitmap::words_for(places) <= k {
+            return if self.order.order_dense(direction, places, &mut self.found) {
+                Ok(())
+            } else {
+                Err(session::InvariantError { at: "reach::sort" })
+            };
+        }
         let mut placed = true;
         for &place in &self.found {
             placed &= place < places && self.order.insert(place);
@@ -196,5 +232,120 @@ impl Clone for super::Reach {
         self.generation = source.generation;
         self.found.clone_from(&source.found);
         self.order.clone_from(&source.order);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use proptest::prelude::*;
+
+    use milp_core::index::Key as _;
+
+    use crate::factor::route;
+    use crate::slot;
+
+    fn visit(row: slot::Row) -> Option<route::Visit> {
+        let node = u32::try_from(row.slot()).ok()?;
+        Some(route::Visit {
+            row,
+            node,
+            place: node,
+        })
+    }
+
+    // The places found in order and the entries read, over lines given as (begin, length).
+    fn searched(
+        pool: &[slot::Row],
+        lines: &[(usize, usize)],
+        seeds: &[u32],
+        direction: route::Direction,
+    ) -> Option<(Vec<u32>, u64)> {
+        let rows = u32::try_from(lines.len()).ok()?;
+        let mut reach = route::Reach::new();
+        reach.reset(rows);
+        let read = reach
+            .explore(
+                seeds.iter().map(|&seed| visit(slot::Row::from_slot(seed))),
+                |node| {
+                    let &(begin, length) = lines.get(node as usize)?;
+                    Some(route::Line {
+                        pool,
+                        begin,
+                        length,
+                    })
+                },
+                visit,
+            )
+            .ok()?;
+        reach.sort(direction, rows).ok()?;
+        Some((reach.places().collect(), read))
+    }
+
+    #[test]
+    fn an_empty_line_reaches_nothing_wherever_it_starts_in_the_pool() {
+        let pool = [slot::Row::from_slot(1), slot::Row::from_slot(2)];
+        for begin in [0, 1, 2] {
+            let lines = [(begin, 0), (0, 2), (0, 0)];
+            let found = searched(&pool, &lines, &[0], route::Direction::Forward);
+            assert_eq!(found, Some((vec![0], 1)));
+        }
+        let found = searched(&[], &[(0, 0); 3], &[2, 0, 2], route::Direction::Backward);
+        assert_eq!(found, Some((vec![2, 0], 2)));
+    }
+
+    #[test]
+    fn a_line_beyond_the_pool_is_an_error() {
+        let pool = [slot::Row::from_slot(1), slot::Row::from_slot(2)];
+        for line in [(2, 1), (1, 2), (5, 1), (3, 0)] {
+            let lines = [line, (0, 0), (0, 0)];
+            assert_eq!(
+                searched(&pool, &lines, &[0], route::Direction::Forward),
+                None
+            );
+        }
+        assert_eq!(
+            searched(&[], &[(0, 1)], &[0], route::Direction::Forward),
+            None
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn a_search_finds_what_a_plain_one_does(
+            graph in prop::collection::vec(prop::collection::vec(any::<u32>(), 0..4), 1..300),
+            seeds in prop::collection::vec(any::<u32>(), 0..6),
+        ) {
+            let rows = u32::try_from(graph.len()).unwrap();
+            let mut pool = Vec::new();
+            let mut lines = Vec::new();
+            for line in &graph {
+                lines.push((pool.len(), line.len()));
+                pool.extend(line.iter().map(|&to| slot::Row::from_slot(to % rows)));
+            }
+            let seeds: Vec<u32> = seeds.into_iter().map(|seed| seed % rows).collect();
+
+            let mut met = BTreeSet::new();
+            let mut waiting = seeds.clone();
+            let mut read = 0_u64;
+            while let Some(node) = waiting.pop() {
+                if met.insert(node) {
+                    let line = graph.get(node as usize).unwrap();
+                    read += 1 + line.len() as u64;
+                    waiting.extend(line.iter().map(|&to| to % rows));
+                }
+            }
+            let forward: Vec<u32> = met.iter().copied().collect();
+            let backward: Vec<u32> = met.iter().rev().copied().collect();
+            prop_assert_eq!(
+                searched(&pool, &lines, &seeds, route::Direction::Forward),
+                Some((forward, read))
+            );
+            prop_assert_eq!(
+                searched(&pool, &lines, &seeds, route::Direction::Backward),
+                Some((backward, read))
+            );
+        }
     }
 }

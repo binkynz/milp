@@ -9,6 +9,7 @@ mod row;
 
 use milp_core::index::Key as _;
 
+use crate::factor::route;
 use crate::sparse::{bitmap, scattered};
 use crate::{session, slot};
 
@@ -88,11 +89,17 @@ impl Etas {
         self.pivot.get(eta.slot()).copied()
     }
 
-    pub(crate) fn eta_rows(&self, eta: slot::Eta) -> Option<&[slot::Row]> {
+    // The eta's rows as a search through L reads them.
+    #[inline]
+    pub(crate) fn eta_line(&self, eta: slot::Eta) -> Option<route::Line<'_, slot::Row>> {
         let begin = *self.start.get(eta.slot())? as usize;
         let end = *self.start.get(eta.slot() + 1)? as usize;
 
-        self.index.get(begin..end)
+        Some(route::Line {
+            pool: &self.index,
+            begin,
+            length: end.checked_sub(begin)?,
+        })
     }
 
     pub(crate) fn eta_slices(&self, eta: slot::Eta) -> Option<(slot::Row, &[slot::Row], &[f64])> {

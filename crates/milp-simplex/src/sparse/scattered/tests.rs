@@ -446,58 +446,6 @@ fn lost_tidy_skips_zero_chunks_clears_stale_bits_and_tracks_pattern() {
 }
 
 #[test]
-fn add_scaled_slice_matches_add_sparse_bit_for_bit() {
-    let keys = [
-        slot::Row::from_slot(1),
-        slot::Row::from_slot(63),
-        slot::Row::from_slot(1),
-        slot::Row::from_slot(7),
-        slot::Row::from_slot(129),
-    ];
-    let values = [2.25, -0.0, -2.25, 1.375, 0.5];
-    let scales = [0.0, -0.0, 3.125, -0.125];
-
-    for &scale in &scales {
-        let mut batched = scattered::Scattered::new(140);
-        let mut scalar = scattered::Scattered::new(140);
-        batched.add_scaled_slice(&keys, &values, -scale).unwrap();
-        for (&key, &value) in keys.iter().zip(&values) {
-            scalar.add_sparse(key, -value * scale).unwrap();
-        }
-        assert_eq!(batched.pattern(), scattered::Pattern::Dirty);
-        assert_eq!(batched.keys_slice(), scalar.keys_slice());
-        assert_eq!(
-            batched
-                .values()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>(),
-            scalar
-                .values()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>()
-        );
-        batched.tidy();
-        scalar.tidy();
-        assert_eq!(
-            batched
-                .entries()
-                .map(|(k, v)| (k, v.to_bits()))
-                .collect::<Vec<_>>(),
-            scalar
-                .entries()
-                .map(|(k, v)| (k, v.to_bits()))
-                .collect::<Vec<_>>()
-        );
-    }
-
-    let mut bad = scattered::Scattered::new(10);
-    assert!(bad.add_scaled_slice(&keys[..2], &values[..1], 1.0).is_err());
-    assert!(bad.add_scaled_slice(&keys, &values, 1.0).is_err());
-}
-
-#[test]
 fn lost_tidy_eight_slot_subchunks_match_sparse_across_boundaries_and_tails() {
     let size = 133_u32;
     let mut lost = scattered::Scattered::new(size);
@@ -669,9 +617,8 @@ fn sparse_mutators_after_listed_tidy_dense_avoid_duplicate_keys() {
     assert_eq!(via_marked.value(k1), Some(-1.5));
 
     let mut via_scaled = make_listed();
-    via_scaled
-        .add_scaled_slice(&[k0, k2], &[2.0, -1.0], 0.5)
-        .unwrap();
+    via_scaled.add_sparse(k0, 1.0).unwrap();
+    via_scaled.add_sparse(k2, -0.5).unwrap();
     assert_eq!(via_scaled.count(), 3);
     assert_eq!(via_scaled.value(k0), Some(2.5));
     assert_eq!(via_scaled.value(k2), Some(-0.5));

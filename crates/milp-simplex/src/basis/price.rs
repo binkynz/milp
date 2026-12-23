@@ -9,6 +9,8 @@
 //! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
 //! - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method. Mathematical Programming Computation 10(1):119-142.
 
+mod unscoped;
+
 use milp_core::index::Key as _;
 
 use crate::basis::workspace;
@@ -187,6 +189,8 @@ impl workspace::Workspace {
                     *target = 0.0;
                 }
             }
+        } else if !scope.is_restricted() {
+            priced = self.price_rows_unscoped(scaling, state)?;
         } else {
             let sides = partition.side_slice();
             for (row, rho) in self.tableau.rho.entries() {
@@ -199,34 +203,28 @@ impl workspace::Workspace {
                     }
                     let (vars, values) = state.nonbasic().row_slices(row).ok_or(missing)?;
                     priced = priced.saturating_add(len_u64(vars.len()));
-                    if !scope.is_restricted() {
-                        self.tableau.row.add_scaled_slice(vars, values, rho)?;
-                    } else {
-                        let (row_values, row_member, row_index) =
-                            self.tableau.row.sparse_parts_mut();
-                        for (&var, &value) in vars.iter().zip(values) {
-                            if !scope.allows(var, structurals_u32) {
-                                continue;
-                            }
-                            let slot = var.slot();
-                            let target = row_values.get_mut(slot).ok_or(missing)?;
-                            let bit = u32::try_from(slot).unwrap_or(u32::MAX);
-                            if *target == 0.0 && row_member.insert(bit) {
-                                row_index.push(var);
-                            }
-                            *target += rho * value;
+                    let (row_values, row_member, row_index) = self.tableau.row.sparse_parts_mut();
+                    for (&var, &value) in vars.iter().zip(values) {
+                        if !scope.allows(var, structurals_u32) {
+                            continue;
                         }
+                        let slot = var.slot();
+                        let target = row_values.get_mut(slot).ok_or(missing)?;
+                        let bit = u32::try_from(slot).unwrap_or(u32::MAX);
+                        if *target == 0.0 && row_member.insert(bit) {
+                            row_index.push(var);
+                        }
+                        *target += rho * value;
                     }
                 } else {
                     let line = u32::try_from(row.slot()).map_err(|_| missing)?;
                     let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
                     priced = priced.saturating_add(len_u64(vars.len()));
                     let (row_values, row_member, row_index) = self.tableau.row.sparse_parts_mut();
-                    let restricted = scope.is_restricted();
                     for (&var, &value) in vars.iter().zip(values) {
                         let slot = var.slot();
                         if *sides.get(slot).ok_or(missing)? != 0
-                            && (!restricted || scope.allows(var, structurals_u32))
+                            && scope.allows(var, structurals_u32)
                         {
                             let target = row_values.get_mut(slot).ok_or(missing)?;
                             let bit = u32::try_from(slot).unwrap_or(u32::MAX);

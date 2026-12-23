@@ -32,33 +32,39 @@ fn visit_summary_words(
     }
 }
 
+// Lists a word's members in slot order past the first `kept` keys of `index` and drops those that
+// cancelled. Which of them did follows no pattern a processor can predict, so every key is written
+// and only a kept one moves the end past it. The keys the index held before are written over.
 #[inline]
 fn tidy_member_word<I: index::Key>(
     values: &mut [f64],
     word: &mut u64,
     base: u32,
-    index: &mut Vec<I>,
+    (index, kept): (&mut Vec<I>, &mut usize),
 ) {
-    let orig = *word;
-    if orig == 0 {
-        return;
-    }
-    let mut rest = orig;
-    let mut kept = orig;
+    const MAGNITUDE: u64 = !(1 << 63);
+    let least = policy::ZERO.to_bits();
+    let mut rest = *word;
+    let mut dropped = 0_u64;
     while rest != 0 {
         let bit = rest.trailing_zeros();
         rest &= rest - 1;
-        match values.get_mut(bit as usize) {
-            Some(entry) if entry.abs() < policy::ZERO => {
-                *entry = 0.0;
-                kept &= !(1_u64 << bit);
-            }
-            Some(_) => index.push(I::from_slot(base.saturating_add(bit))),
-            None => kept &= !(1_u64 << bit),
+        let key = I::from_slot(base.saturating_add(bit));
+        match index.get_mut(*kept) {
+            Some(lane) => *lane = key,
+            None => index.push(key),
         }
+        let keep = values.get_mut(bit as usize).map_or(0, |entry| {
+            let bits = entry.to_bits();
+            let keep = u64::from(bits & MAGNITUDE >= least);
+            *entry = f64::from_bits(bits & keep.wrapping_neg());
+            keep
+        });
+        dropped |= (keep ^ 1) << bit;
+        *kept += usize::from(keep != 0);
     }
-    if kept != orig {
-        *word = kept;
+    if dropped != 0 {
+        *word &= !dropped;
     }
 }
 
@@ -77,15 +83,16 @@ impl<I: index::Key + Ord> super::Scattered<I> {
             if words <= k.saturating_mul(Self::FLAT_WORDS_PER_ENTRY) {
                 let value = &mut self.value;
                 let index = &mut self.index;
-                index.clear();
+                let mut kept = 0_usize;
                 let mut base = 0_u32;
                 for (values, word) in value
                     .chunks_mut(bitmap::Bitmap::BITS as usize)
                     .zip(self.member.words_mut())
                 {
-                    tidy_member_word(values, word, base, index);
+                    tidy_member_word(values, word, base, (index, &mut kept));
                     base = base.saturating_add(bitmap::Bitmap::BITS);
                 }
+                index.truncate(kept);
             } else if k > Self::MIN_HIER_ENTRIES
                 && s_words <= k.saturating_mul(Self::SUMMARY_WORDS_PER_ENTRY)
             {
@@ -107,7 +114,7 @@ impl<I: index::Key + Ord> super::Scattered<I> {
                     max_s = max_s.max(s_idx);
                 }
                 if ok && min_s <= max_s {
-                    self.index.clear();
+                    let mut kept = 0_usize;
                     let value = &mut self.value;
                     let member_words = self.member.words_mut();
                     let index = &mut self.index;
@@ -118,11 +125,12 @@ impl<I: index::Key + Ord> super::Scattered<I> {
                         let base_usize = w_idx << 6;
                         if let Some(chunk) = value.get_mut(base_usize..) {
                             let base = u32::try_from(base_usize).unwrap_or(u32::MAX);
-                            tidy_member_word(chunk, word, base, index);
+                            tidy_member_word(chunk, word, base, (index, &mut kept));
                         } else {
                             *word = 0;
                         }
                     });
+                    self.index.truncate(kept);
                 } else {
                     visit_summary_words(&mut self.sort_summary, min_s, max_s, |_| {});
                     self.sort_and_retain_exact();
