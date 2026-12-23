@@ -261,7 +261,7 @@ impl super::Ratio {
             start += length;
         }
 
-        let rounding = limits.rounding(slope, self.hidden);
+        let rounding = limits.rounding(slope, cursor.from, self.hidden);
         if let Some(strongest) = strongest.filter(|_| rounding) {
             return self.back_to(strongest.group(), strongest.flips(), excluded);
         }
@@ -464,6 +464,8 @@ impl Strongest {
 }
 
 struct WalkCursor {
+    // The slope the walk started from.
+    from: f64,
     start: usize,
     slope: f64,
     passed_groups: u32,
@@ -473,6 +475,7 @@ struct WalkCursor {
 impl WalkCursor {
     fn start(slope: f64) -> WalkCursor {
         WalkCursor {
+            from: slope,
             start: 0,
             slope,
             passed_groups: 0,

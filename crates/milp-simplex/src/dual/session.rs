@@ -14,7 +14,6 @@ use crate::bound::vertex;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
 use crate::dual::{self, acceptance, basis as dual_basis};
-use crate::factor::policy as factor_policy;
 use crate::{model, scale, slot, solve, state};
 
 // Per-solve session status, acceptance state, debt, and retry state carried across resumes.
@@ -137,33 +136,30 @@ impl dual::Dual {
         position: slot::Position,
         env: shared_basis::verify::VerifyEnv<'_>,
     ) -> Result<Option<solve::Cause>, crate::session::InvariantError> {
-        let reason = factor_policy::Reason::PossiblyInfeasible;
         env.counters.uncertified();
+        let state = env.state;
+        let Some(reason) = basis.uncertified(position) else {
+            return Ok(None);
+        };
 
-        match basis.recovery_mut().uncertified(position) {
-            recovery::Uncertified::Forbid => Ok(None),
-            recovery::Uncertified::Retry => {
-                let state = env.state;
-                let verify_env = shared_basis::verify::VerifyEnv {
-                    state,
-                    scaling: env.scaling,
-                    counters: env.counters,
-                    cancel: env.cancel,
-                };
-                let verified = dual_basis::DualBasis::new(basis, &mut self.pricing).rebuild(
-                    verify_env,
-                    &mut self.step.budget,
-                    reason,
-                )?;
-                Ok(basis
-                    .recovery_mut()
-                    .rebuilt(verified, state.partition())
-                    .map(|stop| match stop {
-                        recovery::RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
-                        recovery::RebuildStop::Cancelled => solve::Cause::Cancelled,
-                    }))
-            }
-        }
+        let verify_env = shared_basis::verify::VerifyEnv {
+            state,
+            scaling: env.scaling,
+            counters: env.counters,
+            cancel: env.cancel,
+        };
+        let verified = dual_basis::DualBasis::new(basis, &mut self.pricing).rebuild(
+            verify_env,
+            &mut self.step.budget,
+            reason,
+        )?;
+        Ok(basis
+            .recovery_mut()
+            .rebuilt(verified, state.partition())
+            .map(|stop| match stop {
+                recovery::RebuildStop::Trouble(trouble) => solve::Cause::Numerical(trouble),
+                recovery::RebuildStop::Cancelled => solve::Cause::Cancelled,
+            }))
     }
 
     pub(crate) fn unconfirmed(

@@ -16,6 +16,11 @@ use crate::{policy, scale, session, slot, state};
 
 mod walk;
 
+// The share of its starting value a slope may keep as rounding: a few units in the last place of
+// the row's value and of each drop. It passes the primal tolerance only for slopes beyond `1e7`,
+// where a box reaches out to the stand-in for an open side.
+const CANCELLED: f64 = 16.0 * f64::EPSILON;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FlipWindow(u8);
 
@@ -154,11 +159,12 @@ impl Limits {
     }
 
     // Whether the slope left after every breakpoint is rounding rather than a ray: no more than
-    // the primal tolerance plus what the entries too small to enter would absorb, or anything at
-    // all once the row's ray has failed its certificate.
-    fn rounding(&self, slope: f64, hidden: f64) -> bool {
+    // the primal tolerance plus what the entries too small to enter would absorb and what passing
+    // the breakpoints cancelled of the slope they started `from`, or anything at all once the
+    // row's ray has failed its certificate.
+    fn rounding(&self, slope: f64, from: f64, hidden: f64) -> bool {
         match self.beyond {
-            Beyond::Ray => slope <= self.rounding + hidden,
+            Beyond::Ray => slope <= self.rounding + hidden + CANCELLED * from,
             Beyond::Strongest => true,
         }
     }

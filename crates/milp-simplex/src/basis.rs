@@ -207,6 +207,25 @@ impl Basis {
         self.tolerances
     }
 
+    /// The ray of the row at `position` failed certification: why to rebuild before pricing the row
+    /// again, or `None` once it may no longer leave.
+    pub(crate) fn uncertified(
+        &mut self,
+        position: slot::Position,
+    ) -> Option<factor_policy::Reason> {
+        let factor = if self.inverse.updates() == 0 {
+            recovery::FactorAge::Fresh
+        } else {
+            recovery::FactorAge::Updated
+        };
+
+        match self.recovery.uncertified(position, factor) {
+            recovery::Uncertified::Retry => Some(factor_policy::Reason::PossiblyInfeasible),
+            recovery::Uncertified::Refactor => Some(factor_policy::Reason::SolveError),
+            recovery::Uncertified::Forbid => None,
+        }
+    }
+
     pub(crate) fn mismatched(&mut self) -> inverse::Escalation {
         self.inverse.mismatched()
     }

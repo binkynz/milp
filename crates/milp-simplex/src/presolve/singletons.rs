@@ -211,7 +211,7 @@ impl working::Working {
                 if !row.status.is_alive() || rhs != rhs_hi {
                     continue;
                 }
-                let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
+                let Some(a_col) = row.coefficient(c_u32) else {
                     continue;
                 };
                 if a_col == 0 {
@@ -279,7 +279,7 @@ impl working::Working {
                 if !row.status.is_alive() || row.lower == row.upper {
                     continue;
                 }
-                let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
+                let Some(a_col) = row.coefficient(c_u32) else {
                     continue;
                 };
                 if a_col == 0 {
@@ -426,11 +426,7 @@ impl working::Working {
         for &r_u32 in row_list {
             scanned = scanned.saturating_add(1);
             let is_live_member = self.rows.get(r_u32 as usize).is_some_and(|row| {
-                row.status.is_alive()
-                    && row
-                        .entries
-                        .binary_search_by_key(&c_u32, |&(col, _)| col)
-                        .is_ok_and(|pos| row.entries.get(pos).is_some_and(|&(_, coeff)| coeff != 0))
+                row.status.is_alive() && row.coefficient(c_u32).is_some_and(|coeff| coeff != 0)
             });
             if is_live_member {
                 if only_row.is_some() {

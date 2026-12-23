@@ -103,7 +103,17 @@ pub(super) struct RowState {
     pub(super) lower: Option<i64>,
     pub(super) upper: Option<i64>,
     pub(super) status: EntityStatus,
+    /// In ascending column order, one entry per column.
     pub(super) entries: Vec<(u32, i64)>,
+}
+
+impl RowState {
+    /// The row's coefficient on `col`, `None` where it has no entry.
+    #[inline]
+    pub(super) fn coefficient(&self, col: u32) -> Option<i64> {
+        let at = self.entries.binary_search_by_key(&col, |&(c, _)| c).ok()?;
+        self.entries.get(at).map(|&(_, coeff)| coeff)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

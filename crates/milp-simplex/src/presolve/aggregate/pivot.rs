@@ -201,8 +201,7 @@ impl working::Working {
             }
             if let Some(r2) = self.rows.get(r2_u32 as usize)
                 && r2.status.is_alive()
-                && let Ok(pos) = r2.entries.binary_search_by_key(&e_u32, |&(c, _)| c)
-                && let Some(&(_, coeff_e)) = r2.entries.get(pos)
+                && let Some(coeff_e) = r2.coefficient(e_u32)
                 && coeff_e != 0
             {
                 other_rows.push((r2_u32, coeff_e));

@@ -227,7 +227,7 @@ impl working::Working {
             if !row.status.is_alive() {
                 continue;
             }
-            let Some(&(_, a)) = row.entries.iter().find(|&&(c, _)| c == c_slot) else {
+            let Some(a) = row.coefficient(c_slot) else {
                 continue;
             };
             let Some(delta) = i128::from(a).checked_mul(i128::from(val)) else {
@@ -377,7 +377,7 @@ impl working::Working {
                 if !row.status.is_alive() {
                     continue;
                 }
-                let Some(&(_, a)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
+                let Some(a) = row.coefficient(c_u32) else {
                     continue;
                 };
                 if a > 0 {

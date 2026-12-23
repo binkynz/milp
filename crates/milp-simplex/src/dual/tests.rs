@@ -648,15 +648,37 @@ fn a_row_whose_ray_keeps_failing_is_retried_then_forbidden() {
     let mut recovery = recovery::Recovery::new(policy::Window::Reset);
     let first = slot::Position::from_slot(0);
     let second = slot::Position::from_slot(1);
+    let fails = |recovery: &mut recovery::Recovery, row| {
+        recovery.uncertified(row, recovery::FactorAge::Fresh)
+    };
 
-    assert_eq!(recovery.uncertified(first), recovery::Uncertified::Retry);
-    assert_eq!(recovery.uncertified(first), recovery::Uncertified::Forbid);
+    assert_eq!(fails(&mut recovery, first), recovery::Uncertified::Retry);
+    assert_eq!(fails(&mut recovery, first), recovery::Uncertified::Forbid);
     assert!(recovery.forbidden());
-    assert_eq!(recovery.uncertified(second), recovery::Uncertified::Retry);
+    assert_eq!(fails(&mut recovery, second), recovery::Uncertified::Retry);
 
     recovery.begin(state.partition());
     assert!(!recovery.forbidden());
-    assert_eq!(recovery.uncertified(first), recovery::Uncertified::Retry);
+    assert_eq!(fails(&mut recovery, first), recovery::Uncertified::Retry);
+}
+
+// The violation may be the updated factor's own error, so the row is priced once more on a fresh
+// one before it is forbidden, wherever the updates came from.
+#[test]
+fn a_row_that_fails_again_on_an_updated_factor_earns_one_refactorisation() {
+    let mut recovery = recovery::Recovery::new(policy::Window::Reset);
+    let row = slot::Position::from_slot(0);
+
+    for (factor, expected) in [
+        (recovery::FactorAge::Fresh, recovery::Uncertified::Retry),
+        (
+            recovery::FactorAge::Updated,
+            recovery::Uncertified::Refactor,
+        ),
+        (recovery::FactorAge::Updated, recovery::Uncertified::Forbid),
+    ] {
+        assert_eq!(recovery.uncertified(row, factor), expected);
+    }
 }
 
 // A pivot back to a basis seen in this solve is reported, and the pair that made it may not

@@ -227,13 +227,10 @@ impl super::Primal {
         env: basis::verify::VerifyEnv<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<Option<solve::Cause>, session::InvariantError> {
-        let reason = factor_policy::Reason::PossiblyInfeasible;
         env.counters.uncertified();
-        match basis.recovery_mut().uncertified(position) {
-            recovery::Uncertified::Forbid => {
-                Ok(Some(solve::Cause::Numerical(basis.recovery().trouble())))
-            }
-            recovery::Uncertified::Retry => {
+        match basis.uncertified(position) {
+            None => Ok(Some(solve::Cause::Numerical(basis.recovery().trouble()))),
+            Some(reason) => {
                 basis.distrust();
                 let _ = basis.inverse_mut().tighten();
                 let state = env.state;

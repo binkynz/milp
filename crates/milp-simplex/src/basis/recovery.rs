@@ -148,8 +148,12 @@ impl Recovery {
         }
     }
 
-    pub(crate) fn uncertified(&mut self, position: slot::Position) -> Uncertified {
-        self.certificates.uncertified(position)
+    pub(crate) fn uncertified(
+        &mut self,
+        position: slot::Position,
+        factor: FactorAge,
+    ) -> Uncertified {
+        self.certificates.uncertified(position, factor)
     }
 
     pub(crate) fn take_retry(&mut self) -> Option<slot::Position> {
@@ -169,8 +173,19 @@ pub(crate) enum Uncertified {
     /// Rebuild and price the row again, entering at the strongest passed group if the slope stays
     /// positive.
     Retry,
-    /// The row failed twice: it may no longer leave in this solve.
+    /// The row failed again on an updated factor, whose own error or whose last pivot's
+    /// cancellation may be all the violation there is: refactorise, and let it leave as any other
+    /// row if it is still infeasible. A violation that stays is no rounding to pivot on.
+    Refactor,
+    /// The row failed every attempt: it may no longer leave in this solve.
     Forbid,
+}
+
+/// Whether the factor a ray was priced on is still the one its basis was factorised into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FactorAge {
+    Fresh,
+    Updated,
 }
 
 /// Whether a basis change led somewhere recently visited.
@@ -245,12 +260,14 @@ enum Clearing {
 }
 
 /// Leaving rows whose rays failed certification: the one to price again, the ones that failed
-/// once, and the ones that may no longer leave. Each row gets two attempts of its own, so rows that
-/// fail one after another do not use up a budget shared by the whole solve.
+/// once, the ones that were then refactorised, and the ones that may no longer leave. Each row gets
+/// two attempts of its own, and a third if the second was not on a fresh factor, so rows that fail
+/// one after another do not use up a budget shared by the whole solve.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Certificates {
     retry: Option<slot::Position>,
     failed: Vec<slot::Position>,
+    refactored: Vec<slot::Position>,
     forbidden: Vec<slot::Position>,
 }
 
@@ -258,6 +275,7 @@ impl Certificates {
     fn begin(&mut self) {
         self.retry = None;
         self.failed.clear();
+        self.refactored.clear();
         self.forbidden.clear();
     }
 
@@ -273,15 +291,18 @@ impl Certificates {
         self.forbidden.contains(&position)
     }
 
-    fn uncertified(&mut self, position: slot::Position) -> Uncertified {
-        if self.failed.contains(&position) {
+    fn uncertified(&mut self, position: slot::Position, factor: FactorAge) -> Uncertified {
+        if !self.failed.contains(&position) {
+            self.failed.push(position);
+            self.retry = Some(position);
+            Uncertified::Retry
+        } else if factor == FactorAge::Updated && !self.refactored.contains(&position) {
+            self.refactored.push(position);
+            Uncertified::Refactor
+        } else {
             self.forbidden.push(position);
-            return Uncertified::Forbid;
+            Uncertified::Forbid
         }
-
-        self.failed.push(position);
-        self.retry = Some(position);
-        Uncertified::Retry
     }
 }
 

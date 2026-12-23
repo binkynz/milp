@@ -25,6 +25,8 @@ pub(super) mod faults;
 pub(super) mod fixtures;
 #[path = "tests/kept.rs"]
 pub(super) mod kept;
+#[path = "tests/open_sides.rs"]
+mod open_sides;
 /// Tests for compacted session rebuilds, basis repair, and weight preservation.
 #[path = "tests/rebuilt.rs"]
 pub(super) mod rebuilt;
