@@ -139,7 +139,11 @@ fn remap(
             break;
         }
         nnz = nnz.saturating_add(entry.cut().support());
-        if let Some(stamped) = moved(entry.cut(), images).and_then(|c| out.insert_dormant(c)) {
+        // Cuts that become identical share one entry, which is parked only once: a second round
+        // would leave it looking like a cut that a root LP loaded.
+        if let Some(stamped) = moved(entry.cut(), images).and_then(|c| out.insert_dormant(c))
+            && out.entry(stamped.row_ref).is_some_and(|e| !e.is_reusable())
+        {
             // Parking a cut after activation lets root rounds re-offer it once violated, while
             // it still ages and purges like any other cut.
             out.mark_active(stamped.row_ref);
@@ -743,6 +747,26 @@ mod tests {
         let _ = cuts.purge_dormant_to_nnz_cap(2, None, &std::collections::BTreeSet::new());
         assert_eq!(cuts.len(), 2);
         assert_eq!(cuts.age_and_purge_reusable(0), 2);
+    }
+
+    /// `2 x + 3 y <= 4` and `x + 3 y <= 3` both lower to `3 y <= 2` under `x = 1`.
+    #[test]
+    fn cuts_that_collapse_into_one_are_still_retired() {
+        let proof = cut_proof::CutProof::uncertified(problem::Problem::default().validity());
+        let terms = vec![(column::Id::new(0), 1), (column::Id::new(1), 3)];
+        let twin = cut::Cut::new(cut::SeparatorSlot::Cglp, terms, 3, proof).expect("cut");
+        let mut working = working_with([sample_cut(4), twin]);
+        working.cuts_in_working_space = true;
+        let std_pol = cert_policy::CertificationPolicy::default();
+        let ps = first_fixed_to_one();
+        super::lower_carried(&mut working, &ps, std_pol, 64, &mut test_clock());
+        let below = working.carried_below;
+        let mut cuts = working.carried_cuts;
+        assert_eq!(cuts.len(), 1);
+        assert!(cuts.iter().all(pool::PoolEntry::is_reusable));
+
+        super::retire_unused(&mut cuts, below, &mut test_clock());
+        assert!(cuts.is_empty());
     }
 
     #[test]
