@@ -89,8 +89,7 @@ impl super::CutLoopController {
             return super::CutLoopDecision::Stop(self.finish(super::StopReason::BudgetExhausted));
         }
 
-        let dom_lp_share =
-            (self.ledger.cumulative_lp_work.saturating_mul(5) / 8).max(super::TINY_WORK_FLOOR);
+        let dom_lp_share = dominated_cut_work(self.ledger.cumulative_lp_work);
         let cut_dominated = self.shape.mode == super::ContextMode::Root
             && self.state.counters.rounds_completed >= 2
             && tail_eval.tail_off
@@ -126,7 +125,6 @@ impl super::CutLoopController {
             if self.ledger.stagnant_lp_resolve_work >= resolve_stall_cap {
                 return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
             }
-            self.state.strategy = escalate_strategy(self.state.strategy);
         } else {
             self.ledger.stagnant_lp_resolve_work = self
                 .ledger
@@ -149,7 +147,6 @@ impl super::CutLoopController {
             {
                 return super::CutLoopDecision::Stop(self.finish(super::StopReason::TailOff));
             }
-            self.state.strategy = escalate_strategy(self.state.strategy);
         }
 
         if self.state.counters.rounds_completed >= self.effective_max_rounds() {
@@ -157,7 +154,6 @@ impl super::CutLoopController {
         }
 
         super::CutLoopDecision::Continue {
-            strategy: self.state.strategy,
             next_budget: self.next_round_budget(),
         }
     }
@@ -344,7 +340,6 @@ impl super::CutLoopController {
             reason,
             rounds_completed: self.state.counters.rounds_completed,
             total_cuts_applied: self.state.totals.cuts,
-            final_strategy: self.state.strategy,
         }
     }
 }
@@ -407,6 +402,10 @@ pub fn smooth_row_roi_ppm(row_count: usize) -> u64 {
     scaled.clamp(super::MIN_ROI_PPM, 1_000_000)
 }
 
-const fn escalate_strategy(current: policy::CutStrategy) -> policy::CutStrategy {
-    current.escalated()
+/// Cut work past which a zero-gain root round ends the loop: twice the calibrated cut-to-LP rate
+/// of the LP work spent so far.
+fn dominated_cut_work(cumulative_lp_work: u64) -> u64 {
+    (cumulative_lp_work.saturating_mul(super::CUT_TO_LP_RATE_NUM.saturating_mul(2))
+        / super::CUT_TO_LP_RATE_DEN)
+        .max(super::TINY_WORK_FLOOR)
 }

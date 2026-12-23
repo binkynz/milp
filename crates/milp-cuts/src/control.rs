@@ -2,9 +2,9 @@
 //!
 //! Coordinates root and tree-node cutting-plane rounds using shared monotonic `(cuts_rem,
 //! nnz_rem, work_rem)` budgets, smooth row-count ROI scaling (zero rectangular row walls),
-//! deterministic per-family work floors reserving budget for auxiliary separators, stagnation
-//! strategy escalation, single-increment `zero_rounds` merging across workers, and clean
-//! flag-zeroing transitions into branching.
+//! deterministic per-family work floors reserving budget for auxiliary separators,
+//! single-increment `zero_rounds` merging across workers, and clean flag-zeroing transitions into
+//! branching.
 //!
 //! # References
 //!
@@ -165,7 +165,7 @@ impl CutSchedulerState {
         }
     }
 
-    /// Returns the active cutting-plane strategy.
+    /// Returns the configured cutting-plane strategy.
     #[must_use]
     pub const fn strategy(&self) -> policy::CutStrategy {
         self.strategy
@@ -1019,7 +1019,6 @@ mod tests {
                 "expected Continue on plateau round {round}, got {dec:?}"
             );
         }
-        assert_eq!(ctrl.state().strategy(), policy::CutStrategy::Aggressive);
         let dec_final = ctrl.record_round_with_roi_work(
             16,
             64,
@@ -1036,7 +1035,7 @@ mod tests {
             })
         ));
 
-        // Small-yield non-improving root rounds (`cuts_applied = 4`) escalate cleanly through
+        // Small-yield non-improving root rounds (`cuts_applied = 4`) continue through
         // `stagnation_rounds` (2) rather than aborting immediately on round 0.
         let mut small_yield_ctrl = scheduler::CutLoopController::new(
             pol,
@@ -1058,10 +1057,6 @@ mod tests {
             dec_r0,
             scheduler::CutLoopDecision::Continue { .. }
         ));
-        assert_eq!(
-            small_yield_ctrl.state().strategy(),
-            policy::CutStrategy::Aggressive
-        );
         let dec_r1 = small_yield_ctrl.record_round_with_roi_work(
             4,
             20,
@@ -1217,8 +1212,8 @@ mod tests {
             assert_eq!(large_ctrl.state().stagnant_rounds(), 0);
         }
 
-        // With >= 16 cuts applied, microscopic sub-1e-9 progress counts as stagnant and
-        // escalates strategy without halving family cooldown streaks until `stagnation_rounds` (4).
+        // With >= 16 cuts applied, microscopic sub-1e-9 progress counts as stagnant
+        // without halving family cooldown streaks until `stagnation_rounds` (4).
         let mut micro_ctrl = scheduler::CutLoopController::new(
             pol,
             scheduler::ContextMode::Root,
@@ -1261,10 +1256,6 @@ mod tests {
         ));
         assert_eq!(micro_ctrl.state().stagnant_rounds(), 1);
         assert_eq!(
-            micro_ctrl.state().strategy(),
-            policy::CutStrategy::Aggressive
-        );
-        assert_eq!(
             micro_ctrl
                 .state()
                 .family_track(
@@ -1296,7 +1287,7 @@ mod tests {
         ));
         assert_eq!(micro_ctrl.state().stagnant_rounds(), 2);
 
-        // Non-improving round with `< 16` cuts escalates on round 0 and stops at `stagnation_rounds` (2).
+        // Non-improving round with `< 16` cuts continues on round 0 and stops at `stagnation_rounds` (2).
         let mut small_row_ctrl = scheduler::CutLoopController::new(
             pol,
             scheduler::ContextMode::Root,
@@ -1431,10 +1422,6 @@ mod tests {
             );
             assert_eq!(root_ctrl.state().stagnant_rounds(), 0);
         }
-        assert_eq!(
-            root_ctrl.state().strategy(),
-            policy::CutStrategy::Aggressive
-        );
 
         // Microscopic `< tail_off_rel_ppm` gain does NOT reset `stagnant_lp_resolve_work`, so
         // expensive resolves accumulate into `resolve_stall_cap`, whereas real progress (`>= 1e-4`) resets it.
@@ -1928,7 +1915,7 @@ mod tests {
         );
 
         // Strong bound progress (`!tail_eval.tail_off`) must NOT stop as `cut_dominated` even when
-        // `total_work_spent > 0.625 * cumulative_lp_work`; once bound progress tails off, it stops.
+        // `total_work_spent > 5/16 * cumulative_lp_work`; once bound progress tails off, it stops.
         let mut dom_ctrl = scheduler::CutLoopController::new(
             pol,
             scheduler::ContextMode::Root,
@@ -1950,7 +1937,7 @@ mod tests {
             );
             assert!(
                 matches!(dec, scheduler::CutLoopDecision::Continue { .. }),
-                "strong bound progress must continue even past 5/8 LP work share on round {step}"
+                "strong bound progress must continue even past 5/16 LP work share on round {step}"
             );
         }
         // Slow strictly-positive bound progress (`tail_off == true && strict_positive_gain == true`)
@@ -2021,6 +2008,62 @@ mod tests {
                 reason: scheduler::StopReason::BudgetExhausted,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn zero_gain_root_round_stops_once_cut_work_passes_twice_its_lp_rate() {
+        let pol = policy::CutsPolicy::default();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let bound = |v: i64| number::Rational::from(v);
+
+        // Two rounds of `resolve` LP work on a 100_000 WU root put the limit at 5/16 of the total.
+        let second_round = |sep: u64, second_bound: i64| {
+            let mut ctrl = scheduler::CutLoopController::new(
+                pol,
+                scheduler::ContextMode::Root,
+                200,
+                200,
+                wu(100_000),
+                Some(bound(100)),
+            )
+            .with_max_rounds(10);
+            let resolve = wu(30_000);
+            let first = ctrl.record_round_with_roi_work(
+                16,
+                64,
+                (sep, sep + resolve),
+                Some(&bound(110)),
+                None,
+                false,
+            );
+            assert!(matches!(first, scheduler::CutLoopDecision::Continue { .. }));
+            ctrl.record_round_with_roi_work(
+                16,
+                64,
+                (sep, sep + resolve),
+                Some(&bound(second_bound)),
+                None,
+                false,
+            )
+        };
+
+        // 160_000 WU of LP work admits 50_000 WU of cut work.
+        assert!(matches!(
+            second_round(wu(25_000), 110),
+            scheduler::CutLoopDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            second_round(wu(25_001), 110),
+            scheduler::CutLoopDecision::Stop(scheduler::BranchTransition {
+                reason: scheduler::StopReason::BudgetExhausted,
+                ..
+            })
+        ));
+        // A moving bound keeps the loop alive at the same spend.
+        assert!(matches!(
+            second_round(wu(25_001), 120),
+            scheduler::CutLoopDecision::Continue { .. }
         ));
     }
 
@@ -2185,7 +2228,7 @@ mod tests {
         let same = number::Rational::from(100_i64);
 
         // Cheap root LP (`6_310 WU`) with modest zero-gain resolve cost (`11_819 WU < work_cap_floor/2`)
-        // continues past `stagnant_rounds == 2` so strategy escalation can break flat bounds.
+        // continues past `stagnant_rounds == 2`.
         let mut cheap_ctrl = scheduler::CutLoopController::new(
             pol,
             scheduler::ContextMode::Root,

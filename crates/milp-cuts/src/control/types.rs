@@ -1,7 +1,5 @@
 //! Public control types, budgets, stop reasons, summaries, and density thresholds.
 
-use milp_model::policy;
-
 const BASE_MIN_EFFICACY: f64 = 1e-4;
 const MAX_DENSITY_EFFICACY: f64 = 2e-4;
 const EFFICACY_KNOTS: [f64; 11] = [
@@ -88,18 +86,14 @@ pub struct BranchTransition {
     pub rounds_completed: u32,
     /// Cumulative cuts applied across rounds.
     pub total_cuts_applied: usize,
-    /// Final escalation strategy reached before handoff.
-    pub final_strategy: policy::CutStrategy,
 }
 
 /// Decision returned by [`super::CutLoopController::record_round`] after evaluating ROI and budgets.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CutLoopDecision {
-    /// Continue with another separation round under updated strategy and budget.
+    /// Continue with another separation round under the updated budget.
     Continue {
-        /// Escalated or maintained separation strategy for the next pass.
-        strategy: policy::CutStrategy,
         /// Per-round budget allocated for the next pass.
         next_budget: RoundBudget,
     },
