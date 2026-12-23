@@ -56,7 +56,7 @@ soundness regressions and non-regressing gap/work.
 ## Published Baselines
 
 Snapshot baselines in `bench/baselines/` (132 KB total, zero `.mps`/`.mps.gz` fixtures) were
-captured at commit `a06ecf64` on an AMD Ryzen 9 9900X reference machine. Columns `status`,
+captured at commit `f6424b7c` on an AMD Ryzen 9 9900X reference machine. Columns `status`,
 `verdict`, `check`, `work`, `nodes`, `pivots`, `rel_gap`, `gap_integral`, and `primal_integral`
 are deterministic and reproducible across CPUs; `wall_ms` is reference hardware telemetry only and
 is never used as a cross-machine CI gate. Baselines are refreshed at milestone checkpoints rather
@@ -64,11 +64,11 @@ than on every commit.
 
 | Baseline | Suite / Slice | Command Flags | Summary | Reference Wall |
 |---|---|---|---|---|
-| `netlib.tsv` | 109 Netlib + Kennington | `--suite netlib --method auto --workers 1` | `109/109 exact`, `0 wrong` | `23.85 s` |
-| `miplib.tsv` (+ `miplib-phases.tsv`) | 185 MIPLIB 2017 | `--suite miplib --budget 16 --workers 4` | `6 proven`, `125 inc`, `180 bnd`, `0 wrong`, `gap_integral=0.8034`, `primal_integral=0.7009` | `235.91 s` |
-| `miplib.tsv` *(holdout slice)* | 134 (`m185 \ (dev-core ∪ cut-dev ∪ feas-dev)`) | *(filtered from `miplib.tsv`)* | `94 inc`, `129 bnd`, `0 wrong`, `gap_integral=0.8631`, `primal_integral=0.7489` | — |
-| `multilevel.tsv` (+ `multilevel-phases.tsv`) | 22 generated multi-objective models | `--suite multilevel --budget 16 --workers 4` | `9 proven`, `22 inc`, `22 bnd`, `42 levels_done`, `0 wrong` | `17.33 s` |
-| `canary.tsv` (+ `canary-phases.tsv`) | 5 fetch-free canary models | `--suite canary --raw-work-limit 200000` | `2 proven`, `5 inc`, `5 bnd`, `7 levels_done`, `0 wrong` | `0.14 s` |
+| `netlib.tsv` | 109 Netlib + Kennington | `--suite netlib --method auto --workers 1` | `109/109 exact`, `0 wrong` | `18.33 s` |
+| `miplib.tsv` (+ `miplib-phases.tsv`) | 185 MIPLIB 2017 | `--suite miplib --budget 16 --workers 4` | `6 proven`, `123 inc`, `181 bnd`, `0 wrong`, `gap_integral=0.8013`, `primal_integral=0.6967` | `235.00 s` |
+| `miplib.tsv` *(holdout slice)* | 134 (`m185 \ (dev-core ∪ cut-dev ∪ feas-dev)`) | *(filtered from `miplib.tsv`)* | `93 inc`, `130 bnd`, `0 wrong`, `gap_integral=0.8591`, `primal_integral=0.7414` | — |
+| `multilevel.tsv` (+ `multilevel-phases.tsv`) | 22 generated multi-objective models | `--suite multilevel --budget 16 --workers 4` | `9 proven`, `22 inc`, `22 bnd`, `41 levels_done`, `0 wrong` | `19.16 s` |
+| `canary.tsv` (+ `canary-phases.tsv`) | 5 fetch-free canary models | `--suite canary --raw-work-limit 200000` | `2 proven`, `5 inc`, `5 bnd`, `7 levels_done`, `0 wrong` | `0.17 s` |
 
 The 134-instance holdout slice is excluded from routine development tuning so progress reported on
 `dev-core`, `cut-dev`, and `feas-dev` can be audited for out-of-sample generalization.
