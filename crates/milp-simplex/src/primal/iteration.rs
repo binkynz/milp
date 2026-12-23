@@ -136,7 +136,7 @@ impl primal::Primal {
 
     fn active_polish_mode(&self, primal_tol: f64) -> ratio::PolishMode {
         let bland_active = self.stall.bland_remaining > 0
-            || self.stall.progress.bland()
+            || self.stall.progress.bland(self.core.phase.mode())
             || (!self.core.perturbation.allows_primal_shift(primal_tol)
                 && self.stall.degen_unperturbed_streak >= primal::UNPERTURBED_BLAND_STREAK);
         if bland_active {

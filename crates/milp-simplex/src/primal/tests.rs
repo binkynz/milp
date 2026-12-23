@@ -295,7 +295,7 @@ fn a_stall_under_perturbation_turns_on_bland_and_then_ends_the_solve() {
         )
         .unwrap();
         pivots += 1;
-        if pr.stall.progress.bland() {
+        if pr.stall.progress.bland(pr.core.phase.mode()) {
             bland_at.get_or_insert(pivots);
         }
         assert!(pivots < 1_000_000, "never stuck");

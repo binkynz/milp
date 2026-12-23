@@ -36,7 +36,18 @@ pub(crate) type Equation<I> = (Vec<(u32, i64)>, integer::Fraction<I>);
 pub(crate) fn solve<I: integer::Integer>(
     rows: &[Equation<I>],
     columns: u32,
+    spending: (&mut u64, &mut effort::Effort),
+) -> Option<Vec<integer::Fraction<I>>> {
+    solve_with_budget(rows, columns, spending, None)
+}
+
+// `solve`, refused before the elimination step at which `budget`'s stop is reached. Its planned
+// part is the caller's to turn into the allowance.
+pub(crate) fn solve_with_budget<I: integer::Integer>(
+    rows: &[Equation<I>],
+    columns: u32,
     (allowance, effort): (&mut u64, &mut effort::Effort),
+    budget: Option<effort::Budget>,
 ) -> Option<Vec<integer::Fraction<I>>> {
     let columns = usize::try_from(columns).ok()?;
     let width = columns.checked_add(1)?;
@@ -58,7 +69,8 @@ pub(crate) fn solve<I: integer::Integer>(
     if I::CORRECTION_ONLY {
         system.screen(effort)?;
     }
-    system.eliminate(effort)?;
+    system.eliminate(effort, budget)?;
+    effort::Budget::halt(budget, effort)?;
     system.substitute(effort)
 }
 
@@ -231,14 +243,18 @@ impl<I: integer::Integer> System<I> {
     }
 
     // Every step, in i128 as far as they fit and in I from there.
-    fn eliminate(&mut self, effort: &mut effort::Effort) -> Option<()> {
+    fn eliminate(
+        &mut self,
+        effort: &mut effort::Effort,
+        budget: Option<effort::Budget>,
+    ) -> Option<()> {
         if let Cells::Compact(cells) = &mut self.cells {
-            match cells.eliminate::<I>(self.shape, &mut self.progress, effort)? {
+            match cells.eliminate::<I>(self.shape, &mut self.progress, (effort, budget))? {
                 compact::End::Finished => return Some(()),
                 compact::End::Outgrown => self.widen(),
             }
         }
-        self.eliminate_full(effort)
+        self.eliminate_full(effort, budget)
     }
 
     // The matrix and the last pivot in I, where they were in i128.
@@ -252,7 +268,11 @@ impl<I: integer::Integer> System<I> {
     }
 
     // The steps left, in I.
-    fn eliminate_full(&mut self, effort: &mut effort::Effort) -> Option<()> {
+    fn eliminate_full(
+        &mut self,
+        effort: &mut effort::Effort,
+        budget: Option<effort::Budget>,
+    ) -> Option<()> {
         let Shape { rows, width, words } = self.shape;
         let columns = width.checked_sub(1)?;
         let Cells::Full { matrix, previous } = &mut self.cells else {
@@ -267,6 +287,7 @@ impl<I: integer::Integer> System<I> {
         let mut pivot_row = vec![I::ZERO; width];
         let mut piv_bits = vec![0_u64; words];
         for step in *next_step..rows {
+            effort::Budget::halt(budget, effort)?;
             // The pivot row's copy and the search for its pivot.
             effort.integer::<I>(effort::Effort::count(width));
             let step_bits = nz_bits.chunks(words).nth(step)?;
@@ -491,10 +512,11 @@ impl<I: integer::Integer> System<I> {
 mod tests {
     use proptest::prelude::*;
 
+    use milp_core::clock;
     use milp_exact::integer::Integer as _;
     use milp_exact::{integer, vast, wide};
 
-    use crate::bound::{effort, kernel, screen};
+    use crate::bound::{effort, kernel, proof, screen};
     use crate::counter;
 
     type Fraction = integer::Fraction<wide::Wide>;
@@ -630,7 +652,7 @@ mod tests {
                 system.screen(&mut eff)?;
             }
             if let kernel::Cells::Compact(cells) = &mut system.cells {
-                if cells.eliminate::<I>(system.shape, &mut system.progress, &mut eff)?
+                if cells.eliminate::<I>(system.shape, &mut system.progress, (&mut eff, None))?
                     == kernel::compact::End::Finished
                 {
                     return system.substitute(&mut eff);
@@ -638,7 +660,7 @@ mod tests {
                 system.widen();
             }
             widened = Some(system.progress.step);
-            system.eliminate_full(&mut eff)?;
+            system.eliminate_full(&mut eff, None)?;
             system.substitute(&mut eff)
         })();
         (solution, eff, widened)
@@ -965,6 +987,35 @@ mod tests {
             .max()
             .unwrap();
         assert!(largest > 192, "{largest}");
+    }
+
+    #[test]
+    fn a_stop_halts_an_elimination_between_steps_with_the_clock_past_it() {
+        let system = dense::<vast::Vast>(24);
+        let mut whole = effort::Effort::default();
+        let solved = kernel::solve(&system, 24, (&mut { kernel::LARGEST }, &mut whole));
+        assert!(solved.is_some());
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let full = whole.sub_ticks(counter::Pass::NONE, clk.weights());
+        for stop in [full / 8, full / 2, full * 2] {
+            let mut frame = clk.push_stop_frame_sub_ticks(stop);
+            let budget = effort::Budget::from_clock(frame.clock_mut());
+            let mut eff = effort::Effort::default();
+            let spending = (&mut { kernel::LARGEST }, &mut eff);
+            let halted = kernel::solve_with_budget(&system, 24, spending, budget);
+            proof::Proof::record_evaluation_clock(counter::Pass::NONE, &eff, frame.clock_mut());
+            if stop > full {
+                assert_eq!(halted, solved);
+                assert_eq!(eff, whole);
+                assert!(!frame.is_expired());
+            } else {
+                assert_eq!(halted, None);
+                assert_eq!(eff.refusal(), Some(effort::Refusal::Allowance));
+                assert!(frame.is_expired());
+                assert!(frame.elapsed_sub_ticks() < stop + full / 4);
+            }
+        }
     }
 
     #[test]

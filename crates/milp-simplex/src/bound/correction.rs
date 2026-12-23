@@ -109,10 +109,7 @@ impl Corrector {
         if held.is_some() {
             return held;
         }
-        if budget.is_some()
-            && (effort.refusal() == Some(effort::Refusal::Allowance)
-                || budget.is_some_and(|b| b.exceeded(model.pass(), effort)))
-        {
+        if budget.is_some_and(|b| b.ends(model.pass(), effort)) {
             effort.refuse(effort::Refusal::Allowance);
             return None;
         }
@@ -216,10 +213,7 @@ impl Corrector {
                 }
             };
             allowance = allowance.saturating_sub(round_start_cap.saturating_sub(round_cap));
-            if budget.is_some()
-                && (effort.refusal() == Some(effort::Refusal::Allowance)
-                    || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
-            {
+            if budget.is_some_and(|b| b.ends(model_pass, effort)) {
                 effort.refuse(effort::Refusal::Allowance);
                 return None;
             }
@@ -495,10 +489,7 @@ impl Widening {
         budget: Option<effort::Budget>,
     ) -> Option<(value::Value, Option<Correction>, Option<listing::Widened>)> {
         let model_pass = model.pass();
-        if budget.is_some()
-            && (effort.refusal() == Some(effort::Refusal::Allowance)
-                || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
-        {
+        if budget.is_some_and(|b| b.ends(model_pass, effort)) {
             effort.refuse(effort::Refusal::Allowance);
             return None;
         }
@@ -544,10 +535,7 @@ impl Widening {
                 effort,
                 budget,
             ) else {
-                if budget.is_some()
-                    && (effort.refusal() == Some(effort::Refusal::Allowance)
-                        || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
-                {
+                if budget.is_some_and(|b| b.ends(model_pass, effort)) {
                     effort.refuse(effort::Refusal::Allowance);
                     return None;
                 }

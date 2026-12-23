@@ -10,9 +10,8 @@ use milp_exact::{integer, value, vast};
 use crate::model::{builder, column, row, term};
 use crate::{policy, session, solve};
 
-#[test]
-fn safe_with_clock_meters_correction_once_per_settled_optimum() {
-    // Steered equality constraint requiring non-dyadic dual multiplier 1/3.
+// w + x0 with 3w + x0 = 0 and w open both ways, whose multiplier 1/3 only the correction reaches.
+fn torn() -> session::Session {
     let mut b = builder::Builder::new();
     let w = b
         .steered(
@@ -27,7 +26,33 @@ fn safe_with_clock_meters_correction_once_per_settled_optimum() {
     let (b, _) = b.objective(obj_terms).unwrap();
     let model = Arc::new(b.build());
 
-    let mut sess = session::Session::new(model, policy::SimplexPolicy::default());
+    session::Session::new(model, policy::SimplexPolicy::default())
+}
+
+#[test]
+fn a_stop_refuses_an_optimums_correction_and_leaves_the_clock_expired() {
+    let mut spent = Vec::new();
+    for stop in [u64::MAX, 1] {
+        let mut sess = torn();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(200)))
+            .with_bound(policy::BoundEvaluationPolicy::Direct);
+        let solve::Outcome::Optimal(view) = sess.solve_with_clock(req, None, &mut clk).unwrap()
+        else {
+            panic!("expected an optimum");
+        };
+        let mut frame = clk.push_stop_frame_sub_ticks(stop);
+        let bound = view.safe_with_clock(frame.clock_mut()).unwrap();
+        assert_eq!(bound.is_some(), stop == u64::MAX);
+        assert_eq!(frame.is_expired(), stop == 1);
+        spent.push(frame.finish());
+    }
+    assert!(spent.is_sorted_by(|whole, cut| cut < whole), "{spent:?}");
+}
+
+#[test]
+fn safe_with_clock_meters_correction_once_per_settled_optimum() {
+    let mut sess = torn();
     let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
     let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(200)))
         .with_bound(policy::BoundEvaluationPolicy::Direct);

@@ -70,11 +70,12 @@ impl StallState {
         }
     }
 
-    pub(super) fn reset_phase_counters(&mut self) {
+    pub(super) fn reset_phase_counters(&mut self, phase: phase::PhaseMode) {
         self.phase1_dual_scale = 0.5;
         self.degen_unperturbed_streak = 0;
         self.unperturbed_stall_pivots = 0;
         self.unperturbed_best_obj = f64::INFINITY;
+        self.progress = stall::Progress::new(phase);
     }
 }
 

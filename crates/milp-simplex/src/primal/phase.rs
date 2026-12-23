@@ -374,7 +374,7 @@ impl PhaseState {
     }
 
     /// The sum of infeasibilities phase one minimizes, with the positions scanned for it.
-    pub(crate) fn total_infeasibility(
+    pub(super) fn total_infeasibility(
         &self,
         state: &state::State,
     ) -> Result<(f64, u64), session::InvariantError> {

@@ -49,13 +49,18 @@ impl Progress {
         }
     }
 
-    /// Counts a pivot made in `phase`; true when it closes a window. A new phase starts afresh.
+    /// Counts a pivot made in `phase`; true when it closes a window. A new phase starts afresh, and
+    /// nothing measured in another says anything of it before its first pivot.
     fn pivoted(&mut self, phase: phase::PhaseMode) -> bool {
         if self.phase != phase {
             *self = Progress::new(phase);
         }
         self.pivots = self.pivots.saturating_add(1);
-        self.pivots.is_multiple_of(WINDOW)
+        let closes = self.pivots >= WINDOW;
+        if closes {
+            self.pivots = 0;
+        }
+        closes
     }
 
     fn close(&mut self, measure: f64) {
@@ -75,12 +80,13 @@ impl Progress {
     /// Whether this window prices by Bland's rule: the first after an idle one does, and every
     /// other one until a new best. Bland's rule leaves a cycle, and the usual one is the faster way
     /// out of a merely degenerate vertex.
-    pub(super) fn bland(&self) -> bool {
-        self.idle % 2 == 1
+    pub(super) fn bland(&self, phase: phase::PhaseMode) -> bool {
+        self.phase == phase && self.idle % 2 == 1
     }
 
-    fn exhausted(&self, vars: u32) -> bool {
-        self.idle >= IDLE_WINDOWS.saturating_mul((vars / IDLE_VARS).saturating_add(1))
+    fn exhausted(&self, phase: phase::PhaseMode, vars: u32) -> bool {
+        self.phase == phase
+            && self.idle >= IDLE_WINDOWS.saturating_mul((vars / IDLE_VARS).saturating_add(1))
     }
 }
 
@@ -114,7 +120,8 @@ impl primal::Primal {
         }
         let unshifted = !self.core.perturbation.allows_primal_shift(primal_tol)
             && self.stall.unperturbed_stall_pivots >= primal::UNPERTURBED_STALL_LIMIT;
-        (unshifted || self.stall.progress.exhausted(vars)).then_some(solve::Trouble::Dual)
+        (unshifted || self.stall.progress.exhausted(self.core.phase.mode(), vars))
+            .then_some(solve::Trouble::Dual)
     }
 }
 
@@ -135,24 +142,24 @@ mod tests {
         let two = phase::PhaseMode::PhaseII;
         let mut progress = stall::Progress::new(two);
         window(&mut progress, two, 5.0);
-        assert!(!progress.bland());
+        assert!(!progress.bland(two));
         window(&mut progress, two, 5.0);
-        assert!(progress.bland());
+        assert!(progress.bland(two));
         window(&mut progress, two, 5.0);
-        assert!(!progress.bland());
+        assert!(!progress.bland(two));
         window(&mut progress, two, 5.0);
-        assert!(progress.bland());
+        assert!(progress.bland(two));
         window(&mut progress, two, -5.0);
-        assert!(!progress.bland());
+        assert!(!progress.bland(two));
 
         for _ in 0..stall::IDLE_WINDOWS / 2 {
-            assert!(!progress.exhausted(0));
+            assert!(!progress.exhausted(two, 0));
             // Neither rounding nor a measure that is not a number is progress.
             window(&mut progress, two, -5.0 - 1e-12);
             window(&mut progress, two, f64::NAN);
         }
-        assert!(progress.exhausted(0));
-        assert!(!progress.exhausted(stall::IDLE_VARS));
+        assert!(progress.exhausted(two, 0));
+        assert!(!progress.exhausted(two, stall::IDLE_VARS));
     }
 
     #[test]
@@ -161,8 +168,21 @@ mod tests {
         let mut progress = stall::Progress::new(two);
         window(&mut progress, two, -1e9);
         window(&mut progress, two, -1e9);
-        assert!(progress.bland());
+        assert!(progress.bland(two));
         window(&mut progress, one, 3.0);
-        assert!(!progress.bland());
+        assert!(!progress.bland(one));
+    }
+
+    #[test]
+    fn an_exhausted_phase_says_nothing_of_the_next_before_its_first_pivot() {
+        let (one, two) = (phase::PhaseMode::PhaseI, phase::PhaseMode::PhaseII);
+        for (left, entered) in [(one, two), (two, one)] {
+            let mut progress = stall::Progress::new(left);
+            for _ in 0..=stall::IDLE_WINDOWS + 1 {
+                window(&mut progress, left, 1.0);
+            }
+            assert!(progress.exhausted(left, 0) && progress.bland(left));
+            assert!(!progress.exhausted(entered, 0) && !progress.bland(entered));
+        }
     }
 }

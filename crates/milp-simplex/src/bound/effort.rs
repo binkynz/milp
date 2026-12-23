@@ -12,19 +12,44 @@ pub(crate) const CWIDE_INT_WEIGHT: u64 = 14;
 pub(crate) const CWIDE_KERNEL_WEIGHT: u64 = 38;
 pub(crate) const CWIDE_FRAC_WEIGHT: u64 = 58;
 
+// What an evaluation may still spend. `planned` is what the open budget frames leave, and decides
+// what is worth starting. `stop` is what an outer stop leaves where that is less: it may come from
+// the global work limit, so it only ever ends work already under way. Effort is recorded at the
+// weights it is counted at here, so work ended by the stop leaves its frame expired, and nothing
+// after it is decided otherwise than under a later stop.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Budget {
-    max_sub_ticks: u64,
+    planned: Option<u64>,
+    stop: Option<u64>,
     weights: clock::FamilyWeights,
 }
 
 impl Budget {
-    pub(crate) fn from_clock(clock: &clock::DetClock) -> Option<Budget> {
-        clock
-            .frame_budget_remaining_sub_ticks()
-            .map(|max_sub_ticks| Budget {
-                max_sub_ticks,
-                weights: clock.weights(),
+    // None where no frame is open.
+    pub(crate) fn from_clock(clock: &mut clock::DetClock) -> Option<Budget> {
+        if clock.frame_depth() == 0 {
+            return None;
+        }
+        let planned = clock.frame_budget_remaining_sub_ticks();
+        let weights = clock.weights();
+        let left = clock
+            .push_stop_frame_sub_ticks(u64::MAX)
+            .stop_remaining_sub_ticks();
+        Some(Budget {
+            planned,
+            stop: planned.is_none_or(|planned| left < planned).then_some(left),
+            weights,
+        })
+    }
+
+    // Only the stop, for an evaluation no budget frame plans; none where no stop is nearer than
+    // the budget.
+    pub(crate) fn stop_from_clock(clock: &mut clock::DetClock) -> Option<Budget> {
+        Budget::from_clock(clock)
+            .filter(|budget| budget.stop.is_some())
+            .map(|budget| Budget {
+                planned: None,
+                ..budget
             })
     }
 
@@ -33,34 +58,61 @@ impl Budget {
     }
 
     pub(crate) fn consume(self, sub_ticks: u64) -> Budget {
+        let left = |cap: u64| cap.saturating_sub(sub_ticks);
         Budget {
-            max_sub_ticks: self.max_sub_ticks.saturating_sub(sub_ticks),
+            planned: self.planned.map(left),
+            stop: self.stop.map(left),
             weights: self.weights,
         }
     }
 
-    pub(crate) fn remaining_sub_ticks(self, model_pass: counter::Pass, effort: &Effort) -> u64 {
-        let spent = effort.sub_ticks(model_pass, self.weights);
-        self.max_sub_ticks.saturating_sub(spent)
-    }
-
+    // Whether the evaluation has reached its budget or the stop.
     pub(crate) fn exceeded(self, model_pass: counter::Pass, effort: &Effort) -> bool {
-        self.remaining_sub_ticks(model_pass, effort) == 0
+        self.planned
+            .is_some_and(|planned| effort.sub_ticks(model_pass, self.weights) >= planned)
+            || self.stopped(effort)
     }
 
+    // Whether the correction ends here: at its budget or the stop, or once the budget refused a
+    // step its allowance.
+    pub(crate) fn ends(self, model_pass: counter::Pass, effort: &Effort) -> bool {
+        (self.planned.is_some() && effort.refusal() == Some(Refusal::Allowance))
+            || self.exceeded(model_pass, effort)
+    }
+
+    // Whether the stop is reached. The bound's own pass is left out, as not every caller records
+    // it with the effort.
+    pub(crate) fn stopped(self, effort: &Effort) -> bool {
+        self.stop
+            .is_some_and(|stop| effort.sub_ticks(counter::Pass::NONE, self.weights) >= stop)
+    }
+
+    // Nothing, with the allowance refused, where the stop is reached.
+    pub(crate) fn halt(budget: Option<Budget>, effort: &mut Effort) -> Option<()> {
+        if budget.is_some_and(|budget| budget.stopped(effort)) {
+            effort.refuse(Refusal::Allowance);
+            return None;
+        }
+        Some(())
+    }
+
+    // The entry updates a kernel may be started for, whatever stop is open.
     pub(crate) fn kernel_allowance<I: integer::Integer>(
         self,
         model_pass: counter::Pass,
         effort: &Effort,
     ) -> u64 {
-        let rem = self.remaining_sub_ticks(model_pass, effort);
+        let Some(planned) = self.planned else {
+            return u64::MAX;
+        };
+        let left = planned.saturating_sub(effort.sub_ticks(model_pass, self.weights));
         let (family, weight) = if I::CORRECTION_ONLY {
             (clock::CounterFamily::CorrectionWide, CWIDE_KERNEL_WEIGHT)
         } else {
             (clock::CounterFamily::Correction384, C384_KERNEL_WEIGHT)
         };
         let per_op = weight.saturating_mul(u64::from(self.weights.rate(family)).max(1));
-        rem / per_op.max(1)
+        left / per_op.max(1)
     }
 }
 
@@ -277,5 +329,63 @@ impl Refusal {
             self,
             Refusal::Size | Refusal::Allowance | Refusal::Hadamard | Refusal::Contradiction
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_exact::wide;
+
+    use crate::bound::effort;
+    use crate::counter;
+
+    fn clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default())
+    }
+
+    #[test]
+    fn a_stop_ends_work_and_leaves_what_is_planned_as_it_was() {
+        let mut clk = clock();
+        assert!(effort::Budget::from_clock(&mut clk).is_none());
+
+        let none = effort::Effort::default();
+        let mut some = effort::Effort::default();
+        some.kernel::<wide::Wide>(100);
+        let spent = some.sub_ticks(counter::Pass::NONE, clk.weights());
+
+        // Under one budget, no stop, a late one or a near one plans the same.
+        let mut frame = clk.push_frame_sub_ticks(spent * 10);
+        let clk = frame.clock_mut();
+        let read = |clk: &mut clock::DetClock| {
+            let budget = effort::Budget::from_clock(clk).unwrap();
+            let planned = [&none, &some]
+                .map(|done| budget.kernel_allowance::<wide::Wide>(counter::Pass::NONE, done));
+            (planned, budget.exceeded(counter::Pass::NONE, &some))
+        };
+        let (planned, ended) = read(clk);
+        assert!(!ended);
+        for (stop, ends) in [(spent * 20, false), (spent + 1, false), (spent, true)] {
+            let mut stopped = clk.push_stop_frame_sub_ticks(stop);
+            assert_eq!(read(stopped.clock_mut()), (planned, ends), "{stop}");
+        }
+    }
+
+    #[test]
+    fn a_stop_alone_caps_no_kernel_and_turns_no_refused_allowance_into_an_end() {
+        let mut clk = clock();
+        let mut frame = clk.push_stop_frame_sub_ticks(1 << 40);
+        let budget = effort::Budget::from_clock(frame.clock_mut()).unwrap();
+        let mut refused = effort::Effort::default();
+        refused.refuse(effort::Refusal::Allowance);
+        let allowance = budget.kernel_allowance::<wide::Wide>(counter::Pass::NONE, &refused);
+        assert_eq!(allowance, u64::MAX);
+        assert!(!budget.ends(counter::Pass::NONE, &refused));
+
+        let mut planned = clock();
+        let mut frame = planned.push_frame_sub_ticks(1 << 40);
+        let budget = effort::Budget::from_clock(frame.clock_mut()).unwrap();
+        assert!(budget.ends(counter::Pass::NONE, &refused));
+        assert!(effort::Budget::stop_from_clock(frame.clock_mut()).is_none());
     }
 }

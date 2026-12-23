@@ -61,15 +61,16 @@ impl Cells {
     }
 
     // The elimination steps from `progress` on, counted as the same steps in I are; none for a
-    // contradiction, which is refused as one, or a division that is not exact.
+    // contradiction, which is refused as one, a division that is not exact, or `budget`'s stop.
     pub(super) fn eliminate<I: integer::Integer>(
         &mut self,
         shape: kernel::Shape,
         progress: &mut kernel::Progress,
-        effort: &mut effort::Effort,
+        (effort, budget): (&mut effort::Effort, Option<effort::Budget>),
     ) -> Option<End> {
         let line_work = effort::Effort::count(shape.width);
         while progress.step < shape.rows {
+            effort::Budget::halt(budget, effort)?;
             let step = progress.step;
             let split = step.checked_add(1)?;
             let (above, below) = self

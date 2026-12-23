@@ -148,6 +148,10 @@ impl Multipliers {
         let ray = ray
             .zip(scaling.row_exponents_slice())
             .map(|(value, &exponent)| value * scale::Scaling::power(-exponent));
+        // The largest of values does not see one that is not a number.
+        if ray.clone().any(|value| !value.is_finite()) {
+            return Ok(false);
+        }
         let largest = ray
             .clone()
             .fold(0.0, |largest: f64, value| largest.max(value.abs()));
@@ -299,7 +303,7 @@ mod tests {
 
     use crate::bound::{evaluation, multiplier, tests as bound_tests};
     use crate::model::{
-        self, column, term, {builder, fixture},
+        self, column, row, term, {builder, fixture},
     };
     use crate::policy;
     use crate::{scale, slot, state};
@@ -325,6 +329,29 @@ mod tests {
             assert_eq!(super::denominator(ratio), Some(expected), "{ratio}");
         }
         assert_eq!(super::denominator(std::f64::consts::FRAC_1_PI), None);
+    }
+
+    #[test]
+    fn a_ray_with_an_entry_that_is_not_finite_is_near_no_whole_numbers() {
+        let mut builder = builder::Builder::new();
+        let x = builder.column(fixture::bounds(0, 1)).unwrap();
+        for _ in 0..3 {
+            let range = row::Range::AtMost(1);
+            builder.row(fixture::terms([(x, 1)]), range).unwrap();
+        }
+        let (builder, _) = builder.objective(fixture::terms([(x, 1)])).unwrap();
+        let model = builder.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut multipliers = multiplier::Multipliers::new(3);
+        let mut whole = |ray: [f64; 3]| {
+            multipliers
+                .round_ray_whole(&scaling, ray.into_iter())
+                .unwrap()
+        };
+        assert!(whole([1.0, -9.0, 0.0]));
+        for odd in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!whole([1.0, odd, 0.0]), "{odd}");
+        }
     }
 
     // Σ_i min(y_i L_i, y_i U_i) + Σ_j min(r_j l_j, r_j u_j) with r = c − Aᵀy, in exact fractions,

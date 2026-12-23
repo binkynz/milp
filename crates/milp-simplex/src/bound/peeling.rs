@@ -157,10 +157,7 @@ impl<I: integer::Integer> Peeling<I> {
     ) -> Result<(Deltas<I>, Torn), Unsolved> {
         // Whether the caller's budget is spent, refused as such: the same wherever it is read.
         let spent = |effort: &mut effort::Effort| {
-            let spent = budget.is_some_and(|b| {
-                effort.refusal() == Some(effort::Refusal::Allowance)
-                    || b.exceeded(model_pass, effort)
-            });
+            let spent = budget.is_some_and(|b| b.ends(model_pass, effort));
             if spent {
                 effort.refuse(effort::Refusal::Allowance);
             }
@@ -268,10 +265,7 @@ impl<I: integer::Integer> Peeling<I> {
             return None;
         }
         self.kernel(&mut values, (allowance, effort), (model_pass, budget))?;
-        if budget.is_some()
-            && (effort.refusal() == Some(effort::Refusal::Allowance)
-                || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
-        {
+        if budget.is_some_and(|b| b.ends(model_pass, effort)) {
             effort.refuse(effort::Refusal::Allowance);
             return None;
         }
@@ -454,10 +448,11 @@ impl<I: integer::Integer> Peeling<I> {
             return Some(());
         }
 
-        let solution = kernel::solve(
+        let solution = kernel::solve_with_budget(
             &system,
             u32::try_from(unknowns.len()).ok()?,
             (allowance, effort),
+            budget,
         )?;
         for (unknown, value) in unknowns.into_iter().zip(solution) {
             *values.get_mut(unknown)? = value;

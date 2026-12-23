@@ -63,7 +63,7 @@ impl super::Optimum {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
-        correction: evaluation::CorrectionPolicy,
+        (correction, budget): (evaluation::CorrectionPolicy, Option<effort::Budget>),
     ) -> Result<Option<&'a super::Evaluated>, session::InvariantError> {
         let Some(settled) = slot else {
             return Ok(None);
@@ -73,7 +73,7 @@ impl super::Optimum {
             let spare = util::lock_unpoisoned(&self.spare).take();
             let mut evaluated =
                 spare.unwrap_or_else(|| super::Evaluated::new(model.rows(), model.columns()));
-            evaluated.evaluate_with(model, scaling, state, correction)?;
+            evaluated.evaluate_with_budget(model, scaling, state, correction, budget)?;
             Ok(evaluated)
         });
         evaluated.as_ref().map(Some).map_err(|error| *error)
@@ -84,6 +84,16 @@ impl super::Optimum {
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
+    ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
+        self.get_with_budget(model, scaling, state, None)
+    }
+
+    fn get_with_budget(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        budget: Option<effort::Budget>,
     ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
         // Reuse an already computed uncorrected direct evaluation so reading `safe_direct()`
         // followed by reduced costs or multipliers never re-runs the 384-bit pass.
@@ -98,10 +108,12 @@ impl super::Optimum {
             model,
             scaling,
             state,
-            evaluation::CorrectionPolicy::Allow,
+            (evaluation::CorrectionPolicy::Allow, budget),
         )
     }
 
+    // The optimum's evaluation, recorded onto `clock` once. An outer stop refuses its correction,
+    // and the bound with it, but leaves the clock expired.
     pub(super) fn get_with_clock(
         &self,
         model: &model::Model,
@@ -109,7 +121,8 @@ impl super::Optimum {
         state: &state::State,
         clock: &mut clock::DetClock,
     ) -> Result<Option<&super::Evaluated>, session::InvariantError> {
-        let Some(evaluated) = self.get(model, scaling, state)? else {
+        let budget = effort::Budget::stop_from_clock(clock);
+        let Some(evaluated) = self.get_with_budget(model, scaling, state, budget)? else {
             return Ok(None);
         };
         let should_record = if clock.is_dummy() {
@@ -139,7 +152,7 @@ impl super::Optimum {
             model,
             scaling,
             state,
-            evaluation::CorrectionPolicy::Skip,
+            (evaluation::CorrectionPolicy::Skip, None),
         )
     }
 
