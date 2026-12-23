@@ -233,6 +233,9 @@ impl working::Working {
         };
 
         let mut entries_scratch: Vec<(u32, i64)> = Vec::new();
+        // Rows whose last visit tightened nothing and whose columns have not moved since: another
+        // visit would tighten nothing either, so it is only counted.
+        let mut settled = vec![false; self.rows.len()];
         for _pass in 0..max_passes {
             if working::cancel_state(cancel) == working::CancelState::Cancelled {
                 return working::WorkingStatus::Cancelled;
@@ -264,6 +267,9 @@ impl working::Working {
                     }
                     pass_scan = pass_scan
                         .saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
+                    if settled.get(r_idx).copied().unwrap_or(false) {
+                        continue;
+                    }
 
                     let mut free_lo_count = 0_u32;
                     let mut free_hi_count = 0_u32;
@@ -334,6 +340,9 @@ impl working::Working {
 
                 let do_lo = row_lo.is_some() && !overflow_hi && free_hi_count <= 1;
                 let do_hi = row_hi.is_some() && !overflow_lo && free_lo_count <= 1;
+                if let Some(slot) = settled.get_mut(r_idx) {
+                    *slot = true;
+                }
                 if !do_lo && !do_hi {
                     continue;
                 }
@@ -388,6 +397,7 @@ impl working::Working {
                                 return working::WorkingStatus::Infeasible;
                             }
                             if !col.steering.lower.is_steering()
+                                && floor_exceeds(rem, a_i128, col.lower)
                                 && let Some(cand) = div_floor_i128(rem, a_i128)
                                 && column::Bounds::admits(cand)
                                 && let Ok(cand_i64) = i64::try_from(cand)
@@ -410,6 +420,7 @@ impl working::Working {
                             }
                             if !col.steering.upper.is_steering()
                                 && let Some(neg_rem) = rem.checked_neg()
+                                && ceil_undercuts(neg_rem, a_abs, col.upper)
                                 && let Some(cand) = div_ceil_i128(neg_rem, a_abs)
                                 && column::Bounds::admits(cand)
                                 && let Ok(cand_i64) = i64::try_from(cand)
@@ -438,6 +449,11 @@ impl working::Working {
                             self.stats.rows.activity_tightenings =
                                 self.stats.rows.activity_tightenings.saturating_add(1);
                             changed = true;
+                            for &row in self.col_rows.get(c_u32 as usize).into_iter().flatten() {
+                                if let Some(slot) = settled.get_mut(row as usize) {
+                                    *slot = false;
+                                }
+                            }
                             if !updated.steering.lower.is_steering()
                                 && !updated.steering.upper.is_steering()
                                 && updated.lower == updated.upper
@@ -494,6 +510,7 @@ impl working::Working {
                                 return working::WorkingStatus::Infeasible;
                             }
                             if !col.steering.upper.is_steering()
+                                && ceil_undercuts(rem, a_i128, col.upper)
                                 && let Some(cand) = div_ceil_i128(rem, a_i128)
                                 && column::Bounds::admits(cand)
                                 && let Ok(cand_i64) = i64::try_from(cand)
@@ -516,6 +533,7 @@ impl working::Working {
                             }
                             if !col.steering.lower.is_steering()
                                 && let Some(neg_rem) = rem.checked_neg()
+                                && floor_exceeds(neg_rem, a_abs, col.lower)
                                 && let Some(cand) = div_floor_i128(neg_rem, a_abs)
                                 && column::Bounds::admits(cand)
                                 && let Ok(cand_i64) = i64::try_from(cand)
@@ -544,6 +562,11 @@ impl working::Working {
                             self.stats.rows.activity_tightenings =
                                 self.stats.rows.activity_tightenings.saturating_add(1);
                             changed = true;
+                            for &row in self.col_rows.get(c_u32 as usize).into_iter().flatten() {
+                                if let Some(slot) = settled.get_mut(row as usize) {
+                                    *slot = false;
+                                }
+                            }
                             if !updated.steering.lower.is_steering()
                                 && !updated.steering.upper.is_steering()
                                 && updated.lower == updated.upper
@@ -563,6 +586,17 @@ impl working::Working {
         }
         working::WorkingStatus::Ready
     }
+}
+
+// Whether `num / den` rounded down is above `side`, without dividing; `den` is a positive
+// coefficient, so the product fits.
+fn floor_exceeds(num: i128, den: i128, side: i64) -> bool {
+    num >= den * (i128::from(side) + 1)
+}
+
+// Whether `num / den` rounded up is below `side`, likewise.
+fn ceil_undercuts(num: i128, den: i128, side: i64) -> bool {
+    num <= den * (i128::from(side) - 1)
 }
 
 fn row_activity_from_cols(
@@ -593,4 +627,32 @@ fn row_activity_from_cols(
         lower_freedom,
         upper_freedom,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super as rows;
+
+    proptest! {
+        #[test]
+        fn a_side_is_passed_exactly_when_the_rounded_quotient_passes_it(
+            quotient in -40_i64..40, rest in -40_i64..40, den in 1_i64..12, side in -40_i64..40,
+        ) {
+            let num = quotient * den + rest;
+            let floor = num.div_euclid(den);
+            let ceil = -(-num).div_euclid(den);
+            let (num, den) = (i128::from(num), i128::from(den));
+            prop_assert_eq!(rows::floor_exceeds(num, den, side), floor > side);
+            prop_assert_eq!(rows::ceil_undercuts(num, den, side), ceil < side);
+        }
+
+        #[test]
+        fn extreme_sides_do_not_overflow(num: i128, side: i64) {
+            let den = i128::from(i64::MAX) + 1;
+            let floor = num.div_euclid(den);
+            prop_assert_eq!(rows::floor_exceeds(num, den, side), floor > i128::from(side));
+        }
+    }
 }

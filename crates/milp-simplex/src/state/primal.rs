@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use milp_core::index::{self, Key as _};
 
 use crate::sparse::scattered;
-use crate::state::{cost, partition};
+use crate::state::{cost, domain, partition};
 use crate::{counter, session, slot};
 
 #[derive(Debug, PartialEq)]
@@ -91,6 +91,32 @@ impl Primal {
 
         *slot = value;
         if !value.is_finite() {
+            self.finiteness = Finiteness::NonFinite;
+        }
+        Ok(())
+    }
+
+    // Moves every nonbasic onto the bound its side names: +1 the lower, -1 the upper, 0 a basic.
+    pub(crate) fn settle(
+        &mut self,
+        sides: &[i8],
+        boxes: &[domain::Scaled],
+    ) -> Result<(), session::InvariantError> {
+        let values = self.x.values_mut();
+        if sides.len() != values.len() || boxes.len() != values.len() {
+            return Err(session::InvariantError {
+                at: "primal::settle",
+            });
+        }
+        let mut finite = true;
+        for ((value, &side), bounds) in values.iter_mut().zip(sides).zip(boxes) {
+            let rest = if side > 0 { bounds.lower } else { bounds.upper };
+            if side != 0 {
+                *value = rest;
+                finite &= rest.is_finite();
+            }
+        }
+        if !finite {
             self.finiteness = Finiteness::NonFinite;
         }
         Ok(())
@@ -341,6 +367,28 @@ mod tests {
     use milp_core::index::Key as _;
 
     use crate::slot;
+    use crate::state::domain;
+
+    #[test]
+    fn settling_moves_nonbasics_alone_and_notes_an_infinite_bound() {
+        let bounds = |lower, upper| domain::Scaled { lower, upper };
+        let boxes = [
+            bounds(1.0, 2.0),
+            bounds(3.0, f64::INFINITY),
+            bounds(f64::NEG_INFINITY, 4.0),
+        ];
+        let mut primal = super::Primal::new(3);
+
+        primal.settle(&[1, 0, -1], &boxes).unwrap();
+        assert_eq!(primal.x.values(), [1.0, 0.0, 4.0]);
+        assert_eq!(primal.finiteness, super::Finiteness::Finite);
+
+        primal.settle(&[-1, -1, 0], &boxes).unwrap();
+        assert_eq!(primal.x.values(), [2.0, f64::INFINITY, 4.0]);
+        assert_eq!(primal.finiteness, super::Finiteness::NonFinite);
+
+        assert!(primal.settle(&[1, 1], &boxes).is_err());
+    }
 
     #[test]
     fn moved_has_large_jump_detects_cancellation_risk() {

@@ -5,95 +5,33 @@
 //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
-use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use milp_core::clock;
 use milp_exact::integer;
 
 use crate::model::{column, row, term};
-use crate::presolve::{self, working};
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct NormalizedSig {
-    terms: Vec<(u32, i64)>,
-    sign: i8,
-}
-
-struct ParallelCandidate {
-    sig: NormalizedSig,
-    gcd: u64,
-    col: u32,
-}
-
-struct ParallelRowEntry {
-    gcd: u64,
-    sign: i8,
-    row_idx: u32,
-}
+use crate::presolve::{self, signature, working};
 
 impl working::Working {
     pub(super) fn reduce_parallel_cols(&mut self) -> u64 {
-        let mut scanned = 0_u64;
-        let mut raw_sigs: Vec<Vec<(u32, i64)>> = vec![Vec::new(); self.cols.len()];
-        for (r_idx, row) in self.rows.iter().enumerate() {
-            if !row.status.is_alive() {
-                continue;
-            }
-            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
-            let Ok(r_u32) = u32::try_from(r_idx) else {
-                continue;
-            };
-            for &(c, coeff) in &row.entries {
-                if coeff != 0
-                    && self
-                        .cols
-                        .get(c as usize)
-                        .is_some_and(|col| col.status.is_alive())
-                    && let Some(sig) = raw_sigs.get_mut(c as usize)
-                {
-                    sig.push((r_u32, coeff));
-                }
-            }
-        }
-
-        let mut candidates: Vec<ParallelCandidate> = raw_sigs
-            .into_iter()
-            .enumerate()
-            .filter_map(|(c_idx, mut sig)| {
-                let first = sig.first()?.1;
-                let g = sig.iter().fold(0_u64, |acc, &(_, v)| {
-                    integer::gcd_u64(acc, v.unsigned_abs())
-                });
-                if g == 0 {
-                    return None;
-                }
-                let sign: i64 = if first < 0 { -1 } else { 1 };
-                let g_i128 = i128::from(g);
-                for &mut (_, ref mut v) in &mut sig {
-                    let norm = (i128::from(*v) / g_i128).checked_mul(i128::from(sign))?;
-                    *v = i64::try_from(norm).ok()?;
-                }
-                let c_u32 = u32::try_from(c_idx).ok()?;
-                Some(ParallelCandidate {
-                    sig: NormalizedSig {
-                        terms: sig,
-                        sign: if sign < 0 { -1 } else { 1 },
-                    },
-                    gcd: g,
-                    col: c_u32,
-                })
-            })
-            .collect();
-        if candidates.len() < 2 {
+        let (signatures, mut scanned) = self.column_signatures();
+        let lines = signatures.lines();
+        if lines.len() < 2 {
             return scanned.saturating_add(u64::try_from(self.cols.len()).unwrap_or(u64::MAX));
         }
-        scanned = scanned.saturating_add(u64::try_from(candidates.len()).unwrap_or(u64::MAX));
+        scanned = scanned.saturating_add(u64::try_from(lines.len()).unwrap_or(u64::MAX));
+        let mut candidates: Vec<signature::Line> = lines
+            .iter()
+            .zip(signatures.repeated())
+            .filter_map(|(&line, repeated)| repeated.then_some(line))
+            .collect();
         let cols = &self.cols;
         candidates.sort_unstable_by(|left, right| {
-            left.sig.cmp(&right.sig).then_with(|| {
-                let a = cols.get(left.col as usize);
-                let b = cols.get(right.col as usize);
+            let by_terms = signatures.terms(left).cmp(signatures.terms(right));
+            by_terms.then(left.sign.cmp(&right.sign)).then_with(|| {
+                let a = cols.get(left.owner as usize);
+                let b = cols.get(right.owner as usize);
                 let rank = |c: Option<&working::ColState>| -> u8 {
                     match c {
                         Some(s)
@@ -117,7 +55,7 @@ impl working::Working {
                         let cb = b.map_or(0, |s| s.cost);
                         ca.cmp(&cb)
                     })
-                    .then_with(|| left.col.cmp(&right.col))
+                    .then_with(|| left.owner.cmp(&right.owner))
             })
         });
 
@@ -127,11 +65,10 @@ impl working::Working {
             let Some(head) = candidates.get(start) else {
                 break;
             };
-            let head_sig = &head.sig;
             let partner_gcd = head.gcd;
-            let partner = head.col;
+            let partner = head.owner;
             while let Some(next) = candidates.get(end) {
-                if &next.sig != head_sig {
+                if next.sign != head.sign || signatures.terms(next) != signatures.terms(head) {
                     break;
                 }
                 end += 1;
@@ -152,12 +89,63 @@ impl working::Working {
                     } else {
                         presolve::ParallelKind::Scaled(scale)
                     };
-                    self.try_parallel_pair(partner, cand.col, kind);
+                    self.try_parallel_pair(partner, cand.owner, kind);
                 }
             }
             start = end;
         }
         scanned
+    }
+
+    // Every live column's entries in live rows, normalised, and the entries read.
+    fn column_signatures(&self) -> (signature::Signatures, u64) {
+        let mut scanned = 0_u64;
+        let mut start = vec![0_usize; self.cols.len().saturating_add(1)];
+        let live = |&&(col, coeff): &&(u32, i64)| {
+            coeff != 0
+                && self
+                    .cols
+                    .get(col as usize)
+                    .is_some_and(|col| col.status.is_alive())
+        };
+        let rows = || {
+            (0_u32..)
+                .zip(&self.rows)
+                .filter(|(_, row)| row.status.is_alive())
+        };
+        for (_, row) in rows() {
+            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
+            for &(col, _) in row.entries.iter().filter(live) {
+                if let Some(count) = start.get_mut(col as usize) {
+                    *count += 1;
+                }
+            }
+        }
+        let mut total = 0_usize;
+        for slot in &mut start {
+            total += std::mem::replace(slot, total);
+        }
+
+        // Filling a column moves its start to its end, where the next column's start was.
+        let mut entries = vec![(0_u32, 0_i64); total];
+        for (row_idx, row) in rows() {
+            for &(col, coeff) in row.entries.iter().filter(live) {
+                if let Some(next) = start.get_mut(col as usize)
+                    && let Some(entry) = entries.get_mut(*next)
+                {
+                    *entry = (row_idx, coeff);
+                    *next += 1;
+                }
+            }
+        }
+        let mut signatures = signature::Signatures::with_capacity(self.cols.len(), total);
+        let mut begin = 0_usize;
+        for (col, &end) in (0_u32..).zip(start.iter().take(self.cols.len())) {
+            let column = entries.get(begin..end).unwrap_or_default();
+            signatures.push(col, column.iter().copied());
+            begin = end;
+        }
+        (signatures, scanned)
     }
 
     fn try_parallel_pair(&mut self, partner: u32, col: u32, kind: presolve::ParallelKind) {
@@ -254,7 +242,7 @@ impl working::Working {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> working::WorkingStatus {
-        let mut buckets: BTreeMap<Vec<(u32, i64)>, Vec<ParallelRowEntry>> = BTreeMap::new();
+        let mut signatures = signature::Signatures::with_capacity(self.rows.len(), 0);
 
         for (r_idx, row) in self.rows.iter().enumerate() {
             if working::cancel_state(cancel) == working::CancelState::Cancelled {
@@ -274,59 +262,35 @@ impl working::Working {
                 clock::CounterFamily::Scan,
                 u64::try_from(row.entries.len()).unwrap_or(u64::MAX),
             );
-            let mut terms: Vec<(u32, i64)> = row
-                .entries
-                .iter()
-                .copied()
-                .filter(|&(c, a)| {
-                    a != 0
-                        && self
-                            .cols
-                            .get(c as usize)
-                            .is_some_and(|col| col.status.is_alive())
-                })
-                .collect();
-            if terms.is_empty() {
-                continue;
-            }
-            if !terms.is_sorted_by(|a, b| a.0 < b.0) {
-                terms.sort_unstable_by_key(|&(c, _)| c);
-            }
-            let Some(&(_, first)) = terms.first() else {
-                continue;
-            };
-            let g = terms.iter().fold(0_u64, |acc, &(_, v)| {
-                integer::gcd_u64(acc, v.unsigned_abs())
+            let live = row.entries.iter().copied().filter(|&(col, coeff)| {
+                coeff != 0
+                    && self
+                        .cols
+                        .get(col as usize)
+                        .is_some_and(|col| col.status.is_alive())
             });
-            if g == 0 {
-                continue;
-            }
-            let sigma: i8 = if first < 0 { -1 } else { 1 };
-            let g_i128 = i128::from(g);
-            let s_i128 = i128::from(sigma);
-            let mut ok = true;
-            for &mut (_, ref mut a) in &mut terms {
-                if let Some(norm) = (i128::from(*a) / g_i128)
-                    .checked_mul(s_i128)
-                    .and_then(|v| i64::try_from(v).ok())
-                {
-                    *a = norm;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            buckets.entry(terms).or_default().push(ParallelRowEntry {
-                gcd: g,
-                sign: sigma,
-                row_idx: r_u32,
-            });
+            signatures.push(r_u32, live);
         }
 
-        for mut bucket in buckets.into_values() {
+        // Buckets are taken in the order of their terms, and those of a single row only count.
+        let (candidates, singles) = row_buckets(&signatures);
+        let buckets = candidates
+            .chunk_by(|left, right| signatures.terms(left) == signatures.terms(right))
+            .map(Some)
+            .chain(std::iter::once(None));
+        for (bucket, before) in buckets.zip(singles) {
+            for _ in 0..before {
+                if working::cancel_state(cancel) == working::CancelState::Cancelled {
+                    return working::WorkingStatus::Cancelled;
+                }
+                clock.record(clock::CounterFamily::Scan, 1);
+                if clock.is_frame_expired() {
+                    return working::WorkingStatus::Ready;
+                }
+            }
+            let Some(bucket) = bucket else {
+                break;
+            };
             if working::cancel_state(cancel) == working::CancelState::Cancelled {
                 return working::WorkingStatus::Cancelled;
             }
@@ -334,14 +298,10 @@ impl working::Working {
             if clock.is_frame_expired() {
                 return working::WorkingStatus::Ready;
             }
-            if bucket.len() < 2 {
-                continue;
-            }
-            bucket.sort_unstable_by_key(|entry| (entry.gcd, entry.row_idx));
             let Some(head) = bucket.first() else {
                 continue;
             };
-            let keeper_idx = head.row_idx as usize;
+            let keeper_idx = head.owner as usize;
             let mut keeper_gcd = head.gcd;
             let sigma_1 = head.sign;
 
@@ -353,7 +313,7 @@ impl working::Working {
                 if clock.is_frame_expired() {
                     return working::WorkingStatus::Ready;
                 }
-                let other_idx = other.row_idx as usize;
+                let other_idx = other.owner as usize;
                 let (Some(keeper), Some(other_row)) =
                     (self.rows.get(keeper_idx), self.rows.get(other_idx))
                 else {
@@ -509,8 +469,8 @@ impl working::Working {
                 clock.record(clock::CounterFamily::Propagation, prop_work);
                 if !keeper_owns_lower || !keeper_owns_upper {
                     self.steps.push(presolve::Reduction::ParallelRowMerged {
-                        keeper: row::Id::new(head.row_idx),
-                        absorbed: row::Id::new(other.row_idx),
+                        keeper: row::Id::new(head.owner),
+                        absorbed: row::Id::new(other.owner),
                         same_sign,
                         keeper_owns_lower,
                         keeper_owns_upper,
@@ -521,6 +481,49 @@ impl working::Working {
 
         working::WorkingStatus::Ready
     }
+}
+
+// The rows sharing their terms with another, sorted by terms, then gcd, then row; and how many
+// other rows' terms sort before each such bucket and after the last.
+fn row_buckets(signatures: &signature::Signatures) -> (Vec<signature::Line>, Vec<u64>) {
+    let repeated = signatures.repeated();
+    let mut candidates: Vec<signature::Line> = signatures
+        .lines()
+        .iter()
+        .zip(&repeated)
+        .filter_map(|(&line, &repeated)| repeated.then_some(line))
+        .collect();
+    candidates.sort_unstable_by(|left, right| {
+        let by_terms = signatures.terms(left).cmp(signatures.terms(right));
+        by_terms.then_with(|| (left.gcd, left.owner).cmp(&(right.gcd, right.owner)))
+    });
+    let mut alone: Vec<signature::Line> = signatures
+        .lines()
+        .iter()
+        .zip(&repeated)
+        .filter_map(|(&line, &repeated)| (!repeated).then_some(line))
+        .collect();
+    let mut shared = Vec::with_capacity(candidates.len());
+    let mut heads: Vec<&[(u32, i64)]> = Vec::new();
+    for bucket in
+        candidates.chunk_by(|left, right| signatures.terms(left) == signatures.terms(right))
+    {
+        match bucket {
+            &[line] => alone.push(line),
+            _ => {
+                heads.extend(bucket.first().map(|line| signatures.terms(line)));
+                shared.extend_from_slice(bucket);
+            }
+        }
+    }
+    let mut singles = vec![0_u64; heads.len().saturating_add(1)];
+    for line in &alone {
+        let terms = signatures.terms(line);
+        if let Some(count) = singles.get_mut(heads.partition_point(|head| *head < terms)) {
+            *count += 1;
+        }
+    }
+    (shared, singles)
 }
 
 fn scale_row_bound(side: Option<i64>, div: u64, mul: u64) -> working::BoundUpdate<i64> {

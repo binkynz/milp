@@ -56,6 +56,27 @@ impl super::Queue {
         self.index == super::QueueIndex::Flat
     }
 
+    // Lends the words of a flat queue nothing was popped from, for a pass that keeps its place in
+    // locals. The queue is empty afterwards: the pass must leave every word zero.
+    #[inline]
+    pub(crate) fn take_flat(&mut self) -> Option<super::Waiting<'_>> {
+        if self.index != super::QueueIndex::Flat || self.started {
+            return None;
+        }
+        let (low, high) = if self.min_word <= self.max_word {
+            (self.min_word, self.max_word)
+        } else {
+            (0, 0)
+        };
+        self.min_word = usize::MAX;
+        self.max_word = 0;
+        Some(super::Waiting {
+            words: self.words.get_mut(..self.active_len)?,
+            low,
+            high,
+        })
+    }
+
     #[inline]
     fn set_slot_flat(&mut self, slot: u32) -> Result<(), session::InvariantError> {
         let misplaced = session::InvariantError {

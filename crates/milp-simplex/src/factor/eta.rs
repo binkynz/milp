@@ -417,18 +417,22 @@ pub(super) fn axpy_sparse(
     for (&[r0, r1, r2, r3], &[m0, m1, m2, m3]) in r_chunks.iter().zip(m_chunks) {
         for (row, multiplier) in [(r0, m0), (r1, m1), (r2, m2), (r3, m3)] {
             let row_slot = row.slot();
-            if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
+            let value = x_values.get_mut(row_slot).ok_or(missing)?;
+            // A nonzero slot is already a member, so only a zero one needs the bitmap.
+            if *value == 0.0 && x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
                 x_index.push(row);
             }
-            *x_values.get_mut(row_slot).ok_or(missing)? += multiplier * scale;
+            *value += multiplier * scale;
         }
     }
     for (&row, &multiplier) in r_rem.iter().zip(m_rem) {
         let row_slot = row.slot();
-        if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
+        let value = x_values.get_mut(row_slot).ok_or(missing)?;
+        // A nonzero slot is already a member, so only a zero one needs the bitmap.
+        if *value == 0.0 && x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
             x_index.push(row);
         }
-        *x_values.get_mut(row_slot).ok_or(missing)? += multiplier * scale;
+        *value += multiplier * scale;
     }
     Ok(())
 }

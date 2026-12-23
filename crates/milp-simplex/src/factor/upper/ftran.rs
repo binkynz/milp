@@ -82,47 +82,83 @@ impl super::Upper {
                 let y_bounded = y_values.get_mut(..limit).ok_or(missing)?;
                 let ranks_bounded = order_ranks.get(..limit).ok_or(missing)?;
                 let (x_values, x_index) = x.listed_parts_mut();
-                if queue.is_flat() {
-                    while let Some(rank) = queue.pop_backward_flat() {
-                        let Some(pivot) = seq.get(rank as usize).copied().filter(|p| !p.is_hole())
-                        else {
-                            return Err(missing);
-                        };
-                        let Some(y_slot) = y_bounded.get_mut(pivot.row.slot()) else {
-                            return Err(missing);
-                        };
-                        let value = *y_slot;
-                        if value.to_bits() != 0 {
+                if let Some(waiting) = queue.take_flat() {
+                    // A row an entry fills has a rank below the one being solved, so its bit lands
+                    // in this word or a lower one.
+                    let route::Waiting {
+                        words,
+                        mut low,
+                        high,
+                    } = waiting;
+                    let mut at = high;
+                    let mut misplaced = false;
+                    loop {
+                        while let Some(word) = words.get_mut(at)
+                            && *word != 0
+                        {
+                            let bit = 63 - word.leading_zeros();
+                            *word ^= 1_u64 << bit;
+                            let rank = (at << 6) + bit as usize;
+                            let Some(pivot) = seq.get(rank).copied().filter(|p| !p.is_hole())
+                            else {
+                                words.fill(0);
+                                return Err(missing);
+                            };
+                            let Some(y_slot) = y_bounded.get_mut(pivot.row.slot()) else {
+                                words.fill(0);
+                                return Err(missing);
+                            };
+                            let value = *y_slot;
                             *y_slot = 0.0;
-                        }
-                        if value.abs() < policy::ZERO {
-                            touched += 1;
-                            continue;
-                        }
-                        let solved = value / pivot.diagonal;
-                        if solved.abs() >= policy::ZERO || solved.is_nan() {
-                            *x_values.get_mut(pivot.position.slot()).ok_or(missing)? = solved;
-                            x_index.push(pivot.position);
-                        }
-                        let neg_solved = -solved;
-                        let Some((rows, values)) = cols.line(pivot.position.slot()) else {
-                            return Err(missing);
-                        };
-                        touched += 1 + rows.len() as u64;
-                        for (&above, &entry) in rows.iter().zip(values) {
-                            let above_slot = above.slot();
-                            if let Some(dst) = y_bounded.get_mut(above_slot) {
-                                let prev = *dst;
-                                let next = prev + entry * neg_solved;
-                                *dst = next;
-                                if prev == 0.0
-                                    && next != 0.0
-                                    && let Some(&above_rank) = ranks_bounded.get(above_slot)
-                                {
-                                    queue.insert_backward_flat(above_rank)?;
+                            if value.abs() < policy::ZERO {
+                                touched += 1;
+                                continue;
+                            }
+                            let solved = value / pivot.diagonal;
+                            if solved.abs() >= policy::ZERO || solved.is_nan() {
+                                let Some(slot) = x_values.get_mut(pivot.position.slot()) else {
+                                    words.fill(0);
+                                    return Err(missing);
+                                };
+                                *slot = solved;
+                                x_index.push(pivot.position);
+                            }
+                            let neg_solved = -solved;
+                            let Some((rows, values)) = cols.line(pivot.position.slot()) else {
+                                words.fill(0);
+                                return Err(missing);
+                            };
+                            touched += 1 + rows.len() as u64;
+                            for (&above, &entry) in rows.iter().zip(values) {
+                                let above_slot = above.slot();
+                                if let Some(dst) = y_bounded.get_mut(above_slot) {
+                                    let prev = *dst;
+                                    let next = prev + entry * neg_solved;
+                                    *dst = next;
+                                    if prev == 0.0
+                                        && next != 0.0
+                                        && let Some(&above_rank) = ranks_bounded.get(above_slot)
+                                    {
+                                        let above_rank = above_rank as usize;
+                                        let word = above_rank >> 6;
+                                        misplaced |= above_rank >= rank;
+                                        low = low.min(word);
+                                        match words.get_mut(word) {
+                                            Some(bits) => *bits |= 1_u64 << (above_rank & 63),
+                                            None => misplaced = true,
+                                        }
+                                    }
                                 }
                             }
+                            if misplaced {
+                                words.fill(0);
+                                return Err(missing);
+                            }
                         }
+                        if at <= low {
+                            break;
+                        }
+                        at -= 1;
                     }
                 } else {
                     while let Some(rank) = queue.pop_backward() {

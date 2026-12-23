@@ -75,6 +75,82 @@ fn flipping_moves_only_wrong_signed_nonbasics_and_their_values() {
     );
 }
 
+// Chunks are tested whole before any variable is, so the flips must match one-by-one tests at every
+// chunk boundary, for a fixed variable, a basic one and reduced costs at the tolerance or NaN.
+#[test]
+fn flipping_by_chunk_matches_flipping_one_by_one() {
+    let tolerance = policy::numerical::DUAL_FEASIBILITY;
+    let mut builder = builder::Builder::new();
+    let columns: Vec<_> = (0..37)
+        .map(|slot| {
+            builder
+                .column(fixture::bounds(0, i64::from(slot != 20)))
+                .unwrap()
+        })
+        .collect();
+    builder
+        .row(
+            fixture::terms(columns.iter().map(|&column| (column, 1))),
+            fixture::between(0, 9),
+        )
+        .unwrap();
+    let (builder, _) = builder.objective(fixture::terms([])).unwrap();
+    let model = builder.build();
+    let scaling = scale::Scaling::new(&model);
+
+    let reduced = [
+        -1.0,
+        1.0,
+        -tolerance,
+        tolerance,
+        -2.0 * tolerance,
+        2.0 * tolerance,
+        f64::NAN,
+        -0.0,
+    ];
+    for stride in 1..60_usize {
+        let mut chunked = state::State::slack(&model, &scaling);
+        for at in 0..38_u32 {
+            let wrong = (at as usize).is_multiple_of(stride);
+            let d = if wrong {
+                *reduced.get((at as usize / stride + stride) % 8).unwrap()
+            } else {
+                0.0
+            };
+            if at % 3 == 1 && at < 37 {
+                chunked
+                    .placement()
+                    .set_side_preserving_value(var(at), partition::Status::Upper)
+                    .unwrap();
+            }
+            chunked.set_reduced(var(at), d).unwrap();
+        }
+        let mut single = chunked.clone();
+
+        let flipped = chunked.placement().flip_infeasible(tolerance).unwrap();
+        let mut expected = 0;
+        for at in 0..38 {
+            let moved = single
+                .placement()
+                .flip_if_infeasible(var(at), tolerance)
+                .unwrap();
+            expected += u32::from(moved);
+        }
+
+        assert_eq!(flipped, expected, "{stride}");
+        for at in 0..38 {
+            assert_eq!(
+                chunked.partition().status(var(at)).unwrap(),
+                single.partition().status(var(at)).unwrap()
+            );
+            assert_eq!(
+                chunked.primal().value(var(at)).unwrap(),
+                single.primal().value(var(at)).unwrap()
+            );
+        }
+    }
+}
+
 #[test]
 fn a_basic_variable_changes_status_only_through_a_pivot() {
     let mut state = pair();

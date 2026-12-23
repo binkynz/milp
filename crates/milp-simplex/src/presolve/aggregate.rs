@@ -89,6 +89,8 @@ impl working::Working {
             }
         }
 
+        let mut row_terms: Vec<(u32, i64)> = Vec::new();
+        let mut candidates: Vec<PivotCandidate> = Vec::new();
         for r_idx in 0..self.rows.len() {
             if working::cancel_state(cancel) == working::CancelState::Cancelled {
                 return working::WorkingStatus::Cancelled;
@@ -97,7 +99,7 @@ impl working::Working {
             if clock.is_frame_expired() {
                 break;
             }
-            let (rhs, mut row_terms) = {
+            let rhs = {
                 let Some(row) = self.rows.get(r_idx) else {
                     continue;
                 };
@@ -114,19 +116,15 @@ impl working::Working {
                     clock::CounterFamily::Scan,
                     u64::try_from(row.entries.len()).unwrap_or(u64::MAX),
                 );
-                let terms: Vec<(u32, i64)> = row
-                    .entries
-                    .iter()
-                    .copied()
-                    .filter(|&(c, a)| {
-                        a != 0
-                            && self
-                                .cols
-                                .get(c as usize)
-                                .is_some_and(|col| col.status.is_alive())
-                    })
-                    .collect();
-                (rhs, terms)
+                row_terms.clear();
+                row_terms.extend(row.entries.iter().copied().filter(|&(c, a)| {
+                    a != 0
+                        && self
+                            .cols
+                            .get(c as usize)
+                            .is_some_and(|col| col.status.is_alive())
+                }));
+                rhs
             };
             if row_terms.len() < 2 {
                 continue;
@@ -137,7 +135,7 @@ impl working::Working {
 
             let activity_summary = singletons::RowActivitySummary::of(&row_terms, &self.cols);
             let num_objs = self.num_objectives();
-            let mut candidates = Vec::with_capacity(row_terms.len());
+            candidates.clear();
             for &(e_u32, a_e) in &row_terms {
                 let Some(col_e) = self.cols.get(e_u32 as usize).copied() else {
                     continue;
@@ -146,8 +144,11 @@ impl working::Working {
                     continue;
                 }
                 let a_i128 = i128::from(a_e);
-                let obj_divisible = (0..num_objs)
-                    .all(|obj_idx| self.col_cost(obj_idx, e_u32 as usize) % a_i128 == 0);
+                let obj_divisible = a_e.unsigned_abs() == 1
+                    || (0..num_objs).all(|obj_idx| {
+                        let cost = self.col_cost(obj_idx, e_u32 as usize);
+                        cost == 0 || cost % a_i128 == 0
+                    });
                 if !obj_divisible {
                     continue;
                 }
@@ -187,7 +188,7 @@ impl working::Working {
             });
 
             let remaining_fill_budget = max_total_fill.saturating_sub(cumulative_added_nnz);
-            for cand in candidates {
+            for &cand in &candidates {
                 let pivot = EqualityPivot {
                     row_idx: r_idx,
                     rhs,

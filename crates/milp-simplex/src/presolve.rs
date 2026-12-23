@@ -22,6 +22,7 @@ mod aggregate;
 mod parallel;
 mod passes;
 mod postsolve;
+mod signature;
 mod singletons;
 #[cfg(test)]
 mod tests;

@@ -91,10 +91,8 @@ impl<'s> Placement<'s> {
     }
 
     pub(crate) fn settle_nonbasics(&mut self) -> Result<(), session::InvariantError> {
-        for slot in 0..self.partition.vars() {
-            self.settle(slot::Var::from_slot(slot))?;
-        }
-        Ok(())
+        self.primal
+            .settle(self.partition.side_slice(), self.domain.scaled_slice())
     }
 
     /// Settles nonbasic variables onto `domain.rest(var, side)` while preserving interior values
@@ -133,11 +131,33 @@ impl<'s> Placement<'s> {
         &mut self,
         tolerance: f64,
     ) -> Result<u32, session::InvariantError> {
+        const CHUNK: usize = 16;
+        let vars = self.partition.vars();
         let mut flipped: u32 = 0;
 
-        for slot in 0..self.partition.vars() {
-            if self.flip_if_infeasible(slot::Var::from_slot(slot), tolerance)? {
-                flipped = flipped.saturating_add(1);
+        // Few are ever wrong-signed, so a chunk is first tested whole: a side is +1 at the lower
+        // bound, -1 at the upper and 0 for a basic.
+        for start in (0..vars).step_by(CHUNK) {
+            let from = start as usize;
+            let chunk = from..from.saturating_add(CHUNK).min(vars as usize);
+            let (Some(sides), Some(reduced)) = (
+                self.partition.side_slice().get(chunk.clone()),
+                self.price.reduced_slice().get(chunk),
+            ) else {
+                return Err(session::InvariantError {
+                    at: "placement::flip_infeasible",
+                });
+            };
+            let wrong = sides.iter().zip(reduced).fold(false, |wrong, (&side, &d)| {
+                wrong | (f64::from(side) * d < -tolerance)
+            });
+            if !wrong {
+                continue;
+            }
+            for slot in (start..vars).take(CHUNK) {
+                if self.flip_if_infeasible(slot::Var::from_slot(slot), tolerance)? {
+                    flipped = flipped.saturating_add(1);
+                }
             }
         }
         Ok(flipped)

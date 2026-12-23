@@ -222,10 +222,11 @@ impl workspace::Workspace {
                     let (vars, values) = scaling.by_row().line_slices(line).ok_or(missing)?;
                     priced = priced.saturating_add(len_u64(vars.len()));
                     let (row_values, row_member, row_index) = self.tableau.row.sparse_parts_mut();
+                    let restricted = scope.is_restricted();
                     for (&var, &value) in vars.iter().zip(values) {
                         let slot = var.slot();
                         if *sides.get(slot).ok_or(missing)? != 0
-                            && scope.allows(var, structurals_u32)
+                            && (!restricted || scope.allows(var, structurals_u32))
                         {
                             let target = row_values.get_mut(slot).ok_or(missing)?;
                             let bit = u32::try_from(slot).unwrap_or(u32::MAX);

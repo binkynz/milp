@@ -366,6 +366,14 @@ impl Clone for Upper {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+
+    use milp_core::index::Key as _;
+
+    use crate::factor::route;
+    use crate::sparse::scattered;
     use crate::{session, slot};
 
     // An entry's row or position slot, its value's bits, and its twin's slot.
@@ -401,10 +409,7 @@ mod tests {
 
     #[test]
     fn replace_preserves_nan_in_spike_norm_and_off_diagonal_entries() {
-        use milp_core::index::Key as _;
-
         use crate::factor::eta;
-        use crate::sparse::scattered;
 
         let mut u = super::Upper::new();
         u.reset(2);
@@ -430,5 +435,120 @@ mod tests {
             vals.first().is_some_and(|v| v.is_nan()),
             "off-diagonal NaN must be preserved in U"
         );
+    }
+
+    // `size` unit pivots with position and row slots reversed, and the entries given by ranks.
+    fn factor(size: u32, entries: &[(u32, u32, f64)]) -> super::Upper {
+        let mut upper = super::Upper::new();
+        upper.reset(size);
+        for rank in 0..size {
+            upper
+                .pivot(slot::Row::from_slot(size - 1 - rank), position(rank), 2.0)
+                .expect("pivot");
+        }
+        for &(row, column, value) in entries {
+            upper
+                .push(
+                    slot::Row::from_slot(size - 1 - row),
+                    position(column),
+                    value,
+                )
+                .expect("push");
+        }
+        upper
+    }
+
+    fn position(slot: u32) -> slot::Position {
+        slot::Position::from_slot(slot)
+    }
+
+    // The solution's bits by position, and the work done.
+    fn solve(
+        upper: &mut super::Upper,
+        size: u32,
+        rhs: &[(u32, f64)],
+        route: route::Route,
+        queue: &mut route::Queue,
+    ) -> Result<(Vec<u64>, u64), session::InvariantError> {
+        let mut y = scattered::Scattered::new(size);
+        let mut x = scattered::Scattered::new(size);
+        for &(rank, value) in rhs {
+            y.add_sparse(slot::Row::from_slot(size - 1 - rank), value)?;
+        }
+        let touched = upper.ftran(&mut y, &mut x, route, queue)?;
+        assert!(y.values().iter().all(|value| *value == 0.0));
+        Ok((
+            x.values().iter().map(|value| value.to_bits()).collect(),
+            touched,
+        ))
+    }
+
+    #[test]
+    fn a_walk_rejects_an_entry_below_the_diagonal_and_leaves_the_queue_clear() {
+        let mut queue = route::Queue::new();
+        // Column 1 fills rank 70, solved before it, in a later word; column 1 fills rank 5 in its
+        // own; and column 5 closes a cycle.
+        for entries in [
+            &[(70, 1, 1.0)][..],
+            &[(5, 1, 1.0)][..],
+            &[(5, 1, 1.0), (1, 5, 1.0)][..],
+        ] {
+            let mut broken = factor(100, entries);
+            assert!(
+                solve(
+                    &mut broken,
+                    100,
+                    &[(1, 1.0)],
+                    route::Route::Walk,
+                    &mut queue
+                )
+                .is_err()
+            );
+
+            let mut sound = factor(100, &[]);
+            let (bits, touched) =
+                solve(&mut sound, 100, &[(3, 4.0)], route::Route::Walk, &mut queue)
+                    .expect("sound factor");
+            // One pivot and the queue's two words.
+            assert_eq!(touched, 3);
+            assert_eq!(bits.iter().filter(|bits| **bits != 0).count(), 1);
+        }
+    }
+
+    proptest! {
+        // Sizes on both sides of a word and of the summary queue's threshold.
+        #[test]
+        fn a_walk_gives_the_bits_of_a_sweep(
+            size in prop::sample::select(vec![1_u32, 63, 64, 65, 200, 66_000]),
+            entries in prop::collection::vec((any::<u32>(), any::<u32>(), 1_i32..4), 0..300),
+            rhs in prop::collection::vec((any::<u32>(), -4_i32..5), 1..6),
+        ) {
+            let entries: BTreeMap<(u32, u32), f64> = entries
+                .into_iter()
+                .map(|(a, b, value)| ((a % size).min(b % size), (a % size).max(b % size), value))
+                .filter(|(row, column, _)| row < column)
+                .map(|(row, column, value)| {
+                    ((row, column), f64::from(value) * if value == 2 { -0.3 } else { 0.7 })
+                })
+                .collect();
+            let entries: Vec<_> = entries
+                .into_iter()
+                .map(|((row, column), value)| (row, column, value))
+                .collect();
+            let rhs: Vec<_> = rhs
+                .into_iter()
+                .map(|(rank, value)| (rank % size, f64::from(value)))
+                .collect();
+            let mut upper = factor(size, &entries);
+            let mut queue = route::Queue::new();
+
+            let walk = solve(&mut upper, size, &rhs, route::Route::Walk, &mut queue)?;
+            prop_assert_eq!(&queue, &route::Queue::new());
+            for mode in [scattered::Mode::Sparse, scattered::Mode::Dense] {
+                let sweep = solve(&mut upper, size, &rhs, route::Route::Sweep(mode), &mut queue)?;
+                prop_assert_eq!(&walk.0, &sweep.0);
+                prop_assert!(walk.1 <= sweep.1 + u64::from(size.div_ceil(64)));
+            }
+        }
     }
 }

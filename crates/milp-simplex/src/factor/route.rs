@@ -517,6 +517,13 @@ enum QueueIndex {
     Summary,
 }
 
+// The words of a flat queue, one bit a slot, and the lowest and highest that may be nonzero.
+pub(crate) struct Waiting<'a> {
+    pub(crate) words: &'a mut [u64],
+    pub(crate) low: usize,
+    pub(crate) high: usize,
+}
+
 // Slots waiting to be taken in one direction, one bit each, optionally indexed by a 2-level
 // 64-ary summary bitmap once `active_len >= SUMMARY_MIN_WORDS` so popping across large sparse
 // intervals skips up to 4,096 empty slots per step without burdening small L1-resident queues.
