@@ -1,12 +1,15 @@
 //! Read-only views of solved or budget-stopped LP iterates.
 
-use milp_core::clock;
+use milp_core::{clock, util};
 
 use crate::bound::{self, correction, deferred, listing, proof};
 use crate::dual::devex_weight as weight;
 use crate::model::{column, row};
 use crate::session::{self, snapshot, trail};
 use crate::{cert, scale, slot};
+
+// The share of an objective its largest term's last unit may reach before the sum is taken again.
+const CANCELLED: f64 = 1e-9;
 
 /// Slice of `(row, multiplier)` pairs backing a [`View::safe_multipliers`] query.
 pub type RowMultipliers<'e> = &'e [(row::Id, bound::Multiplier)];
@@ -62,12 +65,30 @@ impl<'e> View<'e> {
                 at: "solution::objective",
             })?;
 
-        let mut sum = 0.0_f64;
+        let scaling = self.engine.scaling();
+        let (mut sum, mut largest) = (0.0_f64, 0.0_f64);
         for &(var, cost) in terms {
-            let value = state.primal().value(var)?;
-            sum += cost as f64 * (value * self.engine.scaling().column_factor(var));
+            let term = cost as f64 * (state.primal().value(var)? * scaling.column_factor(var));
+            sum += term;
+            largest = largest.max(term.abs());
         }
-        Ok(sum)
+        if largest * f64::EPSILON <= CANCELLED * (1.0 + sum.abs()) {
+            return Ok(sum);
+        }
+
+        // Terms near a stand-in cancelled down to a sum below their own last units: add them again
+        // with every product and partial sum carrying its rounding error.
+        let (mut sum, mut lost) = (0.0_f64, 0.0_f64);
+        for &(var, cost) in terms {
+            let (cost, value) = (
+                cost as f64,
+                state.primal().value(var)? * scaling.column_factor(var),
+            );
+            let term = cost * value;
+            util::neumaier_add(&mut sum, &mut lost, term);
+            lost += cost.mul_add(value, -term);
+        }
+        Ok(sum + lost)
     }
 
     /// Evaluates (and caches for this optimum) the exact safe dual lower bound.

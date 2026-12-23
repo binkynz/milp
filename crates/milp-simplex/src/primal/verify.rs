@@ -93,12 +93,12 @@ impl super::Primal {
                 if let Some(settled) = self.refine_for_vertex(basis, state, &mut env, allowance)? {
                     return Ok(settled);
                 }
-                let retreated = verification::retreat_steering(
+                let retreat = verification::retreat_steering(
                     env.model,
                     state,
                     tolerances.numerical.feasibility.dual,
                 )?;
-                if retreated > 0 {
+                if retreat.moved > 0 {
                     self.verify.strictness = verification::Strictness::Retreated;
                     basis.recompute_primals(env.scaling, state)?;
                     basis.refine_primals(env.scaling, state)?;

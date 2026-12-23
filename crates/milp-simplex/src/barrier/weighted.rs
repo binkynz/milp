@@ -82,13 +82,14 @@ impl Weighted {
                 .line_slices(column)
                 .ok_or(session::InvariantError { at: SITE })?;
             let offset = offset as usize;
-            let scale =
-                kernel::at(values, offset, SITE)? * kernel::at(weights, column as usize, SITE)?;
-            for (other, value) in rows.iter().zip(values).skip(offset) {
+            let rows = kernel::span(rows, offset, rows.len(), SITE)?;
+            let values = kernel::span(values, offset, values.len(), SITE)?;
+            let scale = kernel::at(values, 0, SITE)? * kernel::at(weights, column as usize, SITE)?;
+            for (other, value) in rows.iter().zip(values) {
                 let at = kernel::at(local, other.slot(), SITE)?;
                 *kernel::at_mut(into, at as usize, SITE)? += scale * value;
             }
-            count += kernel::ops(rows.len() - offset);
+            count += kernel::ops(rows.len());
         }
         Ok(count)
     }

@@ -562,8 +562,16 @@ impl State {
         self.price.wrong_signed(var, &self.partition)
     }
 
+    // The change in x_j if a nonbasic moved to its other bound, from wherever it rests.
     pub(crate) fn flip_delta(&self, var: slot::Var) -> Result<f64, session::InvariantError> {
-        self.domain.flip(var, self.partition.status(var)?)
+        let status = self.partition.status(var)?;
+        let across = self.domain.flip(var, status)?;
+        let value = self.primal.value(var)?;
+        if !self.domain.is_free_interior(var, value) {
+            return Ok(across);
+        }
+        let rest = self.domain.rest(var, status)?.unwrap_or(value);
+        Ok(across - (value - rest))
     }
 
     fn logical(

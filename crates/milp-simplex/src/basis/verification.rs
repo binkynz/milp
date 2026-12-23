@@ -98,19 +98,28 @@ pub(crate) fn settle_steered(
     )))
 }
 
-/// Retreats nonbasic variables resting on single steering stand-in bounds with reduced costs
-/// permitting motion to their opposite finite owned bound so 53-bit stand-in cancellation does not
-/// mask a valid vertex.
+/// The nonbasics [`retreat_steering`] took off their stand-ins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Retreat {
+    /// Every one of them.
+    pub(crate) moved: u32,
+    /// Those with no bound of their own, which rest at zero inside their box.
+    pub(crate) free: u32,
+}
+
+/// Retreats nonbasic variables resting on steering stand-in bounds with reduced costs permitting
+/// motion to their opposite finite owned bound, or to zero where they have none, so 53-bit
+/// stand-in cancellation does not mask a valid vertex.
 pub(crate) fn retreat_steering(
     model: &model::Model,
     state: &mut state::State,
     dual_tolerance: f64,
-) -> Result<u32, session::InvariantError> {
+) -> Result<Retreat, session::InvariantError> {
+    let mut retreat = Retreat::default();
     if !model.steered() {
-        return Ok(0);
+        return Ok(retreat);
     }
 
-    let mut retreated: u32 = 0;
     for slot in 0..state.partition().vars() {
         let var = slot::Var::from_slot(slot);
         if state.domain().fixed(var)? || state.rows().saved(var).is_some() {
@@ -134,14 +143,25 @@ pub(crate) fn retreat_steering(
             (partition::Status::Upper, false, true) if reduced >= -dual_tolerance => {
                 Some(partition::Status::Lower)
             }
+            (partition::Status::Lower | partition::Status::Upper, true, true)
+                if reduced.abs() <= dual_tolerance
+                    && !state
+                        .domain()
+                        .is_free_interior(var, state.primal().value(var)?) =>
+            {
+                state.placement().rest_free(var)?;
+                retreat.moved = retreat.moved.saturating_add(1);
+                retreat.free = retreat.free.saturating_add(1);
+                None
+            }
             _ => None,
         };
         if let Some(side) = opposite {
             state.placement().rest(var, side)?;
-            retreated = retreated.saturating_add(1);
+            retreat.moved = retreat.moved.saturating_add(1);
         }
     }
-    Ok(retreated)
+    Ok(retreat)
 }
 
 /// Tracks objective-exponent retries when reduced costs fail in unscaled model units.

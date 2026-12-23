@@ -27,6 +27,8 @@ pub(crate) struct Recompute {
     pub(super) solved: scattered::Scattered<slot::Position>,
     pub(super) duals: scattered::Scattered<slot::Row>,
     passed: counter::Pass,
+    // Where `primal` rests the fully free nonbasics.
+    settle: primal::SettleKind,
 }
 
 impl Recompute {
@@ -38,7 +40,20 @@ impl Recompute {
             solved: scattered::Scattered::new(rows),
             duals: scattered::Scattered::new(rows),
             passed: counter::Pass::NONE,
+            settle: primal::SettleKind::Standard,
         }
+    }
+
+    pub(crate) fn settle_on_bounds(&mut self) {
+        self.settle = primal::SettleKind::Standard;
+    }
+
+    pub(crate) fn settle_preserving_free(&mut self) {
+        self.settle = primal::SettleKind::PreserveFree;
+    }
+
+    pub(crate) fn preserves_free(&self) -> bool {
+        self.settle == primal::SettleKind::PreserveFree
     }
 
     /// Room for the scaling's rows; the passes counted so far stay.
@@ -254,7 +269,7 @@ impl Recompute {
         scope: partition::scope::ColumnScope<'_>,
     ) -> Result<maintenance::Health, session::InvariantError> {
         let settle = match adjust {
-            maintenance::NonbasicAdjust::FlipDualInfeasible => primal::SettleKind::Standard,
+            maintenance::NonbasicAdjust::FlipDualInfeasible => self.settle,
             maintenance::NonbasicAdjust::Preserve => primal::SettleKind::PreserveFree,
         };
         self.primal_with_settle(inverse, scaling, state, settle, None)?;
@@ -421,9 +436,14 @@ impl Recompute {
     ) -> Result<u32, session::InvariantError> {
         self.charge(counter::Pass::over(u64::from(state.partition().vars())));
 
-        state
-            .placement()
-            .flip_infeasible(tolerances.numerical.feasibility.dual)
+        let tolerance = tolerances.numerical.feasibility.dual;
+        let mut placement = state.placement();
+        let left = if self.preserves_free() {
+            placement.leave_free(tolerance)?
+        } else {
+            0
+        };
+        Ok(placement.flip_infeasible(tolerance)?.saturating_add(left))
     }
 }
 

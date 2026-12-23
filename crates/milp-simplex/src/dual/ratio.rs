@@ -164,7 +164,14 @@ impl Limits {
     // row's ray has failed its certificate.
     fn rounding(&self, slope: f64, from: f64, hidden: f64) -> bool {
         match self.beyond {
-            Beyond::Ray => slope <= self.rounding + hidden + CANCELLED * from,
+            Beyond::Ray => {
+                let cancelled = if from.is_finite() {
+                    CANCELLED * from
+                } else {
+                    0.0
+                };
+                slope <= self.rounding + hidden + cancelled
+            }
             Beyond::Strongest => true,
         }
     }
@@ -322,6 +329,15 @@ pub(crate) mod tests {
             recovery::Attempt::First
         };
         ratio::Limits::of(attempt, 1e-9, &feasibility, ratio::Relaxation::Harris)
+    }
+
+    #[test]
+    fn a_slope_from_infinity_is_never_all_rounding() {
+        let limits = limits(false);
+        assert!(limits.rounding(1e-5, 1e11, 0.0));
+        assert!(!limits.rounding(1.0, 1e11, 0.0));
+        assert!(!limits.rounding(1.0, f64::INFINITY, 0.0));
+        assert!(!limits.rounding(f64::INFINITY, f64::INFINITY, 0.0));
     }
 
     // Breakpoints with many ties, zeros of both signs, widths up to infinite boxes and pivots of

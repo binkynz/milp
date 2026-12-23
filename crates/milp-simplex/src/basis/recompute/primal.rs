@@ -9,7 +9,7 @@ use crate::sparse::scattered;
 use crate::{counter, scale, session, slot, state};
 
 /// Nonbasic settlement mode during `Recompute::primal`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettleKind {
     Standard,
     PreserveFree,
@@ -26,14 +26,15 @@ fn add_scaled_col(rows: &[slot::Row], values: &[f64], scale: f64, row_values: &m
 }
 
 impl super::Recompute {
-    /// `x_B = B⁻¹(−N x_N)`, with every nonbasic first moved onto the bound its status names.
+    /// `x_B = B⁻¹(−N x_N)`, with every nonbasic first moved onto the bound its status names, but
+    /// for the free ones a retreat rests at zero.
     pub(crate) fn primal(
         &mut self,
         inverse: &mut inverse::Inverse,
         scaling: &scale::Scaling,
         state: &mut state::State,
     ) -> Result<(), session::InvariantError> {
-        self.primal_with_settle(inverse, scaling, state, SettleKind::Standard, None)
+        self.primal_with_settle(inverse, scaling, state, self.settle, None)
     }
 
     /// `x_B = B⁻¹(−N x_N)` keeping doubly-steered free nonbasics at interior `0.0` (for primal

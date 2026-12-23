@@ -82,6 +82,11 @@ impl<'d> Iteration<'d> {
             .pivoting()
             .price_for_ratio(scaling, state, position)?;
 
+        if self.basis.shared.keeps_free() {
+            let row = self.basis.shared.workspace.row();
+            state.placement().turn_free(row, leaving.direction())?;
+        }
+
         let limits = ratio::Limits::of(
             attempt,
             self.basis.inverse().pivot_tolerance(),

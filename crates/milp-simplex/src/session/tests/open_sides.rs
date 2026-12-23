@@ -98,7 +98,11 @@ fn a_ray_of_an_updated_factor_is_checked_on_a_fresh_one() {
             ([0, -4, 4], Some(0), None),
             ([-7, 3, 0], Some(0), None),
         ];
-        assert_optimum(&mut engine(columns, &rows, [0, -5, 1], mode), -4.0);
+        let mut engine = engine(columns, &rows, [0, -5, 1], mode);
+        assert_optimum(&mut engine, -4.0);
+        let counters = engine.counters();
+        assert_eq!(counters.proofs.certificate_failures, 2);
+        assert_eq!(counters.rebuilds.numerical.solve_error, 1);
     }
 }
 
@@ -118,5 +122,37 @@ fn an_empty_lp_behind_open_sides_is_proved_infeasible() {
             panic!("expected a proof of infeasibility");
         };
         assert!(engine.verify(&farkas).unwrap());
+    }
+}
+
+// min x + y over 4x + 4y = 5, both free. The column left nonbasic ties at reduced cost zero, and
+// from ±2^53 it leaves the other no room for the quarter it needs.
+#[test]
+fn a_tied_free_column_leaves_its_stand_in() {
+    for mode in SCALINGS {
+        let row = ([4, 4], Some(5), Some(5));
+        assert_optimum(&mut engine([(None, None); 2], &[row], [1, 1], mode), 1.25);
+    }
+}
+
+// min −4x − 4y over −2 <= −4x − 4y <= 0 with x <= −4 and y free: the free column takes up
+// whatever the half-open one leaves.
+#[test]
+fn a_free_column_tied_with_a_half_open_one_reaches_the_optimum() {
+    for mode in SCALINGS {
+        let columns = [(None, Some(-4)), (None, None)];
+        let row = ([-4, -4], Some(-2), Some(0));
+        assert_optimum(&mut engine(columns, &[row], [-4, -4], mode), -2.0);
+    }
+}
+
+// min 3x + 3y over 6x + 6y >= −6, x >= 6, y <= 2. The vertex y = −2^53, x = 2^53 − 1 is exact,
+// but each term of its objective needs more than 53 bits.
+#[test]
+fn an_objective_over_stand_ins_keeps_its_units() {
+    for mode in SCALINGS {
+        let columns = [(Some(6), None), (None, Some(2))];
+        let row = ([6, 6], Some(-6), None);
+        assert_optimum(&mut engine(columns, &[row], [3, 3], mode), -3.0);
     }
 }

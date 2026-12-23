@@ -194,8 +194,8 @@ impl dual::Dual {
             }
             verification::Strictness::Strict => {
                 let tolerance = basis.tolerances().numerical.feasibility.dual;
-                let retreated = verification::retreat_steering(model, state, tolerance)?;
-                if retreated == 0 {
+                let retreat = verification::retreat_steering(model, state, tolerance)?;
+                if retreat.moved == 0 {
                     let settlement = verification::settle_steered(model, state, tolerance)?;
                     if settlement == verification::Settlement::Settled {
                         self.session.vertex_confirmation =
@@ -205,6 +205,9 @@ impl dual::Dual {
                 }
 
                 self.session.strictness = verification::Strictness::Retreated;
+                if retreat.free > 0 {
+                    basis.keep_free();
+                }
                 self.pricing.recall_for_recovery();
                 self.pricing.invalidate();
                 basis.distrust();

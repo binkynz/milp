@@ -171,8 +171,18 @@ impl Basis {
     }
 
     pub(crate) fn begin(&mut self) {
+        self.maintenance.recompute.settle_on_bounds();
         self.inverse.begin();
         self.maintenance.trust.begin();
+    }
+
+    /// Until the next solve begins, the free nonbasics the dual simplex rests at zero stay there.
+    pub(crate) fn keep_free(&mut self) {
+        self.maintenance.recompute.settle_preserving_free();
+    }
+
+    pub(crate) fn keeps_free(&self) -> bool {
+        self.maintenance.recompute.preserves_free()
     }
 
     pub(crate) fn trust(&self) -> maintenance::Trust {

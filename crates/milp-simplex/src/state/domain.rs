@@ -229,6 +229,13 @@ impl Domain {
         self.steered_both_count != 0
     }
 
+    /// The doubly-steered variables, in variable order.
+    pub(crate) fn free(&self) -> impl Iterator<Item = slot::Var> + '_ {
+        self.steered_both_boxes.keys().copied().filter(|var| {
+            u32::try_from(var.slot()).is_ok_and(|bit| self.steered_both.contains(bit))
+        })
+    }
+
     /// Returns `true` when `var` is doubly-steered (`[-2^53, +2^53]`) and `value` lies strictly in
     /// its interior rather than resting on a stand-in endpoint.
     #[inline]
