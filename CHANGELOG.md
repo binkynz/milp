@@ -88,7 +88,15 @@ never internal refactors, threshold tuning, or private module reorganizations.
   columns before p-adic lifting. Discovery RENS now uses `StopOnFirst` with at most `3` retries
   and hands deferred dive skeletons straight to completion without launching a cold sub-MIP;
   present-incumbent RENS retries at most once to roll back speculative fractional fixings.
-  Tableau cut rounds now enforce a smooth round- and depth-adaptive Gomory support cap.
+  Tableau cut rounds now enforce a smooth round- and depth-adaptive Gomory support cap, and
+  zero-gain root cut rounds stop once cut work exceeds `5/16` of cumulative LP work (was `5/8`).
+  Removed the unused `milp_cuts::control::BranchTransition::final_strategy` and
+  `CutLoopDecision::Continue::strategy` fields; `CutSchedulerState::strategy` now returns the
+  configured static strategy without escalation. Multi-objective level transitions now carry
+  non-symmetry, uncertified cuts across presolve boundaries (and no longer carry symmetry-breaking
+  cuts or clauses across levels even when presolve is identity). Fixed-denominator GCD in
+  `milp-exact` now reuses cached divisor factors across consecutive calls with exact small-ratio
+  certification and zero-alloc `u64`-limb remainder fallback.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
