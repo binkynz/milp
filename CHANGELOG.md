@@ -53,7 +53,11 @@ never internal refactors, threshold tuning, or private module reorganizations.
   default per-rung pivot ceiling to `200_000` so simplex restart fallbacks complete on larger
   LPs, and Gomory separation charges `DetClock` incrementally with abort-only stop-frame checks.
   LP duals and Farkas multipliers now only price declared row sides; bound-implied sides are
-  reported through reduced costs.
+  reported through reduced costs. Fixed LP solves that could stop without an answer on
+  ill-conditioned bases, and stale dual pricing or resumed peer iterates after switching simplex
+  methods in a session. Parallel root dive workers now seed their heuristic pool from the carried
+  incumbent, and accepted leaves without a dual closure proof split their open integers instead of
+  closing unproved.
 - **Exact file codecs & VIPR 1.0 verification (`milp-format`):** Decimal-preserving `.mps`/`.mps.gz`
   and `.sol`/`.json` readers/writers with deterministic permutation, plus VIPR 1.0 proof formatting
   and checking.
