@@ -1,48 +1,28 @@
-//! Cached common-denominator exact verification for wide rational candidate vectors.
+//! Common-denominator exact verification for rational candidate vectors.
+//!
+//! The fractional coordinates share one denominator, so every row and objective reduces to an
+//! integer dot product without per-term fraction arithmetic. When the coordinates' denominators
+//! have too little in common, each row takes the least common denominator of its own terms.
 
-use std::borrow::Cow;
+mod dot;
+
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use num_traits::{One as _, ToPrimitive as _, Zero as _};
+use num_traits::{One as _, Zero as _};
 
 use milp_exact::{decimal, number, rational};
 
 use crate::raw;
 
-const GLOBAL_DEN_EXTRA_BITS_LIMIT: u64 = 128;
-
-enum ScaledCoeff {
-    Small(i128),
-    Big(num_bigint::BigInt),
-}
-
-impl ScaledCoeff {
-    fn mul_bigint(&self, rhs: &num_bigint::BigInt) -> num_bigint::BigInt {
-        match self {
-            ScaledCoeff::Small(0) => num_bigint::BigInt::zero(),
-            ScaledCoeff::Small(1) => rhs.clone(),
-            ScaledCoeff::Small(-1) => -rhs,
-            ScaledCoeff::Small(c) => {
-                if rhs.is_one() {
-                    num_bigint::BigInt::from(*c)
-                } else if let Ok(c_i64) = i64::try_from(*c) {
-                    rhs * c_i64
-                } else {
-                    rhs * num_bigint::BigInt::from(*c)
-                }
-            }
-            ScaledCoeff::Big(c) => {
-                if rhs.is_one() {
-                    c.clone()
-                } else {
-                    rhs * c
-                }
-            }
-        }
-    }
-}
+// A shared denominator may take this many times the bits of the widest coordinate's, plus the
+// spare bits. Its cost grows with its width alone, while a row's own denominator costs a division
+// per term.
+const SHARED_DEN_GROWTH: u64 = 2;
+const SHARED_DEN_SPARE_BITS: u64 = 128;
+const DECIMAL_SHIFT_LIMIT: i32 = 36;
+const ABORT_STRIDE: usize = 0x100;
 
 fn check_abort(abort: Option<&AtomicBool>) -> Result<(), super::Violation> {
     if abort.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
@@ -60,486 +40,411 @@ fn pow10_bigint(exp: u32) -> num_bigint::BigInt {
     num_bigint::BigInt::from(10_u32).pow(exp)
 }
 
-fn decimal_scaled_pow10(dec: &decimal::Decimal, extra_exp: i32) -> Option<ScaledCoeff> {
+fn decimal_scaled_pow10(dec: &decimal::Decimal, extra_exp: i32) -> Option<dot::Coeff> {
     if dec.is_zero() {
-        return Some(ScaledCoeff::Small(0));
+        return Some(dot::Coeff::Small(0));
     }
     let total_exp = dec.exponent().checked_add(extra_exp)?;
     let exp_u32 = u32::try_from(total_exp).ok()?;
     if let Some(m) = dec.mantissa_i128() {
         if exp_u32 == 0 {
-            return Some(ScaledCoeff::Small(m));
+            return Some(dot::Coeff::Small(m));
         }
         if let Some(pow) = 10_i128.checked_pow(exp_u32)
             && let Some(prod) = m.checked_mul(pow)
         {
-            return Some(ScaledCoeff::Small(prod));
+            return Some(dot::Coeff::Small(prod));
         }
 
-        return Some(ScaledCoeff::Big(
+        return Some(dot::Coeff::Big(
             num_bigint::BigInt::from(m) * pow10_bigint(exp_u32),
         ));
     }
 
     let mant = dec.mantissa();
     if exp_u32 == 0 {
-        return Some(ScaledCoeff::Big(mant));
+        return Some(dot::Coeff::Big(mant));
     }
 
-    Some(ScaledCoeff::Big(mant * pow10_bigint(exp_u32)))
+    Some(dot::Coeff::Big(mant * pow10_bigint(exp_u32)))
 }
 
-fn add_scaled_term(acc: &mut num_bigint::BigInt, sx: &num_bigint::BigInt, coeff: ScaledCoeff) {
-    match coeff {
-        ScaledCoeff::Small(0) => {}
-        ScaledCoeff::Small(1) => *acc += sx,
-        ScaledCoeff::Small(-1) => *acc -= sx,
-        ScaledCoeff::Small(c) => {
-            if let Ok(c_i64) = i64::try_from(c) {
-                *acc += sx * c_i64;
+// The power of ten that makes every given decimal an integer.
+fn decimal_shift<'a>(decimals: impl Iterator<Item = &'a decimal::Decimal>) -> i32 {
+    let lowest = decimals
+        .filter(|value| !value.is_zero())
+        .map(decimal::Decimal::exponent)
+        .min()
+        .unwrap_or(0);
+
+    lowest.min(0).saturating_neg()
+}
+
+// The distinct denominators of the fractional coordinates collected so far.
+#[derive(Default)]
+struct Denominators {
+    small: BTreeSet<i128>,
+    big: BTreeSet<num_bigint::BigInt>,
+    widest_bits: u64,
+}
+
+impl Denominators {
+    fn collect<'a>(
+        point: impl Iterator<Item = &'a number::Rational>,
+        abort: Option<&AtomicBool>,
+    ) -> Result<Denominators, super::Violation> {
+        let mut denoms = Denominators::default();
+        for (idx, x) in point.enumerate() {
+            if idx % ABORT_STRIDE == 0 {
+                check_abort(abort)?;
+            }
+            if x.is_integer() {
+                continue;
+            }
+            let bits = if let Some((_, d)) = x.as_ratio_i128() {
+                denoms.small.insert(d);
+                u64::from(i128::BITS - d.unsigned_abs().leading_zeros())
             } else {
-                *acc += sx * num_bigint::BigInt::from(c);
+                let d = x.to_big_rational().into_raw().1;
+                let bits = d.bits();
+                denoms.big.insert(d);
+                bits
+            };
+            denoms.widest_bits = denoms.widest_bits.max(bits);
+        }
+        Ok(denoms)
+    }
+
+    // Their least common multiple, or `None` once it outgrows `limit_bits`. The widest come first,
+    // because the narrower ones then mostly divide what is already there.
+    fn lcm(
+        &self,
+        limit_bits: Option<u64>,
+        abort: Option<&AtomicBool>,
+    ) -> Result<Option<num_bigint::BigInt>, super::Violation> {
+        let mut common = num_bigint::BigInt::one();
+        for (idx, d) in self.big.iter().rev().enumerate() {
+            if idx % ABORT_STRIDE == 0 {
+                check_abort(abort)?;
+            }
+            if !fold_lcm(&mut common, d, limit_bits) {
+                return Ok(None);
             }
         }
-        ScaledCoeff::Big(c) => *acc += sx * c,
-    }
-}
-
-fn cmp_scaled_rhs(
-    act_num: &num_bigint::BigInt,
-    coeff: ScaledCoeff,
-    den: &num_bigint::BigInt,
-) -> Ordering {
-    match coeff {
-        ScaledCoeff::Small(0) => act_num.cmp(&num_bigint::BigInt::zero()),
-        _ => act_num.cmp(&coeff.mul_bigint(den)),
-    }
-}
-
-fn scale_quotient_by_i128(q: num_bigint::BigInt, n: i128) -> num_bigint::BigInt {
-    if n == 1 {
-        q
-    } else if n == -1 {
-        -q
-    } else if let Ok(n_i64) = i64::try_from(n) {
-        q * n_i64
-    } else {
-        q * num_bigint::BigInt::from(n)
-    }
-}
-
-fn scale_rational_to_den(
-    x: &number::Rational,
-    common_den: &num_bigint::BigInt,
-) -> num_bigint::BigInt {
-    if x.is_zero() {
-        return num_bigint::BigInt::zero();
-    }
-    if let Some(n) = x.as_i128() {
-        return if common_den.is_one() {
-            num_bigint::BigInt::from(n)
-        } else {
-            scale_quotient_by_i128(common_den.clone(), n)
-        };
-    }
-    if x.is_integer() {
-        let r = x.to_big_rational();
-        return if common_den.is_one() {
-            r.into_raw().0
-        } else {
-            r.numer() * common_den
-        };
-    }
-    if let Some((n, d)) = x.as_ratio_i128() {
-        if common_den.to_i128() == Some(d) {
-            return num_bigint::BigInt::from(n);
+        for (idx, &d) in self.small.iter().rev().enumerate() {
+            if idx % ABORT_STRIDE == 0 {
+                check_abort(abort)?;
+            }
+            if !fold_lcm(&mut common, &num_bigint::BigInt::from(d), limit_bits) {
+                return Ok(None);
+            }
         }
-        let q = if let Ok(d_i64) = i64::try_from(d) {
-            common_den / d_i64
-        } else {
-            common_den / num_bigint::BigInt::from(d)
-        };
 
-        return scale_quotient_by_i128(q, n);
-    }
-
-    let r = x.to_big_rational();
-    if r.denom() == common_den {
-        r.into_raw().0
-    } else {
-        (common_den / r.denom()) * r.numer()
+        Ok(Some(common))
     }
 }
 
-fn fold_denoms_lcm(
-    small_denoms: &BTreeSet<i128>,
-    big_denoms: &BTreeSet<num_bigint::BigInt>,
+// Whether `common` still fits `limit_bits` after taking in the factors of `d`.
+fn fold_lcm(
+    common: &mut num_bigint::BigInt,
+    d: &num_bigint::BigInt,
     limit_bits: Option<u64>,
+) -> bool {
+    if common.is_one() {
+        common.clone_from(d);
+    } else if !(&*common % d).is_zero() {
+        *common = rational::Rational::lcm(common, d);
+    }
+
+    limit_bits.is_none_or(|limit| common.bits() <= limit)
+}
+
+// Where a coordinate's numerator over the common denominator is held.
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    Integer(i128),
+    Fraction {
+        negative: bool,
+        start: usize,
+        end: usize,
+    },
+}
+
+// Coordinates over one common denominator, with the numerators' limbs back to back.
+#[derive(Debug, Default)]
+struct ScaledPoint {
+    denominator: num_bigint::BigInt,
+    denominator_limbs: Vec<u64>,
+    slots: Vec<Slot>,
+    limbs: Vec<u64>,
+}
+
+impl ScaledPoint {
+    // Loads `point` over `denominator`, a multiple of every coordinate's own.
+    fn load<'a>(
+        &mut self,
+        point: impl Iterator<Item = &'a number::Rational>,
+        denominator: num_bigint::BigInt,
+        abort: Option<&AtomicBool>,
+    ) -> Result<(), super::Violation> {
+        self.slots.clear();
+        self.limbs.clear();
+        for (idx, x) in point.enumerate() {
+            if idx % ABORT_STRIDE == 0 {
+                check_abort(abort)?;
+            }
+            if let Some(value) = x.as_i128() {
+                self.slots.push(Slot::Integer(value));
+                continue;
+            }
+            let (numer, denom) = x.to_big_rational().into_raw();
+            let scaled = if denom == denominator {
+                numer
+            } else {
+                (&denominator / denom) * numer
+            };
+            let start = self.limbs.len();
+            self.limbs.extend(scaled.iter_u64_digits());
+            self.slots.push(Slot::Fraction {
+                negative: scaled.sign() == num_bigint::Sign::Minus,
+                start,
+                end: self.limbs.len(),
+            });
+        }
+        self.denominator_limbs.clear();
+        self.denominator_limbs.extend(denominator.iter_u64_digits());
+        self.denominator = denominator;
+        Ok(())
+    }
+
+    fn coordinate(&self, idx: usize) -> Option<dot::Coordinate<'_>> {
+        Some(match *self.slots.get(idx)? {
+            Slot::Integer(value) => dot::Coordinate::Integer(value),
+            Slot::Fraction {
+                negative,
+                start,
+                end,
+            } => dot::Coordinate::Fraction {
+                negative,
+                limbs: self.limbs.get(start..end)?,
+            },
+        })
+    }
+}
+
+// Evaluates rows and objectives over the point's shared denominator, or over each one's own when
+// there is none.
+struct Evaluator<'a> {
+    point: &'a [number::Rational],
+    shared: Option<ScaledPoint>,
+    own: ScaledPoint,
+    sum: dot::Dot,
+    abort: Option<&'a AtomicBool>,
+}
+
+impl<'a> Evaluator<'a> {
+    fn new(
+        point: &'a [number::Rational],
+        abort: Option<&'a AtomicBool>,
+    ) -> Result<Evaluator<'a>, super::Violation> {
+        let shared = match shared_denominator(point, abort)? {
+            Some(denominator) => {
+                let mut scaled = ScaledPoint::default();
+                scaled.load(point.iter(), denominator, abort)?;
+                Some(scaled)
+            }
+            None => None,
+        };
+
+        Ok(Evaluator {
+            point,
+            shared,
+            own: ScaledPoint::default(),
+            sum: dot::Dot::default(),
+            abort,
+        })
+    }
+
+    // Leaves `10^shift * terms` in `sum`, over the returned denominator. `None` means a
+    // coefficient is no integer at this shift.
+    fn accumulate(
+        &mut self,
+        terms: &[(usize, decimal::Decimal)],
+        shift: i32,
+    ) -> Result<Option<(&mut dot::Dot, &ScaledPoint)>, super::Violation> {
+        check_abort(self.abort)?;
+        let scaled = match &self.shared {
+            Some(shared) => shared,
+            None => {
+                let mut coordinates = Vec::with_capacity(terms.len());
+                for (column, _) in terms {
+                    coordinates.push(
+                        self.point
+                            .get(*column)
+                            .ok_or_else(|| self.unknown(*column))?,
+                    );
+                }
+                let denominator = Denominators::collect(coordinates.iter().copied(), self.abort)?
+                    .lcm(None, self.abort)?
+                    .unwrap_or_else(num_bigint::BigInt::one);
+                self.own
+                    .load(coordinates.into_iter(), denominator, self.abort)?;
+                &self.own
+            }
+        };
+
+        self.sum.clear();
+        for (idx, (column, coeff)) in terms.iter().enumerate() {
+            if idx % ABORT_STRIDE == 0 {
+                check_abort(self.abort)?;
+            }
+            let slot = if self.shared.is_some() { *column } else { idx };
+            let coordinate = scaled
+                .coordinate(slot)
+                .ok_or_else(|| self.unknown(*column))?;
+            if matches!(coordinate, dot::Coordinate::Integer(0)) {
+                continue;
+            }
+            let Some(coeff) = decimal_scaled_pow10(coeff, shift) else {
+                return Ok(None);
+            };
+            self.sum.add_term(&coeff, coordinate);
+        }
+        Ok(Some((&mut self.sum, scaled)))
+    }
+
+    fn unknown(&self, column: usize) -> super::Violation {
+        super::Violation::UnknownColumn {
+            column,
+            num_columns: self.point.len(),
+        }
+    }
+
+    // Whether the row provably holds; anything else is left to the reference check.
+    fn row_holds(&mut self, row: &raw::RawRow) -> Result<bool, super::Violation> {
+        let shift = decimal_shift(
+            row.terms
+                .iter()
+                .map(|(_, coeff)| coeff)
+                .chain(&row.lower)
+                .chain(&row.upper),
+        );
+        if shift > DECIMAL_SHIFT_LIMIT {
+            return Ok(false);
+        }
+        let Some((sum, scaled)) = self.accumulate(&row.terms, shift)? else {
+            return Ok(false);
+        };
+
+        let mut offset = None;
+        if let Some(lower) = &row.lower {
+            let Some(bound) = decimal_scaled_pow10(lower, shift) else {
+                return Ok(false);
+            };
+            sum.sub_integer(&bound);
+            let side = sum.sign(&scaled.denominator_limbs);
+            if side == Ordering::Less {
+                return Ok(false);
+            }
+            if row.upper.as_ref() == Some(lower) {
+                return Ok(side == Ordering::Equal);
+            }
+            offset = Some(bound);
+        }
+        if let Some(upper) = &row.upper {
+            let Some(bound) = decimal_scaled_pow10(upper, shift) else {
+                return Ok(false);
+            };
+            if let Some(offset) = offset {
+                sum.add_integer(&offset);
+            }
+            sum.sub_integer(&bound);
+            if sum.sign(&scaled.denominator_limbs) == Ordering::Greater {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // The objective's exact value, or `None` when its decimals span too many places.
+    fn objective(
+        &mut self,
+        objective: &raw::RawObjective,
+    ) -> Result<Option<number::Rational>, super::Violation> {
+        let shift = decimal_shift(
+            objective
+                .terms
+                .iter()
+                .map(|(_, coeff)| coeff)
+                .chain([&objective.constant]),
+        );
+        let Some(places) = u32::try_from(shift)
+            .ok()
+            .filter(|_| shift <= DECIMAL_SHIFT_LIMIT)
+        else {
+            return Ok(None);
+        };
+        let Some((sum, scaled)) = self.accumulate(&objective.terms, shift)? else {
+            return Ok(None);
+        };
+        let Some(constant) = decimal_scaled_pow10(&objective.constant, shift) else {
+            return Ok(None);
+        };
+
+        sum.add_integer(&constant);
+        number::Rational::from_bigint_parts(
+            sum.numerator(&scaled.denominator),
+            &scaled.denominator * pow10_bigint(places),
+        )
+        .map(Some)
+        .map_err(|_| super::Violation::InvalidDenominator)
+    }
+}
+
+fn shared_denominator(
+    point: &[number::Rational],
     abort: Option<&AtomicBool>,
 ) -> Result<Option<num_bigint::BigInt>, super::Violation> {
-    let mut common_den = num_bigint::BigInt::one();
-    for (idx, &d) in small_denoms.iter().enumerate() {
-        if idx & 0xFF == 0 {
-            check_abort(abort)?;
-        }
-        if common_den.is_one() {
-            common_den = num_bigint::BigInt::from(d);
-            continue;
-        }
-        if common_den.to_i128() == Some(d) {
-            continue;
-        }
-        let d_big = num_bigint::BigInt::from(d);
-        if (&common_den % &d_big).is_zero() {
-            continue;
-        }
-        common_den = rational::Rational::lcm(&common_den, &d_big);
-        if limit_bits.is_some_and(|limit| common_den.bits() > limit) {
-            return Ok(None);
-        }
-    }
+    let denoms = Denominators::collect(point.iter(), abort)?;
+    let limit_bits = denoms
+        .widest_bits
+        .saturating_mul(SHARED_DEN_GROWTH)
+        .saturating_add(SHARED_DEN_SPARE_BITS);
 
-    for (idx, d) in big_denoms.iter().enumerate() {
-        if idx & 0xFF == 0 {
-            check_abort(abort)?;
-        }
-        if common_den.is_one() {
-            common_den = d.clone();
-            continue;
-        }
-        if d == &common_den || (&common_den % d).is_zero() {
-            continue;
-        }
-        common_den = rational::Rational::lcm(&common_den, d);
-        if limit_bits.is_some_and(|limit| common_den.bits() > limit) {
-            return Ok(None);
-        }
-    }
-
-    Ok(Some(common_den))
+    denoms.lcm(Some(limit_bits), abort)
 }
 
-fn compute_global_denom(
-    point: &[number::Rational],
-    abort: Option<&AtomicBool>,
-) -> Result<Option<num_bigint::BigInt>, super::Violation> {
-    let mut small_denoms = BTreeSet::new();
-    let mut big_denoms = BTreeSet::new();
-    let mut max_col_bits = 0_u64;
-
-    for (idx, x) in point.iter().enumerate() {
-        if idx & 0xFF == 0 {
-            check_abort(abort)?;
-        }
-        if x.is_zero() || x.is_integer() {
-            continue;
-        }
-        if let Some((_, d)) = x.as_ratio_i128() {
-            let bits = u64::from(128 - d.unsigned_abs().leading_zeros());
-            max_col_bits = max_col_bits.max(bits);
-            small_denoms.insert(d);
-        } else {
-            let d = x.to_big_rational().into_raw().1;
-            max_col_bits = max_col_bits.max(d.bits());
-            big_denoms.insert(d);
-        }
-    }
-
-    let limit_bits = max_col_bits.saturating_add(GLOBAL_DEN_EXTRA_BITS_LIMIT);
-    fold_denoms_lcm(&small_denoms, &big_denoms, Some(limit_bits), abort)
-}
-
-fn build_scaled_point(
-    point: &[number::Rational],
-    global_den: &num_bigint::BigInt,
-    abort: Option<&AtomicBool>,
-) -> Result<Vec<num_bigint::BigInt>, super::Violation> {
-    let mut scaled = Vec::with_capacity(point.len());
-    for (idx, x) in point.iter().enumerate() {
-        if idx & 0xFF == 0 {
-            check_abort(abort)?;
-        }
-        scaled.push(scale_rational_to_den(x, global_den));
-    }
-
-    Ok(scaled)
-}
-
-fn common_terms_denom<'a>(
-    terms: impl Iterator<Item = &'a (usize, decimal::Decimal)>,
-    point: &[number::Rational],
-    abort: Option<&AtomicBool>,
-) -> Result<num_bigint::BigInt, super::Violation> {
-    let num_columns = point.len();
-    let mut small_denoms = BTreeSet::new();
-    let mut big_denoms = BTreeSet::new();
-    for (idx, (col, coeff)) in terms.enumerate() {
-        if idx & 0xFF == 0 {
-            check_abort(abort)?;
-        }
-        let Some(x) = point.get(*col) else {
-            return Err(super::Violation::UnknownColumn {
-                column: *col,
-                num_columns,
-            });
-        };
-        if coeff.is_zero() || x.is_zero() || x.is_integer() {
-            continue;
-        }
-        if let Some((_, d)) = x.as_ratio_i128() {
-            small_denoms.insert(d);
-        } else {
-            let d = x.to_big_rational().into_raw().1;
-            big_denoms.insert(d);
-        }
-    }
-
-    Ok(fold_denoms_lcm(&small_denoms, &big_denoms, None, abort)?
-        .unwrap_or_else(num_bigint::BigInt::one))
-}
-
-fn terms_are_integer_point<'a>(
-    terms: impl Iterator<Item = &'a (usize, decimal::Decimal)>,
-    point: &[number::Rational],
-    abort: Option<&AtomicBool>,
-) -> Result<bool, super::Violation> {
-    let num_columns = point.len();
-    for (idx, (col, coeff)) in terms.enumerate() {
-        if idx & 0xFF == 0 {
-            check_abort(abort)?;
-        }
-        let Some(x) = point.get(*col) else {
-            return Err(super::Violation::UnknownColumn {
-                column: *col,
-                num_columns,
-            });
-        };
-        if coeff.is_zero() || x.is_zero() || x.is_integer() {
-            continue;
-        }
-        return Ok(false);
-    }
-
-    Ok(true)
-}
-
-fn accumulate_scaled_dot_cached<'a>(
-    terms: impl Iterator<Item = &'a (usize, decimal::Decimal)>,
-    scaled_point: &[num_bigint::BigInt],
-    shift_exp: i32,
-    abort: Option<&AtomicBool>,
-) -> Result<Option<num_bigint::BigInt>, super::Violation> {
-    let num_columns = scaled_point.len();
-    let mut acc = num_bigint::BigInt::zero();
-    for (idx, (col, coeff)) in terms.enumerate() {
-        if idx & 0xFF == 0 {
-            check_abort(abort)?;
-        }
-        let Some(sx) = scaled_point.get(*col) else {
-            return Err(super::Violation::UnknownColumn {
-                column: *col,
-                num_columns,
-            });
-        };
-        if coeff.is_zero() || sx.is_zero() {
-            continue;
-        }
-        let Some(scaled_c) = decimal_scaled_pow10(coeff, shift_exp) else {
-            return Ok(None);
-        };
-        add_scaled_term(&mut acc, sx, scaled_c);
-    }
-
-    Ok(Some(acc))
-}
-
-fn accumulate_scaled_dot_local<'a>(
-    terms: impl Iterator<Item = &'a (usize, decimal::Decimal)>,
-    point: &[number::Rational],
-    common_den: &num_bigint::BigInt,
-    shift_exp: i32,
-    abort: Option<&AtomicBool>,
-) -> Result<Option<num_bigint::BigInt>, super::Violation> {
-    let num_columns = point.len();
-    let mut acc = num_bigint::BigInt::zero();
-    for (idx, (col, coeff)) in terms.enumerate() {
-        if idx & 0xFF == 0 {
-            check_abort(abort)?;
-        }
-        let Some(x) = point.get(*col) else {
-            return Err(super::Violation::UnknownColumn {
-                column: *col,
-                num_columns,
-            });
-        };
-        if coeff.is_zero() || x.is_zero() {
-            continue;
-        }
-        let Some(scaled_c) = decimal_scaled_pow10(coeff, shift_exp) else {
-            return Ok(None);
-        };
-        let sx = scale_rational_to_den(x, common_den);
-        add_scaled_term(&mut acc, &sx, scaled_c);
-    }
-
-    Ok(Some(acc))
-}
-
-fn eval_scaled_terms<'a>(
-    terms: &'a [(usize, decimal::Decimal)],
-    point: &[number::Rational],
-    global_cache: Option<(&'a num_bigint::BigInt, &'a [num_bigint::BigInt])>,
-    one: &'a num_bigint::BigInt,
-    shift_exp: i32,
-    abort: Option<&AtomicBool>,
-) -> Result<Option<(num_bigint::BigInt, Cow<'a, num_bigint::BigInt>)>, super::Violation> {
-    if let Some((global_den, scaled_point)) = global_cache {
-        if !global_den.is_one() && terms_are_integer_point(terms.iter(), point, abort)? {
-            let dot = accumulate_scaled_dot_local(terms.iter(), point, one, shift_exp, abort)?;
-            return Ok(dot.map(|acc| (acc, Cow::Borrowed(one))));
-        }
-        let dot = accumulate_scaled_dot_cached(terms.iter(), scaled_point, shift_exp, abort)?;
-        return Ok(dot.map(|acc| (acc, Cow::Borrowed(global_den))));
-    }
-
-    let local_den = common_terms_denom(terms.iter(), point, abort)?;
-    let dot = accumulate_scaled_dot_local(terms.iter(), point, &local_den, shift_exp, abort)?;
-    Ok(dot.map(|acc| (acc, Cow::Owned(local_den))))
-}
-
-pub(super) fn check_raw_scaled_bigint(
+/// Checks every row and evaluates every objective of `model` at `point`, whose length matches the
+/// model's columns.
+pub(super) fn check_rows(
     model: &raw::RawModel,
     point: &[number::Rational],
     abort: Option<&AtomicBool>,
 ) -> Result<Vec<number::Rational>, super::Violation> {
     check_abort(abort)?;
-    let num_columns = point.len();
-    let one = num_bigint::BigInt::one();
-    let global_cache_owned = match compute_global_denom(point, abort)? {
-        Some(global_den) => {
-            let scaled_point = build_scaled_point(point, &global_den, abort)?;
-            Some((global_den, scaled_point))
-        }
-        None => None,
-    };
-    let global_cache = global_cache_owned
-        .as_ref()
-        .map(|(den, scaled)| (den, scaled.as_slice()));
+    let mut evaluator = Evaluator::new(point, abort)?;
 
     for (r_idx, row) in model.rows.iter().enumerate() {
-        check_abort(abort)?;
-        let min_exp = row
-            .terms
-            .iter()
-            .filter(|(_, coeff)| !coeff.is_zero())
-            .map(|(_, coeff)| coeff.exponent())
-            .chain(row.lower.as_ref().map(decimal::Decimal::exponent))
-            .chain(row.upper.as_ref().map(decimal::Decimal::exponent))
-            .min()
-            .unwrap_or(0);
-        let shift_exp = (-min_exp).max(0);
-        if shift_exp > 36 {
-            super::check_row_rational(r_idx, row, point)?;
-            continue;
-        }
-
-        let Some((act_num, row_den)) =
-            eval_scaled_terms(&row.terms, point, global_cache, &one, shift_exp, abort)?
-        else {
-            super::check_row_rational(r_idx, row, point)?;
-            continue;
-        };
-
-        let mut violated = false;
-        if let Some(lo_dec) = &row.lower {
-            match decimal_scaled_pow10(lo_dec, shift_exp) {
-                Some(lo_scaled) => {
-                    if cmp_scaled_rhs(&act_num, lo_scaled, row_den.as_ref()).is_lt() {
-                        violated = true;
-                    }
-                }
-                None => violated = true,
-            }
-        }
-        if !violated && let Some(hi_dec) = &row.upper {
-            match decimal_scaled_pow10(hi_dec, shift_exp) {
-                Some(hi_scaled) => {
-                    if cmp_scaled_rhs(&act_num, hi_scaled, row_den.as_ref()).is_gt() {
-                        violated = true;
-                    }
-                }
-                None => violated = true,
-            }
-        }
-        if violated {
+        if !evaluator.row_holds(row)? {
             super::check_row_rational(r_idx, row, point)?;
         }
     }
 
     let mut objectives = Vec::with_capacity(model.objectives.len());
-    for obj in &model.objectives {
-        check_abort(abort)?;
-        let min_exp = obj
-            .terms
-            .iter()
-            .filter(|(_, coeff)| !coeff.is_zero())
-            .map(|(_, coeff)| coeff.exponent())
-            .chain(std::iter::once(obj.constant.exponent()))
-            .min()
-            .unwrap_or(0);
-        let shift_exp = (-min_exp).max(0);
-        let fast = if shift_exp <= 36 {
-            if let Some((dot, obj_den)) =
-                eval_scaled_terms(&obj.terms, point, global_cache, &one, shift_exp, abort)?
-                && let Some(const_scaled) = decimal_scaled_pow10(&obj.constant, shift_exp)
-                && let Ok(pow_exp) = u32::try_from(shift_exp)
-            {
-                let total_num = dot + const_scaled.mul_bigint(obj_den.as_ref());
-                let total_den = if pow_exp == 0 {
-                    obj_den.into_owned()
-                } else {
-                    let row_scale = pow10_bigint(pow_exp);
-                    if obj_den.is_one() {
-                        row_scale
-                    } else {
-                        obj_den.as_ref() * row_scale
-                    }
-                };
-                Some(
-                    number::Rational::from_bigint_parts(total_num, total_den)
-                        .map_err(|_| super::Violation::InvalidDenominator)?,
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(val) = fast {
-            objectives.push(val);
-            continue;
-        }
-        let mut value = number::Rational::from_decimal(&obj.constant);
-        for (col, coeff) in &obj.terms {
-            let Some(x) = point.get(*col) else {
-                return Err(super::Violation::UnknownColumn {
-                    column: *col,
-                    num_columns,
-                });
-            };
-            if !coeff.is_zero() && !x.is_zero() {
-                value += number::Rational::from_decimal(coeff) * x;
-            }
-        }
-        objectives.push(value);
+    for objective in &model.objectives {
+        objectives.push(match evaluator.objective(objective)? {
+            Some(value) => value,
+            None => super::objective_rational(objective, point)?,
+        });
     }
-
     Ok(objectives)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
+
+    use proptest::prelude::*;
 
     use milp_exact::{decimal, number};
 
@@ -578,11 +483,7 @@ mod tests {
             x_int,
         ];
 
-        assert!(
-            scaled::compute_global_denom(&point, None)
-                .unwrap()
-                .is_some()
-        );
+        assert!(scaled::shared_denominator(&point, None).unwrap().is_some());
 
         let cols: Vec<_> = (0..point.len())
             .map(|i| {
@@ -664,21 +565,22 @@ mod tests {
 
     #[test]
     fn coprime_denominators_trigger_local_fallback() {
-        let d1 = num_bigint::BigInt::from(1_u32) << 140_u32;
-        let d2 = num_bigint::BigInt::from(3_u32).pow(90);
-        let x0 = number::Rational::from_bigint_parts(&d1 + 7_u32, d1).unwrap();
-        let x1 = number::Rational::from_bigint_parts(&d2 + 11_u32, d2).unwrap();
+        // Eight coprime denominators of ~140 bits each multiply out past the shared limit.
+        let wide = |base: u32, exp: u32| {
+            let d = num_bigint::BigInt::from(base).pow(exp);
+            number::Rational::from_bigint_parts(&d + 1_u32, d).unwrap()
+        };
+        let x0 = wide(2, 140);
+        let x1 = wide(3, 90);
         let x2 = number::Rational::from(5);
-        let point = vec![x0, x1, x2];
+        let mut point = vec![x0, x1, x2];
+        assert!(scaled::shared_denominator(&point, None).unwrap().is_some());
+        for (base, exp) in [(5, 61), (7, 50), (11, 41), (13, 38), (17, 35), (19, 33)] {
+            point.push(wide(base, exp));
+        }
+        assert!(scaled::shared_denominator(&point, None).unwrap().is_none());
 
-        // lcm(2^140, 3^90) is ~283 bits > max_col_bits (~143) + 128 = 271.
-        assert!(
-            scaled::compute_global_denom(&point, None)
-                .unwrap()
-                .is_none()
-        );
-
-        let cols: Vec<_> = (0..3)
+        let cols: Vec<_> = (0..point.len())
             .map(|i| {
                 raw::RawColumn::new(
                     format!("c{i}"),
@@ -708,7 +610,7 @@ mod tests {
         ];
         let model = raw::RawModel::new("coprime_wide", cols, rows, objs).unwrap();
 
-        let got = scaled::check_raw_scaled_bigint(&model, &point, None).unwrap();
+        let got = scaled::check_rows(&model, &point, None).unwrap();
         let expected: Vec<_> = model
             .objectives
             .iter()
@@ -726,7 +628,7 @@ mod tests {
             .map(|&p| number::Rational::new(1, p).unwrap())
             .collect();
         assert!(
-            scaled::compute_global_denom(&prime_point, None)
+            scaled::shared_denominator(&prime_point, None)
                 .unwrap()
                 .is_none()
         );
@@ -738,7 +640,7 @@ mod tests {
             raw::RawModel::new("coprime_tight", model.columns, tight_rows, model.objectives)
                 .unwrap();
         assert!(matches!(
-            scaled::check_raw_scaled_bigint(&tight_model, &point, None),
+            scaled::check_rows(&tight_model, &point, None),
             Err(check::Violation::RowUpper(m)) if m.row == 2
         ));
     }
@@ -764,15 +666,15 @@ mod tests {
         assert!(mid_i128.mantissa_i128().is_some());
         assert!(matches!(
             scaled::decimal_scaled_pow10(&overflow_after_shift, 20),
-            Some(scaled::ScaledCoeff::Big(_))
+            Some(scaled::dot::Coeff::Big(_))
         ));
         assert!(matches!(
             scaled::decimal_scaled_pow10(&wide_zero_exp, 0),
-            Some(scaled::ScaledCoeff::Big(_))
+            Some(scaled::dot::Coeff::Big(_))
         ));
         assert!(matches!(
             scaled::decimal_scaled_pow10(&mid_i128, 0),
-            Some(scaled::ScaledCoeff::Small(_))
+            Some(scaled::dot::Coeff::Small(_))
         ));
         assert!(scaled::decimal_scaled_pow10(&dec("1e-5"), 2).is_none());
 
@@ -815,6 +717,117 @@ mod tests {
         );
     }
 
+    fn reference(
+        model: &raw::RawModel,
+        point: &[number::Rational],
+    ) -> Result<Vec<number::Rational>, check::Violation> {
+        for (idx, row) in model.rows.iter().enumerate() {
+            check::check_row_rational(idx, row, point)?;
+        }
+        model
+            .objectives
+            .iter()
+            .map(|objective| check::objective_rational(objective, point))
+            .collect()
+    }
+
+    fn coordinate() -> impl Strategy<Value = number::Rational> {
+        let bases = prop::sample::select(vec![2_u32, 3, 7, 10, 13, 29]);
+        prop_oneof![
+            2 => (-9_i128..10).prop_map(number::Rational::from),
+            1 => any::<i128>().prop_map(number::Rational::from),
+            2 => (-50_i128..50, 1_i128..40).prop_map(|(n, d)| number::Rational::new(n, d).unwrap()),
+            3 => (any::<i128>(), bases, 1_u32..120).prop_map(|(n, base, exp)| {
+                let d = num_bigint::BigInt::from(base).pow(exp);
+                number::Rational::from_bigint_parts(num_bigint::BigInt::from(n), d).unwrap()
+            }),
+        ]
+    }
+
+    fn coefficient() -> impl Strategy<Value = decimal::Decimal> {
+        prop_oneof![
+            4 => (-30_i64..30, -4_i32..3).prop_map(|(m, e)| dec(&format!("{m}e{e}"))),
+            1 => (any::<i128>(), -45_i32..20).prop_map(|(m, e)| dec(&format!("{m}e{e}"))),
+        ]
+    }
+
+    // The largest integer multiple of `10^-places` not above `value`.
+    fn round_down(value: &number::Rational, places: u32) -> decimal::Decimal {
+        let scale = number::Rational::from(10_i128.pow(places));
+        dec(&format!("{}e-{places}", (value * &scale).floor_bigint()))
+    }
+
+    proptest! {
+        #[test]
+        fn agrees_with_term_by_term_rational_evaluation(
+            point in prop::collection::vec(coordinate(), 1..9),
+            rows in prop::collection::vec(
+                (
+                    prop::collection::vec((0_usize..9, coefficient()), 0..7),
+                    0_u32..4,
+                    0_u8..4,
+                    -1_i64..2,
+                ),
+                1..5,
+            ),
+        ) {
+            let columns = (0..point.len())
+                .map(|i| raw::RawColumn::new(
+                    format!("x{i}"),
+                    raw::RawVarKind::Continuous,
+                    raw::RawBounds::free(),
+                ))
+                .collect();
+            let mut raw_rows = Vec::new();
+            let mut objectives = Vec::new();
+            for (idx, (terms, places, kind, nudge)) in rows.iter().enumerate() {
+                let mut seen = std::collections::BTreeMap::new();
+                for (column, coeff) in terms {
+                    seen.insert(column % point.len(), coeff.clone());
+                }
+                let terms: Vec<_> = seen.into_iter().collect();
+                let objective = raw::RawObjective::new(
+                    format!("obj{idx}"),
+                    raw::RawSense::Minimize,
+                    terms.clone(),
+                    dec(&format!("{nudge}e-{places}")),
+                );
+                // Bounds sit on, just below, or just above the activity.
+                let activity = naive_objective(&objective, &point);
+                let near = round_down(&activity, *places);
+                let far = near.add(&dec("3")).unwrap();
+                raw_rows.push(match kind {
+                    0 => raw::RawRow::at_least("ge", terms, near),
+                    1 => raw::RawRow::at_most("le", terms, near),
+                    2 => raw::RawRow::equal("eq", terms, near),
+                    _ => raw::RawRow::new("range", terms, Some(near), Some(far)).unwrap(),
+                });
+                objectives.push(objective);
+            }
+            let model = raw::RawModel::new("differential", columns, raw_rows, objectives).unwrap();
+
+            let expected = reference(&model, &point);
+            prop_assert_eq!(scaled::check_rows(&model, &point, None), expected.clone());
+
+            // The rows' own denominators reach the same verdict and values.
+            let mut own = scaled::Evaluator::new(&point, None).unwrap();
+            own.shared = None;
+            for (idx, row) in model.rows.iter().enumerate() {
+                let holds = check::check_row_rational(idx, row, &point).is_ok();
+                let proven = own.row_holds(row).unwrap();
+                let decimals = row.terms.iter().map(|(_, coeff)| coeff);
+                let shift =
+                    scaled::decimal_shift(decimals.chain(&row.lower).chain(&row.upper));
+                prop_assert_eq!(proven, holds && shift <= scaled::DECIMAL_SHIFT_LIMIT);
+            }
+            for objective in &model.objectives {
+                if let Some(value) = own.objective(objective).unwrap() {
+                    prop_assert_eq!(value, check::objective_rational(objective, &point).unwrap());
+                }
+            }
+        }
+    }
+
     #[test]
     fn respects_abort_flag() {
         let model = raw::RawModel::new(
@@ -830,7 +843,7 @@ mod tests {
         .unwrap();
         let abort = AtomicBool::new(true);
         assert_eq!(
-            scaled::check_raw_scaled_bigint(&model, &[number::Rational::one()], Some(&abort)),
+            scaled::check_rows(&model, &[number::Rational::one()], Some(&abort)),
             Err(check::Violation::Aborted)
         );
     }

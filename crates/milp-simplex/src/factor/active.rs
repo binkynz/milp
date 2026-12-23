@@ -17,13 +17,25 @@ use crate::{policy, session};
 
 const NONE: u32 = u32::MAX;
 
+// Intrusive doubly-linked list node packing a line's links and bucket count into one cache line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BucketNode {
+    next: u32,
+    previous: u32,
+    count: u32,
+}
+
+const EMPTY_NODE: BucketNode = BucketNode {
+    next: NONE,
+    previous: NONE,
+    count: NONE,
+};
+
 // Doubly-linked count buckets grouping keys by their current active entry count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Buckets<I> {
     head: Vec<u32>,
-    next: index::Vec<I, u32>,
-    previous: index::Vec<I, u32>,
-    count: index::Vec<I, u32>,
+    nodes: index::Vec<I, BucketNode>,
     smallest: u32,
     largest: u32,
 }
@@ -37,7 +49,7 @@ impl<I: index::Key> Buckets<I> {
 
     #[inline]
     pub(crate) fn next(&self, member: I) -> Option<I> {
-        let slot = *self.next.get(member)?;
+        let slot = self.nodes.get(member)?.next;
         (slot != NONE).then(|| I::from_slot(slot))
     }
 
@@ -60,9 +72,7 @@ impl<I: index::Key> Buckets<I> {
     fn new() -> Buckets<I> {
         Buckets {
             head: Vec::new(),
-            next: index::Vec::new(),
-            previous: index::Vec::new(),
-            count: index::Vec::new(),
+            nodes: index::Vec::new(),
             smallest: 1,
             largest: 0,
         }
@@ -71,51 +81,33 @@ impl<I: index::Key> Buckets<I> {
     fn reset(&mut self, members: u32, counts: u32) {
         self.head.clear();
         self.head.resize(counts as usize + 1, NONE);
-        self.next.fill(members, NONE);
-        self.previous.fill(members, NONE);
-        self.count.fill(members, NONE);
+        self.nodes.fill(members, EMPTY_NODE);
         self.smallest = counts.saturating_add(1);
         self.largest = 0;
     }
 
-    fn set(&mut self, member: I, count: u32) -> Result<(), session::InvariantError> {
+    #[inline]
+    fn push_new(&mut self, member: I, count: u32) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError { at: "bucket::set" };
         let count_idx = count as usize;
-        if count_idx >= self.head.len() {
+        let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
+        let node = *self.nodes.get(member).ok_or(missing)?;
+        if node.count != NONE {
             return Err(missing);
         }
-        let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
-        let count_slot = self.count.get_mut(member).ok_or(missing)?;
-        let old_count = std::mem::replace(count_slot, count);
-        let next_slot = self.next.get_mut(member).ok_or(missing)?;
-        let prev_slot = self.previous.get_mut(member).ok_or(missing)?;
-
-        if old_count != NONE {
-            let old_next = *next_slot;
-            let old_prev = *prev_slot;
-            if old_prev != NONE {
-                *self.next.get_mut(I::from_slot(old_prev)).ok_or(missing)? = old_next;
-            } else {
-                *self.head.get_mut(old_count as usize).ok_or(missing)? = old_next;
-            }
-            if old_next != NONE {
-                *self
-                    .previous
-                    .get_mut(I::from_slot(old_next))
-                    .ok_or(missing)? = old_prev;
-            }
-        }
-
         let head = self.head.get_mut(count_idx).ok_or(missing)?;
         let old_head = std::mem::replace(head, member_slot);
         if old_head != NONE {
-            *self
-                .previous
+            self.nodes
                 .get_mut(I::from_slot(old_head))
-                .ok_or(missing)? = member_slot;
+                .ok_or(missing)?
+                .previous = member_slot;
         }
-        *self.next.get_mut(member).ok_or(missing)? = old_head;
-        *self.previous.get_mut(member).ok_or(missing)? = NONE;
+        *self.nodes.get_mut(member).ok_or(missing)? = BucketNode {
+            next: old_head,
+            previous: NONE,
+            count,
+        };
         if count >= 1 && count < self.smallest {
             self.smallest = count;
         }
@@ -125,30 +117,80 @@ impl<I: index::Key> Buckets<I> {
         Ok(())
     }
 
+    #[inline]
+    fn set(&mut self, member: I, count: u32) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError { at: "bucket::set" };
+        let count_idx = count as usize;
+        if count_idx >= self.head.len() {
+            return Err(missing);
+        }
+        let member_slot = u32::try_from(member.slot()).map_err(|_| missing)?;
+        let node = *self.nodes.get(member).ok_or(missing)?;
+
+        if node.count != NONE {
+            if node.previous != NONE {
+                self.nodes
+                    .get_mut(I::from_slot(node.previous))
+                    .ok_or(missing)?
+                    .next = node.next;
+            } else {
+                *self.head.get_mut(node.count as usize).ok_or(missing)? = node.next;
+            }
+            if node.next != NONE {
+                self.nodes
+                    .get_mut(I::from_slot(node.next))
+                    .ok_or(missing)?
+                    .previous = node.previous;
+            }
+        }
+
+        let head = self.head.get_mut(count_idx).ok_or(missing)?;
+        let old_head = std::mem::replace(head, member_slot);
+        if old_head != NONE {
+            self.nodes
+                .get_mut(I::from_slot(old_head))
+                .ok_or(missing)?
+                .previous = member_slot;
+        }
+        *self.nodes.get_mut(member).ok_or(missing)? = BucketNode {
+            next: old_head,
+            previous: NONE,
+            count,
+        };
+        if count >= 1 && count < self.smallest {
+            self.smallest = count;
+        }
+        if count > self.largest {
+            self.largest = count;
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn remove(&mut self, member: I) -> Result<(), session::InvariantError> {
         let missing = session::InvariantError {
             at: "bucket::remove",
         };
-        let count_slot = self.count.get_mut(member).ok_or(missing)?;
-        let count = *count_slot;
-        if count == NONE {
+        let node_slot = self.nodes.get_mut(member).ok_or(missing)?;
+        let node = *node_slot;
+        if node.count == NONE {
             return Ok(());
         }
-        *count_slot = NONE;
-        let next_slot = self.next.get_mut(member).ok_or(missing)?;
-        let next = *next_slot;
-        *next_slot = NONE;
-        let prev_slot = self.previous.get_mut(member).ok_or(missing)?;
-        let previous = *prev_slot;
-        *prev_slot = NONE;
+        *node_slot = EMPTY_NODE;
 
-        if previous != NONE {
-            *self.next.get_mut(I::from_slot(previous)).ok_or(missing)? = next;
+        if node.previous != NONE {
+            self.nodes
+                .get_mut(I::from_slot(node.previous))
+                .ok_or(missing)?
+                .next = node.next;
         } else {
-            *self.head.get_mut(count as usize).ok_or(missing)? = next;
+            *self.head.get_mut(node.count as usize).ok_or(missing)? = node.next;
         }
-        if next != NONE {
-            *self.previous.get_mut(I::from_slot(next)).ok_or(missing)? = previous;
+        if node.next != NONE {
+            self.nodes
+                .get_mut(I::from_slot(node.next))
+                .ok_or(missing)?
+                .previous = node.previous;
         }
         Ok(())
     }
@@ -213,6 +255,14 @@ impl Active {
         self.counts.sort(&self.live, &self.matrix)
     }
 
+    // Moves the position to the front of its count bucket.
+    pub(crate) fn requeue_column(
+        &mut self,
+        position: slot::Position,
+    ) -> Result<(), session::InvariantError> {
+        self.counts.requeue_column(position, &self.matrix)
+    }
+
     pub(crate) fn remaining(&self) -> u32 {
         self.live.remaining()
     }
@@ -235,10 +285,6 @@ impl Active {
 
     pub(crate) fn row_live(&self, row: slot::Row) -> bool {
         self.live.row(row) == tracking::Liveness::Live
-    }
-
-    pub(crate) fn column_live(&self, position: slot::Position) -> bool {
-        self.live.column(position) == tracking::Liveness::Live
     }
 
     pub(crate) fn live_rows(&self) -> impl Iterator<Item = slot::Row> + '_ {
@@ -277,16 +323,6 @@ impl Active {
 
     pub(crate) fn touched_rows(&self) -> &[slot::Row] {
         self.step.touched_rows()
-    }
-
-    pub(crate) fn touched_columns(&self) -> &[slot::Position] {
-        self.step.touched_columns()
-    }
-
-    // Reads an entry directly from its twin `(row, slot)` without scanning the line.
-    #[inline]
-    pub(crate) fn at(&self, position: slot::Position, entry: (slot::Row, u32)) -> Option<f64> {
-        self.matrix.at(position, entry)
     }
 
     pub(crate) fn maximum(
@@ -368,29 +404,6 @@ impl Active {
         self.live.retire(row, position)?;
         self.counts.retire(row, position)?;
         self.counts.refresh(&self.step, &self.matrix, &self.maxima)
-    }
-
-    // Prepass elimination helpers: singletons before Markowitz never read `Counts`, which is built
-    // once from remaining live lines right before `Kernel::run`.
-    pub(crate) fn eliminate_column_singleton(
-        &mut self,
-        row: slot::Row,
-        position: slot::Position,
-        pivot: f64,
-        upper: &mut upper::Upper,
-    ) -> Result<(), session::InvariantError> {
-        self.step.run_column_singleton(
-            &mut self.matrix,
-            &mut self.maxima,
-            submatrix::Pivot { row, position },
-            pivot,
-            upper,
-        )?;
-        self.live.retire(row, position)?;
-        self.counts.retire(row, position)?;
-        self.counts
-            .refresh(&self.step, &self.matrix, &self.maxima)?;
-        Ok(())
     }
 
     pub(crate) fn eliminate_row_singleton(

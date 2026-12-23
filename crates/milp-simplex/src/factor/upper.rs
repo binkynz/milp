@@ -141,6 +141,56 @@ impl Upper {
         self.entries.push(row, position, value)
     }
 
+    // Holds an entry in its row alone until the row is settled or unstaged.
+    #[inline]
+    pub(crate) fn stage(
+        &mut self,
+        row: slot::Row,
+        position: slot::Position,
+        value: f64,
+    ) -> Result<(), session::InvariantError> {
+        self.entries.stage(row, position, value)
+    }
+
+    // Fails if any row was staged past the room it was laid out with.
+    pub(crate) fn finish_staging(&self) -> Result<(), session::InvariantError> {
+        if self.entries.staged() {
+            Ok(())
+        } else {
+            Err(session::InvariantError {
+                at: "upper::finish_staging",
+            })
+        }
+    }
+
+    // A staged entry's slot in its row, and its value.
+    pub(crate) fn staged(&self, row: slot::Row, position: slot::Position) -> Option<(u32, f64)> {
+        let (positions, values) = self.entries.row(row)?;
+        let slot = positions.iter().position(|&entry| entry == position)?;
+
+        Some((u32::try_from(slot).ok()?, *values.get(slot)?))
+    }
+
+    // Enters a staged row's entries into U, all but the pivot at `slot`, and visits their positions
+    // in order.
+    pub(crate) fn settle(
+        &mut self,
+        row: slot::Row,
+        slot: u32,
+        visit: impl FnMut(slot::Position) -> Result<(), session::InvariantError>,
+    ) -> Result<(), session::InvariantError> {
+        self.entries.settle(row, slot, visit)
+    }
+
+    // Drops a staged row's entries.
+    pub(crate) fn unstage(&mut self, row: slot::Row) -> Result<(), session::InvariantError> {
+        self.entries.unstage(row)
+    }
+
+    pub(crate) fn rank(&self, row: slot::Row) -> Option<u32> {
+        self.order.rank(row)
+    }
+
     // Forrest-Tomlin: the spike replaces the column at `position`, the leaving row is eliminated
     // with row etas against the rows after it, and it moves to the end of the order.
     pub(crate) fn replace(
@@ -318,9 +368,24 @@ impl Clone for Upper {
 mod tests {
     use crate::{session, slot};
 
+    // An entry's row or position slot, its value's bits, and its twin's slot.
+    pub(crate) type Entry = (usize, u64, u32);
+
     impl super::Upper {
-        pub(crate) fn rank(&self, row: slot::Row) -> Option<u32> {
-            self.order.rank(row)
+        // The pivots in order with each pivot's row and column of U, diagonal and values as bits,
+        // each entry with the slot of its twin.
+        pub(crate) fn lines(&self) -> Vec<(slot::Row, slot::Position, u64, [Vec<Entry>; 2])> {
+            self.order
+                .pivots()
+                .map(|pivot| {
+                    (
+                        pivot.row,
+                        pivot.position,
+                        pivot.diagonal.to_bits(),
+                        self.entries.twinned(pivot.row, pivot.position),
+                    )
+                })
+                .collect()
         }
 
         // Scales the last row's pivot, so solves through it come out wrong.

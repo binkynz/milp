@@ -75,12 +75,7 @@ impl super::Etas {
                         let end = *self.start.get(k + 1).ok_or(missing)? as usize;
                         let rows = self.index.get(begin..end).ok_or(missing)?;
                         let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                        let mut sum = 0.0;
-                        for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                            if let Some(&v) = x_values.get(row.slot()) {
-                                sum += multiplier * v;
-                            }
-                        }
+                        let sum = super::dot_rows(rows, multipliers, x_values);
                         touched += 1 + u64::try_from(rows.len()).unwrap_or(u64::MAX);
 
                         if sum != 0.0 {
@@ -120,12 +115,7 @@ impl super::Etas {
                     let (begin, end) = (begin as usize, end as usize);
                     let rows = self.index.get(begin..end).ok_or(missing)?;
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = x_values.get(row.slot()) {
-                            sum += multiplier * v;
-                        }
-                    }
+                    let sum = super::dot_rows(rows, multipliers, x_values);
                     touched += 1 + rows.len() as u64;
 
                     if sum != 0.0 {
@@ -147,12 +137,7 @@ impl super::Etas {
                     let (begin, end) = (begin as usize, end as usize);
                     let rows = self.index.get(begin..end).ok_or(missing)?;
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = values.get(row.slot()) {
-                            sum += multiplier * v;
-                        }
-                    }
+                    let sum = super::dot_rows(rows, multipliers, values);
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
                         *values.get_mut(pivot.slot()).ok_or(missing)? += -sum;

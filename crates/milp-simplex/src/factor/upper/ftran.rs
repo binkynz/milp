@@ -54,11 +54,7 @@ impl super::Upper {
                     let neg_solved = -solved;
                     let (rows, values) = cols.line(pivot.position.slot()).ok_or(missing)?;
                     touched += 1 + rows.len() as u64;
-                    for (&above, &entry) in rows.iter().zip(values) {
-                        if let Some(dst) = y_values.get_mut(above.slot()) {
-                            *dst += entry * neg_solved;
-                        }
-                    }
+                    scatter_scaled(rows, values, neg_solved, y_values);
                 }
                 x.finish_dense_only_tidy(dense_count);
                 if self.order.active() == y.values().len() {
@@ -268,12 +264,33 @@ impl super::Upper {
                 return Err(missing);
             };
             touched += 1 + rows.len() as u64;
-            for (&above, &entry) in rows.iter().zip(values) {
-                if let Some(dst) = y_values.get_mut(above.slot()) {
-                    *dst += entry * neg_solved;
-                }
-            }
+            scatter_scaled(rows, values, neg_solved, y_values);
         }
         Ok(touched)
+    }
+}
+
+#[inline]
+fn scatter_scaled(rows: &[slot::Row], values: &[f64], scale: f64, dst: &mut [f64]) {
+    let (r_chunks, r_rem) = rows.as_chunks::<4>();
+    let (v_chunks, v_rem) = values.as_chunks::<4>();
+    for (&[r0, r1, r2, r3], &[v0, v1, v2, v3]) in r_chunks.iter().zip(v_chunks) {
+        if let Some(slot) = dst.get_mut(r0.slot()) {
+            *slot += v0 * scale;
+        }
+        if let Some(slot) = dst.get_mut(r1.slot()) {
+            *slot += v1 * scale;
+        }
+        if let Some(slot) = dst.get_mut(r2.slot()) {
+            *slot += v2 * scale;
+        }
+        if let Some(slot) = dst.get_mut(r3.slot()) {
+            *slot += v3 * scale;
+        }
+    }
+    for (&r, &v) in r_rem.iter().zip(v_rem) {
+        if let Some(slot) = dst.get_mut(r.slot()) {
+            *slot += v * scale;
+        }
     }
 }

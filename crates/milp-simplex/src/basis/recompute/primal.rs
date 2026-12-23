@@ -15,39 +15,12 @@ pub(super) enum SettleKind {
     PreserveFree,
 }
 
-/// Element-wise sign convention when accumulating a scaled structural column into `rows`.
-#[derive(Clone, Copy)]
-enum ColScaleOp {
-    AddScaled,
-    SubScaled,
-}
-
+// `row_values += scale * column`. One plain loop, because most columns hold only a few entries.
 #[inline]
-fn apply_scaled_col(
-    rows: &[slot::Row],
-    values: &[f64],
-    scale: f64,
-    op: ColScaleOp,
-    row_values: &mut [f64],
-) {
-    let (row_chunks, row_rem) = rows.as_chunks::<8>();
-    let (val_chunks, val_rem) = values.as_chunks::<8>();
-    for (rc, vc) in row_chunks.iter().zip(val_chunks) {
-        for (&row, &entry) in rc.iter().zip(vc) {
-            if let Some(dst) = row_values.get_mut(row.slot()) {
-                match op {
-                    ColScaleOp::AddScaled => *dst += entry * scale,
-                    ColScaleOp::SubScaled => *dst -= entry * scale,
-                }
-            }
-        }
-    }
-    for (&row, &entry) in row_rem.iter().zip(val_rem) {
+fn add_scaled_col(rows: &[slot::Row], values: &[f64], scale: f64, row_values: &mut [f64]) {
+    for (&row, &entry) in rows.iter().zip(values) {
         if let Some(dst) = row_values.get_mut(row.slot()) {
-            match op {
-                ColScaleOp::AddScaled => *dst += entry * scale,
-                ColScaleOp::SubScaled => *dst -= entry * scale,
-            }
+            *dst += entry * scale;
         }
     }
 }
@@ -156,7 +129,7 @@ impl super::Recompute {
                     }
                 }
             } else {
-                apply_scaled_col(col_rows, col_vals, times, ColScaleOp::AddScaled, row_values);
+                add_scaled_col(col_rows, col_vals, times, row_values);
             }
         }
         if compensated {
@@ -418,13 +391,7 @@ impl super::Recompute {
                             }
                         }
                     } else {
-                        apply_scaled_col(
-                            col_rows,
-                            col_vals,
-                            value,
-                            ColScaleOp::SubScaled,
-                            row_values,
-                        );
+                        add_scaled_col(col_rows, col_vals, -value, row_values);
                     }
                 } else {
                     let row_slot = slot.saturating_sub(structurals);

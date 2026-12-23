@@ -52,13 +52,28 @@ impl Counts {
         let missing = session::InvariantError { at: "counts::sort" };
 
         for row in live.rows() {
-            self.rows.set(row, matrix.row_length(row).ok_or(missing)?)?;
+            self.rows
+                .push_new(row, matrix.row_length(row).ok_or(missing)?)?;
         }
         for position in live.columns() {
             self.columns
-                .set(position, matrix.column_length(position).ok_or(missing)?)?;
+                .push_new(position, matrix.column_length(position).ok_or(missing)?)?;
         }
         Ok(())
+    }
+
+    pub(super) fn requeue_column(
+        &mut self,
+        position: slot::Position,
+        matrix: &submatrix::Submatrix,
+    ) -> Result<(), session::InvariantError> {
+        let length = matrix
+            .column_length(position)
+            .ok_or(session::InvariantError {
+                at: "counts::requeue_column",
+            })?;
+
+        self.columns.set(position, length)
     }
 
     pub(super) fn retire(
@@ -196,10 +211,6 @@ impl Live {
 
     pub(super) fn row(&self, row: slot::Row) -> Liveness {
         self.rows.get(row).copied().unwrap_or(Liveness::Out)
-    }
-
-    pub(super) fn column(&self, position: slot::Position) -> Liveness {
-        self.columns.get(position).copied().unwrap_or(Liveness::Out)
     }
 
     pub(super) fn rows(&self) -> impl Iterator<Item = slot::Row> + '_ {

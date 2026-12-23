@@ -9,6 +9,8 @@
 //! - Zahari Zlatev (1980). On some pivotal strategies in Gaussian elimination by sparse technique. SIAM Journal on Numerical Analysis 17(1):18-30.
 //! - Uwe H. Suhl, Leena M. Suhl (1990). Computing sparse LU factorizations for large-scale linear programming bases. ORSA Journal on Computing 2(4):325-335.
 
+mod peel;
+
 use milp_core::clock;
 use milp_core::index::{self, Key as _};
 
@@ -39,11 +41,10 @@ pub(crate) struct Elimination {
     rows: u32,
     structurals: u32,
     active: active::Active,
-    prepass: Prepass,
+    peel: peel::Peel,
+    row_singletons: Vec<slot::Row>,
     kernel: Kernel,
     workspace: submatrix::Workspace,
-    placement: index::Vec<slot::Row, Placement>,
-    shape: Shape,
 }
 
 // How a factorisation attempt ended: every row pivoted, the kernel ran out of acceptable pivots
@@ -72,11 +73,10 @@ impl Elimination {
             rows,
             structurals,
             active: active::Active::new(),
-            prepass: Prepass::new(),
+            peel: peel::Peel::new(),
+            row_singletons: Vec::new(),
             kernel: Kernel::new(dense_bump),
             workspace,
-            placement: index::Vec::new(),
-            shape: Shape::default(),
         }
     }
 
@@ -112,8 +112,8 @@ impl Elimination {
         basic.count() == self.rows && matrix.count() == self.structurals
     }
 
-    // Logicals pivot on their own row first; the structurals go to the singleton passes and then
-    // the kernel.
+    // Logicals pivot on their own row first; column singletons are peeled in U, and only what is
+    // left goes to the active submatrix, for the row singletons and then the kernel.
     pub(crate) fn run(
         &mut self,
         basic: &index::Vec<slot::Position, slot::Var>,
@@ -125,64 +125,20 @@ impl Elimination {
         if cancelled(cancel) {
             return Ok(Completion::Cancelled);
         }
-        let missing = session::InvariantError {
-            at: "elimination::run",
-        };
+        let columns = peel::Columns { basic, matrix };
+        let mut cancel = Cancel { flag: cancel };
 
         upper.reset(self.rows);
-        self.active.reset(self.rows);
-
-        self.placement.fill(self.rows, Placement::Active);
-        for (position, &var) in basic.iter() {
-            if let Some(row) = self.logical(var) {
-                let placed = self.placement.get_mut(row).ok_or(missing)?;
-                if *placed == Placement::Logical {
-                    return Err(session::InvariantError {
-                        at: "elimination::run duplicate logical",
-                    });
-                }
-                *placed = Placement::Logical;
-                upper.pivot(row, position, -1.0)?;
-            }
+        self.peel.load(columns, upper)?;
+        if self.peel.run(basic, upper, &mut cancel)? == Completion::Cancelled {
+            return Ok(Completion::Cancelled);
+        }
+        if self.peel.remaining() == 0 {
+            return Ok(Completion::Complete);
         }
 
-        self.lay_out(basic, matrix, upper)?;
-
-        let mut unpivoted = self
-            .placement
-            .iter()
-            .filter(|&(_, &placed)| placed == Placement::Active);
-        for (position, &var) in basic.iter() {
-            if self.logical(var).is_some() {
-                continue;
-            }
-
-            let column = u32::try_from(var.slot()).map_err(|_| missing)?;
-            for (row, value) in matrix.line(column).ok_or(missing)? {
-                if value == 0.0 {
-                    continue;
-                }
-                match self.placement.get(row).ok_or(missing)? {
-                    Placement::Logical => upper.push(row, position, value)?,
-                    Placement::Active => self.active.insert(row, position, value)?,
-                }
-            }
-
-            let (row, _) = unpivoted.next().ok_or(missing)?;
-            self.active.activate(row, position)?;
-        }
-        self.active.sort()?;
-
-        let mut cancel = Cancel { flag: cancel };
-        if self.prepass.run(
-            self.rows,
-            basic,
-            threshold,
-            &mut self.active,
-            (upper, lower),
-            &mut cancel,
-        )? == Completion::Cancelled
-        {
+        self.peel.hand_over(columns, upper, &mut self.active)?;
+        if self.row_singletons(threshold, (upper, lower), &mut cancel)? == Completion::Cancelled {
             return Ok(Completion::Cancelled);
         }
         if self.active.remaining() == 0 {
@@ -197,47 +153,46 @@ impl Elimination {
         )
     }
 
-    // Counts the entries the basis loads into each line of U and of the active submatrix, and
-    // reserves them. A structural's U column is given room for all its entries: those its active
-    // part does not leave in L end up there too.
-    fn lay_out(
+    fn row_singletons(
         &mut self,
-        basic: &index::Vec<slot::Position, slot::Var>,
-        matrix: &sparse::Lines<slot::Row, f64>,
-        upper: &mut upper::Upper,
-    ) -> Result<(), session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "elimination::lay_out",
-        };
-        self.shape.reset(self.rows);
-        for (position, &var) in basic.iter() {
-            if self.logical(var).is_some() {
+        threshold: f64,
+        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
+        cancel: &mut Cancel<'_>,
+    ) -> Result<Completion, session::InvariantError> {
+        let (active, queue) = (&mut self.active, &mut self.row_singletons);
+        queue.clear();
+        queue.extend(
+            active
+                .live_rows()
+                .filter(|&row| active.row_length(row) == Some(1)),
+        );
+
+        let mut head = 0;
+        let mut steps = 0_u32;
+        while let Some(&row) = queue.get(head) {
+            head += 1;
+            if (steps & 63) == 0 && cancel.poll() {
+                return Ok(Completion::Cancelled);
+            }
+            steps = steps.wrapping_add(1);
+
+            let Some(&[(value, position, _)]) = active.row(row) else {
+                continue;
+            };
+            if !active.row_live(row)
+                || !active::Active::acceptable(value, active.maximum(position)?, threshold)
+            {
                 continue;
             }
-            let column = u32::try_from(var.slot()).map_err(|_| missing)?;
-            let (mut logical, mut active) = (0_u32, 0_u32);
-            for (row, value) in matrix.line(column).ok_or(missing)? {
-                if value == 0.0 {
-                    continue;
-                }
-                match self.placement.get(row).ok_or(missing)? {
-                    Placement::Logical => {
-                        *self.shape.upper_rows.get_mut(row).ok_or(missing)? += 1;
-                        logical += 1;
-                    }
-                    Placement::Active => {
-                        *self.shape.active_rows.get_mut(row).ok_or(missing)? += 1;
-                        *self.shape.upper_rows.get_mut(row).ok_or(missing)? += 1;
-                        active += 1;
-                    }
+
+            active.eliminate_row_singleton(row, position, value, upper, lower)?;
+            for &below in active.touched_rows() {
+                if active.row_live(below) && active.row_length(below) == Some(1) {
+                    queue.push(below);
                 }
             }
-            *self.shape.active_columns.get_mut(position).ok_or(missing)? = active;
-            *self.shape.upper_columns.get_mut(position).ok_or(missing)? = logical + active;
         }
-        self.active
-            .lay_out(&self.shape.active_rows, &self.shape.active_columns)?;
-        upper.lay_out(&self.shape.upper_rows, &self.shape.upper_columns)
+        Ok(Completion::Complete)
     }
 
     // Each row left unpivoted takes the place of a remaining position with its own logical.
@@ -261,217 +216,6 @@ impl Elimination {
             *slot = slot::Var::from_slot(logical);
         }
         Ok(())
-    }
-
-    fn logical(&self, var: slot::Var) -> Option<slot::Row> {
-        let slot = u32::try_from(var.slot()).ok()?;
-
-        slot.checked_sub(self.structurals)
-            .filter(|&row| row < self.rows)
-            .map(slot::Row::from_slot)
-    }
-}
-
-// Where a row's entries go while factorising: into U behind its own logical's pivot, or into
-// the active submatrix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Placement {
-    Logical,
-    Active,
-}
-
-// How many entries the basis loads into each line of U and of the active submatrix.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Shape {
-    upper_rows: index::Vec<slot::Row, u32>,
-    upper_columns: index::Vec<slot::Position, u32>,
-    active_rows: index::Vec<slot::Row, u32>,
-    active_columns: index::Vec<slot::Position, u32>,
-}
-
-impl Shape {
-    fn reset(&mut self, size: u32) {
-        self.upper_rows.fill(size, 0);
-        self.upper_columns.fill(size, 0);
-        self.active_rows.fill(size, 0);
-        self.active_columns.fill(size, 0);
-    }
-}
-
-// Row and column singleton passes before the Markowitz kernel.
-#[derive(Clone, Debug, PartialEq)]
-struct Prepass {
-    columns: Vec<(slot::Var, slot::Position)>,
-    rows: Vec<slot::Row>,
-    batch: Vec<(slot::Row, slot::Position, f64)>,
-    seen_rows: Vec<u32>,
-    seen_gen: u32,
-}
-
-impl Prepass {
-    fn new() -> Prepass {
-        Prepass {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            batch: Vec::new(),
-            seen_rows: Vec::new(),
-            seen_gen: 0,
-        }
-    }
-
-    fn next_seen_generation(&mut self, rows: u32) -> u32 {
-        let needed = rows as usize;
-        if self.seen_rows.len() < needed {
-            self.seen_rows.resize(needed, 0);
-        }
-        let next = self.seen_gen.wrapping_add(1);
-        if next == 0 {
-            if let Some(prefix) = self.seen_rows.get_mut(..needed) {
-                prefix.fill(0);
-            }
-            self.seen_gen = 1;
-        } else {
-            self.seen_gen = next;
-        }
-        self.seen_gen
-    }
-
-    fn run(
-        &mut self,
-        rows: u32,
-        basic: &index::Vec<slot::Position, slot::Var>,
-        threshold: f64,
-        active: &mut active::Active,
-        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
-        cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, session::InvariantError> {
-        if self.column_singletons(rows, basic, active, upper, cancel)? == Completion::Cancelled {
-            return Ok(Completion::Cancelled);
-        }
-        self.row_singletons(threshold, active, (upper, lower), cancel)
-    }
-
-    fn column_singletons(
-        &mut self,
-        rows: u32,
-        basic: &index::Vec<slot::Position, slot::Var>,
-        active: &mut active::Active,
-        upper: &mut upper::Upper,
-        cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, session::InvariantError> {
-        let missing = session::InvariantError {
-            at: "prepass::column_singletons",
-        };
-        self.columns.clear();
-        for position in active.live_columns() {
-            if active.column_length(position) == Some(1) {
-                self.columns
-                    .push((*basic.get(position).ok_or(missing)?, position));
-            }
-        }
-        // Columns in the model order, because the queue pops its first entries before the later
-        // ones add to it.
-        self.columns.sort_unstable_by_key(|&(var, _)| var);
-
-        let mut head = 0;
-        let mut steps = 0_u32;
-        while head < self.columns.len() {
-            let wave_end = self.columns.len();
-            let generation = self.next_seen_generation(rows);
-            self.batch.clear();
-            while head < wave_end {
-                let &(_, position) = self.columns.get(head).ok_or(missing)?;
-                head += 1;
-                if (steps & 63) == 0 && cancel.poll() {
-                    return Ok(Completion::Cancelled);
-                }
-                steps = steps.wrapping_add(1);
-
-                let Some(&[(row, slot)]) = active.column(position) else {
-                    continue;
-                };
-                if !active.column_live(position) {
-                    continue;
-                }
-                let Some(seen) = self.seen_rows.get_mut(row.slot()) else {
-                    return Err(missing);
-                };
-                if *seen == generation {
-                    continue;
-                }
-                let Some(value) = active.at(position, (row, slot)) else {
-                    continue;
-                };
-                if !value.is_finite() || value.abs() < policy::LU_PIVOT_ABSOLUTE {
-                    continue;
-                }
-                *seen = generation;
-                self.batch.push((row, position, value));
-            }
-
-            let mut batch = std::mem::take(&mut self.batch);
-            for &(row, position, value) in &batch {
-                if (steps & 63) == 0 && cancel.poll() {
-                    batch.clear();
-                    self.batch = batch;
-                    return Ok(Completion::Cancelled);
-                }
-                steps = steps.wrapping_add(1);
-
-                active.eliminate_column_singleton(row, position, value, upper)?;
-                for &column in active.touched_columns() {
-                    if active.column_live(column) && active.column_length(column) == Some(1) {
-                        self.columns
-                            .push((*basic.get(column).ok_or(missing)?, column));
-                    }
-                }
-            }
-            batch.clear();
-            self.batch = batch;
-        }
-        Ok(Completion::Complete)
-    }
-
-    fn row_singletons(
-        &mut self,
-        threshold: f64,
-        active: &mut active::Active,
-        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
-        cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, session::InvariantError> {
-        self.rows.clear();
-        self.rows.extend(
-            active
-                .live_rows()
-                .filter(|&row| active.row_length(row) == Some(1)),
-        );
-
-        let mut head = 0;
-        let mut steps = 0_u32;
-        while let Some(&row) = self.rows.get(head) {
-            head += 1;
-            if (steps & 63) == 0 && cancel.poll() {
-                return Ok(Completion::Cancelled);
-            }
-            steps = steps.wrapping_add(1);
-
-            let Some(&[(value, position, _)]) = active.row(row) else {
-                continue;
-            };
-            if !active.row_live(row)
-                || !active::Active::acceptable(value, active.maximum(position)?, threshold)
-            {
-                continue;
-            }
-
-            active.eliminate_row_singleton(row, position, value, upper, lower)?;
-            for &below in active.touched_rows() {
-                if active.row_live(below) && active.row_length(below) == Some(1) {
-                    self.rows.push(below);
-                }
-            }
-        }
-        Ok(Completion::Complete)
     }
 }
 
@@ -690,44 +434,6 @@ impl Kernel {
             Search::Stop
         } else {
             Search::Continue
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use milp_core::index::{self, Key as _};
-
-    use crate::factor::{active, eta, upper};
-    use crate::slot;
-
-    #[test]
-    fn column_singletons_rejects_non_finite_pivot_values() {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut act = active::Active::new();
-            act.reset(1);
-            let r0 = slot::Row::from_slot(0);
-            let p0 = slot::Position::from_slot(0);
-            act.insert(r0, p0, bad).expect("insert");
-            act.activate(r0, p0).expect("activate");
-            act.sort().expect("sort");
-
-            let mut basic = index::Vec::new();
-            basic.fill(1, slot::Var::from_slot(0));
-            let mut u = upper::Upper::new();
-            u.reset(1);
-            let mut _l = eta::Etas::new();
-            let mut pre = super::Prepass::new();
-            let mut cancel = super::Cancel { flag: None };
-            let status = pre
-                .column_singletons(1, &basic, &mut act, &mut u, &mut cancel)
-                .expect("column_singletons");
-            assert_eq!(status, super::Completion::Complete);
-            assert_eq!(
-                act.remaining(),
-                1,
-                "non-finite pivot {bad} must not be eliminated"
-            );
         }
     }
 }

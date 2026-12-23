@@ -266,32 +266,27 @@ pub fn check_raw(
         }
     }
 
-    if point.iter().any(|x| x.as_ratio_i128().is_none()) {
-        return scaled::check_raw_scaled_bigint(model, point, None);
-    }
+    scaled::check_rows(model, point, None)
+}
 
-    for (r_idx, row) in model.rows.iter().enumerate() {
-        check_row_rational(r_idx, row, point)?;
-    }
-
-    let mut objectives = Vec::with_capacity(model.objectives.len());
-    for obj in &model.objectives {
-        let mut value = number::Rational::from_decimal(&obj.constant);
-        for (col, coeff) in &obj.terms {
-            let Some(x) = point.get(*col) else {
-                return Err(Violation::UnknownColumn {
-                    column: *col,
-                    num_columns: point.len(),
-                });
-            };
-            if !coeff.is_zero() && !x.is_zero() {
-                value += number::Rational::from_decimal(coeff) * x;
-            }
+fn objective_rational(
+    objective: &raw::RawObjective,
+    point: &[number::Rational],
+) -> Result<number::Rational, Violation> {
+    let mut value = number::Rational::from_decimal(&objective.constant);
+    for (col, coeff) in &objective.terms {
+        let Some(x) = point.get(*col) else {
+            return Err(Violation::UnknownColumn {
+                column: *col,
+                num_columns: point.len(),
+            });
+        };
+        if !coeff.is_zero() && !x.is_zero() {
+            value += number::Rational::from_decimal(coeff) * x;
         }
-        objectives.push(value);
     }
 
-    Ok(objectives)
+    Ok(value)
 }
 
 fn check_row_rational(

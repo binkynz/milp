@@ -245,7 +245,8 @@ impl Submatrix {
 
     // The same, with the entry's slot in the row already known from the position's pattern, so
     // the row is not searched. A slot that holds another position's entry is an invariant error.
-    fn unlink_row_at(
+    #[inline]
+    pub(super) fn unlink_row_at(
         &mut self,
         row: slot::Row,
         slot: u32,
@@ -254,17 +255,13 @@ impl Submatrix {
         let missing = session::InvariantError {
             at: "submatrix::unlink_row",
         };
-        let &(_, owner, _) = self
-            .row(row)
-            .and_then(|line| line.get(slot as usize))
-            .ok_or(missing)?;
-        if owner != position {
-            return Err(missing);
-        }
-        let (value, _, in_column) = self.rows.remove_at(row, slot)?;
+        let ((value, _, in_column), moved_entry) = self
+            .rows
+            .swap_remove_if(row, slot, |(_, owner, _)| owner == position)
+            .map_err(|_| missing)?;
         self.nonzeros = self.nonzeros.saturating_sub(1);
 
-        if let Some(&(_, moved, twin)) = self.row(row).and_then(|line| line.get(slot as usize)) {
+        if let Some((_, moved, twin)) = moved_entry {
             let (_, back) = self
                 .columns
                 .line_mut(moved)
@@ -277,7 +274,8 @@ impl Submatrix {
 
     // Removes the row at `slot` from the position's pattern without searching. A slot that holds
     // another row's entry is an invariant error.
-    fn unlink_column_at(
+    #[inline]
+    pub(super) fn unlink_column_at(
         &mut self,
         position: slot::Position,
         slot: u32,
@@ -286,19 +284,12 @@ impl Submatrix {
         let missing = session::InvariantError {
             at: "submatrix::unlink_column",
         };
-        let &(owner, _) = self
-            .column(position)
-            .and_then(|line| line.get(slot as usize))
-            .ok_or(missing)?;
-        if owner != row {
-            return Err(missing);
-        }
-        self.columns.remove_at(position, slot)?;
+        let (_, moved_entry) = self
+            .columns
+            .swap_remove_if(position, slot, |(owner, _)| owner == row)
+            .map_err(|_| missing)?;
 
-        if let Some(&(moved, twin)) = self
-            .column(position)
-            .and_then(|line| line.get(slot as usize))
-        {
+        if let Some((moved, twin)) = moved_entry {
             let (_, _, back) = self
                 .rows
                 .line_mut(moved)
@@ -377,6 +368,11 @@ fn change_max(
             at: "maxima::change",
         })?;
     let value = *maximum;
+    let (old, new) = (old.abs(), new.abs());
+    // Fast path: also rules out `STALE_MAX` (`-1.0`) and `NaN` in `value`, `old`, or `new`.
+    if old < value && new <= value {
+        return Ok(());
+    }
     if is_stale(value) {
         return Ok(());
     }
@@ -384,7 +380,6 @@ fn change_max(
         *maximum = STALE_MAX;
         return Ok(());
     }
-    let (old, new) = (old.abs(), new.abs());
     if old < value {
         if new > value || new.is_nan() {
             *maximum = new;

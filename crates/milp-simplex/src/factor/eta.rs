@@ -9,7 +9,7 @@ mod row;
 
 use milp_core::index::Key as _;
 
-use crate::sparse::scattered;
+use crate::sparse::{bitmap, scattered};
 use crate::{session, slot};
 
 // A file of etas, each a pivot row and its entries: L's column etas from factorising, or the
@@ -148,13 +148,7 @@ impl Etas {
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
                     let neg_value = -value;
                     touched += rows.len() as u64;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        let row_slot = row.slot();
-                        if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
-                            x_index.push(row);
-                        }
-                        *x_values.get_mut(row_slot).ok_or(missing)? += multiplier * neg_value;
-                    }
+                    axpy_sparse(rows, multipliers, neg_value, x_values, x_member, x_index)?;
                 }
             }
             scattered::Mode::Dense => {
@@ -216,13 +210,7 @@ impl Etas {
                     let (rows, multipliers) = self.eta_entries(eta).ok_or(missing)?;
                     let neg_value = -value;
                     touched += rows.len() as u64;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        let row_slot = row.slot();
-                        if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
-                            x_index.push(row);
-                        }
-                        *x_values.get_mut(row_slot).ok_or(missing)? += multiplier * neg_value;
-                    }
+                    axpy_sparse(rows, multipliers, neg_value, x_values, x_member, x_index)?;
                 }
             }
             scattered::Mode::Dense => {
@@ -280,12 +268,7 @@ impl Etas {
                     let (begin, end) = (begin as usize, end as usize);
                     let rows = self.index.get(begin..end).ok_or(missing)?;
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = x_values.get(row.slot()) {
-                            sum += multiplier * v;
-                        }
-                    }
+                    let sum = dot_rows(rows, multipliers, x_values);
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
                         let pivot_slot = pivot.slot();
@@ -306,12 +289,7 @@ impl Etas {
                     let (begin, end) = (begin as usize, end as usize);
                     let rows = self.index.get(begin..end).ok_or(missing)?;
                     let multipliers = self.value.get(begin..end).ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = values.get(row.slot()) {
-                            sum += multiplier * v;
-                        }
-                    }
+                    let sum = dot_rows(rows, multipliers, values);
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
                         *values.get_mut(pivot.slot()).ok_or(missing)? += -sum;
@@ -342,12 +320,7 @@ impl Etas {
                 let (x_values, x_member, x_index) = x.sparse_parts_mut();
                 for eta in etas {
                     let (pivot, rows, multipliers) = self.eta_slices(eta).ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = x_values.get(row.slot()) {
-                            sum += multiplier * v;
-                        }
-                    }
+                    let sum = dot_rows(rows, multipliers, x_values);
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
                         let pivot_slot = pivot.slot();
@@ -363,12 +336,7 @@ impl Etas {
                 let values = x.values_mut();
                 for eta in etas {
                     let (pivot, rows, multipliers) = self.eta_slices(eta).ok_or(missing)?;
-                    let mut sum = 0.0;
-                    for (&row, &multiplier) in rows.iter().zip(multipliers) {
-                        if let Some(&v) = values.get(row.slot()) {
-                            sum += multiplier * v;
-                        }
-                    }
+                    let sum = dot_rows(rows, multipliers, values);
                     touched += 1 + rows.len() as u64;
                     if sum != 0.0 {
                         *values.get_mut(pivot.slot()).ok_or(missing)? += -sum;
@@ -403,4 +371,64 @@ impl Clone for Etas {
         self.value.clone_from(&source.value);
         self.row_index.clear();
     }
+}
+
+#[inline]
+pub(super) fn dot_rows(rows: &[slot::Row], multipliers: &[f64], values: &[f64]) -> f64 {
+    let mut sum = 0.0_f64;
+    let (r_chunks, r_rem) = rows.as_chunks::<4>();
+    let (m_chunks, m_rem) = multipliers.as_chunks::<4>();
+    for (&[r0, r1, r2, r3], &[m0, m1, m2, m3]) in r_chunks.iter().zip(m_chunks) {
+        if let Some(&v) = values.get(r0.slot()) {
+            sum += m0 * v;
+        }
+        if let Some(&v) = values.get(r1.slot()) {
+            sum += m1 * v;
+        }
+        if let Some(&v) = values.get(r2.slot()) {
+            sum += m2 * v;
+        }
+        if let Some(&v) = values.get(r3.slot()) {
+            sum += m3 * v;
+        }
+    }
+    for (&row, &multiplier) in r_rem.iter().zip(m_rem) {
+        if let Some(&v) = values.get(row.slot()) {
+            sum += multiplier * v;
+        }
+    }
+    sum
+}
+
+#[inline]
+pub(super) fn axpy_sparse(
+    rows: &[slot::Row],
+    multipliers: &[f64],
+    scale: f64,
+    x_values: &mut [f64],
+    x_member: &mut bitmap::Bitmap,
+    x_index: &mut Vec<slot::Row>,
+) -> Result<(), session::InvariantError> {
+    let missing = session::InvariantError {
+        at: "eta::ftran_column",
+    };
+    let (r_chunks, r_rem) = rows.as_chunks::<4>();
+    let (m_chunks, m_rem) = multipliers.as_chunks::<4>();
+    for (&[r0, r1, r2, r3], &[m0, m1, m2, m3]) in r_chunks.iter().zip(m_chunks) {
+        for (row, multiplier) in [(r0, m0), (r1, m1), (r2, m2), (r3, m3)] {
+            let row_slot = row.slot();
+            if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
+                x_index.push(row);
+            }
+            *x_values.get_mut(row_slot).ok_or(missing)? += multiplier * scale;
+        }
+    }
+    for (&row, &multiplier) in r_rem.iter().zip(m_rem) {
+        let row_slot = row.slot();
+        if x_member.insert(u32::try_from(row_slot).unwrap_or(u32::MAX)) {
+            x_index.push(row);
+        }
+        *x_values.get_mut(row_slot).ok_or(missing)? += multiplier * scale;
+    }
+    Ok(())
 }

@@ -7,22 +7,22 @@
 
 use milp_core::index::{self, Key as _};
 
-use crate::factor::arena;
+use crate::factor::arena::paired;
 use crate::{session, slot};
 
 // U's off-diagonal entries, by row and by position, and how many there are.
 #[derive(Debug, PartialEq)]
 pub(super) struct Entries {
-    rows: arena::Paired<slot::Row, slot::Position, f64>,
-    columns: arena::Paired<slot::Position, slot::Row, f64>,
+    rows: paired::Paired<slot::Row, slot::Position, f64>,
+    columns: paired::Paired<slot::Position, slot::Row, f64>,
     nonzeros: usize,
 }
 
 impl Entries {
     pub(super) fn new() -> Entries {
         Entries {
-            rows: arena::Paired::new(),
-            columns: arena::Paired::new(),
+            rows: paired::Paired::new(),
+            columns: paired::Paired::new(),
             nonzeros: 0,
         }
     }
@@ -59,12 +59,12 @@ impl Entries {
     }
 
     #[inline]
-    pub(super) fn columns_view(&self) -> arena::LineView<'_, slot::Row, f64> {
+    pub(super) fn columns_view(&self) -> paired::LineView<'_, slot::Row, f64> {
         self.columns.view()
     }
 
     #[inline]
-    pub(super) fn rows_view(&self) -> arena::LineView<'_, slot::Position, f64> {
+    pub(super) fn rows_view(&self) -> paired::LineView<'_, slot::Position, f64> {
         self.rows.view()
     }
 
@@ -99,6 +99,46 @@ impl Entries {
         self.columns.push_twin(position, row, value, row_slot)?;
         self.nonzeros += 1;
         Ok(())
+    }
+
+    #[inline]
+    pub(super) fn stage(
+        &mut self,
+        row: slot::Row,
+        position: slot::Position,
+        value: f64,
+    ) -> Result<(), session::InvariantError> {
+        self.rows.fill(row, position, value)
+    }
+
+    pub(super) fn staged(&self) -> bool {
+        self.rows.filled()
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        row: slot::Row,
+        pivot: u32,
+        mut visit: impl FnMut(slot::Position) -> Result<(), session::InvariantError>,
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
+            at: "entries::settle",
+        };
+        let columns = &mut self.columns;
+        let kept = self
+            .rows
+            .relink_without(row, pivot, |slot, position, value| {
+                let twin = columns.length(position).ok_or(missing)?;
+                columns.push_twin(position, row, value, slot)?;
+                visit(position)?;
+                Ok(twin)
+            })?;
+        self.nonzeros += kept as usize;
+        Ok(())
+    }
+
+    pub(super) fn unstage(&mut self, row: slot::Row) -> Result<(), session::InvariantError> {
+        self.rows.clear(row)
     }
 
     // Twin-indexed O(1) removal per entry.
@@ -466,7 +506,32 @@ impl Clone for Order {
 
 #[cfg(test)]
 mod tests {
+    use milp_core::index;
+
+    use crate::factor::arena::paired;
     use crate::{session, slot};
+
+    impl super::Entries {
+        pub(in crate::factor) fn twinned(
+            &self,
+            row: slot::Row,
+            position: slot::Position,
+        ) -> [Vec<(usize, u64, u32)>; 2] {
+            fn line<I: index::Key, K: index::Key>(
+                lines: &paired::Paired<I, K, f64>,
+                at: I,
+            ) -> Vec<(usize, u64, u32)> {
+                let (_, values) = lines.line(at).unwrap();
+                let twins = (0..).map_while(|slot| lines.key_twin_at(at, slot));
+                values
+                    .iter()
+                    .zip(twins)
+                    .map(|(value, (key, twin))| (key.slot(), value.to_bits(), twin))
+                    .collect()
+            }
+            [line(&self.rows, row), line(&self.columns, position)]
+        }
+    }
 
     impl super::Order {
         pub(in crate::factor) fn pivots(

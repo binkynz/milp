@@ -51,11 +51,7 @@ impl super::Upper {
                     let neg_solved = -solved;
                     let (positions, values) = rows_view.line(pivot.row.slot()).ok_or(missing)?;
                     touched += 1 + positions.len() as u64;
-                    for (&after, &entry) in positions.iter().zip(values) {
-                        if let Some(dst) = w_values.get_mut(after.slot()) {
-                            *dst += entry * neg_solved;
-                        }
-                    }
+                    scatter_scaled(positions, values, neg_solved, w_values);
                 }
                 z.finish_dense_only_tidy(dense_count);
                 let z_len = z.values().len();
@@ -263,12 +259,33 @@ impl super::Upper {
             let neg_solved = -solved;
             let (positions, values) = rows_view.line(row_slot).ok_or(missing)?;
             touched += 1 + positions.len() as u64;
-            for (&after, &entry) in positions.iter().zip(values) {
-                if let Some(dst) = w_values.get_mut(after.slot()) {
-                    *dst += entry * neg_solved;
-                }
-            }
+            scatter_scaled(positions, values, neg_solved, w_values);
         }
         Ok(touched)
+    }
+}
+
+#[inline]
+fn scatter_scaled(positions: &[slot::Position], values: &[f64], scale: f64, dst: &mut [f64]) {
+    let (p_chunks, p_rem) = positions.as_chunks::<4>();
+    let (v_chunks, v_rem) = values.as_chunks::<4>();
+    for (&[p0, p1, p2, p3], &[v0, v1, v2, v3]) in p_chunks.iter().zip(v_chunks) {
+        if let Some(slot) = dst.get_mut(p0.slot()) {
+            *slot += v0 * scale;
+        }
+        if let Some(slot) = dst.get_mut(p1.slot()) {
+            *slot += v1 * scale;
+        }
+        if let Some(slot) = dst.get_mut(p2.slot()) {
+            *slot += v2 * scale;
+        }
+        if let Some(slot) = dst.get_mut(p3.slot()) {
+            *slot += v3 * scale;
+        }
+    }
+    for (&p, &v) in p_rem.iter().zip(v_rem) {
+        if let Some(slot) = dst.get_mut(p.slot()) {
+            *slot += v * scale;
+        }
     }
 }
