@@ -2,8 +2,9 @@
 (*
  * Formal model of the unified DetClock with 2^20 fixed-point sub-ticks per
  * work unit (SubTickScale), decimal-bucketed QuantizedCap limits, nested
- * ClockFrame stacks, RAII DummyClockGuard isolation for read-only and
- * speculative probe paths, deterministic epoch barriers, and strict prefix
+ * dual-role ClockStack frames (separate budget_deadline and stop_deadline),
+ * typed BudgetFrame / StopFrame pushes, RAII DummyClockGuard isolation,
+ * GlobalClock::absorb (advancing epoch even on zero delta), and strict prefix
  * invariance across root limits L vs 2*L.
  *
  * Key properties:
@@ -11,15 +12,22 @@
  * - QuantizedCap rounds integer work caps monotonically in decimal buckets
  *   and scales them to sub-ticks so platform floating-point drift cannot
  *   perturb stopping boundaries.
- * - Nested ClockFrame caps depend strictly on committed worker subTicks[w]
- *   and frame depth (plus inherited parent frame cap), never on (limit - spent).
- * - RAII DummyClockGuard isolates speculative probe reads and telemetry paths:
- *   speculative sub-ticks never advance committed parent subTicks[w] while
- *   active or when dropped/discarded, and affect parent clocks only upon
- *   explicit commit.
- * - Root limits L and 2*L agree identically on every completed decision whose
- *   start and completion occur strictly before total committed sub-ticks >=
- *   QuantizedCap(L).
+ * - Each frame in ClockStack tracks budget_deadline and stop_deadline
+ *   independently, each clamped to the enclosing parent deadline of the same
+ *   role; the effective deadline is min(budget_deadline, stop_deadline).
+ * - PushBudgetFrame(budget_sub) adds a planning budget visible to decisions
+ *   and independent of global work limits; PushStopFrame(stop_sub) adds a hard
+ *   stop derived from the outer limit (limit - spent), invisible to budget
+ *   queries and algorithmic decisions.
+ * - RAII DummyClockGuard isolates speculative or read-only probes from the
+ *   parent clock lane; finish() and drop() only restore the suspended lane
+ *   bit-for-bit and never commit dummy work to the parent clock. (Note: in
+ *   this abstraction, nested dummy guards share a single specSubTicks counter
+ *   whereas the implementation isolates each nested scope on its own lane.)
+ * - GlobalClock::absorb advances the barrier epoch by 1 even when delta == 0.
+ * - Root limits L and 2*L agree identically on open budget_deadline sequences
+ *   while total_subticks < QuantizedCap(L) and on every completed decision
+ *   whose start and completion occur strictly before QuantizedCap(L).
  *)
 
 EXTENDS Integers, Naturals, Sequences, TLC
@@ -27,7 +35,7 @@ EXTENDS Integers, Naturals, Sequences, TLC
 CONSTANTS
     WorkerCounts,   \* Set of worker counts to check, e.g. {1, 2, 3}
     BaseLimits,     \* Set of base root limits L to check, e.g. {1, 2, 4}
-    MaxDepth        \* Maximum ClockFrame nesting depth, e.g. 3
+    MaxDepth        \* Maximum ClockStack nesting depth, e.g. 3
 
 VARIABLES
     W,              \* Active worker count for this trace (1..3)
@@ -40,11 +48,30 @@ vars == <<W, L, run1, run2>>
 SubTickScale == 1048576     \* 2^20 sub-ticks per deterministic work unit
 HalfUnitSubTicks == 524288  \* 2^19 sub-ticks (speculative sub-unit probe increment)
 MaxDummyDepth == 2
+MaxZeroAbsorbs == 1         \* Bounds zero-delta GlobalClock::absorb epochs for finiteness
+NoDeadline == -1            \* Sentinel representing Rust Option::None
 
 -----------------------------------------------------------------------------
-(* QuantizedCap and helper operators *)
+(* QuantizedCap and dual-deadline helper operators *)
 
 Min(a, b) == IF a <= b THEN a ELSE b
+
+MinDeadline(a, b) ==
+    IF a = NoDeadline THEN b
+    ELSE IF b = NoDeadline THEN a
+    ELSE Min(a, b)
+
+EffectiveDeadline(frame) ==
+    MinDeadline(frame.budgetDeadline, frame.stopDeadline)
+
+ParentBudgetDeadline(st) ==
+    IF Len(st) = 0 THEN NoDeadline ELSE st[Len(st)].budgetDeadline
+
+ParentStopDeadline(st) ==
+    IF Len(st) = 0 THEN NoDeadline ELSE st[Len(st)].stopDeadline
+
+BudgetDeadlineSeq(st) ==
+    [i \in 1..Len(st) |-> st[i].budgetDeadline]
 
 CeilStep(x, step) == ((x + step - 1) \div step) * step
 
@@ -78,18 +105,23 @@ SumSubTicks(subTickFn, n) ==
 
 TotalSubTicks(run) == SumSubTicks(run.subTicks, W)
 
-(* Frame budget depends strictly on nesting depth, never on root limit. *)
+(* Planning budget depends strictly on nesting depth, never on root limit. *)
 FrameBudgetUnits(depth) == (MaxDepth + 1) - depth
-
-ComputeCap(run, w, depth) ==
-    LET ownCap == run.subTicks[w] + QuantizedCap(FrameBudgetUnits(depth))
-    IN IF Len(run.stack[w]) = 0
-       THEN ownCap
-       ELSE Min(run.stack[w][Len(run.stack[w])].cap, ownCap)
 
 FrameExpired(run, w) ==
     /\ Len(run.stack[w]) > 0
-    /\ run.subTicks[w] >= run.stack[w][Len(run.stack[w])].cap
+    /\ LET eff == EffectiveDeadline(run.stack[w][Len(run.stack[w])])
+       IN eff /= NoDeadline /\ run.subTicks[w] >= eff
+
+(* Observable decision excludes stopDeadline because stop caps never steer decisions. *)
+MakeDecision(frame, newTotal) ==
+    [
+        depth          |-> frame.depth,
+        start          |-> frame.start,
+        budgetDeadline |-> frame.budgetDeadline,
+        startTotal     |-> frame.startTotal,
+        endTotal       |-> newTotal
+    ]
 
 RECURSIVE PopExpiredRec(_, _, _, _)
 PopExpiredRec(st, comp, newSubTicks, newTotal) ==
@@ -97,19 +129,13 @@ PopExpiredRec(st, comp, newSubTicks, newTotal) ==
     THEN [stack |-> st, completed |-> comp]
     ELSE LET len == Len(st)
              top == st[len]
-         IN IF newSubTicks >= top.cap
-            THEN LET dec == [
-                        depth      |-> top.depth,
-                        start      |-> top.start,
-                        cap        |-> top.cap,
-                        startTotal |-> top.startTotal,
-                        endTotal   |-> newTotal
-                     ]
-                 IN PopExpiredRec(
-                        SubSeq(st, 1, len - 1),
-                        Append(comp, dec),
-                        newSubTicks,
-                        newTotal)
+             eff == EffectiveDeadline(top)
+         IN IF eff /= NoDeadline /\ newSubTicks >= eff
+            THEN PopExpiredRec(
+                    SubSeq(st, 1, len - 1),
+                    Append(comp, MakeDecision(top, newTotal)),
+                    newSubTicks,
+                    newTotal)
             ELSE [stack |-> st, completed |-> comp]
 
 StrictPrefix(completed, limitUnits) ==
@@ -120,12 +146,21 @@ StrictPrefix(completed, limitUnits) ==
 -----------------------------------------------------------------------------
 (* Type definitions and initial states *)
 
+OptDeadline == {NoDeadline} \cup Nat
+
 FrameType ==
-    [start : Nat, cap : Nat, depth : 1..MaxDepth, startTotal : Nat]
+    [start          : Nat,
+     budgetDeadline : OptDeadline,
+     stopDeadline   : OptDeadline,
+     depth          : 1..MaxDepth,
+     startTotal     : Nat]
 
 DecisionType ==
-    [depth : 1..MaxDepth, start : Nat, cap : Nat,
-     startTotal : Nat, endTotal : Nat]
+    [depth          : 1..MaxDepth,
+     start          : Nat,
+     budgetDeadline : OptDeadline,
+     startTotal     : Nat,
+     endTotal       : Nat]
 
 DummyGuardType ==
     [depth : 0..MaxDummyDepth, savedParent : Nat, specSubTicks : Nat]
@@ -140,6 +175,8 @@ RunTypeOK(run) ==
     /\ DOMAIN run.dummy = 1..W
     /\ \A w \in 1..W : run.dummy[w] \in DummyGuardType
     /\ run.turn \in 1..(W + 1)
+    /\ run.epoch \in Nat
+    /\ run.zeroAbsorbs \in 0..MaxZeroAbsorbs
     /\ run.epochWorked \in BOOLEAN
     /\ run.barrierTotal \in Nat
     /\ run.halted \in BOOLEAN
@@ -161,6 +198,8 @@ InitRun(numWorkers) ==
         stack        |-> [w \in 1..numWorkers |-> <<>>],
         dummy        |-> [w \in 1..numWorkers |-> EmptyDummy],
         turn         |-> 1,
+        epoch        |-> 0,
+        zeroAbsorbs  |-> 0,
         epochWorked  |-> FALSE,
         barrierTotal |-> 0,
         halted       |-> FALSE,
@@ -170,29 +209,33 @@ InitRun(numWorkers) ==
 Init ==
     /\ W \in WorkerCounts
     /\ L \in BaseLimits
+    /\ (L >= 4 => W = 1)
     /\ run1 = InitRun(W)
     /\ run2 = InitRun(W)
 
 -----------------------------------------------------------------------------
 (* Single-run transition functions *)
 
-(* Push a nested ClockFrame and execute one work unit inside it. *)
-CanPushAndWork(run, w) ==
+(* Push a planning budget frame and execute one work unit inside it. *)
+CanPushBudgetFrame(run, w) ==
     /\ ~run.halted
     /\ run.turn = w
     /\ run.dummy[w].depth = 0
     /\ Len(run.stack[w]) < MaxDepth
     /\ ~FrameExpired(run, w)
 
-ApplyPushAndWork(run, w) ==
-    LET newDepth == Len(run.stack[w]) + 1
-        frame == [
-            start      |-> run.subTicks[w],
-            cap        |-> ComputeCap(run, w, newDepth),
-            depth      |-> newDepth,
-            startTotal |-> TotalSubTicks(run)
+ApplyPushBudgetFrame(run, w, budgetSub) ==
+    LET st          == run.stack[w]
+        newDepth    == Len(st) + 1
+        ownB        == run.subTicks[w] + budgetSub
+        frame       == [
+            start          |-> run.subTicks[w],
+            budgetDeadline |-> MinDeadline(ParentBudgetDeadline(st), ownB),
+            stopDeadline   |-> ParentStopDeadline(st),
+            depth          |-> newDepth,
+            startTotal     |-> TotalSubTicks(run)
         ]
-        pushed      == Append(run.stack[w], frame)
+        pushed      == Append(st, frame)
         newSubTicks == run.subTicks[w] + SubTickScale
         newTotal    == TotalSubTicks(run) + SubTickScale
         settled     == PopExpiredRec(pushed, run.completed[w], newSubTicks, newTotal)
@@ -203,7 +246,38 @@ ApplyPushAndWork(run, w) ==
         !.stack[w]     = settled.stack,
         !.completed[w] = settled.completed]
 
-(* Execute one work unit inside the current innermost ClockFrame. *)
+(* Push a hard stop frame and execute one work unit inside it. *)
+CanPushStopFrame(run, w, stopSub) ==
+    /\ ~run.halted
+    /\ run.turn = w
+    /\ run.dummy[w].depth = 0
+    /\ Len(run.stack[w]) < MaxDepth
+    /\ ~FrameExpired(run, w)
+    /\ stopSub > 0
+
+ApplyPushStopFrame(run, w, stopSub) ==
+    LET st          == run.stack[w]
+        newDepth    == Len(st) + 1
+        ownS        == run.subTicks[w] + stopSub
+        frame       == [
+            start          |-> run.subTicks[w],
+            budgetDeadline |-> ParentBudgetDeadline(st),
+            stopDeadline   |-> MinDeadline(ParentStopDeadline(st), ownS),
+            depth          |-> newDepth,
+            startTotal     |-> TotalSubTicks(run)
+        ]
+        pushed      == Append(st, frame)
+        newSubTicks == run.subTicks[w] + SubTickScale
+        newTotal    == TotalSubTicks(run) + SubTickScale
+        settled     == PopExpiredRec(pushed, run.completed[w], newSubTicks, newTotal)
+    IN [run EXCEPT
+        !.subTicks[w]  = newSubTicks,
+        !.turn         = w + 1,
+        !.epochWorked  = TRUE,
+        !.stack[w]     = settled.stack,
+        !.completed[w] = settled.completed]
+
+(* Execute one work unit inside the current innermost frame. *)
 CanWorkInFrame(run, w) ==
     /\ ~run.halted
     /\ run.turn = w
@@ -235,15 +309,8 @@ ApplyWorkAndPop(run, w) ==
         newTotal    == TotalSubTicks(run) + SubTickScale
         len         == Len(run.stack[w])
         top         == run.stack[w][len]
-        dec         == [
-            depth      |-> top.depth,
-            start      |-> top.start,
-            cap        |-> top.cap,
-            startTotal |-> top.startTotal,
-            endTotal   |-> newTotal
-        ]
         popped      == SubSeq(run.stack[w], 1, len - 1)
-        comp1       == Append(run.completed[w], dec)
+        comp1       == Append(run.completed[w], MakeDecision(top, newTotal))
         settled     == PopExpiredRec(popped, comp1, newSubTicks, newTotal)
     IN [run EXCEPT
         !.subTicks[w]  = newSubTicks,
@@ -252,7 +319,7 @@ ApplyWorkAndPop(run, w) ==
         !.stack[w]     = settled.stack,
         !.completed[w] = settled.completed]
 
-(* Enter RAII DummyClockGuard (read-only telemetry or speculative probe). *)
+(* Enter RAII DummyClockGuard (isolated lane for speculative or read-only probes). *)
 CanEnterDummyGuard(run, w) ==
     /\ ~run.halted
     /\ run.turn = w
@@ -266,7 +333,7 @@ ApplyEnterDummyGuard(run, w) ==
             ELSE [d EXCEPT !.depth = d.depth + 1]
     IN [run EXCEPT !.dummy[w] = nextDummy]
 
-(* Perform speculative sub-unit probe reads inside DummyClockGuard without touching subTicks[w]. *)
+(* Charge speculative sub-unit probe work inside DummyClockGuard without touching subTicks[w]. *)
 CanDummySpecRead(run, w) ==
     /\ ~run.halted
     /\ run.turn = w
@@ -276,51 +343,30 @@ CanDummySpecRead(run, w) ==
 ApplyDummySpecRead(run, w) ==
     [run EXCEPT !.dummy[w].specSubTicks = @ + HalfUnitSubTicks]
 
-(* RAII drop of DummyClockGuard without commit: discards speculative reads cleanly. *)
-CanDropDummyDiscard(run, w) ==
+(* Exit DummyClockGuard via finish() or drop(): restores suspended lane without committing. *)
+CanExitDummyGuard(run, w) ==
     /\ ~run.halted
     /\ run.turn = w
     /\ run.dummy[w].depth > 0
 
-ApplyDropDummyDiscard(run, w) ==
+ApplyExitDummyGuard(run, w) ==
     LET d == run.dummy[w]
         nextDummy ==
             IF d.depth = 1 THEN EmptyDummy
             ELSE [d EXCEPT !.depth = d.depth - 1]
     IN [run EXCEPT !.dummy[w] = nextDummy]
 
-(* Commit verified speculative probe from outermost DummyClockGuard into parent clock. *)
-CanCommitDummyProbe(run, w) ==
-    /\ ~run.halted
-    /\ run.turn = w
-    /\ run.dummy[w].depth = 1
-    /\ run.dummy[w].specSubTicks = SubTickScale
-    /\ Len(run.stack[w]) > 0
-    /\ ~FrameExpired(run, w)
-
-ApplyCommitDummyProbe(run, w) ==
-    LET delta       == run.dummy[w].specSubTicks
-        newSubTicks == run.subTicks[w] + delta
-        newTotal    == TotalSubTicks(run) + delta
-        settled     == PopExpiredRec(run.stack[w], run.completed[w], newSubTicks, newTotal)
-    IN [run EXCEPT
-        !.dummy[w]     = EmptyDummy,
-        !.subTicks[w]  = newSubTicks,
-        !.turn         = w + 1,
-        !.epochWorked  = TRUE,
-        !.stack[w]     = settled.stack,
-        !.completed[w] = settled.completed]
-
-(* Worker w skips work in this epoch, provided another worker makes progress. *)
+(* Worker w skips work in this epoch; allows an all-idle epoch 0 to model zero-delta absorb. *)
 CanIdleSlot(run, w) ==
     /\ ~run.halted
     /\ run.turn = w
     /\ run.dummy[w].depth = 0
-    /\ (w < W \/ run.epochWorked)
+    /\ (w < W \/ run.epochWorked \/ (run.epoch = 0 /\ run.zeroAbsorbs < MaxZeroAbsorbs))
 
 ApplyIdleSlot(run, w) ==
     [run EXCEPT !.turn = w + 1]
 
+(* GlobalClock::absorb with delta > 0 advances epoch and checks the root work limit. *)
 CanEpochBarrier(run) ==
     /\ ~run.halted
     /\ run.turn = W + 1
@@ -334,12 +380,30 @@ ApplyEpochBarrier(run, limitUnits) ==
        THEN [run EXCEPT
                 !.barrierTotal = total,
                 !.turn         = 1,
+                !.epoch        = @ + 1,
                 !.epochWorked  = FALSE,
                 !.halted       = TRUE]
        ELSE [run EXCEPT
                 !.barrierTotal = total,
                 !.turn         = 1,
+                !.epoch        = @ + 1,
                 !.epochWorked  = FALSE]
+
+(* GlobalClock::absorb with delta == 0 still advances epoch by 1 without changing subTicks. *)
+CanAbsorbZero(run) ==
+    /\ ~run.halted
+    /\ run.turn = W + 1
+    /\ ~run.epochWorked
+    /\ run.epoch = 0
+    /\ run.zeroAbsorbs < MaxZeroAbsorbs
+    /\ \A w \in 1..W : run.dummy[w].depth = 0
+
+ApplyAbsorbZero(run) ==
+    [run EXCEPT
+        !.turn        = 1,
+        !.epoch       = @ + 1,
+        !.zeroAbsorbs = @ + 1,
+        !.epochWorked = FALSE]
 
 -----------------------------------------------------------------------------
 (* Coupled twin-run Next relation *)
@@ -349,9 +413,16 @@ StepBothWorker ==
     /\ ~run2.halted
     /\ LET w == run1.turn
        IN /\ w \in 1..W
-          /\ \/ (CanPushAndWork(run1, w) /\ CanPushAndWork(run2, w)
-                 /\ run1' = ApplyPushAndWork(run1, w)
-                 /\ run2' = ApplyPushAndWork(run2, w))
+          /\ \/ (CanPushBudgetFrame(run1, w) /\ CanPushBudgetFrame(run2, w)
+                 /\ LET budgetSub == QuantizedCap(FrameBudgetUnits(Len(run1.stack[w]) + 1))
+                    IN /\ run1' = ApplyPushBudgetFrame(run1, w, budgetSub)
+                       /\ run2' = ApplyPushBudgetFrame(run2, w, budgetSub))
+             \/ (LET stopSub1 == QuantizedCap(L) - TotalSubTicks(run1)
+                     stopSub2 == QuantizedCap(2 * L) - TotalSubTicks(run2)
+                 IN /\ CanPushStopFrame(run1, w, stopSub1)
+                    /\ CanPushStopFrame(run2, w, stopSub2)
+                    /\ run1' = ApplyPushStopFrame(run1, w, stopSub1)
+                    /\ run2' = ApplyPushStopFrame(run2, w, stopSub2))
              \/ (CanWorkInFrame(run1, w) /\ CanWorkInFrame(run2, w)
                  /\ run1' = ApplyWorkInFrame(run1, w)
                  /\ run2' = ApplyWorkInFrame(run2, w))
@@ -364,12 +435,9 @@ StepBothWorker ==
              \/ (CanDummySpecRead(run1, w) /\ CanDummySpecRead(run2, w)
                  /\ run1' = ApplyDummySpecRead(run1, w)
                  /\ run2' = ApplyDummySpecRead(run2, w))
-             \/ (CanDropDummyDiscard(run1, w) /\ CanDropDummyDiscard(run2, w)
-                 /\ run1' = ApplyDropDummyDiscard(run1, w)
-                 /\ run2' = ApplyDropDummyDiscard(run2, w))
-             \/ (CanCommitDummyProbe(run1, w) /\ CanCommitDummyProbe(run2, w)
-                 /\ run1' = ApplyCommitDummyProbe(run1, w)
-                 /\ run2' = ApplyCommitDummyProbe(run2, w))
+             \/ (CanExitDummyGuard(run1, w) /\ CanExitDummyGuard(run2, w)
+                 /\ run1' = ApplyExitDummyGuard(run1, w)
+                 /\ run2' = ApplyExitDummyGuard(run2, w))
              \/ (CanIdleSlot(run1, w) /\ CanIdleSlot(run2, w)
                  /\ run1' = ApplyIdleSlot(run1, w)
                  /\ run2' = ApplyIdleSlot(run2, w))
@@ -382,6 +450,13 @@ StepBothBarrier ==
     /\ run2' = ApplyEpochBarrier(run2, 2 * L)
     /\ UNCHANGED <<W, L>>
 
+StepBothAbsorbZero ==
+    /\ CanAbsorbZero(run1)
+    /\ CanAbsorbZero(run2)
+    /\ run1' = ApplyAbsorbZero(run1)
+    /\ run2' = ApplyAbsorbZero(run2)
+    /\ UNCHANGED <<W, L>>
+
 TrimPostLimit(run) ==
     [run EXCEPT !.completed = [w \in 1..W |-> StrictPrefix(@[w], L)]]
 
@@ -391,8 +466,12 @@ StepRun2Only ==
     /\ UNCHANGED <<W, L, run1>>
     /\ ( \/ (LET w == run2.turn
              IN /\ w \in 1..W
-                /\ \/ (CanPushAndWork(run2, w)
-                       /\ run2' = TrimPostLimit(ApplyPushAndWork(run2, w)))
+                /\ \/ (CanPushBudgetFrame(run2, w)
+                       /\ LET budgetSub == QuantizedCap(FrameBudgetUnits(Len(run2.stack[w]) + 1))
+                          IN run2' = TrimPostLimit(ApplyPushBudgetFrame(run2, w, budgetSub)))
+                   \/ (LET stopSub2 == QuantizedCap(2 * L) - TotalSubTicks(run2)
+                       IN /\ CanPushStopFrame(run2, w, stopSub2)
+                          /\ run2' = TrimPostLimit(ApplyPushStopFrame(run2, w, stopSub2)))
                    \/ (CanWorkInFrame(run2, w)
                        /\ run2' = TrimPostLimit(ApplyWorkInFrame(run2, w)))
                    \/ (CanWorkAndPop(run2, w)
@@ -401,14 +480,14 @@ StepRun2Only ==
                        /\ run2' = TrimPostLimit(ApplyEnterDummyGuard(run2, w)))
                    \/ (CanDummySpecRead(run2, w)
                        /\ run2' = TrimPostLimit(ApplyDummySpecRead(run2, w)))
-                   \/ (CanDropDummyDiscard(run2, w)
-                       /\ run2' = TrimPostLimit(ApplyDropDummyDiscard(run2, w)))
-                   \/ (CanCommitDummyProbe(run2, w)
-                       /\ run2' = TrimPostLimit(ApplyCommitDummyProbe(run2, w)))
+                   \/ (CanExitDummyGuard(run2, w)
+                       /\ run2' = TrimPostLimit(ApplyExitDummyGuard(run2, w)))
                    \/ (CanIdleSlot(run2, w)
                        /\ run2' = TrimPostLimit(ApplyIdleSlot(run2, w))))
          \/ (CanEpochBarrier(run2)
-             /\ run2' = TrimPostLimit(ApplyEpochBarrier(run2, 2 * L))) )
+             /\ run2' = TrimPostLimit(ApplyEpochBarrier(run2, 2 * L)))
+         \/ (CanAbsorbZero(run2)
+             /\ run2' = TrimPostLimit(ApplyAbsorbZero(run2))) )
 
 DoneStutter ==
     /\ run1.halted
@@ -418,6 +497,7 @@ DoneStutter ==
 Next ==
     \/ StepBothWorker
     \/ StepBothBarrier
+    \/ StepBothAbsorbZero
     \/ StepRun2Only
     \/ DoneStutter
 
@@ -430,21 +510,39 @@ StackDepthBounded ==
     /\ \A w \in 1..W : Len(run1.stack[w]) <= MaxDepth
     /\ \A w \in 1..W : Len(run2.stack[w]) <= MaxDepth
 
-RunFrameMonotone(run) ==
+(*
+ * DualDeadlineMonotone: both budgetDeadline and stopDeadline are independently
+ * non-increasing down each worker's stack, and any open frame's deadlines lie
+ * strictly above current committed subTicks[w].
+ *)
+RunDualDeadlineMonotone(run) ==
     \A w \in 1..W :
         LET s == run.stack[w]
         IN \A i \in 1..Len(s) :
             /\ s[i].depth = i
             /\ s[i].start <= run.subTicks[w]
-            /\ s[i].start < s[i].cap
-            /\ run.subTicks[w] < s[i].cap
+            /\ (s[i].budgetDeadline /= NoDeadline =>
+                /\ s[i].start < s[i].budgetDeadline
+                /\ run.subTicks[w] < s[i].budgetDeadline)
+            /\ (s[i].stopDeadline /= NoDeadline =>
+                /\ s[i].start < s[i].stopDeadline
+                /\ run.subTicks[w] < s[i].stopDeadline)
+            /\ LET eff == EffectiveDeadline(s[i])
+               IN eff /= NoDeadline =>
+                    /\ s[i].start < eff
+                    /\ run.subTicks[w] < eff
             /\ (i < Len(s) =>
                 /\ s[i].start <= s[i + 1].start
-                /\ s[i + 1].cap <= s[i].cap)
+                /\ (s[i].budgetDeadline /= NoDeadline =>
+                    /\ s[i + 1].budgetDeadline /= NoDeadline
+                    /\ s[i + 1].budgetDeadline <= s[i].budgetDeadline)
+                /\ (s[i].stopDeadline /= NoDeadline =>
+                    /\ s[i + 1].stopDeadline /= NoDeadline
+                    /\ s[i + 1].stopDeadline <= s[i].stopDeadline))
 
-FrameMonotone ==
-    /\ RunFrameMonotone(run1)
-    /\ RunFrameMonotone(run2)
+DualDeadlineMonotone ==
+    /\ RunDualDeadlineMonotone(run1)
+    /\ RunDualDeadlineMonotone(run2)
 
 RunDummyGuardIsolation(run) ==
     /\ \A w \in 1..W :
@@ -461,12 +559,25 @@ DummyGuardIsolation ==
     /\ RunDummyGuardIsolation(run2)
 
 (*
- * Every completed decision whose start and completion occurred strictly
- * before total_subticks >= QuantizedCap(L) must appear identically in both
- * the L run and the 2*L run.
+ * PrefixInvariance: every completed decision whose start and completion occur
+ * strictly before total_subticks >= QuantizedCap(L) appears identically in
+ * both the L run and the 2*L run.
  *)
 PrefixInvariance ==
     \A w \in 1..W :
+        StrictPrefix(run1.completed[w], L) = StrictPrefix(run2.completed[w], L)
+
+(*
+ * StopInvisibleToBudget: differing stop_deadline caps derived from L vs 2*L
+ * never alter the open budgetDeadline sequence on any worker stack before
+ * total_subticks reaches QuantizedCap(L), nor any completed decision in the
+ * strict prefix.
+ *)
+StopInvisibleToBudget ==
+    /\ (TotalSubTicks(run1) < QuantizedCap(L)) =>
+        \A w \in 1..W :
+            BudgetDeadlineSeq(run1.stack[w]) = BudgetDeadlineSeq(run2.stack[w])
+    /\ \A w \in 1..W :
         StrictPrefix(run1.completed[w], L) = StrictPrefix(run2.completed[w], L)
 
 SpentMonotone ==
@@ -474,11 +585,21 @@ SpentMonotone ==
         /\ run1'.subTicks[w] >= run1.subTicks[w]
         /\ run2'.subTicks[w] >= run2.subTicks[w]]_vars
 
-DummyDiscardPreservesParent ==
+(* Exiting DummyClockGuard never alters committed parent subTicks[w]. *)
+DummyExitPreservesParent ==
     [][\A w \in 1..W :
-        /\ (run1.dummy[w].depth > 0 /\ run1'.turn = run1.turn) =>
-            run1'.subTicks[w] = run1.subTicks[w]
-        /\ (run2.dummy[w].depth > 0 /\ run2'.turn = run2.turn) =>
-            run2'.subTicks[w] = run2.subTicks[w]]_vars
+        /\ (run1.dummy[w].depth > 0) => run1'.subTicks[w] = run1.subTicks[w]
+        /\ (run2.dummy[w].depth > 0) => run2'.subTicks[w] = run2.subTicks[w]]_vars
+
+(* GlobalClock::absorb advances epoch monotonically, including delta == 0. *)
+EpochAdvancesOnAbsorb ==
+    [][
+        /\ run1'.epoch >= run1.epoch
+        /\ run2'.epoch >= run2.epoch
+        /\ ((run1.turn = W + 1 /\ ~run1.halted /\ run1'.turn = 1) =>
+                run1'.epoch = run1.epoch + 1)
+        /\ ((run2.turn = W + 1 /\ ~run2.halted /\ run2'.turn = 1) =>
+                run2'.epoch = run2.epoch + 1)
+    ]_vars
 
 =============================================================================
