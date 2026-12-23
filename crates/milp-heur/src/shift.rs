@@ -333,7 +333,11 @@ pub(crate) fn run_shift_in_suite(
             record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
             break;
         }
-        if !has_continuous && (search_frame_expired || int_viols.is_none_or(|v| v > 0)) {
+        // The slice may end while a repaired point is still being improved: it stands as it is.
+        if !has_continuous
+            && inc_viol > 0
+            && (search_frame_expired || int_viols.is_none_or(|v| v > 0))
+        {
             continue;
         }
 
@@ -524,6 +528,43 @@ mod tests {
         let spent = frame.finish();
         assert!(res.is_none());
         assert!(spent <= 5_000, "tight budget overspent: {spent}");
+    }
+
+    /// The rounded LP point satisfies every row, so it is a solution however early the frame
+    /// ends inside the fixing pass that follows it.
+    #[test]
+    fn shift_keeps_a_feasible_point_when_the_frame_expires_mid_pass() {
+        let n = 400_usize;
+        let km = build_sparse_knapsack_shift(n);
+        let relaxed = space::Relaxed::new(vec![2.0; n]);
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut setup_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut setup_clk);
+        let run = |budget: u64| {
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let mut frame = clk.push_frame_sub_ticks(budget);
+            let cfg = super::ShiftConfig::default().with_frame_budget(Some(budget));
+            let found = run_shift(
+                &km,
+                Some(&st),
+                Some(&relaxed),
+                &lp_pol,
+                cfg,
+                None,
+                frame.clock_mut(),
+            )
+            .expect("run")
+            .is_some();
+            (found, frame.is_expired())
+        };
+        // 512 work units cover the setup and the start point, but not the fixing pass.
+        let runs: Vec<_> = (0..9)
+            .map(|k| run(clock::DetClock::work_units_to_sub_ticks(512_u64 << k)))
+            .collect();
+        assert_eq!(runs.first(), Some(&(true, true)), "{runs:?}");
+        assert!(runs.iter().all(|&(found, _)| found), "{runs:?}");
     }
 
     #[test]

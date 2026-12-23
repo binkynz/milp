@@ -7,6 +7,7 @@ use milp_model::lp_bridge::{basis, session};
 use milp_model::policy;
 
 use super::super::steering;
+use super::pauses;
 use crate::{self as search, root_cuts};
 
 pub(super) enum Pass1Outcome {
@@ -51,6 +52,7 @@ pub(super) fn run_opening_pass1(
     }
 
     let t0 = targets.det_clock.spent_sub_ticks();
+    let burst_start = targets.global_clock.cumulative_sub_ticks();
     let global_rem = search::remaining_work_sub_ticks(mip_policy, targets.global_clock);
     let burst_cap =
         if (par_pol.enabled.is_on() && effective_workers > 1) || best_incumbent.is_none() {
@@ -169,7 +171,24 @@ pub(super) fn run_opening_pass1(
             // Non-fatal warm-start hint; polish solve still proceeds if unapplied.
             let _ = targets.primary_lp.apply_pending_presolve_warm();
         }
-        let polish_cap = burst_cap.map(|cap| {
+        targets
+            .delta
+            .add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
+        targets
+            .delta
+            .add_phase_sub_ticks(metrics::Phase::RootLp, red_lp_spent);
+        targets.delta.node_lp_sub_ticks =
+            targets.delta.node_lp_sub_ticks.saturating_add(red_lp_spent);
+
+        let mut progress_pauses =
+            (par_pol.enabled.is_on() && effective_workers > 1 && best_incumbent.is_none())
+                .then(pauses::ProgressPauses::default);
+        let first_cap = if progress_pauses.is_some() {
+            Some(pauses::ProgressPauses::first_cap_sub_ticks())
+        } else {
+            burst_cap
+        };
+        let mut polish_cap = first_cap.map(|cap| {
             let rem = cap.saturating_sub(warm_spent);
             let floor = if warm_out.applied_warm {
                 policy::DetBudget::from_ticks(256).sub_ticks()
@@ -178,31 +197,65 @@ pub(super) fn run_opening_pass1(
             };
             rem.max(floor)
         });
-        let polish_req =
-            root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), polish_cap);
-        let t_polish = targets.det_clock.spent_sub_ticks();
-        let polish_rem = global_rem.map(|g| g.saturating_sub(warm_spent));
-        let out = search::with_optional_stop_frame(targets.det_clock, polish_rem, |active_clk| {
-            targets.primary_lp.solve(polish_req, cancel, active_clk)
-        })?;
-        targets.delta.lp_solves = targets.delta.lp_solves.saturating_add(1);
-        targets.delta.simplex_pivots = targets
-            .delta
-            .simplex_pivots
-            .saturating_add(targets.primary_lp.last_solve_pivots());
-        let lp_delta = targets.det_clock.spent_sub_ticks().saturating_sub(t_polish);
-        let root_lp_delta = lp_delta.saturating_add(red_lp_spent);
-        targets
-            .delta
-            .add_phase_sub_ticks(metrics::Phase::Presolve, warm_out.presolve_sub_ticks);
-        targets
-            .delta
-            .add_phase_sub_ticks(metrics::Phase::RootLp, root_lp_delta);
-        targets.delta.node_lp_sub_ticks = targets
-            .delta
-            .node_lp_sub_ticks
-            .saturating_add(root_lp_delta);
-        targets.global_clock.absorb(targets.det_clock);
+        let mut polish_rem = global_rem.map(|g| g.saturating_sub(warm_spent));
+        let out = loop {
+            let polish_req =
+                root_cuts::purge::root_lp_request(mip_policy, prob.constraints().len(), polish_cap);
+            let t_polish = targets.det_clock.spent_sub_ticks();
+            let out =
+                search::with_optional_stop_frame(targets.det_clock, polish_rem, |active_clk| {
+                    targets.primary_lp.solve(polish_req, cancel, active_clk)
+                })?;
+            targets.delta.lp_solves = targets.delta.lp_solves.saturating_add(1);
+            targets.delta.simplex_pivots = targets
+                .delta
+                .simplex_pivots
+                .saturating_add(targets.primary_lp.last_solve_pivots());
+            let lp_delta = targets.det_clock.spent_sub_ticks().saturating_sub(t_polish);
+            targets
+                .delta
+                .add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+            targets.delta.node_lp_sub_ticks =
+                targets.delta.node_lp_sub_ticks.saturating_add(lp_delta);
+            targets.global_clock.absorb(targets.det_clock);
+
+            let Some(pauses) = progress_pauses.as_mut() else {
+                break out;
+            };
+            let session::LpOutcome::Unsolved {
+                cause: milp_simplex::solve::Cause::Budget,
+                ref bound,
+            } = out
+            else {
+                break out;
+            };
+            if let Some(sb) = bound {
+                let lb = ctx.objective.bound_from_safe(sb.value());
+                super::update_dual_bound_if_improved(
+                    req_in,
+                    targets,
+                    &mut best_safe_bound,
+                    best_incumbent.as_ref(),
+                    lb,
+                    true,
+                );
+            }
+            if let clock::CheckOutcome::Stop(_) =
+                search::check_budget(mip_policy, targets.global_clock, cancel)
+            {
+                break out;
+            }
+            let burst_spent = targets
+                .global_clock
+                .cumulative_sub_ticks()
+                .saturating_sub(burst_start);
+            let Some(next_cap) = pauses.resume_sub_ticks(best_safe_bound.as_ref(), burst_spent)
+            else {
+                break out;
+            };
+            polish_cap = Some(next_cap);
+            polish_rem = search::remaining_work_sub_ticks(mip_policy, targets.global_clock);
+        };
         best_basis = Some(
             targets
                 .primary_lp

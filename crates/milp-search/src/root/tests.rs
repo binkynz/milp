@@ -1503,10 +1503,16 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
     let mut mb = builder::Builder::new();
     let origin =
         milp_core::problem::constraint::Origin::Model(milp_core::problem::constraint::Tag::new(0));
-    let vars: Vec<_> = (0..160).map(|_| mb.add_binary().expect("bin")).collect();
-    for g in 0..20_usize {
-        let terms: Vec<_> = (0..8)
-            .filter_map(|j| vars.get(g * 8 + j).copied().map(|v| (v, 1_i64)))
+    // Sized so Pass 0 finishes well below `limit_l` while the 4-worker parallel wave runs and stops.
+    let num_groups = 120_usize;
+    let group_size = 8_usize;
+    let num_vars = num_groups * group_size;
+    let vars: Vec<_> = (0..num_vars)
+        .map(|_| mb.add_binary().expect("bin"))
+        .collect();
+    for g in 0..num_groups {
+        let terms: Vec<_> = (0..group_size)
+            .filter_map(|j| vars.get(g * group_size + j).copied().map(|v| (v, 1_i64)))
             .collect();
         mb.add_linear_domain(terms, domain::Range::Equal(1), origin)
             .expect("assign");
@@ -1572,9 +1578,12 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
                 before_lp_fixings: Vec::new(),
                 lowered: std::sync::Arc::clone(&lowered),
                 final_root_node: Box::new(root_node),
-                final_primals: Some(vec![0.125; 160]),
+                final_primals: Some(vec![0.125; num_vars]),
                 root_basis: None,
-                root_lb: Some(number::Rational::new(20, 1).expect("rat")),
+                root_lb: Some(
+                    number::Rational::new(i128::try_from(num_groups).expect("small"), 1)
+                        .expect("rat"),
+                ),
                 root_rc_raw: None,
                 zero_root_flags: false,
                 root_heur_spent: 0,
@@ -1638,26 +1647,34 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
                 incumbent.as_ref().map(|i| &i.point.objective),
                 "adopted Stage 4 incumbent must match the last IncumbentAccepted event"
             );
-            if spent_l < wu(limit_l) {
-                let expected_mask = schedule::Stage4PassKind::Constructive.mask_bit();
-                assert!(
-                    matches!(
-                        susp.point,
-                        super::types::RootResumePoint::Stage4 {
-                            stage4_completed_mask,
-                            parallel_pass_done: false,
-                            ..
-                        } if stage4_completed_mask == expected_mask
-                    ),
-                    "resumable Stage 4 stopped via worker_stop must preserve only completed Pass 0 and keep parallel roles incomplete"
-                );
-            }
+            let p0_stamp = inc_l
+                .first()
+                .map(|(_, stamp)| *stamp)
+                .expect("Pass 0 must complete and emit an incumbent below limit_l");
+            assert!(
+                p0_stamp < wu(limit_l),
+                "Pass 0 must finish well below limit_l ({p0_stamp} >= {})",
+                wu(limit_l)
+            );
+            let expected_mask = schedule::Stage4PassKind::Constructive.mask_bit();
+            assert!(
+                matches!(
+                    susp.point,
+                    super::types::RootResumePoint::Stage4 {
+                        stage4_completed_mask,
+                        parallel_pass_done: false,
+                        stage_used,
+                        ..
+                    } if stage4_completed_mask == expected_mask && stage_used > p0_stamp
+                ),
+                "resumable Stage 4 stopped during the 4-worker wave must preserve only completed Pass 0, advance stage_used past Pass 0, and keep parallel roles incomplete"
+            );
         }
         _ => {
             panic!("tight limit in 4-worker Stage 4 must stop with WorkLimit")
         }
     }
-    let max_allowed = wu(limit_l).saturating_add(wu(4_096));
+    let max_allowed = wu(limit_l).saturating_add(wu(limit_l));
     assert!(
         spent_l <= max_allowed,
         "4-worker Stage 4 overran budget: spent {spent_l} > {max_allowed}"
@@ -1665,6 +1682,10 @@ fn parallel_stage4_four_workers_respect_per_worker_stop_frames_without_overrun()
     assert!(
         inc_2l.starts_with(&inc_l),
         "Stage 4 L incumbent timestamps must be an exact prefix of 2*L"
+    );
+    assert!(
+        inc_2l.len() > inc_l.len(),
+        "2*L must make progress beyond L so prefix determinism covers the parallel wave"
     );
 }
 

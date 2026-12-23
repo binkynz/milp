@@ -9,6 +9,7 @@ use crate as search;
 
 mod pass1;
 mod pass2;
+mod pauses;
 
 #[cfg(test)]
 mod tests;

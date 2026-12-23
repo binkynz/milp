@@ -110,7 +110,13 @@ pub(super) fn run_parallel_rounds(
                 global_rem,
             },
             run_worker,
-            |w: &root_tasks::RootTaskOutput| (w.worker_id, w.stopped_by_stop_frame),
+            |w: &root_tasks::RootTaskOutput| {
+                (
+                    w.worker_id,
+                    w.clock_delta.sub_ticks(),
+                    w.stopped_by_stop_frame,
+                )
+            },
             |w| Ok(round.absorb(w)),
         )?;
         let (aux_settlement, infeasible) = (round.aux, round.infeasible);

@@ -28,13 +28,14 @@ pub(crate) enum WaveStep {
 /// order up to and including the first stopped one. Returns `true` when all were settled
 /// without a stop.
 ///
-/// Whenever a worker stops at a wave stop cap strictly smaller than the serial remaining budget
-/// left by the unstopped prefix ahead of it, that stopped attempt (and every worker after it in
-/// the wave) is dropped and the worker is re-run alone with the exact remaining budget.
+/// `info` reports each output's id, spent work, and whether a stop cap ended it. A wave plans stop
+/// caps before the work of the workers ahead is known. A worker that stopped under a cap other
+/// than the budget really left to it, or that spent more than that budget, is dropped with every
+/// worker after it in the wave and re-run alone with the exact remaining budget.
 pub(crate) fn run_waves<T, F>(
     spec: WaveSpec<'_>,
     run_worker: Arc<F>,
-    info: impl Fn(&T) -> (clock::WorkerId, bool),
+    info: impl Fn(&T) -> (clock::WorkerId, u64, bool),
     mut settle: impl FnMut(T) -> Result<WaveStep, search::SearchError>,
 ) -> Result<bool, search::SearchError>
 where
@@ -81,20 +82,19 @@ where
         }
         outputs.sort_by_key(|w| info(w).0);
         for w in outputs {
-            let (wid, stopped) = info(&w);
+            let (wid, spent, stopped) = info(&w);
             let stop_cap = wid
                 .index()
                 .checked_sub(first)
                 .and_then(|slot_idx| wave.get(slot_idx))
                 .copied()
                 .flatten();
-            if stopped
-                && let (Some(actual_rem), Some(cap)) = (wave_rem, stop_cap)
-                && actual_rem > cap
+            if let (Some(actual_rem), Some(cap)) = (wave_rem, stop_cap)
+                && cap != actual_rem
+                && (stopped || spent > actual_rem)
             {
-                // Earlier workers finished below their planned caps, so this worker's wave stop
-                // cap was strictly smaller than the serial remaining budget. Drop this stopped
-                // attempt and re-run it alone with the exact remaining budget.
+                // The workers ahead spent more or less than planned, so this cap was not the
+                // serial remaining budget and the attempt ended early or ran past the limit.
                 retry_lone = true;
                 break;
             }
@@ -111,4 +111,55 @@ where
     }
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::{clock, exec};
+
+    /// Settled `(worker, spent, stopped)` outputs of two workers of 10 units each planned, where
+    /// settling worker 0 costs `settle_cost` more.
+    fn settled_outputs(limit: u64, settle_cost: u64) -> (Vec<(usize, u64, bool)>, bool) {
+        let workers = exec::WorkerCount::new(2).expect("worker count");
+        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers)).expect("pool");
+        let execution = exec::Execution::Pool { pool, workers };
+        let mut rem = limit;
+        let mut settled = Vec::new();
+        let all_ran = super::run_waves(
+            super::WaveSpec {
+                execution: &execution,
+                cancel: None,
+                planned_caps: &[10, 10],
+                global_rem: Some(limit),
+            },
+            Arc::new(|wid: clock::WorkerId, stop_cap: Option<u64>| {
+                let spent = stop_cap.map_or(10, |cap| cap.min(10));
+                Ok((wid, spent, spent < 10))
+            }),
+            |w| *w,
+            |(wid, spent, stopped)| {
+                let extra = if wid.index() == 0 { settle_cost } else { 0 };
+                rem = rem.saturating_sub(spent.saturating_add(extra));
+                settled.push((wid.index(), spent, stopped));
+                Ok(super::WaveStep::Continue(Some(rem)))
+            },
+        )
+        .expect("waves run");
+        (settled, all_ran)
+    }
+
+    #[test]
+    fn worker_that_outran_the_budget_left_to_it_is_rerun_within_that_budget() {
+        // Both plans fit into 20, but settling worker 0 leaves worker 1 only 5 of its 10.
+        assert_eq!(
+            settled_outputs(20, 5),
+            (vec![(0, 10, false), (1, 5, true)], false)
+        );
+        // With enough left behind worker 0, the first attempt stands.
+        let whole = vec![(0, 10, false), (1, 10, false)];
+        assert_eq!(settled_outputs(20, 0), (whole.clone(), true));
+        assert_eq!(settled_outputs(40, 5), (whole, true));
+    }
 }

@@ -431,10 +431,7 @@ where
             global_rem,
         },
         run_worker,
-        |w| {
-            let (wid, _, stopped) = info(w);
-            (wid, stopped)
-        },
+        &info,
         |w| {
             wave_rem = wave_rem.map(|rem| rem.saturating_sub(info(&w).1));
             outputs.push(w);

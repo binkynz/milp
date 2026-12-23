@@ -141,7 +141,8 @@ pub(crate) fn verify_full_i64_point_at(
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     if vals.len() != km.num_cols()
-        || count_violations_inner(km, vals, RowScope::FullPoint, true, clock) != Some(0)
+        || count_violations_inner(km, vals, RowScope::FullPoint, true, OnExpiry::Abort, clock)
+            != Some(0)
     {
         return Ok(None);
     }
@@ -166,7 +167,31 @@ pub fn pure_integer_rows_satisfied(
     vals: &[i64],
     clock: &mut clock::DetClock,
 ) -> bool {
-    count_violations_inner(km, vals, RowScope::IntegerOnly, true, clock) == Some(0)
+    count_violations_inner(
+        km,
+        vals,
+        RowScope::IntegerOnly,
+        true,
+        OnExpiry::Abort,
+        clock,
+    ) == Some(0)
+}
+
+/// [`pure_integer_rows_satisfied`] for a point a rule already holds: the scan also finishes on
+/// an expired frame, so a point reached with the last of the budget is not lost.
+pub(crate) fn found_point_satisfies_integer_rows(
+    km: &model::Model,
+    vals: &[i64],
+    clock: &mut clock::DetClock,
+) -> bool {
+    count_violations_inner(
+        km,
+        vals,
+        RowScope::IntegerOnly,
+        true,
+        OnExpiry::Finish,
+        clock,
+    ) == Some(0)
 }
 
 /// Counts exact integer-only constraint violations on `vals`, returning `None`
@@ -177,7 +202,14 @@ pub(crate) fn count_pure_int_violations_metered(
     vals: &[i64],
     clock: &mut clock::DetClock,
 ) -> Option<usize> {
-    count_violations_inner(km, vals, RowScope::IntegerOnly, false, clock)
+    count_violations_inner(
+        km,
+        vals,
+        RowScope::IntegerOnly,
+        false,
+        OnExpiry::Abort,
+        clock,
+    )
 }
 
 fn flush_scan_ops(scan_ops: &mut usize, clock: &mut clock::DetClock) {
@@ -199,11 +231,21 @@ enum RowScope {
     FullPoint,
 }
 
+/// What [`count_violations_inner`] does once its frame expires.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnExpiry {
+    /// Gives up without an answer.
+    Abort,
+    /// Finishes the scan, still charging it.
+    Finish,
+}
+
 fn count_violations_inner(
     km: &model::Model,
     vals: &[i64],
     scope: RowScope,
     stop_on_first: bool,
+    on_expiry: OnExpiry,
     clock: &mut clock::DetClock,
 ) -> Option<usize> {
     let in_scope = |c: &model::ColumnSpec| {
@@ -218,7 +260,7 @@ fn count_violations_inner(
     let mut scan_ops = 0_usize;
 
     for (spec, &val) in cols.iter().zip(vals.iter()) {
-        if clock.is_frame_expired() {
+        if on_expiry == OnExpiry::Abort && clock.is_frame_expired() {
             flush_scan_ops(&mut scan_ops, clock);
             return None;
         }
@@ -236,7 +278,7 @@ fn count_violations_inner(
     }
 
     for (r, row) in km.linear_rows().iter().enumerate() {
-        if clock.is_frame_expired() {
+        if on_expiry == OnExpiry::Abort && clock.is_frame_expired() {
             flush_scan_ops(&mut scan_ops, clock);
             return None;
         }
@@ -291,7 +333,7 @@ fn count_violations_inner(
     }
 
     for (slot_idx, card) in km.cardinalities().iter().enumerate() {
-        if clock.is_frame_expired() {
+        if on_expiry == OnExpiry::Abort && clock.is_frame_expired() {
             flush_scan_ops(&mut scan_ops, clock);
             return None;
         }
@@ -327,7 +369,7 @@ fn count_violations_inner(
     }
 
     for (slot_idx, ind) in km.indicators().iter().enumerate() {
-        if clock.is_frame_expired() {
+        if on_expiry == OnExpiry::Abort && clock.is_frame_expired() {
             flush_scan_ops(&mut scan_ops, clock);
             return None;
         }

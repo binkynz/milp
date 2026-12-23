@@ -109,7 +109,9 @@ pub(super) fn run_initial_sweep_pass(
     }
     let _ = sweep_frame.finish();
 
-    if let Some(sat_vals) = swept_sat_vals {
+    if !clock::CancelToken::any_cancelled(cancel)
+        && let Some(sat_vals) = swept_sat_vals
+    {
         match verify::completion_stage::skeleton::complete_or_defer_i64(
             ctx.km,
             &sat_vals,

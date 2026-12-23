@@ -98,6 +98,8 @@ pub(crate) fn complete_current_or_partial_i64(
     Ok(super::RuleOutcome::None)
 }
 
+/// Certifies `vals` exactly, or defers its LP completion on mixed models. An expired frame still
+/// certifies or defers; only an inline LP completion needs budget left.
 pub(crate) fn complete_or_defer_i64(
     km: &model::Model,
     vals: &[i64],
@@ -109,7 +111,7 @@ pub(crate) fn complete_or_defer_i64(
     if vals.len() != km.num_cols() {
         return Ok(super::RuleOutcome::None);
     }
-    if !check::pure_integer_rows_satisfied(km, vals, clock) {
+    if !check::found_point_satisfies_integer_rows(km, vals, clock) {
         return Ok(super::RuleOutcome::None);
     }
     if !objective::has_continuous_columns(km) {
@@ -328,4 +330,98 @@ pub(crate) fn complete_pending_skeleton(
         end,
         resume_basis,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem};
+    use milp_model::kernel::model;
+    use milp_model::policy;
+
+    use crate::{self as heur, verify::completion_stage};
+
+    /// `x + y >= 1` over two binaries, optionally with a free-standing continuous column.
+    fn pair_cover(with_continuous: bool) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        if with_continuous {
+            b.add_continuous(0, 9).expect("c");
+        }
+        b.add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64), (y, 2_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("level");
+        model::Model::from_problem(&b.build().expect("problem")).expect("model")
+    }
+
+    #[test]
+    fn point_found_as_the_frame_expires_is_still_certified_or_deferred() {
+        let lp_policy = policy::LpBridgePolicy::default();
+        let target = |defer| {
+            completion_stage::CompletionTarget::new(
+                heur::CandidateSource::Rounding,
+                Some(heur::RuleFamily::Shift),
+                defer,
+                0,
+            )
+        };
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut frame = clk.push_frame_sub_ticks(1);
+        frame.record(clock::CounterFamily::Scan, 1_024);
+        assert!(frame.is_expired());
+
+        let pure = pair_cover(false);
+        let found = super::complete_current_or_partial_i64(
+            &pure,
+            &[1, 0],
+            None,
+            &lp_policy,
+            target(false),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("found");
+        assert!(matches!(
+            found,
+            completion_stage::RuleOutcome::Candidate(ref c)
+                if c.objective == milp_exact::number::Rational::from(1_i64)
+        ));
+        let broken = super::complete_current_or_partial_i64(
+            &pure,
+            &[0, 0],
+            None,
+            &lp_policy,
+            target(false),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("broken");
+        assert!(matches!(broken, completion_stage::RuleOutcome::None));
+
+        let mixed = pair_cover(true);
+        let deferred = super::complete_or_defer_i64(
+            &mixed,
+            &[1, 0, 0],
+            &lp_policy,
+            target(true),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("deferred");
+        assert!(matches!(
+            deferred,
+            completion_stage::RuleOutcome::PendingSkeletons(ref list) if list.len() == 1
+        ));
+        let _ = frame.finish();
+    }
 }
