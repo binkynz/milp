@@ -39,6 +39,14 @@ struct ParityRow {
     slack: f64,
 }
 
+/// Parity rows with the bases and initial slacks that their `base_words` bits index.
+struct ParitySystem<'a> {
+    rows: Vec<ParityRow>,
+    bases: Vec<&'a separate::BaseInequality>,
+    init_slacks: Vec<f64>,
+    base_words_len: usize,
+}
+
 struct ScreenedBase<'a> {
     base: &'a separate::BaseInequality,
     slack: f64,
@@ -97,23 +105,9 @@ pub fn separate(
             .then_with(|| l.base.derivation.len().cmp(&r.base.derivation.len()))
     });
 
-    let mut odd_deg: BTreeMap<column::Id, usize> = BTreeMap::new();
-    for sb in &screened {
-        if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
-        }
-        if work >= env.control.budget {
-            break;
-        }
-        work = work.saturating_add(
-            u64::try_from(sb.base.derivation.len().div_ceil(8).max(1)).unwrap_or(1),
-        );
-        for (col, coeff) in sb.base.derivation.terms() {
-            if coeff.rem_euclid(2) != 0 && is_integer_col(env, col) {
-                *odd_deg.entry(col).or_insert(0) += 1;
-            }
-        }
-    }
+    let Some(odd_deg) = count_odd_degrees(env, &screened, &mut work) else {
+        return separate::SeparationResult::cancelled(Vec::new(), work);
+    };
 
     let elim_budget = if env.control.budget == u64::MAX {
         u64::MAX
@@ -184,21 +178,102 @@ pub fn separate(
     }
 
     let odd_cols: Vec<column::Id> = active_odd.into_iter().collect();
-    let col_words_len = odd_cols.len().div_ceil(64);
-    let base_words_len = selected_bases.len().div_ceil(64).max(1);
+    let Some(system) = build_parity_system(env, &selected_bases, &shifts, &odd_cols, &mut work)
+    else {
+        return separate::SeparationResult::cancelled(Vec::new(), work);
+    };
 
-    let mut parity_rows = Vec::new();
-    let mut usable_bases: Vec<&separate::BaseInequality> = Vec::new();
-    let mut init_slacks: Vec<f64> = Vec::new();
+    // Min-slack GF(2) column-pivot elimination collecting violated combinations under DetClock.
+    let candidate_sets = elim::eliminate_mod2(
+        env,
+        system.rows,
+        &system.init_slacks,
+        odd_cols.len(),
+        system.base_words_len,
+        &mut work,
+    );
 
-    for sb in selected_bases {
+    let mut cuts = Vec::new();
+    let mut emit_scratch = emit::EmitScratch::default();
+    let emit_ctx = emit::EmitContext {
+        all_bases: bases,
+        usable_bases: &system.bases,
+        shifts: &shifts,
+        min_eff,
+    };
+    for (_, set) in candidate_sets {
         if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(Vec::new(), work);
+            return separate::SeparationResult::cancelled(cuts, work);
         }
         if work >= env.control.budget {
             break;
         }
-        work = work.saturating_add(
+        if let Some(cut_obj) =
+            emit::emit_combined_half_cut(env, &emit_ctx, &set, &mut emit_scratch, &mut work)
+        {
+            cuts.push(cut_obj);
+        }
+    }
+
+    if env.is_cancelled() {
+        separate::SeparationResult::cancelled(cuts, work)
+    } else {
+        separate::SeparationResult::completed(cuts, work)
+    }
+}
+
+/// Counts, per integer column, the screened bases where its coefficient is odd. Bases left once
+/// the budget is spent are not counted; `None` means cancelled.
+fn count_odd_degrees(
+    env: &separate::SeparationEnv<'_>,
+    screened: &[ScreenedBase<'_>],
+    work: &mut u64,
+) -> Option<BTreeMap<column::Id, usize>> {
+    let mut odd_deg: BTreeMap<column::Id, usize> = BTreeMap::new();
+    for sb in screened {
+        if env.is_cancelled() {
+            return None;
+        }
+        if *work >= env.control.budget {
+            break;
+        }
+        *work = work.saturating_add(
+            u64::try_from(sb.base.derivation.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+        for (col, coeff) in sb.base.derivation.terms() {
+            if coeff.rem_euclid(2) != 0 && is_integer_col(env, col) {
+                *odd_deg.entry(col).or_insert(0) += 1;
+            }
+        }
+    }
+
+    Some(odd_deg)
+}
+
+/// Packs `selected` bases into parity rows over `odd_cols`, folding pinned odd columns into the
+/// right-hand side. Stops adding rows once the budget is spent; `None` means cancelled.
+fn build_parity_system<'a>(
+    env: &separate::SeparationEnv<'_>,
+    selected: &[ScreenedBase<'a>],
+    shifts: &BTreeMap<column::Id, (exact::Shift, f64)>,
+    odd_cols: &[column::Id],
+    work: &mut u64,
+) -> Option<ParitySystem<'a>> {
+    let col_words_len = odd_cols.len().div_ceil(64);
+    let base_words_len = selected.len().div_ceil(64).max(1);
+
+    let mut rows = Vec::new();
+    let mut bases: Vec<&separate::BaseInequality> = Vec::new();
+    let mut init_slacks: Vec<f64> = Vec::new();
+
+    for sb in selected {
+        if env.is_cancelled() {
+            return None;
+        }
+        if *work >= env.control.budget {
+            break;
+        }
+        *work = work.saturating_add(
             u64::try_from(sb.base.derivation.len().div_ceil(8).max(1)).unwrap_or(1),
         );
         let mut excluded_dist = 0.0_f64;
@@ -240,14 +315,14 @@ pub fn separate(
         if col_words.iter().all(|&w| w == 0) && !rhs_odd {
             continue;
         }
-        let base_idx = usable_bases.len();
-        usable_bases.push(sb.base);
+        let base_idx = bases.len();
+        bases.push(sb.base);
         init_slacks.push(total_slack);
         let mut base_words = vec![0_u64; base_words_len];
         if let Some(word) = base_words.get_mut(base_idx / 64) {
             *word |= 1_u64 << (base_idx & 63);
         }
-        parity_rows.push(ParityRow {
+        rows.push(ParityRow {
             col_words,
             base_words,
             base_count: 1,
@@ -256,43 +331,12 @@ pub fn separate(
         });
     }
 
-    // Min-slack GF(2) column-pivot elimination collecting violated combinations under DetClock.
-    let candidate_sets = elim::eliminate_mod2(
-        env,
-        parity_rows,
-        &init_slacks,
-        odd_cols.len(),
+    Some(ParitySystem {
+        rows,
+        bases,
+        init_slacks,
         base_words_len,
-        &mut work,
-    );
-
-    let mut cuts = Vec::new();
-    let mut emit_scratch = emit::EmitScratch::default();
-    let emit_ctx = emit::EmitContext {
-        all_bases: bases,
-        usable_bases: &usable_bases,
-        shifts: &shifts,
-        min_eff,
-    };
-    for (_, set) in candidate_sets {
-        if env.is_cancelled() {
-            return separate::SeparationResult::cancelled(cuts, work);
-        }
-        if work >= env.control.budget {
-            break;
-        }
-        if let Some(cut_obj) =
-            emit::emit_combined_half_cut(env, &emit_ctx, &set, &mut emit_scratch, &mut work)
-        {
-            cuts.push(cut_obj);
-        }
-    }
-
-    if env.is_cancelled() {
-        separate::SeparationResult::cancelled(cuts, work)
-    } else {
-        separate::SeparationResult::completed(cuts, work)
-    }
+    })
 }
 
 fn is_integer_col(env: &separate::SeparationEnv<'_>, col: column::Id) -> bool {
@@ -305,14 +349,16 @@ fn is_integer_col(env: &separate::SeparationEnv<'_>, col: column::Id) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::domain;
-    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::problem::{self, builder, column, constraint, objective};
+    use milp_core::{clock, domain};
     use milp_model::kernel::structure;
     use milp_model::kernel::{cut, cut_proof};
+    use milp_model::policy;
 
     use crate::env as separate;
     use crate::exact;
     use crate::families::zerohalf;
+    use crate::settings;
 
     fn run_zerohalf(mut pb: builder::Builder, point: &[f64]) -> Vec<cut::Cut> {
         let first_col = pb.add_binary().expect("dummy obj col");
@@ -448,8 +494,6 @@ mod tests {
 
     #[test]
     fn zerohalf_separates_beyond_256_rows_and_64_sets_when_budget_allows() {
-        use crate::settings;
-
         // Build 140 disjoint violated 2-row pairs (280 rows > 256) yielding 140 cuts (> 64).
         let mut pb = builder::Builder::new();
         let mut point = Vec::new();
@@ -597,5 +641,150 @@ mod tests {
             work >= min_scan_work,
             "expected pivot search scan to charge >= {min_scan_work} ops, got {work}"
         );
+    }
+
+    /// Problem data for driving the separator stages under an explicit budget and cancel token.
+    struct Fixture {
+        problem: problem::Problem,
+        level: objective::LevelId,
+        col_sides: Vec<exact::BoundSides>,
+        row_sides: Vec<exact::BoundSides>,
+        bases: Vec<separate::BaseInequality>,
+        stores: structure::Structure,
+        point: Vec<f64>,
+    }
+
+    impl Fixture {
+        /// `rows` over integer columns in `[0, 4]`, each `terms <= rhs`.
+        fn new(point: &[f64], rows: &[(&[(u32, i64)], i64)]) -> Self {
+            let mut b = builder::Builder::new();
+            for _ in point {
+                b.add_integer(0, 4).expect("column");
+            }
+            for (tag, (terms, rhs)) in (0_u32..).zip(rows) {
+                b.add_linear_domain(
+                    terms
+                        .iter()
+                        .map(|&(c, a)| (column::Id::new(c), a))
+                        .collect(),
+                    domain::Range::AtMost(*rhs),
+                    constraint::Origin::Model(constraint::Tag::new(tag)),
+                )
+                .expect("row");
+            }
+            let level = b
+                .add_level(
+                    objective::Sense::Minimize,
+                    [(column::Id::new(0), 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .expect("level");
+            let problem = b.build().expect("problem");
+            let row_sides = exact::read_row_bound_sides(&problem);
+
+            Self {
+                level,
+                col_sides: exact::read_col_bound_sides(&problem),
+                bases: separate::collect_base_inequalities(
+                    &problem,
+                    &row_sides,
+                    problem.validity(),
+                ),
+                row_sides,
+                stores: structure::Structure::new(),
+                point: point.to_vec(),
+                problem,
+            }
+        }
+
+        fn env<'a>(
+            &'a self,
+            cfg: settings::CutSettings,
+            budget: u64,
+            cancel: Option<&'a clock::CancelToken>,
+        ) -> separate::SeparationEnv<'a> {
+            separate::SeparationEnv::new(
+                separate::ModelContext::new(&self.problem, &self.stores),
+                separate::RelaxationState::new(&self.col_sides, &self.row_sides, &self.point),
+                separate::SeparationScope::root(self.problem.validity(), self.level),
+            )
+            .with_control(separate::PassControl::new(cfg, budget, cancel))
+        }
+    }
+
+    /// Forty copies of `x0 + x1 + x2 <= 1` with slack `0.1`.
+    fn forty_odd_rows() -> Fixture {
+        let row: (&[(u32, i64)], i64) = (&[(0, 1), (1, 1), (2, 1)], 1);
+        Fixture::new(&[0.3, 0.3, 0.3], &[row; 40])
+    }
+
+    #[test]
+    fn skipped_bases_charge_one_op_per_eight_and_stop_at_the_budget() {
+        let fx = forty_odd_rows();
+        assert_eq!(fx.bases.len(), 40);
+        let mut cfg = settings::CutSettings::default();
+        cfg.structural.max_base_len = policy::PositiveCount::const_new(2);
+        for (budget, want) in [(1_000, 5), (5, 5), (2, 2), (1, 1)] {
+            let res = zerohalf::separate(&fx.env(cfg, budget, None), &fx.bases);
+            assert_eq!(res.work, want, "budget {budget}");
+            assert_eq!(res.status, separate::SeparationStatus::Completed);
+            assert!(res.cuts.is_empty());
+        }
+    }
+
+    #[test]
+    fn budget_spent_on_screening_charges_nothing_further() {
+        let fx = forty_odd_rows();
+        // Three terms per base: the tenth base spends the budget, and later stages add nothing.
+        let res = zerohalf::separate(&fx.env(Default::default(), 30, None), &fx.bases);
+        assert_eq!(res.work, 30);
+        assert_eq!(res.status, separate::SeparationStatus::Completed);
+        assert!(res.cuts.is_empty());
+    }
+
+    #[test]
+    fn degree_count_and_parity_packing_stop_at_the_budget_and_on_cancel() {
+        let fx = forty_odd_rows();
+        let ample = fx.env(Default::default(), 1_000, None);
+        let mut shifts = std::collections::BTreeMap::new();
+        let screened: Vec<_> = fx
+            .bases
+            .iter()
+            .filter_map(|base| zerohalf::emit::screen_base_for_mod2(&ample, base, &mut shifts))
+            .collect();
+        assert_eq!(screened.len(), 40);
+        let cols: Vec<_> = (0..3).map(column::Id::new).collect();
+
+        // Each base charges one operation; a stage that starts at the budget does nothing.
+        for (budget, start, bases) in [(1_000, 0, 40), (7, 0, 7), (7, 4, 3), (7, 7, 0), (7, 9, 0)] {
+            let env = fx.env(Default::default(), budget, None);
+            let mut work = start;
+            let deg = zerohalf::count_odd_degrees(&env, &screened, &mut work).expect("live");
+            assert_eq!(work, start + bases, "degrees at {start}/{budget}");
+            let want = usize::try_from(bases).expect("count");
+            assert!(
+                cols.iter()
+                    .all(|c| deg.get(c).copied().unwrap_or(0) == want)
+            );
+
+            let mut work = start;
+            let system = zerohalf::build_parity_system(&env, &screened, &shifts, &cols, &mut work)
+                .expect("live");
+            assert_eq!(work, start + bases, "parity rows at {start}/{budget}");
+            assert_eq!(system.rows.len(), want);
+            assert_eq!(system.bases.len(), want);
+            assert_eq!(system.init_slacks.len(), want);
+        }
+
+        let token = clock::CancelToken::new();
+        token.cancel();
+        let env = fx.env(Default::default(), 1_000, Some(&token));
+        let mut work = 3;
+        assert!(zerohalf::count_odd_degrees(&env, &screened, &mut work).is_none());
+        assert!(
+            zerohalf::build_parity_system(&env, &screened, &shifts, &cols, &mut work).is_none()
+        );
+        assert_eq!(work, 3, "a cancelled stage charges nothing");
     }
 }

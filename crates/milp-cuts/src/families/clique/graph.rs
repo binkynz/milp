@@ -8,6 +8,7 @@ use milp_core::space::validity;
 use milp_model::kernel::{cut_proof as cp, structure};
 
 use crate::env as separate;
+use crate::exact::coarsen::unit_row;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ConflictEdge {
@@ -40,6 +41,7 @@ impl ConflictAdj {
         let mut out = Self::default();
         let budget = env.control.budget;
         let lookup = separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases);
+        let mut checks = unit_row::RowSideCache::new(env.model.problem, env.relaxation.col_sides);
 
         // 1. Ingest cliques from `Structure::cliques` valid at `(env.scope.level, env.scope.lineage)`.
         for rec in env.model.structure.cliques.records() {
@@ -91,7 +93,7 @@ impl ConflictAdj {
                 rows = sr_rows;
                 scope = joined;
             }
-            out.add_clique(env, valid_members, rows, scope, work);
+            out.add_clique(&mut checks, valid_members, rows, scope, work);
         }
 
         // 2. Extract packing cliques (`len >= 2`) from binary bases (stripping fixed binaries and
@@ -187,7 +189,7 @@ impl ConflictAdj {
                 rows = sr_rows;
                 scope = joined;
             }
-            out.add_clique(env, pair, rows, scope, work);
+            out.add_clique(&mut checks, pair, rows, scope, work);
         }
 
         Some(out)
@@ -201,18 +203,18 @@ impl ConflictAdj {
 
     fn add_clique(
         &mut self,
-        env: &separate::SeparationEnv<'_>,
+        checks: &mut unit_row::RowSideCache<'_>,
         members: Vec<structure::BinaryLiteral>,
         rows: Vec<(cp::RowPremise, i128)>,
         scope: validity::Validity,
         work: &mut u64,
     ) {
-        let linear_rows = if !rows.is_empty() && clique_rows_exact_unit(env, &members, &rows, scope)
-        {
-            rows.clone()
-        } else {
-            Vec::new()
-        };
+        let linear_rows =
+            if !rows.is_empty() && clique_rows_exact_unit(checks, &members, &rows, scope) {
+                rows.clone()
+            } else {
+                Vec::new()
+            };
         self.push_indexed_clique(
             IndexedClique {
                 members,
@@ -293,7 +295,7 @@ impl ConflictAdj {
 }
 
 fn clique_rows_exact_unit(
-    env: &separate::SeparationEnv<'_>,
+    checks: &mut unit_row::RowSideCache<'_>,
     members: &[structure::BinaryLiteral],
     rows: &[(cp::RowPremise, i128)],
     scope: validity::Validity,
@@ -310,15 +312,8 @@ fn clique_rows_exact_unit(
         upper = next_u;
         terms.push(term);
     }
-    let comb = cp::CombinedProof::new(rows.to_vec(), Vec::new(), 1, cp::RoundMode::Exact);
-    crate::exact::coarsen::is_combined_proof_certifiable(
-        env.model.problem,
-        env.relaxation.col_sides,
-        scope,
-        &terms,
-        upper,
-        &comb,
-    )
+
+    checks.certifies(scope, &terms, upper, rows)
 }
 
 fn extract_binary_packing(

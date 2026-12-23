@@ -1,5 +1,7 @@
 //! Proof-scaling rules applied when GCD reduction or power-of-two coarsening transforms a cut.
 
+pub(crate) mod unit_row;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -127,7 +129,28 @@ pub(crate) fn is_combined_proof_certifiable(
     if comb.divisor <= 0 || terms.is_empty() {
         return false;
     }
-    let is_global = proof_validity.region() == validity::Region::Global;
+    let scope = unit_row::BoundScope {
+        problem,
+        bound_sides,
+        is_global: proof_validity.region() == validity::Region::Global,
+    };
+    unit_row::unit_row_verdict(scope, terms, upper, comb)
+        .unwrap_or_else(|| rational_verdict(scope, terms, upper, comb))
+}
+
+/// General form of [`is_combined_proof_certifiable`] over any number of rows, any divisor, and
+/// either rounding mode.
+fn rational_verdict(
+    scope: unit_row::BoundScope<'_>,
+    terms: &[(column::Id, i128)],
+    upper: i128,
+    comb: &pf::CombinedProof,
+) -> bool {
+    let unit_row::BoundScope {
+        problem,
+        bound_sides,
+        is_global,
+    } = scope;
     let Ok(div_rat) = number::Rational::new(comb.divisor, 1) else {
         return false;
     };

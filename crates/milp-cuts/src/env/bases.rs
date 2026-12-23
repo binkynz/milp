@@ -246,7 +246,7 @@ impl<'a> SupportBaseLookup<'a> {
         members: &[structure::BinaryLiteral],
     ) -> Option<(Vec<(cp::RowPremise, i128)>, validity::Validity)> {
         let covers_base = |base: &BaseInequality| -> bool {
-            row_covers_members(members, base.derivation.terms().map(|(c, _)| c))
+            row_covers_members(members, &base.derivation.terms, |&(c, _)| c)
         };
         let slot = support.slot();
         if let Some(base) = self.by_upper.get(slot).copied().flatten()
@@ -264,14 +264,7 @@ impl<'a> SupportBaseLookup<'a> {
         let con = env.model.problem.constraints().get(support)?;
         match con.kind() {
             constraint::ConstraintKind::Linear(lin) => {
-                let covers_lin = row_covers_members(
-                    members,
-                    lin.terms()
-                        .iter()
-                        .filter(|&&(_, coeff)| coeff != 0)
-                        .map(|&(c, _)| c),
-                );
-                if !covers_lin {
+                if !row_covers_members(members, lin.terms(), |&(c, _)| c) {
                     return None;
                 }
                 match lin.range().bounds() {
@@ -293,8 +286,7 @@ impl<'a> SupportBaseLookup<'a> {
                 }
             }
             constraint::ConstraintKind::Cardinality(card) => {
-                let covers_card = row_covers_members(members, card.columns().iter().copied());
-                if !covers_card {
+                if !row_covers_members(members, card.columns(), |&c| c) {
                     return None;
                 }
                 let side = match card.sense() {
@@ -316,35 +308,16 @@ impl<'a> SupportBaseLookup<'a> {
     }
 }
 
-/// Whether every member's column occurs in `row`, in `O((members + row) log members)`.
-fn row_covers_members(
+/// Whether every member's column occurs in the canonical (column-sorted) `row`, in
+/// `O(members * log row)`.
+fn row_covers_members<T>(
     members: &[structure::BinaryLiteral],
-    mut row: impl Iterator<Item = column::Id>,
+    row: &[T],
+    col_of: impl Fn(&T) -> column::Id,
 ) -> bool {
-    match members {
-        [] => true,
-        [only] => row.any(|c| c == only.column),
-        _ => {
-            let mut cols: Vec<column::Id> = members.iter().map(|m| m.column).collect();
-            cols.sort_unstable();
-            cols.dedup();
-            let mut found = vec![false; cols.len()];
-            let mut missing = cols.len();
-            for c in row {
-                if let Ok(at) = cols.binary_search(&c)
-                    && let Some(seen) = found.get_mut(at)
-                    && !*seen
-                {
-                    *seen = true;
-                    missing = missing.saturating_sub(1);
-                    if missing == 0 {
-                        break;
-                    }
-                }
-            }
-            missing == 0
-        }
-    }
+    members
+        .iter()
+        .all(|m| row.binary_search_by_key(&m.column, &col_of).is_ok())
 }
 
 #[cfg(test)]
@@ -371,12 +344,9 @@ mod tests {
                 members.extend(members.first().map(|m| lit(m.column.get(), false)));
                 let want = members.iter().all(|m| row.contains(&m.column));
                 assert!(want);
-                assert_eq!(
-                    super::row_covers_members(&members, row.iter().copied()),
-                    want
-                );
+                assert_eq!(super::row_covers_members(&members, &row, |&c| c), want);
                 members.push(lit(width * 3 + 1, true));
-                assert!(!super::row_covers_members(&members, row.iter().copied()));
+                assert!(!super::row_covers_members(&members, &row, |&c| c));
             }
         }
     }
